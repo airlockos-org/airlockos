@@ -13,7 +13,8 @@ use super::{
     views,
 };
 use airlock_machine_core::model::{
-    GenerationApproval, GenerationEvidence, GenerationSchema, GenerationStore, VerificationReport,
+    GenerationApproval, GenerationEvidence, GenerationObservation, GenerationSchema,
+    GenerationStore, VerificationReport,
 };
 use airlock_nix_core::{
     admission::CheckStatus, configuration::CheckOutcome, identity::GenerationId,
@@ -778,6 +779,26 @@ pub(super) fn load(
     domain: &str,
     generation: u64,
 ) -> Result<crate::model::GenerationReceipt> {
+    let GenerationObservation {
+        mut receipt,
+        view_size,
+        root_image,
+        root_artifact,
+    } = observe_generation(root, logical, domain, generation)?;
+    receipt.diagnostics.extend([
+        ("root_artifact".into(), serde_json::to_value(root_artifact)?),
+        ("root_image".into(), json!(root_image)),
+        ("view_size".into(), json!(view_size)),
+    ]);
+    Ok(receipt)
+}
+
+pub(super) fn observe_generation(
+    root: &Path,
+    logical: &Path,
+    domain: &str,
+    generation: u64,
+) -> Result<GenerationObservation> {
     let manifest = records::load_generation(root, domain, generation)?;
     let root_image = records::verified_root_image(root, manifest.details.root.as_ref())?;
     let view = manifest.store;
@@ -801,16 +822,14 @@ pub(super) fn load(
     let view_size = fs::metadata(&physical)?.len();
 
     let mut diagnostics = storage_diagnostics(serde_json::to_value(&view)?)?;
+    for field in ["root_artifact", "root_image", "view_size"] {
+        diagnostics.remove(field);
+    }
     diagnostics.extend([
         (
             "previous_generation".into(),
             json!(details.previous_generation.flatten()),
         ),
-        (
-            "root_artifact".into(),
-            json!(details.root.as_ref().and_then(GenerationRoot::artifact)),
-        ),
-        ("root_image".into(), json!(root_image)),
         (
             "canonical_view_image".into(),
             json!(view.binding.canonical_metadata_image),
@@ -819,13 +838,17 @@ pub(super) fn load(
             "canonical_metadata_image".into(),
             json!(view.binding.canonical_metadata_image),
         ),
-        ("view_size".into(), json!(view_size)),
         ("objects_total".into(), json!(view.object_count)),
         ("objects_admitted".into(), json!(0)),
         ("objects_reused".into(), json!(view.object_count)),
     ]);
 
-    Ok(crate::model::GenerationReceipt {
+    let root_artifact = details
+        .root
+        .as_ref()
+        .and_then(GenerationRoot::artifact)
+        .cloned();
+    let receipt = crate::model::GenerationReceipt {
         schema: None,
         domain: domain.parse()?,
         identity: crate::model::StorageIdentity {
@@ -857,5 +880,11 @@ pub(super) fn load(
         blob_volume: view.blob_volume,
         view_created: false,
         diagnostics: diagnostics.into_iter().collect(),
+    };
+    Ok(GenerationObservation {
+        receipt,
+        view_size,
+        root_image,
+        root_artifact,
     })
 }

@@ -2,6 +2,7 @@
 //! Runtime adoption checks prebuilt identities without rebuilding or admitting source packages.
 
 use super::{fs::*, generations, prepared, root};
+use airlock_machine_core::model::PreparedImageInspection;
 use anyhow::{Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -175,25 +176,6 @@ enum Operation {
     },
 }
 
-/// Exact request binding used when inspecting an already prepared generation.
-#[derive(Deserialize)]
-struct PreparedInspection {
-    /// File carrying the prepared boot coordinates.
-    descriptor: PathBuf,
-    /// Pool on the build machine from which to read the generation.
-    physical_pool: PathBuf,
-    /// Pool path expected after the image boots.
-    pool_root: PathBuf,
-    /// Guest whose runtime namespace is being inspected.
-    domain: airlock_nix_core::identity::GuestName,
-    /// Independently expected NixOS configuration.
-    system: crate::model::StorePath,
-    /// Independently expected root image source, including the empty builder form.
-    root_source: String,
-    /// Kernel expected for this generation.
-    kernel_name: String,
-}
-
 fn request<T: DeserializeOwned>(path: &Path) -> Result<T> {
     if path == Path::new("-") {
         Ok(serde_json::from_reader(std::io::stdin().lock())?)
@@ -323,7 +305,7 @@ fn execute(command: Request) -> Result<Value> {
             )?)
         }
         Operation::InspectPrepared { request: path } => {
-            let request: PreparedInspection = request(&path)?;
+            let request: PreparedImageInspection = request(&path)?;
             let descriptor: prepared::PreparedBinding = read(&request.descriptor)?;
             let namespace = super::runtime_namespace(request.domain.as_str());
             ensure!(
@@ -334,18 +316,16 @@ fn execute(command: Request) -> Result<Value> {
                     && descriptor.kernel_name == request.kernel_name,
                 "prepared descriptor differs from inspection request"
             );
-            let result = generations::load(
+            let result = generations::observe_generation(
                 &request.physical_pool,
                 &request.pool_root,
                 &namespace,
                 descriptor.identity.generation.get(),
             )?;
+            request.check(&result.receipt)?;
             ensure!(
-                descriptor.system.as_str() == result.identity.system
-                    && descriptor.root_source == result.identity.root_source
-                    && descriptor.kernel_name == result.identity.kernel_name
-                    && descriptor.closure_hash.as_str() == result.closure_hash,
-                "prepared identity differs from committed generation"
+                descriptor.closure_hash.as_str() == result.receipt.closure_hash,
+                "prepared closure differs from committed generation"
             );
             Ok(serde_json::to_value(result)?)
         }

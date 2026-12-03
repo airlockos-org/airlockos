@@ -7,11 +7,12 @@ use super::{
 };
 use crate::support::{input_json, output};
 use airlock_machine_core::model::{
-    BuilderVolumeDeclarations, ImmutableVolumeDeclaration, VmReference,
+    BuilderVolumeDeclarations, GenerationObservation, ImmutableVolumeDeclaration,
+    PreparedImageInspection, VmReference,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha1::{Digest, Sha1};
 use std::{
     collections::BTreeMap,
@@ -127,30 +128,25 @@ pub(super) fn plan(name: &str, domain: &Domain, pool: &Path) -> Result<VmPlan> {
         });
     }
     let backend = domain.backend.nixos()?;
-    let mut admission: Value = storage(
-        &["image", "inspect-prepared", "--request", "-"],
-        &json!({
-            "descriptor": Path::new(backend.store.source.as_str()).join("prepared.json"),
-            "physical_pool": pool,
-            "pool_root": POOL,
-            "domain": name,
-            "system": system,
-            "root_source": backend.root.source,
-            "kernel_name": backend.kernel.name,
-        }),
-    )?;
-    let size = admission["view_size"]
-        .as_u64()
-        .context("missing prepared view size")?;
-    let root_image = PathBuf::from(
-        admission
-            .as_object_mut()
-            .context("invalid admission")?
-            .remove("root_image")
-            .context("missing root image")?
-            .as_str()
-            .context("invalid root image")?,
-    );
+    let request = PreparedImageInspection {
+        descriptor: Path::new(backend.store.source.as_str()).join("prepared.json"),
+        physical_pool: pool.to_path_buf(),
+        pool_root: PathBuf::from(POOL),
+        domain: name.parse()?,
+        system: system.clone(),
+        root_source: backend.root.source.to_string(),
+        kernel_name: backend.kernel.name.clone(),
+    };
+    let GenerationObservation {
+        receipt: admission,
+        view_size,
+        root_image,
+        root_artifact,
+    } = storage(&["image", "inspect-prepared", "--request", "-"], &request)?;
+    request.check(&admission)?;
+    let root_image = root_image.context("missing root image")?;
+    let root_artifact = root_artifact.context("missing root artifact")?;
+    root_artifact.validate()?;
     let [metadata, data]: [ImmutableVolumeDeclaration; 2] = storage(
         &[
             "domain",
@@ -161,7 +157,7 @@ pub(super) fn plan(name: &str, domain: &Domain, pool: &Path) -> Result<VmPlan> {
             "--pool-root",
             POOL,
             "--metadata-size",
-            &size.to_string(),
+            &view_size.to_string(),
         ],
         &admission,
     )?;
@@ -217,32 +213,26 @@ pub(super) fn plan(name: &str, domain: &Domain, pool: &Path) -> Result<VmPlan> {
     ] {
         add(key, value.into());
     }
+    add("airlock-root-artifact", root_artifact.sha256);
+    add("airlock-store-closure-hash", admission.closure_hash);
     add(
-        "airlock-root-artifact",
-        admission["root_artifact"]["sha256"]
-            .as_str()
-            .context("root artifact digest")?
+        "airlock-store-view-image",
+        admission
+            .view_image
+            .context("missing prepared view image")?,
+    );
+    add(
+        "airlock-store-blob-map",
+        admission
+            .blob_map
+            .to_str()
+            .context("non-UTF-8 prepared map path")?
             .into(),
     );
-    for (key, source) in [
-        ("airlock-store-closure-hash", "closure_hash"),
-        ("airlock-store-view-image", "view_image"),
-        ("airlock-store-blob-map", "blob_map"),
-    ] {
-        add(
-            key,
-            admission[source]
-                .as_str()
-                .context("admission feature missing")?
-                .into(),
-        );
-    }
-
-    let generation = admission["generation"]
-        .as_u64()
-        .context("invalid prepared generation")?
-        .to_string();
-    add("airlock-store-generation", generation);
+    add(
+        "airlock-store-generation",
+        admission.identity.generation.to_string(),
+    );
 
     let prefs = domain
         .prefs

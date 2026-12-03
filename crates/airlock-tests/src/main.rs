@@ -195,11 +195,22 @@ fn main() -> Result<()> {
                 json!({"schema":"airlock.boot-handoff.v1", "status":"passed", "generations":{"usr-home":7}})
             } else if args.iter().any(|arg| arg == "inspect-prepared") {
                 json!({
+                    "domain": "usr-home-runtime-store",
+                    "system": request["system"],
+                    "root_source": request["root_source"],
+                    "source": "/nix/store/cccccccccccccccccccccccccccccccc-descriptors/usr-home",
+                    "kernel_name": request["kernel_name"],
+                    "mode": "shared-closure", "device": "/dev/xvde", "blob_device": "/dev/xvdf",
+                    "mountpoint": "/nix/store", "view_backend": "erofs-objectmap",
+                    "manifest": "/pool/manifest.json", "metadata_image": "/view.img", "blob_logical_size": 4096,
                     "view_size": 4096,
                     "root_image": std::env::var("AIRLOCK_TEST_IMAGE_ROOT")?,
                     "generation": 7,
                     "root_artifact": {
-                        "sha256": "a".repeat(64)
+                        "sha256": "a".repeat(64),
+                        "schema": "airlock.root-artifact.v1", "format": "ext4",
+                        "boot_abi": "airlock.nix-closure-root.v1",
+                        "logical_bytes": 4096, "payload_bytes": 4096
                     },
                     "closure_hash": "b".repeat(64),
                     "view_image": "/view.img",

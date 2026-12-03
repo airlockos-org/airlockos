@@ -1,8 +1,12 @@
 //! Storage handoffs have distinct identities: generations name namespaces, installations name guests.
 //! These records validate wire shape, not filesystem authenticity or permission to attach volumes.
 
-use super::{GenerationId, StoreMode};
-use airlock_nix_core::identity::{GuestName, StoreNamespace};
+use super::{GenerationId, StoreMode, StorePath};
+use airlock_nix_core::{
+    artifact::RootDescriptor,
+    identity::{GuestName, StoreNamespace},
+};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
@@ -83,6 +87,53 @@ pub struct GenerationReceipt<Namespace = StoreNamespace> {
     /// Diagnostics preserved only when serializing a response; decisions use typed fields.
     #[serde(flatten)]
     pub diagnostics: BTreeMap<String, Value>,
+}
+
+/// Generation identity and the files measured by the retained view loader.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct GenerationObservation {
+    /// Existing generation receipt, with storage identity fields at the top level.
+    #[serde(flatten)]
+    pub receipt: GenerationReceipt,
+    /// Size of the measured immutable EROFS metadata image.
+    pub view_size: u64,
+    /// Readable retained boot disk path. A store-only view has no such path.
+    pub root_image: Option<PathBuf>,
+    /// Description of the measured retained boot disk when applicable.
+    pub root_artifact: Option<RootDescriptor>,
+}
+
+/// Select one checked generation from a prepared image pool for a guest.
+#[derive(Deserialize, Serialize)]
+pub struct PreparedImageInspection {
+    /// File carrying the prepared boot coordinates.
+    pub descriptor: PathBuf,
+    /// Pool on the build machine from which to read the generation.
+    pub physical_pool: PathBuf,
+    /// Pool path expected after the image boots.
+    pub pool_root: PathBuf,
+    /// Guest whose runtime namespace is being inspected.
+    pub domain: GuestName,
+    /// Independently expected NixOS configuration.
+    pub system: StorePath,
+    /// Original root image source, including the empty store-only form.
+    pub root_source: String,
+    /// Kernel expected for this generation.
+    pub kernel_name: String,
+}
+
+impl PreparedImageInspection {
+    /// Check that a decoded response describes exactly the requested guest boot inputs.
+    pub fn check(&self, receipt: &GenerationReceipt) -> Result<()> {
+        ensure!(
+            receipt.domain.as_str() == format!("{domain}-runtime-store", domain = self.domain)
+                && receipt.identity.system == self.system.as_str()
+                && receipt.identity.root_source == self.root_source
+                && receipt.identity.kernel_name == self.kernel_name,
+            "prepared identity differs from committed generation"
+        );
+        Ok(())
+    }
 }
 
 /// Closed installation-result schema, distinct from admission and generation inspection.
