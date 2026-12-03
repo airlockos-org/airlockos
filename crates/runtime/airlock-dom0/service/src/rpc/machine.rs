@@ -173,7 +173,7 @@ impl Receiver {
         header: &Header,
         candidate: ReleasePath,
         engine: &Path,
-    ) -> Result<(PreparedPlanId, Checked)> {
+    ) -> Result<(PreparedPlanId, crate::coordinator::PreparedCheck)> {
         let checked = self.checked(engine, &candidate)?;
         let saved = Prepared {
             profile: header.profile,

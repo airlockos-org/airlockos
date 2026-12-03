@@ -17,7 +17,7 @@ struct AdmissionState<S, R> {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Admission {
+struct Admission<S, R> {
     // Version of the protected artifact-admission record.
     schema: MachineAdmissionSchema,
     // Immutable transport release whose inventory was inspected.
@@ -27,7 +27,7 @@ struct Admission {
     // Boot identity at which the candidate was authorized.
     boot_id: BootId,
     // Deployed selection and transaction at authorization time.
-    state: AdmissionState<Value, Value>,
+    state: AdmissionState<S, R>,
     // Exact permitted system, closure, root and build identities for each guest.
     guests: BTreeMap<GuestName, ExpectedAdmission>,
     // Fingerprint preventing release edits after preparation.
@@ -120,7 +120,7 @@ impl Coordinator {
             release: ReleasePath::from_path(&r.path)?,
             caller: caller.into(),
             boot_id: state::boot_id()?,
-            state: serde_json::from_value(serde_json::to_value(self.admission_state()?)?)?,
+            state: self.admission_state()?,
             guests,
             release_fingerprint: r.fingerprint().clone(),
         };
@@ -161,7 +161,7 @@ impl Coordinator {
         )?;
         let path = self.state.join("admissions").join(format!("{token}.json"));
         state::trusted(&path)?;
-        let record: Admission = state::read(&path)?;
+        let record: Admission<Value, Value> = state::read(&path)?;
         ensure!(
             state::digest(&serde_json::to_value(&record)?)? == token.as_str()
                 && record.caller == caller,

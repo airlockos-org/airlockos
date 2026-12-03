@@ -14,7 +14,7 @@ use airlock_nix_core::{
 };
 use receipt::CheckedAdmission;
 
-#[derive(Deserialize, Serialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PreparedCheck {
     // Complete validated effects, compared again immediately before apply.
