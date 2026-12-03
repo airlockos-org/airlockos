@@ -4,9 +4,14 @@ use airlock_nix_core::configuration::{CandidateManifest, CandidateSchema};
 
 use super::{Config, io, workspace};
 use airlock_nix_core::{
+    admission::CheckStatus,
     configuration::{
         CandidateDocuments, CandidateFiles, SubmittedConfiguration, ValidatedConfiguration,
         ValidationRecord, file_hash,
+        vault::{
+            CandidateArchiveReceipt, CandidateArchiveSchema, CandidateArchiveStatus,
+            DeploymentArchiveReceipt, DeploymentArchiveSchema, DeploymentAttempt,
+        },
     },
     identity::GitRevision,
 };
@@ -364,10 +369,19 @@ pub(super) fn candidate(config: &Config) -> Result<()> {
         "Airlock dom0 archive",
         "airlock-dom0@localhost",
     )?;
-    println!(
-        "{receipt}",
-        receipt = json!({"schema":"airlock.config-vault-archive.v1","status":"passed","archive_status":if changed {"archived"} else {"current"},"candidate_commit":revision,"vault_commit":io::git(&repo, &["rev-parse","HEAD"])?,"archive_repo":repo})
-    );
+    let receipt = CandidateArchiveReceipt {
+        schema: CandidateArchiveSchema::V1,
+        status: CheckStatus::Passed,
+        archive_status: if changed {
+            CandidateArchiveStatus::Archived
+        } else {
+            CandidateArchiveStatus::Current
+        },
+        candidate_commit: revision,
+        vault_commit: io::git(&repo, &["rev-parse", "HEAD"])?.parse()?,
+        archive_repo: repo,
+    };
+    println!("{receipt}", receipt = serde_json::to_string(&receipt)?);
     Ok(())
 }
 
@@ -410,32 +424,21 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
         Some("airlock.config-validation.v1") => {}
         _ => anyhow::bail!("unsupported deployment validation schema"),
     }
-    let record = io::read(&temporary.path().join("deployment.json"))?;
-    let id = identity(
-        record["deployment_id"]
-            .as_str()
-            .context("deployment has no identity")?,
+    let record: DeploymentAttempt = airlock_nix_core::state::read_json(
+        &temporary.path().join("deployment.json"),
+        16 * 1024 * 1024,
     )?;
-    let status = record["status"]
-        .as_str()
-        .context("deployment has no status")?;
+    let id = identity(&record.deployment_id)?;
+    let status = record.status;
+    let revision = record.candidate_commit;
     ensure!(
-        matches!(status, "passed" | "failed"),
-        "invalid deployment status"
+        io::read(&temporary.path().join("archive.json"))?["candidate_commit"] == revision.as_str(),
+        "archived candidate differs from deployment"
     );
-    let revision: GitRevision = record["candidate_commit"]
-        .as_str()
-        .context("deployment has no candidate commit")?
-        .parse()?;
-    for file in ["apply.json", "archive.json"] {
-        ensure!(
-            io::read(&temporary.path().join(file))?["candidate_commit"] == revision.as_str(),
-            "deployment candidate identity mismatch: {file}"
-        );
-    }
-    let apply = io::read(&temporary.path().join("apply.json"))?;
+    let apply: DeploymentAttempt =
+        airlock_nix_core::state::read_json(&temporary.path().join("apply.json"), 16 * 1024 * 1024)?;
     ensure!(
-        apply["status"] == status && apply["deployment_id"] == id,
+        apply.status == status && apply.deployment_id == id && apply.candidate_commit == revision,
         "apply outcome or identity differs from deployment"
     );
     for file in ["archive.json", "domain-references.json", "validation.json"] {
@@ -453,7 +456,8 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
             .context("missing deployment artifact status")?;
         ensure!(
             outcome == "passed"
-                || (status == "failed" && matches!(outcome, "failed" | "unknown" | "skipped")),
+                || (status == CheckStatus::Failed
+                    && matches!(outcome, "failed" | "unknown" | "skipped")),
             "inconsistent deployment artifact outcome: {file}"
         );
     }
@@ -488,7 +492,7 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
             "latest-deployment-attempt",
         ],
     )?;
-    if status == "passed" {
+    if status == CheckStatus::Passed {
         fs::write(repo.join("latest-deployment"), format!("{id}\n"))?;
         current(&repo, &revision)?;
         io::git(&repo, &["add", "latest-deployment"])?;
@@ -499,9 +503,15 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
         "Airlock dom0 archive",
         "airlock-dom0@localhost",
     )?;
-    println!(
-        "{receipt}",
-        receipt = json!({"schema":"airlock.config-vault-deployment.v1","status":"passed","deployment_status":status,"deployment_id":id,"candidate_commit":revision,"vault_commit":io::git(&repo, &["rev-parse","HEAD"])?,"archive_repo":repo})
-    );
+    let receipt = DeploymentArchiveReceipt {
+        schema: DeploymentArchiveSchema::V1,
+        status: CheckStatus::Passed,
+        deployment_status: status,
+        deployment_id: id.into(),
+        candidate_commit: revision,
+        vault_commit: io::git(&repo, &["rev-parse", "HEAD"])?.parse()?,
+        archive_repo: repo,
+    };
+    println!("{receipt}", receipt = serde_json::to_string(&receipt)?);
     Ok(())
 }

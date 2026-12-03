@@ -1,5 +1,9 @@
 //! Inert tools for testing the retained configuration transport's source, activation and status boundaries.
 
+use airlock_nix_core::{
+    admission::CheckStatus,
+    configuration::vault::{DeploymentArchiveReceipt, DeploymentArchiveSchema, DeploymentAttempt},
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -8,6 +12,17 @@ use std::{
     os::unix::fs::symlink,
     path::{Path, PathBuf},
 };
+
+/// Read the attempt identity from the submitted deployment document.
+fn archived_attempt(payload: &[u8]) -> Result<DeploymentAttempt> {
+    for entry in tar::Archive::new(payload).entries()? {
+        let entry = entry?;
+        if entry.path()?.as_ref() == Path::new("deployment.json") {
+            return Ok(serde_json::from_reader(entry)?);
+        }
+    }
+    bail!("fixture deployment archive has no deployment.json")
+}
 
 /// Persist fixture-owned JSON without invoking another interpreter or command.
 fn save(path: impl AsRef<Path>, value: &Value) -> Result<()> {
@@ -96,11 +111,18 @@ pub fn execute(root: &Path, name: &str, arguments: &[String]) -> Result<()> {
             {
                 std::io::stdout().write_all(&fs::read(root.join("candidate.tar"))?)?;
             } else {
-                fs::write(root.join("deployment.tar"), payload)?;
-                println!(
-                    "{}",
-                    json!({"schema": "airlock.config-vault-deployment.v1", "status": "passed", "deployment_status": "passed", "candidate_commit": candidate()?, "vault_commit": "fixture-vault"})
-                );
+                let attempt = archived_attempt(&payload)?;
+                fs::write(root.join("deployment.tar"), &payload)?;
+                let receipt = DeploymentArchiveReceipt {
+                    schema: DeploymentArchiveSchema::V1,
+                    status: CheckStatus::Passed,
+                    deployment_status: attempt.status,
+                    deployment_id: attempt.deployment_id,
+                    candidate_commit: candidate()?.parse()?,
+                    vault_commit: candidate()?.parse()?,
+                    archive_repo: root.join("vault"),
+                };
+                println!("{receipt}", receipt = serde_json::to_string(&receipt)?);
             }
         }
         "airlock-config-status" => {

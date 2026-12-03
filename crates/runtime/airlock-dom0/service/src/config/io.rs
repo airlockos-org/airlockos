@@ -2,6 +2,7 @@
 
 use crate::process::{Files, Runner};
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -258,7 +259,13 @@ pub(super) fn unpack(
 }
 
 /// Extract the last structured service result from interleaved diagnostic lines.
-pub(super) fn result(path: &Path, schema: &str) -> Result<Value> {
+pub(super) fn result<T: DeserializeOwned>(path: &Path, schema: &str) -> Result<T> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        /// Protocol name used to find the reply among diagnostic lines.
+        schema: String,
+    }
+
     let mut bytes = Vec::new();
     File::open(path)?
         .take(16 * 1024 * 1024 + 1)
@@ -267,11 +274,12 @@ pub(super) fn result(path: &Path, schema: &str) -> Result<Value> {
         bytes.len() <= 16 * 1024 * 1024,
         "service result exceeds its limit"
     );
-    String::from_utf8(bytes)?
+    let output = String::from_utf8(bytes)?;
+    let line = output
         .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .rfind(|value| value["schema"] == schema)
-        .context("service did not emit result JSON")
+        .rfind(|line| serde_json::from_str::<Envelope>(line).is_ok_and(|v| v.schema == schema))
+        .context("service did not emit result JSON")?;
+    Ok(airlock_nix_core::state::parse_json(line.as_bytes(), path)?)
 }
 
 #[cfg(test)]

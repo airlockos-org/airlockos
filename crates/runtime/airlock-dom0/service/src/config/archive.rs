@@ -5,7 +5,11 @@ use super::{
     io::{self, Operation},
     references,
 };
-use airlock_nix_core::{configuration::SubmittedConfiguration, identity::ConfigurationHash};
+use airlock_nix_core::{
+    admission::CheckStatus,
+    configuration::{SubmittedConfiguration, vault::CandidateArchiveReceipt},
+    identity::ConfigurationHash,
+};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde_json::json;
@@ -128,16 +132,15 @@ pub(super) fn execute(request: Request) -> Result<()> {
                 &output,
                 &operation.file("config-vault-archive.stderr.log"),
             )?;
-            let archived = io::result(&output, "airlock.config-vault-archive.v1")?;
+            let archived: CandidateArchiveReceipt =
+                io::result(&output, "airlock.config-vault-archive.v1")?;
             io::save(&operation.file("config-vault-archive.json"), &archived)?;
             ensure!(
-                archived["status"] == "passed" && archived["candidate_commit"] == commit,
+                archived.status == CheckStatus::Passed
+                    && archived.candidate_commit.as_str() == commit,
                 "vault archived a different candidate or reported failure"
             );
-            vault_commit = archived["vault_commit"]
-                .as_str()
-                .context("missing vault commit")?
-                .into();
+            vault_commit = archived.vault_commit.to_string();
         }
         Ok(())
     })();

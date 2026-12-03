@@ -12,6 +12,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io::Read, path::Path};
 
+pub mod vault;
+
 /// Mandatory successful checks, in the order used by the independent completeness specification.
 pub const REQUIRED_CHECKS: [CheckKind; 11] = [
     CheckKind::Manifest,

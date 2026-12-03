@@ -8,13 +8,19 @@ use super::{
 };
 use crate::process::Files;
 use airlock_nix_core::{
-    configuration::{ApplyInputs, ArchivedConfiguration, ResolutionRecord, ResolvedConfiguration},
-    identity::GuestName,
+    admission::CheckStatus,
+    configuration::{
+        ApplyInputs, ArchivedConfiguration, ResolutionRecord, ResolvedConfiguration,
+        vault::{DeploymentArchiveReceipt, DeploymentAttempt},
+    },
+    identity::{GitRevision, GuestName},
 };
 use anyhow::{Context, Result, ensure};
 use clap::Args;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     io::Read,
     os::unix::fs::FileTypeExt,
@@ -208,15 +214,16 @@ struct Apply {
     /// One of the existing full/archive/resolve/setup/system/deploy entry stages.
     stage: String,
     /// Candidate revision accepted from the archival result.
-    commit: String,
+    commit: Option<GitRevision>,
     /// Timestamp, revision and random attempt identity for the deployment evidence bundle.
     deployment: String,
 }
 
 impl Apply {
     /// Publish the compatibility apply receipt with both paths and embedded observations.
-    fn receipt(&self, status: &str, reason: &str) -> Result<Value> {
-        let mut receipt = json!({"schema":"airlock.config-apply.v1", "status":status,"reason":reason,"stage":self.stage,"staging":self.request.staging,"validator":self.request.validator,"vault":self.request.vault,"candidate_commit":self.commit,"deployment_id":self.deployment,"deployment_archive_service":io::setting("AIRLOCK_CONFIG_DEPLOYMENT_ARCHIVE_SERVICE","airlock.Config.ArchiveDeployment")});
+    fn receipt(&self, status: CheckStatus, reason: &str) -> Result<Value> {
+        let commit = self.commit.as_ref().map_or("", GitRevision::as_str);
+        let mut receipt = json!({"schema":"airlock.config-apply.v1", "status":status,"reason":reason,"stage":self.stage,"staging":self.request.staging,"validator":self.request.validator,"vault":self.request.vault,"candidate_commit":commit,"deployment_id":self.deployment,"deployment_archive_service":io::setting("AIRLOCK_CONFIG_DEPLOYMENT_ARCHIVE_SERVICE","airlock.Config.ArchiveDeployment")});
         for (key, file, _) in ARTIFACTS.iter().chain(LOGS) {
             receipt[*key] = json!(self.operation.file(file));
         }
@@ -304,7 +311,7 @@ impl Apply {
         let archived: ArchivedConfiguration =
             crate::state::read(&self.operation.file("config-archive.json"))?;
         archived.check()?;
-        self.commit = archived.submitted.commit.to_string();
+        self.commit = Some(archived.submitted.commit.clone());
         Ok(archived)
     }
 
@@ -448,7 +455,37 @@ impl Apply {
     }
 
     /// Archive success or failure before updating the current/last deployment evidence pointers.
-    fn archive(&mut self, status: &str, reason: &str) -> Result<()> {
+    fn archive(&mut self, status: CheckStatus, reason: &str) -> Result<()> {
+        #[derive(Serialize)]
+        struct Archive<'a> {
+            /// Artifact schema checked by the vault.
+            schema: &'static str,
+            /// Shared identity and outcome of the attempt being archived.
+            #[serde(flatten)]
+            attempt: DeploymentAttempt,
+            /// Explanation for the outcome.
+            reason: &'a str,
+            /// UTC timestamp used for the attempt.
+            deployed_at: &'a str,
+            /// Control domain that produced the archive.
+            deployed_by: &'static str,
+            /// VM that provided the candidate.
+            staging: &'a GuestName,
+            /// VM that validated the candidate.
+            validator: &'a GuestName,
+            /// VM recording the deployment.
+            vault: &'a GuestName,
+            /// Evidence names mapped to their members in the tar file.
+            artifacts: BTreeMap<&'static str, &'static str>,
+            /// Optional copies of diagnostic evidence.
+            #[serde(flatten)]
+            details: BTreeMap<&'static str, Value>,
+        }
+
+        let commit = self
+            .commit
+            .clone()
+            .context("missing deployment candidate")?;
         let at =
             time::OffsetDateTime::now_utc().format(&time::format_description::parse_borrowed::<
                 2,
@@ -461,18 +498,30 @@ impl Apply {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        self.deployment = format!(
-            "{at}-{short}-{attempt}",
-            short = self.commit.chars().take(12).collect::<String>()
-        );
-        let mut record = json!({"schema":"airlock.config-deployment.v1","status":status,"reason":reason,"deployment_id":self.deployment,"deployed_at":at,"deployed_by":"dom0","staging":self.request.staging,"validator":self.request.validator,"vault":self.request.vault,"candidate_commit":self.commit,"artifacts":{}});
+        self.deployment = format!("{at}-{short}-{attempt}", short = &commit.as_str()[..12]);
+        let mut record = Archive {
+            schema: "airlock.config-deployment.v1",
+            attempt: DeploymentAttempt {
+                status,
+                deployment_id: self.deployment.clone(),
+                candidate_commit: commit.clone(),
+            },
+            reason,
+            deployed_at: &at,
+            deployed_by: "dom0",
+            staging: &self.request.staging,
+            validator: &self.request.validator,
+            vault: &self.request.vault,
+            artifacts: BTreeMap::new(),
+            details: BTreeMap::new(),
+        };
         for (key, file, member) in ARTIFACTS {
             let key = match *key {
                 "system" => "resolved_system",
                 "validated_system" => "system",
                 other => other,
             };
-            record["artifacts"][key] = json!(member);
+            record.artifacts.insert(key, member);
             if [
                 "archive",
                 "setup",
@@ -485,10 +534,12 @@ impl Apply {
             ]
             .contains(&key)
             {
-                record[key] = io::optional(&self.operation.file(file));
+                record
+                    .details
+                    .insert(key, io::optional(&self.operation.file(file)));
             }
         }
-        record["artifacts"]["apply"] = json!("apply.json");
+        record.artifacts.insert("apply", "apply.json");
         io::save(&self.operation.file("config-deployment.json"), &record)?;
         self.receipt(status, reason)?;
         let temporary = tempfile::tempdir()?;
@@ -533,7 +584,7 @@ impl Apply {
         tar.finish()?;
         drop(tar);
         self.archive_rpc(&archive)?;
-        let receipt = io::result(
+        let receipt: DeploymentArchiveReceipt = io::result(
             &self
                 .operation
                 .file("config-apply-deployment-archive.stdout.log"),
@@ -544,14 +595,17 @@ impl Apply {
             &receipt,
         )?;
         ensure!(
-            receipt["status"] == "passed" && receipt["candidate_commit"] == self.commit,
-            "vault deployment candidate did not match or archival failed"
+            receipt.status == CheckStatus::Passed
+                && receipt.deployment_status == status
+                && receipt.deployment_id == self.deployment
+                && receipt.candidate_commit == commit,
+            "vault deployment attempt did not match or archival failed"
         );
         self.receipt(status, reason)?;
         let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
         fs::create_dir_all(&state)?;
         for prefix in ["last", "current"] {
-            if prefix == "current" && status != "passed" {
+            if prefix == "current" && status != CheckStatus::Passed {
                 continue;
             }
             fs::copy(
@@ -568,7 +622,7 @@ impl Apply {
             )?;
             fs::write(
                 state.join(format!("{prefix}-candidate-commit")),
-                format!("{commit}\n", commit = self.commit),
+                format!("{commit}\n"),
             )?;
         }
         Ok(())
@@ -582,7 +636,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
         operation: Operation::new("config-apply")?,
         request,
         stage: io::setting("AIRLOCK_CONFIG_APPLY_STAGE", "full"),
-        commit: String::new(),
+        commit: None,
         deployment: String::new(),
     };
     let result: Result<()> = (|| {
@@ -603,13 +657,16 @@ pub(super) fn execute(request: Request) -> Result<()> {
         }
         let inputs = resolved.inputs()?;
         ensure!(
-            inputs.commit() == apply.commit,
+            apply
+                .commit
+                .as_ref()
+                .is_some_and(|commit| inputs.commit() == commit.as_str()),
             "checked apply inputs belong to another candidate"
         );
         if matches!(apply.stage.as_str(), "full" | "setup")
             && let Err(error) = apply.setup(&inputs)
         {
-            apply.archive("failed", "setup-config failed")?;
+            apply.archive(CheckStatus::Failed, "setup-config failed")?;
             return Err(error);
         }
         if apply.stage == "setup" {
@@ -618,7 +675,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
         if matches!(apply.stage.as_str(), "full" | "system")
             && host::execute(&inputs.system()).is_err()
         {
-            apply.archive("failed", "system apply failed")?;
+            apply.archive(CheckStatus::Failed, "system apply failed")?;
             anyhow::bail!("system apply failed");
         }
         if apply.stage == "system" {
@@ -628,13 +685,18 @@ pub(super) fn execute(request: Request) -> Result<()> {
             let record: Value = crate::state::read(&apply.operation.file(file))?;
             ensure!(record["status"] == "passed", "{file} status is not passed");
         }
-        apply.archive("passed", "validated config candidate applied")
+        apply.archive(CheckStatus::Passed, "validated config candidate applied")
     })();
     let reason = match &result {
         Ok(()) => "validated config candidate applied".into(),
         Err(error) => error.to_string(),
     };
-    let receipt = apply.receipt(if result.is_ok() { "passed" } else { "failed" }, &reason)?;
+    let status = if result.is_ok() {
+        CheckStatus::Passed
+    } else {
+        CheckStatus::Failed
+    };
+    let receipt = apply.receipt(status, &reason)?;
     if result.is_ok() {
         println!("{receipt}");
     }
