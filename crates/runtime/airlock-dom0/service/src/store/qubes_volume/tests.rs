@@ -2,7 +2,11 @@
 
 use super::{Request, execute, filtered_device, normalize};
 use serde_json::json;
-use std::{fs, os::unix::fs::symlink, path::Path};
+use std::{
+    fs,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+};
 
 /// Mapper paths belong to an attachment, never the persisted Qubes configuration.
 #[test]

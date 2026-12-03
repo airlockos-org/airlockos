@@ -567,12 +567,13 @@ mod tests {
 
     /// A cycle among selected providers must fail before any startup is attempted.
     #[test]
-    fn provider_cycles_are_rejected() {
+    fn provider_cycles_are_rejected() -> Result<()> {
         let topology = json!({"domains":{
             "a":{"prefs":{"autostart":true,"provides_network":true},"netvm":"b"},
             "b":{"prefs":{"autostart":true,"provides_network":true},"netvm":"a"}
         }});
         let declared = ProviderTopology::deserialize(&topology)?;
         assert!(providers(&declared).is_err());
+        Ok(())
     }
 }

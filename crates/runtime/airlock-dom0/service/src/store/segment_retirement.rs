@@ -74,7 +74,10 @@ pub(super) fn execute(request: SegmentDeleteRequest<'_>) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use airlock_deployment_core::retention::{segments::SegmentIndex, tracing::Trace};
+    use airlock_deployment_core::retention::{
+        segments::{SegmentIndex, State},
+        tracing::Trace,
+    };
     use serde_json::{Value, json};
 
     /// One disposable pool coordinate and exact sealed segment record.
