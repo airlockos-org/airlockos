@@ -157,7 +157,7 @@ impl EvaluatedConfiguration {
         let mut output = Vec::new();
         match self {
             Self::Topology(topology) => {
-                for source in topology.sources() {
+                for source in topology.declarations.sources() {
                     add_reference(source, &mut output)?;
                 }
             }

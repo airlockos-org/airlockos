@@ -19,22 +19,30 @@ pub struct EvaluatedTopology {
     /// Supported version of the topology emitted by the candidate evaluator.
     #[serde(rename = "schema")]
     _schema: Schema,
-    /// Template sources in evaluation order. Null entries declare no build reference.
-    templates: BTreeMap<String, Option<SourceDescriptor>>,
     /// Kernel resources whose interpretation is owned by the setup adapter.
     #[serde(rename = "kernels")]
     _kernels: BTreeMap<String, IgnoredAny>,
     /// Container for global Qubes preferences, interpreted after resolution.
     #[serde(rename = "prefs")]
     _prefs: BTreeMap<String, IgnoredAny>,
-    /// Declared domains and their as-yet unresolved backends.
-    domains: BTreeMap<String, DomainDeclaration>,
     /// Required policy container. Its rules remain opaque to source selection.
     #[serde(rename = "qrexec_policy")]
     _qrexec_policy: Policy,
+    /// Source fields shared with the explicit administrative resolver.
+    #[serde(flatten)]
+    pub declarations: TopologySources,
 }
 
-impl EvaluatedTopology {
+/// Source-bearing topology fields shared by validation and source resolution.
+#[derive(Deserialize)]
+pub struct TopologySources {
+    /// Template sources in evaluation order. Null entries declare no build reference.
+    templates: BTreeMap<String, Option<SourceDescriptor>>,
+    /// Declared domains and their as-yet unresolved backends.
+    domains: BTreeMap<String, DomainDeclaration>,
+}
+
+impl TopologySources {
     /// Traverse template and Linux sources for validation before invoking Nix.
     pub fn sources(&self) -> impl Iterator<Item = &SourceDescriptor> {
         self.template_sources()
@@ -51,17 +59,27 @@ impl EvaluatedTopology {
 
     /// Identify the domain and component for every declared Linux boot source.
     pub fn linux_sources(&self) -> impl Iterator<Item = (&str, &'static str, &SourceDescriptor)> {
+        self.linux_declarations().flat_map(|(name, sources)| {
+            sources
+                .sources()
+                .map(move |(component, source)| (name, component, source))
+        })
+    }
+
+    /// Names of all declared Linux domains, including domains without source changes.
+    pub fn linux_domains(&self) -> impl Iterator<Item = &str> {
+        self.linux_declarations().map(|(name, _)| name)
+    }
+
+    fn linux_declarations(&self) -> impl Iterator<Item = (&str, &LinuxSources)> {
         self.domains
             .iter()
-            .flat_map(|(name, domain)| match domain.backend.as_ref() {
-                Some(Backend::Tagged(TaggedBackend::NixClosure(sources))) => Some(
-                    sources
-                        .sources()
-                        .map(move |(component, source)| (name.as_str(), component, source)),
-                ),
+            .filter_map(|(name, domain)| match domain.backend.as_ref() {
+                Some(Backend::Tagged(TaggedBackend::NixClosure(sources))) => {
+                    Some((name.as_str(), sources.as_ref()))
+                }
                 _ => None,
             })
-            .flatten()
     }
 }
 

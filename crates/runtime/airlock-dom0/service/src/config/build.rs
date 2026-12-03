@@ -5,7 +5,8 @@ use crate::process::Files;
 use airlock_nix_core::{
     configuration::{
         ResolvedConfiguration, ValidatedConfiguration,
-        system::{Profile, SourceDescriptor, activation_path, direct_path},
+        system::{Dom0, Profile, SourceDescriptor, activation_path, direct_path},
+        topology::TopologySources,
     },
     identity::GitRevision,
 };
@@ -146,11 +147,11 @@ impl Resolver<'_> {
     fn resolve(
         &mut self,
         descriptor: &mut Value,
+        declared: &SourceDescriptor,
         kind: &str,
         owner: &str,
         family: &str,
     ) -> Result<()> {
-        let declared = SourceDescriptor::deserialize(&*descriptor)?;
         let direct = declared.direct()?;
         let reference = declared.source_ref.as_ref();
         if reference.is_none() && (direct.is_none() || family == "template") {
@@ -290,9 +291,24 @@ impl Resolver<'_> {
 
 /// Resolve template, native VM and host descriptors while preserving their independent contracts.
 pub(super) fn execute(request: Request) -> Result<()> {
-    let topology = crate::state::configuration(&request.topology)?;
-    let system = crate::state::configuration(&request.system)?;
-    resolve(&request.worktree, &request.commit, topology, system)?;
+    #[derive(Deserialize)]
+    struct HostSources {
+        /// Host declaration is optional for the administrative resolution command.
+        dom0: Option<Dom0>,
+    }
+
+    let topology: Value = crate::state::configuration(&request.topology)?;
+    let system: Value = crate::state::configuration(&request.system)?;
+    let sources = TopologySources::deserialize(&topology)?;
+    let host = HostSources::deserialize(&system)?;
+    resolve(
+        &request.worktree,
+        &request.commit,
+        topology,
+        system,
+        &sources,
+        host.dom0.as_ref(),
+    )?;
     Ok(())
 }
 
@@ -306,6 +322,8 @@ pub(super) fn validated(
         &candidate.identity().source.commit,
         candidate.topology().clone(),
         candidate.system().clone(),
+        candidate.topology_sources(),
+        Some(candidate.host_declaration()),
     )?;
     let operation = Operation::new("config-resolution-binding")?;
     fs::write(
@@ -338,6 +356,8 @@ fn resolve(
     commit: &GitRevision,
     mut topology: Value,
     mut system: Value,
+    sources: &TopologySources,
+    host: Option<&Dom0>,
 ) -> Result<(Value, Value)> {
     let mut operation = Operation::new("config-resolve")?;
     io::save(
@@ -368,75 +388,52 @@ fn resolve(
         worktree,
         retained: state.join("sources").join(commit.as_str()),
     };
-    for (name, template) in topology["templates"]
-        .as_object_mut()
-        .context("templates must be an object")?
-    {
-        if !template.is_null() {
-            resolver.resolve(template, "template", name, "template")?;
-        }
+    for (name, declared) in sources.template_sources() {
+        let template = topology
+            .get_mut("templates")
+            .and_then(|value| value.get_mut(name))
+            .context("missing declared template")?;
+        resolver.resolve(template, declared, "template", name, "template")?;
     }
-    for (name, domain) in topology["domains"]
-        .as_object_mut()
-        .context("domains must be an object")?
-    {
-        if domain["backend"]["type"] == "nix-closure" {
-            for component in ["system", "kernel", "initrd", "modules", "root", "store"] {
-                if let Some(descriptor) = domain
-                    .get_mut("backend")
-                    .and_then(|b| b.get_mut(component))
-                    .filter(|d| !d.is_null())
-                {
-                    resolver.resolve(descriptor, component, name, "nix-domain")?;
-                }
-            }
-        }
+    for (name, component, declared) in sources.linux_sources() {
+        let descriptor = topology
+            .get_mut("domains")
+            .and_then(|value| value.get_mut(name))
+            .and_then(|value| value.get_mut("backend"))
+            .and_then(|value| value.get_mut(component))
+            .context("missing declared Linux source")?;
+        resolver.resolve(descriptor, declared, component, name, "nix-domain")?;
     }
-    for component in ["profile", "system", "kernel", "xen", "bootloader", "qubes"] {
-        let dom0 = system.get_mut("dom0");
-        let descriptor = if component == "profile" {
-            dom0.and_then(|d| d.get_mut("profile"))
-        } else {
-            dom0.and_then(|d| d.get_mut("nixos"))
-                .and_then(|n| n.get_mut(component))
-        };
-        if let Some(descriptor) = descriptor.filter(|d| !d.is_null()) {
-            resolver.resolve(
-                descriptor,
-                &if component == "profile" {
-                    "dom0.profile".into()
-                } else {
-                    format!("dom0.nixos.{component}")
-                },
-                "dom0",
-                "system",
-            )?;
-        }
+    for (component, declared) in host.into_iter().flat_map(Dom0::sources) {
+        let descriptor = component
+            .split('.')
+            .try_fold(&mut system, |value, key| value.get_mut(key))
+            .context("missing declared host source")?;
+        resolver.resolve(descriptor, declared, component, "dom0", "system")?;
     }
     io::save(&operation.file("config-apply-topology.json"), &topology)?;
     io::save(&operation.file("config-apply-system.json"), &system)?;
     let mut domains = Vec::new();
-    for (name, domain) in topology["domains"].as_object().unwrap() {
-        if domain["backend"]["type"] == "nix-closure" {
-            let mut value = json!({"domain":name});
-            for key in [
-                "class", "label", "netvm", "prefs", "features", "services", "devices",
-            ] {
-                value[key] = if domain[key].is_null()
-                    && ["prefs", "features", "services", "devices"].contains(&key)
-                {
-                    json!({})
-                } else {
-                    domain[key].clone()
-                };
-            }
-            for key in [
-                "system", "kernel", "initrd", "modules", "root", "store", "state",
-            ] {
-                value[key] = domain["backend"][key].clone();
-            }
-            domains.push(value);
+    for name in sources.linux_domains() {
+        let domain = &topology["domains"][name];
+        let mut value = json!({"domain":name});
+        for key in [
+            "class", "label", "netvm", "prefs", "features", "services", "devices",
+        ] {
+            value[key] = if domain[key].is_null()
+                && ["prefs", "features", "services", "devices"].contains(&key)
+            {
+                json!({})
+            } else {
+                domain[key].clone()
+            };
         }
+        for key in [
+            "system", "kernel", "initrd", "modules", "root", "store", "state",
+        ] {
+            value[key] = domain["backend"][key].clone();
+        }
+        domains.push(value);
     }
     io::save(
         &operation.file("config-apply-nix-domain-materializations.json"),

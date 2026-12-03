@@ -778,7 +778,7 @@ fn resolution_shape(original: &Documents, resolved: Documents) -> Result<()> {
         system: mut normalized_system,
         ..
     } = resolved;
-    for (name, source) in original.topology_shape.template_sources() {
+    for (name, source) in original.topology_shape.declarations.template_sources() {
         if source.source_ref.is_some() {
             descriptor(
                 source,
@@ -789,7 +789,7 @@ fn resolution_shape(original: &Documents, resolved: Documents) -> Result<()> {
             )?;
         }
     }
-    for (name, component, source) in original.topology_shape.linux_sources() {
+    for (name, component, source) in original.topology_shape.declarations.linux_sources() {
         descriptor(
             source,
             &original.topology["domains"][name]["backend"][component],
@@ -910,6 +910,16 @@ impl ValidatedConfiguration {
     /// Immutable evaluated host contract supplied to source resolution.
     pub fn system(&self) -> &Value {
         &self.documents.system
+    }
+
+    /// Template and guest source coordinates decoded from the validated topology.
+    pub fn topology_sources(&self) -> &topology::TopologySources {
+        &self.documents.topology_shape.declarations
+    }
+
+    /// Host source and activation declarations decoded from the validated host contract.
+    pub fn host_declaration(&self) -> &system::Dom0 {
+        &self.documents.system_shape.dom0
     }
 
     /// Exact evaluated topology bytes retained for audit, before any source resolution.
