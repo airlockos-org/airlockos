@@ -42,7 +42,6 @@ pub struct Header {
 
 /// Query for an already retained generation with exactly these source coordinates.
 #[derive(Deserialize, Serialize)]
-#[non_exhaustive]
 pub struct Probe<'a> {
     /// Closed probe protocol version.
     pub schema: Schema,
@@ -56,7 +55,7 @@ pub struct Probe<'a> {
         skip_serializing,
         deserialize_with = "reject_probe_registration"
     )]
-    _registration: (),
+    _registration: Option<std::convert::Infallible>,
 }
 
 impl<'a> Probe<'a> {
@@ -65,12 +64,14 @@ impl<'a> Probe<'a> {
         Self {
             schema: Schema::Probe,
             source,
-            _registration: (),
+            _registration: None,
         }
     }
 }
 
-fn reject_probe_registration<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+fn reject_probe_registration<'de, D: serde::Deserializer<'de>>(
+    _: D,
+) -> Result<Option<std::convert::Infallible>, D::Error> {
     Err(serde::de::Error::custom(
         "build registration requires protected build admission",
     ))
