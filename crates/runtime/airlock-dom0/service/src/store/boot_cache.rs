@@ -7,7 +7,7 @@ use crate::{lock::MachineLock, model::MachineOperation};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
@@ -52,6 +52,26 @@ struct Plan {
     bytes: u64,
     // Complete inventory checked again after copying recovery data.
     files: Vec<CachedFile>,
+}
+
+#[derive(Serialize)]
+struct Receipt<'a> {
+    // Exact inventory authorized for quarantine.
+    #[serde(flatten)]
+    plan: &'a Plan,
+    // Filesystem progress observed before publishing this receipt.
+    #[serde(flatten)]
+    phase: QuarantinePhase<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum QuarantinePhase<'a> {
+    Copying,
+    Complete {
+        // Recovery directory holding the verified copy.
+        destination: &'a Path,
+    },
 }
 
 fn fingerprint(path: &Path) -> Result<Fingerprint> {
@@ -246,8 +266,10 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<Value> {
         .keep();
     fs::set_permissions(&destination, fs::Permissions::from_mode(0o700))?;
     sync_dir(&root)?;
-    let mut receipt = serde_json::to_value(&plan)?;
-    receipt["status"] = json!("copying");
+    let mut receipt = Receipt {
+        plan: &plan,
+        phase: QuarantinePhase::Copying,
+    };
     write(&destination.join("receipt.json"), &receipt, 0o600)?;
 
     for entry in &plan.files {
@@ -279,8 +301,9 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<Value> {
         fs::remove_file(esp.join("EFI/nixos").join(&entry.name))?;
     }
     sync_dir(&esp.join("EFI/nixos"))?;
-    receipt["status"] = json!("complete");
-    receipt["destination"] = json!(destination);
+    receipt.phase = QuarantinePhase::Complete {
+        destination: &destination,
+    };
     write(&destination.join("receipt.json"), &receipt, 0o600)?;
-    Ok(receipt)
+    Ok(serde_json::to_value(receipt)?)
 }
