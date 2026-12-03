@@ -435,7 +435,7 @@ fn control<T: DeserializeOwned>(request: &ReviewControl) -> Result<T> {
     let started = std::time::Instant::now();
     let mut waiting = None;
     loop {
-        match process::rpc(
+        match airlock_nix_core::runtime::process::rpc_decoded(
             "airlock.Ctrl.ReviewControl",
             request,
             Some(Duration::from_secs(10)),
@@ -456,7 +456,7 @@ fn control<T: DeserializeOwned>(request: &ReviewControl) -> Result<T> {
                 if let Some(waiting) = waiting {
                     waiting.complete();
                 }
-                return Ok(serde_json::from_value(result?)?);
+                return result;
             }
         }
     }

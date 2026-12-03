@@ -287,6 +287,13 @@ pub fn text(program: &str, args: &[&str]) -> Result<String> {
         .to_owned())
 }
 
+/// Recognize a remote failure by the presence of its error field, including explicit null.
+#[derive(serde::Deserialize)]
+pub struct RpcFailure {
+    /// Original error payload used to report the remote failure.
+    pub error: serde_json::Value,
+}
+
 /// Send a JSON line through the existing dom0 qrexec policy and decode its reply.
 ///
 /// Reject failed exit, malformed JSON or a remote error field; this supplies no authority.
@@ -295,6 +302,15 @@ pub fn rpc(
     request: &impl serde::Serialize,
     timeout: Option<Duration>,
 ) -> Result<serde_json::Value> {
+    rpc_decoded(service, request, timeout)
+}
+
+/// Send a JSON request and return the caller's success type after checking the remote outcome.
+pub fn rpc_decoded<T: serde::de::DeserializeOwned>(
+    service: &str,
+    request: &impl serde::Serialize,
+    timeout: Option<Duration>,
+) -> Result<T> {
     let mut bytes = serde_json::to_vec(request)?;
     bytes.push(b'\n');
 
@@ -304,21 +320,16 @@ pub fn rpc(
         timeout,
     )?;
     let parsed = super::decode::<serde_json::Value>(&result.stdout);
-    if !result.status.success()
-        || parsed.is_err()
-        || parsed
-            .as_ref()
-            .ok()
-            .is_some_and(|x| x.get("error").is_some())
-    {
+    let failure = parsed
+        .as_ref()
+        .ok()
+        .and_then(|reply| <RpcFailure as serde::Deserialize>::deserialize(reply).ok());
+    if !result.status.success() || parsed.is_err() || failure.is_some() {
         let diagnostic = parsed.as_ref().err().map(ToString::to_string);
         return Err(Error::Remote {
             operation: service.to_owned(),
-            message: parsed
-                .as_ref()
-                .ok()
-                .and_then(|v| v.get("error"))
-                .map(ToString::to_string)
+            message: failure
+                .map(|reply| reply.error.to_string())
                 .unwrap_or_else(|| {
                     String::from_utf8_lossy(&result.stderr)
                         .chars()
@@ -336,5 +347,5 @@ pub fn rpc(
 
     let value = parsed?;
     require(value.is_object(), "RPC response must be an object")?;
-    Ok(value)
+    Ok(serde_json::from_value(value)?)
 }
