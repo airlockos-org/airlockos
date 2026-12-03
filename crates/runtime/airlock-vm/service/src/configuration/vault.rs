@@ -6,8 +6,8 @@ use super::{Config, io, workspace};
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
-        CandidateDocuments, CandidateFiles, SubmittedConfiguration, ValidatedConfiguration,
-        ValidationRecord, file_hash,
+        ArchiveSummary, CandidateDocuments, CandidateFiles, SubmittedConfiguration,
+        ValidatedConfiguration, ValidationRecord, file_hash,
         references::ReferenceReport,
         setup::SetupSummary,
         system::{ApplyReceipt, ApplyStatus},
@@ -19,6 +19,7 @@ use airlock_nix_core::{
     identity::GitRevision,
 };
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use serde_json::json;
 use std::{
     fs,
@@ -41,7 +42,7 @@ const CANDIDATE: &[&str] = &[
 const DOCUMENTS: &[(&str, Option<&str>)] = &[
     ("deployment.json", Some("airlock.config-deployment.v1")),
     ("apply.json", Some("airlock.config-apply.v1")),
-    ("archive.json", Some("airlock.config-archive.v1")),
+    ("archive.json", None),
     ("setup.json", None),
     ("topology.json", Some("airlock.qubes-topology.v1")),
     ("validated-topology.json", Some("airlock.qubes-topology.v1")),
@@ -385,6 +386,33 @@ pub(super) fn candidate(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Validation receipts accepted as archival evidence.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DeploymentValidation {
+    /// Content-bound validation also used by the current candidate protocol.
+    Current(ValidationRecord),
+    /// Identity and outcome of an older validation record, kept as evidence only.
+    Historical(HistoricalValidation),
+}
+
+#[derive(Deserialize)]
+struct HistoricalValidation {
+    /// Require the historical protocol explicitly before interpreting its reduced evidence.
+    #[serde(rename = "schema")]
+    _schema: HistoricalValidationSchema,
+    /// Candidate inspected by the historical validator.
+    commit: GitRevision,
+    /// Recorded validation outcome.
+    status: CheckStatus,
+}
+
+#[derive(Deserialize)]
+enum HistoricalValidationSchema {
+    #[serde(rename = "airlock.config-validation.v1")]
+    V1,
+}
+
 /// Archive one deployment attempt, validating every required document and its shared candidate identity.
 pub(super) fn deployment(config: &Config) -> Result<()> {
     let temporary = tempfile::tempdir()?;
@@ -410,20 +438,25 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
             );
         }
     }
-    let validation = io::read(&temporary.path().join("validation.json"))?;
-    match validation["schema"].as_str() {
-        Some("airlock.config-validation.v2") => {
-            let _: ValidationRecord = serde_json::from_value(validation)?;
-            let _: airlock_nix_core::configuration::ResolutionRecord =
+    let validation: DeploymentValidation = airlock_nix_core::state::read_json(
+        &temporary.path().join("validation.json"),
+        16 * 1024 * 1024,
+    )?;
+    let (validated_commit, validated_status) = match validation {
+        DeploymentValidation::Current(validation) => {
+            let resolution: airlock_nix_core::configuration::ResolutionRecord =
                 airlock_nix_core::state::read_json(
                     &temporary.path().join("resolution.json"),
                     16 * 1024 * 1024,
                 )?;
+            ensure!(
+                resolution.input == validation.identity()?,
+                "resolution refers to a different validated candidate"
+            );
+            (validation.commit, validation.status)
         }
-        // Historical deployment archives are evidence only; this branch grants no activation authority.
-        Some("airlock.config-validation.v1") => {}
-        _ => anyhow::bail!("unsupported deployment validation schema"),
-    }
+        DeploymentValidation::Historical(validation) => (validation.commit, validation.status),
+    };
     let record: DeploymentAttempt = airlock_nix_core::state::read_json(
         &temporary.path().join("deployment.json"),
         16 * 1024 * 1024,
@@ -431,8 +464,12 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
     let id = identity(&record.deployment_id)?;
     let status = record.status;
     let revision = record.candidate_commit;
+    let archived: ArchiveSummary = airlock_nix_core::state::read_json(
+        &temporary.path().join("archive.json"),
+        16 * 1024 * 1024,
+    )?;
     ensure!(
-        io::read(&temporary.path().join("archive.json"))?["candidate_commit"] == revision.as_str(),
+        archived.candidate_commit == revision,
         "archived candidate differs from deployment"
     );
     let apply: DeploymentAttempt =
@@ -441,12 +478,14 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
         apply.status == status && apply.deployment_id == id && apply.candidate_commit == revision,
         "apply outcome or identity differs from deployment"
     );
-    for file in ["archive.json", "validation.json"] {
-        ensure!(
-            io::read(&temporary.path().join(file))?["status"] == "passed",
-            "deployment artifact did not pass: {file}"
-        );
-    }
+    ensure!(
+        archived.status == CheckStatus::Passed,
+        "deployment artifact did not pass: archive.json"
+    );
+    ensure!(
+        validated_status == CheckStatus::Passed,
+        "deployment artifact did not pass: validation.json"
+    );
     let references: ReferenceReport = airlock_nix_core::state::read_json(
         &temporary.path().join("domain-references.json"),
         16 * 1024 * 1024,
@@ -472,7 +511,7 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
         "setup outcome differs from deployment"
     );
     ensure!(
-        io::read(&temporary.path().join("validation.json"))?["commit"] == revision.as_str(),
+        validated_commit == revision,
         "validation commit differs from deployment"
     );
     let repo = io::path("AIRLOCK_CONFIG_ARCHIVE_PATH", &config.archive);

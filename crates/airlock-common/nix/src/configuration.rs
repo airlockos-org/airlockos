@@ -50,7 +50,7 @@ pub const REQUIRED_CHECKS: [CheckKind; 11] = [
 ];
 
 /// Closed validation protocol; older unbound receipts require fresh validation before apply.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ValidationSchema {
     /// Complete content-bound validation evidence.
     #[serde(rename = "airlock.config-validation.v2")]
@@ -58,7 +58,7 @@ pub enum ValidationSchema {
 }
 
 /// Role expected on the authenticated offline validation channel.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ValidatorRole {
     /// The existing offline configuration validator; this marker alone authenticates no sender.
     #[serde(rename = "sys-config-validator")]
@@ -150,7 +150,7 @@ impl CheckOutcome {
 }
 
 /// One check and its non-authoritative diagnostic details.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidationCheck {
     /// Supported check identity.
     pub name: CheckKind,
@@ -188,7 +188,7 @@ impl ArtifactHashes {
 }
 
 /// Only this fixed optional archive may carry generated Rust/Rusix build inputs.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PreparedArchive {
     /// Generated source archive, interpreted as data in dom0.
     #[serde(rename = "prepared-source.tar")]
@@ -196,7 +196,7 @@ pub enum PreparedArchive {
 }
 
 /// Generated-source identity recorded by the validator.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreparedSource {
     /// Fixed generated-source archive member.
@@ -206,7 +206,7 @@ pub struct PreparedSource {
 }
 
 /// Content-bound validation response. Decoding does not establish that checks succeeded.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValidationRecord {
     /// Closed content-bound protocol version.
@@ -478,15 +478,23 @@ pub enum ArchiveSchema {
     V1,
 }
 
-/// Protected archive result consumed by staged apply; older records lacking bindings fail closed.
+/// Common archive result coordinates, also present in historical records without content binding.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ArchivedConfiguration {
+pub struct ArchiveSummary {
     /// Supported archive response format.
     pub schema: ArchiveSchema,
     /// Archival outcome; failed archival cannot enter apply.
     pub status: CheckStatus,
     /// Candidate commit also checked against the original submission.
     pub candidate_commit: GitRevision,
+}
+
+/// Protected archive result consumed by staged apply; older records lacking bindings fail closed.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ArchivedConfiguration {
+    /// Archive outcome and its candidate identity.
+    #[serde(flatten)]
+    pub summary: ArchiveSummary,
     /// Original source captured before validation.
     pub submitted: SubmittedConfiguration,
     /// Exact validated archive snapshot retained by dom0.
@@ -501,9 +509,9 @@ pub struct ArchivedConfiguration {
 impl ArchivedConfiguration {
     /// Refuse failed or contradictory archive summaries; actual artifacts still require independent validation.
     pub fn check(&self) -> Result<()> {
-        if self.status != CheckStatus::Passed
+        if self.summary.status != CheckStatus::Passed
             || self.validation.status != CheckStatus::Passed
-            || self.candidate_commit != self.submitted.commit
+            || self.summary.candidate_commit != self.submitted.commit
             || self.validation.commit != self.submitted.commit
         {
             return Err(invalid("consistent successful archive identity"));

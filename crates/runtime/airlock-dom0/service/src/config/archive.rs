@@ -7,13 +7,15 @@ use super::{
 };
 use airlock_nix_core::{
     admission::CheckStatus,
-    configuration::{SubmittedConfiguration, vault::CandidateArchiveReceipt},
-    identity::ConfigurationHash,
+    configuration::{
+        ArchiveSchema, ArchiveSummary, ArchivedConfiguration, SubmittedConfiguration,
+        vault::CandidateArchiveReceipt,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde_json::json;
-use std::{fs, path::PathBuf};
+use std::{collections::BTreeMap, fs, path::PathBuf};
 
 /// Existing archive command options, retaining role-specific environment defaults.
 #[derive(Args)]
@@ -48,10 +50,7 @@ pub(crate) struct Request {
 }
 
 /// Require exact original source, complete successful evidence and bound evaluated artifacts.
-fn verify(
-    operation: &mut Operation,
-    submitted: &SubmittedConfiguration,
-) -> Result<ConfigurationHash> {
+fn verify(operation: &mut Operation, submitted: &SubmittedConfiguration) -> Result<Candidate> {
     let archive = operation.file("config-candidate-validated.tar");
     let candidate = Candidate::load(operation, &archive, submitted, None)?;
     candidate.copy_evidence(operation, "config-candidate")?;
@@ -59,7 +58,7 @@ fn verify(
         &operation.file("config-candidate-topology.json"),
         &operation.file("config-candidate-domain-references.json"),
     )?;
-    Ok(candidate.archive_hash().clone())
+    Ok(candidate)
 }
 
 /// Preserve archive results on every handled failure without confusing them with deployment authority.
@@ -84,7 +83,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
     let mut vault_commit = String::new();
     let mut submitted = None;
     let mut validated_candidate_sha256 = None;
-    let result = (|| {
+    let result: Result<Candidate> = (|| {
         operation.control_domain()?;
         if request.candidate_tar.is_none() {
             operation.offline(staging)?;
@@ -119,10 +118,11 @@ pub(super) fn execute(request: Request) -> Result<()> {
             &validated,
             &operation.file("config-candidate-validate.stderr.log"),
         )?;
-        validated_candidate_sha256 = Some(verify(
+        let candidate = verify(
             &mut operation,
             submitted.as_ref().context("missing original submission")?,
-        )?);
+        )?;
+        validated_candidate_sha256 = Some(candidate.archive_hash().clone());
         if !request.validate_only {
             let output = operation.file("config-vault-archive.log");
             operation.rpc(
@@ -142,10 +142,23 @@ pub(super) fn execute(request: Request) -> Result<()> {
             );
             vault_commit = archived.vault_commit.to_string();
         }
-        Ok(())
+        Ok(candidate)
     })();
-    let mut receipt = json!({"schema":"airlock.config-archive.v1", "status":if result.is_ok() {"passed"} else {"failed"}, "reason":match &result { Ok(()) => "config candidate validated in sys-config-validator".into(), Err(error) => format!("{error:#}") }, "staging":staging,"validator":validator,"vault":vault,"candidate_export_service":export,"candidate_validate_service":validate,"archive_service":archive,"candidate_commit":commit,"validation_commit":commit,"vault_commit":vault_commit,
-        "submitted":submitted,"validated_candidate_sha256":validated_candidate_sha256});
+    let reason = match &result {
+        Ok(_) => "config candidate validated in sys-config-validator".into(),
+        Err(error) => format!("{error:#}"),
+    };
+    let mut details = BTreeMap::from([
+        ("reason".into(), json!(reason)),
+        ("staging".into(), json!(staging)),
+        ("validator".into(), json!(validator)),
+        ("vault".into(), json!(vault)),
+        ("candidate_export_service".into(), json!(export)),
+        ("candidate_validate_service".into(), json!(validate)),
+        ("archive_service".into(), json!(archive)),
+        ("validation_commit".into(), json!(commit)),
+        ("vault_commit".into(), json!(vault_commit)),
+    ]);
     for (key, file) in [
         ("staged_candidate_tar", "config-candidate-staged.tar"),
         ("validated_candidate_tar", "config-candidate-validated.tar"),
@@ -162,21 +175,54 @@ pub(super) fn execute(request: Request) -> Result<()> {
         ("vault_archive_log", "config-vault-archive.log"),
         ("vault_archive_stderr", "config-vault-archive.stderr.log"),
     ] {
-        receipt[key] = json!(operation.file(file));
+        details.insert(key.into(), json!(operation.file(file)));
     }
     for (key, file) in [
-        ("validation", "config-candidate-validation.json"),
         (
             "domain_references_result",
             "config-candidate-domain-references.json",
         ),
         ("vault_archive", "config-vault-archive.json"),
     ] {
-        receipt[key] = io::optional(&operation.file(file));
+        details.insert(key.into(), io::optional(&operation.file(file)));
     }
-    io::save(&operation.file("config-archive.json"), &receipt)?;
-    if result.is_ok() {
-        println!("{receipt}");
+    let path = operation.file("config-archive.json");
+    match result {
+        Ok(candidate) => {
+            let submitted = submitted.context("missing original submission")?;
+            let receipt = ArchivedConfiguration {
+                summary: ArchiveSummary {
+                    schema: ArchiveSchema::V1,
+                    status: CheckStatus::Passed,
+                    candidate_commit: submitted.commit.clone(),
+                },
+                submitted,
+                validated_candidate_sha256: candidate.archive_hash().clone(),
+                validation: candidate.validated().record().clone(),
+                details,
+            };
+            io::save(&path, &receipt)?;
+            println!("{receipt}", receipt = serde_json::to_string(&receipt)?);
+            Ok(())
+        }
+        Err(error) => {
+            // Failures may occur before a candidate or a validation record exists.
+            details.extend([
+                ("schema".into(), json!(ArchiveSchema::V1)),
+                ("status".into(), json!(CheckStatus::Failed)),
+                ("candidate_commit".into(), json!(commit)),
+                ("submitted".into(), json!(submitted)),
+                (
+                    "validated_candidate_sha256".into(),
+                    json!(validated_candidate_sha256),
+                ),
+                (
+                    "validation".into(),
+                    io::optional(&operation.file("config-candidate-validation.json")),
+                ),
+            ]);
+            io::save(&path, &details)?;
+            Err(error)
+        }
     }
-    result
 }
