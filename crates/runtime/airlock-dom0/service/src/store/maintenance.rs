@@ -226,8 +226,8 @@ fn liveness(root: &Path, keep: usize) -> Result<(Liveness, ProtectionInventory)>
 }
 
 /// One segment's observed backing, current contents, and optional diagnostic references.
-#[derive(Serialize)]
-struct SegmentSummary<'a> {
+#[derive(Clone, Deserialize, Serialize)]
+struct SegmentSummary {
     // Numeric segment identity used to select a fresh checked retirement observation.
     id: String,
     // Canonical file containing the appended bytes.
@@ -249,7 +249,7 @@ struct SegmentSummary<'a> {
     // Bytes occupied by live objects at their current location.
     current_live_bytes: u64,
     // Names eligible to move from this segment, including the trailer when retained.
-    current_live_entries: Vec<&'a str>,
+    current_live_entries: Vec<String>,
     // Bytes outside currently live entries, which may still be pinned physically.
     dead_bytes: u64,
     // Percentage used to rank compaction candidates.
@@ -259,16 +259,16 @@ struct SegmentSummary<'a> {
     // Whether the diagnostic trace includes at least one physical reference.
     blocked_by_physical_refs: bool,
     // First fifty observations for display.
-    references: &'a [Value],
+    references: Vec<Value>,
     // Legacy diagnostic field carrying the same total as physical_reference_count.
     reference_count: usize,
 }
 
-fn inventory<'a>(
+fn inventory(
     root: &Path,
-    locations: &'a physical::Locations,
-    references: &'a BTreeMap<String, Vec<Value>>,
-) -> Result<Vec<SegmentSummary<'a>>> {
+    locations: &physical::Locations,
+    references: &BTreeMap<String, Vec<Value>>,
+) -> Result<Vec<SegmentSummary>> {
     let mut output = Vec::new();
     for id in segments::ids(root)? {
         let path = segments::blob(root, &id)?;
@@ -297,12 +297,12 @@ fn inventory<'a>(
             used_bytes: used,
             object_count: value.details.object_count,
             current_live_bytes: live,
-            current_live_entries: current.iter().map(|(name, _)| name.as_str()).collect(),
+            current_live_entries: current.iter().map(|(name, _)| name.to_string()).collect(),
             dead_bytes: used.saturating_sub(live),
             utilization_percent,
             physical_reference_count: refs.len(),
             blocked_by_physical_refs: !refs.is_empty(),
-            references: &refs[..refs.len().min(50)],
+            references: refs[..refs.len().min(50)].to_vec(),
             reference_count: refs.len(),
         });
     }
@@ -310,25 +310,25 @@ fn inventory<'a>(
 }
 
 /// Outcome of independently authorized physical retirement.
-#[derive(Serialize)]
-struct Retirement<'a, 'b> {
+#[derive(Deserialize, Serialize)]
+struct Retirement {
     // Backing files actually removed.
     removed_segments: Vec<String>,
     // Segments left in place, including the original diagnostic summaries.
-    retained_segments: Vec<&'a SegmentSummary<'b>>,
+    retained_segments: Vec<SegmentSummary>,
     // Retained segments with both live and dead bytes.
-    partially_live_segments: Vec<&'a str>,
+    partially_live_segments: Vec<String>,
     // Segments with physical references but no current live bytes.
-    blocked_segments: Vec<&'a str>,
+    blocked_segments: Vec<String>,
     // Observed bytes reclaimed by completed deletions.
     bytes_reclaimed: u64,
 }
 
-fn delete_segments<'a, 'b>(
+fn delete_segments(
     root: &Path,
-    inventory: &'a [SegmentSummary<'b>],
+    inventory: &[SegmentSummary],
     protection: &PhysicalProtection<'_>,
-) -> Result<Retirement<'a, 'b>> {
+) -> Result<Retirement> {
     ensure!(
         root == Path::new(protection.pool()),
         "physical protection pool mismatch"
@@ -362,12 +362,12 @@ fn delete_segments<'a, 'b>(
             removed.push(id);
         } else {
             if segment.current_live_bytes == 0 && segment.physical_reference_count > 0 {
-                blocked.push(segment.id.as_str());
+                blocked.push(segment.id.clone());
             }
             if segment.current_live_bytes > 0 && segment.dead_bytes > 0 {
-                partial.push(segment.id.as_str());
+                partial.push(segment.id.clone());
             }
-            retained.push(segment);
+            retained.push(segment.clone());
         }
     }
     Ok(Retirement {
@@ -389,7 +389,64 @@ fn reclaim(root: &Path, request: &ReclaimRequest) -> Result<()> {
     )
 }
 
-pub(super) fn gc(root: &Path, keep: usize, references: Vec<Protection>) -> Result<Value> {
+#[derive(Deserialize, Serialize)]
+struct CollectedGeneration {
+    /// Pool namespace that owns the generation.
+    domain: String,
+    /// Exact generation number reported by collection.
+    generation: u64,
+}
+
+/// Diagnostic results of one guarded pool collection.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct CollectionReport {
+    /// Version of the pool collection report.
+    schema: String,
+    /// Successful collection outcome.
+    status: String,
+    /// Pool that was inspected and collected.
+    pool_root: PathBuf,
+    /// Committed generations retained under live protection.
+    retained_generations: Vec<CollectedGeneration>,
+    /// Running references whose generation was absent.
+    stale_running_refs: Vec<PathBuf>,
+    /// Runtime mappings that supplied stale diagnostic references.
+    stale_runtime_view_refs: Vec<PathBuf>,
+    /// Incomplete generation evidence protected for recovery.
+    in_progress_generations: Vec<Value>,
+    /// Transaction identities with unfinished admissions.
+    active_transaction_ids: BTreeSet<String>,
+    /// Generations removed under verified reclaim requests.
+    removed_generations: Vec<CollectedGeneration>,
+    /// Removed object metadata entries.
+    removed_object_metadata: Vec<String>,
+    /// Removed fragment metadata entries.
+    removed_object_blobs: Vec<String>,
+    /// Removed metadata for special extents.
+    removed_special_extents: Vec<String>,
+    /// Removed canonical view identities.
+    removed_views: Vec<String>,
+    /// Removed independent root artifacts.
+    removed_root_artifacts: Vec<String>,
+    /// Physical segment directory.
+    segments_dir: PathBuf,
+    /// Whether object records are packed into append-only segments.
+    segment_store_append_only: bool,
+    /// Compaction capability of this store.
+    segment_compaction: String,
+    /// Physical retirement observations and reclaimed bytes.
+    #[serde(flatten)]
+    retirement: Retirement,
+    /// Additional measurements added by the storage command wrapper.
+    #[serde(flatten)]
+    diagnostics: serde_json::Map<String, Value>,
+}
+
+pub(super) fn gc(
+    root: &Path,
+    keep: usize,
+    references: Vec<Protection>,
+) -> Result<CollectionReport> {
     let (mut live, pool_inventory) = liveness(root, keep)?;
     // A missing journal pin is uncertain authority, not an empty protection set.
     for reference in &references {
@@ -460,8 +517,10 @@ pub(super) fn gc(root: &Path, keep: usize, references: Vec<Protection>) -> Resul
     let mut removed_generations = Vec::new();
     for request in requests {
         reclaim(root, &request)?;
-        removed_generations
-            .push(json!({"domain":request.domain(),"generation":request.generation()}));
+        removed_generations.push(CollectedGeneration {
+            domain: request.domain().into(),
+            generation: request.generation(),
+        });
         failpoint("gc-after-generation-remove")?;
     }
     let mut removed_metadata = Vec::new();
@@ -500,34 +559,120 @@ pub(super) fn gc(root: &Path, keep: usize, references: Vec<Protection>) -> Resul
             Target::Root(name) => removed_roots.push(name),
         }
     }
-    let mut result = serde_json::to_value(delete_segments(root, &inventory, &protection)?)?;
-    for (key,value) in json!({
-        "schema": "airlock.closure-store.gc.v1",
-        "status": "passed",
-        "pool_root": root,
-        "retained_generations": live.generations.iter().map(|(domain,generation)|json!({"domain":domain,"generation":generation})).collect::<Vec<_>>(),
-        "stale_running_refs": live.stale_running,
-        "stale_runtime_view_refs": stale,
-        "in_progress_generations": live.incomplete,
-        "active_transaction_ids": live.transactions,
-        "removed_generations": removed_generations,
-        "removed_object_metadata": removed_metadata,
-        "removed_object_blobs": removed_blobs,
-        "removed_special_extents": removed_special,
-        "removed_views": removed_views,
-        "removed_root_artifacts": removed_roots,
-        "segments_dir": root.join("objects/segments"),
-        "segment_store_append_only": true,
-        "segment_compaction": "available",
-    }).as_object().context("invalid GC receipt")? {
-        result[key] = value.clone();
-    }
-    Ok(result)
+    let retirement = delete_segments(root, &inventory, &protection)?;
+    Ok(CollectionReport {
+        schema: "airlock.closure-store.gc.v1".into(),
+        status: "passed".into(),
+        pool_root: root.to_path_buf(),
+        retained_generations: live
+            .generations
+            .into_iter()
+            .map(|(domain, generation)| CollectedGeneration { domain, generation })
+            .collect(),
+        stale_running_refs: live.stale_running,
+        stale_runtime_view_refs: stale,
+        in_progress_generations: live.incomplete,
+        active_transaction_ids: live.transactions,
+        removed_generations,
+        removed_object_metadata: removed_metadata,
+        removed_object_blobs: removed_blobs,
+        removed_special_extents: removed_special,
+        removed_views,
+        removed_root_artifacts: removed_roots,
+        segments_dir: root.join("objects/segments"),
+        segment_store_append_only: true,
+        segment_compaction: "available".into(),
+        retirement,
+        diagnostics: Default::default(),
+    })
 }
 
 /// Refresh immutable view placements through checked per-entry relocation requests.
 pub(super) fn refresh_maps(root: &Path) -> Result<Vec<PathBuf>> {
     relocation::refresh_maps(root)
+}
+
+#[derive(Serialize)]
+struct CompactionReport<'a, D: Serialize> {
+    /// Version of the compaction result protocol.
+    schema: &'static str,
+    /// Successful planning or application.
+    status: &'static str,
+    /// Whether the operation only measured eligible work.
+    dry_run: bool,
+    /// Pool which was inspected.
+    pool_root: &'a Path,
+    /// Utilization ceiling used when selecting candidates.
+    threshold_percent: u64,
+    /// Maximum number of candidates considered in this pass.
+    max_segments: usize,
+    /// Configured size for new segment files.
+    segment_target_bytes: u64,
+    /// Candidates selected from the original inventory.
+    candidate_segments: &'a [&'a SegmentSummary],
+    /// Implemented compaction strategy.
+    segment_compaction: &'static str,
+    /// Measurements specific to the planning or execution path.
+    #[serde(flatten)]
+    details: D,
+}
+
+#[derive(Serialize)]
+struct CompactionEstimate<'a> {
+    /// Complete inventory at planning time.
+    segments: &'a [SegmentSummary],
+    /// Number of observed segments.
+    segment_count: usize,
+    /// Segments with neither current contents nor physical references.
+    directly_reclaimable_segments: &'a [&'a SegmentSummary],
+    /// Number of fragments that would move.
+    objects_to_move: usize,
+    /// Estimated bytes to copy.
+    bytes_to_copy: u64,
+    /// Bytes available to reclaim directly.
+    bytes_reclaimable_now: u64,
+}
+
+#[derive(Serialize)]
+struct MovedFragment<'a> {
+    /// Immutable object whose placement changed.
+    entry: &'a str,
+    /// Original segment coordinate.
+    old_segment_id: &'a str,
+    /// Original offset within the segment.
+    old_segment_offset: u64,
+    /// Replacement segment written by this attempt.
+    new_segment_id: String,
+    /// Byte offset of the replacement.
+    new_segment_offset: u64,
+    /// Exact number of verified bytes copied.
+    size: u64,
+    /// Digest shared by both copies.
+    sha256: String,
+}
+
+#[derive(Serialize)]
+struct CompactionApplied<'a> {
+    /// No segment qualified for copying or immediate retirement.
+    noop: bool,
+    /// Durable compaction operation, null for an empty pass.
+    transaction: Option<&'a str>,
+    /// Successful location publications.
+    objects_moved: Vec<MovedFragment<'a>>,
+    /// Historical field retained as an empty list for this compaction strategy.
+    objects_reused: [(); 0],
+    /// Observed bytes written to replacement segments.
+    bytes_copied: u64,
+    /// Observed bytes reclaimed by retirement.
+    bytes_reclaimed: u64,
+    /// Segments actually deleted.
+    segments_retired: Vec<String>,
+    /// Segments that remain pinned.
+    segments_blocked_from_deletion: Vec<String>,
+    /// Canonical views refreshed after moving locations.
+    views_refreshed: Vec<PathBuf>,
+    /// Ratio of written bytes to dead bytes in the original candidate set.
+    write_amplification: f64,
 }
 
 pub(super) fn compact(
@@ -572,36 +717,36 @@ pub(super) fn compact(
                 && segment.physical_reference_count == 0
         })
         .collect();
-    let mut result = json!({
-        "schema": "airlock.closure-store.compaction.v1",
-        "status": "passed",
-        "dry_run": dry_run,
-        "pool_root": root,
-        "threshold_percent": threshold,
-        "max_segments": maximum,
-        "segment_target_bytes": target,
-        "candidate_segments": candidates,
-        "segment_compaction": "copy-and-switch",
-    });
+    let report = CompactionReport {
+        schema: "airlock.closure-store.compaction.v1",
+        status: "passed",
+        dry_run,
+        pool_root: root,
+        threshold_percent: threshold,
+        max_segments: maximum,
+        segment_target_bytes: target,
+        candidate_segments: &candidates,
+        segment_compaction: "copy-and-switch",
+        details: (),
+    };
     if dry_run {
-        result["segments"] = json!(plan_inventory);
-        result["segment_count"] = json!(plan_inventory.len());
-        result["directly_reclaimable_segments"] = json!(zero);
-        result["objects_to_move"] = json!(
-            candidates
-                .iter()
-                .map(|segment| segment.current_live_entries.len())
-                .sum::<usize>()
-        );
-        result["bytes_to_copy"] = json!(
-            candidates
-                .iter()
-                .map(|segment| segment.current_live_bytes)
-                .sum::<u64>()
-        );
-        result["bytes_reclaimable_now"] =
-            json!(zero.iter().map(|segment| segment.used_bytes).sum::<u64>());
-        return Ok(result);
+        return Ok(serde_json::to_value(CompactionReport {
+            details: CompactionEstimate {
+                segments: &plan_inventory,
+                segment_count: plan_inventory.len(),
+                directly_reclaimable_segments: &zero,
+                objects_to_move: candidates
+                    .iter()
+                    .map(|segment| segment.current_live_entries.len())
+                    .sum(),
+                bytes_to_copy: candidates
+                    .iter()
+                    .map(|segment| segment.current_live_bytes)
+                    .sum(),
+                bytes_reclaimable_now: zero.iter().map(|segment| segment.used_bytes).sum(),
+            },
+            ..report
+        })?);
     }
 
     let tx = transaction("compaction")?;
@@ -660,15 +805,15 @@ pub(super) fn compact(
             failpoint("compact-after-location-publish")?;
             copied += extent.size;
             new_segments.insert(extent.segment_id.clone());
-            moved.push(json!({
-                "entry": name,
-                "old_segment_id": old.segment_id,
-                "old_segment_offset": old.segment_offset,
-                "new_segment_id": extent.segment_id,
-                "new_segment_offset": extent.segment_offset,
-                "size": extent.size,
-                "sha256": extent.sha256,
-            }));
+            moved.push(MovedFragment {
+                entry: name,
+                old_segment_id: &old.segment_id,
+                old_segment_offset: old.segment_offset,
+                new_segment_id: extent.segment_id,
+                new_segment_offset: extent.segment_offset,
+                size: extent.size,
+                sha256: extent.sha256,
+            });
         }
     }
 
@@ -700,24 +845,21 @@ pub(super) fn compact(
     let retirement = delete_segments(root, &retirement_inventory, &protection)?;
     failpoint("compact-after-retirement")?;
     let dead: u64 = candidates.iter().map(|segment| segment.dead_bytes).sum();
-    for (key, value) in json!({
-        "noop": noop,
-        "transaction": if noop {Value::Null}else{json!(tx)},
-        "objects_moved": moved,
-        "objects_reused": [],
-        "bytes_copied": copied,
-        "bytes_reclaimed": retirement.bytes_reclaimed,
-        "segments_retired": retirement.removed_segments,
-        "segments_blocked_from_deletion": retirement.blocked_segments,
-        "views_refreshed": refreshed,
-        "write_amplification": copied as f64/dead.max(1) as f64,
-    })
-    .as_object()
-    .context("invalid compaction receipt")?
-    {
-        result[key] = value.clone();
-    }
-    Ok(result)
+    Ok(serde_json::to_value(CompactionReport {
+        details: CompactionApplied {
+            noop,
+            transaction: (!noop).then_some(tx.as_str()),
+            objects_moved: moved,
+            objects_reused: [],
+            bytes_copied: copied,
+            bytes_reclaimed: retirement.bytes_reclaimed,
+            segments_retired: retirement.removed_segments,
+            segments_blocked_from_deletion: retirement.blocked_segments,
+            views_refreshed: refreshed,
+            write_amplification: copied as f64 / dead.max(1) as f64,
+        },
+        ..report
+    })?)
 }
 
 pub(super) fn recover(root: &Path) -> Result<Value> {

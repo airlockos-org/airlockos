@@ -82,6 +82,7 @@ mod fs;
 mod generations;
 
 mod maintenance;
+pub(crate) use maintenance::CollectionReport;
 
 mod protection;
 
@@ -432,7 +433,7 @@ impl<'a> Store<'a> {
     pub(crate) fn collect_protected(
         &self,
         protected: &airlock_deployment_core::retention::inventory::ProtectionInventory,
-    ) -> Result<Value> {
+    ) -> Result<CollectionReport> {
         let mut args = vec![
             "gc".to_owned(),
             "--pool-root".into(),

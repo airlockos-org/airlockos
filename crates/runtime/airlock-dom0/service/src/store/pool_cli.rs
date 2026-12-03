@@ -353,7 +353,11 @@ pub(super) fn run(command: Request) -> Result<Value> {
             protections,
             ..
         } => super::segments::with_verification(|| {
-            maintenance::gc(&root, keep_generations, protections.decode())
+            Ok(serde_json::to_value(maintenance::gc(
+                &root,
+                keep_generations,
+                protections.decode(),
+            )?)?)
         }),
         Operation::Compact {
             dry_run,

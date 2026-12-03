@@ -127,7 +127,7 @@ struct MaintenanceJournal {
     build_cache: Option<CacheMaintenance>,
     // Pool collector's diagnostic report. Recovery never uses its fields to authorize effects.
     #[serde(skip_serializing_if = "Option::is_none")]
-    gc: Option<Value>,
+    gc: Option<crate::store::CollectionReport>,
     // Informational failure from the most recent attempt.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -836,13 +836,29 @@ impl Coordinator {
             let CacheMaintenance::Passed { collect, .. } = &cache else {
                 return Ok(json!({"status":"idle"}));
             };
-            let mut result = json!({"status":"passed","build_cache":cache});
-            if *collect {
-                result["gc"] = self
-                    .store()
-                    .collect_protected(&self.protected_generations()?)?;
+            #[derive(Serialize)]
+            struct IdleCollection {
+                /// Collection completed successfully.
+                status: &'static str,
+                /// Build-cache maintenance that triggered this pass.
+                build_cache: CacheMaintenance,
+                /// Collection report when build-cache maintenance requested GC.
+                #[serde(skip_serializing_if = "Option::is_none")]
+                gc: Option<crate::store::CollectionReport>,
             }
-            return Ok(result);
+            let gc = if *collect {
+                Some(
+                    self.store()
+                        .collect_protected(&self.protected_generations()?)?,
+                )
+            } else {
+                None
+            };
+            return Ok(serde_json::to_value(IdleCollection {
+                status: "passed",
+                build_cache: cache,
+                gc,
+            })?);
         };
         let selected = self
             .selection()?
