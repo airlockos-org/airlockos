@@ -221,8 +221,18 @@ pub(crate) fn constructor(
             chmod u+w "$out/kernel.elf"
             {binutils}/bin/strip --strip-debug "$out/kernel.elf"
             {nuke_references}/bin/nuke-refs "$out/kernel.elf"
-            {jq}/bin/jq '.sources_base64 = (.sources | @base64) | del(.sources)' {image}/provenance.json > "$out/provenance.json"
-            {jq}/bin/jq '.source_base64 = (.source | @base64) | del(.source)' {image}/application.json > "$out/application.json"
+            encode_source_path() {{
+              {jq}/bin/jq --exit-status --arg field "$1" '
+                def source_path:
+                  if type == "string" then .
+                  else error("Hermit source identity must be a string")
+                  end;
+                .[($field + "_base64")] = (.[$field] | source_path | @base64)
+                | del(.[$field])
+              ' "$2"
+            }}
+            encode_source_path sources {image}/provenance.json > "$out/provenance.json"
+            encode_source_path source {image}/application.json > "$out/application.json"
             cp {image}/Cargo.lock "$out/"
             digest=$(sha256sum "$out/kernel.elf" | cut -d' ' -f1)
             bytes=$(stat -c %s "$out/kernel.elf")

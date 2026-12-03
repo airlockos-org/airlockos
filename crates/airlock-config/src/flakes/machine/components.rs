@@ -19,6 +19,38 @@ fn output(reference: &NixValue) -> NixValue {
         .call(context)
 }
 
+/// Check the deployable fields of the component descriptor on both sides of Nix's JSON boundary.
+fn checked_descriptor(payload: NixValue) -> NixValue {
+    let domain = payload.clone().select("domain");
+    let backend = domain.clone().select("backend");
+    let kind = backend.clone().select("type");
+    let strings = |fields| {
+        NixValue::builtin("all")
+            .call(NixValue::builtin("isString"))
+            .call(NixValue::list(fields))
+    };
+    let common = strings(vec![backend.clone().select("system.source")]);
+    let native = strings(vec![backend.clone().select("artifact.executable")])
+        .and(payload.clone().select("rootMetadata").equals(NixValue::null()));
+    let linux = strings(vec![
+        backend.clone().select("root.source"),
+        backend.select("store.source"),
+        domain.select("prefs.kernelopts"),
+        payload.clone().select("rootMetadata"),
+    ]);
+    let valid = common.and(NixValue::if_else(
+        kind.clone().equals("hermit"),
+        native,
+        kind.equals("nix-closure").and(linux),
+    ));
+
+    NixValue::if_else(
+        valid,
+        payload,
+        NixValue::builtin("throw").call("invalid built component descriptor"),
+    )
+}
+
 /// Evaluate one production factory and serialize only its deployable artifacts.
 pub(super) fn guest(build: &Build, assembly: &NixValue) -> NixValue {
     NixValue::function(|request| {
@@ -52,7 +84,7 @@ pub(super) fn guest(build: &Build, assembly: &NixValue) -> NixValue {
             };
             build.pkgs("x86_64-linux".into()).select("writeText")
                 .call("airlock-component.json")
-                .call(NixValue::builtin("toJSON").call(body))
+                .call(NixValue::builtin("toJSON").call(checked_descriptor(body)))
         })
     })
 }
@@ -70,6 +102,7 @@ fn entry(reference: NixValue) -> NixValue {
         let text = NixValue::builtin("unsafeDiscardStringContext")
             .call(NixValue::builtin("readFile").call(bundle));
         NixValue::builtin("fromJSON").call(text).bind(|payload| {
+            let payload = checked_descriptor(payload);
             let domain = payload.clone().select("domain");
             let backend = domain.clone().select("backend");
             let system = retain(backend.clone().select("system.source"));
