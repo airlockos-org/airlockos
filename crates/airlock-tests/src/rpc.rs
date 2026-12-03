@@ -111,7 +111,19 @@ pub(super) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
                     json!({"candidate":candidate,"plan":config["plan"]})
                 }
                 "prepared-check" => json!({"plan":config["plan"],"state":config["state"]}),
-                "review-control" => json!({"binding":{"family":config["family"]}}),
+                "admission-prepare" => json!({
+                    "schema":"airlock.machine-admission.v1", "admission":"a".repeat(64),
+                    "domains":[], "release":args[1], "plan":config["plan"], "activated":false
+                }),
+                "review-control" => json!({
+                    "request_id":request["request_id"], "status":"approved",
+                    "binding":{
+                        "family":config["family"], "target":if config["family"] == "guest" { json!("usr-home") } else { Value::Null },
+                        "revision":request["revision"], "lock_hash":request["lock_hash"]
+                    },
+                    "review_fingerprint":"d".repeat(64), "baseline_state":"e".repeat(64),
+                    "scope":{"allowed_vms":["usr-home"],"allow_reboot":true}
+                }),
                 "plan" => config["plan"].clone(),
                 _ => json!({"status":"ready"}),
             };

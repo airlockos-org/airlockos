@@ -7,11 +7,12 @@ pub use airlock_nix_core::admission::{
 
 use super::{GenerationId, ReleasePath, StoreArtifact, StoreFile, StorePath};
 use airlock_nix_core::{
+    admission::{TransferCounts, TransferTimings},
     identity::{
-        BaselineFingerprint, GitRevision, GuestName, LockHash, ReviewFingerprint, ReviewId,
-        StoreNamespace,
+        BaselineFingerprint, CandidateAdmissionId, GitRevision, GuestName, LockHash,
+        ReviewFingerprint, ReviewId, StoreNamespace,
     },
-    review::{Decision, Scope},
+    review::{Decision, DeploymentPlan, Scope},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -339,6 +340,44 @@ fn operation_identity<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<super::TransactionId>, D::Error> {
     super::TransactionId::deserialize(deserializer).map(Some)
+}
+
+/// Version of the coordinator's machine admission response and saved admission intent.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum MachineAdmissionSchema {
+    /// Prepare permitted artifacts for one exact release before admitting any of them.
+    #[serde(rename = "airlock.machine-admission.v1")]
+    V1,
+}
+
+/// Protected intent published by dom0 after checking one candidate's admitted scope.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct MachineAdmission {
+    /// Supported admission protocol version.
+    pub schema: MachineAdmissionSchema,
+    /// Protected intent identity to include in each guest's artifact submission.
+    pub admission: CandidateAdmissionId,
+    /// Exact guest namespaces covered by this intent.
+    pub domains: Vec<GuestName>,
+    /// Candidate whose artifacts may be admitted.
+    pub release: ReleasePath,
+    /// Informational effects of applying the prepared release.
+    pub plan: DeploymentPlan,
+    /// Preparation must report false because it only permits inactive import.
+    pub activated: bool,
+}
+
+/// Machine admission reply with measurements from the RPC transfer adapter.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TransferredMachineAdmission {
+    /// Candidate intent issued by the coordinator.
+    #[serde(flatten)]
+    pub admission: MachineAdmission,
+    /// Number of objects and bytes sent to make the candidate available.
+    #[serde(flatten)]
+    pub counts: TransferCounts,
+    /// Time spent validating and importing the inventory.
+    pub timings: TransferTimings,
 }
 
 /// Guest-only admission context restricting a release to one VM.

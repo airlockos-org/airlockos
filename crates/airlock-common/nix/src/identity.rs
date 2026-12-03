@@ -90,6 +90,14 @@ hex_identity!(
 );
 
 hex_identity!(
+    /// SHA-256 of the protected intent to admit one candidate release's guest artifacts.
+    CandidateAdmissionId,
+    64,
+    "candidate admission ID",
+    "64 lowercase hexadecimal characters (SHA-256)"
+);
+
+hex_identity!(
     /// Full SHA-1 Git commit identity; use it instead of a movable branch name.
     GitRevision,
     40,

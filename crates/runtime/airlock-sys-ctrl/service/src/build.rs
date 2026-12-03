@@ -8,8 +8,9 @@ use super::{
     protocol::{Action, identity},
     records, require,
 };
+use airlock_machine_core::model::TransferredMachineAdmission;
 use airlock_nix_core::{
-    admission::{AdmissionReceipt, ExpectedAdmission, GuestDeploymentRequest},
+    admission::{AdmissionReceipt, ExpectedAdmission, GuestDeploymentRequest, TransferCounts},
     identity::*,
     review::{DeploymentPlan, PreparedPlan},
     root_artifact::RootDescriptor,
@@ -530,26 +531,18 @@ fn send_release(
     }
 
     let start = Instant::now();
-    let authorization = progress::phase("preparing_dom0", || {
-        send_transport("prepare", &transport, grant, lock, BTreeMap::new())
+    let authorization: TransferredMachineAdmission = progress::phase("preparing_dom0", || {
+        Ok::<_, Error>(serde_json::from_value(send_transport(
+            "prepare",
+            &transport,
+            grant,
+            lock,
+            BTreeMap::new(),
+        )?)?)
     })?;
-    #[derive(Deserialize)]
-    struct Admission {
-        /// Wire format identifier used to reject unsupported record versions.
-        schema: String,
-        /// Candidate release location containing its manifest and topology.
-        release: StorePath,
-        /// Whether the admission reply claims activation; staging expects false.
-        activated: bool,
-        /// Guests whose artifacts were admitted by the storage helper.
-        domains: Vec<GuestName>,
-        /// Protected source-review identity returned by release admission.
-        admission: ReviewId,
-    }
-    let admission: Admission = decode(&serde_json::to_vec(&authorization)?)?;
+    let admission = &authorization.admission;
     require(
-        admission.schema == "airlock.machine-admission.v1"
-            && admission.release == transport
+        admission.release.as_str() == transport.as_str()
             && !admission.activated
             && admission.domains.iter().cloned().collect::<BTreeSet<_>>()
                 == topology
@@ -662,23 +655,18 @@ fn send_release(
     });
     let mut result = send_transport(action, &transport, grant, lock, receipts)?;
     planning.complete();
-    for key in ["paths_transferred", "nar_bytes", "compressed_bytes"] {
-        let first = result
-            .get(key)
-            .and_then(Value::as_u64)
-            .ok_or_else(|| Error::Message(format!("transport metric missing: {key}")))?;
-        let prep = authorization
-            .get(key)
-            .and_then(Value::as_u64)
-            .ok_or_else(|| Error::Message(format!("preparation metric missing: {key}")))?;
-        result[key] = json!(
-            first
-                .checked_add(prep)
-                .ok_or_else(|| Error::Message("transport metric overflow".into()))?
-        );
-    }
+    let measured = TransferCounts::deserialize(&result)?;
+    let totals = measured
+        .checked_add(authorization.counts)
+        .ok_or_else(|| Error::Message("transport metric overflow".into()))?;
+    let totals: serde_json::Map<String, Value> =
+        serde_json::from_value(serde_json::to_value(totals)?)?;
+    result
+        .as_object_mut()
+        .ok_or_else(|| Error::Message("invalid machine deployment response".into()))?
+        .extend(totals);
 
-    result["candidate_preparation"] = authorization;
+    result["candidate_preparation"] = serde_json::to_value(authorization)?;
     result["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
     if !result.get("timings").is_some_and(Value::is_object) {
         result["timings"] = json!({});

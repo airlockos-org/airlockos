@@ -1,7 +1,7 @@
 //! Transfer built configurations through the existing dom0 admission policy.
 //! Preparation reads a frozen closure; it never builds software or changes local pool state.
 
-use airlock_nix_core::artifact::Source;
+use airlock_nix_core::{artifact::Source, identity::CandidateAdmissionId};
 use clap::{Args, Parser, Subcommand};
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
@@ -42,7 +42,7 @@ enum Operation {
         reuse_generation: bool,
         // Protected candidate admission identifier issued by dom0.
         #[arg(long)]
-        candidate_admission: Option<String>,
+        candidate_admission: Option<CandidateAdmissionId>,
         // Cached union of path-info metadata for a whole-machine submission.
         #[arg(long)]
         path_info_file: Option<PathBuf>,
@@ -169,7 +169,7 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                     .source(path_info_file)?
                     .send(
                         &qrexec_client,
-                        candidate_admission.as_deref(),
+                        candidate_admission.as_ref(),
                         reuse_generation,
                     )
                     .map_err(|e| e.into_boxed_dyn_error())?;

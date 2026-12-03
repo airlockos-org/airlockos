@@ -14,6 +14,39 @@ use std::path::PathBuf;
 /// Verified decisions and observations used by dom0's independent storage adapter.
 pub use airlock_machine_planning::admission::{Authenticated, Bound, BoundSet, Inspection, Sender};
 
+/// Counts for Nix objects transferred before a candidate is prepared or applied.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct TransferCounts {
+    /// Number of missing store paths imported by this stage.
+    pub paths_transferred: usize,
+    /// Total uncompressed bytes reported by the import.
+    pub nar_bytes: u64,
+    /// Number of compressed bytes received by the import.
+    pub compressed_bytes: u64,
+}
+
+impl TransferCounts {
+    /// Add counts from disjoint transfer stages, failing if the totals would overflow.
+    pub fn checked_add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            paths_transferred: self
+                .paths_transferred
+                .checked_add(other.paths_transferred)?,
+            nar_bytes: self.nar_bytes.checked_add(other.nar_bytes)?,
+            compressed_bytes: self.compressed_bytes.checked_add(other.compressed_bytes)?,
+        })
+    }
+}
+
+/// Elapsed times measured by the dom0 transport before candidate processing.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TransferTimings {
+    /// Time spent validating the object inventory and identifying missing paths.
+    pub inventory_validation_seconds: f64,
+    /// Time spent receiving, decompressing and importing the requested payload.
+    pub transfer_decompress_import_seconds: f64,
+}
+
 /// Success or failure reported by a storage helper, independently of deployment status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

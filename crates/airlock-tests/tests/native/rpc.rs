@@ -83,7 +83,7 @@ impl Rpc {
             release,
             coordinator,
             header,
-            config: json!({"plan":{"changed":["usr-home"]},"state":"f".repeat(64),"family":"machine","valid":[]}),
+            config: json!({"plan":{"changed":["usr-home"],"stop":[],"start":[],"revision":"b".repeat(40),"lock_hash":"c".repeat(64)},"state":"f".repeat(64),"family":"machine","valid":[]}),
         })
     }
 
@@ -518,7 +518,14 @@ fn namespace_transfer_handshake_and_import_failure_are_interactive() -> Result<(
 #[test]
 #[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]
 fn namespace_guest_receiver_binds_approval_before_activation() -> Result<()> {
-    let receipt = json!({"generation":2,"domain":"usr-home","source_revision":"b".repeat(40),"lock_hash":"c".repeat(64)});
+    let receipt = json!({
+        "schema":"airlock.closure-store.admission.v1", "status":"passed", "transport":"qrexec",
+        "generation":2, "domain":"usr-home", "current_generation":null,
+        "activated":false, "retained":true, "manifest":"/pool/manifest.json",
+        "system":format!("/nix/store/{hash}-usr-home", hash="a".repeat(32)),
+        "root_source":"", "root_artifact":null, "kernel_name":"fixture",
+        "closure_hash":"a".repeat(64), "source_revision":"b".repeat(40), "lock_hash":"c".repeat(64)
+    });
     for action in ["plan", "apply"] {
         let mut rpc = Rpc::new()?;
         rpc.protected()?;

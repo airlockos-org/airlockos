@@ -2,7 +2,7 @@
 //! Payload negotiation and storage integrity remain in the closure-store engine.
 
 use super::*;
-use airlock_nix_core::identity::LockHash;
+use airlock_nix_core::identity::CandidateAdmissionId;
 use airlock_nix_core::{admission::ExpectedAdmission, root_artifact::RootDescriptor};
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 struct Admission {
     // Version of the protected artifact-admission record.
-    schema: String,
+    schema: MachineAdmissionSchema,
     // Immutable transport release whose inventory was inspected.
     release: ReleasePath,
     // Qubes caller authorized to send these artifacts.
@@ -38,7 +38,7 @@ impl Coordinator {
     }
 
     /// Prepare a candidate-bound inactive artifact import for the controller caller only.
-    pub fn admission_prepare(&self, path: &Path, caller: &str) -> Result<Value> {
+    pub fn admission_prepare(&self, path: &Path, caller: &str) -> Result<MachineAdmission> {
         ensure!(
             caller == "sys-ctrl",
             "candidate admission requires sys-ctrl"
@@ -107,7 +107,7 @@ impl Coordinator {
             );
         }
         let record = Admission {
-            schema: "airlock.machine-admission.v1".into(),
+            schema: MachineAdmissionSchema::V1,
             release: ReleasePath::from_path(&r.path)?,
             caller: caller.into(),
             boot_id: state::boot_id()?,
@@ -115,16 +115,22 @@ impl Coordinator {
             guests,
             release_fingerprint: r.fingerprint().clone(),
         };
-        let token = state::digest(&serde_json::to_value(&record)?)?;
+        let token: CandidateAdmissionId =
+            state::digest(&serde_json::to_value(&record)?)?.parse()?;
         self.pin(&format!("admission-{token}"), &r.path)?;
         r.recheck()?;
         state::save(
             &self.state.join("admissions").join(format!("{token}.json")),
             &record,
         )?;
-        Ok(
-            json!({"schema":record.schema,"admission":token,"domains":record.guests.keys().collect::<Vec<_>>(),"release":record.release,"plan":plan,"activated":false}),
-        )
+        Ok(MachineAdmission {
+            schema: record.schema,
+            admission: token,
+            domains: record.guests.into_keys().collect(),
+            release: record.release,
+            plan,
+            activated: false,
+        })
     }
 
     /// Validate a prepared import then run storage negotiation while retaining the machine lock.
@@ -136,7 +142,7 @@ impl Coordinator {
         let (token, name) = argument
             .split_once('.')
             .context("candidate admission requires token and domain")?;
-        let _: LockHash = token.parse()?;
+        let token: CandidateAdmissionId = token.parse()?;
         let name: GuestName = name.parse()?;
         let _guard = MachineLock::acquire(
             &self.state,
@@ -148,8 +154,7 @@ impl Coordinator {
         state::trusted(&path)?;
         let record: Admission = state::read(&path)?;
         ensure!(
-            state::digest(&serde_json::to_value(&record)?)? == token
-                && record.schema == "airlock.machine-admission.v1"
+            state::digest(&serde_json::to_value(&record)?)? == token.as_str()
                 && record.caller == caller,
             "candidate admission identity mismatch"
         );

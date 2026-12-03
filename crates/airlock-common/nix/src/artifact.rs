@@ -560,13 +560,10 @@ impl Source {
     pub fn send(
         &self,
         qrexec: &str,
-        admission: Option<&str>,
+        admission: Option<&crate::identity::CandidateAdmissionId>,
         reuse_generation: bool,
     ) -> Result<AdmissionReceipt> {
         component(&self.domain)?;
-        if let Some(admission) = admission {
-            component(admission)?;
-        }
         let service = if let Some(id) = admission {
             format!("airlock.Pool.AdmitCandidate+{id}.{}", self.domain)
         } else {

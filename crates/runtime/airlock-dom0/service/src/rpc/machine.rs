@@ -4,10 +4,11 @@
 
 use super::*;
 use crate::{
-    model::{GuestTransport, StoreFile, StorePath},
+    model::{GuestTransport, StoreFile, StorePath, TransferredMachineAdmission},
     state,
 };
 use airlock_nix_core::{
+    admission::{TransferCounts, TransferTimings},
     identity::{BaselineFingerprint, GitRevision, LockHash, PreparedPlanId},
     runtime::protocol::{
         FirewallSettingsUpdate,
@@ -261,7 +262,7 @@ impl Receiver {
             lock.update_phase("Preparing machine candidate".into())?;
         }
         if action == MachineAction::Prepare {
-            let mut result = self.engine(
+            let admission = self.engine_json(
                 &self.engine,
                 &[
                     "admission-prepare",
@@ -269,15 +270,20 @@ impl Receiver {
                     "--caller",
                     "sys-ctrl",
                 ],
-                None,
+                None::<&Value>,
             )?;
-            ensure!(result.is_object(), "invalid preparation response");
-            result["paths_transferred"] = json!(missing.len());
-            result["nar_bytes"] = json!(imported.nar_bytes);
-            result["compressed_bytes"] = json!(imported.compressed_bytes);
-            result["timings"] = json!({"inventory_validation_seconds":inventory_seconds,
-                "transfer_decompress_import_seconds":import_seconds});
-            return Ok(result);
+            return Ok(serde_json::to_value(TransferredMachineAdmission {
+                admission,
+                counts: TransferCounts {
+                    paths_transferred: missing.len(),
+                    nar_bytes: imported.nar_bytes,
+                    compressed_bytes: imported.compressed_bytes,
+                },
+                timings: TransferTimings {
+                    inventory_validation_seconds: inventory_seconds,
+                    transfer_decompress_import_seconds: import_seconds,
+                },
+            })?);
         }
         let engine = if self.review_required {
             self.engine.clone()

@@ -385,7 +385,9 @@ fn run(args: Args) -> Result<Value> {
             before_expiry,
         } => c.trash_purge(&identity, &confirm, before_expiry)?,
         Action::GenerationMaintenance => c.generation_maintenance()?,
-        Action::AdmissionPrepare { release, caller } => c.admission_prepare(&release, &caller)?,
+        Action::AdmissionPrepare { release, caller } => {
+            serde_json::to_value(c.admission_prepare(&release, &caller)?)?
+        }
         Action::BuildPrepare => c.prepare_build_cache()?,
         Action::BuildReceive { token, caller } => match c.receive_build_cache(&token, &caller) {
             Ok(value) => {
