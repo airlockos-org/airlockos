@@ -106,6 +106,14 @@ hex_identity!(
 );
 
 hex_identity!(
+    /// SHA-256 checksum of an exact file payload.
+    FileHash,
+    64,
+    "file checksum",
+    "64 lowercase hexadecimal characters (SHA-256)"
+);
+
+hex_identity!(
     /// Full SHA-1 Git commit identity; use it instead of a movable branch name.
     GitRevision,
     40,

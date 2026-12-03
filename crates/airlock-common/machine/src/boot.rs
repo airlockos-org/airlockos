@@ -70,19 +70,29 @@ pub enum PreparedRuntime {
     },
 }
 
-/// Generation identity read from the per-VM descriptor on a legacy image.
-#[derive(Debug, Deserialize)]
+/// Header shared by prepared image descriptors and generation discovery.
+#[derive(Debug, Deserialize, Serialize)]
 pub struct PreparedIdentity {
     /// Recognized descriptor protocol.
-    #[serde(rename = "schema")]
-    _schema: PreparedSchema,
+    schema: PreparedSchema,
     /// Exact domain namespace within the closure pool.
     pub domain: String,
     /// Immutable generation to independently inspect on boot.
     pub generation: GenerationId,
 }
 
-#[derive(Debug, Deserialize)]
+impl PreparedIdentity {
+    /// Record the generation selected by the image preparation adapter.
+    pub fn new(domain: String, generation: GenerationId) -> Self {
+        Self {
+            schema: PreparedSchema::V1,
+            domain,
+            generation,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 enum PreparedSchema {
     /// Prepared descriptor written by the image storage adapter.
     #[serde(rename = "airlock.closure-store.prepared.v1")]

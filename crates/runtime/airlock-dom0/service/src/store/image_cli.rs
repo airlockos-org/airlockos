@@ -4,6 +4,7 @@
 use super::{fs::*, generations, prepared, root};
 use anyhow::{Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -174,7 +175,26 @@ enum Operation {
     },
 }
 
-fn request(path: &Path) -> Result<Value> {
+/// Exact request binding used when inspecting an already prepared generation.
+#[derive(Deserialize)]
+struct PreparedInspection {
+    /// File carrying the prepared boot coordinates.
+    descriptor: PathBuf,
+    /// Pool on the build machine from which to read the generation.
+    physical_pool: PathBuf,
+    /// Pool path expected after the image boots.
+    pool_root: PathBuf,
+    /// Guest whose runtime namespace is being inspected.
+    domain: airlock_nix_core::identity::GuestName,
+    /// Independently expected NixOS configuration.
+    system: crate::model::StorePath,
+    /// Independently expected root image source, including the empty builder form.
+    root_source: String,
+    /// Kernel expected for this generation.
+    kernel_name: String,
+}
+
+fn request<T: DeserializeOwned>(path: &Path) -> Result<T> {
     if path == Path::new("-") {
         Ok(serde_json::from_reader(std::io::stdin().lock())?)
     } else {
@@ -285,11 +305,15 @@ fn execute(command: Request) -> Result<Value> {
             evidence.assemble(&command[0], &command[1..])
         }
         Operation::VerifyPrepared { request: path } => {
-            let value = request(&path)?;
-            if !Path::new(&text(&value, "artifact")?)
-                .join("prepared.json")
-                .try_exists()?
-            {
+            #[derive(Deserialize)]
+            struct ArtifactLocation {
+                /// Directory where prepared storage evidence may be present.
+                artifact: PathBuf,
+            }
+
+            let value: Value = request(&path)?;
+            let location = ArtifactLocation::deserialize(&value)?;
+            if !location.artifact.join("prepared.json").try_exists()? {
                 return Ok(Value::Null);
             }
             let input: prepared::Verification = serde_json::from_value(value)?;
@@ -298,33 +322,28 @@ fn execute(command: Request) -> Result<Value> {
             )?)
         }
         Operation::InspectPrepared { request: path } => {
-            let request = request(&path)?;
-            let descriptor: Value = read(Path::new(&text(&request, "descriptor")?))?;
+            let request: PreparedInspection = request(&path)?;
+            let descriptor: prepared::PreparedBinding = read(&request.descriptor)?;
+            let namespace = super::runtime_namespace(request.domain.as_str());
             ensure!(
-                descriptor["schema"] == "airlock.closure-store.prepared.v1",
-                "unsupported prepared descriptor"
+                descriptor.identity.domain == namespace
+                    && descriptor.pool_root.as_os_str() == request.pool_root.as_os_str()
+                    && descriptor.system == request.system
+                    && descriptor.root_source == request.root_source
+                    && descriptor.kernel_name == request.kernel_name,
+                "prepared descriptor differs from inspection request"
             );
-            let namespace = super::runtime_namespace(&text(&request, "domain")?);
-            ensure!(
-                descriptor["domain"] == namespace,
-                "prepared domain mismatch"
-            );
-            for key in ["pool_root", "system", "root_source", "kernel_name"] {
-                ensure!(descriptor[key] == request[key], "prepared {key} mismatch");
-            }
-            let physical = PathBuf::from(text(&request, "physical_pool")?);
-            let logical = PathBuf::from(text(&request, "pool_root")?);
             let result = generations::load(
-                &physical,
-                &logical,
+                &request.physical_pool,
+                &request.pool_root,
                 &namespace,
-                number(&descriptor, "generation")?,
+                descriptor.identity.generation.get(),
             )?;
             ensure!(
-                descriptor["system"] == result.identity.system
-                    && descriptor["root_source"] == result.identity.root_source
-                    && descriptor["kernel_name"] == result.identity.kernel_name
-                    && descriptor["closure_hash"] == result.closure_hash,
+                descriptor.system.as_str() == result.identity.system
+                    && descriptor.root_source == result.identity.root_source
+                    && descriptor.kernel_name == result.identity.kernel_name
+                    && descriptor.closure_hash.as_str() == result.closure_hash,
                 "prepared identity differs from committed generation"
             );
             Ok(serde_json::to_value(result)?)

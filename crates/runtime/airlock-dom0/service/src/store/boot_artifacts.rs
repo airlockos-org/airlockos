@@ -3,7 +3,6 @@
 
 use super::{fs::*, presentation};
 use crate::model::{GenerationId, StorePath};
-use airlock_nix_core::identity::LockHash;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,15 +24,6 @@ pub(super) struct BootRecord {
     /// Retired systems are excluded from ordinary boot-file installation.
     #[serde(default)]
     pub(super) retired: Option<bool>,
-}
-
-/// Exact byte identity of one file on the EFI system partition.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Fingerprint {
-    /// File length checked alongside its digest.
-    pub(super) size: u64,
-    /// SHA-256 of the original file bytes.
-    pub(super) sha256: LockHash,
 }
 
 #[derive(Serialize, Deserialize)]

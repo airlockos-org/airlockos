@@ -146,43 +146,43 @@ pub(super) fn image(
             )?;
             continue;
         }
-        let descriptor: Value =
+        let descriptor: prepared::PreparedDescriptor =
             read(&Path::new(backend.nixos()?.store.source.as_str()).join("prepared.json"))
                 .with_context(|| format!("read prepared descriptor for {name}"))?;
+        let binding = &descriptor.binding;
         ensure!(
-            descriptor["schema"] == "airlock.closure-store.prepared.v1"
-                && descriptor["domain"] == runtime_namespace(name.as_str())
-                && descriptor["pool_root"].as_str() == logical.to_str(),
+            binding.identity.domain == runtime_namespace(name.as_str())
+                && binding.pool_root.as_os_str() == logical.as_os_str(),
             "prepared descriptor binding mismatch: {name}"
         );
-        let generation: GenerationId = number(&descriptor, "generation")?.to_string().parse()?;
+        let generation = binding.identity.generation;
         let loaded = generations::load(
             physical,
             logical,
             &runtime_namespace(name.as_str()),
-            generation.to_string().parse()?,
+            generation.get(),
         )?;
         ensure!(
-            descriptor["system"] == loaded.identity.system
-                && descriptor["root_source"] == loaded.identity.root_source
-                && descriptor["kernel_name"] == loaded.identity.kernel_name
-                && descriptor["closure_hash"] == loaded.closure_hash,
+            binding.system.as_str() == loaded.identity.system
+                && binding.root_source == loaded.identity.root_source
+                && binding.kernel_name == loaded.identity.kernel_name
+                && binding.closure_hash.as_str() == loaded.closure_hash,
             "prepared identity differs from committed generation: {name}"
         );
         let manifest = super::records::manifest_path(
             physical,
             &runtime_namespace(name.as_str()),
-            generation.to_string().parse()?,
+            generation.get(),
         )?;
         let key = manifest
             .strip_prefix(physical)?
             .to_str()
             .context("invalid manifest path")?;
         ensure!(
-            descriptor["files"].get(key).is_some(),
+            descriptor.files.contains_key(key),
             "prepared manifest checksum missing: {name}"
         );
-        prepared::verify_files(physical, &descriptor["files"], true)?;
+        prepared::verify_files(physical, &descriptor.files, true)?;
 
         let kernel = inputs
             .topology()

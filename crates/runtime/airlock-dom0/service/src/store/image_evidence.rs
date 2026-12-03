@@ -49,13 +49,13 @@ fn stamp(path: &Path) -> Result<Stamp> {
 }
 
 /// Record all seed entries, including root disks deliberately excluded from duplicate byte hashing.
-fn observations(seed: &Path, fingerprints: &Value) -> Result<BTreeMap<PathBuf, Stamp>> {
+fn observations(
+    seed: &Path,
+    fingerprints: &prepared::Fingerprints,
+) -> Result<BTreeMap<PathBuf, Stamp>> {
     let pool = seed.join("pool");
-    let paths = fingerprints
-        .as_object()
-        .context("missing image integrity inventory")?;
-    ensure!(!paths.is_empty(), "empty image integrity inventory");
-    for relative in paths.keys() {
+    ensure!(!fingerprints.is_empty(), "empty image integrity inventory");
+    for relative in fingerprints.keys() {
         let relative = Path::new(relative);
         ensure!(
             !relative.is_absolute() && !relative.components().any(|c| c == Component::ParentDir),
@@ -80,7 +80,7 @@ fn observations(seed: &Path, fingerprints: &Value) -> Result<BTreeMap<PathBuf, S
 fn identity(
     seed: &Path,
     selection: &SelectedBoot,
-    fingerprints: &Value,
+    fingerprints: &prepared::Fingerprints,
     hosts: &[ValidatedHost],
 ) -> Result<Identity> {
     let records = hosts
@@ -127,7 +127,7 @@ impl VerifiedImageSeed {
     pub fn verify(seed: &Path, selection: SelectedBoot) -> Result<Self> {
         let seed = fs::canonicalize(seed)?;
         let pool = seed.join("pool");
-        let fingerprints: Value = read(&seed.join("pool-fingerprints.json"))?;
+        let fingerprints: prepared::Fingerprints = read(&seed.join("pool-fingerprints.json"))?;
         let observed = observations(&seed, &fingerprints)?;
         let mut hosts = Vec::new();
         for path in children(&pool.join("host/boots"))? {
@@ -145,14 +145,12 @@ impl VerifiedImageSeed {
                 &pool.join(view.receipt().blob_map.strip_prefix(host::POOL)?),
             ] {
                 ensure!(
-                    fingerprints
-                        .get(
-                            record
-                                .strip_prefix(&pool)?
-                                .to_str()
-                                .context("non-UTF-8 host record")?
-                        )
-                        .is_some(),
+                    fingerprints.contains_key(
+                        record
+                            .strip_prefix(&pool)?
+                            .to_str()
+                            .context("non-UTF-8 host record")?
+                    ),
                     "host evidence is absent from the image integrity inventory: {path}",
                     path = record.display()
                 );
@@ -214,7 +212,7 @@ impl VerifiedImageSeed {
 
     /// Refuse evidence reuse after a seed file or binding changes.
     fn ensure_current(&self) -> Result<()> {
-        let fingerprints: Value = read(&self.seed.join("pool-fingerprints.json"))?;
+        let fingerprints: prepared::Fingerprints = read(&self.seed.join("pool-fingerprints.json"))?;
         let current_files = observations(&self.seed, &fingerprints)?;
         for (path, expected) in &self.observed {
             ensure!(

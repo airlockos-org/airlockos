@@ -1,7 +1,7 @@
 //! Reclaim duplicate EFI cache bytes only after authenticating every retained boot entry.
 //! The cache is copied to another filesystem before any source file is removed.
 
-use super::boot_artifacts::{Descriptor, Fingerprint};
+use super::boot_artifacts::Descriptor;
 use super::{boot_artifacts, fs::*};
 use crate::{lock::MachineLock, model::MachineOperation};
 use anyhow::{Context, Result, ensure};

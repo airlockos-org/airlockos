@@ -7,7 +7,10 @@ use super::{
     generations::{self, Admission},
     host, progress, records, runtime_namespace, segments,
 };
+use airlock_machine_core::boot::PreparedIdentity;
+use airlock_nix_core::{identity::ClosureHash, store_path::StorePath};
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -60,12 +63,44 @@ pub(super) fn seal(root: &Path) -> Result<()> {
     remove(&root.join("objects/current-segment"))
 }
 
-pub(super) fn verify_files(root: &Path, files: &Value, trust_payload: bool) -> Result<usize> {
+/// Exact inventories written by prepared image assembly and consumed by boot verification.
+pub(super) type Fingerprints = BTreeMap<String, Fingerprint>;
+
+/// Initial guest or builder generation selected by a prepared image.
+#[derive(Deserialize, Serialize)]
+pub(super) struct PreparedDescriptor {
+    /// Boot coordinates also read by generation discovery without inspecting fingerprints.
+    #[serde(flatten)]
+    pub(super) binding: PreparedBinding,
+    /// Relative file inventory that protects the generation and its required metadata.
+    pub(super) files: Fingerprints,
+}
+
+/// Boot coordinates that must match the committed generation.
+#[derive(Deserialize, Serialize)]
+pub(super) struct PreparedBinding {
+    /// Storage namespace, generation and descriptor protocol.
+    #[serde(flatten)]
+    pub(super) identity: PreparedIdentity,
+    /// Pool path expected after the image boots.
+    pub(super) pool_root: PathBuf,
+    /// Software root selected for this generation.
+    pub(super) system: StorePath,
+    /// Expected root image source, or an empty path for a builder namespace.
+    pub(super) root_source: String,
+    /// Kernel bound to the generation.
+    pub(super) kernel_name: String,
+    /// Exact closure identity expected from the selected generation.
+    pub(super) closure_hash: ClosureHash,
+}
+
+pub(super) fn verify_files(
+    root: &Path,
+    files: &Fingerprints,
+    trust_payload: bool,
+) -> Result<usize> {
     progress::phase("Verifying prepared file checksums", || {
         let root_canonical = fs::canonicalize(root)?;
-        let files = files
-            .as_object()
-            .context("missing prepared file fingerprints")?;
         let total = files.iter().try_fold(0u64, |total, (relative, expected)| {
             let path = Path::new(relative);
             if trust_payload
@@ -75,7 +110,7 @@ pub(super) fn verify_files(root: &Path, files: &Value, trust_payload: bool) -> R
                 return Ok(total);
             }
             total
-                .checked_add(number(expected, "size")?)
+                .checked_add(expected.size)
                 .context("verification byte total overflow")
         })?;
         progress::bytes(total);
@@ -99,7 +134,7 @@ pub(super) fn verify_files(root: &Path, files: &Value, trust_payload: bool) -> R
                 "prepared checksum symlink escapes pool"
             );
             ensure!(
-                fs::metadata(&path)?.len() == number(expected, "size")?,
+                fs::metadata(&path)?.len() == expected.size,
                 "prepared file missing or size mismatch: {relative}"
             );
             if !(trust_payload
@@ -107,7 +142,7 @@ pub(super) fn verify_files(root: &Path, files: &Value, trust_payload: bool) -> R
                 && relative_path.extension().is_some_and(|s| s == "blob"))
             {
                 ensure!(
-                    hash(&path)? == text(expected, "sha256")?,
+                    hash(&path)? == expected.sha256.as_str(),
                     "prepared integrity check failed: {relative}"
                 );
             }
@@ -118,9 +153,12 @@ pub(super) fn verify_files(root: &Path, files: &Value, trust_payload: bool) -> R
     })
 }
 
-fn fingerprint(root: &Path, relative: &str) -> Result<Value> {
+fn fingerprint(root: &Path, relative: &str) -> Result<Fingerprint> {
     let path = root.join(relative);
-    Ok(json!({"size":fs::metadata(&path)?.len(),"sha256":hash(&path)?}))
+    Ok(Fingerprint {
+        size: fs::metadata(&path)?.len(),
+        sha256: hash(&path)?.try_into()?,
+    })
 }
 
 pub(super) fn prepare_pool(
@@ -288,26 +326,29 @@ pub(super) fn prepare_pool(
                 files.insert(format!("objects/metadata/{name}.json"));
             }
         }
-        let mut selected = json!({});
+        let mut selected = Fingerprints::new();
         for relative in files {
             if !fingerprints.contains_key(&relative) {
                 fingerprints.insert(relative.clone(), fingerprint(root, &relative)?);
             }
-            selected[&relative] = fingerprints[&relative].clone();
+            selected.insert(relative.clone(), fingerprints[&relative].clone());
         }
         write(
             &target.join("prepared.json"),
-            &json!({
-                "schema": "airlock.closure-store.prepared.v1",
-                "pool_root": runtime,
-                "domain": manifest["domain"],
-                "generation": manifest["generation"],
-                "system": manifest["system"],
-                "root_source": manifest["root"]["source"],
-                "kernel_name": manifest["kernel"]["name"],
-                "closure_hash": store["closure_hash"],
-                "files": selected,
-            }),
+            &PreparedDescriptor {
+                binding: PreparedBinding {
+                    identity: PreparedIdentity::new(
+                        text(&manifest, "domain")?,
+                        number(&manifest, "generation")?.try_into()?,
+                    ),
+                    pool_root: runtime.to_owned(),
+                    system: text(&manifest, "system")?.try_into()?,
+                    root_source: text(&manifest["root"], "source")?,
+                    kernel_name: text(&manifest["kernel"], "name")?,
+                    closure_hash: text(store, "closure_hash")?.try_into()?,
+                },
+                files: selected,
+            },
             0o644,
         )?;
     }
@@ -317,7 +358,7 @@ pub(super) fn prepare_pool(
 /// Authenticate each file once across descriptors of the same immutable pool, within this call only.
 pub(super) fn verify_outputs(root: &Path, descriptors: &Path) -> Result<Value> {
     let mut manifests = Vec::new();
-    let mut files = serde_json::Map::new();
+    let mut files = Fingerprints::new();
     for directory in children(descriptors)? {
         if !fs::symlink_metadata(&directory)?.is_dir() {
             continue;
@@ -326,34 +367,25 @@ pub(super) fn verify_outputs(root: &Path, descriptors: &Path) -> Result<Value> {
         if !path.try_exists()? {
             continue;
         }
-        let descriptor: Value = read(&path)?;
-        ensure!(
-            descriptor["schema"] == "airlock.closure-store.prepared.v1",
-            "unsupported prepared descriptor"
-        );
-        let domain = text(&descriptor, "domain")?;
-        let generation = number(&descriptor, "generation")?;
-        let manifest = records::manifest_path(root, &domain, generation)?;
+        let descriptor: PreparedDescriptor = read(&path)?;
+        let identity = &descriptor.binding.identity;
+        let manifest = records::manifest_path(root, &identity.domain, identity.generation.get())?;
         let relative = manifest
             .strip_prefix(root)?
             .to_str()
             .context("invalid manifest relative path")?;
         ensure!(
-            descriptor["files"].get(relative).is_some(),
+            descriptor.files.contains_key(relative),
             "prepared manifest checksum missing"
         );
-        for (relative, expected) in descriptor["files"]
-            .as_object()
-            .context("invalid fingerprints")?
-        {
-            if let Some(previous) = files.get(relative) {
+        for (relative, expected) in descriptor.files {
+            if let Some(previous) = files.get(&relative) {
                 ensure!(
-                    number(previous, "size")? == number(expected, "size")?
-                        && text(previous, "sha256")? == text(expected, "sha256")?,
+                    *previous == expected,
                     "conflicting prepared fingerprints: {relative}"
                 );
             } else {
-                files.insert(relative.clone(), expected.clone());
+                files.insert(relative, expected);
             }
         }
         manifests.push(manifest);
@@ -361,7 +393,7 @@ pub(super) fn verify_outputs(root: &Path, descriptors: &Path) -> Result<Value> {
     ensure!(!manifests.is_empty(), "prepared store has no descriptors");
 
     // Check agreement before reading shared bytes; retain every variant's root-artifact validation.
-    let files = verify_files(root, &Value::Object(files), false)?;
+    let files = verify_files(root, &files, false)?;
     for manifest in &manifests {
         records::root_image(root, &read(manifest)?)?;
     }
@@ -435,28 +467,22 @@ pub(super) fn verify_prepared(
     }
     let root = &request.pool_root;
     let pool = root.to_str().context("non-UTF-8 prepared pool path")?;
-    let descriptor: Value = read(&path)?;
-    ensure!(
-        descriptor["schema"] == "airlock.closure-store.prepared.v1",
-        "unsupported prepared descriptor"
-    );
+    let descriptor: PreparedDescriptor = read(&path)?;
     let namespace = runtime_namespace(request.domain.as_str());
-    let generation = number(&descriptor, "generation")?;
+    let generation = descriptor.binding.identity.generation.get();
     let paths = store_paths(artifact, &request.system)?;
     let closure = closure_hash(&paths, &request.system, &request.root, &request.kernel);
     let manifest_path = records::manifest_path(root, &namespace, generation)?;
     ensure!(
-        descriptor["files"]
-            .get(
-                manifest_path
-                    .strip_prefix(root)?
-                    .to_str()
-                    .context("invalid manifest path")?
-            )
-            .is_some(),
+        descriptor.files.contains_key(
+            manifest_path
+                .strip_prefix(root)?
+                .to_str()
+                .context("invalid manifest path")?
+        ),
         "prepared manifest checksum missing"
     );
-    verify_files(root, &descriptor["files"], true)?;
+    verify_files(root, &descriptor.files, true)?;
     let manifest = records::generation(root, &namespace, generation)?;
     records::root_image(root, &manifest)?;
     let store = &manifest["store"];
@@ -481,14 +507,19 @@ pub(super) fn verify_prepared(
         },
         number: request.generation.map(|g| g.get()),
     };
+    let binding = descriptor.binding;
     let described = Descriptor {
         boot: Boot {
-            pool: text(&descriptor, "pool_root")?,
-            namespace: text(&descriptor, "domain")?,
-            system: text(&descriptor, "system")?,
-            root: text(&descriptor, "root_source")?,
-            kernel: text(&descriptor, "kernel_name")?,
-            closure: text(&descriptor, "closure_hash")?,
+            pool: binding
+                .pool_root
+                .to_str()
+                .context("non-UTF-8 descriptor pool path")?
+                .into(),
+            namespace: binding.identity.domain,
+            system: binding.system.to_string(),
+            root: binding.root_source,
+            kernel: binding.kernel_name,
+            closure: binding.closure_hash.to_string(),
         },
         number: generation,
     };
@@ -640,7 +671,7 @@ pub(super) fn prepare_host(
                 .context("checksum byte total overflow")
         })?;
         progress::bytes(total);
-        let mut fingerprints = json!({});
+        let mut fingerprints = Fingerprints::new();
 
         for path in paths {
             let relative = path
@@ -648,7 +679,7 @@ pub(super) fn prepare_host(
                 .to_str()
                 .context("invalid seed file path")?;
             progress::detail(relative);
-            fingerprints[relative] = fingerprint(&root, relative)?;
+            fingerprints.insert(relative.into(), fingerprint(&root, relative)?);
         }
 
         Ok(fingerprints)

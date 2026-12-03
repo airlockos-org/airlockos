@@ -1,8 +1,9 @@
 //! Durable pool files and canonical object identities shared by store operations.
 //! Publication uses rename followed by directory fsync so a committed name survives power loss.
 
+use airlock_nix_core::identity::FileHash;
 use anyhow::{Context, Result, ensure};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,6 +19,16 @@ pub(super) const GENERATION_SCHEMA: &str = "airlock.closure-store.generation.v1"
 pub(super) const ALIGNMENT: u64 = 4096;
 
 pub(super) const SEGMENT_TARGET: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Exact bytes of one checked file in a prepared pool or retained EFI descriptor.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Fingerprint {
+    /// File length checked separately from its digest.
+    pub(super) size: u64,
+    /// SHA-256 of the original file bytes.
+    pub(super) sha256: FileHash,
+}
 
 pub(super) fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_reader(BufReader::new(

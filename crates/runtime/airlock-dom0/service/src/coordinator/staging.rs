@@ -14,27 +14,7 @@ use airlock_deployment_core::{
         },
     },
 };
-use airlock_nix_core::identity::StoreNamespace;
-use serde::Deserialize;
-
-/// Immutable prepared descriptors suggest a generation; committed storage independently authenticates it.
-#[derive(Deserialize)]
-struct PreparedHint {
-    /// Known prepared descriptor protocol, not an admission/installation result.
-    schema: PreparedSchema,
-    /// Guest runtime namespace in which the positive generation must exist.
-    domain: StoreNamespace,
-    /// Candidate generation; no authority is gained by decoding it.
-    generation: GenerationId,
-}
-
-/// Closed prepared protocol used only to discover the already committed generation.
-#[derive(Deserialize)]
-enum PreparedSchema {
-    /// Descriptor generated during image preparation.
-    #[serde(rename = "airlock.closure-store.prepared.v1")]
-    V1,
-}
+use airlock_machine_core::boot::PreparedIdentity;
 
 impl Coordinator {
     /// Resolve and authenticate complete selections before publishing the authoritative intent.
@@ -101,8 +81,7 @@ impl Coordinator {
                         let prepared = Path::new(&native.artifact).join("prepared.json");
                         if prepared.try_exists()? {
                             // Prepared descriptors are immutable configuration and may use store symlinks.
-                            let hint: PreparedHint = state::configuration(&prepared)?;
-                            let PreparedSchema::V1 = hint.schema;
+                            let hint: PreparedIdentity = state::configuration(&prepared)?;
                             ensure!(
                                 hint.domain.as_str()
                                     == crate::store::runtime_namespace(name.as_str()),
