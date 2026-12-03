@@ -15,7 +15,7 @@ fn call(py: Python<'_>, request: Value) -> PyResult<Value> {
 }
 
 /// Observe inherited feature and assignment values without changing upstream objects.
-fn snapshot(vm: &Bound<'_, PyAny>) -> PyResult<Value> {
+fn snapshot(vm: &Bound<'_, PyAny>) -> PyResult<gpu::FirmwareVm> {
     gpu::vm(vm).map_err(|error| crate::exception(vm.py(), "QubesException", error))
 }
 

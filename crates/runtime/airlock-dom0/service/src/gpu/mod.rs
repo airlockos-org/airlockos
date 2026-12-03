@@ -11,79 +11,17 @@ mod xml;
 
 mod preflight;
 
+use airlock_machine_core::gpu::{Inventory, PciAddress as Bdf};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fmt, fs,
+    fs,
     io::Read,
     path::{Path, PathBuf},
-    str::FromStr,
 };
-
-/// Segment-zero PCI address; parsing excludes traversal and unsupported device numbers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-struct Bdf {
-    // PCI bus within segment zero.
-    bus: u8,
-    // Device number within a bus, at most 31.
-    device: u8,
-    // Function number within a device, at most seven.
-    function: u8,
-}
-
-impl FromStr for Bdf {
-    type Err = anyhow::Error;
-
-    fn from_str(text: &str) -> Result<Self> {
-        let b = text.as_bytes();
-        ensure!(
-            b.len() == 12 && &b[..5] == b"0000:" && b[7] == b':' && b[10] == b'.',
-            "BDF must be a segment-zero address such as 0000:04:00.0"
-        );
-        ensure!(
-            [5, 6, 8, 9, 11].iter().all(|i| b[*i].is_ascii_hexdigit()),
-            "invalid PCI address"
-        );
-        let value = Self {
-            bus: u8::from_str_radix(&text[5..7], 16)?,
-            device: u8::from_str_radix(&text[8..10], 16)?,
-            function: u8::from_str_radix(&text[11..12], 16)?,
-        };
-        ensure!(
-            value.device <= 31 && value.function <= 7,
-            "PCI device/function outside supported bounds"
-        );
-        Ok(value)
-    }
-}
-
-impl TryFrom<String> for Bdf {
-    type Error = anyhow::Error;
-
-    fn try_from(value: String) -> Result<Self> {
-        value.parse()
-    }
-}
-
-impl From<Bdf> for String {
-    fn from(value: Bdf) -> Self {
-        value.to_string()
-    }
-}
-
-impl fmt::Display for Bdf {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "0000:{:02x}:{:02x}.{:x}",
-            self.bus, self.device, self.function
-        )
-    }
-}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -217,7 +155,7 @@ enum Hook {
         // Topology containing the sole required sys-gui GPU assignment.
         topology: Value,
         // Read-only Qubes inventory from the adapter.
-        inventory: assignment::Inventory,
+        inventory: Inventory,
         // Required persistence differs before and after initial setup.
         phase: Phase,
     },
@@ -329,7 +267,6 @@ pub(crate) fn execute(request: Request) -> Result<()> {
                     .filter(|_| selection.enable)
                     .unwrap_or("");
                 let inventory = airlock_qubes::gpu::inventory(port)?;
-                let inventory = serde_json::from_value(inventory)?;
                 assignment::check(&selection, &topology, &inventory, phase)
             })();
             if let Err(error) = &result {

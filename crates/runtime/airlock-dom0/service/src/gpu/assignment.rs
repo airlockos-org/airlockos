@@ -2,58 +2,11 @@
 //! A successful check never attaches devices or overrides Xen's isolation decisions.
 
 use super::{Bdf, Phase, attribute, driver, hex, pci_root};
-use airlock_nix_core::identity::GuestName;
+pub(super) use airlock_machine_core::gpu::FirmwareVm as Vm;
+use airlock_machine_core::gpu::Inventory;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Vm {
-    /// Non-administrative VM receiving the prepared firmware.
-    pub name: GuestName,
-    /// Qubes UUID binding the artifact to one VM rather than a reusable name.
-    pub uuid: String,
-    /// Firmware delivery supports HVM only.
-    pub virt_mode: String,
-    /// Effective inherited features, read through Qubes' template-aware API.
-    pub features: Features,
-    /// Complete persistent PCI assignments, including optional assignments.
-    pub assignments: Vec<Assignment>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Features {
-    /// Virtual display emulation must be disabled for this firmware path.
-    pub video_model: String,
-    /// UEFI is outside the supported SeaBIOS path.
-    pub uefi: bool,
-    /// The supported firmware transport requires a Linux stub domain.
-    pub linux_stubdom: bool,
-    /// Custom device arguments could invalidate the checked PCI address.
-    pub qemu_extra_args: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Assignment {
-    /// Optional PCI devices cannot establish a stable firmware identity.
-    pub required: bool,
-    /// Only devices provided by administrative domain zero are supported.
-    pub backend_qid: u32,
-    /// Qubes-resolved devices; wildcard or unavailable assignments must fail closed.
-    pub devices: Vec<PciDevice>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct PciDevice {
-    /// Address supplied by Qubes rather than reconstructed from a topology port.
-    pub host_bdf: Bdf,
-    /// Upstream port identity retained for a fresh-assignment comparison at render time.
-    pub port_id: String,
-}
 
 #[derive(Serialize)]
 pub(super) struct Selected {
@@ -151,43 +104,6 @@ pub(super) struct Selection {
 
 fn enabled() -> bool {
     true
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Inventory {
-    /// Qubes-resolved host address for the requested topology port, when enabled.
-    resolved: Option<Bdf>,
-    /// Every domain's assigned and attached PCI devices, including dom0.
-    domains: Vec<Domain>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Domain {
-    // Qubes domain name; dom0 is valid here because the inventory includes it.
-    name: String,
-    // Upstream activity predicate, including paused or starting VMs.
-    running: bool,
-    // Persistent assignment records, without mutation or automatic replacement.
-    assignments: Vec<Item>,
-    // Live attachments that may conflict with the declared exclusive owner.
-    attached: Vec<Item>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Item {
-    // Backend domain that supplies this PCI port.
-    backend: String,
-    // Qubes port identity, possibly a wildcard assignment.
-    port: String,
-    // Upstream assignment mode; absent for attachment-only records.
-    mode: Option<String>,
-    // Wildcard matching is required for the declared persistent port assignment.
-    device_id: Option<String>,
-    // Any custom option is a conflict, not something to silently erase.
-    options: Value,
 }
 
 pub(super) fn check(

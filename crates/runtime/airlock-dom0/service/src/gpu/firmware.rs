@@ -109,12 +109,7 @@ impl Prepared {
             self.firmware.schema == 1
                 && !self.firmware.rom_modified
                 && self.firmware.guest_vfct_checksum_valid
-                && self.firmware.guest_bdf
-                    == Bdf {
-                        bus: 0,
-                        device: slot,
-                        function: 0
-                    },
+                && self.firmware.guest_bdf == Bdf::new(0, slot, 0)?,
             "invalid prepared VFCT metadata"
         );
         let output = path("AIRLOCK_GPU_OUTPUT", "/run/airlock-amd-vbios");
@@ -268,6 +263,7 @@ fn prepare(
 
     let mut selected = None;
     let mut count = 0;
+    let (host_bus, host_device, host_function) = host.components();
     while offset < data.len() {
         let header = data
             .get(offset..offset + 28)
@@ -280,9 +276,9 @@ fn prepare(
             count += 1;
             if [dword(header, 0)?, dword(header, 4)?, dword(header, 8)?]
                 == [
-                    u32::from(host.bus),
-                    u32::from(host.device),
-                    u32::from(host.function),
+                    u32::from(host_bus),
+                    u32::from(host_device),
+                    u32::from(host_function),
                 ]
                 && word(header, 12)? == vendor
                 && word(header, 14)? == device
@@ -313,7 +309,8 @@ fn prepare(
     table[28..32].copy_from_slice(b"ALCK");
     table[32..36].copy_from_slice(&1u32.to_le_bytes());
     table[52..56].copy_from_slice(&76u32.to_le_bytes());
-    for (at, value) in [(0, guest.bus), (4, guest.device), (8, guest.function)] {
+    let (guest_bus, guest_device, guest_function) = guest.components();
+    for (at, value) in [(0, guest_bus), (4, guest_device), (8, guest_function)] {
         header[at..at + 4].copy_from_slice(&u32::from(value).to_le_bytes());
     }
     table.extend(header);
@@ -380,11 +377,7 @@ pub(super) fn prepare_start(vm: &assignment::Vm, slot: u8) -> Result<Prepared> {
     let (table, _, firmware) = prepare(
         &data,
         gpu.host_bdf,
-        Bdf {
-            bus: 0,
-            device: slot,
-            function: 0,
-        },
+        Bdf::new(0, slot, 0)?,
         gpu.vendor,
         gpu.device,
         &digest(&data),

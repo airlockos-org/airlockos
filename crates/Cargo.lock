@@ -326,6 +326,7 @@ name = "airlock-qubes"
 version = "0.1.0"
 dependencies = [
  "airlock-deployment-core",
+ "airlock-machine-core",
  "anyhow",
  "pyo3",
  "serde_json",

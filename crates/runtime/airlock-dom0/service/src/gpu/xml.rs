@@ -165,15 +165,10 @@ pub(super) fn inject(xml: &str, report: &Prepared) -> Result<String> {
         hostdev.attributes.get("type").map(String::as_str) == Some("pci"),
         "AMD VFCT XML must contain exactly one PCI host device"
     );
-    let bdf = report.firmware.host_bdf;
+    let (bus, device, function) = report.firmware.host_bdf.components();
     ensure!(
         address(one(&values, "/domain/devices/hostdev/source/address")?)?
-            == [
-                0,
-                u32::from(bdf.bus),
-                u32::from(bdf.device),
-                u32::from(bdf.function)
-            ],
+            == [0, u32::from(bus), u32::from(device), u32::from(function)],
         "AMD VFCT XML does not match the prepared GPU"
     );
     ensure!(

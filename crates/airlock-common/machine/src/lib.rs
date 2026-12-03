@@ -20,5 +20,7 @@ pub mod services;
 
 pub mod host_store;
 
+pub mod gpu;
+
 /// Read-only input transport evidence shared by the host and GUI guest.
 pub mod input;
