@@ -11,7 +11,11 @@
 
 use super::{Result, cache, inventory, mirror, output};
 use crate::model::{GuestBackend, HermitApplication, MachineSnapshot};
-use airlock_nix_core::{identity::GuestName, store_path::StorePath};
+use airlock_nix_core::{
+    flake_lock::{FlakeLock, LockInput},
+    identity::GuestName,
+    store_path::StorePath,
+};
 use rusix::{Config, interop::raw::NixValue, nix_record, nix_text};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -139,34 +143,58 @@ pub(crate) fn export(machine: &MachineSnapshot, directory: &Path, profile: &str)
 
 /// Render literal fetcher attributes from Nix's JSON lock schema, using serde and Rusix.
 /// Nested declarations are deliberately unsupported here and use the broad source boundary.
-fn declaration(value: &Value) -> Result<NixValue> {
-    let fields = value
-        .as_object()
-        .ok_or("missing original flake input declaration")?;
+fn declaration(fields: BTreeMap<String, Value>) -> Result<NixValue> {
     let mut result = Vec::new();
     for (key, value) in fields {
         let literal = match value {
             Value::String(value) => NixValue::from(value.clone()),
-            Value::Bool(value) => NixValue::from(*value),
+            Value::Bool(value) => NixValue::from(value),
             Value::Number(value) => {
                 NixValue::from(value.as_i64().ok_or("unsupported input integer")?)
             }
             _ => return Err("component input requires a broader lock context".into()),
         };
-        result.push((key.clone(), literal));
+        result.push((key, literal));
     }
     Ok(NixValue::record(result))
 }
 
+const NATIVE_INPUTS: [&str; 3] = ["nixpkgs", "nixpkgs-libvirt_10_5", "hermit-xen"];
+
+#[derive(Deserialize)]
+struct ProjectionNode {
+    // Nix's dependency edges keyed by input name.
+    #[serde(default)]
+    inputs: BTreeMap<String, LockInput>,
+    // Literal fetcher settings used to regenerate a native flake input declaration.
+    original: Option<BTreeMap<String, Value>>,
+}
+
 /// Describe only native compilation; no synthetic release revision or boot descriptor is created.
-fn native_flake(lock: &Value, application: &str) -> Result<String> {
-    let root = lock["root"].as_str().ok_or("dependency lock lacks root")?;
+fn native_flake(
+    lock: &FlakeLock<Value>,
+    application: &str,
+) -> Result<(String, BTreeMap<String, String>)> {
+    let root = ProjectionNode::deserialize(
+        lock.nodes
+            .get(&lock.root)
+            .ok_or("dependency lock lacks root")?,
+    )?;
     let mut inputs = Vec::new();
-    for name in ["nixpkgs", "nixpkgs-libvirt_10_5", "hermit-xen"] {
-        let node = lock["nodes"][root]["inputs"][name]
-            .as_str()
-            .ok_or("native inputs require a broader follows context")?;
-        inputs.push((name, declaration(&lock["nodes"][node]["original"])?));
+    let mut bindings = BTreeMap::new();
+    for name in NATIVE_INPUTS {
+        let Some(LockInput::Direct(id)) = root.inputs.get(name) else {
+            return Err("native inputs require a broader follows context".into());
+        };
+        let node = ProjectionNode::deserialize(lock.nodes.get(id).ok_or("missing lock node")?)?;
+        inputs.push((
+            name,
+            declaration(
+                node.original
+                    .ok_or("missing original flake input declaration")?,
+            )?,
+        ));
+        bindings.insert(name.into(), id.clone());
     }
     let outputs = NixValue::function_attrs(
         ["self", "nixpkgs", "nixpkgs-libvirt_10_5", "hermit-xen"],
@@ -192,13 +220,14 @@ fn native_flake(lock: &Value, application: &str) -> Result<String> {
             )
         },
     );
-    Ok(crate::compile(
+    let source = crate::compile(
         Config::new()
             .set_dynamic("inputs", NixValue::record(inputs))
             .set_dynamic("outputs", outputs),
     )
     .map_err(|error| error.render(Path::new(".")))?
-    .source)
+    .source;
+    Ok((source, bindings))
 }
 
 /// Copy the explicitly bounded native source projection from the verified private capture.
@@ -300,7 +329,7 @@ pub fn prepare(
         return Err("machine exceeds the component evaluation budget".into());
     }
     let lock_path = captured_path(&machine, Path::new("flake.lock"))?;
-    let lock: Value = serde_json::from_slice(&fs::read(&lock_path)?)?;
+    let lock_bytes = fs::read(&lock_path)?;
     let invocation = nix();
     let program = Path::new(invocation.get_program());
     if !program.is_absolute() {
@@ -326,7 +355,9 @@ pub fn prepare(
             let native = capture.path().join(format!("native-{name}"));
             let attempt = || -> Result<()> {
                 native_source(&machine, &native, &spec.members)?;
-                fs::write(native.join("flake.nix"), native_flake(&lock, application)?)?;
+                let lock: FlakeLock<Value> = serde_json::from_slice(&lock_bytes)?;
+                let (flake, bindings) = native_flake(&lock, application)?;
+                fs::write(native.join("flake.nix"), flake)?;
                 // Nix retains matching locked entries and prunes unused inputs itself.
                 output(
                     nix()
@@ -336,39 +367,26 @@ pub fn prepare(
                         .arg(native.join("flake.lock"))
                         .arg(format!("path:{path}", path = native.display())),
                 )?;
-                let projected: Value =
+                let projected: FlakeLock<Value> =
                     serde_json::from_slice(&fs::read(native.join("flake.lock"))?)?;
-                let original = lock["nodes"]
-                    .as_object()
-                    .ok_or("dependency lock lacks nodes")?;
-                let root = lock["root"].as_str().ok_or("dependency lock lacks root")?;
-                let observed_root = projected["root"]
-                    .as_str()
-                    .ok_or("projected lock lacks root")?;
-                let expected_inputs: serde_json::Map<String, Value> =
-                    ["nixpkgs", "nixpkgs-libvirt_10_5", "hermit-xen"]
-                        .into_iter()
-                        .map(|name| (name.into(), lock["nodes"][root]["inputs"][name].clone()))
-                        .collect();
-                let mut expected_root_node = lock["nodes"][root].clone();
-                expected_root_node["inputs"] = Value::Object(expected_inputs);
+                let root = lock.root.as_str();
+                let observed_root = projected.root.as_str();
+                let mut expected_root_node = lock.nodes[root].clone();
+                expected_root_node["inputs"] = serde_json::to_value(bindings)?;
                 // Compare complete retained nodes, including their dependency edges and
                 // follows paths. A mere set of allowed source hashes would miss rewiring.
-                let observed = projected["nodes"]
-                    .as_object()
-                    .ok_or("projected lock lacks nodes")?;
+                let observed = &projected.nodes;
                 let observed_root_node = observed
                     .get(observed_root)
                     .ok_or("projected root node missing")?;
-                let encode =
-                    |nodes: &serde_json::Map<String, Value>, root: &str| -> Result<Vec<String>> {
-                        nodes
-                            .iter()
-                            .filter(|(name, _)| name.as_str() != root)
-                            .map(|entry| Ok(serde_json::to_string(&entry)?))
-                            .collect()
-                    };
-                let expected_nodes = encode(original, root)?;
+                let encode = |nodes: &BTreeMap<String, Value>, root: &str| -> Result<Vec<String>> {
+                    nodes
+                        .iter()
+                        .filter(|(name, _)| name.as_str() != root)
+                        .map(|entry| Ok(serde_json::to_string(&entry)?))
+                        .collect()
+                };
+                let expected_nodes = encode(&lock.nodes, root)?;
                 let observed_nodes = encode(observed, observed_root)?;
                 if !airlock_machine_planning::lock_projection::matches(
                     &serde_json::to_string(&(root, expected_root_node))?,

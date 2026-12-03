@@ -12,11 +12,11 @@ use std::collections::BTreeMap;
 
 /// Nix's dependency graph, with direct references and follows paths kept distinct.
 #[derive(Deserialize)]
-pub struct FlakeLock {
+pub struct FlakeLock<Node = LockNode> {
     /// Name of the node representing the flake whose lock file was read.
     pub root: String,
     /// Node definitions keyed by internal lock-file identifiers.
-    pub nodes: BTreeMap<String, LockNode>,
+    pub nodes: BTreeMap<String, Node>,
 }
 
 impl FlakeLock {
