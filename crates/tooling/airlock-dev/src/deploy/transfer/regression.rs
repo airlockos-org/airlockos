@@ -43,7 +43,7 @@ fn control_frames_and_receipts() -> Result<()> {
 
     let value =
         json!({"schema": "admission", "timings": {"details": "payload-'`$()".repeat(1000)}});
-    let remote = install_receipt(&mut session, &value)?;
+    let remote = upload_document(&mut session, &value)?;
     let root = PathBuf::from(std::env::var_os("AIRLOCK_TEST_WORKSTATION").context("fixture root")?);
     let destination = root
         .join("receipts")

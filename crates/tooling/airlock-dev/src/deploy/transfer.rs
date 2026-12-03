@@ -159,7 +159,13 @@ fn space(report: &str) -> Result<u64> {
         .context("filesystem space overflow")
 }
 
-pub(super) fn receipt(target: &str, path: &str) -> Result<Value> {
+/// Original admission document whose shape was checked before transport.
+pub(super) struct ReceiptDocument(
+    /// Preserved optional fields and extensions from the sender.
+    Value,
+);
+
+pub(super) fn receipt(target: &str, path: &str) -> Result<ReceiptDocument> {
     ensure!(
         path.starts_with('/') && !path.contains(['\n', '\r', '\0']),
         "receipt must be an absolute path"
@@ -171,10 +177,14 @@ pub(super) fn receipt(target: &str, path: &str) -> Result<Value> {
     // for transport so optional and extension fields reach dom0 as sent.
     let _: AdmissionReceipt = serde::Deserialize::deserialize(&value)
         .context("invalid usr-assistant admission receipt")?;
-    Ok(value)
+    Ok(ReceiptDocument(value))
 }
 
-pub(super) fn install_receipt(session: &mut Session, value: &Value) -> Result<String> {
+pub(super) fn install_receipt(session: &mut Session, receipt: &ReceiptDocument) -> Result<String> {
+    upload_document(session, &receipt.0)
+}
+
+fn upload_document(session: &mut Session, value: &Value) -> Result<String> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
     ensure!(
