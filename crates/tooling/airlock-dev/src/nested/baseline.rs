@@ -295,8 +295,8 @@ struct HostGeneration {
 
 #[derive(serde::Deserialize)]
 struct BootStatus {
-    // Configuration-wide pending reboot evidence.
-    pending_reboot: Reboot,
+    // Configuration-wide pending reboot evidence when supplied by the stage.
+    pending_reboot: Option<Reboot>,
     // Selected and running generation evidence.
     host_generation: HostGeneration,
 }
@@ -366,7 +366,7 @@ pub(super) fn boot_flow(context: &Context) -> Result<()> {
                 && apply.status == BaselineStatus::Passed
                 && apply.host_system_switch_action == "boot"
                 && apply.reboot_required
-                && status.pending_reboot.required
+                && status.pending_reboot.is_some_and(|reboot| reboot.required)
                 && !host.active
                 && host.staged_source.as_deref() == Some(expected.as_str())
                 && host.pending_reboot.required,

@@ -44,7 +44,8 @@ impl Boot {
             fs::write(esp.join(name), bytes)?;
             fingerprints.insert(name.clone(), json!({"size": bytes.len(), "sha256": format!("{hash:x}", hash = Sha256::digest(bytes))}));
         }
-        let record = json!({"schema": "airlock.host-boot-artifacts.v1", "entries": [{"entry": "airlock-xen.conf", "files": fingerprints}]});
+        let record = json!({"schema": "airlock.host-boot-artifacts.v1",
+            "system": format!("/nix/store/{hash}-system", hash = "a".repeat(32)), "generation":1, "entries": [{"entry": "airlock-xen.conf", "files": fingerprints}]});
         fs::write(
             temporary.path().join("descriptors/system.json"),
             serde_json::to_vec(&record)?,

@@ -657,7 +657,7 @@ fn configuration_boot_verification_requires_the_running_generation() -> Result<(
         }
         config.write(
             "state/last-apply.json",
-            &json!({"host_system_source":selected}),
+            &json!({"schema":"airlock.system-apply.v1","status":"passed","host_system_source":selected}),
         )?;
         config.write("state/current-plan.json",&json!({"reboot_required":true,"reboot_actions":[{"type":"dom0-nixos-system","switch_action":"boot","reason":"test host generation"}]}))?;
         let output = common::run(

@@ -26,11 +26,17 @@ fn boot_health_requires_the_workers_active_store_and_both_mounts() -> Result<()>
         let runtime = peers.path("runtime");
         fs::create_dir(&runtime)?;
         if state != "missing-receipt" {
+            let role = if state == "wrong-role" {
+                "usr-assistant"
+            } else {
+                "sys-ctrl"
+            };
             fs::write(
                 runtime.join("ready.json"),
                 serde_json::to_vec(&json!({"uri":"local-overlay://?root=fixture", "identity":{
-                    "schema":"airlock.sys-ctrl-build-store.v1", "domain":if state == "wrong-role" {"usr-assistant-build-store"} else {"sys-ctrl-build-store"}
-                }}))?,
+                    "schema":format!("airlock.{role}-build-store.v1"), "domain":format!("{role}-build-store"),
+                    "generation":1, "closure_hash":"a".repeat(64), "registration_sha256":"b".repeat(64)
+                }, "mounts":[] }))?,
             )?;
         }
         peers.rules("systemctl", json!([{"args":["is-active","--quiet","airlock-sys-ctrl-build-store.service"], "exit":if state == "inactive" {1} else {0}}]))?;
