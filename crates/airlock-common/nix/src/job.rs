@@ -211,6 +211,13 @@ struct JobWire {
     /// Timestamp of the worker's most recent durable update, when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     updated_at: Option<serde_json::Number>,
+    /// Outcome encoded for the durable record, including an explicitly null outcome.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    result: Option<serde_json::Value>,
     // Diagnostics remain observations and grant no authority to resume a job.
     #[serde(flatten)]
     details: BTreeMap<String, serde_json::Value>,
@@ -260,6 +267,8 @@ pub struct JobSnapshot {
     created_at: Option<serde_json::Number>,
     /// Last durable update time.
     updated_at: Option<serde_json::Number>,
+    /// Encoded outcome owned by the worker, present only when recorded.
+    result: Option<serde_json::Value>,
     /// Additional record metadata retained without treating it as authority.
     details: BTreeMap<String, serde_json::Value>,
 }
@@ -334,6 +343,7 @@ impl TryFrom<JobWire> for JobSnapshot {
             request: value.request,
             created_at: value.created_at,
             updated_at: value.updated_at,
+            result: value.result,
             details: value.details,
         })
     }
@@ -368,6 +378,7 @@ impl From<JobSnapshot> for JobWire {
             request: value.request,
             created_at: value.created_at,
             updated_at: value.updated_at,
+            result: value.result,
             details: value.details,
         }
     }
@@ -387,6 +398,7 @@ impl JobSnapshot {
             request: None,
             created_at: None,
             updated_at: None,
+            result: None,
             details: BTreeMap::new(),
         }
     }
@@ -525,7 +537,7 @@ impl JobSnapshot {
             source,
         })?;
         self.finish(status)?;
-        self.details.insert("result".into(), encoded);
+        self.result = Some(encoded);
         Ok(())
     }
 
@@ -551,6 +563,7 @@ impl JobSnapshot {
                 | "request"
                 | "created_at"
                 | "updated_at"
+                | "result"
         ));
 
         self.details.insert(key.to_owned(), value);
