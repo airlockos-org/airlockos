@@ -50,17 +50,13 @@ string_enum! {
 
 string_enum! {
     /// Runtime family selected by the installed system.
+    #[derive(Default)]
     pub enum ReleaseProfile ("machine deployment profile") {
         /// Physical machine booted from the live USB image.
+        #[default]
         UsbLab => "usb-lab",
         /// Locally virtualized machine used for development.
         QemuLab => "qemu-lab",
-    }
-}
-
-impl Default for ReleaseProfile {
-    fn default() -> Self {
-        Self::UsbLab
     }
 }
 

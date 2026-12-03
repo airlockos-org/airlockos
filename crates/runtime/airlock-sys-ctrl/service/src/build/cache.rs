@@ -155,7 +155,7 @@ pub(super) fn publish(
                 details: PublicationDetails::Reused(TransferredBuildPreparation {
                     counts,
                     timings,
-                    preparation: published,
+                    preparation: *published,
                 }),
                 objects_total: Some(request.paths.len()),
                 objects_transferred: Some(0),

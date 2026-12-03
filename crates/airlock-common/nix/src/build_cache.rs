@@ -199,7 +199,7 @@ impl PreparedBuild {
 #[serde(untagged)]
 pub enum BuildPreparation {
     /// Both builder views are already committed.
-    Published(PublishedBuild),
+    Published(Box<PublishedBuild>),
     /// Transfer is still needed before either view can be reported as published.
     Pending(PreparedBuild),
 }

@@ -92,7 +92,7 @@ impl Coordinator {
                 release_metadata_root(&fingerprint)?;
                 let mut published = receipt.build_publication.clone();
                 published.reused = Some(true);
-                return Ok(BuildPreparation::Published(published));
+                return Ok(BuildPreparation::Published(Box::new(published)));
             }
         }
         Tools {
