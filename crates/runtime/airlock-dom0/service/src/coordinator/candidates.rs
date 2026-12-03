@@ -3,6 +3,8 @@
 
 mod receipt;
 
+use crate::store::HostReceiptExt;
+
 use super::*;
 use crate::store::AdmissionReceipt;
 use airlock_nix_core::{
@@ -235,9 +237,7 @@ impl Coordinator {
             "published host differs from candidate"
         );
         let timings = host.timings.take().unwrap_or(json!({}));
-        manifest
-            .extra
-            .insert("hostPool".into(), serde_json::to_value(host)?);
+        manifest.host_pool = Some(host);
         manifest.source_release = Some(
             r.path
                 .to_str()
@@ -308,7 +308,7 @@ impl Coordinator {
         }
 
         let mut manifest = baseline.manifest.clone();
-        manifest.extra.remove("hostRepair");
+        manifest.host_repair = None;
         if let Ok(program) = std::env::var("AIRLOCK_DOM0_SERVICE") {
             manifest.coordinator = Some(program.parse()?);
         }

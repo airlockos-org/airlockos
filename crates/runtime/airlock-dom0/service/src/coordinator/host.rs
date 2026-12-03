@@ -1,6 +1,8 @@
 //! Capture admitted host resources before publication and execute only typed host requests.
 //! Store/Nix/Qubes boot adapters remain responsible for faithful execution and persistence.
 
+use crate::store::HostReceiptExt;
+
 use super::*;
 use airlock_deployment_core::host::{Action, CheckedGeneration, Definition, HostRequest};
 
@@ -33,11 +35,9 @@ pub(super) fn definition(release: &Release, recovery: bool) -> Result<Definition
     };
     let expected = release
         .manifest
-        .extra
-        .get("hostPool")
-        .map(|record| -> Result<_> {
-            serde_json::from_value::<crate::store::HostReceipt>(record.clone())?.observation()
-        })
+        .host_pool
+        .as_ref()
+        .map(HostReceiptExt::observation)
         .transpose()?;
     Ok(Definition {
         expected,

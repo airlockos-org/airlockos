@@ -179,6 +179,9 @@ pub struct JournalDetails {
     /// Human-readable failure reason saved for recovery inspection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether this attempt used the administrative path. Recovery checks development mode again.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub administrative: Option<bool>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -198,7 +201,7 @@ pub struct JournalMetadata {
 
 // Missing native fields describe a legacy record. Present-but-null and partial
 // groups are errors, rather than a way to fall back to legacy verification.
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> std::result::Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
@@ -244,6 +247,14 @@ impl TryFrom<JournalWire> for JournalMetadata {
             durable == w.details.operation.is_some(),
             "journal version and durable operation binding disagree"
         );
+
+        if let Some(operation) = &w.details.operation {
+            ensure!(
+                w.details.administrative.unwrap_or(false)
+                    == matches!(operation.authority, OperationAuthority::Administrative),
+                "administrative marker differs from the recorded operation authority"
+            );
+        }
 
         let pinned = matches!(&origin, JournalOrigin::Native(native) if matches!(native.native_coordinator, NativeVersion::V3));
         ensure!(

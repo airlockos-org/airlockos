@@ -11,7 +11,17 @@
   "guestTransport": "direct-pool-v1",
   "sourceRelease": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-host-v1",
   "hostPool": {
-    "schema": "example-only"
+    "schema": "airlock.host-store.v1",
+    "system": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-host-v1",
+    "generation": 1,
+    "manifest": "/var/lib/airlock/host-store/generations/1/manifest.json",
+    "closure_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "registration": "/var/lib/airlock/host-store/generations/1/registration",
+    "registration_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "metadata_image": "/var/lib/airlock/host-store/generations/1/metadata.erofs",
+    "metadata_image_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "blob_map": "/var/lib/airlock/host-store/generations/1/blob-map.json",
+    "blob_map_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
   },
   "guestRootArtifacts": {
     "usr-home": {

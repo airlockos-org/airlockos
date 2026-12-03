@@ -3,6 +3,8 @@
 //! before handing control to runtime coordination; partial publication never attests completion.
 //! Pool/machine exclusion, filesystem truth, canonical decoding and SHA-256 remain trusted.
 
+use crate::store::HostReceiptExt;
+
 use super::{HostReceipt, fs::*, host, records};
 use crate::{
     model::{ReleaseFingerprint, Selection},

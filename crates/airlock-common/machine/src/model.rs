@@ -1,7 +1,7 @@
 //! A release pairs built NixOS systems with the intended Qubes VM configuration.
 //! These records let dom0 compare releases, record activation and verify what runs.
 
-use airlock_nix_core::identity::{GitRevision, GuestName, LockHash, VmName};
+use airlock_nix_core::identity::{ConfigurationHash, GitRevision, GuestName, LockHash, VmName};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -470,6 +470,22 @@ impl Topology {
 /// Release wire format shared by authoring, inspection and admission.
 pub const MANIFEST_SCHEMA: &str = "airlock.machine-release.v1";
 
+/// Baseline the administrator must still be running when starting a host repair.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRepair {
+    /// System which must match dom0 at the effect boundary.
+    pub baseline_host: StorePath,
+    /// Digest of the baseline topology that the repair must preserve.
+    pub topology_hash: ConfigurationHash,
+    /// Source revision of the repair tooling, when recorded by the producer.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "journal::present")]
+    pub repair_revision: Option<GitRevision>,
+    /// Preserve additional recorded metadata in release fingerprints.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
 /// Built release artifacts and source identities used to stage a machine or guest update.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -513,6 +529,12 @@ pub struct Manifest {
     /// Admission context constraining a guest-only release to one target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_admission: Option<GuestAdmission>,
+    /// Existing protected pool record to validate. Only omission selects new publication.
+    #[serde(default, deserialize_with = "journal::present", skip_serializing_if = "Option::is_none")]
+    pub host_pool: Option<crate::host_store::HostReceipt>,
+    /// Legacy null and omission both denote an ordinary release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_repair: Option<HostRepair>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,

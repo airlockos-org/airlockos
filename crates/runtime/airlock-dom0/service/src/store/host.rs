@@ -1,6 +1,8 @@
 //! Host software views keep independent boot artifacts and generation-specific writable state.
 //! Publication retains the view before a boot entry can refer to it; selection never reboots.
 
+use crate::store::HostReceiptExt;
+
 use super::{
     HostReceipt, boot_artifacts, builder, database,
     fs::*,
@@ -284,7 +286,7 @@ pub(super) fn publish(
     );
     let store = &manifest["store"];
     let record = HostReceipt {
-        schema: super::host_receipt::Schema::V1,
+        schema: airlock_machine_core::host_store::HostSchema::V1,
         system: system.parse()?,
         generation: result.identity.generation,
         manifest: manifest_path.clone(),

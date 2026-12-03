@@ -1,4 +1,6 @@
 use super::*;
+use crate::store::HostReceiptExt;
+
 use airlock_nix_core::runtime::progress;
 
 struct Activation<'a> {
@@ -65,8 +67,7 @@ impl Coordinator {
             self.validate_generation(r, name, *generation, false)?;
         }
 
-        if let Some(expected) = r.manifest.extra.get("hostPool") {
-            let expected: crate::store::HostReceipt = serde_json::from_value(expected.clone())?;
+        if let Some(expected) = &r.manifest.host_pool {
             let actual = self.store().validate_host(&r.manifest.host)?;
             ensure!(
                 expected.binding()? == actual.binding()?,
@@ -253,11 +254,11 @@ impl Coordinator {
         }
         let fingerprint = r.fingerprint();
 
-        if let Some(repair) = r.manifest.extra.get("hostRepair").filter(|v| !v.is_null()) {
+        if let Some(repair) = &r.manifest.host_repair {
             ensure!(
                 administrative
-                    && repair["baselineHost"] == json!(state::host()?)
-                    && repair["topologyHash"] == state::digest(&baseline.raw_topology)?
+                    && repair.baseline_host == state::host()?
+                    && repair.topology_hash.as_str() == state::digest(&baseline.raw_topology)?
                     && baseline.raw_topology == r.raw_topology,
                 "host repair requires administrative access and an unchanged live baseline"
             );
@@ -308,6 +309,7 @@ impl Coordinator {
                     previous_fingerprint: baseline.fingerprint().clone(),
                 }),
                 details: JournalDetails {
+                    administrative: administrative.then_some(true),
                     operation: Some(operation),
                     gui_preserved: Some(snapshots.clone()),
                     recovery_of: latest
@@ -324,14 +326,6 @@ impl Coordinator {
             previous_attempt,
             authorization.storage_plan(),
         )?;
-        if administrative {
-            record
-                .metadata
-                .details
-                .extra
-                .insert("administrative".into(), json!(true));
-        }
-
         // Finish fallible observation before consuming approval. From publication
         // onward, even an uncertain write failure is recovered through latest.json.
         r.recheck()?;
@@ -420,7 +414,7 @@ impl Coordinator {
         self.host_effect(durable.host(record, HostAction::PinTransport)?)?;
         let host_generation = self.host_generation(durable.host(
             record,
-            if r.manifest.extra.contains_key("hostPool") {
+            if r.manifest.host_pool.is_some() {
                 HostAction::Validate
             } else {
                 HostAction::Publish
@@ -644,7 +638,7 @@ impl Coordinator {
 
         let target = PathBuf::from(decision.releases().0.path());
         let administrative =
-            latest.metadata.details.extra.get("administrative") == Some(&json!(true));
+            latest.metadata.details.administrative.unwrap_or(false);
         if administrative {
             ensure!(
                 Path::new("/etc/airlock/dev-mode").is_file(),

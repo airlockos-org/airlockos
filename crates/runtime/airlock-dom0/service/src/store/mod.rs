@@ -12,7 +12,8 @@ mod response;
 
 mod host_receipt;
 
-pub(crate) use host_receipt::HostReceipt;
+pub(crate) use airlock_machine_core::host_store::HostReceipt;
+pub(crate) use host_receipt::HostReceiptExt;
 
 pub use host::ValidatedHost;
 

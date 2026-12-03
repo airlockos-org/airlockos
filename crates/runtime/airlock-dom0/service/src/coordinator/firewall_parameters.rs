@@ -144,7 +144,7 @@ impl Coordinator {
 fn settings_source(release: &Release, domain: &Domain) -> bool {
     matches!(release.manifest.profile.as_str(), "usb-lab" | "qemu-lab")
         && release.manifest.guest_admission.is_none()
-        && !release.manifest.extra.contains_key("hostRepair")
+        && release.manifest.host_repair.is_none()
         && domain
             .features
             .get(FIREWALL_SETTINGS_SOURCE)

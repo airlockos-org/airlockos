@@ -2,6 +2,8 @@
 //! Verus checks completeness and binding; filesystem observations and faithful builder execution
 //! remain trusted. File stamps detect changes between verification and launch, not future health.
 
+use crate::store::HostReceiptExt;
+
 use super::{ValidatedHost, builder, fs::*, host, prepared, records};
 use airlock_deployment_core::boot::artifacts::{CheckedImage, Identity, Profile};
 use airlock_machine_core::boot::artifacts::SelectedBoot;

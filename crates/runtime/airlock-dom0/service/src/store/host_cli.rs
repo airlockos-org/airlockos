@@ -1,6 +1,8 @@
 //! Native host-store entry points used during deployment, recovery and early boot.
 //! Boot installation runs in a private mount namespace; approval never implies an immediate reboot.
 
+use crate::store::HostReceiptExt;
+
 use super::{HostReceipt, boot_artifacts, fs::*, host, host_boot, host_install, host_machine};
 use crate::model::{GenerationId, StorePath};
 use airlock_nix_core::identity::LockHash;

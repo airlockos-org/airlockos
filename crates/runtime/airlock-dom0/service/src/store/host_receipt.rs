@@ -1,70 +1,22 @@
-//! Host boot records cross coordinator/storage boundaries as one typed identity.
-//! Parsing validates shape; the storage loader authenticates files, retention and checksums.
+//! Project wire receipts into the host operation's independently checked identity.
 
-use crate::model::{GenerationId, StorePath};
 use airlock_deployment_core::host::Observation;
+use airlock_machine_core::host_store::HostReceipt;
 use airlock_nix_core::identity::LockHash;
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::{collections::BTreeMap, path::PathBuf};
 
-/// Closed host-record protocol; guest admission receipts are not host generations.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) enum Schema {
-    /// Retained host boot identity and its complete immutable storage metadata.
-    #[serde(rename = "airlock.host-store.v1")]
-    V1,
+/// Validate host metadata against the existing protected storage binding protocol.
+pub(crate) trait HostReceiptExt {
+    /// Project an active claim for comparison with the authorised operation.
+    fn observation(&self) -> Result<Observation>;
+
+    /// Hash the persistent record using the existing on-disk encoding.
+    fn binding(&self) -> Result<LockHash>;
 }
 
-/// Decoded publication claim; only the storage validator can authenticate it as a host view.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct HostReceipt {
-    /// Known host boot-record schema.
-    pub schema: Schema,
-    /// Exact immutable Nix host system.
-    pub system: StorePath,
-    /// Positive generation in the host storage namespace.
-    pub generation: GenerationId,
-    /// Committed generation manifest authenticated by the storage loader.
-    pub manifest: PathBuf,
-    /// Complete closure identity retained by the generation.
-    pub closure_hash: LockHash,
-    /// Registration database input for this host generation.
-    pub registration: PathBuf,
-    /// Authenticated registration bytes.
-    pub registration_sha256: LockHash,
-    /// Immutable metadata image belonging to the host generation.
-    pub metadata_image: PathBuf,
-    /// Authenticated metadata-image bytes.
-    pub metadata_image_sha256: LockHash,
-    /// External-data map paired with the metadata image.
-    pub blob_map: PathBuf,
-    /// Authenticated external-data map bytes.
-    pub blob_map_sha256: LockHash,
-    /// Omission preserves old active records; malformed/null values never mean active.
-    #[serde(
-        default,
-        deserialize_with = "retirement",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub retired: Option<bool>,
-    /// Publication timing is diagnostic and excluded from the durable identity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timings: Option<Value>,
-    /// Preserve extensions in the identity rather than silently dropping unclassified metadata.
-    #[serde(flatten)]
-    pub extensions: BTreeMap<String, Value>,
-}
-
-/// An explicitly supplied retirement marker must be boolean.
-fn retirement<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<bool>, D::Error> {
-    bool::deserialize(decoder).map(Some)
-}
-
-impl HostReceipt {
+impl HostReceiptExt for HostReceipt {
     /// Reduce nominal Rust identities only after checking active status and path shape.
-    pub(crate) fn observation(&self) -> Result<Observation> {
+    fn observation(&self) -> Result<Observation> {
         ensure!(self.retired != Some(true), "host generation is retired");
         for path in [
             &self.manifest,
@@ -89,7 +41,7 @@ impl HostReceipt {
     }
 
     /// Bind all recorded identities and checksums; timing observations do not change a generation.
-    pub(crate) fn binding(&self) -> Result<LockHash> {
+    fn binding(&self) -> Result<LockHash> {
         let mut record = serde_json::to_value(self)?;
         record
             .as_object_mut()
@@ -103,7 +55,7 @@ impl HostReceipt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     /// A complete retained record uses the same mandatory identity fields as publication.
     fn record() -> Value {
