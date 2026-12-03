@@ -18,7 +18,7 @@ use airlock_deployment_core::retention::{
     tracing::{Sources, Trace},
 };
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -224,11 +224,50 @@ fn liveness(root: &Path, keep: usize) -> Result<(Liveness, ProtectionInventory)>
     Ok((live, protected))
 }
 
-fn inventory(
+/// One segment's observed backing, current contents, and optional diagnostic references.
+#[derive(Serialize)]
+struct SegmentSummary<'a> {
+    // Numeric segment identity used to select a fresh checked retirement observation.
+    id: String,
+    // Canonical file containing the appended bytes.
+    blob: PathBuf,
+    // Record describing the segment's lifecycle and original members.
+    metadata: PathBuf,
+    // Reported lifecycle, checked against the sealed flag on read.
+    status: segments::SegmentStatus,
+    // Whether new fragments can still be appended.
+    sealed: bool,
+    // Explicit reservation for a large object or artifact transfer, if recorded.
+    oversized: Option<bool>,
+    // Configured rollover size, when recorded by the original allocator.
+    target_bytes: Option<u64>,
+    // Observed length of the backing file.
+    used_bytes: u64,
+    // Count reported by the append journal, if present.
+    object_count: Option<u64>,
+    // Bytes occupied by live objects at their current location.
+    current_live_bytes: u64,
+    // Names eligible to move from this segment, including the trailer when retained.
+    current_live_entries: Vec<&'a str>,
+    // Bytes outside currently live entries, which may still be pinned physically.
+    dead_bytes: u64,
+    // Percentage used to rank compaction candidates.
+    utilization_percent: f64,
+    // All reported references, including those omitted from the preview.
+    physical_reference_count: usize,
+    // Whether the diagnostic trace includes at least one physical reference.
+    blocked_by_physical_refs: bool,
+    // First fifty observations for display.
+    references: &'a [Value],
+    // Legacy diagnostic field carrying the same total as physical_reference_count.
+    reference_count: usize,
+}
+
+fn inventory<'a>(
     root: &Path,
-    locations: &BTreeMap<String, (Value, segments::Extent)>,
-    references: &BTreeMap<String, Vec<Value>>,
-) -> Result<Vec<Value>> {
+    locations: &'a physical::Locations,
+    references: &'a BTreeMap<String, Vec<Value>>,
+) -> Result<Vec<SegmentSummary<'a>>> {
     let mut output = Vec::new();
     for id in segments::ids(root)? {
         let path = segments::blob(root, &id)?;
@@ -240,35 +279,55 @@ fn inventory(
             .filter(|(_, (_, extent))| extent.segment_id == id)
             .collect();
         let live: u64 = current.iter().map(|(_, (_, extent))| extent.size).sum();
-        let refs = references.get(&id).cloned().unwrap_or_default();
-        output.push(json!({
-            "id": id,
-            "blob": path,
-            "metadata": metadata,
-            "status": value.header.status,
-            "sealed": value.header.sealed,
-            "oversized": value.details.oversized,
-            "target_bytes": value.details.target_bytes,
-            "used_bytes": used,
-            "object_count": value.details.object_count,
-            "current_live_bytes": live,
-            "current_live_entries": current.iter().map(|(name,_)|name).collect::<Vec<_>>(),
-            "dead_bytes": used.saturating_sub(live),
-            "utilization_percent": if used == 0 {100.0} else {live as f64 * 100.0 / used as f64},
-            "physical_reference_count": refs.len(),
-            "blocked_by_physical_refs": !refs.is_empty(),
-            "references": refs.iter().take(50).collect::<Vec<_>>(),
-            "reference_count": refs.len(),
-        }));
+        let refs = references.get(&id).map(Vec::as_slice).unwrap_or_default();
+        let utilization_percent = if used == 0 {
+            100.0
+        } else {
+            live as f64 * 100.0 / used as f64
+        };
+        output.push(SegmentSummary {
+            id,
+            blob: path,
+            metadata,
+            status: value.header.status,
+            sealed: value.header.sealed,
+            oversized: value.details.oversized,
+            target_bytes: value.details.target_bytes,
+            used_bytes: used,
+            object_count: value.details.object_count,
+            current_live_bytes: live,
+            current_live_entries: current.iter().map(|(name, _)| name.as_str()).collect(),
+            dead_bytes: used.saturating_sub(live),
+            utilization_percent,
+            physical_reference_count: refs.len(),
+            blocked_by_physical_refs: !refs.is_empty(),
+            references: &refs[..refs.len().min(50)],
+            reference_count: refs.len(),
+        });
     }
     Ok(output)
 }
 
-fn delete_segments(
+/// Outcome of independently authorized physical retirement.
+#[derive(Serialize)]
+struct Retirement<'a, 'b> {
+    // Backing files actually removed.
+    removed_segments: Vec<String>,
+    // Segments left in place, including the original diagnostic summaries.
+    retained_segments: Vec<&'a SegmentSummary<'b>>,
+    // Retained segments with both live and dead bytes.
+    partially_live_segments: Vec<&'a str>,
+    // Segments with physical references but no current live bytes.
+    blocked_segments: Vec<&'a str>,
+    // Observed bytes reclaimed by completed deletions.
+    bytes_reclaimed: u64,
+}
+
+fn delete_segments<'a, 'b>(
     root: &Path,
-    inventory: &[Value],
+    inventory: &'a [SegmentSummary<'b>],
     protection: &PhysicalProtection<'_>,
-) -> Result<Value> {
+) -> Result<Retirement<'a, 'b>> {
     ensure!(
         root == Path::new(protection.pool()),
         "physical protection pool mismatch"
@@ -277,18 +336,17 @@ fn delete_segments(
         .index()
         .context("invalid segment protection index")?;
     let current = segment_retirement::current(root)?;
-    // Decode and select every request before starting physical deletion. Report
+    // Select every request before starting physical deletion. Report
     // flags and reference counts are diagnostics, never permission to unlink.
     let mut selected = Vec::new();
     let mut seen = BTreeSet::new();
-    for value in inventory {
-        let id = text(value, "id")?;
+    for segment in inventory {
         ensure!(
-            seen.insert(id.clone()),
+            seen.insert(segment.id.as_str()),
             "duplicate segment deletion candidate"
         );
-        let observed = segment_retirement::observe(root, &id)?;
-        selected.push((value, index.reclaim(observed, &current)));
+        let observed = segment_retirement::observe(root, &segment.id)?;
+        selected.push((segment, index.reclaim(observed, &current)));
     }
 
     let mut removed = Vec::new();
@@ -296,27 +354,28 @@ fn delete_segments(
     let mut partial = Vec::new();
     let mut blocked = Vec::new();
     let mut reclaimed = 0;
-    for (value, request) in selected {
+    for (segment, request) in selected {
         if let Some(request) = request {
             let id = request.id().to_owned();
             reclaimed += segment_retirement::execute(request)?;
             removed.push(id);
         } else {
-            let id = text(value, "id")?;
-            if number(value, "current_live_bytes")? == 0
-                && number(value, "physical_reference_count")? > 0
-            {
-                blocked.push(id.clone());
+            if segment.current_live_bytes == 0 && segment.physical_reference_count > 0 {
+                blocked.push(segment.id.as_str());
             }
-            if number(value, "current_live_bytes")? > 0 && number(value, "dead_bytes")? > 0 {
-                partial.push(id);
+            if segment.current_live_bytes > 0 && segment.dead_bytes > 0 {
+                partial.push(segment.id.as_str());
             }
-            retained.push((*value).clone());
+            retained.push(segment);
         }
     }
-    Ok(
-        json!({"removed_segments":removed,"retained_segments":retained,"partially_live_segments":partial,"blocked_segments":blocked,"bytes_reclaimed":reclaimed}),
-    )
+    Ok(Retirement {
+        removed_segments: removed,
+        retained_segments: retained,
+        partially_live_segments: partial,
+        blocked_segments: blocked,
+        bytes_reclaimed: reclaimed,
+    })
 }
 
 /// The only GC generation-forget adapter accepts an exact verified request.
@@ -445,7 +504,7 @@ pub(super) fn gc(root: &Path, keep: usize, references: Vec<Protection>) -> Resul
             Target::Root(name) => removed_roots.push(name),
         }
     }
-    let mut result = delete_segments(root, &inventory, &protection)?;
+    let mut result = serde_json::to_value(delete_segments(root, &inventory, &protection)?)?;
     for (key,value) in json!({
         "schema": "airlock.closure-store.gc.v1",
         "status": "passed",
@@ -496,30 +555,25 @@ pub(super) fn compact(
     let plan_inventory = inventory(root, &live_locations, &references)?;
     let mut candidates: Vec<_> = plan_inventory
         .iter()
-        .filter(|v| {
-            v["sealed"] == true
-                && v["oversized"] != true
-                && v["current_live_bytes"].as_u64().is_some_and(|n| n > 0)
-                && v["utilization_percent"]
-                    .as_f64()
-                    .is_some_and(|n| n <= threshold as f64)
+        .filter(|segment| {
+            segment.sealed
+                && segment.oversized != Some(true)
+                && segment.current_live_bytes > 0
+                && segment.utilization_percent <= threshold as f64
         })
-        .cloned()
         .collect();
     candidates.sort_by(|a, b| {
-        a["utilization_percent"]
-            .as_f64()
-            .unwrap_or(100.0)
-            .total_cmp(&b["utilization_percent"].as_f64().unwrap_or(100.0))
-            .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+        a.utilization_percent
+            .total_cmp(&b.utilization_percent)
+            .then_with(|| a.id.cmp(&b.id))
     });
     candidates.truncate(maximum);
     let zero: Vec<_> = plan_inventory
         .iter()
-        .filter(|v| {
-            v["sealed"] == true
-                && v["current_live_bytes"] == 0
-                && v["physical_reference_count"] == 0
+        .filter(|segment| {
+            segment.sealed
+                && segment.current_live_bytes == 0
+                && segment.physical_reference_count == 0
         })
         .collect();
     let mut result = json!({
@@ -540,20 +594,17 @@ pub(super) fn compact(
         result["objects_to_move"] = json!(
             candidates
                 .iter()
-                .map(|v| v["current_live_entries"].as_array().map_or(0, Vec::len))
+                .map(|segment| segment.current_live_entries.len())
                 .sum::<usize>()
         );
         result["bytes_to_copy"] = json!(
             candidates
                 .iter()
-                .filter_map(|v| v["current_live_bytes"].as_u64())
+                .map(|segment| segment.current_live_bytes)
                 .sum::<u64>()
         );
-        result["bytes_reclaimable_now"] = json!(
-            zero.iter()
-                .filter_map(|v| v["used_bytes"].as_u64())
-                .sum::<u64>()
-        );
+        result["bytes_reclaimable_now"] =
+            json!(zero.iter().map(|segment| segment.used_bytes).sum::<u64>());
         return Ok(result);
     }
 
@@ -565,8 +616,8 @@ pub(super) fn compact(
     } else {
         let candidates = candidates
             .iter()
-            .map(|value| text(value, "id"))
-            .collect::<Result<_>>()?;
+            .map(|segment| segment.id.clone())
+            .collect();
         let journal = PoolTransaction::compaction_intent(&tx, candidates);
         write(&tx_path, &journal, 0o644)?;
         Some(journal)
@@ -588,9 +639,8 @@ pub(super) fn compact(
     let mut new_segments = BTreeSet::new();
     let mut copied = 0;
     for candidate in &candidates {
-        let id = text(candidate, "id")?;
         for (name, (original, old)) in &live_locations {
-            if old.segment_id != id {
+            if old.segment_id != candidate.id {
                 continue;
             }
             let plan = relocation::plan(root, name, original, old, &tx)?;
@@ -650,25 +700,19 @@ pub(super) fn compact(
         protection,
         ..
     } = physical::resolve(root, &live.trace, &live_locations)?;
-    let retirement = delete_segments(
-        root,
-        &inventory(root, &live_locations, &references)?,
-        &protection,
-    )?;
+    let retirement_inventory = inventory(root, &live_locations, &references)?;
+    let retirement = delete_segments(root, &retirement_inventory, &protection)?;
     failpoint("compact-after-retirement")?;
-    let dead: u64 = candidates
-        .iter()
-        .filter_map(|v| v["dead_bytes"].as_u64())
-        .sum();
+    let dead: u64 = candidates.iter().map(|segment| segment.dead_bytes).sum();
     for (key, value) in json!({
         "noop": noop,
         "transaction": if noop {Value::Null}else{json!(tx)},
         "objects_moved": moved,
         "objects_reused": [],
         "bytes_copied": copied,
-        "bytes_reclaimed": retirement["bytes_reclaimed"],
-        "segments_retired": retirement["removed_segments"],
-        "segments_blocked_from_deletion": retirement["blocked_segments"],
+        "bytes_reclaimed": retirement.bytes_reclaimed,
+        "segments_retired": retirement.removed_segments,
+        "segments_blocked_from_deletion": retirement.blocked_segments,
         "views_refreshed": refreshed,
         "write_amplification": copied as f64/dead.max(1) as f64,
     })
@@ -913,9 +957,9 @@ pub(super) fn status(root: &Path) -> Result<Value> {
         "object_segment_count": blobs,
         "segments_dir": root.join("objects/segments"),
         "segment_count": inventory.len(),
-        "sealed_segment_count": inventory.iter().filter(|v|v["sealed"]==true).count(),
-        "open_segment_count": inventory.iter().filter(|v|v["sealed"]!=true).count(),
-        "segment_bytes_total": inventory.iter().filter_map(|v|v["used_bytes"].as_u64()).sum::<u64>(),
+        "sealed_segment_count": inventory.iter().filter(|segment| segment.sealed).count(),
+        "open_segment_count": inventory.iter().filter(|segment| !segment.sealed).count(),
+        "segment_bytes_total": inventory.iter().map(|segment| segment.used_bytes).sum::<u64>(),
         "segments": inventory,
         "builder_cache": super::build_cache::summary(root)?,
         "domains": domains,

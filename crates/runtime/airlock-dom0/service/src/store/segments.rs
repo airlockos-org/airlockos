@@ -30,7 +30,9 @@ use object::ObjectAdmission;
 
 pub(super) use object::{ObjectIdentity, ObjectRecord};
 
-pub(super) use record::{Header as SegmentHeader, Record as SegmentRecord};
+pub(super) use record::{
+    Header as SegmentHeader, Record as SegmentRecord, Status as SegmentStatus,
+};
 
 /// Claimed physical identity of one immutable fragment inside a pool segment.
 /// Use `check_extent` before relying on the current backing bytes.
