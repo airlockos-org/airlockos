@@ -10,7 +10,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) mod running;
+
 pub(super) mod transaction;
+
+use running::RunningRef;
 
 pub(super) fn manifest_path(root: &Path, domain: &str, generation: u64) -> Result<PathBuf> {
     ensure!(generation > 0, "generation must be positive");
@@ -223,22 +227,17 @@ pub(super) fn running(
         &format!("running:{domain}:{selected}:{volume}"),
     )?;
     let manifest_path = manifest_path(root, domain, selected)?;
-    write(
-        &path,
-        &json!({
-            "schema": "airlock.closure-store.running-ref.v1",
-            "status": "running",
-            "domain": domain,
-            "generation": selected,
-            "volume": volume,
-            "manifest": manifest_path,
-            "closure_hash": text(store,"closure_hash")?,
-            "blob_map": map,
-            "physical_references": references,
-            "started_at": now(),
-        }),
-        0o644,
+    let mut pin = RunningRef::new(
+        domain,
+        selected,
+        volume,
+        manifest_path.clone(),
+        text(store, "closure_hash")?.parse()?,
+        references,
     )?;
+    pin.blob_map = Some(map.into());
+    pin.started_at = Some(now());
+    write(&path, &pin, 0o644)?;
     result["manifest"] = json!(manifest_path);
     Ok(result)
 }
@@ -258,7 +257,7 @@ pub(super) fn manifests(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(output)
 }
 
-pub(super) fn running_refs(root: &Path) -> Result<Vec<(PathBuf, Value)>> {
+pub(super) fn running_refs(root: &Path) -> Result<Vec<(PathBuf, RunningRef)>> {
     let mut output = Vec::new();
     for domain in children(&root.join("running"))? {
         pool_path(root, &domain)?;
@@ -266,23 +265,8 @@ pub(super) fn running_refs(root: &Path) -> Result<Vec<(PathBuf, Value)>> {
             pool_path(root, &generation)?;
             for path in children(&generation)? {
                 if path.extension().is_some_and(|s| s == "json") {
-                    pool_path(root, &path)?;
-                    let value: Value = read(&path)?;
-                    ensure!(
-                        value["schema"] == "airlock.closure-store.running-ref.v1"
-                            && value["status"] == "running",
-                        "invalid running reference"
-                    );
-                    ensure!(
-                        path == running_path(
-                            root,
-                            &text(&value, "domain")?,
-                            number(&value, "generation")?,
-                            &text(&value, "volume")?
-                        )?,
-                        "running reference identity mismatch"
-                    );
-                    output.push((path, value));
+                    let pin = RunningRef::read(root, &path)?;
+                    output.push((path, pin));
                 }
             }
         }

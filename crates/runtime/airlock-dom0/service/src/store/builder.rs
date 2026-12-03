@@ -394,28 +394,21 @@ pub(super) fn volume_configs(root: &Path, logical: &Path, pool: &str, role: &str
         manifest["builder"] == descriptor,
         "builder descriptor differs from committed generation"
     );
-    let pin: Value = read(&records::running_path(
-        root,
-        &domain,
-        generation,
-        "builder-persistent",
-    )?)?;
+    let pin_path = records::running_path(root, &domain, generation, "builder-persistent")?;
+    let pin = records::running::RunningRef::read(root, &pin_path)?;
     let relocate_path =
         |path: &str| -> Result<PathBuf> { Ok(root.join(Path::new(path).strip_prefix(logical)?)) };
     let map_path = text(&manifest["store"], "canonical_blob_map")?;
     pool_path(root, &relocate_path(&map_path)?)?;
     let map: Value = read(&relocate_path(&map_path)?)?;
+    let references = views::references(
+        &map,
+        &format!("running:{domain}:{generation}:builder-persistent"),
+    )?;
+    let closure = text(&manifest["store"], "closure_hash")?;
     ensure!(
-        pin["physical_references"]
-            == json!(views::references(
-                &map,
-                &format!("running:{domain}:{generation}:builder-persistent")
-            )?)
-            && pin["schema"] == "airlock.closure-store.running-ref.v1"
-            && pin["status"] == "running"
-            && pin["domain"] == domain
-            && pin["generation"] == generation
-            && pin["closure_hash"] == manifest["store"]["closure_hash"],
+        pin.physical_references.as_ref() == Some(&references)
+            && pin.closure_hash.as_ref().map(|hash| hash.as_str()) == Some(closure.as_str()),
         "builder persistent pin mismatch"
     );
     configs_for_generation(root, logical, pool, &domain, &manifest)

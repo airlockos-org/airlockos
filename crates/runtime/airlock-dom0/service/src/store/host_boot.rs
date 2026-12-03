@@ -242,20 +242,15 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<Value> {
             sync_dir(&upper)?;
         }
         let pin = records::running_path(&root, "dom0", generation, "host-upper")?;
-        write(
-            &pin,
-            &json!({
-                "schema": "airlock.closure-store.running-ref.v1",
-                "status": "running",
-                "domain": "dom0",
-                "generation": generation,
-                "manifest": record.manifest,
-                "closure_hash": record.closure_hash,
-                "volume": "host-upper",
-                "physical_references": views::references(&map,"host-upper")?,
-            }),
-            0o644,
+        let reference = records::running::RunningRef::new(
+            "dom0",
+            generation,
+            "host-upper",
+            record.manifest.clone(),
+            record.closure_hash.as_str().parse()?,
+            views::references(&map, "host-upper")?,
         )?;
+        write(&pin, &reference, 0o644)?;
         let merged = sysroot.join("nix/store");
         mkdir_all(&merged)?;
         command(

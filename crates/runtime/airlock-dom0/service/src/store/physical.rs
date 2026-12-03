@@ -1,7 +1,7 @@
 //! Resolve named logical requirements and complete consumer records before physical cleanup.
 //! JSON reports are diagnostics; segment deletion consumes the checked protection capability.
 
-use super::{fs::*, records, runtime, segments, tracing, views};
+use super::{fs::*, records, runtime, segments, views};
 use airlock_deployment_core::retention::{
     physical::{Consumer, Inputs, PhysicalProtection, Resolution},
     tracing::{Extent, Resource, Trace},
@@ -159,11 +159,12 @@ pub(super) fn resolve<'a>(
 
     let mut consumers = Vec::new();
     for (path, record) in records::running_refs(root)? {
-        let extents = tracing::extents(
-            record["physical_references"]
-                .as_array()
-                .context("running reference lacks physical pins")?,
-        )?;
+        let extents: Vec<_> = record
+            .physical_references
+            .context("running reference lacks physical pins")?
+            .into_iter()
+            .map(Into::into)
+            .collect();
         bounds(root, &extents)?;
         let identity = path
             .to_str()

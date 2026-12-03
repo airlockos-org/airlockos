@@ -521,7 +521,7 @@ pub(super) fn retire(root: &Path, domain: &str, generation: u64) -> Result<Value
     ensure!(
         !records::running_refs(root)?
             .iter()
-            .any(|(_, value)| value["domain"] == domain && value["generation"] == generation),
+            .any(|(_, value)| value.domain == domain && value.generation.get() == generation),
         "generation still has running references"
     );
     if !path.try_exists()? {

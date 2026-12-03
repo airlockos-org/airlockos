@@ -42,11 +42,25 @@ pub(super) fn extents(map: &Value) -> Result<Vec<MapExtent>> {
     Ok(serde_json::from_value(map["extents"].clone())?)
 }
 
-pub(super) fn references(map: &Value, source: &str) -> Result<Vec<Value>> {
-    extents(map)?.into_iter().map(|item| {
-        segments::segment_id(&item.segment_id)?;
-        Ok(json!({"segment_id":item.segment_id,"source":source,"entry":item.object,"offset":item.segment_offset,"length":item.length,"logical_offset":item.logical_offset}))
-    }).collect()
+pub(super) fn references(
+    map: &Value,
+    source: &str,
+) -> Result<Vec<super::records::running::SegmentReference>> {
+    extents(map)?
+        .into_iter()
+        .map(|item| {
+            segments::segment_id(&item.segment_id)?;
+            Ok(super::records::running::SegmentReference {
+                segment_id: item.segment_id,
+                source: Some(source.into()),
+                entry: Some(item.object),
+                offset: item.segment_offset,
+                length: item.length,
+                logical_offset: Some(item.logical_offset),
+                extra: serde_json::Map::new(),
+            })
+        })
+        .collect()
 }
 
 pub(super) fn integrity(store: &Value) -> Result<Value> {

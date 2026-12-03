@@ -153,8 +153,8 @@ fn liveness(root: &Path, keep: usize) -> Result<(Liveness, ProtectionInventory)>
     let mut running = Vec::new();
     for (path, value) in records::running_refs(root)? {
         let g = Generation {
-            domain: text(&value, "domain")?,
-            number: number(&value, "generation")?,
+            domain: value.domain,
+            number: value.generation.get(),
         };
         if !protection_inventory::committed(&committed, &g) {
             live.stale_running.push(path);
@@ -671,9 +671,9 @@ pub(super) fn compact(
 
 pub(super) fn recover(root: &Path) -> Result<Value> {
     let mut protected: BTreeSet<(String, u64)> = records::running_refs(root)?
-        .iter()
-        .map(|(_, value)| Ok((text(value, "domain")?, number(value, "generation")?)))
-        .collect::<Result<_>>()?;
+        .into_iter()
+        .map(|(_, value)| (value.domain, value.generation.get()))
+        .collect();
     for domain in children(&root.join("domains"))? {
         pool_path(root, &domain)?;
         let name = domain

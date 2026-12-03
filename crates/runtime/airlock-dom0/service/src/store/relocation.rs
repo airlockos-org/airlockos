@@ -276,10 +276,12 @@ pub(super) fn refresh_maps(root: &Path) -> Result<Vec<PathBuf>> {
     let mut pinned = BTreeSet::new();
     for (_, reference) in records::running_refs(root)? {
         if matches!(
-            reference["volume"].as_str(),
-            Some("host-retained" | "builder-persistent")
+            reference.volume.as_str(),
+            "host-retained" | "builder-persistent"
         ) {
-            let path = PathBuf::from(text(&reference, "blob_map")?);
+            let path = reference
+                .blob_map
+                .context("retained reference lacks its blob map")?;
             pool_path(root, &path)?;
             pinned.insert(path);
         }

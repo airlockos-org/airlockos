@@ -155,26 +155,15 @@ pub(super) fn validate(
     );
 
     let generation = receipt.generation.get();
-    let pin: Value = read(&records::running_path(
-        root,
-        "dom0",
-        generation,
-        "host-retained",
-    )?)?;
+    let pin_path = records::running_path(root, "dom0", generation, "host-retained")?;
+    let pin = records::running::RunningRef::read(root, &pin_path)?;
     let map: Value = read(&physical(&receipt.blob_map)?)?;
     let refs = views::references(&map, &format!("running:dom0:{generation}:host-retained"))?;
     ensure!(
-        pin["schema"] == "airlock.closure-store.running-ref.v1"
-            && pin["status"] == "running"
-            && pin["domain"] == "dom0"
-            && pin["generation"] == generation
-            && pin["manifest"]
-                == receipt
-                    .manifest
-                    .to_str()
-                    .context("non-UTF-8 host manifest path")?
-            && pin["closure_hash"] == receipt.closure_hash.as_str()
-            && pin["physical_references"] == json!(refs),
+        pin.manifest.as_ref() == Some(&receipt.manifest)
+            && pin.closure_hash.as_ref().map(|hash| hash.as_str())
+                == Some(receipt.closure_hash.as_str())
+            && pin.physical_references.as_ref() == Some(&refs),
         "host retention pin mismatch"
     );
     Ok(ValidatedHost {
