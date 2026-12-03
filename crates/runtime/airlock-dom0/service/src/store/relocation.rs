@@ -1,9 +1,14 @@
 //! Reference changes consume checked relocation and repair requests under the pool admission lock.
 //! Atomic record writes and truthful byte/hash observations remain filesystem adapter obligations.
 
-use super::{fs::*, physical, records, segments, views};
+use super::{
+    fs::*,
+    physical, records,
+    records::transaction::{Kind, PoolTransaction},
+    segments, views,
+};
 use airlock_deployment_core::retention::relocation::{
-    Entry, Identity, Location, MirrorPublication, MirrorRequest, MovePlan, Phase, Publication,
+    Entry, Identity, Location, MirrorPublication, MirrorRequest, MovePlan, Publication,
     PublishRequest, RefreshRequest, Snapshot, Transaction,
 };
 use anyhow::{Context, Result, ensure};
@@ -106,17 +111,15 @@ fn transaction(request: &PublishRequest) -> Result<Transaction> {
     let root = Path::new(&request.source().location.pool);
     let id = component(request.transaction())?;
     let path = root.join("transactions").join(format!("{id}.json"));
-    pool_path(root, &path)?;
-    let value: Value = read(&path)?;
+    let record = PoolTransaction::read(root, &path)?;
     ensure!(
-        value["schema"] == "airlock.closure-store.transaction.v1" && value["type"] == "compaction",
+        record.kind == Some(Kind::Compaction),
         "relocation lacks a compaction transaction"
     );
     Ok(Transaction {
         pool: request.source().location.pool.clone(),
-        id: text(&value, "id")?,
-        phase: Phase::decode(&text(&value, "status")?)
-            .context("unknown compaction transaction phase")?,
+        id: record.id,
+        phase: record.status.into(),
     })
 }
 

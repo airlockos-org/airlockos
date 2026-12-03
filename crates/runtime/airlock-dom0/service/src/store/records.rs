@@ -10,6 +10,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) mod transaction;
+
 pub(super) fn manifest_path(root: &Path, domain: &str, generation: u64) -> Result<PathBuf> {
     ensure!(generation > 0, "generation must be positive");
     Ok(root
@@ -32,25 +34,17 @@ pub(super) fn committed(root: &Path, manifest: &Value) -> Result<bool> {
     if !path.try_exists()? {
         return Ok(false);
     }
-    let tx: Value = read(&path)?;
-    let expected = manifest_path(
-        root,
-        &text(manifest, "domain")?,
-        number(manifest, "generation")?,
-    )?;
-    ensure!(
-        tx["schema"] == "airlock.closure-store.transaction.v1"
-            && tx["id"] == id
-            && tx["domain"] == manifest["domain"]
-            && tx["generation"] == manifest["generation"],
-        "generation transaction identity mismatch"
-    );
-    if tx["status"] != "committed" {
+    let tx = transaction::PoolTransaction::read(root, &path)?;
+    let domain = text(manifest, "domain")?;
+    let generation = number(manifest, "generation")?;
+    tx.check_generation(&id, &domain, generation)?;
+    let expected = manifest_path(root, &domain, generation)?;
+    if tx.status != transaction::Status::Committed {
         return Ok(false);
     }
     // Image seeds record installed paths even while validated in a build directory.
     // Their transaction and canonical view must agree on that installed pool.
-    let declared = std::path::PathBuf::from(text(&tx, "manifest")?);
+    let declared = tx.manifest()?;
     let logical = declared
         .ancestors()
         .nth(5)
@@ -129,10 +123,11 @@ pub(super) fn next(root: &Path, domain: &str) -> Result<u64> {
         if path.extension().is_none_or(|s| s != "json") {
             continue;
         }
-        pool_path(root, &path)?;
-        let tx: Value = read(&path)?;
-        if tx["domain"] == domain {
-            maximum = maximum.max(number(&tx, "generation")?);
+        let tx = transaction::PoolTransaction::read(root, &path)?;
+        if tx.domain.as_deref() == Some(domain)
+            && let Some(generation) = tx.generation
+        {
+            maximum = maximum.max(generation.get());
         }
     }
     maximum.checked_add(1).context("generation ids exhausted")

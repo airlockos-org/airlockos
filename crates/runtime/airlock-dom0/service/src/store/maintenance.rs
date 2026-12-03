@@ -1,6 +1,7 @@
 //! Storage reclamation traces logical generations and physical pins before deleting bytes.
 //! Relocation publishes verified replacement extents before refreshing unpinned views.
 
+use super::records::transaction::{PoolTransaction, Status as TransactionStatus};
 use super::{
     fs::*, logical_retirement, physical, records, relocation, runtime, segment_retirement,
     segments, tracing,
@@ -72,9 +73,9 @@ fn liveness(root: &Path, keep: usize) -> Result<(Liveness, ProtectionInventory)>
         if path.extension().is_none_or(|s| s != "json") {
             continue;
         }
-        let value: Value = read(&path)?;
-        if value["status"] != "committed" && value["status"] != "aborted" {
-            live.transactions.insert(text(&value, "id")?);
+        let transaction = PoolTransaction::read(root, &path)?;
+        if transaction.status == TransactionStatus::Preparing {
+            live.transactions.insert(transaction.id);
         }
     }
 
@@ -113,7 +114,12 @@ fn liveness(root: &Path, keep: usize) -> Result<(Liveness, ProtectionInventory)>
             let tx_path = root
                 .join("transactions")
                 .join(format!("{}.json", component(id)?));
-            if tx_path.try_exists()? && read::<Value>(&tx_path)?["status"] != "aborted" {
+            if tx_path.try_exists()? {
+                let tx = PoolTransaction::read(root, &tx_path)?;
+                tx.check_generation(id, &domain, generation)?;
+                if tx.status == TransactionStatus::Aborted {
+                    continue;
+                }
                 live.transactions.insert(id.to_owned());
                 add_manifest(root, &mut live, &value)?;
                 live.incomplete.push(json!({"domain":domain,"generation":generation,"transaction":id,"manifest":path}));
@@ -543,20 +549,17 @@ pub(super) fn compact(
     let tx = transaction("compaction")?;
     let tx_path = root.join("transactions").join(format!("{tx}.json"));
     let noop = candidates.is_empty() && zero.is_empty();
-    if !noop {
-        write(
-            &tx_path,
-            &json!({
-                "schema": "airlock.closure-store.transaction.v1",
-                "id": tx,
-                "type": "compaction",
-                "status": "preparing",
-                "created_at": now(),
-                "candidate_segments": candidates.iter().map(|v|v["id"].clone()).collect::<Vec<_>>(),
-            }),
-            0o644,
-        )?;
-    }
+    let mut journal = if noop {
+        None
+    } else {
+        let candidates = candidates
+            .iter()
+            .map(|value| text(value, "id"))
+            .collect::<Result<_>>()?;
+        let journal = PoolTransaction::compaction_intent(&tx, candidates);
+        write(&tx_path, &journal, 0o644)?;
+        Some(journal)
+    };
     failpoint("compact-after-tx-create")?;
 
     let current = root.join("objects/current-segment");
@@ -624,12 +627,9 @@ pub(super) fn compact(
         refresh_maps(root)?
     };
     failpoint("compact-after-view-refresh")?;
-    if !noop {
-        write(
-            &tx_path,
-            &json!({"schema":"airlock.closure-store.transaction.v1","id":tx,"type":"compaction","status":"committed","committed_at":now(),"objects_moved":moved.len(),"bytes_copied":copied}),
-            0o644,
-        )?;
+    if let Some(journal) = &mut journal {
+        journal.commit_compaction(moved.len(), copied)?;
+        write(&tx_path, journal, 0o644)?;
     }
     failpoint("compact-after-tx-commit")?;
     let (live, _inventory) = liveness(root, keep)?;
@@ -690,17 +690,7 @@ pub(super) fn recover(root: &Path) -> Result<Value> {
         if path.extension().is_none_or(|s| s != "json") {
             continue;
         }
-        pool_path(root, &path)?;
-        let tx: Value = read(&path)?;
-        ensure!(
-            tx["schema"] == "airlock.closure-store.transaction.v1"
-                && path.file_stem().and_then(|s| s.to_str()) == Some(text(&tx, "id")?.as_str())
-                && matches!(
-                    tx["status"].as_str(),
-                    Some("preparing" | "committed" | "aborted")
-                ),
-            "invalid recovery transaction"
-        );
+        let tx = PoolTransaction::read(root, &path)?;
         transactions.push((path, tx));
     }
 
@@ -708,15 +698,14 @@ pub(super) fn recover(root: &Path) -> Result<Value> {
     let mut finalized = Vec::new();
     let mut aborted_ids = BTreeSet::new();
     for (path, mut tx) in transactions {
-        if tx["status"] == "committed" {
-            if let Some(path) = tx["manifest"].as_str() {
-                let path = Path::new(path);
+        if tx.status == TransactionStatus::Committed {
+            if let Some(path) = tx.manifest.as_deref() {
                 pool_path(root, path)?;
                 if path.try_exists()? {
                     let mut manifest: Value = read(path)?;
                     if manifest["schema"] == GENERATION_SCHEMA && manifest["status"] == "prepared" {
                         ensure!(
-                            manifest["transaction"] == tx["id"],
+                            manifest["transaction"] == tx.id.as_str(),
                             "recovery transaction identity mismatch"
                         );
                         manifest["status"] = json!("committed");
@@ -731,10 +720,9 @@ pub(super) fn recover(root: &Path) -> Result<Value> {
                 }
             }
         } else {
-            aborted_ids.insert(text(&tx, "id")?);
-            if tx["status"] != "aborted" {
-                tx["status"] = json!("aborted");
-                tx["aborted_at"] = json!(now());
+            aborted_ids.insert(tx.id.clone());
+            if tx.status == TransactionStatus::Preparing {
+                tx.abort()?;
                 write(&path, &tx, 0o644)?;
                 aborted.push(path);
             }

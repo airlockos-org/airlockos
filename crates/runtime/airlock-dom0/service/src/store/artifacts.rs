@@ -1,7 +1,13 @@
 //! Receive artifacts over a policy-controlled channel and publish inactive retained generations.
 //! Negotiation pins reused extents until the validated manifest and its transaction commit.
 
-use super::{builder, fs::*, pool_cli, records, root, segments, views};
+use super::{
+    builder,
+    fs::*,
+    pool_cli, records,
+    records::transaction::{PoolTransaction, Status},
+    root, segments, views,
+};
 use airlock_nix_core::artifact::{
     self, ERROR_SCHEMA, FULL_SCHEMA, INCREMENTAL_SCHEMA, MAX_MESSAGE, PROBE_SCHEMA, REQUEST_SCHEMA,
     read_message, write_message,
@@ -598,11 +604,8 @@ fn admit(
             .context("missing generations directory")?,
     )?;
     mkdir(directory)?;
-    write(
-        &tx_path,
-        &json!({"schema":"airlock.closure-store.transaction.v1","id":tx,"domain":namespace,"generation":generation,"status":"preparing","kind":"transferred-artifact","created_at":now()}),
-        0o644,
-    )?;
+    let mut journal = PoolTransaction::generation_intent(&tx, &namespace, generation, true)?;
+    write(&tx_path, &journal, 0o644)?;
     let publish = (|| -> Result<Value> {
         let target = pool_cli::target(None)?;
         // All objects and the final manifest have passed validation. Move each
@@ -712,11 +715,8 @@ fn admit(
         }
         failpoint("artifact-before-generation-commit")?;
         write(&path, &generation_manifest, 0o644)?;
-        write(
-            &tx_path,
-            &json!({"schema":"airlock.closure-store.transaction.v1","id":tx,"domain":namespace,"generation":generation,"status":"committed","activated":false,"committed_at":now(),"manifest":path}),
-            0o644,
-        )?;
+        journal.commit_generation(&path, false)?;
+        write(&tx_path, &journal, 0o644)?;
         generation_manifest["status"] = json!("committed");
         write(&path, &generation_manifest, 0o644)?;
         let package_fragments: Vec<_> = fragments
@@ -758,12 +758,11 @@ fn admit(
     })();
     if publish.is_err() {
         // Committed transactions remain recoverable if only the final manifest write failed.
-        if read::<Value>(&tx_path)?["status"] != "committed" {
-            write(
-                &tx_path,
-                &json!({"schema":"airlock.closure-store.transaction.v1","id":tx,"domain":namespace,"generation":generation,"status":"aborted","aborted_at":now()}),
-                0o644,
-            )?;
+        let mut saved = PoolTransaction::read(root, &tx_path)?;
+        saved.check_generation(&tx, &namespace, generation)?;
+        if saved.status != Status::Committed {
+            saved.abort()?;
+            write(&tx_path, &saved, 0o644)?;
             remove(directory)?;
         }
     }

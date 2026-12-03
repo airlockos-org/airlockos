@@ -1,6 +1,7 @@
 //! Admission commits a verified software view before making it selectable.
 //! Retention and retirement are separate from selection so rollback and running guests stay safe.
 
+use super::records::transaction::PoolTransaction;
 use super::{
     GenerationMatch, GenerationMatchOutcome, GenerationMatchSchema, fs::*, records, root, segments,
     views,
@@ -164,11 +165,9 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
             .context("missing generations directory")?,
     )?;
     mkdir(generation_dir)?;
-    write(
-        &tx_path,
-        &json!({"schema":"airlock.closure-store.transaction.v1","id":transaction,"domain":args.domain,"generation":generation,"status":"preparing","created_at":now()}),
-        0o644,
-    )?;
+    let mut journal =
+        PoolTransaction::generation_intent(&transaction, args.domain, generation, false)?;
+    write(&tx_path, &journal, 0o644)?;
     failpoint("admit-after-tx-create")?;
 
     let paths = store_paths(args.source, args.system)?;
@@ -305,20 +304,8 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
     failpoint("generation-before-manifest")?;
     write(&manifest_path, &manifest, 0o644)?;
     failpoint("generation-after-manifest")?;
-    write(
-        &tx_path,
-        &json!({
-            "schema": "airlock.closure-store.transaction.v1",
-            "id": transaction,
-            "domain": args.domain,
-            "generation": generation,
-            "status": "committed",
-            "activated": args.activate,
-            "committed_at": now(),
-            "manifest": manifest_path,
-        }),
-        0o644,
-    )?;
+    journal.commit_generation(&manifest_path, args.activate)?;
+    write(&tx_path, &journal, 0o644)?;
     failpoint("generation-after-tx-commit")?;
 
     manifest["status"] = json!("committed");
