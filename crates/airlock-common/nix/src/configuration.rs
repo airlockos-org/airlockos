@@ -22,6 +22,29 @@ pub mod references;
 
 pub mod topology;
 
+crate::wire::string_enum! {
+    /// Schema identifiers of the resolver's retained build evidence.
+    pub enum SourceBuildSchema ("configuration source build schema") {
+        /// Build evidence for Qubes templates.
+        Template => "airlock.template-builds.v1",
+        /// Build evidence for sources belonging to native Linux domains.
+        LinuxDomain => "airlock.nix-domain-builds.v1",
+        /// Build evidence for host profile and boot sources.
+        System => "airlock.system-builds.v1",
+    }
+}
+
+impl SourceBuildSchema {
+    /// Artifact name used in the compatibility build report and combined log.
+    pub const fn family(self) -> &'static str {
+        match self {
+            Self::Template => "template",
+            Self::LinuxDomain => "nix-domain",
+            Self::System => "system",
+        }
+    }
+}
+
 /// Admitted local source trees used to compile an editable configuration candidate.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -6,8 +6,8 @@ use super::{Config, io, workspace};
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
-        ArchiveSummary, CandidateDocuments, CandidateFiles, SubmittedConfiguration,
-        ValidatedConfiguration, ValidationRecord, file_hash,
+        ArchiveSummary, CandidateDocuments, CandidateFiles, SourceBuildSchema,
+        SubmittedConfiguration, ValidatedConfiguration, ValidationRecord, file_hash,
         references::ReferenceReport,
         setup::SetupSummary,
         system::{ApplyReceipt, ApplyStatus},
@@ -47,10 +47,13 @@ const DOCUMENTS: &[(&str, Option<&str>)] = &[
     ("setup.json", None),
     ("topology.json", Some("airlock.qubes-topology.v1")),
     ("validated-topology.json", Some("airlock.qubes-topology.v1")),
-    ("template-builds.json", Some("airlock.template-builds.v1")),
+    (
+        "template-builds.json",
+        Some(SourceBuildSchema::Template.as_str()),
+    ),
     (
         "nix-domain-builds.json",
-        Some("airlock.nix-domain-builds.v1"),
+        Some(SourceBuildSchema::LinuxDomain.as_str()),
     ),
     (
         "nix-domain-materializations.json",
@@ -65,7 +68,10 @@ const DOCUMENTS: &[(&str, Option<&str>)] = &[
     ("resolved-system.json", Some("airlock.system.v1")),
     ("system-plan.json", None),
     ("system-apply.json", None),
-    ("system-builds.json", Some("airlock.system-builds.v1")),
+    (
+        "system-builds.json",
+        Some(SourceBuildSchema::System.as_str()),
+    ),
     ("systemd-actions.json", Some("airlock.systemd-actions.v1")),
     ("validation.json", None),
     ("manifest.json", None),

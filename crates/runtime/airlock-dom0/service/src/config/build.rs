@@ -3,8 +3,9 @@
 use super::io::{self, Operation};
 use crate::process::Files;
 use airlock_nix_core::{
+    admission::CheckStatus,
     configuration::{
-        ResolvedConfiguration, ValidatedConfiguration,
+        ResolvedConfiguration, SourceBuildSchema, ValidatedConfiguration,
         system::{Dom0, Profile, SourceDescriptor, activation_path, direct_path},
         topology::TopologySources,
     },
@@ -12,7 +13,7 @@ use airlock_nix_core::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -142,6 +143,39 @@ struct Resolver<'a> {
     retained: PathBuf,
 }
 
+#[derive(Deserialize, Serialize)]
+struct BuildReport {
+    /// Schema corresponding to the template, Linux domain or host artifact report.
+    schema: SourceBuildSchema,
+    /// Completed and failed builds in the order the resolver attempted them.
+    builds: Vec<BuildObservation>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct BuildObservation {
+    /// Nix attribute selected from the typed source declaration.
+    attr: String,
+    /// Optional child path within the build output, with empty meaning the output itself.
+    subpath: String,
+    /// Result of building and inspecting the requested source.
+    status: CheckStatus,
+    /// Store path printed by Nix, or an empty string when the build had no output.
+    output_path: String,
+    /// Requested source within the reported build output.
+    source_path: PathBuf,
+    /// Durable command output path for this build attempt.
+    log: PathBuf,
+    /// Template name for the template report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    template: Option<String>,
+    /// Qubes domain name for the Linux domain report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    domain: Option<String>,
+    /// Artifact name for the domain or host report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    component: Option<String>,
+}
+
 impl Resolver<'_> {
     /// Resolve a build reference or retain a direct source, updating only that descriptor.
     fn resolve(
@@ -150,26 +184,25 @@ impl Resolver<'_> {
         declared: &SourceDescriptor,
         kind: &str,
         owner: &str,
-        family: &str,
+        schema: SourceBuildSchema,
     ) -> Result<()> {
         let direct = declared.direct()?;
         let reference = declared.source_ref.as_ref();
-        if reference.is_none() && (direct.is_none() || family == "template") {
+        if reference.is_none() && (direct.is_none() || schema == SourceBuildSchema::Template) {
             return Ok(());
         }
-        let retained_name = if family == "nix-domain" {
+        let family = schema.family();
+        let retained_name = if schema == SourceBuildSchema::LinuxDomain {
             format!("nix-domain-{owner}-{kind}")
         } else {
             kind.into()
         };
         let source = if let Some(reference) = reference {
             let (attr, subpath) = reference.selection()?;
-            let label = if family == "template" {
-                owner.to_owned()
-            } else if family == "nix-domain" {
-                format!("{owner}-{kind}")
-            } else {
-                kind.to_owned()
+            let label = match schema {
+                SourceBuildSchema::Template => owner.to_owned(),
+                SourceBuildSchema::LinuxDomain => format!("{owner}-{kind}"),
+                SourceBuildSchema::System => kind.to_owned(),
             };
             let stem = format!("config-apply-{family}-build-{label}", label = safe(&label));
             let log = self.operation.file(&format!("{stem}.log"));
@@ -223,23 +256,30 @@ impl Resolver<'_> {
                 );
                 validate(kind, &physical(&source), descriptor)
             });
-            let mut record = json!({"attr":attr,"subpath":subpath,"status":if result.is_ok() {"passed"} else {"failed"},"output_path":output_path,"source_path":source,"log":log});
-            match family {
-                "template" => record["template"] = json!(owner),
-                "nix-domain" => {
-                    record["domain"] = json!(owner);
-                    record["component"] = json!(kind);
-                }
-                _ => record["component"] = json!(kind),
-            }
+            let record = BuildObservation {
+                attr: attr.into(),
+                subpath: subpath.into(),
+                status: if result.is_ok() {
+                    CheckStatus::Passed
+                } else {
+                    CheckStatus::Failed
+                },
+                output_path: output_path.clone(),
+                source_path: source.clone(),
+                log: log.clone(),
+                template: (schema == SourceBuildSchema::Template).then(|| owner.into()),
+                domain: (schema == SourceBuildSchema::LinuxDomain).then(|| owner.into()),
+                component: (schema != SourceBuildSchema::Template).then(|| kind.into()),
+            };
             let receipt = self
                 .operation
                 .file(&format!("config-apply-{family}-builds.json"));
-            let mut builds: Value = crate::state::read(&receipt)?;
-            builds["builds"]
-                .as_array_mut()
-                .context("source build inventory")?
-                .push(record);
+            let mut builds: BuildReport = crate::state::read(&receipt)?;
+            ensure!(
+                builds.schema == schema,
+                "source build inventory schema differs"
+            );
+            builds.builds.push(record);
             io::save(&receipt, &builds)?;
             let mut combined = fs::OpenOptions::new().append(true).open(
                 self.operation
@@ -368,14 +408,18 @@ fn resolve(
         &operation.file("config-apply-system-validated.json"),
         &system,
     )?;
-    for (family, schema) in [
-        ("template", "airlock.template-builds.v1"),
-        ("nix-domain", "airlock.nix-domain-builds.v1"),
-        ("system", "airlock.system-builds.v1"),
+    for schema in [
+        SourceBuildSchema::Template,
+        SourceBuildSchema::LinuxDomain,
+        SourceBuildSchema::System,
     ] {
+        let family = schema.family();
         io::save(
             &operation.file(&format!("config-apply-{family}-builds.json")),
-            &json!({"schema":schema,"builds":[]}),
+            &BuildReport {
+                schema,
+                builds: Vec::new(),
+            },
         )?;
         fs::write(
             operation.file(&format!("config-apply-{family}-builds.log")),
@@ -393,7 +437,13 @@ fn resolve(
             .get_mut("templates")
             .and_then(|value| value.get_mut(name))
             .context("missing declared template")?;
-        resolver.resolve(template, declared, "template", name, "template")?;
+        resolver.resolve(
+            template,
+            declared,
+            "template",
+            name,
+            SourceBuildSchema::Template,
+        )?;
     }
     for (name, component, declared) in sources.linux_sources() {
         let descriptor = topology
@@ -402,14 +452,26 @@ fn resolve(
             .and_then(|value| value.get_mut("backend"))
             .and_then(|value| value.get_mut(component))
             .context("missing declared Linux source")?;
-        resolver.resolve(descriptor, declared, component, name, "nix-domain")?;
+        resolver.resolve(
+            descriptor,
+            declared,
+            component,
+            name,
+            SourceBuildSchema::LinuxDomain,
+        )?;
     }
     for (component, declared) in host.into_iter().flat_map(Dom0::sources) {
         let descriptor = component
             .split('.')
             .try_fold(&mut system, |value, key| value.get_mut(key))
             .context("missing declared host source")?;
-        resolver.resolve(descriptor, declared, component, "dom0", "system")?;
+        resolver.resolve(
+            descriptor,
+            declared,
+            component,
+            "dom0",
+            SourceBuildSchema::System,
+        )?;
     }
     io::save(&operation.file("config-apply-topology.json"), &topology)?;
     io::save(&operation.file("config-apply-system.json"), &system)?;
