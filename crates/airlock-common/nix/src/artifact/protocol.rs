@@ -253,7 +253,11 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for ReceiverReply<T> {
             Schema::Probe => ProbeMiss::deserialize(value).map(Self::ProbeMiss),
             Schema::Request => MissingObjects::deserialize(value).map(Self::Missing),
             Schema::Error => Failure::deserialize(value).map(Self::Failure),
-            _ => T::deserialize(value).map(Self::Receipt),
+            _ => {
+                return T::deserialize(value).map(Self::Receipt).map_err(|error| {
+                    serde::de::Error::custom(format!("invalid pool admission receipt: {error}"))
+                });
+            }
         };
         reply.map_err(serde::de::Error::custom)
     }
