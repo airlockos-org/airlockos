@@ -5,6 +5,7 @@ use super::records::{
     RetirementReceipt, RetirementStatus,
     manifest::{
         GenerationDetails, GenerationKernel, GenerationManifest, GenerationRoot, Retention, Status,
+        StoreView,
     },
     transaction::PoolTransaction,
 };
@@ -325,7 +326,7 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         object_admission_seconds: admission_seconds,
         view_preparation_seconds: started.elapsed().as_secs_f64(),
     };
-    let mut diagnostics = storage_diagnostics(serde_json::to_value(&view)?)?;
+    let mut diagnostics = storage_diagnostics(&view)?;
     let canonical_view_image = view
         .canonical_image
         .clone()
@@ -390,23 +391,66 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         records::select(root, args.domain, generation)?;
     }
 
-    for (key, value) in json!({
-        "status": "passed", "timings": timings, "pool_root": root,
-        "previous_generation": previous,
-        "current_generation": records::current(root, args.domain)?,
-        "activated": args.activate, "retained": args.retain,
-        "root_artifact": manifest.details.root.as_ref().and_then(GenerationRoot::artifact),
-        "verification": manifest.details.verification, "store": manifest.store,
-        "objects_total": paths.len(), "objects_admitted": admitted.len(),
-        "objects_reused": reused.len(), "admitted": admitted, "reused": reused,
-        "canonical_view_image": canonical_view_image,
-        "view_size": view_size,
-    })
-    .as_object()
-    .context("invalid admission diagnostics")?
-    {
-        diagnostics.insert(key.clone(), value.clone());
+    #[derive(Serialize)]
+    struct AdmissionDiagnostics<'a, T: Serialize> {
+        /// Successful local generation admission.
+        status: CheckStatus,
+        /// Measurements of the view construction.
+        timings: Timings,
+        /// Pool selected by the local command.
+        pool_root: &'a Path,
+        /// Selection before admitting this generation.
+        previous_generation: Option<u64>,
+        /// Selection after this operation, including an absent selection.
+        current_generation: Option<u64>,
+        /// Whether the command selected the newly committed generation.
+        activated: bool,
+        /// Whether explicit retention was requested.
+        retained: bool,
+        /// Root artifact of the committed generation, if present.
+        root_artifact: Option<&'a airlock_nix_core::root_artifact::RootDescriptor>,
+        /// Verification performed for the source tree.
+        verification: &'a Option<VerificationReport<CheckOutcome>>,
+        /// The exact committed storage declaration.
+        store: &'a StoreView,
+        /// Number of paths in the complete closure.
+        objects_total: usize,
+        /// Number of paths admitted during this operation.
+        objects_admitted: usize,
+        /// Number of objects reused from the pool.
+        objects_reused: usize,
+        /// Reports for new objects.
+        admitted: &'a [T],
+        /// Reports for previously admitted objects.
+        reused: &'a [T],
+        /// Canonical metadata image measured for this receipt.
+        canonical_view_image: &'a Path,
+        /// Observed size of the metadata image.
+        view_size: u64,
     }
+    diagnostics.extend(diagnostic_fields(&AdmissionDiagnostics {
+        status: CheckStatus::Passed,
+        timings,
+        pool_root: root,
+        previous_generation: previous,
+        current_generation: records::current(root, args.domain)?,
+        activated: args.activate,
+        retained: args.retain,
+        root_artifact: manifest
+            .details
+            .root
+            .as_ref()
+            .and_then(GenerationRoot::artifact),
+        verification: &manifest.details.verification,
+        store: &manifest.store,
+        objects_total: paths.len(),
+        objects_admitted: admitted.len(),
+        objects_reused: reused.len(),
+        admitted: &admitted,
+        reused: &reused,
+        canonical_view_image: &canonical_view_image,
+        view_size,
+    })?);
 
     Ok(crate::model::GenerationReceipt {
         schema: Some(airlock_nix_core::admission::GenerationReceiptSchema::Admission),
@@ -437,11 +481,43 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
     })
 }
 
-/// Preserve compatibility fields as diagnostics without shadowing the structured receipt.
-fn storage_diagnostics(value: Value) -> Result<serde_json::Map<String, Value>> {
-    let Value::Object(mut diagnostics) = value else {
-        anyhow::bail!("invalid store record");
+fn diagnostic_fields(value: &impl Serialize) -> Result<serde_json::Map<String, Value>> {
+    let Value::Object(fields) = serde_json::to_value(value)? else {
+        anyhow::bail!("invalid diagnostic report");
     };
+    Ok(fields)
+}
+
+/// Preserve compatibility fields as diagnostics without shadowing the structured receipt.
+fn storage_diagnostics(view: &StoreView) -> Result<serde_json::Map<String, Value>> {
+    use std::path::PathBuf;
+
+    #[derive(Serialize)]
+    struct ViewDiagnostics<'a> {
+        /// Canonical files and their integrity binding.
+        #[serde(flatten)]
+        binding: &'a views::ViewBinding,
+        /// Paths retained in this closure.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        paths: Option<&'a [StorePath]>,
+        /// Historical alias for the canonical metadata image.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        canonical_image: Option<&'a Path>,
+        /// Canonical file containing the retained object names.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        canonical_object_refs: Option<&'a Path>,
+        /// Number of objects in the view when recorded.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        object_count: Option<u64>,
+    }
+    let mut diagnostics = diagnostic_fields(&ViewDiagnostics {
+        binding: &view.binding,
+        paths: view.paths.as_deref(),
+        canonical_image: view.canonical_image.as_ref().map(PathBuf::as_path),
+        canonical_object_refs: view.canonical_object_refs.as_ref().map(PathBuf::as_path),
+        object_count: view.object_count,
+    })?;
+    diagnostics.extend(view.properties.clone());
     for key in [
         "schema",
         "domain",
@@ -821,27 +897,33 @@ pub(super) fn observe_generation(
         .to_owned();
     let view_size = fs::metadata(&physical)?.len();
 
-    let mut diagnostics = storage_diagnostics(serde_json::to_value(&view)?)?;
+    let mut diagnostics = storage_diagnostics(&view)?;
     for field in ["root_artifact", "root_image", "view_size"] {
         diagnostics.remove(field);
     }
-    diagnostics.extend([
-        (
-            "previous_generation".into(),
-            json!(details.previous_generation.flatten()),
-        ),
-        (
-            "canonical_view_image".into(),
-            json!(view.binding.canonical_metadata_image),
-        ),
-        (
-            "canonical_metadata_image".into(),
-            json!(view.binding.canonical_metadata_image),
-        ),
-        ("objects_total".into(), json!(view.object_count)),
-        ("objects_admitted".into(), json!(0)),
-        ("objects_reused".into(), json!(view.object_count)),
-    ]);
+    #[derive(Serialize)]
+    struct RetainedViewDiagnostics<'a> {
+        /// Selection before the recorded admission, if any.
+        previous_generation: Option<GenerationId>,
+        /// Historical alias for the canonical metadata image.
+        canonical_view_image: Option<&'a Path>,
+        /// Canonical metadata image for this view.
+        canonical_metadata_image: Option<&'a Path>,
+        /// Total objects when the manifest recorded a count.
+        objects_total: Option<u64>,
+        /// Reading a retained view admits no objects.
+        objects_admitted: u64,
+        /// Objects reused with the retained view when counted.
+        objects_reused: Option<u64>,
+    }
+    diagnostics.extend(diagnostic_fields(&RetainedViewDiagnostics {
+        previous_generation: details.previous_generation.flatten(),
+        canonical_view_image: view.binding.canonical_metadata_image.as_deref(),
+        canonical_metadata_image: view.binding.canonical_metadata_image.as_deref(),
+        objects_total: view.object_count,
+        objects_admitted: 0,
+        objects_reused: view.object_count,
+    })?);
 
     let root_artifact = details
         .root
