@@ -1,7 +1,7 @@
 //! Service-specific observation over the shared bounded process transport.
 
 use airlock_machine_core::model::MachineStatus;
-pub(crate) use airlock_nix_core::runtime::process::{LIMIT, OwnedChild, output, rpc, run, text};
+pub(crate) use airlock_nix_core::runtime::process::{LIMIT, OwnedChild, output, run, text};
 use airlock_nix_core::runtime::{Result, decode, protocol::control::STATUS_REQUEST};
 use std::{process::Command, time::Duration};
 

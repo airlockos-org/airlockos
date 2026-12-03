@@ -3,7 +3,7 @@
 
 use super::super::{Error, Result, require};
 use crate::{
-    admission::AdmissionReceipt,
+    admission::{AdmissionReceipt, TransferCounts},
     identity::{GitRevision, GuestName, LockHash, PreparedPlanId, ReviewId},
     review::DeploymentPlan,
     store_path::StorePath,
@@ -181,6 +181,48 @@ impl PlannedDeployment {
             details: serde_json::from_value(metadata)?,
         }
         .try_into()
+    }
+
+    /// Build a reply from a typed transport report while retaining the flat wire shape.
+    pub fn from_report(plan: DeploymentPlan, report: &impl Serialize) -> Result<Self> {
+        Self::new(plan, serde_json::to_value(report)?)
+    }
+
+    /// Add a typed observation to the reply without changing its validated effects.
+    pub fn add_report(&mut self, report: &impl Serialize) -> Result<()> {
+        let Value::Object(fields) = serde_json::to_value(report)? else {
+            return Err(Error::Message("deployment report must be an object".into()));
+        };
+        require(
+            ["unit", "plan", "source_release", "prepared", "candidate"]
+                .iter()
+                .all(|key| !fields.contains_key(*key)),
+            "deployment report contains a reserved field",
+        )?;
+        self.0.details.extend(fields);
+        Ok(())
+    }
+
+    /// Read the transfer measurements before adding counts from other stages.
+    pub fn transfer_counts(&self) -> Result<TransferCounts> {
+        Ok(TransferCounts::deserialize(
+            serde::de::value::MapDeserializer::new(
+                self.0
+                    .details
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value)),
+            ),
+        )?)
+    }
+
+    /// Preserve existing timing extensions when adding controller measurements.
+    pub fn timing_extensions(&self) -> Map<String, Value> {
+        self.0
+            .details
+            .get("timings")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Bind the result to the transported release and its reusable plan, if one was saved.

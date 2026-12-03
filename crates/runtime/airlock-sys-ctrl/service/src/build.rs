@@ -28,7 +28,7 @@ use airlock_nix_core::{
 };
 use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -221,23 +221,131 @@ pub(super) struct BuiltRelease {
 }
 
 impl Outcome {
-    fn deployment(result: Value, grant: &Grant) -> Result<Self> {
-        match grant.header.action {
-            Action::MachinePlan | Action::GuestPlan => {
-                let planned: PlannedDeployment = serde_json::from_value(result)?;
-                check_plan(planned.plan(), grant)?;
-                Ok(Self::Planned(planned))
-            }
-            Action::MachineApply | Action::GuestApply => {
-                let started: StartedDeployment = serde_json::from_value(result)?;
-                check_plan(started.planned.plan(), grant)?;
-                Ok(Self::Started(started))
-            }
-            Action::MachineBuild => Err(Error::Message(
-                "unexpected deployment reply for build".into(),
+    fn planned_mut(&mut self) -> Result<&mut PlannedDeployment> {
+        match self {
+            Self::Planned(plan) => Ok(plan),
+            Self::Started(started) => Ok(&mut started.planned),
+            Self::Built(_) => Err(Error::Message(
+                "unexpected build result in deployment".into(),
             )),
         }
     }
+
+    fn checked(mut self, grant: &Grant) -> Result<Self> {
+        check_plan(self.planned_mut()?.plan(), grant)?;
+        Ok(self)
+    }
+
+    fn rpc(service: &str, request: &impl Serialize, grant: &Grant) -> Result<Self> {
+        use airlock_nix_core::runtime::process::rpc_decoded;
+        let outcome = match grant.header.action {
+            Action::MachinePlan | Action::GuestPlan => {
+                Self::Planned(rpc_decoded(service, request, None)?)
+            }
+            Action::MachineApply | Action::GuestApply => {
+                Self::Started(rpc_decoded(service, request, None)?)
+            }
+            Action::MachineBuild => {
+                return Err(Error::Message(
+                    "unexpected deployment reply for build".into(),
+                ));
+            }
+        };
+        outcome.checked(grant)
+    }
+}
+
+#[derive(Serialize)]
+struct GuestBuildReport {
+    /// Publication evidence for the guest's compiled artifacts.
+    build_publication: cache::PublicationRecord,
+}
+
+#[derive(Serialize)]
+struct PreparedBuildReport {
+    /// Time spent building during prepared apply, which reuses the existing build.
+    build_seconds: u64,
+}
+
+#[derive(Serialize)]
+struct GuestTransfer {
+    /// Whether an existing guest generation was reused.
+    generation_reused: Option<bool>,
+    /// Number of objects in the closure.
+    objects_total: Option<usize>,
+    /// Number of objects reused from the receiver.
+    objects_reused: Option<usize>,
+    /// Number of objects sent by the controller.
+    objects_transferred: Option<usize>,
+    /// Number of payload bytes sent for objects.
+    payload_bytes_transferred: Option<u64>,
+    /// Identity of the admitted root image when present.
+    root_artifact: Option<RootDescriptor>,
+    /// Whether the receiver already had the root image.
+    root_reused: Option<bool>,
+    /// Number of payload bytes sent for the root image.
+    root_payload_bytes_transferred: Option<u64>,
+    /// Logical size of the root image when supplied.
+    root_logical_bytes: Option<u64>,
+    /// Allocated bytes recorded for the root image.
+    root_allocated_bytes: Option<u64>,
+    /// Receiver-specific timing diagnostics.
+    timings: Option<Value>,
+}
+
+impl From<&AdmissionReceipt> for GuestTransfer {
+    fn from(receipt: &AdmissionReceipt) -> Self {
+        let traffic = &receipt.traffic;
+        Self {
+            generation_reused: receipt.generation_reused,
+            objects_total: traffic.objects_total,
+            objects_reused: traffic.objects_reused,
+            objects_transferred: traffic.objects_transferred,
+            payload_bytes_transferred: traffic.payload_bytes_transferred,
+            root_artifact: receipt.root_artifact.clone(),
+            root_reused: traffic.root_reused,
+            root_payload_bytes_transferred: traffic.root_payload_bytes_transferred,
+            root_logical_bytes: traffic.root_logical_bytes.flatten(),
+            root_allocated_bytes: traffic.root_allocated_bytes,
+            timings: receipt.diagnostics.get("timings").cloned(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RootSizes {
+    /// Logical size of the root before sparse encoding.
+    logical_bytes: Option<u64>,
+    /// Bytes allocated for the retained root.
+    allocated_bytes: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct MachineTimings {
+    /// Time spent querying package metadata on the controller.
+    machine_metadata_seconds: f64,
+    /// Measurements supplied by the receiver.
+    #[serde(flatten)]
+    receiver: serde_json::Map<String, Value>,
+}
+
+#[derive(Serialize)]
+struct MachineTransferReport {
+    /// Total object counts across preparation and plan or apply.
+    #[serde(flatten)]
+    counts: TransferCounts,
+    /// Original producer evidence for candidate preparation.
+    candidate_preparation: TransferredMachineAdmission,
+    /// Elapsed time since candidate preparation began.
+    elapsed_seconds: f64,
+    /// Combined controller and receiver measurements.
+    timings: MachineTimings,
+    /// Time measured during compilation.
+    build_seconds: f64,
+    /// Transfer observations grouped by guest.
+    guest_transfer: BTreeMap<GuestName, GuestTransfer>,
+    /// Root sizes grouped by content identity.
+    root_inventory: BTreeMap<String, RootSizes>,
 }
 
 pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Result<Outcome> {
@@ -292,15 +400,10 @@ pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -
     } else {
         "airlock.Ctrl.GuestApply"
     };
-    let mut result = progress::phase("planning_guest", || process::rpc(service, &request, None))?;
-    result
-        .as_object_mut()
-        .ok_or_else(|| Error::Message("invalid guest deployment response".into()))?
-        .insert(
-            "build_publication".into(),
-            serde_json::to_value(publication)?,
-        );
-    let outcome = Outcome::deployment(result, grant)?;
+    let mut outcome = progress::phase("planning_guest", || Outcome::rpc(service, &request, grant))?;
+    outcome.planned_mut()?.add_report(&GuestBuildReport {
+        build_publication: publication,
+    })?;
 
     records::save(
         store,
@@ -459,7 +562,7 @@ fn send_release(
         if let Some(prepared) = planned.prepared_for(&transport) {
             grant.check(lock)?;
             check_plan(planned.plan(), grant)?;
-            let mut result = process::rpc(
+            let mut outcome = Outcome::rpc(
                 "airlock.Ctrl.MachineApply",
                 &MachineDeploymentRequest {
                     schema: MachineDeploymentSchema::V2,
@@ -472,13 +575,11 @@ fn send_release(
                     prepared: Some(prepared.clone()),
                     review_authorization: Some(grant.id.clone()),
                 },
-                None,
+                grant,
             )?;
-            result
-                .as_object_mut()
-                .ok_or_else(|| Error::Message("invalid prepared deployment response".into()))?
-                .insert("build_seconds".into(), json!(0));
-            let outcome = Outcome::deployment(result, grant)?;
+            outcome
+                .planned_mut()?
+                .add_report(&PreparedBuildReport { build_seconds: 0 })?;
             records::save(
                 store,
                 &name(grant, "apply"),
@@ -552,66 +653,59 @@ fn send_release(
         records::save(store, &super::build::name(grant, "admissions"), &receipts)?;
     }
 
-    let mut guest_transfer = serde_json::Map::new();
-    let mut root_inventory = serde_json::Map::new();
-    for (name, receipt) in &receipts {
-        let traffic = &receipt.traffic;
-        guest_transfer.insert(
-            name.to_string(),
-            json!({
-                "generation_reused": receipt.generation_reused,
-                "objects_total": traffic.objects_total,
-                "objects_reused": traffic.objects_reused,
-                "objects_transferred": traffic.objects_transferred,
-                "payload_bytes_transferred": traffic.payload_bytes_transferred,
-                "root_artifact": receipt.root_artifact,
-                "root_reused": traffic.root_reused,
-                "root_payload_bytes_transferred": traffic.root_payload_bytes_transferred,
-                "root_logical_bytes": traffic.root_logical_bytes.flatten(),
-                "root_allocated_bytes": traffic.root_allocated_bytes,
-                "timings": receipt.diagnostics.get("timings"),
-            }),
-        );
-        if let Some(root) = &receipt.root_artifact {
-            root_inventory.insert(root.sha256.clone(),json!({"logical_bytes":receipt.traffic.root_logical_bytes.flatten(),"allocated_bytes":receipt.traffic.root_allocated_bytes}));
-        }
-    }
+    let guest_transfer = receipts
+        .iter()
+        .map(|(name, receipt)| (name.clone(), GuestTransfer::from(receipt)))
+        .collect();
+    let root_inventory = receipts
+        .values()
+        .filter_map(|receipt| {
+            let root = receipt.root_artifact.as_ref()?;
+            Some((
+                root.sha256.clone(),
+                RootSizes {
+                    logical_bytes: receipt.traffic.root_logical_bytes.flatten(),
+                    allocated_bytes: receipt.traffic.root_allocated_bytes,
+                },
+            ))
+        })
+        .collect();
 
-    let action = if grant.header.action.is_plan() {
-        "plan"
-    } else {
-        "apply"
-    };
-    let planning = progress::Span::start(if action == "plan" {
+    let is_plan = grant.header.action.is_plan();
+    let action = if is_plan { "plan" } else { "apply" };
+    let planning = progress::Span::start(if is_plan {
         "planning_machine"
     } else {
         "submitting_deployment"
     });
-    let mut result: Value = send_transport(action, &transport, grant, lock, receipts)?;
+    let mut outcome = if is_plan {
+        Outcome::Planned(send_transport(action, &transport, grant, lock, receipts)?)
+    } else {
+        Outcome::Started(send_transport(action, &transport, grant, lock, receipts)?)
+    };
     planning.complete();
-    let measured = TransferCounts::deserialize(&result)?;
-    let totals = measured
+    outcome = outcome.checked(grant)?;
+
+    let plan = outcome.planned_mut()?;
+    let counts = plan
+        .transfer_counts()?
         .checked_add(authorization.counts)
         .ok_or_else(|| Error::Message("transport metric overflow".into()))?;
-    let totals: serde_json::Map<String, Value> =
-        serde_json::from_value(serde_json::to_value(totals)?)?;
-    result
-        .as_object_mut()
-        .ok_or_else(|| Error::Message("invalid machine deployment response".into()))?
-        .extend(totals);
-
-    result["candidate_preparation"] = serde_json::to_value(authorization)?;
-    result["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
-    if !result.get("timings").is_some_and(Value::is_object) {
-        result["timings"] = json!({});
-    }
-    result["timings"]["machine_metadata_seconds"] = json!(metadata_seconds);
+    let mut receiver = plan.timing_extensions();
+    receiver.remove("machine_metadata_seconds");
     let build: MachineBuildRecord = records::read_owned(&name(grant, "build"))?;
-    result["build_seconds"] = json!(build.build_seconds);
-
-    result["guest_transfer"] = Value::Object(guest_transfer);
-    result["root_inventory"] = Value::Object(root_inventory);
-    let outcome = Outcome::deployment(result, grant)?;
+    plan.add_report(&MachineTransferReport {
+        counts,
+        candidate_preparation: authorization,
+        elapsed_seconds: start.elapsed().as_secs_f64(),
+        timings: MachineTimings {
+            machine_metadata_seconds: metadata_seconds,
+            receiver,
+        },
+        build_seconds: build.build_seconds,
+        guest_transfer,
+        root_inventory,
+    })?;
     records::save(
         store,
         &name(grant, action),

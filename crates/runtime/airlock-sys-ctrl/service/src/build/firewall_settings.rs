@@ -128,8 +128,11 @@ pub(super) fn execute(
     if !matches!(profile, "usb-lab" | "qemu-lab") {
         return Ok(None);
     }
-    let status = process::rpc("airlock.Ctrl.MachineControl", &STATUS_REQUEST, None)?;
-    let status: MachineFirewallStatus = serde_json::from_value(status)?;
+    let status: MachineFirewallStatus = airlock_nix_core::runtime::process::rpc_decoded(
+        "airlock.Ctrl.MachineControl",
+        &STATUS_REQUEST,
+        None,
+    )?;
     let firewall = "sys-firewall".parse()?;
     let Some(baseline) = status
         .firewall_parameters
@@ -160,9 +163,9 @@ pub(super) fn execute(
         "airlock.Ctrl.MachineApply"
     };
     let result = progress::phase("planning_firewall_settings", || {
-        process::rpc(service, &request, None)
+        Outcome::rpc(service, &request, grant)
     })?;
-    Ok(Some(Outcome::deployment(result, grant)?))
+    Ok(Some(result))
 }
 
 #[cfg(test)]

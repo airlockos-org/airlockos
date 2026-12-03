@@ -20,6 +20,77 @@ use std::time::Instant;
 
 pub(super) const SCHEMA: &str = MachineDeploymentSchema::V2.as_str();
 
+/// Transport evidence projected into the existing flat plan reply.
+#[derive(Serialize)]
+struct TransferReport<'a, T: Serialize> {
+    /// Version of the machine transport.
+    schema: &'static str,
+    /// Candidate admitted by dom0.
+    release: &'a ReleasePath,
+    /// Counts measured during import.
+    #[serde(flatten)]
+    counts: TransferCounts,
+    /// Timing or reuse information specific to this route.
+    #[serde(flatten)]
+    route: T,
+}
+
+impl<'a, T: Serialize> TransferReport<'a, T> {
+    fn local(release: &'a ReleasePath, route: T) -> Self {
+        Self {
+            schema: SCHEMA,
+            release,
+            counts: TransferCounts {
+                paths_transferred: 0,
+                nar_bytes: 0,
+                compressed_bytes: 0,
+            },
+            route,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PreparedReuse {
+    /// The saved release passed a fresh state check.
+    prepared_reused: bool,
+    /// Time spent checking the prepared candidate.
+    timings: PreparedCheckTiming,
+}
+
+#[derive(Serialize)]
+struct PreparedCheckTiming {
+    /// Elapsed time measured by dom0.
+    prepared_check_seconds: f64,
+}
+
+#[derive(Serialize)]
+struct SettingsOnly {
+    /// No system build was requested by the configuration-only route.
+    build_seconds: u64,
+    /// The candidate changes only firewall settings.
+    settings_only: bool,
+}
+
+#[derive(Serialize)]
+struct ImportedRoute {
+    /// Transport measurements and host-publication timing extensions.
+    timings: ImportedTimings,
+}
+
+#[derive(Serialize)]
+struct ImportedTimings {
+    /// Inventory validation time unless the host supplied the same field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inventory_validation_seconds: Option<f64>,
+    /// Receive and import time unless the host supplied the same field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_decompress_import_seconds: Option<f64>,
+    /// Open-ended measurements from host generation publication.
+    #[serde(flatten)]
+    host: serde_json::Map<String, Value>,
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Request {
@@ -165,13 +236,17 @@ impl Receiver {
             "prepared candidate is stale; run machine-plan again"
         );
         self.bind(header.review_authorization.as_ref(), &saved.candidate)?;
-        let planned = PlannedDeployment::new(
+        let planned = PlannedDeployment::from_report(
             saved.plan,
-            json!({
-                "schema":SCHEMA,"release":saved.candidate,"prepared_reused":true,
-                "paths_transferred":0,"nar_bytes":0,"compressed_bytes":0,
-                "timings":{"prepared_check_seconds":started.elapsed().as_secs_f64()}
-            }),
+            &TransferReport::local(
+                &saved.candidate,
+                PreparedReuse {
+                    prepared_reused: true,
+                    timings: PreparedCheckTiming {
+                        prepared_check_seconds: started.elapsed().as_secs_f64(),
+                    },
+                },
+            ),
         )?
         .for_release(saved.release, Some(token.clone()));
         let unit = self.detach(
@@ -323,23 +398,36 @@ impl Receiver {
         )?
         .checked("pin transport release")?;
         fs::File::open(self.state.join("roots"))?.sync_all()?;
-        let mut result = json!({"schema":SCHEMA,"release":candidate,
-            "paths_transferred":missing.len(),"nar_bytes":imported.nar_bytes,
-            "compressed_bytes":imported.compressed_bytes,"timings":{
-                "inventory_validation_seconds":inventory_seconds,"transfer_decompress_import_seconds":import_seconds}});
-        if let Value::Object(timings) = binding.timings {
-            result["timings"]
-                .as_object_mut()
-                .expect("timings object")
-                .extend(timings);
-        }
+        let host = match binding.timings {
+            Value::Object(timings) => timings,
+            _ => serde_json::Map::new(),
+        };
+        let timings = ImportedTimings {
+            inventory_validation_seconds: (!host.contains_key("inventory_validation_seconds"))
+                .then_some(inventory_seconds),
+            transfer_decompress_import_seconds: (!host
+                .contains_key("transfer_decompress_import_seconds"))
+            .then_some(import_seconds),
+            host,
+        };
+        let report = TransferReport {
+            schema: SCHEMA,
+            release: &candidate,
+            counts: TransferCounts {
+                paths_transferred: missing.len(),
+                nar_bytes: imported.nar_bytes,
+                compressed_bytes: imported.compressed_bytes,
+            },
+            route: ImportedRoute { timings },
+        };
         if action == MachineAction::Plan {
-            let (token, checked) = self.save_prepared(&header, candidate, &engine)?;
-            let planned = PlannedDeployment::new(checked.plan, result)?
+            let (token, checked) = self.save_prepared(&header, candidate.clone(), &engine)?;
+            let planned = PlannedDeployment::from_report(checked.plan, &report)?
                 .for_release(header.release, Some(token));
             return Ok(serde_json::to_value(planned)?);
         }
-        let planned = PlannedDeployment::new(plan, result)?.for_release(header.release, None);
+        let planned =
+            PlannedDeployment::from_report(plan, &report)?.for_release(header.release, None);
         let unit = self.detach(&engine, &["apply", candidate.as_str()])?;
         Ok(serde_json::to_value(StartedDeployment { planned, unit })?)
     }
@@ -358,13 +446,15 @@ impl Receiver {
         let candidate = coordinator.firewall_settings_candidate(&settings)?;
         self.bind(Some(&settings.review_authorization), &candidate)?;
         let checked = self.checked(&self.engine, &candidate)?;
-        let planned = PlannedDeployment::new(
+        let planned = PlannedDeployment::from_report(
             checked.plan,
-            json!({
-                "schema": SCHEMA, "release": candidate,
-                "paths_transferred": 0, "nar_bytes": 0, "compressed_bytes": 0,
-                "build_seconds": 0, "settings_only": true,
-            }),
+            &TransferReport::local(
+                &candidate,
+                SettingsOnly {
+                    build_seconds: 0,
+                    settings_only: true,
+                },
+            ),
         )?;
         if action == MachineAction::Apply {
             let unit = self.detach(
