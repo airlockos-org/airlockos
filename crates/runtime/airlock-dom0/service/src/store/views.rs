@@ -1042,7 +1042,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
 
         mapping.complete();
 
-        let map = BlobMap {
+        let placements = BlobMap {
             extents: items,
             segment_count: Some(segments.len()),
             segments: Some(segments.into_values().collect()),
@@ -1061,7 +1061,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                 "objects": order,
             }))?,
         };
-        let map = serde_json::to_value(map)?;
+        let map = serde_json::to_value(&placements)?;
         let source_map = map.clone();
 
         let temporary_metadata = tempfile::NamedTempFile::new_in(&directory)?;
@@ -1087,7 +1087,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                 let mut archive = tar::Builder::new(std::io::BufWriter::new(source.as_file_mut()));
                 let mut indexing =
                     airlock_nix_core::runtime::progress::Span::start("assembling_file_index");
-                for (completed, item) in items.iter().enumerate() {
+                for (completed, item) in placements.extents.iter().enumerate() {
                     indexing.update(json!({"objects_completed":completed,"objects_total":order.len(),"indexes_reused":reused}));
                     if item.object == ".tar-eof" {
                         continue;

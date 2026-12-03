@@ -378,18 +378,44 @@ pub fn qrexec_declarations(
 ) -> Result<Vec<airlock_machine_planning::ipc_policy::Declaration>> {
     use airlock_machine_planning::ipc_policy::Declaration;
 
+    // Keep the verified declaration independent of the optional wire feature.
+    #[derive(Deserialize)]
+    #[serde(remote = "Declaration", deny_unknown_fields)]
+    struct Rule {
+        // Qrexec service being authorized or denied.
+        service: String,
+        // Exact argument or wildcard.
+        argument: String,
+        // Request origin before endpoint validation.
+        source: String,
+        // Requested destination before endpoint validation.
+        target: String,
+        // Action checked by the verified policy compiler.
+        action: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct PolicyRule(
+        // Verified declaration populated by Serde without a second conversion.
+        #[serde(with = "Rule")] Declaration,
+    );
+
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Policy {
         // Complete ordered rule list, including unconditional denials if declared.
-        rules: Vec<Declaration>,
+        rules: Vec<PolicyRule>,
     }
 
     match policy {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(value) => Ok(Policy::deserialize(value)
             .context("invalid topology qrexec policy")?
-            .rules),
+            .rules
+            .into_iter()
+            .map(|rule| rule.0)
+            .collect()),
     }
 }
 

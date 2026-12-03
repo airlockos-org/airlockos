@@ -13,7 +13,7 @@ path = "src/lib.rs"
 [dependencies]
 airlock-firewall-parameters = { path = "../firewall-parameters" }
 airlock-deployment-core = { path = "../deployment" }
-airlock-machine-planning = { path = "../machine-planning", features = ["wire"] }
+airlock-machine-planning = { path = "../machine-planning" }
 airlock-nix-core = { path = "../nix" }
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }

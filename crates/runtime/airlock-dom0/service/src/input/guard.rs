@@ -222,25 +222,46 @@ impl Guard {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct JournalRecord {
     // Opaque continuation token assigned by journald.
-    #[serde(rename = "__CURSOR")]
+    #[serde(
+        rename = "__CURSOR",
+        default,
+        deserialize_with = "present_field",
+        skip_serializing_if = "Option::is_none"
+    )]
     cursor: Option<JournalField>,
     // Kernel message, when represented as text.
-    #[serde(rename = "MESSAGE")]
+    #[serde(
+        rename = "MESSAGE",
+        default,
+        deserialize_with = "present_field",
+        skip_serializing_if = "Option::is_none"
+    )]
     message: Option<JournalField>,
+    // Remaining journal fields retained in the saved diagnostic evidence.
+    #[serde(flatten)]
+    evidence: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum JournalField {
     Text(
         // Text as emitted in the journal JSON stream.
         String,
     ),
-    // Ignore binary, repeated, and unavailable fields.
-    Other(serde::de::IgnoredAny),
+    Other(
+        // Non-text forms are retained as evidence without interpreting them.
+        serde_json::Value,
+    ),
+}
+
+fn present_field<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<JournalField>, D::Error> {
+    JournalField::deserialize(decoder).map(Some)
 }
 
 impl JournalField {
