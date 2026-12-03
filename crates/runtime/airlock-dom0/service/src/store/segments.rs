@@ -312,6 +312,10 @@ pub(super) fn append(
 
 pub(super) fn extent(root: &Path, meta: &Value, verify: bool) -> Result<Extent> {
     let history = History::decode(meta)?;
+    resolve_extent(root, &history, verify)
+}
+
+fn resolve_extent(root: &Path, history: &History, verify: bool) -> Result<Extent> {
     let claimed = history.current().resolve(root)?;
     let checked = check_extent(root, &claimed, verify)?;
     let location = checked.location();
@@ -468,6 +472,33 @@ impl FragmentOwner {
     }
 }
 
+/// A decoded fragment, retaining its original document for relocation fingerprints.
+pub(super) struct FragmentRecord {
+    /// Original wire fields, including extensions covered by relocation fingerprints.
+    pub(super) document: Value,
+    /// Fragment owner decoded before checking the expected filename.
+    pub(super) owner: FragmentOwner,
+    /// Checked selection of the current extent from the recorded location history.
+    history: History,
+}
+
+impl<'de> Deserialize<'de> for FragmentRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        let document = Value::deserialize(decoder)?;
+        let owner = FragmentOwner::deserialize(&document).map_err(serde::de::Error::custom)?;
+        let history = History::decode(&document).map_err(serde::de::Error::custom)?;
+        Ok(Self { document, owner, history })
+    }
+}
+
+impl FragmentRecord {
+    /// Validate the owner and open the selected extent against the physical pool.
+    pub(super) fn extent(&self, root: &Path, name: &str, verify: bool) -> Result<Extent> {
+        ensure!(self.owner.name()? == name, "fragment owner identity mismatch");
+        resolve_extent(root, &self.history, verify)
+    }
+}
+
 pub(super) fn reusable(root: &Path, path: &str) -> Result<Option<ObjectAdmission>> {
     let name = entry(path)?;
     let object = root.join("objects/metadata").join(format!("{name}.json"));
@@ -476,15 +507,15 @@ pub(super) fn reusable(root: &Path, path: &str) -> Result<Option<ObjectAdmission
         return Ok(None);
     }
     let value: ObjectRecord = read(&object)?;
-    let fragment: Value = read(&fragment)?;
-    let owner = FragmentOwner::decode(&fragment, name)?;
+    let fragment: FragmentRecord = read(&fragment)?;
+    let current = fragment.extent(root, name, false)?;
     ensure!(
         value.identity.path == path
-            && matches!(owner, FragmentOwner::Package { identity } if identity == value.identity),
+            && matches!(fragment.owner, FragmentOwner::Package { identity } if identity == value.identity),
         "object admission identity mismatch"
     );
     ensure!(
-        extent(root, &value.tar_fragment, false)? == extent(root, &fragment, false)?,
+        extent(root, &value.tar_fragment, false)? == current,
         "object extent identity mismatch"
     );
     Ok(Some(ObjectAdmission::new(value, false)))

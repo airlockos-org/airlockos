@@ -231,11 +231,28 @@ fn write_mirror(
             && revision(&object)? == request.mirror().revision,
         "mirror payload differs from confirmed records"
     );
-    if object["tar_fragment"] == canonical {
+    let mirror = segments::ObjectRecord::deserialize(&object)?;
+    if mirror.tar_fragment == canonical {
         return Ok(false);
     }
-    object["tar_fragment"] = canonical;
-    object["tree_materialized"] = json!(false);
+
+    #[derive(serde::Serialize)]
+    struct MirrorUpdate {
+        // Confirmed canonical fragment replacing this mirror's old placement.
+        tar_fragment: Value,
+        // The updated object points at a segment rather than a materialized tree.
+        tree_materialized: bool,
+    }
+
+    let patch = MirrorUpdate {
+        tar_fragment: canonical,
+        tree_materialized: false,
+    };
+    let fields = serde_json::to_value(patch)?;
+    let Value::Object(fields) = fields else {
+        anyhow::bail!("invalid mirror update");
+    };
+    object.as_object_mut().context("invalid object mirror")?.extend(fields);
     let path = root.join("objects/metadata").join(format!("{name}.json"));
     pool_path(root, &path)?;
     write(&path, &object, 0o644)?;

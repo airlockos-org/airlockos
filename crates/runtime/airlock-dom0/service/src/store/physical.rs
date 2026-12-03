@@ -45,10 +45,9 @@ pub(super) fn locations(root: &Path, trace: &Trace) -> Result<Locations> {
 
 /// Authenticate one canonical object record and require an unambiguous current location.
 pub(super) fn object(root: &Path, name: &str) -> Result<(Value, segments::Extent)> {
-    let value: Value = read(&segments::object_metadata(root, name)?)?;
-    segments::FragmentOwner::decode(&value, name)?;
-    let extent = segments::extent(root, &value, true)?;
-    Ok((value, extent))
+    let record: segments::FragmentRecord = read(&segments::object_metadata(root, name)?)?;
+    let extent = record.extent(root, name, true)?;
+    Ok((record.document, extent))
 }
 
 /// Convert an already checked canonical range without truncating its coordinates.
