@@ -629,6 +629,8 @@ fn namespace_candidate_binding_checks_pool_identity_and_baseline() -> Result<()>
     let machine = Machine::new()?;
     let mut receipt = machine.receipt();
     save(machine.path("receipts.json"), &json!({"usr-home": receipt}))?;
+    use std::os::unix::fs::PermissionsExt;
+    let host = machine.path("host");
     for name in [
         "release.json",
         "topology.json",
@@ -637,9 +639,11 @@ fn namespace_candidate_binding_checks_pool_identity_and_baseline() -> Result<()>
     ] {
         fs::copy(
             machine.physical(&machine.candidate).join(name),
-            machine.path("host").join(name),
+            host.join(name),
         )?;
+        fs::set_permissions(host.join(name), fs::Permissions::from_mode(0o444))?;
     }
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o555))?;
     let result = machine.run(
         &["machine-bind", HOST, "/var/lib/airlock/receipts.json"],
         None,
@@ -679,6 +683,7 @@ fn namespace_candidate_binding_checks_pool_identity_and_baseline() -> Result<()>
         "identity mismatch",
     );
 
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o755))?;
     let machine = Machine::new()?;
     let baseline_path = machine.physical(&machine.baseline).join("release.json");
     let mut baseline = read(&baseline_path)?;
