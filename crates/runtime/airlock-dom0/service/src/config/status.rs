@@ -3,13 +3,19 @@
 use crate::{process::Runner, setup_config::report};
 use airlock_nix_core::{
     Error,
-    configuration::system::{ApplyReceipt, PlanAction, RebootEvidence, SwitchAction},
+    admission::CheckStatus,
+    configuration::{
+        AttemptStatus,
+        setup::SetupSummary,
+        system::{ApplyReceipt, PlanAction, RebootEvidence, SwitchAction},
+        vault::AttemptSchema,
+    },
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -136,6 +142,63 @@ struct RestartObservation {
     restart_actions: Option<Vec<report::SetupEvent>>,
 }
 
+/// Status needs the topology's resource names and policy size even for legacy declarations.
+#[derive(Default, Deserialize)]
+struct TopologyObservation {
+    /// Declared domain names, independent of the backend configuration they name.
+    domains: Option<BTreeMap<String, IgnoredAny>>,
+    /// Declared template names, with backend data omitted from this observation.
+    templates: Option<BTreeMap<String, IgnoredAny>>,
+    /// Declared kernel names, with installation data omitted from this observation.
+    kernels: Option<BTreeMap<String, IgnoredAny>>,
+    /// Policy evidence used only to compare counts with the installed policy file.
+    qrexec_policy: Option<PolicyObservation>,
+}
+
+#[derive(Deserialize)]
+struct PolicyObservation {
+    /// Declared rules. Status counts them without interpreting their permissions.
+    rules: Option<Vec<IgnoredAny>>,
+}
+
+#[derive(Serialize)]
+struct QvmDomain {
+    /// VM name returned by qvm-ls, including domains outside the configured topology.
+    name: String,
+    /// Qubes VM class as reported by qvm-ls.
+    #[serde(rename = "class")]
+    class_name: String,
+    /// Reported power state; an omitted column has an empty display value.
+    state: String,
+    /// Template reported by Qubes, if applicable.
+    template: String,
+    /// Qubes display label.
+    label: String,
+}
+
+impl QvmDomain {
+    /// Decode the requested qvm-ls columns in order for display and name matching.
+    fn from_row(row: &str) -> Self {
+        let mut columns = row.split('|').map(str::to_owned);
+        Self {
+            name: columns.next().unwrap_or_default(),
+            class_name: columns.next().unwrap_or_default(),
+            state: columns.next().unwrap_or_default(),
+            template: columns.next().unwrap_or_default(),
+            label: columns.next().unwrap_or_default(),
+        }
+    }
+}
+
+/// Apply outcome exposed by legacy reports even when full attempt coordinates are absent.
+#[derive(Deserialize)]
+struct ApplyObservation {
+    /// Envelope identifies this as apply evidence, rather than an archive report.
+    schema: AttemptSchema,
+    /// Compatibility helper's reported result.
+    status: CheckStatus,
+}
+
 /// Return stable unique nonempty reason or guest strings from restart observations.
 fn unique<'a>(
     actions: &'a [report::SetupEvent],
@@ -163,18 +226,22 @@ pub(super) fn observe() -> Result<StatusSnapshot> {
         "AIRLOCK_CONFIG_STATUS_CURRENT_TOPOLOGY_JSON",
         state.join("current-topology.json"),
     );
-    let boot = crate::state::configuration(&boot_path).unwrap_or(Value::Null);
-    let current = read(&current_path);
+    let boot: Option<TopologyObservation> = crate::state::configuration(&boot_path).ok().flatten();
+    let current: Option<TopologyObservation> =
+        airlock_nix_core::state::read_json(&current_path, 32 * 1024 * 1024)
+            .ok()
+            .flatten();
+    let (boot_present, current_present) = (boot.is_some(), current.is_some());
     let (topology_path, topology_source, topology) = if let Some(override_path) =
         std::env::var_os("AIRLOCK_CONFIG_STATUS_TOPOLOGY_JSON").filter(|value| !value.is_empty())
     {
         let path = PathBuf::from(override_path);
-        let value = crate::state::configuration(&path).unwrap_or(Value::Null);
+        let value = crate::state::configuration(&path).ok().flatten();
         (path, "override", value)
-    } else if !current.is_null() {
-        (current_path.clone(), "current", current.clone())
+    } else if current_present {
+        (current_path.clone(), "current", current)
     } else {
-        (boot_path.clone(), "boot", boot.clone())
+        (boot_path.clone(), "boot", boot)
     };
     let setup_path = path(
         "AIRLOCK_CONFIG_STATUS_SETUP_JSON",
@@ -271,7 +338,11 @@ pub(super) fn observe() -> Result<StatusSnapshot> {
             &[],
         ) {
             Ok(output) if output.status.success() && !output.limited => {
-                let domains=String::from_utf8(output.stdout)?.lines().filter(|line|!line.is_empty()).map(|line|{let cols=line.split('|').collect::<Vec<_>>();json!({"name":cols[0],"class":cols.get(1).copied().unwrap_or(""),"state":cols.get(2).copied().unwrap_or(""),"template":cols.get(3).copied().unwrap_or(""),"label":cols.get(4).copied().unwrap_or("")})}).collect::<Vec<_>>();
+                let domains = String::from_utf8(output.stdout)?
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .map(QvmDomain::from_row)
+                    .collect::<Vec<_>>();
                 ("ok", domains)
             }
             _ => ("failed", Vec::new()),
@@ -279,21 +350,17 @@ pub(super) fn observe() -> Result<StatusSnapshot> {
     } else {
         ("missing", Vec::new())
     };
+    let topology_present = topology.is_some();
+    let topology = topology.unwrap_or_default();
+    let declared = topology.domains.unwrap_or_default();
     let managed = domains
         .iter()
-        .filter(|domain| {
-            domain["name"]
-                .as_str()
-                .is_some_and(|name| topology["domains"].get(name).is_some())
-        })
-        .cloned()
+        .filter(|domain| declared.contains_key(&domain.name))
         .collect::<Vec<_>>();
-    let keys = |key: &str| {
-        topology[key]
-            .as_object()
-            .map(|values| values.keys().cloned().collect::<Vec<_>>())
-            .unwrap_or_default()
-    };
+    let expected_rules = topology
+        .qrexec_policy
+        .and_then(|policy| policy.rules)
+        .map_or(0, |rules| rules.len());
     let policy = path(
         "AIRLOCK_QUBES_POLICY_DIR",
         "/var/lib/airlock/qubes-policy.d",
@@ -312,11 +379,15 @@ pub(super) fn observe() -> Result<StatusSnapshot> {
             !line.is_empty() && !line.starts_with('#')
         })
         .count();
-    let status = if apply["status"] == "passed" {
+    let status = if ApplyObservation::deserialize(&apply).is_ok_and(|report| {
+        report.schema == AttemptSchema::Apply && report.status == CheckStatus::Passed
+    }) {
         "applied"
-    } else if setup["status"] == "passed" {
+    } else if SetupSummary::deserialize(setup)
+        .is_ok_and(|report| report.status == AttemptStatus::Passed)
+    {
         "setup"
-    } else if !topology.is_null() {
+    } else if topology_present {
         "declared"
     } else {
         "unknown"
@@ -329,10 +400,11 @@ pub(super) fn observe() -> Result<StatusSnapshot> {
             "system_state_dir":state, "qrexec_policy_file":policy,
         },
         "topology":{
-            "source":topology_source, "present":!topology.is_null(), "boot_present":!boot.is_null(),
-            "current_present":!current.is_null(), "domain_names":keys("domains"),
-            "template_names":keys("templates"), "kernel_names":keys("kernels"),
-            "qrexec_policy_rule_count":topology["qrexec_policy"]["rules"].as_array().map(Vec::len).unwrap_or(0),
+            "source":topology_source, "present":topology_present, "boot_present":boot_present,
+            "current_present":current_present, "domain_names":declared.into_keys().collect::<Vec<_>>(),
+            "template_names":topology.templates.unwrap_or_default().into_keys().collect::<Vec<_>>(),
+            "kernel_names":topology.kernels.unwrap_or_default().into_keys().collect::<Vec<_>>(),
+            "qrexec_policy_rule_count":expected_rules,
         },
         "qvm":{"available":qvm_status=="ok", "status":qvm_status, "domains":domains, "managed_domains":managed},
         "qrexec_policy":{"file":policy, "exists":policy_text.is_some(), "rule_count":rule_count},
