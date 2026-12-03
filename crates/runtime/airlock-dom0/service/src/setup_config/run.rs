@@ -3,12 +3,14 @@
 use super::{
     backend, devices, policy,
     report::{Phase, Scope},
-    runtime::{Session, path, text},
+    runtime::{Session, path},
+    wire::{BackendTag, QubesScalar, TopologyDomains},
 };
+use crate::model::{Source, TOPOLOGY_SCHEMA};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -62,12 +64,6 @@ pub(crate) struct Request {
 
 /// Properties shared by setup execution and its independent count of required work.
 #[derive(Deserialize)]
-struct ScopeTopology {
-    /// VM names with the fields needed to determine setup order and scope.
-    domains: BTreeMap<GuestName, ScopeDomain>,
-}
-
-#[derive(Deserialize)]
 struct ScopeDomain {
     /// Local provider when explicitly configured.
     #[serde(default)]
@@ -80,6 +76,78 @@ struct ScopeDomain {
 struct ScopePreferences {
     /// Explicit autostart preference; absence or null does not select boot-critical work.
     autostart: Option<bool>,
+}
+
+/// Global setup resources and per-VM preparation metadata in the effective topology.
+#[derive(Deserialize)]
+struct Preparation {
+    /// Kernel names and their already resolved installation sources.
+    kernels: Option<BTreeMap<String, Source<String>>>,
+    /// Declared Qubes templates, which setup may import when absent.
+    templates: Option<BTreeMap<GuestName, Template>>,
+    /// Individual resource and label requirements.
+    domains: BTreeMap<GuestName, PreparationDomain>,
+}
+
+#[derive(Deserialize)]
+struct Template {
+    /// Resolved directory that supplies root.img.
+    source: Option<String>,
+    /// Deferred source still awaiting candidate evaluation.
+    source_ref: Option<TemplateSourceRef>,
+    /// Explicit permission to import a missing template.
+    import: Option<bool>,
+    /// Whether to suppress the usual post-install start. Omission suppresses it.
+    skip_start: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct TemplateSourceRef {
+    /// Named reference protocol. Older records can omit it when no reference is used.
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PreparationDomain {
+    /// Backend descriptors checked for unresolved build references.
+    backend: Option<PreparationBackend>,
+    /// Features affecting global label creation.
+    features: Option<LabelFeatures>,
+    /// Qubes label name selected by the VM declaration.
+    label: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LabelFeatures {
+    /// Optional color for defining the VM's custom Qubes label.
+    #[serde(rename = "airlock-label-color")]
+    color: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PreparationBackend {
+    /// Backend protocol used to select the native Linux source checks.
+    #[serde(rename = "type")]
+    kind: Option<BackendTag>,
+    /// Guest system closure.
+    system: Option<SourceReference>,
+    /// Kernel artifact.
+    kernel: Option<SourceReference>,
+    /// Initial RAM filesystem artifact.
+    initrd: Option<SourceReference>,
+    /// Kernel modules artifact.
+    modules: Option<SourceReference>,
+    /// Guest root filesystem artifact.
+    root: Option<SourceReference>,
+    /// Shared store artifact.
+    store: Option<SourceReference>,
+}
+
+#[derive(Deserialize)]
+struct SourceReference {
+    /// Any non-null unresolved reference blocks native setup. Setup does not evaluate references.
+    source_ref: Option<IgnoredAny>,
 }
 
 /// Resolve only declared local NetVM relationships; external and disabled references add no edge.
@@ -103,7 +171,7 @@ pub(super) fn selected(topology: &Value, scope: Scope) -> Result<Vec<String>> {
         scope != Scope::Single,
         "single helper is not a complete setup scope"
     );
-    let ScopeTopology { domains } = ScopeTopology::deserialize(topology)?;
+    let TopologyDomains { domains } = TopologyDomains::<ScopeDomain>::deserialize(topology)?;
     let mut pending = domains.keys().cloned().collect::<Vec<_>>();
     let mut ordered = Vec::<GuestName>::new();
     let network: GuestName = "sys-net".parse()?;
@@ -165,15 +233,18 @@ fn domain_default(name: &str) -> bool {
 
 /// Reconcile one class of global settings, including explicit empty overrides.
 fn globals(session: &mut Session, domain_backed: bool) -> Result<()> {
-    let prefs = session.topology["prefs"]
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-    for (key, value) in prefs {
+    #[derive(Deserialize)]
+    struct GlobalPreferences {
+        /// Dynamic upstream preference names with scalar values and explicit clears.
+        prefs: Option<BTreeMap<String, QubesScalar>>,
+    }
+
+    let globals = GlobalPreferences::deserialize(&session.topology)?;
+    for (key, value) in globals.prefs.unwrap_or_default() {
         if domain_default(&key) != domain_backed {
             continue;
         }
-        let value = text(&value)?;
+        let value = value.render();
         if session.apply
             && session
                 .command("qubes-prefs", &[&key])
@@ -194,21 +265,28 @@ fn globals(session: &mut Session, domain_backed: bool) -> Result<()> {
 }
 
 /// Reject unresolved source descriptors before any policy, VM or storage mutations.
-fn preflight(session: &Session) -> Result<()> {
-    ensure!(
-        session.topology["schema"] == "airlock.qubes-topology.v1",
-        "unsupported topology schema"
-    );
-    let domains = session.topology["domains"]
-        .as_object()
-        .context("topology domains must be an object")?;
+fn preflight(resources: &Preparation) -> Result<()> {
     let mut unresolved = Vec::new();
-    for (name, domain) in domains {
-        if domain["backend"]["type"] == "nix-closure" {
-            for component in ["system", "kernel", "initrd", "modules", "root", "store"] {
-                if !domain["backend"][component]["source_ref"].is_null() {
-                    unresolved.push(format!("{name}.{component}"));
-                }
+    for (name, domain) in &resources.domains {
+        let Some(backend) = domain.backend.as_ref() else {
+            continue;
+        };
+        if !matches!(backend.kind, Some(BackendTag::Nix)) {
+            continue;
+        }
+        for (component, source) in [
+            ("system", &backend.system),
+            ("kernel", &backend.kernel),
+            ("initrd", &backend.initrd),
+            ("modules", &backend.modules),
+            ("root", &backend.root),
+            ("store", &backend.store),
+        ] {
+            if source
+                .as_ref()
+                .is_some_and(|source| source.source_ref.is_some())
+            {
+                unresolved.push(format!("{name}.{component}"));
             }
         }
     }
@@ -243,31 +321,19 @@ fn prepare_policy(
 
 /// Prepare the reusable global resources and labels used by the selected VM scope.
 fn prepare(session: &mut Session, domains: &[String]) -> Result<()> {
-    preflight(session)?;
+    let resources = Preparation::deserialize(&session.topology)?;
+    preflight(&resources)?;
     prepare_policy(session, policy::reconcile)?;
     globals(session, false)?;
-    let kernels = session.topology["kernels"]
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-    for (name, kernel) in kernels {
-        backend::kernel(
-            session,
-            "",
-            &name,
-            kernel["source"]
-                .as_str()
-                .context("kernel source is empty")?,
-        )?;
+    for (name, kernel) in resources.kernels.unwrap_or_default() {
+        backend::kernel(session, "", &name, &kernel.source)?;
     }
-    let templates = session.topology["templates"]
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-    for (name, template) in templates {
+    for (name, template) in resources.templates.unwrap_or_default() {
         ensure!(
-            template["source_ref"]["type"]
-                .as_str()
+            template
+                .source_ref
+                .as_ref()
+                .and_then(|source| source.kind.as_deref())
                 .is_none_or(str::is_empty),
             "template source reference was not resolved before setup-config: {name}"
         );
@@ -275,15 +341,16 @@ fn prepare(session: &mut Session, domains: &[String]) -> Result<()> {
             "qvm-ls",
             &["--raw-data", "--fields", "NAME", "--no-spinner"],
         )?;
-        if names.lines().any(|current| current == name) {
+        if names.lines().any(|current| current == name.as_str()) {
             continue;
         }
         ensure!(
-            template["import"] == true,
+            template.import == Some(true),
             "template is missing and import is disabled: {name}"
         );
-        let source = template["source"]
-            .as_str()
+        let source = template
+            .source
+            .as_deref()
             .filter(|source| !source.is_empty())
             .context("template source is empty")?;
         ensure!(
@@ -291,22 +358,29 @@ fn prepare(session: &mut Session, domains: &[String]) -> Result<()> {
             "template source root.img is missing: {source}"
         );
         let mut args = vec!["--really", "--keep-source", "--no-installed-by-rpm"];
-        if template["skip_start"] != false {
+        if template.skip_start != Some(false) {
             args.push("--skip-start");
         }
-        args.extend(["post-install", &name, source]);
+        args.extend(["post-install", name.as_str(), source]);
         session.change("qvm-template-postprocess", &args)?;
         session.count("templates_changed")?;
-        session.action("template", "import", &name, "source", source)?;
+        session.action("template", "import", name.as_str(), "source", source)?;
     }
     for domain in domains {
-        let definition = session.topology["domains"][domain].clone();
-        if let Some(color) = definition["features"]["airlock-label-color"]
-            .as_str()
+        let name: GuestName = domain.parse()?;
+        let definition = resources
+            .domains
+            .get(&name)
+            .context("setup VM is not declared")?;
+        if let Some(color) = definition
+            .features
+            .as_ref()
+            .and_then(|features| features.color.as_deref())
             .filter(|value| !value.is_empty())
         {
-            let label = definition["label"]
-                .as_str()
+            let label = definition
+                .label
+                .as_deref()
                 .context("missing custom label name")?;
             let service = path("AIRLOCK_DOM0_SERVICE", "airlock-dom0-service");
             session.change(
@@ -320,6 +394,12 @@ fn prepare(session: &mut Session, domains: &[String]) -> Result<()> {
 
 /// Preserve the installed setup CLI while every decision and loop runs in native Rust.
 pub(super) fn execute(request: Request) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Header {
+        /// Schema of the topology selected for this setup run.
+        schema: String,
+    }
+
     if request.protocol {
         ensure!(
             !request.apply
@@ -428,7 +508,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
             session.command("systemctl", &["is-active", "--quiet", service])?;
         }
         ensure!(
-            session.topology["schema"] == "airlock.qubes-topology.v1",
+            Header::deserialize(&session.topology)?.schema == TOPOLOGY_SCHEMA,
             "unsupported topology schema"
         );
         if PathBuf::from("/etc/airlock/gui-gpu.json").exists() {
@@ -448,7 +528,9 @@ pub(super) fn execute(request: Request) -> Result<()> {
         }
         if let Some(domain) = &request.backend_only {
             ensure!(
-                session.topology["domains"].get(domain.as_str()).is_some(),
+                TopologyDomains::<IgnoredAny>::deserialize(&session.topology)?
+                    .domains
+                    .contains_key(domain),
                 "requested VM is not declared: {domain}"
             );
             return match boot

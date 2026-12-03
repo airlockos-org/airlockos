@@ -39,18 +39,6 @@ pub(super) fn path(key: &str, default: &str) -> PathBuf {
     std::env::var_os(key).map_or_else(|| default.into(), PathBuf::from)
 }
 
-/// Render Qubes scalar settings without accepting arbitrary structured values.
-pub(super) fn text(value: &Value) -> Result<String> {
-    Ok(match value {
-        Value::Null => "none".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::String(value) => value.clone(),
-        Value::Number(value) => value.to_string(),
-        _ => anyhow::bail!("Qubes setting must be a scalar"),
-    })
-}
-
 impl Session {
     /// Initialize a receipt and reset only this invocation's fixed evidence files.
     pub fn new(topology: &Path, apply: bool, scope: Scope, phase: Phase) -> Result<Self> {

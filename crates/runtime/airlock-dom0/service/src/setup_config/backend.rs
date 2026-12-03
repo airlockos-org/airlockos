@@ -11,11 +11,11 @@ mod root;
 mod store;
 
 use super::runtime::{Session, path};
-use super::wire::{BackendMarker, BackendTag};
+use super::wire::{BackendMarker, BackendTag, TopologyDomains};
 use airlock_deployment_core::storage as verified;
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
-use configuration::{BackendTopology, NativeConfig, NativeDeclaration};
+use configuration::{BackendDomain, NativeConfig, NativeDeclaration};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -82,7 +82,7 @@ fn reconcile_with(
 ) -> Result<()> {
     let authority = staged_authority.map(|staged| staged.backend());
     let name: GuestName = domain.parse()?;
-    let mut topology = BackendTopology::deserialize(&session.topology)?;
+    let mut topology = TopologyDomains::<BackendDomain>::deserialize(&session.topology)?;
     let definition = topology
         .domains
         .remove(&name)
@@ -207,7 +207,7 @@ pub(crate) fn definitions(
         crate::model::GenerationId,
     >,
 ) -> Result<Vec<verified::Definition>> {
-    BackendTopology::deserialize(topology)?
+    TopologyDomains::<BackendDomain>::deserialize(topology)?
         .domains
         .into_iter()
         .map(|(name, definition)| {

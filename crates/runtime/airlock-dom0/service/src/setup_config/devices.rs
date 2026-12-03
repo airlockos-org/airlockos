@@ -1,6 +1,6 @@
 //! Reconcile declared PCI assignments and retain dom0's active recovery network route.
 
-use super::runtime::Session;
+use super::{runtime::Session, wire::TopologyDomains};
 use crate::model::VmReference;
 use airlock_deployment_core::devices::{Assignment, Definition, Matching, Mode, OptionValue};
 use airlock_nix_core::identity::{GuestName, VmName};
@@ -54,12 +54,6 @@ fn recovery_ports(mut command: impl FnMut(&str, &[&str]) -> Result<String>) -> R
 }
 
 /// PCI-relevant declarations also accepted from legacy partial setup input.
-#[derive(Deserialize)]
-struct DeviceTopology {
-    /// Exact declared VM names and their device-assignment settings.
-    domains: BTreeMap<GuestName, DeviceDomain>,
-}
-
 #[derive(Deserialize)]
 struct DeviceDomain {
     /// Optional assignments grouped by upstream device class.
@@ -317,7 +311,7 @@ fn assign(session: &mut Session, domain: &str, assignment: &PciAssignment) -> Re
 
 /// Apply explicit assignments or automatic network discovery; never silently replace an empty result.
 pub(super) fn reconcile(session: &mut Session, domain: &str) -> Result<()> {
-    let topology = DeviceTopology::deserialize(&session.topology)?;
+    let topology = TopologyDomains::<DeviceDomain>::deserialize(&session.topology)?;
     let name: GuestName = domain.parse()?;
     let definition = topology
         .domains
@@ -380,7 +374,7 @@ pub(super) fn reconcile(session: &mut Session, domain: &str) -> Result<()> {
 pub(crate) fn definitions(
     topology: &Value,
 ) -> Result<Vec<airlock_deployment_core::devices::Definition>> {
-    DeviceTopology::deserialize(topology)?
+    TopologyDomains::<DeviceDomain>::deserialize(topology)?
         .domains
         .iter()
         .map(|(name, domain)| {

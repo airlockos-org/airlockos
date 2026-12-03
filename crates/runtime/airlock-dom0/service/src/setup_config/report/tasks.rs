@@ -2,6 +2,7 @@
 
 use super::{Mode, Phase, Scope, SetupReport};
 use crate::model::{CheckStatus, TransactionId};
+use crate::setup_config::wire::{BackendMarker, BackendTag, TopologyDomains};
 use airlock_deployment_core::setup::{Evidence, tasks as verified};
 use airlock_nix_core::identity::{GuestName, LockHash};
 use anyhow::{Context, Result, ensure};
@@ -169,31 +170,33 @@ pub(crate) fn completed(
     apply: bool,
     task: Task,
 ) -> Result<()> {
+    #[derive(Deserialize)]
+    struct TaskDomain {
+        /// Backend determines whether completion requires a native storage receipt.
+        backend: Option<BackendMarker>,
+    }
+
     let raw: Value = crate::state::configuration(topology)?;
-    let Task::Vm { domain, .. } = &task else {
+    let Task::Vm { domain, kind } = &task else {
         anyhow::bail!("preparation needs its own evidence");
     };
+    let topology = TopologyDomains::<TaskDomain>::deserialize(&raw)?;
+    let declared = topology
+        .domains
+        .get(domain)
+        .context("task VM is not declared")?;
     ensure!(
-        raw["domains"].get(domain.as_str()).is_some(),
-        "task VM is not declared"
-    );
-    ensure!(
-        !matches!(
-            task,
-            Task::Vm {
-                kind: Kind::Backend,
-                ..
-            }
-        ) || raw["domains"][domain.as_str()]["backend"]["type"] != "nix-closure",
+        *kind != Kind::Backend
+            || !matches!(
+                declared
+                    .backend
+                    .as_ref()
+                    .and_then(|backend| backend.kind.as_ref()),
+                Some(BackendTag::Nix)
+            ),
         "native backend requires its own reconciliation outcome"
     );
-    let pending = if matches!(
-        task,
-        Task::Vm {
-            kind: Kind::Configuration,
-            ..
-        }
-    ) {
+    let pending = if *kind == Kind::Configuration {
         configuration_pending(directory, domain)?
     } else {
         false

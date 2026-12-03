@@ -3,7 +3,7 @@
 //! native Rust; common VM requests retain their existing deployment gates.
 
 use super::{
-    wire::{BackendMarker, BackendTag},
+    wire::{BackendMarker, BackendTag, QubesScalar, TopologyDomains},
     *,
 };
 use crate::{
@@ -16,12 +16,6 @@ use serde_json::Value;
 use std::{collections::BTreeMap, ffi::OsString, path::Path, time::Duration};
 
 /// The configuration portion of a topology, including supported partial setup inputs.
-#[derive(Deserialize)]
-struct ConfigurationTopology {
-    /// Every declared VM and the properties set by the common Qubes reconciler.
-    domains: BTreeMap<GuestName, DeclaredDomain>,
-}
-
 #[derive(Deserialize)]
 struct DeclaredDomain {
     /// Known backend, or an older non-native VM declaration.
@@ -79,33 +73,6 @@ impl<'de> Deserialize<'de> for DeclaredBackend {
     }
 }
 
-/// Forms accepted by Qubes for scalar features and properties.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum QubesScalar {
-    /// Explicit request to clear the setting.
-    Clear,
-    /// Boolean rendered using Qubes spelling.
-    Flag(bool),
-    /// Native string value supplied to Qubes.
-    Text(String),
-    /// Numeric setting rendered as its JSON number.
-    Number(serde_json::Number),
-}
-
-impl QubesScalar {
-    /// Normalize a decoded setting into the upstream argument format.
-    fn render(&self) -> String {
-        match self {
-            Self::Clear => "none".into(),
-            Self::Flag(true) => "True".into(),
-            Self::Flag(false) => "False".into(),
-            Self::Text(text) => text.clone(),
-            Self::Number(number) => number.to_string(),
-        }
-    }
-}
-
 /// Preserve the existing argument grammar for dynamic Qubes setting names.
 fn settings<T>(
     values: &BTreeMap<String, T>,
@@ -132,7 +99,7 @@ fn settings<T>(
 /// Decode the complete definition set from the same immutable release as plan binding.
 /// This is a trusted wire adapter; request selection and argv construction are verified.
 pub(crate) fn definitions(topology: &Value, program: &str, path: &Path) -> Result<Vec<Definition>> {
-    ConfigurationTopology::deserialize(topology)?
+    TopologyDomains::<DeclaredDomain>::deserialize(topology)?
         .domains
         .into_iter()
         .map(|(name, domain)| {

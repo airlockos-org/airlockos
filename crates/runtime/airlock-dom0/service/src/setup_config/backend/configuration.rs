@@ -14,12 +14,6 @@ use std::collections::BTreeMap;
 
 /// Backend-relevant topology fields used by both explicit setup and the reviewed planner.
 #[derive(Deserialize)]
-pub(super) struct BackendTopology {
-    /// All VM declarations in the input boundary.
-    pub(super) domains: BTreeMap<GuestName, BackendDomain>,
-}
-
-#[derive(Deserialize)]
 pub(super) struct BackendDomain {
     /// Backend document decoded after choosing its ABI.
     pub(super) backend: Option<Value>,
