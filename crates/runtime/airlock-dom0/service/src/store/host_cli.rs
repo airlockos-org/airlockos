@@ -305,11 +305,11 @@ pub(super) fn run(command: Request) -> Result<Value> {
                     )?)?)
                 }
                 Operation::ProtectBoot => {
-                    let running: Value = read(&pool.join("host/running.json"))?;
+                    let running: HostReceipt = read(&pool.join("host/running.json"))?;
                     Ok(serde_json::to_value(host::select(
                         pool,
                         esp,
-                        &text(&running, "system")?,
+                        running.system.as_str(),
                         firmware,
                     )?)?)
                 }
@@ -330,10 +330,10 @@ pub(super) fn run(command: Request) -> Result<Value> {
                     let record = checked.receipt();
                     let selection = machine.join("selection.json");
                     if selection.try_exists()? {
-                        let selection: Value = read(&selection)?;
-                        let release = PathBuf::from(text(&selection, "release")?);
-                        let manifest: Value = read(&release.join("release.json"))?;
-                        if manifest["host"] != record.system.as_str() {
+                        let selection: crate::model::Selection = read(&selection)?;
+                        let manifest: crate::model::Manifest =
+                            read(&selection.release.as_path().join("release.json"))?;
+                        if manifest.host != record.system {
                             return Ok(json!({"checkpoint":"unchanged","system":record.system}));
                         }
                     }

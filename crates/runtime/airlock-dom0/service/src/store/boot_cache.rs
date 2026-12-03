@@ -1,11 +1,12 @@
 //! Reclaim duplicate EFI cache bytes only after authenticating every retained boot entry.
 //! The cache is copied to another filesystem before any source file is removed.
 
+use super::boot_artifacts::{Descriptor, Fingerprint};
 use super::{boot_artifacts, fs::*};
 use crate::{lock::MachineLock, model::MachineOperation};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -28,14 +29,6 @@ pub(crate) struct Request {
     // Explicitly copy and reclaim; omission performs read-only inspection.
     #[arg(long)]
     apply: bool,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Fingerprint {
-    // Complete file length; truncated artifacts are refused before reclamation.
-    size: u64,
-    // SHA-256 binding the exact retained payload bytes.
-    sha256: String,
 }
 
 #[derive(PartialEq, Eq, Serialize)]
@@ -81,7 +74,7 @@ fn fingerprint(path: &Path) -> Result<Fingerprint> {
     );
     Ok(Fingerprint {
         size: metadata.len(),
-        sha256: digest,
+        sha256: digest.parse()?,
     })
 }
 
@@ -91,25 +84,14 @@ fn inspect(esp: &Path, descriptors: &Path) -> Result<Plan> {
         .into_iter()
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
     {
-        let record: Value = read(&descriptor)?;
-        ensure!(
-            record["schema"] == "airlock.host-boot-artifacts.v1",
-            "unknown boot artifact descriptor"
-        );
-        for entry in record["entries"]
-            .as_array()
-            .context("boot descriptor entries")?
-        {
-            for (name, value) in entry["files"]
-                .as_object()
-                .context("boot descriptor files")?
-            {
+        let record: Descriptor = read(&descriptor)?;
+        for entry in record.entries {
+            for (name, expected) in entry.files {
                 ensure!(
                     name.starts_with("EFI/airlock/") || name.starts_with("loader/entries/airlock-"),
                     "descriptor contains an unsealed path"
                 );
-                boot_artifacts::safe_artifact(esp, name)?;
-                let expected: Fingerprint = serde_json::from_value(value.clone())?;
+                boot_artifacts::safe_artifact(esp, &name)?;
                 if let Some(previous) = authenticated.insert(name.clone(), expected.clone()) {
                     ensure!(
                         previous == expected,

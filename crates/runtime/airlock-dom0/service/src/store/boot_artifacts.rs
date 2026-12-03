@@ -3,8 +3,9 @@
 
 use super::{fs::*, presentation};
 use crate::model::{GenerationId, StorePath};
+use airlock_nix_core::identity::LockHash;
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,6 +25,65 @@ pub(super) struct BootRecord {
     /// Retired systems are excluded from ordinary boot-file installation.
     #[serde(default)]
     pub(super) retired: Option<bool>,
+}
+
+/// Exact byte identity of one file on the EFI system partition.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Fingerprint {
+    /// File length checked alongside its digest.
+    pub(super) size: u64,
+    /// SHA-256 of the original file bytes.
+    pub(super) sha256: LockHash,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Entry {
+    /// Filename in the loader entries directory.
+    entry: String,
+    /// Complete EFI dependencies of this entry, keyed by paths relative to the partition.
+    pub(super) files: BTreeMap<String, Fingerprint>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PresentationChange {
+    /// Relative path of the loader entry to rewrite.
+    path: String,
+    /// Replacement text saved before changing the EFI filesystem.
+    text: String,
+    /// Exact preceding contents still acceptable until the rewrite is complete.
+    before: Fingerprint,
+    /// Exact target contents allowed by the interrupted rewrite.
+    after: Fingerprint,
+}
+
+#[derive(Serialize, Deserialize)]
+enum ArtifactSchema {
+    /// Retained host EFI artifact inventory.
+    #[serde(rename = "airlock.host-boot-artifacts.v1")]
+    V1,
+}
+
+/// Host generation's boot artifacts and any interrupted presentation update.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Descriptor {
+    /// Closed descriptor schema.
+    schema: ArtifactSchema,
+    /// Host system owning these boot files.
+    system: StorePath,
+    /// Exact retained generation of that system.
+    generation: GenerationId,
+    /// Loader entries whose files must remain independently bootable.
+    pub(super) entries: Vec<Entry>,
+    /// Durable intent for an in-progress rewrite of loader text.
+    #[serde(
+        rename = "presentationMigration",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    migration: Option<Vec<PresentationChange>>,
+    /// Descriptive fields preserved when rewriting existing descriptors.
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 pub(super) fn xen_config(binary: &Path) -> Result<BTreeMap<String, String>> {
@@ -88,12 +148,15 @@ pub(super) fn xen_config(binary: &Path) -> Result<BTreeMap<String, String>> {
     Ok(fields)
 }
 
-fn fingerprint(path: &Path) -> Result<Value> {
+fn fingerprint(path: &Path) -> Result<Fingerprint> {
     File::open(path)?.sync_all()?;
-    Ok(json!({"size":fs::metadata(path)?.len(),"sha256":hash(path)?}))
+    Ok(Fingerprint {
+        size: fs::metadata(path)?.len(),
+        sha256: hash(path)?.parse()?,
+    })
 }
 
-pub(super) fn inventory(esp: &Path, system: &str) -> Result<Vec<Value>> {
+pub(super) fn inventory(esp: &Path, system: &str) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for path in children(&esp.join("loader/entries"))? {
         let name = path
@@ -129,7 +192,7 @@ pub(super) fn inventory(esp: &Path, system: &str) -> Result<Vec<Value>> {
         for name in &files {
             component(name)?;
         }
-        let mut fingerprints = json!({});
+        let mut fingerprints = BTreeMap::new();
         let parent = binary.parent().context("missing EFI parent")?;
         for file in [
             &path,
@@ -137,12 +200,16 @@ pub(super) fn inventory(esp: &Path, system: &str) -> Result<Vec<Value>> {
             &parent.join(files[0]),
             &parent.join(files[1]),
         ] {
-            fingerprints[file
+            let relative = file
                 .strip_prefix(esp)?
                 .to_str()
-                .context("invalid EFI path")?] = fingerprint(file)?;
+                .context("invalid EFI path")?;
+            fingerprints.insert(relative.into(), fingerprint(file)?);
         }
-        entries.push(json!({"entry":name,"files":fingerprints}));
+        entries.push(Entry {
+            entry: name.into(),
+            files: fingerprints,
+        });
     }
     Ok(entries)
 }
@@ -181,38 +248,29 @@ pub(super) fn verify(
     system: &StorePath,
     generation: GenerationId,
 ) -> Result<String> {
-    let descriptor: Value = read(&descriptor_path(root, system.as_str())?)?;
+    let descriptor: Descriptor = read(&descriptor_path(root, system.as_str())?)?;
     ensure!(
-        descriptor["schema"] == "airlock.host-boot-artifacts.v1"
-            && descriptor["system"] == system.as_str()
-            && descriptor["generation"] == generation.get(),
+        descriptor.system == *system && descriptor.generation == generation,
         "host boot artifact binding mismatch"
     );
-    let entries = descriptor["entries"]
-        .as_array()
-        .filter(|v| !v.is_empty())
+    let selected = descriptor
+        .entries
+        .first()
         .context("missing retained boot entries")?;
-    for entry in entries {
-        let entry_name = text(entry, "entry")?;
-        component(&entry_name)?;
-        for (name, expected) in entry["files"]
-            .as_object()
-            .context("missing artifact checksums")?
-        {
+    for entry in &descriptor.entries {
+        component(&entry.entry)?;
+        for (name, expected) in &entry.files {
             let path = safe_artifact(esp, name)?;
             let actual = fingerprint(&path)?;
-            let mut valid = &actual == expected;
-            if name == &format!("loader/entries/{entry_name}") {
-                valid |= descriptor["presentationMigration"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|change| change["path"] == *name && change["after"] == actual);
-            }
+            let valid = actual == *expected
+                || (name == &format!("loader/entries/{entry_name}", entry_name = entry.entry)
+                    && descriptor.migration.iter().flatten().any(|change| {
+                        change.path == *name && change.before == *expected && change.after == actual
+                    }));
             ensure!(valid, "missing or corrupt boot artifact: {name}");
         }
     }
-    text(&entries[0], "entry")
+    Ok(selected.entry.clone())
 }
 
 pub(super) fn select_entry(esp: &Path, entry: &str, firmware: bool) -> Result<()> {
@@ -244,10 +302,7 @@ pub(super) fn select_entry(esp: &Path, entry: &str, firmware: bool) -> Result<()
 
 fn remove_native_duplicates(esp: &Path, system: &str, selected: &str) -> Result<()> {
     let entries = inventory(esp, system)?;
-    let names: BTreeSet<_> = entries
-        .iter()
-        .map(|v| text(v, "entry"))
-        .collect::<Result<_>>()?;
+    let names: BTreeSet<_> = entries.into_iter().map(|entry| entry.entry).collect();
     let loader = esp.join("loader/loader.conf");
     if !names.is_empty() && loader.try_exists()? {
         let text = fs::read_to_string(&loader)?;
@@ -275,7 +330,10 @@ fn remove_native_duplicates(esp: &Path, system: &str, selected: &str) -> Result<
     sync_dir(&esp.join("loader/entries"))
 }
 
-fn remove_verified_native_files(esp: &Path, authenticated: &BTreeMap<String, Value>) -> Result<()> {
+fn remove_verified_native_files(
+    esp: &Path,
+    authenticated: &BTreeMap<String, Fingerprint>,
+) -> Result<()> {
     let native = esp.join("EFI/nixos");
     ensure!(!native.is_symlink(), "native EFI directory is a symlink");
     let mut protected = BTreeSet::new();
@@ -342,20 +400,21 @@ fn remove_verified_native_files(esp: &Path, authenticated: &BTreeMap<String, Val
     Ok(())
 }
 
+/// Bind a proposed loader entry to the exact bytes to be published.
+fn text_fingerprint(text: &str) -> Result<Fingerprint> {
+    Ok(Fingerprint {
+        size: text.len().try_into()?,
+        sha256: hex(&Sha256::digest(text.as_bytes())).parse()?,
+    })
+}
+
 fn refresh_presentation(path: &Path, esp: &Path) -> Result<()> {
-    let mut descriptor: Value = read(path)?;
-    let mut changes = descriptor["presentationMigration"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    if descriptor.get("presentationMigration").is_none() {
-        for entry in descriptor["entries"]
-            .as_array()
-            .context("missing boot entries")?
-        {
-            let filename = text(entry, "entry")?;
-            component(&filename)?;
-            let relative = format!("loader/entries/{filename}");
+    let mut descriptor: Descriptor = read(path)?;
+    if descriptor.migration.is_none() {
+        let mut changes = Vec::new();
+        for entry in &descriptor.entries {
+            component(&entry.entry)?;
+            let relative = format!("loader/entries/{filename}", filename = entry.entry);
             let text = fs::read_to_string(safe_artifact(esp, &relative)?)?;
             let identity = presentation::identity(&text);
             let system = identity
@@ -373,35 +432,54 @@ fn refresh_presentation(path: &Path, esp: &Path) -> Result<()> {
                 source.as_ref(),
             )?;
             if formatted != text {
-                changes.push(json!({"path":relative,"text":formatted,"before":entry["files"][&relative],"after":{"size":formatted.len(),"sha256":hex(&Sha256::digest(formatted.as_bytes()))}}));
+                let before = entry
+                    .files
+                    .get(&relative)
+                    .context("loader entry has no fingerprint")?
+                    .clone();
+                changes.push(PresentationChange {
+                    path: relative,
+                    after: text_fingerprint(&formatted)?,
+                    text: formatted,
+                    before,
+                });
             }
         }
         if changes.is_empty() {
             return Ok(());
         }
-        descriptor["presentationMigration"] = json!(changes);
+        descriptor.migration = Some(changes);
         write(path, &descriptor, 0o644)?;
     }
+
+    let changes = descriptor
+        .migration
+        .take()
+        .context("missing presentation migration")?;
     for change in changes {
-        let relative = text(&change, "path")?;
+        let mut affected = descriptor
+            .entries
+            .iter_mut()
+            .filter_map(|entry| entry.files.get_mut(&change.path))
+            .peekable();
+        ensure!(
+            affected.peek().is_some() && change.after == text_fingerprint(&change.text)?,
+            "presentation change differs from its saved fingerprints"
+        );
+        let affected: Vec<_> = affected.collect();
+        ensure!(
+            affected.iter().all(|saved| **saved == change.before),
+            "presentation change differs from its saved fingerprints"
+        );
         atomic(
-            &safe_artifact(esp, &relative)?,
-            text(&change, "text")?.as_bytes(),
+            &safe_artifact(esp, &change.path)?,
+            change.text.as_bytes(),
             0o644,
         )?;
-        for entry in descriptor["entries"]
-            .as_array_mut()
-            .context("missing boot entries")?
-        {
-            if entry["files"].get(&relative).is_some() {
-                entry["files"][&relative] = change["after"].clone();
-            }
+        for saved in affected {
+            *saved = change.after.clone();
         }
     }
-    descriptor
-        .as_object_mut()
-        .context("invalid boot descriptor")?
-        .remove("presentationMigration");
     write(path, &descriptor, 0o644)
 }
 
@@ -419,19 +497,8 @@ pub(super) fn seal(root: &Path, esp: &Path, keep_default: bool, firmware: bool) 
             let selected = verify(root, esp, &record.system, record.generation)?;
             refresh_presentation(&descriptor, esp)?;
             remove_native_duplicates(esp, system, &selected)?;
-            let value: Value = read(&descriptor)?;
-            for entry in value["entries"]
-                .as_array()
-                .context("missing retained entries")?
-            {
-                authenticated.extend(
-                    entry["files"]
-                        .as_object()
-                        .context("missing fingerprints")?
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone())),
-                );
-            }
+            let value: Descriptor = read(&descriptor)?;
+            authenticated.extend(value.entries.into_iter().flat_map(|entry| entry.files));
         }
         records.push((record, descriptor));
     }
@@ -443,14 +510,12 @@ pub(super) fn seal(root: &Path, esp: &Path, keep_default: bool, firmware: bool) 
         let system = record.system.as_str();
         let mut retained = Vec::new();
         for entry in inventory(esp, system)? {
-            let original = text(&entry, "entry")?;
+            let original = entry.entry;
             let name = format!("airlock-{original}");
             let source_entry = esp.join("loader/entries").join(&original);
-            let mut files = json!({});
-            for (relative, fingerprint) in
-                entry["files"].as_object().context("missing fingerprints")?
-            {
-                let source = safe_artifact(esp, relative)?;
+            let mut files = BTreeMap::new();
+            for (relative, fingerprint) in entry.files {
+                let source = safe_artifact(esp, &relative)?;
                 if source == source_entry {
                     continue;
                 }
@@ -458,16 +523,17 @@ pub(super) fn seal(root: &Path, esp: &Path, keep_default: bool, firmware: bool) 
                 let target = esp.join("EFI/airlock").join(filename);
                 if target.try_exists()? {
                     ensure!(
-                        hash(&target)? == text(fingerprint, "sha256")?,
+                        hash(&target)? == fingerprint.sha256.as_str(),
                         "retained EFI filename collision"
                     );
                 } else {
                     atomic(&target, &fs::read(source)?, 0o644)?;
                 }
-                files[target
+                let relative = target
                     .strip_prefix(esp)?
                     .to_str()
-                    .context("invalid retained path")?] = fingerprint.clone();
+                    .context("invalid retained path")?;
+                files.insert(relative.into(), fingerprint);
             }
             let text = fs::read_to_string(source_entry)?.replace("/EFI/nixos/", "/EFI/airlock/");
             let metadata = presentation::identity(&text);
@@ -486,29 +552,26 @@ pub(super) fn seal(root: &Path, esp: &Path, keep_default: bool, firmware: bool) 
             )?;
             let target = esp.join("loader/entries").join(&name);
             atomic(&target, formatted.as_bytes(), 0o644)?;
-            files[target
+            let relative = target
                 .strip_prefix(esp)?
                 .to_str()
-                .context("invalid entry path")?] = fingerprint(&target)?;
-            retained.push(json!({"entry":name,"files":files}));
+                .context("invalid entry path")?;
+            files.insert(relative.into(), fingerprint(&target)?);
+            retained.push(Entry { entry: name, files });
         }
         if !retained.is_empty() {
-            write(
-                &descriptor,
-                &json!({"schema":"airlock.host-boot-artifacts.v1","system":system,"generation":record.generation,"entries":retained}),
-                0o644,
-            )?;
+            let retained = Descriptor {
+                schema: ArtifactSchema::V1,
+                system: record.system.clone(),
+                generation: record.generation,
+                entries: retained,
+                migration: None,
+                extra: BTreeMap::new(),
+            };
+            write(&descriptor, &retained, 0o644)?;
             let selected = verify(root, esp, &record.system, record.generation)?;
             remove_native_duplicates(esp, system, &selected)?;
-            for entry in retained {
-                authenticated.extend(
-                    entry["files"]
-                        .as_object()
-                        .context("missing fingerprints")?
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone())),
-                );
-            }
+            authenticated.extend(retained.entries.into_iter().flat_map(|entry| entry.files));
             remove_verified_native_files(esp, &authenticated)?;
         }
     }
@@ -531,30 +594,17 @@ pub(super) fn forget(root: &Path, esp: &Path, system: &str) -> Result<()> {
         if path == descriptor {
             continue;
         }
-        let value: Value = read(&path)?;
-        for entry in value["entries"]
-            .as_array()
-            .context("missing boot entries")?
-        {
-            retained.extend(
-                entry["files"]
-                    .as_object()
-                    .context("missing fingerprints")?
-                    .keys()
-                    .cloned(),
-            );
-        }
+        let value: Descriptor = read(&path)?;
+        retained.extend(
+            value
+                .entries
+                .into_iter()
+                .flat_map(|entry| entry.files.into_keys()),
+        );
     }
-    let value: Value = read(&descriptor)?;
-    for entry in value["entries"]
-        .as_array()
-        .context("missing boot entries")?
-    {
-        for name in entry["files"]
-            .as_object()
-            .context("missing fingerprints")?
-            .keys()
-        {
+    let value: Descriptor = read(&descriptor)?;
+    for entry in &value.entries {
+        for name in entry.files.keys() {
             ensure!(
                 name.starts_with("EFI/airlock/") || name.starts_with("loader/entries/airlock-"),
                 "invalid retained boot artifact path"
