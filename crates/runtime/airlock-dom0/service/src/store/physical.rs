@@ -7,7 +7,7 @@ use airlock_deployment_core::retention::{
     tracing::{Extent, Resource, Trace},
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
@@ -17,12 +17,31 @@ use std::{
 /// Canonical current object locations used for compaction and checked physical resolution.
 pub(super) type Locations = BTreeMap<String, (Value, segments::Extent)>;
 
+/// Reported coordinates of a physical pin.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub(super) struct PinDiagnostic {
+    // Segment containing the referenced bytes.
+    segment_id: String,
+    // Record or view that supplied the reference.
+    source: String,
+    // Object name when the reference identifies one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entry: Option<String>,
+    // Start byte within the segment.
+    offset: u64,
+    // Number of referenced bytes.
+    length: u64,
+    // Start byte in the logical view when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logical_offset: Option<u64>,
+}
+
 /// Complete checked physical protection and separate diagnostic summaries of the same snapshot.
 pub(super) struct References<'a> {
     /// The only protection authority accepted by segment deletion.
     pub(super) protection: PhysicalProtection<'a>,
     /// Human-readable pin descriptions; omissions cannot grant reclamation authority.
-    pub(super) by_segment: BTreeMap<String, Vec<Value>>,
+    pub(super) by_segment: BTreeMap<String, Vec<PinDiagnostic>>,
     /// Runtime records whose exact-name absence permits collection to omit their pins.
     pub(super) stale_runtime: Vec<PathBuf>,
 }
@@ -79,11 +98,19 @@ fn bounds(root: &Path, extents: &[Extent]) -> Result<()> {
 }
 
 /// Encode diagnostics from typed pins; this map never supplies the protection trace.
-fn report(output: &mut BTreeMap<String, Vec<Value>>, source: &str, extents: &[Extent]) {
+fn report(output: &mut BTreeMap<String, Vec<PinDiagnostic>>, source: &str, extents: &[Extent]) {
     for extent in extents {
-        output.entry(extent.segment.clone()).or_default().push(json!({
-            "segment_id":extent.segment, "source":source, "offset":extent.offset, "length":extent.length,
-        }));
+        output
+            .entry(extent.segment.clone())
+            .or_default()
+            .push(PinDiagnostic {
+                segment_id: extent.segment.clone(),
+                source: source.to_owned(),
+                entry: None,
+                offset: extent.offset,
+                length: extent.length,
+                logical_offset: None,
+            });
     }
 }
 
@@ -100,10 +127,14 @@ pub(super) fn resolve<'a>(
         reports
             .entry(extent.segment_id.clone())
             .or_insert_with(Vec::new)
-            .push(json!({
-                "segment_id":extent.segment_id, "source":"canonical-current", "entry":entry,
-                "offset":extent.segment_offset, "length":extent.size,
-            }));
+            .push(PinDiagnostic {
+                segment_id: extent.segment_id.clone(),
+                source: "canonical-current".into(),
+                entry: Some(entry.clone()),
+                offset: extent.segment_offset,
+                length: extent.size,
+                logical_offset: None,
+            });
     }
     for resource in logical.references() {
         let (resource, extents) = match resource {
@@ -138,10 +169,17 @@ pub(super) fn resolve<'a>(
     }
     for (directory, extents) in cached_views {
         for extent in extents {
-            reports.entry(extent.segment_id.clone()).or_default().push(json!({
-                "segment_id":extent.segment_id, "source":format!("view:{directory}"), "entry":extent.object,
-                "offset":extent.segment_offset, "length":extent.length, "logical_offset":extent.logical_offset,
-            }));
+            reports
+                .entry(extent.segment_id.clone())
+                .or_default()
+                .push(PinDiagnostic {
+                    segment_id: extent.segment_id,
+                    source: format!("view:{directory}"),
+                    entry: Some(extent.object),
+                    offset: extent.segment_offset,
+                    length: extent.length,
+                    logical_offset: Some(extent.logical_offset),
+                });
         }
     }
 

@@ -259,7 +259,7 @@ struct SegmentSummary {
     // Whether the diagnostic trace includes at least one physical reference.
     blocked_by_physical_refs: bool,
     // First fifty observations for display.
-    references: Vec<Value>,
+    references: Vec<physical::PinDiagnostic>,
     // Legacy diagnostic field carrying the same total as physical_reference_count.
     reference_count: usize,
 }
@@ -267,7 +267,7 @@ struct SegmentSummary {
 fn inventory(
     root: &Path,
     locations: &physical::Locations,
-    references: &BTreeMap<String, Vec<Value>>,
+    references: &BTreeMap<String, Vec<physical::PinDiagnostic>>,
 ) -> Result<Vec<SegmentSummary>> {
     let mut output = Vec::new();
     for id in segments::ids(root)? {
