@@ -284,7 +284,7 @@ string_enum! {
 }
 
 /// Latest bounded request progress shared by the recorder, dom0 and sys-ctrl.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ProgressSnapshot<Observation = RecordedEvent> {
     /// Format of the saved observation.
     schema: SnapshotSchema,
@@ -310,7 +310,7 @@ pub struct ProgressSnapshot<Observation = RecordedEvent> {
     details: Map<String, Value>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct ProgressLogs {
     /// Local host or VM holding the recorded logs.
     source: String,
