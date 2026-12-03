@@ -5,7 +5,7 @@ use airlock_nix_core::runtime::process;
 use airlock_nix_core::store_path::StorePath;
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -168,19 +168,6 @@ fn entries(path: &Path) -> Result<Vec<fs::DirEntry>> {
     }
 }
 
-/// QEMU's structured identity for one image in an inspected backing chain.
-#[derive(Deserialize)]
-struct Image {
-    /// Filename reported for this layer, including the final base image.
-    filename: String,
-    /// Resolved backing location when QEMU supplies one.
-    #[serde(rename = "full-backing-filename")]
-    full_backing: Option<String>,
-    /// Header's backing location, relative to the named layer when not absolute.
-    #[serde(rename = "backing-filename")]
-    backing: Option<String>,
-}
-
 /// A referenced store object that was already absent before collection began.
 #[derive(Serialize)]
 struct MissingBacking {
@@ -304,7 +291,7 @@ fn backing_paths(
                 image = named.display()
             )
         })?;
-        let image: Image =
+        let image: support::QemuImageInfo =
             serde_json::from_str(&information).context("invalid QEMU backing-chain evidence")?;
         ensure!(
             !image.filename.is_empty(),

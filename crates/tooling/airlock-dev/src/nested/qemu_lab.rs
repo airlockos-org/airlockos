@@ -4,8 +4,14 @@
 mod qmp;
 
 use super::*;
+use airlock_nix_core::{
+    identity::{GitRevision, LockHash},
+    state::read_json,
+    store_path::{StoreFile, StorePath},
+};
 use clap::Args as ClapArgs;
 use rustix::fs::{FlockOperation, flock};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -73,6 +79,94 @@ struct Instance {
     name: String,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+enum InstanceSchema {
+    #[serde(rename = "airlock.qemu-lab.v1")]
+    V1,
+}
+
+/// Durable launch record, shared by image selection, reuse and SSH.
+#[derive(Deserialize, Serialize)]
+struct InstanceRecord {
+    // Version of the saved launch record.
+    schema: InstanceSchema,
+    // Selected image, checked against the fixed lab image before launch.
+    image: String,
+    // Nix output retaining the immutable base image.
+    image_output: StorePath,
+    // Base disk file beneath that exact Nix output.
+    backing_image: StoreFile,
+    // Airlock revision used when preparing the selected image.
+    source_revision: GitRevision,
+    // Dependency lock paired with the Airlock revision.
+    source_lock_hash: LockHash,
+    // Whether the image source contained edits when built.
+    source_dirty: bool,
+    // Exact machine repository revision included in the source seed.
+    machine_revision: GitRevision,
+    // VM display, SSH port and resource allocation.
+    #[serde(flatten)]
+    launch: Launch,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Launch {
+    // QEMU display selected for this invocation.
+    display: Display,
+    // Locally exposed SSH port for usr-assistant.
+    ssh_port: u16,
+    // Memory available to the outer VM and all its guests.
+    memory_mib: u32,
+    // Number of virtual CPUs available to the outer VM.
+    cpus: u16,
+}
+
+impl Launch {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.ssh_port > 0 && self.memory_mib >= 32768 && self.cpus > 0,
+            "lab requires a nonzero port/CPU count and at least 32768 MiB"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Display {
+    None,
+    Gtk,
+}
+
+impl Display {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Gtk => "gtk",
+        }
+    }
+}
+
+/// Observations emitted by the status command, including QEMU-owned diagnostics.
+#[derive(Serialize)]
+struct InstanceStatus {
+    // Schema to report when the instance has yet to be launched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema: Option<InstanceSchema>,
+    // Existing launch record includes its own schema.
+    #[serde(flatten)]
+    record: Option<InstanceRecord>,
+    // Local instance state directory.
+    directory: PathBuf,
+    // Directory where launch and build diagnostics are written.
+    logs: PathBuf,
+    // QEMU's runtime status or the synthetic status for an absent process.
+    qemu: Value,
+    // Advisory observation of the lifecycle lock, provided by explicit status requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_active: Option<bool>,
+}
+
 const IMAGE: &str = "airlock-qemu-lab-image";
 
 impl Instance {
@@ -115,12 +209,25 @@ impl Instance {
     }
 
     /// Read the durable launch description without inventing defaults for an existing instance.
-    fn record(&self) -> Result<Value> {
-        support::json(&self.directory.join("instance.json"))
+    fn record(&self) -> Result<Option<InstanceRecord>> {
+        let path = self.directory.join("instance.json");
+        let record: InstanceRecord = match read_json(&path, 32 * 1024 * 1024) {
+            Ok(record) => record,
+            Err(_) if !path.try_exists()? => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        record.launch.check()?;
+        ensure!(
+            record.image == IMAGE
+                && Path::new(record.backing_image.as_str()).parent()
+                    == Some(Path::new(record.image_output.as_str())),
+            "instance image record selects a different image or backing output"
+        );
+        Ok(Some(record))
     }
 
     /// Reuse the existing runner with an explicit image and instance-owned state.
-    fn runner(&self, record: &Value) -> Result<Command> {
+    fn runner(&self, record: &InstanceRecord) -> Result<Command> {
         let mut command = self.context.native(&["nested", "run"])?;
         command.envs([
             ("AIRLOCK_VM_IMAGE_ATTR", IMAGE.to_owned()),
@@ -129,24 +236,15 @@ impl Instance {
                 "AIRLOCK_RESULT_LINK_DIR",
                 self.directory.join("result-links").display().to_string(),
             ),
-            (
-                "AIRLOCK_VM_BACKING_IMAGE",
-                record["backing_image"]
-                    .as_str()
-                    .context("backing image")?
-                    .to_owned(),
-            ),
+            ("AIRLOCK_VM_BACKING_IMAGE", record.backing_image.to_string()),
             ("AIRLOCK_VM_SKIP_BASE_BUILD", "1".into()),
             ("AIRLOCK_VM_FRESH", "0".into()),
             ("AIRLOCK_VM_MANAGED", "1".into()),
             ("AIRLOCK_VM_NAME", self.name.clone()),
-            (
-                "AIRLOCK_VM_DISPLAY",
-                record["display"].as_str().context("display")?.to_owned(),
-            ),
-            ("AIRLOCK_VM_SSH_PORT", record["ssh_port"].to_string()),
-            ("AIRLOCK_VM_MEMORY", record["memory_mib"].to_string()),
-            ("AIRLOCK_VM_SMP", record["cpus"].to_string()),
+            ("AIRLOCK_VM_DISPLAY", record.launch.display.as_str().into()),
+            ("AIRLOCK_VM_SSH_PORT", record.launch.ssh_port.to_string()),
+            ("AIRLOCK_VM_MEMORY", record.launch.memory_mib.to_string()),
+            ("AIRLOCK_VM_SMP", record.launch.cpus.to_string()),
             ("AIRLOCK_VM_SYSNET_NIC", "1".into()),
             ("AIRLOCK_VM_IOMMU", "1".into()),
             ("AIRLOCK_LOG_DIR", self.context.logs.display().to_string()),
@@ -177,38 +275,46 @@ impl Instance {
     }
 
     /// Report QEMU's own execution state alongside the pinned disk source.
-    fn status(&self) -> Result<Value> {
-        let mut record = match self.record() {
-            Ok(record) => record,
-            Err(error) if !self.directory.join("instance.json").exists() => {
-                let _ = error;
-                json!({"schema":"airlock.qemu-lab.v1"})
-            }
-            Err(error) => return Err(error),
-        };
-        record["directory"] = json!(self.directory);
-        record["logs"] = json!(self.context.logs);
-        record["qemu"] = match self.monitor()? {
+    fn status(&self, operation_active: Option<bool>) -> Result<InstanceStatus> {
+        let record = self.record()?;
+        let qemu = match self.monitor()? {
             Some(mut monitor) => monitor.command("query-status")?,
             None => json!({"status":"stopped","running":false}),
         };
-        Ok(record)
+        Ok(InstanceStatus {
+            schema: record.is_none().then_some(InstanceSchema::V1),
+            record,
+            directory: self.directory.clone(),
+            logs: self.context.logs.clone(),
+            qemu,
+            operation_active,
+        })
     }
 
     /// Freeze a selected source image before launching, preserving an existing disk's backing image.
     fn start(&self, reuse: bool, headless: bool, port: u16, memory: u32, cpus: u16) -> Result<()> {
         ensure!(self.monitor()?.is_none(), "instance is already running");
-        ensure!(
-            port > 0 && memory >= 32768 && cpus > 0,
-            "lab requires a nonzero port/CPU count and at least 32768 MiB"
-        );
+        let launch = Launch {
+            display: if headless {
+                Display::None
+            } else {
+                Display::Gtk
+            },
+            ssh_port: port,
+            memory_mib: memory,
+            cpus,
+        };
+        launch.check()?;
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
             .context("SSH port is already in use; choose --ssh-port")?;
         self.clear_monitor()?;
         let overlay = self.directory.join(format!("{IMAGE}.qcow2"));
-        let existing = self.record().ok();
-        let mut record = if reuse {
-            existing.context("no image is recorded; start once without --reuse")?
+        let record = if reuse {
+            let mut record = self
+                .record()?
+                .context("no image is recorded; start once without --reuse")?;
+            record.launch = launch;
+            record
         } else {
             let source = airlock_nix_core::runtime::protocol::identity(&self.context.root)?;
             crate::repository::check_image_source(&self.context.root)?;
@@ -265,38 +371,35 @@ impl Instance {
                 "source changed during image build; retry from a stable commit"
             );
             let output = String::from_utf8(result.stdout)?;
-            let output = PathBuf::from(output.lines().last().context("image output")?);
-            let logical = output.clone();
-            let selected = super::run::disk(&environment::physical(&output))?;
+            let image_output: StorePath = output.lines().last().context("image output")?.parse()?;
+            let logical = Path::new(image_output.as_str());
+            let selected = super::run::disk(&environment::physical(logical))?;
             let backing = logical.join(selected.file_name().context("image filename")?);
+            let backing_image: StoreFile =
+                backing.to_str().context("backing image path")?.parse()?;
             if overlay.exists() {
                 ensure!(
-                    existing
-                        .as_ref()
-                        .is_some_and(|old| old["backing_image"] == json!(backing)),
+                    self.record()?
+                        .is_some_and(|old| old.backing_image == backing_image),
                     "image changed; stop and reset this instance, or use --reuse to keep its disk"
                 );
             }
-            json!({
-                "schema":"airlock.qemu-lab.v1",
-                "image":IMAGE,
-                "image_output":output,
-                "backing_image":backing,
-                "source_revision":source.revision,
-                "source_lock_hash":source.lock_hash,
-                "source_dirty":false,
-                "machine_revision":machine_revision,
-            })
+            InstanceRecord {
+                schema: InstanceSchema::V1,
+                image: IMAGE.into(),
+                image_output,
+                backing_image,
+                source_revision: source.revision,
+                source_lock_hash: source.lock_hash,
+                source_dirty: false,
+                machine_revision: machine_revision.parse()?,
+                launch,
+            }
         };
-        record["display"] = json!(if headless { "none" } else { "gtk" });
-        record["ssh_port"] = json!(port);
-        record["memory_mib"] = json!(memory);
-        record["cpus"] = json!(cpus);
-        let output = Path::new(record["image_output"].as_str().context("image output")?);
         let image_root = self.directory.join(format!("{IMAGE}-result"));
         support::output(&mut self.context.nix(&[
             "build",
-            output.to_str().context("image output path")?,
+            record.image_output.as_str(),
             "--out-link",
             image_root.to_str().context("image root path")?,
         ])?)?;
@@ -315,7 +418,7 @@ impl Instance {
             if self.monitor()?.is_some() {
                 println!(
                     "{status}",
-                    status = serde_json::to_string_pretty(&self.status()?)?
+                    status = serde_json::to_string_pretty(&self.status(None)?)?
                 );
                 return Ok(());
             }
@@ -341,7 +444,11 @@ impl Instance {
         let Some(mut monitor) = self.monitor()? else {
             return Ok(());
         };
-        monitor.command(if force { "quit" } else { "system_powerdown" })?;
+        monitor.command::<serde::de::IgnoredAny>(if force {
+            "quit"
+        } else {
+            "system_powerdown"
+        })?;
         drop(monitor);
         let deadline = Instant::now() + Duration::from_secs(90);
         while self.monitor()?.is_some() {
@@ -391,8 +498,7 @@ pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
             Err(rustix::io::Errno::WOULDBLOCK) => true,
             Err(error) => return Err(error.into()),
         };
-        let mut status = instance.status()?;
-        status["operation_active"] = json!(busy);
+        let status = instance.status(Some(busy))?;
         println!("{status}", status = serde_json::to_string_pretty(&status)?);
         return Ok(0);
     }
@@ -408,16 +514,18 @@ pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
         } => instance.start(reuse, headless, ssh_port, memory, cpus)?,
         Action::Status => println!(
             "{status}",
-            status = serde_json::to_string_pretty(&instance.status()?)?
+            status = serde_json::to_string_pretty(&instance.status(None)?)?
         ),
         Action::Stop { force } => instance.stop(force)?,
         Action::Reset => instance.reset()?,
         Action::Ssh { arguments } => {
             ensure!(instance.monitor()?.is_some(), "instance is stopped");
-            let record = instance.record()?;
+            let record = instance
+                .record()?
+                .context("instance has no launch record")?;
             let mut command = instance.context.native(&["nested", "ssh"])?;
             command
-                .env("AIRLOCK_VM_SSH_PORT", record["ssh_port"].to_string())
+                .env("AIRLOCK_VM_SSH_PORT", record.launch.ssh_port.to_string())
                 .args(arguments);
             drop(lock);
             return Ok(command.status()?.code().unwrap_or(1).try_into()?);

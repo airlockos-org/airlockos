@@ -1,6 +1,7 @@
 //! Minimal QMP client for lifecycle operations on an explicitly named QEMU process.
 
 use super::*;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use std::{
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixStream,
@@ -10,6 +11,37 @@ use std::{
 pub(super) struct Monitor {
     /// Bounded line reader over the owned QEMU monitor socket.
     input: BufReader<UnixStream>,
+}
+
+/// QMP's envelope distinguishes errors, command replies and asynchronous observations.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Message<T> {
+    Error {
+        // QEMU supplies error-specific fields for display.
+        error: Value,
+    },
+    Reply {
+        // Command-specific payload, including explicit null when returned by QEMU.
+        #[serde(rename = "return")]
+        result: T,
+    },
+    Event {
+        // Event name, with no bearing on the command in flight.
+        #[serde(rename = "event")]
+        _event: String,
+    },
+    Greeting {
+        // Initial monitor capabilities, left to QEMU's negotiation command.
+        #[serde(rename = "QMP")]
+        _greeting: IgnoredAny,
+    },
+}
+
+#[derive(Deserialize)]
+struct MonitorName {
+    // QEMU identity compared with the expected instance before sending lifecycle commands.
+    name: String,
 }
 
 impl Monitor {
@@ -33,38 +65,36 @@ impl Monitor {
             input: BufReader::new(socket),
         };
         ensure!(
-            monitor.message()?.get("QMP").is_some(),
+            matches!(monitor.message::<IgnoredAny>()?, Message::Greeting { .. }),
             "invalid QMP greeting"
         );
-        monitor.command("qmp_capabilities")?;
+        monitor.command::<IgnoredAny>("qmp_capabilities")?;
+        let reported: MonitorName = monitor.command("query-name")?;
         ensure!(
-            monitor.command("query-name")?["name"] == name,
+            reported.name == name,
             "QEMU monitor belongs to another instance"
         );
         Ok(Some(monitor))
     }
 
     /// Execute one argument-free lifecycle command, ignoring asynchronous event notifications.
-    pub(super) fn command(&mut self, operation: &str) -> Result<Value> {
+    pub(super) fn command<T: DeserializeOwned>(&mut self, operation: &str) -> Result<T> {
         serde_json::to_writer(self.input.get_mut(), &json!({"execute":operation}))?;
         self.input.get_mut().write_all(b"\n")?;
         loop {
-            let reply = self.message()?;
-            if let Some(error) = reply.get("error") {
-                anyhow::bail!("QMP {operation}: {error}");
+            match self.message()? {
+                Message::Error { error } => anyhow::bail!("QMP {operation}: {error}"),
+                Message::Reply { result } => return Ok(result),
+                Message::Event { .. } => (),
+                Message::Greeting { .. } => {
+                    anyhow::bail!("unexpected QMP greeting after negotiation")
+                }
             }
-            if let Some(result) = reply.get("return") {
-                return Ok(result.clone());
-            }
-            ensure!(
-                reply.get("event").is_some(),
-                "unexpected QMP message: {reply}"
-            );
         }
     }
 
     /// Bound monitor messages so an unexpected peer cannot grow the workstation's memory indefinitely.
-    fn message(&mut self) -> Result<Value> {
+    fn message<T: DeserializeOwned>(&mut self) -> Result<Message<T>> {
         use std::io::Read;
         let mut message = String::new();
         let count = self.input.by_ref().take(65537).read_line(&mut message)?;
@@ -72,6 +102,9 @@ impl Monitor {
             count > 0 && count <= 65536,
             "missing or oversized QMP reply"
         );
-        Ok(serde_json::from_str(&message)?)
+        Ok(airlock_nix_core::state::parse_json(
+            message.as_bytes(),
+            Path::new("<QMP>"),
+        )?)
     }
 }

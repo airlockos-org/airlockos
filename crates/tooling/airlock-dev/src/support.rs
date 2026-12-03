@@ -2,6 +2,7 @@
 
 use airlock_nix_core::runtime::process;
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -11,6 +12,21 @@ use std::{
     process::Command,
     time::Duration,
 };
+
+/// Fields from `qemu-img info --output=json` used to identify a disk and its backing file.
+#[derive(Deserialize)]
+pub(crate) struct QemuImageInfo {
+    /// Filename reported for the layer being inspected.
+    pub(crate) filename: String,
+    /// Format of the layer, required before creating an overlay that refers to it.
+    pub(crate) format: Option<String>,
+    /// Resolved backing location when QEMU supplies one.
+    #[serde(rename = "full-backing-filename")]
+    pub(crate) full_backing: Option<String>,
+    /// Header's backing location, which may be relative to the named layer.
+    #[serde(rename = "backing-filename")]
+    pub(crate) backing: Option<String>,
+}
 
 pub(crate) fn output(command: &mut Command) -> Result<Vec<u8>> {
     Ok(process::run(command, None, None)?.checked("development helper")?)

@@ -135,18 +135,17 @@ pub(super) fn execute(context: &Context) -> Result<u8> {
     let utils = context.build("qemu-utils", Some(&links.join("qemu-utils-result")))?;
     let ovmf = context.build("ovmf-fd", Some(&links.join("ovmf-fd-result")))?;
     let image_program = PathBuf::from(&utils).join("bin/qemu-img");
-    let inspect = |source: &Path| -> Result<Value> {
-        Ok(serde_json::from_str(&support::text(
+    let inspect = |source: &Path| -> Result<support::QemuImageInfo> {
+        Ok(serde_json::from_slice(&support::output(
             context
                 .store(&image_program)?
                 .args(["info", "--output=json"])
                 .arg(source),
         )?)?)
     };
-    let format = inspect(&base)?["format"]
-        .as_str()
-        .context("base image format missing")?
-        .to_owned();
+    let format = inspect(&base)?
+        .format
+        .context("base image format missing")?;
     ensure!(
         ["raw", "qcow2"].contains(&format.as_str()),
         "unsupported base image format: {format}"
@@ -157,7 +156,7 @@ pub(super) fn execute(context: &Context) -> Result<u8> {
         remove(&overlay)?;
         remove(&variables)?;
     }
-    if overlay.exists() && inspect(&overlay)?["backing-filename"].as_str() != base.to_str() {
+    if overlay.exists() && inspect(&overlay)?.backing.as_deref() != base.to_str() {
         let nonce = crate::transport::nonce()?;
         fs::rename(
             &overlay,
