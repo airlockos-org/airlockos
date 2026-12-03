@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 airlock-firewall-parameters = { path = "../../../airlock-common/firewall-parameters" }
+airlock-machine-core = { path = "../../../airlock-common/machine" }
 airlock-nix-core = { path = "../../../airlock-common/nix", features = ["runtime", "job-writer", "artifacts"] }
 clap = { version = "4.5", features = ["derive"] }
 flate2 = "1.1"

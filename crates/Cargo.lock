@@ -407,6 +407,7 @@ name = "airlock-sys-ctrl-service"
 version = "0.1.0"
 dependencies = [
  "airlock-firewall-parameters",
+ "airlock-machine-core",
  "airlock-nix-core",
  "clap",
  "flate2",

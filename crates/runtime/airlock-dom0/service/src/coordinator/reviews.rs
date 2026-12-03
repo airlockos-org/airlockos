@@ -3,63 +3,10 @@
 
 use super::*;
 use airlock_nix_core::{
-    identity::{BaselineFingerprint, GitRevision, LockHash, ReviewFingerprint, ReviewId},
+    identity::{BaselineFingerprint, GitRevision, LockHash, ReviewId},
     review::{Decision, Scope},
 };
-use serde::Deserialize;
 use std::io::{BufRead, Read};
-
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum ReviewControl {
-    Context {
-        // Exact committed source proposed for review.
-        revision: GitRevision,
-        // Dependency selection proposed for review.
-        lock_hash: LockHash,
-        // Whether the source changes the whole machine or one guest.
-        family: ReviewFamily,
-        // Null for a machine review; required guest name otherwise.
-        target: Value,
-    },
-    Decide {
-        // Protected request whose pending decision is being recorded.
-        request_id: ReviewId,
-        // Human answer from the trusted review window.
-        decision: Decision,
-        // Maximum machine effects covered by the answer.
-        scope: Scope,
-        // Digest of the source and effects shown to the user.
-        review_fingerprint: ReviewFingerprint,
-    },
-    Check {
-        // Previously approved request to validate without changing it.
-        request_id: ReviewId,
-        // Source commit the caller intends to build.
-        revision: GitRevision,
-        // Lock digest the caller intends to build.
-        lock_hash: LockHash,
-    },
-    Preparation {
-        // Approved source whose worker owns the open qrexec channel.
-        request_id: ReviewId,
-        // Exact source checked before acknowledging the preparation lifetime.
-        revision: GitRevision,
-        // Exact dependency selection checked against protected approval.
-        lock_hash: LockHash,
-    },
-    Status {
-        // Protected request to observe without taking a writer lock.
-        request_id: ReviewId,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ReviewFamily {
-    Machine,
-    Guest,
-}
 
 /// Read one bounded, newline-terminated JSON control request.
 pub(crate) fn input<T: serde::de::DeserializeOwned>(limit: u64) -> Result<T> {
@@ -203,7 +150,9 @@ impl Coordinator {
             }
             airlock_nix_core::artifact::write_message(
                 &mut std::io::stdout().lock(),
-                &json!({"status":"preparing","request_id":request_id}),
+                &PreparationReply::Preparing {
+                    request_id: request_id.clone(),
+                },
             )?;
             // EOF releases the kernel lock after success, failure, cancellation or
             // controller death. There is no persistent lease to expire or recover.
@@ -212,7 +161,9 @@ impl Coordinator {
                 std::io::stdin().lock().read(&mut extra)? == 0,
                 "unexpected preparation channel payload"
             );
-            return Ok(json!({"status":"released","request_id":request_id}));
+            return Ok(serde_json::to_value(PreparationReply::Released {
+                request_id: request_id.clone(),
+            })?);
         }
 
         let _guard = MachineLock::acquire(
@@ -228,14 +179,10 @@ impl Coordinator {
                 family,
                 target,
             } => {
-                let target = match family {
-                    ReviewFamily::Machine => {
-                        ensure!(target.is_null(), "invalid machine review target");
-                        ReviewTarget::Machine { target: () }
-                    }
-                    ReviewFamily::Guest => ReviewTarget::Guest {
-                        target: serde_json::from_value(target)?,
-                    },
+                let target = match (family, target) {
+                    (ReviewFamily::Machine, None) => ReviewTarget::Machine { target: () },
+                    (ReviewFamily::Guest, Some(target)) => ReviewTarget::Guest { target },
+                    _ => bail!("invalid source review target"),
                 };
                 let binding = ReviewBinding {
                     revision,
@@ -283,6 +230,7 @@ impl Coordinator {
                     binding,
                     review_fingerprint: None,
                     baseline_state: fingerprint,
+                    baseline: Some(baseline.manifest.revision),
                     scope: Scope::new(
                         baseline
                             .topology
@@ -296,10 +244,7 @@ impl Coordinator {
                     release: None,
                     started_at: None,
                     deployment_operation: None,
-                    extra: BTreeMap::from([
-                        ("baseline".into(), json!(baseline.manifest.revision)),
-                        ("created_at".into(), json!(state::now())),
-                    ]),
+                    extra: BTreeMap::from([("created_at".into(), json!(state::now()))]),
                 };
                 state::save(&self.review_path(&record.request_id), &record)?;
                 Ok(serde_json::to_value(record)?)

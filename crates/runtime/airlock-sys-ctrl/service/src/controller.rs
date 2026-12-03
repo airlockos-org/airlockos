@@ -3,18 +3,20 @@ use super::{
     protocol::{self, Header},
     records, report, require,
 };
-use airlock_nix_core::review::ApprovedChange;
+use airlock_machine_core::model::{
+    ApprovalRecord, ApprovalStatus, PreparationReply, ReviewControl, ReviewFamily, ReviewTarget,
+};
 use airlock_nix_core::{
     identity::*,
     job::{ApprovedStatus, JobSnapshot, JobStatus, StopReason},
     review::{
-        Decision, PendingReview, ReviewObservation, ReviewOutcome, ReviewRequest, ReviewResponse,
-        Scope,
+        ApprovedChange, CandidateIdentity, Decision, DeploymentTarget, PendingReview,
+        ReviewObservation, ReviewOutcome, ReviewRequest, ReviewResponse,
     },
     state::{OperationKind, OperationLock, StateStore},
 };
 use clap::{Parser, Subcommand};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs::File,
@@ -331,12 +333,8 @@ fn retry(previous_id: JobId) -> Result<u8> {
     let authorization = previous
         .authorization_id()
         .ok_or_else(|| Error::Message("approved job has no authorization".into()))?;
-    let checked = control(&json!({"op":"check", "request_id":authorization,
-        "revision":header.revision, "lock_hash":header.lock_hash}))?;
-    require(
-        checked.get("status") == Some(&json!("approved")),
-        "protected approval no longer permits retry",
-    )?;
+    let checked = checked_approval(authorization, &header)?;
+    review_observation(&checked, &header)?;
 
     lock.check_path()?;
     let id = start_job(&store, &header, Some(&previous_id))?;
@@ -397,7 +395,7 @@ fn wait(id: &JobId) -> Result<u8> {
     }
 }
 
-fn control(request: &Value) -> Result<Value> {
+fn control(request: &ReviewControl) -> Result<Value> {
     let started = std::time::Instant::now();
     let mut waiting = None;
     loop {
@@ -437,6 +435,8 @@ fn control(request: &Value) -> Result<Value> {
 struct Preparation {
     // The guarded qrexec child owns both pipe ends until release is acknowledged.
     child: process::OwnedChild,
+    // Review that must match both ends of the lease.
+    review: ReviewId,
     // Retain the response pipe so normal release cannot cause SIGPIPE in dom0.
     output: std::io::BufReader<std::process::ChildStdout>,
 }
@@ -452,9 +452,19 @@ impl Preparation {
                 .stdout(Stdio::piped())
                 .spawn()?,
         );
-        airlock_nix_core::artifact::write_message(child.0.stdin.as_mut().ok_or_else(|| Error::Message("preparation stdin unavailable".into()))?,
-            &json!({"op":"preparation","request_id":grant.id,"revision":grant.header.revision,"lock_hash":grant.header.lock_hash}))
-            .map_err(|error| Error::Message(error.to_string()))?;
+        airlock_nix_core::artifact::write_message(
+            child
+                .0
+                .stdin
+                .as_mut()
+                .ok_or_else(|| Error::Message("preparation stdin unavailable".into()))?,
+            &ReviewControl::Preparation {
+                request_id: grant.id.clone(),
+                revision: grant.header.revision.clone(),
+                lock_hash: grant.header.lock_hash.clone(),
+            },
+        )
+        .map_err(|error| Error::Message(error.to_string()))?;
         let mut output = std::io::BufReader::new(
             child
                 .0
@@ -462,13 +472,18 @@ impl Preparation {
                 .take()
                 .ok_or_else(|| Error::Message("preparation stdout unavailable".into()))?,
         );
-        let ready = airlock_nix_core::artifact::read_message(&mut output)
+        let reply = airlock_nix_core::artifact::read_message(&mut output)
             .map_err(|error| Error::Message(error.to_string()))?;
+        let ready: PreparationReply = serde_json::from_value(reply)?;
         require(
-            ready["status"] == "preparing" && ready["request_id"] == json!(grant.id),
+            matches!(ready, PreparationReply::Preparing { request_id } if request_id == grant.id),
             "preparation lifetime was not authenticated",
         )?;
-        Ok(Self { child, output })
+        Ok(Self {
+            child,
+            review: grant.id.clone(),
+            output,
+        })
     }
 
     /// Close the lease explicitly and check acknowledgement on the normal path.
@@ -481,71 +496,89 @@ impl Preparation {
             bytes.len() <= 65536,
             "preparation release exceeds response limit",
         )?;
-        let released: Value = decode(&bytes)?;
+        let released: PreparationReply = decode(&bytes)?;
         require(
-            released["status"] == "released" && self.child.0.wait()?.success(),
+            matches!(released, PreparationReply::Released { request_id } if request_id == self.review)
+                && self.child.0.wait()?.success(),
             "preparation lifetime release failed",
         )
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-struct Context {
-    /// Correlation identity used to associate requests, decisions and status replies.
-    request_id: ReviewId,
-    /// Git commit recorded as the deployed source before this change.
-    baseline: GitRevision,
-    /// Fingerprint of the deployed selection, used to detect a stale review.
-    baseline_state: BaselineFingerprint,
-    /// Source identity and deployment target protected by dom0.
-    binding: Binding,
-    /// Maximum VM impact and reboot permission recorded for this review.
-    scope: Scope,
-    /// Protected review state returned by ReviewControl.
-    status: String,
-    /// Digest of the complete material presented for human review.
-    review_fingerprint: Option<ReviewFingerprint>,
+/// Reuse the protected reply type for each successful review operation.
+fn approval_record(request: &ReviewControl) -> Result<ApprovalRecord> {
+    Ok(serde_json::from_value(control(request)?)?)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Binding {
-    /// Git commit identifying the candidate source tree.
-    revision: GitRevision,
-    /// SHA-256 of flake.lock, binding the source to its dependency versions.
-    lock_hash: LockHash,
-    /// Selects whole-machine work or an operation on one guest.
-    family: String,
-    /// Guest target, or absent/null for whole-machine work.
-    target: Option<GuestName>,
-}
-
-impl Context {
-    fn request(&self) -> Result<ReviewRequest> {
-        decode(&serde_json::to_vec(
-            &json!({"schema":"airlock.ctrl-approval-request.v1","request_id":self.request_id,"baseline":self.baseline,"revision":self.binding.revision,"lock_hash":self.binding.lock_hash,"family":self.binding.family,"target":self.binding.target,"scope":self.scope}),
-        )?)
-    }
-
-    fn observation(&self, header: &Header) -> Result<ReviewObservation> {
-        let request = self.request()?;
-        require(
-            request.candidate() == &header.candidate()?,
-            "protected review context differs from submitted source or target",
-        )?;
-        Ok(ReviewObservation {
-            baseline: self.baseline.clone(),
-            baseline_state: self.baseline_state.clone(),
-            candidate: header.candidate()?,
-        })
-    }
-}
-
-fn context(header: &Header) -> Result<Context> {
-    let raw = control(
-        &json!({"op":"context","revision":header.revision,"lock_hash":header.lock_hash,"family":if header.action.is_machine(){"machine"}else{"guest"},"target":header.target}),
+/// Require the protected approval to match the source and request being checked.
+fn checked_approval(id: &ReviewId, header: &Header) -> Result<ApprovalRecord> {
+    let checked = approval_record(&ReviewControl::Check {
+        request_id: id.clone(),
+        revision: header.revision.clone(),
+        lock_hash: header.lock_hash.clone(),
+    })?;
+    require(
+        checked.request_id == *id
+            && checked.status == ApprovalStatus::Approved
+            && checked.binding.revision == header.revision
+            && checked.binding.lock_hash == header.lock_hash,
+        "protected approval is no longer valid",
     )?;
-    decode(&serde_json::to_vec(&raw)?)
+    Ok(checked)
+}
+
+/// Convert the protected record to review inputs without encoding another JSON document.
+fn review_request(record: &ApprovalRecord) -> Result<ReviewRequest> {
+    let baseline = record
+        .baseline
+        .clone()
+        .ok_or_else(|| Error::Message("review is missing its baseline revision".into()))?;
+    let target = match &record.binding.target {
+        ReviewTarget::Machine { .. } => DeploymentTarget::Machine,
+        ReviewTarget::Guest { target } => DeploymentTarget::Guest(target.clone()),
+    };
+    let candidate = CandidateIdentity {
+        source: SourceIdentity {
+            revision: record.binding.revision.clone(),
+            lock_hash: record.binding.lock_hash.clone(),
+        },
+        target,
+    };
+    Ok(ReviewRequest::new(
+        record.request_id.clone(),
+        baseline,
+        candidate,
+        record.scope.clone(),
+    ))
+}
+
+/// Bind the reply to the exact source and target the controller submitted.
+fn review_observation(record: &ApprovalRecord, header: &Header) -> Result<ReviewObservation> {
+    let request = review_request(record)?;
+    let candidate = header.candidate()?;
+    require(
+        request.candidate() == &candidate,
+        "protected review context differs from submitted source or target",
+    )?;
+    Ok(ReviewObservation {
+        baseline: request.baseline().clone(),
+        baseline_state: record.baseline_state.clone(),
+        candidate,
+    })
+}
+
+fn context(header: &Header) -> Result<ApprovalRecord> {
+    let family = if header.action.is_machine() {
+        ReviewFamily::Machine
+    } else {
+        ReviewFamily::Guest
+    };
+    approval_record(&ReviewControl::Context {
+        revision: header.revision.clone(),
+        lock_hash: header.lock_hash.clone(),
+        family,
+        target: header.target.clone(),
+    })
 }
 
 /// Source approval authenticated through dom0's protected ReviewControl service.
@@ -567,18 +600,14 @@ impl Grant {
             "controller source changed after review",
         )?;
 
-        let raw = control(
-            &json!({"op":"check","request_id":self.id,"revision":self.header.revision,"lock_hash":self.header.lock_hash}),
-        )?;
-        let checked: Context = decode(&serde_json::to_vec(&raw)?)?;
+        let checked = checked_approval(&self.id, &self.header)?;
         require(
-            checked.request_id == self.id
-                && checked.status == "approved"
-                && checked.scope == *self.approval.scope(),
+            checked.scope == *self.approval.scope(),
             "protected approval is no longer valid",
         )?;
 
-        self.approval.recheck(&checked.observation(&self.header)?)?;
+        self.approval
+            .recheck(&review_observation(&checked, &self.header)?)?;
         Ok(())
     }
 }
@@ -590,15 +619,15 @@ fn authorize(
     lock: &mut OperationLock,
 ) -> Result<Grant> {
     let ctx = context(header)?;
-    let observed = ctx.observation(header)?;
-    let request = ctx.request()?;
+    let observed = review_observation(&ctx, header)?;
+    let request = review_request(&ctx)?;
     let pending = PendingReview::new(request.clone(), &observed)?;
 
     job.awaiting(ctx.request_id.clone())?;
     records::save_job(store, job)?;
     lock.update_phase("awaiting_approval".into())?;
 
-    let (reply, latest) = if ctx.status == "awaiting_approval" {
+    let (reply, latest) = if ctx.status == ApprovalStatus::AwaitingApproval {
         let name = format!("review-{}", ctx.request_id);
         records::save(store, &name, &request)?;
 
@@ -640,7 +669,7 @@ fn authorize(
             .arg(repo())
             .args([
                 "--base",
-                ctx.baseline.as_str(),
+                request.baseline().as_str(),
                 "--candidate",
                 header.revision.as_str(),
                 "--approval-request",
@@ -652,14 +681,16 @@ fn authorize(
         // Validate before sending anything to the protected decision service.
         let _ = pending.decide(reply.clone(), &observed)?;
 
-        let raw = control(
-            &json!({"op":"decide","request_id":ctx.request_id,"decision":reply.decision,"scope":reply.scope,"review_fingerprint":reply.review_fingerprint}),
-        )?;
-        let latest: Context = decode(&serde_json::to_vec(&raw)?)?;
+        let latest = approval_record(&ReviewControl::Decide {
+            request_id: ctx.request_id.clone(),
+            decision: reply.decision,
+            scope: reply.scope.clone(),
+            review_fingerprint: reply.review_fingerprint.clone(),
+        })?;
         (reply, latest)
     } else {
-        if ctx.status != "approved" {
-            return Err(stopped(&ctx.status));
+        if ctx.status != ApprovalStatus::Approved {
+            return Err(stopped(ctx.status));
         }
 
         let reply = ReviewResponse {
@@ -677,15 +708,15 @@ fn authorize(
         (reply, ctx.clone())
     };
 
-    if latest.status != "approved" {
-        return Err(stopped(&latest.status));
+    if latest.status != ApprovalStatus::Approved {
+        return Err(stopped(latest.status));
     }
     require(
         latest.request_id == ctx.request_id,
         "protected decision identity changed",
     )?;
 
-    let current = latest.observation(header)?;
+    let current = review_observation(&latest, header)?;
     let pending = PendingReview::new(request, &observed)?;
     let ReviewOutcome::Approved(approved) = pending.decide(reply, &current)? else {
         return Err(Error::Message("no approval was granted".into()));
@@ -699,12 +730,11 @@ fn authorize(
     Ok(grant)
 }
 
-fn stopped(status: &str) -> Error {
+fn stopped(status: ApprovalStatus) -> Error {
     Error::Stopped(match status {
-        "rejected" => StopReason::Rejected,
-        "cancelled" => StopReason::Cancelled,
-        "scope_exceeded" => StopReason::ScopeExceeded,
-        "stale_review" => StopReason::StaleReview,
+        ApprovalStatus::Rejected => StopReason::Rejected,
+        ApprovalStatus::Cancelled => StopReason::Cancelled,
+        ApprovalStatus::ScopeExceeded => StopReason::ScopeExceeded,
         _ => StopReason::Failed,
     })
 }
@@ -835,7 +865,9 @@ fn status(id: &JobId, refresh: bool) -> Result<Value> {
         )
         && let Some(auth) = job.authorization_id()
     {
-        match control(&json!({"op":"status","request_id":auth})) {
+        match control(&ReviewControl::Status {
+            request_id: auth.clone(),
+        }) {
             Ok(latest) => {
                 value["lock"] = latest.get("lock").cloned().unwrap_or(Value::Null);
                 if let Some(progress) = ["progress", "preparation_progress", "build_progress"]

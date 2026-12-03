@@ -196,6 +196,21 @@ pub struct ReviewRequest {
 }
 
 impl ReviewRequest {
+    /// Pair one candidate and initial effect limits with the deployed source it was reviewed against.
+    pub fn new(
+        request_id: ReviewId,
+        baseline: GitRevision,
+        candidate: CandidateIdentity,
+        scope: Scope,
+    ) -> Self {
+        Self {
+            request_id,
+            baseline,
+            candidate,
+            scope,
+        }
+    }
+
     /// Return the protected review identity used to match a human response.
     pub fn request_id(&self) -> &ReviewId {
         &self.request_id

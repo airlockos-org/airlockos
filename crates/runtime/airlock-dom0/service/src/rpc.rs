@@ -10,7 +10,10 @@ mod transfer;
 
 mod build_cache;
 
-use crate::{model::ReleasePath, process::ProtocolFailed};
+use crate::{
+    model::{ApprovalRecord, ApprovalStatus, ReleasePath, ReviewControl, ReviewTarget},
+    process::ProtocolFailed,
+};
 use airlock_nix_core::{
     identity::{GitRevision, LockHash, ReviewId},
     runtime::{
@@ -21,7 +24,7 @@ use airlock_nix_core::{
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
-use serde::de::DeserializeOwned;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -244,24 +247,55 @@ impl Receiver {
         crate::state::trusted(path)
     }
 
+    /// Require protected approval through the installed coordinator when review is enabled.
     fn approval(
         &self,
         id: Option<&ReviewId>,
         revision: &GitRevision,
         lock_hash: &LockHash,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Option<ApprovalRecord>> {
         if !self.review_required {
             return Ok(None);
         }
         let id = id.context("source approval is required")?;
-        Ok(Some(self.engine(
-            &self.engine,
-            &["review-control"],
-            Some(&json!({"op":"check","request_id":id,"revision":revision,"lock_hash":lock_hash})),
-        )?))
+        self.check_approval(id, revision, lock_hash).map(Some)
+    }
+
+    /// Check protected review even on an installation where deployment can be review-exempt.
+    fn check_approval(
+        &self,
+        id: &ReviewId,
+        revision: &GitRevision,
+        lock_hash: &LockHash,
+    ) -> Result<ApprovalRecord> {
+        let request = ReviewControl::Check {
+            request_id: id.clone(),
+            revision: revision.clone(),
+            lock_hash: lock_hash.clone(),
+        };
+        let checked: ApprovalRecord =
+            self.engine_json(&self.engine, &["review-control"], Some(&request))?;
+        ensure!(
+            checked.request_id == *id
+                && checked.status == ApprovalStatus::Approved
+                && checked.binding.revision == *revision
+                && checked.binding.lock_hash == *lock_hash,
+            "coordinator returned a different or unapproved review"
+        );
+        Ok(checked)
     }
 
     fn engine(&self, program: &Path, args: &[&str], input: Option<&Value>) -> Result<Value> {
+        self.engine_json(program, args, input)
+    }
+
+    /// Decode the installed coordinator's success response directly into its wire type.
+    fn engine_json<T: DeserializeOwned>(
+        &self,
+        program: &Path,
+        args: &[&str],
+        input: Option<&impl Serialize>,
+    ) -> Result<T> {
         let bytes = input
             .map(|value| -> Result<Vec<u8>> {
                 let mut bytes = serde_json::to_vec(value)?;
@@ -348,16 +382,14 @@ impl Receiver {
         let request: airlock_nix_core::admission::GuestDeploymentRequest = message(input, 65536)?;
         let (receipt, review) = request.into_parts();
         let approval = review.as_ref();
-        if self.review_required {
-            let checked = self
-                .approval(approval, &receipt.source_revision, &receipt.lock_hash)?
-                .context("source approval is required")?;
-            ensure!(
-                checked["binding"]["family"] == "machine"
-                    || (checked["binding"]["family"] == "guest"
-                        && checked["binding"]["target"] == receipt.domain.as_str()),
-                "source approval targets a different guest"
-            );
+        if let Some(checked) =
+            self.approval(approval, &receipt.source_revision, &receipt.lock_hash)?
+        {
+            let covers_guest = match checked.binding.target {
+                ReviewTarget::Machine { .. } => true,
+                ReviewTarget::Guest { target } => target == receipt.domain,
+            };
+            ensure!(covers_guest, "source approval targets a different guest");
         }
         let receipt = serde_json::to_value(receipt)?;
         let result = self.engine(&self.engine, &["guest-plan", "-"], Some(&receipt))?;

@@ -109,7 +109,7 @@ pub fn read_message(input: &mut dyn BufRead) -> Result<Value> {
 }
 
 /// Flush one bounded protocol message so a waiting peer can advance its state machine.
-pub fn write_message(output: &mut dyn Write, value: &Value) -> Result<()> {
+pub fn write_message(output: &mut dyn Write, value: &impl serde::Serialize) -> Result<()> {
     let mut data = serde_json::to_vec(value)?;
     data.push(b'\n');
     ensure!(data.len() <= MAX_MESSAGE, "pool message exceeds size limit");

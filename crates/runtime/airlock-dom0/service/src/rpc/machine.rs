@@ -127,7 +127,7 @@ impl Receiver {
             &header.lock_hash,
         )? {
             ensure!(
-                result["binding"]["family"] == "machine",
+                matches!(result.binding.target, ReviewTarget::Machine { .. }),
                 "whole-machine operation requires whole-machine approval"
             );
         }

@@ -11,7 +11,7 @@ use airlock_nix_core::{
         BaselineFingerprint, GitRevision, GuestName, LockHash, ReviewFingerprint, ReviewId,
         StoreNamespace,
     },
-    review::Scope,
+    review::{Decision, Scope},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -51,7 +51,7 @@ pub struct ReleaseBinding {
 }
 
 /// Whole-machine or guest-only target bound to a human source review.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "family", rename_all = "snake_case")]
 pub enum ReviewTarget {
     /// Apply the enclosing operation to the whole machine, including dom0.
@@ -68,7 +68,7 @@ pub enum ReviewTarget {
 
 /// Exact source and target whose effects a protected approval may authorize.
 /// Equality includes every declared field and all retained extension metadata.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(try_from = "ReviewBindingWire")]
 pub struct ReviewBinding {
     /// Git commit identifying the candidate source tree.
@@ -142,9 +142,85 @@ impl PartialEq for ReviewBinding {
 
 impl Eq for ReviewBinding {}
 
-#[derive(Deserialize)]
+/// Requests exchanged with dom0's protected review-control service.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReviewControl {
+    /// Obtain or create the review associated with one source and target.
+    Context {
+        /// Exact committed source proposed for review.
+        revision: GitRevision,
+        /// Dependency selection proposed for review.
+        lock_hash: LockHash,
+        /// Whether the source changes the whole machine or one guest.
+        family: ReviewFamily,
+        /// Null for a machine review; required guest name otherwise.
+        #[serde(deserialize_with = "review_context_target")]
+        target: Option<GuestName>,
+    },
+    /// Record a human decision for a pending review.
+    Decide {
+        /// Protected request whose pending decision is being recorded.
+        request_id: ReviewId,
+        /// Human answer from the trusted review window.
+        decision: Decision,
+        /// Maximum machine effects covered by the answer.
+        scope: Scope,
+        /// Digest of the source and effects shown to the user.
+        review_fingerprint: ReviewFingerprint,
+    },
+    /// Check that approval still covers an exact source.
+    Check {
+        /// Previously approved request to validate without changing it.
+        request_id: ReviewId,
+        /// Source commit the caller intends to build.
+        revision: GitRevision,
+        /// Lock digest the caller intends to build.
+        lock_hash: LockHash,
+    },
+    /// Hold a preparation lease for the lifetime of the qrexec channel.
+    Preparation {
+        /// Approved source whose worker owns the open qrexec channel.
+        request_id: ReviewId,
+        /// Exact source checked before acknowledging the preparation lifetime.
+        revision: GitRevision,
+        /// Exact dependency selection checked against protected approval.
+        lock_hash: LockHash,
+    },
+    /// Observe the protected state of a review.
+    Status {
+        /// Protected request to observe without taking a writer lock.
+        request_id: ReviewId,
+    },
+}
+
+/// Acknowledgments for an authenticated preparation lease.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PreparationReply {
+    /// Dom0 holds the preparation lock for this source review.
+    Preparing {
+        /// Review that owns this open lease.
+        request_id: ReviewId,
+    },
+    /// Dom0 finished serving the lease after the caller closed its request stream.
+    Released {
+        /// Review whose lease was released.
+        request_id: ReviewId,
+    },
+}
+
+/// Decode an explicitly supplied guest target or the null used for machine reviews.
+fn review_context_target<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<GuestName>, D::Error> {
+    Option::<GuestName>::deserialize(deserializer)
+}
+
+/// Whether a source-review request targets the whole machine or one guest.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum ReviewFamily {
+pub enum ReviewFamily {
     /// Apply the enclosing operation to the whole machine, including dom0.
     Machine,
     /// Apply the enclosing operation to one non-dom0 VM.
@@ -160,7 +236,7 @@ struct ReviewBindingWire {
     /// Selects whole-machine work or an operation on one guest.
     family: ReviewFamily,
     /// Guest target, or absent/null for whole-machine work.
-    target: Value,
+    target: Option<GuestName>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
@@ -170,14 +246,10 @@ impl TryFrom<ReviewBindingWire> for ReviewBinding {
     type Error = anyhow::Error;
 
     fn try_from(w: ReviewBindingWire) -> anyhow::Result<Self> {
-        let target = match w.family {
-            ReviewFamily::Machine => {
-                anyhow::ensure!(w.target.is_null(), "invalid machine approval target");
-                ReviewTarget::Machine { target: () }
-            }
-            ReviewFamily::Guest => ReviewTarget::Guest {
-                target: serde_json::from_value(w.target)?,
-            },
+        let target = match (w.family, w.target) {
+            (ReviewFamily::Machine, None) => ReviewTarget::Machine { target: () },
+            (ReviewFamily::Guest, Some(target)) => ReviewTarget::Guest { target },
+            _ => anyhow::bail!("invalid approval target"),
         };
 
         Ok(Self {
@@ -215,7 +287,7 @@ impl ApprovalStatus {
 }
 
 /// Dom0-protected source approval, its scope and any associated deployment start.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApprovalRecord {
     /// Correlation identity used to associate requests, decisions and status replies.
     pub request_id: ReviewId,
@@ -226,6 +298,13 @@ pub struct ApprovalRecord {
     pub review_fingerprint: Option<ReviewFingerprint>,
     /// Fingerprint of the deployed selection, used to detect a stale review.
     pub baseline_state: BaselineFingerprint,
+    /// Deployed source commit observed at review time. Older records can omit it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "review_baseline_revision"
+    )]
+    pub baseline: Option<GitRevision>,
     /// Maximum VM impact and reboot permission recorded for this review.
     pub scope: Scope,
     /// Protected human-review/deployment state read from dom0.
@@ -246,6 +325,13 @@ pub struct ApprovalRecord {
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// A baseline revision, when recorded, must identify a Git commit.
+fn review_baseline_revision<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<GitRevision>, D::Error> {
+    GitRevision::deserialize(deserializer).map(Some)
 }
 
 /// Missing denotes a legacy record; explicit null cannot erase a consumed operation binding.

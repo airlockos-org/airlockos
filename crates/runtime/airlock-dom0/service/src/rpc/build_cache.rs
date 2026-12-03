@@ -10,14 +10,11 @@ impl Receiver {
         let request: Request = message(input, process::LIMIT as u64)?;
         request.validate()?;
         let mut lock = self.transfer_lock(Some(&request.review_authorization))?;
-        let approval: crate::model::ApprovalRecord = serde_json::from_value(self.engine(
-            &self.engine,
-            &["review-control"],
-            Some(
-                &json!({"op":"check", "request_id":request.review_authorization,
-                "revision":request.revision, "lock_hash":request.lock_hash}),
-            ),
-        )?)?;
+        let approval = self.check_approval(
+            &request.review_authorization,
+            &request.revision,
+            &request.lock_hash,
+        )?;
         ensure!(
             approval.binding == crate::coordinator::Coordinator::build_binding(&request),
             "build publication differs from approved source or target"
