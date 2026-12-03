@@ -1,171 +1,267 @@
 //! Validate every topology reference before configuration apply, including external NetVM capability.
 
 use crate::process::Runner;
-use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::Path};
+use airlock_nix_core::{
+    admission::CheckStatus,
+    configuration::references::{
+        DomainReference, ReferenceFailure, ReferenceKind, ReferenceReport, ReferenceSchema,
+    },
+    identity::GuestName,
+};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, de::IgnoredAny};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
-/// Add a concrete reference while excluding the existing disabled and special endpoint spellings.
+/// The reference-bearing subset of both native and compatibility topologies.
+#[derive(Deserialize)]
+struct Topology {
+    /// Configured guests and their dependencies.
+    domains: BTreeMap<GuestName, Domain>,
+    /// Only the names of declared templates participate in reference resolution.
+    templates: Option<BTreeMap<GuestName, IgnoredAny>>,
+    /// Host preferences that may name a guest.
+    prefs: Option<GlobalPreferences>,
+    /// Rule endpoints that may name a guest.
+    qrexec_policy: Option<Policy>,
+}
+
+#[derive(Deserialize)]
+struct Domain {
+    /// Upstream network VM, if configured.
+    netvm: Option<String>,
+    /// Settings with optional guest references.
+    prefs: Option<DomainPreferences>,
+    /// Template declared on the domain itself before backend-local template support.
+    template: Option<String>,
+    /// Guest backend and its optional template dependency.
+    backend: Option<Backend>,
+    /// Configured device classes with possible backends.
+    devices: Option<Devices>,
+}
+
+#[derive(Deserialize)]
+struct DomainPreferences {
+    /// GUI provider selected for this domain.
+    guivm: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Backend {
+    /// Omitted and null types use the legacy template backend.
+    #[serde(rename = "type")]
+    kind: Option<BackendKind>,
+    /// Template fallback when no template is set on the domain.
+    template: Option<String>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+enum BackendKind {
+    #[serde(rename = "qubes-template")]
+    Template,
+    /// Remaining backends do not contribute a template reference.
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct Devices {
+    /// PCI assignments may specify an explicit backend VM.
+    pci: Option<Vec<PciAssignment>>,
+}
+
+#[derive(Deserialize)]
+struct PciAssignment {
+    /// VM that owns this assigned device.
+    backend: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GlobalPreferences {
+    /// VM from which dom0 reads the clock.
+    clockvm: Option<String>,
+    /// Default disposable VM used by services.
+    default_dispvm: Option<String>,
+    /// Default GUI provider.
+    default_guivm: Option<String>,
+    /// Default network provider.
+    default_netvm: Option<String>,
+    /// Default template for new guests.
+    default_template: Option<String>,
+    /// Disposable VM used by management operations.
+    management_dispvm: Option<String>,
+    /// VM used for the host's update path.
+    updatevm: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Policy {
+    /// Compatibility topologies may omit the rule list.
+    rules: Option<Vec<PolicyEndpoints>>,
+}
+
+#[derive(Deserialize)]
+struct PolicyEndpoints {
+    /// Rule source, including reserved endpoint tokens.
+    source: Option<String>,
+    /// Rule target, including reserved endpoint tokens.
+    target: Option<String>,
+}
+
+/// Retain the established report fields for either declared or observed references.
 fn reference(
-    references: &mut Vec<Value>,
-    kind: &str,
+    kind: ReferenceKind,
     domain: Option<&str>,
     field: &str,
-    value: &Value,
-) {
-    let target = match value {
-        Value::Null => return,
-        Value::String(value) => value.clone(),
-        _ => value.to_string(),
-    };
-    if !["", "none", "None", "dom0", "@anyvm"].contains(&target.as_str()) {
-        references.push(json!({"kind":kind,"domain":domain,"field":field,"target":target}));
+    target: &str,
+) -> DomainReference {
+    DomainReference {
+        kind,
+        domain: domain.map(str::to_owned),
+        field: field.to_owned(),
+        target: target.to_owned(),
     }
 }
 
-/// Collect the reference semantics shared by candidate admission and application.
-fn collect(topology: &Value) -> Result<Vec<Value>> {
+/// Collect concrete reference targets while retaining disabled and policy sentinel semantics.
+fn collect(topology: &Topology) -> Vec<DomainReference> {
+    use ReferenceKind::*;
+
     let mut references = Vec::new();
-    let domains = topology["domains"]
-        .as_object()
-        .context("topology domains must be an object")?;
-    for (name, domain) in domains {
-        reference(
-            &mut references,
-            "netvm",
-            Some(name),
-            "netvm",
-            &domain["netvm"],
-        );
-        reference(
-            &mut references,
-            "guivm",
-            Some(name),
-            "prefs.guivm",
-            &domain["prefs"]["guivm"],
-        );
-        if domain["backend"]["type"]
-            .as_str()
-            .unwrap_or("qubes-template")
-            == "qubes-template"
+    let mut record = |kind, domain, field: &str, target: Option<&str>| {
+        if let Some(target) = target
+            && !["", "none", "None", "dom0", "@anyvm"].contains(&target)
         {
-            reference(
-                &mut references,
-                "template",
-                Some(name),
-                "template",
-                domain
-                    .get("template")
-                    .filter(|value| !value.is_null())
-                    .unwrap_or(&domain["backend"]["template"]),
-            );
+            references.push(reference(kind, domain, field, target));
         }
-        if let Some(assignments) = domain["devices"]
-            .get("pci")
-            .filter(|value| !value.is_null())
+    };
+    for (name, domain) in &topology.domains {
+        let owner = Some(name.as_str());
+        record(Netvm, owner, "netvm", domain.netvm.as_deref());
+        if let Some(prefs) = &domain.prefs {
+            record(Guivm, owner, "prefs.guivm", prefs.guivm.as_deref());
+        }
+        let backend = domain.backend.as_ref();
+        if backend
+            .and_then(|backend| backend.kind.as_ref())
+            .unwrap_or(&BackendKind::Template)
+            == &BackendKind::Template
         {
-            for (index, assignment) in assignments
-                .as_array()
-                .context("PCI assignments must be an array")?
-                .iter()
-                .enumerate()
-            {
-                reference(
-                    &mut references,
-                    "device-backend",
-                    Some(name),
+            let template = domain
+                .template
+                .as_deref()
+                .or_else(|| backend.and_then(|backend| backend.template.as_deref()));
+            record(Template, owner, "template", template);
+        }
+        if let Some(assignments) = domain
+            .devices
+            .as_ref()
+            .and_then(|devices| devices.pci.as_ref())
+        {
+            for (index, assignment) in assignments.iter().enumerate() {
+                record(
+                    DeviceBackend,
+                    owner,
                     &format!("devices.pci[{index}].backend"),
-                    &assignment["backend"],
+                    assignment.backend.as_deref(),
                 );
             }
         }
     }
-    if let Some(prefs) = topology["prefs"].as_object() {
-        for (name, value) in prefs {
-            if [
-                "clockvm",
-                "default_dispvm",
-                "default_netvm",
-                "default_guivm",
-                "default_template",
-                "management_dispvm",
-                "updatevm",
-            ]
-            .contains(&name.as_str())
-            {
-                reference(&mut references, "global-pref", None, name, value);
-            }
+    if let Some(prefs) = &topology.prefs {
+        for (field, value) in [
+            ("clockvm", &prefs.clockvm),
+            ("default_dispvm", &prefs.default_dispvm),
+            ("default_guivm", &prefs.default_guivm),
+            ("default_netvm", &prefs.default_netvm),
+            ("default_template", &prefs.default_template),
+            ("management_dispvm", &prefs.management_dispvm),
+            ("updatevm", &prefs.updatevm),
+        ] {
+            record(GlobalPref, None, field, value.as_deref());
         }
     }
-    if let Some(rules) = topology["qrexec_policy"]
-        .get("rules")
-        .filter(|value| !value.is_null())
+    if let Some(rules) = topology
+        .qrexec_policy
+        .as_ref()
+        .and_then(|policy| policy.rules.as_ref())
     {
-        for (index, rule) in rules
-            .as_array()
-            .context("policy rules must be an array")?
-            .iter()
-            .enumerate()
-        {
-            reference(
-                &mut references,
-                "qrexec-source",
+        for (index, rule) in rules.iter().enumerate() {
+            record(
+                QrexecSource,
                 None,
                 &format!("qrexec_policy.rules[{index}].source"),
-                &rule["source"],
+                rule.source.as_deref(),
             );
-            reference(
-                &mut references,
-                "qrexec-target",
+            record(
+                QrexecTarget,
                 None,
                 &format!("qrexec_policy.rules[{index}].target"),
-                &rule["target"],
+                rule.target.as_deref(),
             );
         }
     }
-    Ok(references)
+    references
 }
 
-/// Save a compatibility observation report, never treating it as deployment authority.
+/// Save a compatibility observation report.
 fn report(
     output: &Path,
     topology: &Path,
-    references: &[Value],
-    existing: &[String],
-    missing: &[Value],
+    references: Vec<DomainReference>,
+    existing_domains: Vec<String>,
+    missing: Vec<ReferenceFailure>,
     reason: &str,
 ) -> Result<()> {
     crate::setup_config::report::save(
         output,
-        &json!({"schema":"airlock.domain-references.v1", "status":if missing.is_empty() {"passed"} else {"failed"}, "reason":reason, "topology":topology, "references":references, "existing_domains":existing, "missing":missing}),
+        &ReferenceReport {
+            schema: ReferenceSchema::V1,
+            status: if missing.is_empty() {
+                CheckStatus::Passed
+            } else {
+                CheckStatus::Failed
+            },
+            reason: reason.to_owned(),
+            topology: topology.to_owned(),
+            references,
+            existing_domains,
+            missing,
+        },
     )
 }
 
 /// Record one unusable external-network observation with its expected value.
 fn problem(
-    missing: &mut Vec<Value>,
-    kind: &str,
-    domain: Option<&str>,
-    field: &str,
-    target: &str,
+    missing: &mut Vec<ReferenceFailure>,
+    reference: DomainReference,
     observation: (&str, &str),
     reason: &str,
 ) {
     let (value, expected) = observation;
-    missing.push(json!({"kind":kind,"domain":domain,"field":field,"target":target,"value":value,"expected":expected,"reason":reason}));
+    missing.push(ReferenceFailure {
+        reference,
+        value: Some(value.to_owned()),
+        expected: Some(expected.to_owned()),
+        reason: Some(reason.to_owned()),
+    });
 }
 
 /// Check declared and external identities, then check external providers' forwarding capability.
 pub(super) fn validate(topology_path: &Path, output: &Path) -> Result<()> {
-    let topology: Value = crate::state::configuration(topology_path)?;
-    let references = collect(&topology)?;
+    use ReferenceKind::{GlobalPref, Netvm, NetworkCapability, StockNetworkChain};
+
+    let topology: Topology = crate::state::configuration(topology_path)?;
+    let references = collect(&topology);
     if references.is_empty() {
         return report(
             output,
             topology_path,
-            &references,
-            &[],
-            &[],
+            references,
+            Vec::new(),
+            Vec::new(),
             "topology has no domain references",
         );
     }
@@ -177,12 +273,17 @@ pub(super) fn validate(topology_path: &Path, output: &Path) -> Result<()> {
     let observed = match observed {
         Ok(value) => value,
         Err(error) => {
+            let missing = references
+                .iter()
+                .cloned()
+                .map(ReferenceFailure::from)
+                .collect();
             report(
                 output,
                 topology_path,
-                &references,
-                &[],
-                &references,
+                references,
+                Vec::new(),
+                missing,
                 "cannot query existing Qubes domains",
             )?;
             return Err(
@@ -195,29 +296,29 @@ pub(super) fn validate(topology_path: &Path, output: &Path) -> Result<()> {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let mut candidate = topology["domains"]
-        .as_object()
-        .unwrap()
+    let mut candidate = topology
+        .domains
         .keys()
-        .cloned()
+        .map(GuestName::as_str)
         .collect::<BTreeSet<_>>();
-    if let Some(templates) = topology["templates"].as_object() {
-        candidate.extend(templates.keys().cloned());
+    if let Some(templates) = &topology.templates {
+        candidate.extend(templates.keys().map(GuestName::as_str));
     }
     let mut known = candidate.clone();
-    known.extend(existing.iter().cloned());
+    known.extend(existing.iter().map(String::as_str));
     let mut missing = references
         .iter()
-        .filter(|reference| !known.contains(reference["target"].as_str().unwrap()))
+        .filter(|reference| !known.contains(reference.target.as_str()))
         .cloned()
+        .map(ReferenceFailure::from)
         .collect::<Vec<_>>();
     if !missing.is_empty() {
         report(
             output,
             topology_path,
-            &references,
-            &existing,
-            &missing,
+            references,
+            existing,
+            missing,
             "topology references missing domains",
         )?;
         anyhow::bail!("topology references missing domains");
@@ -225,23 +326,22 @@ pub(super) fn validate(topology_path: &Path, output: &Path) -> Result<()> {
     let external = references
         .iter()
         .filter(|reference| {
-            reference["kind"] == "netvm"
-                || (reference["kind"] == "global-pref" && reference["field"] == "default_netvm")
+            reference.kind == Netvm
+                || (reference.kind == GlobalPref && reference.field == "default_netvm")
         })
-        .map(|reference| reference["target"].as_str().unwrap())
+        .map(|reference| reference.target.as_str())
         .filter(|name| !candidate.contains(*name))
         .collect::<BTreeSet<_>>();
     for name in external {
+        let name: GuestName = name.parse()?;
+        let name = name.as_str();
         let provides = runner
             .text("qvm-prefs", &[name, "provides_network"])
             .unwrap_or_default();
         if !["True", "true", "1"].contains(&provides.as_str()) {
             problem(
                 &mut missing,
-                "network-capability",
-                None,
-                "provides_network",
-                name,
+                reference(NetworkCapability, None, "provides_network", name),
                 (&provides, "true"),
                 "external NetVM does not provide network",
             );
@@ -253,16 +353,20 @@ pub(super) fn validate(topology_path: &Path, output: &Path) -> Result<()> {
             if upstream != "sys-net" {
                 problem(
                     &mut missing,
-                    "stock-network-chain",
-                    Some(name),
-                    "netvm",
-                    "sys-net",
+                    reference(StockNetworkChain, Some(name), "netvm", "sys-net"),
                     (&upstream, "sys-net"),
                     "stock sys-firewall is not routed through sys-net",
                 );
             }
             if !existing.iter().any(|name| name == "sys-net") {
-                missing.push(json!({"kind":"stock-network-chain","domain":"sys-firewall","field":"netvm","target":"sys-net","reason":"stock sys-firewall upstream sys-net is missing"}));
+                let mut failure = ReferenceFailure::from(reference(
+                    StockNetworkChain,
+                    Some(name),
+                    "netvm",
+                    "sys-net",
+                ));
+                failure.reason = Some("stock sys-firewall upstream sys-net is missing".into());
+                missing.push(failure);
                 continue;
             }
             let provides = runner
@@ -271,10 +375,12 @@ pub(super) fn validate(topology_path: &Path, output: &Path) -> Result<()> {
             if !["True", "true", "1"].contains(&provides.as_str()) {
                 problem(
                     &mut missing,
-                    "stock-network-chain",
-                    Some("sys-net"),
-                    "provides_network",
-                    "sys-net",
+                    reference(
+                        StockNetworkChain,
+                        Some("sys-net"),
+                        "provides_network",
+                        "sys-net",
+                    ),
                     (&provides, "true"),
                     "stock sys-net does not provide network",
                 );
@@ -285,31 +391,26 @@ pub(super) fn validate(topology_path: &Path, output: &Path) -> Result<()> {
             if !["", "none", "None"].contains(&upstream.as_str()) {
                 problem(
                     &mut missing,
-                    "stock-network-chain",
-                    Some("sys-net"),
-                    "netvm",
-                    "none",
+                    reference(StockNetworkChain, Some("sys-net"), "netvm", "none"),
                     (&upstream, "none"),
                     "stock sys-net should not be routed through another NetVM",
                 );
             }
         }
     }
+    let passed = missing.is_empty();
     report(
         output,
         topology_path,
-        &references,
-        &existing,
-        &missing,
-        if missing.is_empty() {
+        references,
+        existing,
+        missing,
+        if passed {
             "all referenced domains are declared by the candidate or exist in Qubes"
         } else {
             "topology references unusable network domains"
         },
     )?;
-    ensure!(
-        missing.is_empty(),
-        "topology references unusable network domains"
-    );
+    ensure!(passed, "topology references unusable network domains");
     Ok(())
 }

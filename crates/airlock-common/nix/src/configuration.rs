@@ -18,6 +18,8 @@ pub mod vault;
 
 pub mod setup;
 
+pub mod references;
+
 /// Recorded outcome of an attempted operation or one of its phases.
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

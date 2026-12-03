@@ -8,6 +8,7 @@ use airlock_nix_core::{
     configuration::{
         CandidateDocuments, CandidateFiles, SubmittedConfiguration, ValidatedConfiguration,
         ValidationRecord, file_hash,
+        references::ReferenceReport,
         setup::SetupSummary,
         system::{ApplyReceipt, ApplyStatus},
         vault::{
@@ -57,10 +58,7 @@ const DOCUMENTS: &[(&str, Option<&str>)] = &[
         "unsupported-domain-backends.json",
         Some("airlock.unsupported-domain-backends.v1"),
     ),
-    (
-        "domain-references.json",
-        Some("airlock.domain-references.v1"),
-    ),
+    ("domain-references.json", None),
     ("system.json", Some("airlock.system.v1")),
     ("resolved-system.json", Some("airlock.system.v1")),
     ("system-plan.json", None),
@@ -443,12 +441,20 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
         apply.status == status && apply.deployment_id == id && apply.candidate_commit == revision,
         "apply outcome or identity differs from deployment"
     );
-    for file in ["archive.json", "domain-references.json", "validation.json"] {
+    for file in ["archive.json", "validation.json"] {
         ensure!(
             io::read(&temporary.path().join(file))?["status"] == "passed",
             "deployment artifact did not pass: {file}"
         );
     }
+    let references: ReferenceReport = airlock_nix_core::state::read_json(
+        &temporary.path().join("domain-references.json"),
+        16 * 1024 * 1024,
+    )?;
+    ensure!(
+        references.passed(),
+        "deployment artifact did not pass: domain-references.json"
+    );
     // A failed attempt is diagnostic evidence, never a new current baseline. Keep unknown outcomes
     // distinct from success while allowing failures before a helper could publish its receipt.
     let host: ApplyReceipt = airlock_nix_core::state::read_json(
