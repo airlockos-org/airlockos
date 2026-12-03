@@ -11,6 +11,14 @@ use std::collections::BTreeMap;
 
 pub mod submission;
 
+/// Request a read-only observation of one controller job.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobStatusRequest {
+    /// Controller job whose feedback the caller wants to read.
+    pub request_id: JobId,
+}
+
 string_enum! {
     /// Observable controller worker phase; approval is recorded separately.
     pub enum JobStatus ("controller job status") {

@@ -9,7 +9,7 @@ use airlock_machine_core::model::{
 };
 use airlock_nix_core::{
     identity::*,
-    job::{ApprovedStatus, JobSnapshot, JobStatus, StopReason},
+    job::{ApprovedStatus, JobSnapshot, JobStatus, JobStatusRequest, StopReason},
     review::{
         ApprovedChange, CandidateIdentity, Decision, DeploymentTarget, PendingReview,
         ReviewObservation, ReviewOutcome, ReviewRequest, ReviewResponse,
@@ -75,13 +75,7 @@ fn run(command: ControllerCommand) -> Result<u8> {
                 std::env::var("QREXEC_REMOTE_DOMAIN").as_deref() == Ok("usr-assistant"),
                 "only usr-assistant may query review feedback",
             )?;
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Request {
-                /// Correlation identity used to associate requests, decisions and status replies.
-                request_id: JobId,
-            }
-            let request: Request = crate::upload::Upload::new().header()?;
+            let request: JobStatusRequest = crate::upload::Upload::new().header()?;
             emit(&status(&request.request_id, true)?)?;
             Ok(0)
         }

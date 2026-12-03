@@ -1,12 +1,12 @@
 //! Submit source through sys-ctrl and return after its human review decision.
 
 use airlock_nix_core::identity::{GuestName, JobId};
+use airlock_nix_core::job::JobStatusRequest;
 use airlock_nix_core::runtime::{
     Result, decode, emit,
     process::{self, OwnedChild},
     protocol::{Action, Header, RequestSchema},
 };
-use serde_json::json;
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -16,7 +16,7 @@ use std::{
 
 /// Read one controller job's feedback without contacting dom0 or changing state.
 pub(crate) fn review_status(request_id: JobId) -> Result<u8> {
-    let mut request = serde_json::to_vec(&json!({"request_id":request_id}))?;
+    let mut request = serde_json::to_vec(&JobStatusRequest { request_id })?;
     request.push(b'\n');
 
     let result = process::run(
