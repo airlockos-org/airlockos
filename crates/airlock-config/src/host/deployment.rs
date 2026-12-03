@@ -5,6 +5,7 @@ mod options;
 mod services;
 
 use airlock_build::{Workspace, tools::Tool};
+use airlock_machine_core::model::INSTALLED_MACHINE_SOURCE_SCHEMA;
 use rusix::{
     interop::{
         NixExpression, NixPath,
@@ -99,7 +100,7 @@ fn metadata(context: &ModuleContext, cfg: &NixValue, engine: &NixValue) -> NixVa
                     nix_record! {
                         "text": NixValue::builtin("toJSON").call(
                             nix_record! {
-                                "schema": "airlock.machine-source.v1",
+                                "schema": INSTALLED_MACHINE_SOURCE_SCHEMA,
                             }
                             .merge_attrs(source),
                         ),

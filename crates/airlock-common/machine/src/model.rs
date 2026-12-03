@@ -561,6 +561,30 @@ pub struct Provenance {
     pub lock_hash: LockHash,
 }
 
+/// Schema emitted by the installed host generation's source record.
+pub const INSTALLED_MACHINE_SOURCE_SCHEMA: &str = "airlock.machine-source.v1";
+
+/// Source identity carried by an installed host generation.
+#[derive(Deserialize, Serialize)]
+pub struct InstalledMachineSource {
+    /// Format discriminator checked before using the source identity.
+    pub schema: String,
+    /// Candidate revision and dependency lock selected by this host.
+    #[serde(flatten)]
+    pub provenance: Provenance,
+}
+
+impl InstalledMachineSource {
+    /// Return the identity only when the installed record uses the supported format.
+    pub fn into_provenance(self) -> Result<Provenance> {
+        ensure!(
+            self.schema == INSTALLED_MACHINE_SOURCE_SCHEMA,
+            "deployed source baseline is unavailable for review"
+        );
+        Ok(self.provenance)
+    }
+}
+
 impl Manifest {
     /// Reject unsupported release versions and inconsistent staging, retirement or copy targets.
     pub fn validate(&self, topology: &Topology) -> Result<()> {
@@ -685,6 +709,53 @@ impl Phase {
     /// Return whether verification completed, including a release still awaiting host reboot.
     pub fn verified(self) -> bool {
         matches!(self, Self::Complete | Self::RebootRequired)
+    }
+}
+
+/// Deployment phase reported by machine status, including baseline and older display labels.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum MachineStatusPhase {
+    /// Phase corresponding to the checked coordinator journal.
+    Deployment(Phase),
+    /// Display label outside a recorded deployment, with no completion guarantee.
+    Other(String),
+}
+
+impl<'de> Deserialize<'de> for MachineStatusPhase {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        use serde::de::value::{Error, StrDeserializer};
+
+        let label = String::deserialize(decoder)?;
+        Ok(
+            match Phase::deserialize(StrDeserializer::<Error>::new(&label)) {
+                Ok(phase) => Self::Deployment(phase),
+                Err(_) => Self::Other(label),
+            },
+        )
+    }
+}
+
+/// Status fields shared by dom0 and the controller when recording observed selections.
+#[derive(Deserialize, Serialize)]
+pub struct MachineStatus {
+    /// Current phase reported by the machine coordinator.
+    pub phase: MachineStatusPhase,
+    /// Source identity observed for the relevant generation, if available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<GitRevision>,
+    /// Whether the host currently runs the selected deployment, or none without a selection.
+    pub host_matches_selection: Option<bool>,
+    /// Deployment details and diagnostic observations preserved for display.
+    #[serde(flatten)]
+    pub diagnostics: serde_json::Map<String, Value>,
+}
+
+impl MachineStatus {
+    /// Identify observations eligible for the controller's current-generation status file.
+    pub fn selection_is_current(&self) -> bool {
+        matches!(self.phase, MachineStatusPhase::Deployment(Phase::Complete))
+            && self.host_matches_selection == Some(true)
     }
 }
 

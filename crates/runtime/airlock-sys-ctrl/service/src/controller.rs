@@ -917,13 +917,10 @@ fn observe() -> Result<u8> {
 
     let store = records::initialize()?;
     records::save(&store, "observed", &status)?;
-    if let Some(revision) = status.get("revision").and_then(Value::as_str) {
-        let revision: GitRevision = revision.parse()?;
+    if let Some(revision) = status.revision.as_ref() {
         records::save(&store, &format!("outcome-{revision}"), &status)?;
     }
-    if status.get("phase") == Some(&json!("complete"))
-        && status.get("host_matches_selection") == Some(&json!(true))
-    {
+    if status.selection_is_current() {
         records::save(&store, "current", &status)?;
     }
     Ok(0)

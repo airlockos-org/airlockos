@@ -1,6 +1,8 @@
 //! Observe the initial USB image without inventing a completed deployment transaction.
 
 use super::*;
+use airlock_nix_core::identity::{GitRevision, LockHash};
+use serde::Serialize;
 
 /// Installed source and optional boot-created snapshot for a machine with no deployment selection.
 pub(super) struct ImageBaseline {
@@ -14,32 +16,54 @@ pub(super) struct ImageBaseline {
     pub(super) release: Option<Release>,
 }
 
+#[derive(Serialize)]
+pub(super) struct ImageBaselineSummary<'a> {
+    /// Baseline source category displayed to observation clients.
+    kind: &'static str,
+    /// Whether successful setup has recorded an image release.
+    initialized: bool,
+    /// Saved release location, when setup has published one.
+    release: Option<&'a Path>,
+    /// Effective source revision at the baseline.
+    pub(super) revision: &'a GitRevision,
+    /// Dependency lock paired with the revision.
+    pub(super) lock_hash: &'a LockHash,
+    /// Expected host closure supplying the baseline.
+    host: &'a StorePath,
+    /// Machine profile that produced the baseline.
+    profile: &'a MachineProfile,
+    /// Whether the saved baseline corresponds to the running host.
+    pub(super) host_matches_baseline: Option<bool>,
+    /// Whether saved source identity agrees with the immutable host declaration.
+    source_matches_image: Option<bool>,
+}
+
 /// Read the running image's source identity through NixOS's generation symlinks.
 pub(super) fn installed_source() -> Result<Provenance> {
-    let source: Value = state::configuration(Path::new(
+    let source: InstalledMachineSource = state::configuration(Path::new(
         "/run/current-system/etc/airlock/machine-source.json",
     ))?;
-    ensure!(
-        source["schema"] == "airlock.machine-source.v1",
-        "deployed source baseline is unavailable for review"
-    );
-    Ok(serde_json::from_value(source)?)
+    source.into_provenance()
 }
 
 impl ImageBaseline {
     /// Describe expected source and host identities without claiming runtime verification.
-    pub(super) fn summary(&self) -> Value {
+    pub(super) fn summary(&self) -> ImageBaselineSummary<'_> {
         let expected = self.release.as_ref().map(|release| &release.manifest);
-        json!({
-            "kind":"image", "initialized":expected.is_some(),
-            "release":self.release.as_ref().map(|release| &release.path),
-            "revision":expected.map_or(&self.source.revision, |manifest| &manifest.revision),
-            "lock_hash":expected.map_or(&self.source.lock_hash, |manifest| &manifest.lock_hash),
-            "host":expected.map_or(&self.host, |manifest| &manifest.host),
-            "profile":expected.map_or(&self.profile, |manifest| &manifest.profile),
-            "host_matches_baseline":expected.map(|manifest| manifest.host == self.host),
-            "source_matches_image":expected.map(|manifest| manifest.revision == self.source.revision && manifest.lock_hash == self.source.lock_hash),
-        })
+        ImageBaselineSummary {
+            kind: "image",
+            initialized: expected.is_some(),
+            release: self.release.as_ref().map(|release| release.path.as_path()),
+            revision: expected.map_or(&self.source.revision, |manifest| &manifest.revision),
+            lock_hash: expected.map_or(&self.source.lock_hash, |manifest| &manifest.lock_hash),
+            host: expected.map_or(&self.host, |manifest| &manifest.host),
+            profile: expected.map_or(&self.profile, |manifest| &manifest.profile),
+            host_matches_baseline: expected.map(|manifest| manifest.host == self.host),
+            source_matches_image: expected.map(|manifest| {
+                manifest.revision == self.source.revision
+                    && manifest.lock_hash == self.source.lock_hash
+            }),
+        }
     }
 }
 

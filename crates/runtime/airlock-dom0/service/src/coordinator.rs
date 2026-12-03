@@ -162,46 +162,81 @@ impl Coordinator {
     /// Report the selected release, current transaction and machine-lock diagnostics.
     pub fn status(&self) -> Result<Value> {
         let latest = self.current()?;
-        let mut result = latest
+        let details = latest
             .as_ref()
             .map(serde_json::to_value)
             .transpose()?
-            .unwrap_or(json!({"phase":"image-baseline"}));
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        let Value::Object(mut details) = details else {
+            bail!("machine journal did not serialize as an object");
+        };
+        for field in ["phase", "revision", "host_matches_selection"] {
+            details.remove(field);
+        }
 
-        if let Some(record) = &latest {
+        let current = state::host()?;
+        let selection = self.selection()?;
+        let matches_selection = selection.as_ref().map(|_| {
+            latest
+                .as_ref()
+                .and_then(|record| record.host_selected.as_ref())
+                == Some(&current)
+        });
+        details.insert("selection".into(), serde_json::to_value(&selection)?);
+        details.insert(
+            "lock".into(),
+            serde_json::to_value(lock::status(&self.state.join("lock"))?)?,
+        );
+        details.insert("host_running_now".into(), json!(current));
+
+        let (phase, revision) = if let Some(record) = &latest {
             match airlock_nix_core::runtime::progress::status(
                 &self.state.join("progress").join(record.id.as_str()),
             ) {
-                Ok(Some(progress)) => result["progress"] = progress,
+                Ok(Some(progress)) => {
+                    details.insert("progress".into(), progress);
+                }
                 Ok(None) => (),
-                Err(error) => result["progress_error"] = json!(error.to_string()),
+                Err(error) => {
+                    details.insert("progress_error".into(), json!(error.to_string()));
+                }
             }
-        }
-        let current = state::host()?;
-        let selection = self.selection()?;
-        result["selection"] = serde_json::to_value(&selection)?;
-        result["lock"] = serde_json::to_value(lock::status(&self.state.join("lock"))?)?;
-        result["host_running_now"] = json!(current);
-        result["host_matches_selection"] = selection
-            .as_ref()
-            .map(|_| json!(result.get("host_selected") == Some(&json!(current))))
-            .unwrap_or(Value::Null);
-        if latest.is_none() {
-            let baseline = self.image_baseline()?.summary();
-            result["revision"] = baseline["revision"].clone();
-            result["lock_hash"] = baseline["lock_hash"].clone();
-            result["host_matches_baseline"] = baseline["host_matches_baseline"].clone();
-            result["baseline"] = baseline;
-        }
+            (
+                MachineStatusPhase::Deployment(record.phase),
+                record.revision.clone(),
+            )
+        } else {
+            let baseline = self.image_baseline()?;
+            let summary = baseline.summary();
+            details.insert("lock_hash".into(), json!(summary.lock_hash));
+            details.insert(
+                "host_matches_baseline".into(),
+                json!(summary.host_matches_baseline),
+            );
+            details.insert("baseline".into(), serde_json::to_value(&summary)?);
+            (
+                MachineStatusPhase::Other("image-baseline".into()),
+                summary.revision.clone(),
+            )
+        };
 
         match self.firewall_parameters_status() {
             Ok(parameters) => {
-                result["firewall_parameters"] =
-                    serde_json::to_value(parameters.firewall_parameters)?;
+                details.insert(
+                    "firewall_parameters".into(),
+                    serde_json::to_value(parameters.firewall_parameters)?,
+                );
             }
-            Err(error) => result["firewall_parameters_error"] = json!(error.to_string()),
+            Err(error) => {
+                details.insert("firewall_parameters_error".into(), json!(error.to_string()));
+            }
         }
-        Ok(result)
+        Ok(serde_json::to_value(MachineStatus {
+            phase,
+            revision: Some(revision),
+            host_matches_selection: matches_selection,
+            diagnostics: details,
+        })?)
     }
 
     fn baseline(&self) -> Result<Release> {
