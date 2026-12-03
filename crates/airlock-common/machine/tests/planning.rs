@@ -1,7 +1,7 @@
 //! Check Qubes reference projection and deployment effects through the production planner.
 
 use airlock_machine_core::{
-    model::{GenerationInfo, Topology, VmReference},
+    model::{BootFlag, GenerationInfo, Topology, VmReference},
     planning,
     relationships::{Relationships, VmRelationships},
 };
@@ -171,7 +171,7 @@ fn configuration_changes_propagate_and_new_dependencies_expand_startup() {
         .get_mut(&"usr-home".parse().unwrap())
         .unwrap()
         .prefs
-        .insert("autostart".into(), json!(true));
+        .autostart = Some(BootFlag::Boolean(true));
     let initial = planning::plan(&old, &old, &names(&[]), &[], false).unwrap();
     assert_eq!(
         initial.start,
@@ -263,7 +263,7 @@ fn a_newly_declared_provider_affects_existing_external_dependents() {
 fn gui_preservation_omits_only_eligible_soft_dependencies() {
     let mut old = topology(&["sys-gui", "usr-home"]);
     let home = old.domains.get_mut(&"usr-home".parse().unwrap()).unwrap();
-    home.prefs.insert("guivm".into(), json!("sys-gui"));
+    home.prefs = serde_json::from_value(json!({"guivm":"sys-gui"})).unwrap();
     home.features
         .insert("airlock-gui-reconnect".into(), json!("1"));
     let mut new = old.clone();
@@ -367,12 +367,11 @@ fn changed_added_removed_and_autostart_roots_preserve_distinct_semantics() {
         .get_mut(&"running".parse().unwrap())
         .unwrap()
         .prefs
-        .insert("autostart".into(), json!(false));
+        .autostart = Some(BootFlag::Boolean(false));
     old.domains
         .get_mut(&"stopped".parse().unwrap())
         .unwrap()
-        .prefs
-        .insert("autostart".into(), json!("true"));
+        .prefs = serde_json::from_value(json!({"autostart":"true"})).unwrap();
     let mut new = old.clone();
     let removed = new.domains.remove(&"removed".parse().unwrap()).unwrap();
     new.domains.insert("added".parse().unwrap(), removed);
@@ -385,13 +384,12 @@ fn changed_added_removed_and_autostart_roots_preserve_distinct_semantics() {
         .get_mut(&"running".parse().unwrap())
         .unwrap()
         .prefs
-        .insert("autostart".into(), json!(false));
+        .autostart = Some(BootFlag::Boolean(false));
     // A string spelling is not a boolean opt-in.
     new.domains
         .get_mut(&"stopped".parse().unwrap())
         .unwrap()
-        .prefs
-        .insert("autostart".into(), json!("true"));
+        .prefs = serde_json::from_value(json!({"autostart":"true"})).unwrap();
     let retirement = ["removed".parse().unwrap()];
     let running = names(&["removed", "running"]);
     assert!(planning::plan(&old, &new, &running, &[], false).is_err());
@@ -408,7 +406,7 @@ fn changed_added_removed_and_autostart_roots_preserve_distinct_semantics() {
         .get_mut(&"added".parse().unwrap())
         .unwrap()
         .prefs
-        .insert("autostart".into(), json!(true));
+        .autostart = Some(BootFlag::Boolean(true));
     let plan = planning::plan(&old, &new, &running, &retirement, false).unwrap();
     assert_eq!(
         plan.start.into_iter().collect::<BTreeSet<_>>(),
@@ -450,8 +448,7 @@ fn gui_preservation_respects_opt_in_changes_defaults_and_transitive_hard_depende
     old.domains
         .get_mut(&"usr-home".parse().unwrap())
         .unwrap()
-        .prefs
-        .insert("guivm".into(), json!("sys-gui"));
+        .prefs = serde_json::from_value(json!({"guivm":"sys-gui"})).unwrap();
     old.domains
         .get_mut(&"usr-home".parse().unwrap())
         .unwrap()

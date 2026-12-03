@@ -31,7 +31,7 @@ impl From<&Domain> for VmRelationships {
         Self {
             netvm: domain.netvm.clone(),
             template: domain.template.clone(),
-            prefs: domain.prefs.clone(),
+            prefs: domain.prefs.other().clone(),
             devices: domain.devices.clone(),
             service_providers: ["airlock-clipboard-authority", "airlock-clipboard-service"]
                 .iter()

@@ -18,7 +18,11 @@ pub(crate) struct BootDomain {
     #[serde(default)]
     netvm: crate::model::VmReference,
     /// Only preferences that affect whether and when setup starts the domain.
-    prefs: Option<BootPreferences>,
+    #[serde(
+        default,
+        deserialize_with = "crate::model::GuestPreferences::for_setup"
+    )]
+    prefs: Option<crate::model::GuestPreferences>,
 }
 
 impl BootDomain {
@@ -34,21 +38,15 @@ impl BootDomain {
 
     /// Return whether the topology explicitly requests autostart.
     pub(crate) fn autostart(&self) -> bool {
-        self.prefs.as_ref().and_then(|prefs| prefs.autostart) == Some(true)
+        self.prefs.as_ref().and_then(|prefs| prefs.autostart()) == Some(true)
     }
 
     /// Return whether the topology explicitly declares this domain as a network provider.
     pub(crate) fn provides_network(&self) -> bool {
-        self.prefs.as_ref().and_then(|prefs| prefs.provides_network) == Some(true)
+        self.prefs
+            .as_ref()
+            .is_some_and(|prefs| prefs.provides_network())
     }
-}
-
-#[derive(Deserialize)]
-struct BootPreferences {
-    /// Whether setup should start the VM automatically.
-    autostart: Option<bool>,
-    /// Whether this VM requires network-provider readiness checks.
-    provides_network: Option<bool>,
 }
 
 /// Values accepted by upstream Qubes for preferences, properties and features.

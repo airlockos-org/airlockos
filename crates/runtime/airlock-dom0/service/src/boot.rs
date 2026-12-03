@@ -590,6 +590,7 @@ impl Supervisor {
                 let domain = &topology.domains[&name];
                 let gui = domain
                     .prefs
+                    .other()
                     .get("guivm")
                     .or_else(|| topology.prefs.get("default_guivm"));
                 let applications = name.as_str() != "sys-gui"

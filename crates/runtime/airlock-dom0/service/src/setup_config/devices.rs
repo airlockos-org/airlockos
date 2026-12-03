@@ -5,7 +5,7 @@ use super::{
     runtime::Session,
     wire::TopologyDomains,
 };
-use crate::model::VmReference;
+use crate::model::{GuestPreferences, VmReference};
 use airlock_deployment_core::devices::{Assignment, Definition, Matching, Mode, OptionValue};
 use airlock_nix_core::identity::{GuestName, VmName};
 use anyhow::{Context, Result, bail, ensure};
@@ -66,7 +66,8 @@ struct DeviceDomain {
     #[serde(default)]
     netvm: VmReference,
     /// Preferences that decide whether networking is provided.
-    prefs: Option<DevicePrefs>,
+    #[serde(default, deserialize_with = "GuestPreferences::for_setup")]
+    prefs: Option<GuestPreferences>,
     /// Feature selecting automatic PCI network assignment.
     features: Option<DeviceFeatures>,
 }
@@ -75,12 +76,6 @@ struct DeviceDomain {
 struct DeviceClasses {
     /// Ordered PCI declarations. Null or omission means automatic or no assignment.
     pci: Option<Vec<PciAssignment>>,
-}
-
-#[derive(Deserialize)]
-struct DevicePrefs {
-    /// Whether this VM provides a network to other domains.
-    provides_network: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -182,7 +177,9 @@ impl DeviceDomain {
     }
 
     fn provides_network(&self) -> bool {
-        self.prefs.as_ref().and_then(|prefs| prefs.provides_network) == Some(true)
+        self.prefs
+            .as_ref()
+            .is_some_and(GuestPreferences::provides_network)
     }
 
     fn auto_feature(&self) -> &str {

@@ -409,7 +409,7 @@ impl Coordinator {
                 );
             }
             node.children.retain(|n| n.tag != "tags");
-            node.normalize(&topology.domains[name].prefs);
+            node.normalize(topology.domains[name].prefs.other());
             if let Some(features) = node.children.iter_mut().find(|n| n.tag == "features") {
                 features.children.retain(|n| {
                     n.attrs.get("name").is_some_and(|key| {

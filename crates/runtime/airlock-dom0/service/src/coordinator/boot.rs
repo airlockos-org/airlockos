@@ -25,7 +25,7 @@ fn parallel_assistant(plan: &ForegroundPlan<'_>) -> Result<Option<GuestName>> {
         return Ok(None);
     };
     if plan.guests().contains(&assistant)
-        || domain.prefs.get("autostart") != Some(&Value::Bool(true))
+        || domain.prefs.autostart() != Some(true)
         || domain.features.get("airlock-role") != Some(&json!("usr-assistant"))
     {
         return Ok(None);
@@ -572,7 +572,7 @@ impl Coordinator {
             if let Ok(linux) = d.backend.nixos() {
                 kernels.insert(linux.kernel.name.clone());
             }
-            if let Some(k) = d.prefs.get("kernel").and_then(Value::as_str) {
+            if let Some(k) = d.prefs.other().get("kernel").and_then(Value::as_str) {
                 kernels.insert(k.into());
             }
             if let Some(t) = d.template.as_deref() {

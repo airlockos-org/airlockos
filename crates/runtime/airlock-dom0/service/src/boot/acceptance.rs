@@ -138,7 +138,7 @@ fn requirement(topology: &Topology, policy: &Policy, name: &GuestName) -> Result
         policy.desktop,
         policy.input_target.as_ref().map(GuestName::as_str),
         role,
-        domain.prefs.get("provides_network") == Some(&serde_json::Value::Bool(true)),
+        domain.prefs.provides_network(),
     )
     .context("invalid boot requirement or worker role differs from guest identity")
 }
@@ -155,18 +155,8 @@ pub(crate) fn observe(
         scope != Scope::Desktop || policy.desktop,
         "this host has no guarded desktop"
     );
-    // These dynamic fields feed selection/capability projection. Malformed values must
-    // not fall through as disabled autostart, absent worker role or non-provider status.
     for domain in topology.domains.values() {
-        for key in ["autostart", "provides_network"] {
-            ensure!(
-                domain
-                    .prefs
-                    .get(key)
-                    .is_none_or(serde_json::Value::is_boolean),
-                "invalid boot preference: {key}"
-            );
-        }
+        domain.prefs.check_readiness()?;
         ensure!(
             domain
                 .features

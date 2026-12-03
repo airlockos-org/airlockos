@@ -56,7 +56,7 @@ fn pci_owner(t: &Topology) -> Result<Option<GuestName>> {
         .iter()
         .filter(|(n, d)| {
             ["usr-assistant", "sys-net"].contains(&n.as_str())
-                && d.prefs.get("provides_network") == Some(&Value::Bool(true))
+                && d.prefs.provides_network()
                 && d.netvm.as_deref().is_none_or(str::is_empty)
                 && (n.as_str() == "sys-net"
                     || d.features
@@ -141,8 +141,11 @@ pub fn plan(
                     && d.backend.state() == before.backend.state(),
                 "{name}: domain class, devices or state changes require migration"
             );
+            ensure!(
+                d.prefs.retains(&before.prefs),
+                "{name}: removing properties requires explicit reset values"
+            );
             for (a, b) in [
-                (&before.prefs, &d.prefs),
                 (&before.features, &d.features),
                 (&before.services, &d.services),
             ] {
@@ -181,11 +184,7 @@ pub fn plan(
                 name: name.to_string(),
                 before: old.domains.get(name).map(configuration_value).transpose()?,
                 after: new.domains.get(name).map(configuration_value).transpose()?,
-                autostart: new
-                    .domains
-                    .get(name)
-                    .and_then(|d| d.prefs.get("autostart"))
-                    .and_then(Value::as_bool),
+                autostart: new.domains.get(name).and_then(|d| d.prefs.autostart()),
                 reconnect: old
                     .domains
                     .get(name)

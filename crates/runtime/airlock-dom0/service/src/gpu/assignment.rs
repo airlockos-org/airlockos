@@ -5,6 +5,7 @@ use super::{Bdf, Phase, attribute, driver, hex, pci_root};
 use crate::setup_config::devices::PciAssignment;
 pub(super) use airlock_machine_core::gpu::FirmwareVm as Vm;
 use airlock_machine_core::gpu::Inventory;
+use airlock_machine_core::model::{BootFlag, GuestPreferences};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -139,9 +140,9 @@ struct GuiDevices {
 
 #[derive(Deserialize)]
 struct GuiPreferences {
-    // The upstream default is false when the property is omitted.
-    #[serde(default)]
-    autostart: bool,
+    // The shared boot preference preserves absent and explicitly reset settings.
+    #[serde(flatten)]
+    boot: GuestPreferences,
     // VM virtualization mode required by the physical GPU profile.
     virt_mode: String,
 }
@@ -208,8 +209,10 @@ pub(super) fn check(
         "sys-gui topology does not contain exactly the selected required GPU assignment"
     );
     ensure!(
-        !domain.prefs.autostart
-            && domain.prefs.virt_mode == "hvm"
+        matches!(
+            domain.prefs.boot.autostart,
+            None | Some(BootFlag::Boolean(false))
+        ) && domain.prefs.virt_mode == "hvm"
             && domain.features.video_model == "none",
         "sys-gui topology must use HVM, video-model=none and autostart=false"
     );

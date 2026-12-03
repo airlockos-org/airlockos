@@ -140,6 +140,7 @@ pub(super) fn image(
                 artifact,
                 domain
                     .prefs
+                    .other()
                     .get("memory")
                     .and_then(Value::as_u64)
                     .context("missing Hermit memory")?,

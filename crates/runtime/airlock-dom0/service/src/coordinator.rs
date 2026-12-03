@@ -276,6 +276,7 @@ impl Coordinator {
             if let Some(artifact) = domain.backend.hermit() {
                 let memory = domain
                     .prefs
+                    .other()
                     .get("memory")
                     .and_then(Value::as_u64)
                     .context("missing Hermit memory")?;

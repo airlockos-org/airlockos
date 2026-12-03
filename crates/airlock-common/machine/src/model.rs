@@ -17,6 +17,8 @@ mod identity;
 
 mod journal;
 
+mod preferences;
+
 mod protocol;
 
 mod storage;
@@ -25,6 +27,7 @@ mod volume;
 
 pub use identity::*;
 pub use journal::*;
+pub use preferences::*;
 pub use protocol::*;
 pub use storage::*;
 pub use volume::*;
@@ -317,7 +320,7 @@ pub struct Domain {
     pub backend: Backend,
     /// Qubes VM property overrides applied during configuration.
     #[serde(default)]
-    pub prefs: BTreeMap<String, Value>,
+    pub prefs: GuestPreferences,
     /// Qubes feature values advertised by the guest.
     #[serde(default)]
     pub features: BTreeMap<String, Value>,
@@ -432,19 +435,15 @@ impl Topology {
                     VmReference::Named(provider) => {
                         provider != name.as_vm_name()
                             && self.domains.iter().any(|(name, domain)| {
-                                name.as_vm_name() == provider
-                                    && domain.prefs.get("provides_network")
-                                        == Some(&Value::Bool(true))
+                                name.as_vm_name() == provider && domain.prefs.provides_network()
                             })
                     }
                     _ => false,
                 };
                 ensure!(
-                    artifact.application.valid_links(
-                        upstream,
-                        d.prefs.get("provides_network") == Some(&Value::Bool(true)),
-                        clients
-                    ),
+                    artifact
+                        .application
+                        .valid_links(upstream, d.prefs.provides_network(), clients),
                     "{name}: undeclared Hermit networking capabilities"
                 );
                 if artifact.application.networking() {
@@ -458,18 +457,19 @@ impl Topology {
                         "{name}: clipboard networking is disabled"
                     );
                 }
+                let props = d.prefs.other();
                 ensure!(
-                    d.prefs.get("virt_mode") == Some(&Value::from("pvh"))
-                        && d.prefs.get("kernel") == Some(&Value::from(""))
-                        && d.prefs.get("vcpus") == Some(&Value::from(1))
-                        && d.prefs.get("guivm") == Some(&Value::Null)
-                        && d.prefs.get("audiovm") == Some(&Value::Null),
+                    props.get("virt_mode") == Some(&Value::from("pvh"))
+                        && props.get("kernel") == Some(&Value::from(""))
+                        && props.get("vcpus") == Some(&Value::from(1))
+                        && props.get("guivm") == Some(&Value::Null)
+                        && props.get("audiovm") == Some(&Value::Null),
                     "{name}: incompatible Hermit properties"
                 );
-                let memory = d.prefs.get("memory").and_then(Value::as_u64).unwrap_or(0);
+                let memory = props.get("memory").and_then(Value::as_u64).unwrap_or(0);
                 ensure!(
                     artifact.application.valid_memory(memory)
-                        && d.prefs.get("maxmem").and_then(Value::as_u64) == Some(memory),
+                        && props.get("maxmem").and_then(Value::as_u64) == Some(memory),
                     "{name}: invalid Hermit memory"
                 );
                 if artifact.authority == airlock_nix_core::hermit_artifact::AuthorityMode::Normal {

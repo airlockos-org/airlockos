@@ -523,7 +523,7 @@ fn reviewed_firewall_change() -> Result<()> {
         .get_mut(&"sys-net".parse()?)
         .unwrap()
         .prefs
-        .insert("provides_network".into(), json!(true));
+        .provides_network = Some(crate::model::BootFlag::Boolean(true));
     before.domains.insert(
         firewall.clone(),
         serde_json::from_value(json!({
@@ -721,7 +721,7 @@ fn effect_requests() -> Result<()> {
     let mut topology = lifecycle_topology(&fixture)?;
     let home = topology.domains.get_mut(&"usr-home".parse()?).unwrap();
     home.netvm = VmReference::Named("sys-net".parse()?);
-    home.prefs.insert("autostart".into(), json!(true));
+    home.prefs.autostart = Some(crate::model::BootFlag::Boolean(true));
     let dependency_plan = planning::plan(&topology, &topology, &BTreeSet::new(), &[], false)?;
     assert_eq!(
         dependency_plan
@@ -783,7 +783,9 @@ fn effect_requests() -> Result<()> {
     let gui_review = Fixture::new()?;
     let mut gui_baseline = lifecycle_topology(&gui_review)?;
     let home = gui_baseline.domains.get_mut(&"usr-home".parse()?).unwrap();
-    home.prefs.insert("guivm".into(), json!("sys-gui"));
+    let mut prefs = serde_json::to_value(&home.prefs)?;
+    prefs["guivm"] = json!("sys-gui");
+    home.prefs = serde_json::from_value(prefs)?;
     home.features
         .insert("airlock-gui-reconnect".into(), json!("1"));
     let mut gui_candidate = gui_baseline.clone();
