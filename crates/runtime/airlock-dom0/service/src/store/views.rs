@@ -70,7 +70,7 @@ pub(in crate::store) struct ViewBinding {
     pub(in crate::store) canonical_blob_map: PathBuf,
     /// Canonical metadata image, required for attachment but optional in older retention records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    canonical_metadata_image: Option<PathBuf>,
+    pub(in crate::store) canonical_metadata_image: Option<PathBuf>,
     /// Measurement stored by the view publisher, required before attachment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     integrity: Option<ViewIntegrity>,

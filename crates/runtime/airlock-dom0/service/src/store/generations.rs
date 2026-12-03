@@ -366,34 +366,7 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         records::select(root, args.domain, generation)?;
     }
 
-    // Keep extension diagnostics at the wire edge; authoritative fields are constructed directly.
-    let mut diagnostics = store.as_object().context("invalid store record")?.clone();
-    for key in [
-        "schema",
-        "domain",
-        "manifest",
-        "approval_source",
-        "view_image",
-        "view_created",
-        "generation",
-        "system",
-        "root_source",
-        "source",
-        "kernel_name",
-        "mode",
-        "device",
-        "blob_device",
-        "mountpoint",
-        "view_backend",
-        "metadata_image",
-        "blob_map",
-        "blob_logical_size",
-        "closure_hash",
-        "image",
-        "blob_volume",
-    ] {
-        diagnostics.remove(key);
-    }
+    let mut diagnostics = storage_diagnostics(store.clone())?;
     for (key, value) in json!({
         "status": "passed", "timings": timings, "pool_root": root,
         "previous_generation": previous,
@@ -441,6 +414,40 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
             .context("invalid view-created result")?,
         diagnostics: diagnostics.into_iter().collect(),
     })
+}
+
+/// Preserve compatibility fields as diagnostics without shadowing the structured receipt.
+fn storage_diagnostics(value: Value) -> Result<serde_json::Map<String, Value>> {
+    let Value::Object(mut diagnostics) = value else {
+        anyhow::bail!("invalid store record");
+    };
+    for key in [
+        "schema",
+        "domain",
+        "manifest",
+        "approval_source",
+        "view_image",
+        "view_created",
+        "generation",
+        "system",
+        "root_source",
+        "source",
+        "kernel_name",
+        "mode",
+        "device",
+        "blob_device",
+        "mountpoint",
+        "view_backend",
+        "metadata_image",
+        "blob_map",
+        "blob_logical_size",
+        "closure_hash",
+        "image",
+        "blob_volume",
+    ] {
+        diagnostics.remove(key);
+    }
+    Ok(diagnostics)
 }
 
 pub(super) fn describe(root: &Path, domain: &str, generation: u64) -> Result<Value> {
@@ -522,30 +529,30 @@ pub(super) fn describe(root: &Path, domain: &str, generation: u64) -> Result<Val
 }
 
 pub(super) fn switch(root: &Path, domain: &str, generation: u64, rollback: bool) -> Result<Value> {
-    let manifest = records::generation(root, domain, generation)?;
-    records::root_image(root, &manifest)?;
+    let manifest = records::load_generation(root, domain, generation)?;
+    records::verified_root_image(root, manifest.details.root.as_ref())?;
     let previous = records::current(root, domain)?;
 
-    records::select(root, domain, generation)?;
-
-    let mut result = manifest["store"].clone();
+    let store = serde_json::to_value(&manifest.store)?;
+    let mut result = store.clone();
     for (key, value) in json!({
         "schema": if rollback { "airlock.closure-store.rollback.v1" } else { "airlock.closure-store.switch.v1" },
-        "status": "passed",
+        "status": CheckStatus::Passed,
         "pool_root": root,
         "domain": domain,
         "previous_generation": previous,
         "current_generation": generation,
         "manifest": records::manifest_path(root,domain,generation)?,
-        "system": manifest["system"],
-        "root_source": manifest["root"]["source"],
-        "kernel_name": manifest["kernel"]["name"],
-        "store": manifest["store"],
-        "view_image": manifest["store"]["image"],
-        "canonical_view_image": manifest["store"]["canonical_image"],
+        "system": manifest.system,
+        "root_source": manifest.details.root_source(),
+        "kernel_name": manifest.details.kernel_name(),
+        "store": store,
+        "view_image": manifest.store.image,
+        "canonical_view_image": manifest.store.canonical_image,
     }).as_object().context("invalid switch result")? {
         result[key] = value.clone();
     }
+    records::select(root, domain, generation)?;
     Ok(result)
 }
 
@@ -748,39 +755,89 @@ pub(super) fn load(
     domain: &str,
     generation: u64,
 ) -> Result<crate::model::GenerationReceipt> {
-    let manifest = records::generation(root, domain, generation)?;
-    let root_image = records::root_image(root, &manifest)?;
-    let store = &manifest["store"];
-    let metadata = text(store, "metadata_image")?;
-    let physical = root.join(Path::new(&metadata).strip_prefix(logical)?);
-    let mut value = store.clone();
-    for (key, field) in json!({
-        "domain": domain,
-        "generation": generation,
-        "previous_generation": manifest["previous_generation"],
-        "closure_hash": store["closure_hash"],
-        "manifest": records::manifest_path(logical,domain,generation)?,
-        "system": manifest["system"],
-        "root_source": manifest["root"]["source"],
-        "root_artifact": manifest["root"]["artifact"],
-        "root_image": root_image,
-        "kernel_name": manifest["kernel"]["name"],
-        "source": store["source"],
-        "approval_source": manifest["approval"]["source"],
-        "view_created": false,
-        "view_image": store["metadata_image"],
-        "canonical_view_image": store["canonical_metadata_image"],
-        "metadata_image": store["metadata_image"],
-        "canonical_metadata_image": store["canonical_metadata_image"],
-        "view_size": fs::metadata(&physical)?.len(),
-        "objects_total": store["object_count"],
-        "objects_admitted": 0,
-        "objects_reused": store["object_count"],
+    let manifest = records::load_generation(root, domain, generation)?;
+    let root_image = records::verified_root_image(root, manifest.details.root.as_ref())?;
+    let view = manifest.store;
+    let details = manifest.details;
+    let metadata = view
+        .metadata_image
+        .as_deref()
+        .context("missing metadata image")?;
+    let relative = metadata.strip_prefix(logical)?;
+    ensure!(
+        !relative
+            .components()
+            .any(|part| part == std::path::Component::ParentDir),
+        "metadata image escapes the storage pool"
+    );
+    let physical = root.join(relative);
+    let view_image = metadata
+        .to_str()
+        .context("invalid metadata image path")?
+        .to_owned();
+    let view_size = fs::metadata(&physical)?.len();
+
+    let mut diagnostics = storage_diagnostics(serde_json::to_value(&view)?)?;
+    diagnostics.extend([
+        (
+            "previous_generation".into(),
+            json!(details.previous_generation.flatten()),
+        ),
+        (
+            "root_artifact".into(),
+            json!(
+                details
+                    .root
+                    .as_ref()
+                    .and_then(|root| root.artifact.as_ref())
+            ),
+        ),
+        ("root_image".into(), json!(root_image)),
+        (
+            "canonical_view_image".into(),
+            json!(view.binding.canonical_metadata_image),
+        ),
+        (
+            "canonical_metadata_image".into(),
+            json!(view.binding.canonical_metadata_image),
+        ),
+        ("view_size".into(), json!(view_size)),
+        ("objects_total".into(), json!(view.object_count)),
+        ("objects_admitted".into(), json!(0)),
+        ("objects_reused".into(), json!(view.object_count)),
+    ]);
+
+    Ok(crate::model::GenerationReceipt {
+        schema: None,
+        domain: domain.parse()?,
+        identity: crate::model::StorageIdentity {
+            generation: manifest.generation,
+            system: manifest.system.to_string(),
+            root_source: details
+                .root
+                .and_then(|root| root.source)
+                .context("missing root source")?,
+            source: view.source.context("missing closure source")?,
+            kernel_name: details.kernel.context("missing kernel selection")?.name,
+            mode: view.mode.context("missing storage mode")?,
+            device: view.device.context("missing metadata device")?,
+            blob_device: view.blob_device.context("missing blob device")?,
+            mountpoint: view.mountpoint.context("missing storage mountpoint")?,
+            view_backend: view.view_backend.context("missing storage backend")?,
+        },
+        manifest: records::manifest_path(logical, domain, generation)?,
+        metadata_image: view.metadata_image.context("missing metadata image")?,
+        blob_map: view.blob_map.context("missing blob map")?,
+        blob_logical_size: view.blob_logical_size.context("missing blob size")?,
+        closure_hash: view
+            .closure_hash
+            .context("missing closure hash")?
+            .to_string(),
+        approval_source: details.approval.map(|approval| approval.source),
+        view_image: Some(view_image),
+        image: view.image,
+        blob_volume: view.blob_volume,
+        view_created: false,
+        diagnostics: diagnostics.into_iter().collect(),
     })
-    .as_object()
-    .context("invalid generation receipt")?
-    {
-        value[key] = field.clone();
-    }
-    Ok(serde_json::from_value(value)?)
 }

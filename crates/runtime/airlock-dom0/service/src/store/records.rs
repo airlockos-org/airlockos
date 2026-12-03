@@ -274,7 +274,7 @@ pub(super) fn forget(root: &Path, domain: &str, generation: u64, reason: &str) -
 }
 
 pub(super) fn select(root: &Path, domain: &str, selected: u64) -> Result<()> {
-    generation(root, domain, selected)?;
+    load_generation(root, domain, selected)?;
     let directory = root.join("domains").join(component(domain)?);
     let temporary = directory.join(format!(".current.tmp-{}", transaction("switch")?));
     symlink(format!("generations/{selected}"), &temporary)?;

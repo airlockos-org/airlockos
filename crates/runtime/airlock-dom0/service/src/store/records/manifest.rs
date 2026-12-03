@@ -15,7 +15,7 @@ use airlock_nix_core::{
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 /// Supported persisted generation format.
 #[derive(Deserialize, Serialize)]
@@ -97,6 +97,27 @@ pub(in crate::store) struct StoreView {
     /// Storage adapter that serves the immutable view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::store) view_backend: Option<String>,
+    /// Generation-local metadata image exposed to the guest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) metadata_image: Option<PathBuf>,
+    /// Historical name for the generation-local metadata image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) image: Option<String>,
+    /// Historical name for the canonical metadata image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) canonical_image: Option<PathBuf>,
+    /// Generation-local address map for the external data volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) blob_map: Option<PathBuf>,
+    /// Size of the logical stream exposed by the external data volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) blob_logical_size: Option<u64>,
+    /// Guest's persistent name for the immutable external data volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) blob_volume: Option<String>,
+    /// Number of objects in the selected view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) object_count: Option<u64>,
     /// Remaining view properties interpreted by the Qubes and image adapters.
     #[serde(flatten)]
     pub(in crate::store) properties: Map<String, Value>,
