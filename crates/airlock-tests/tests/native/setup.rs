@@ -830,6 +830,24 @@ fn native_vm(setup: &Setup, name: &str) -> Result<Value> {
     Ok(vm)
 }
 
+/// Describe the retained image selected by the inert storage peer.
+fn native_root_reply(setup: &Setup) -> Value {
+    let root = &setup.topology["domains"]["usr-home"]["backend"]["root"]["source"];
+    let image = setup
+        .peers
+        .path("nix-root")
+        .join(root.as_str().unwrap().trim_start_matches('/'));
+    json!({
+        "domain":"usr-home-runtime-store",
+        "root_source":root,
+        "image":image,
+        "artifact":{
+            "schema":"airlock.root-artifact.v1","sha256":"d".repeat(64),"logical_bytes":65536,
+            "payload_bytes":64,"format":"ext4","boot_abi":"airlock.nix-closure-root.v1"
+        }
+    })
+}
+
 /// New native VMs import one root, enlarge private state and delegate exactly one store materialization.
 #[test]
 fn native_vm_setup_coordinates_root_private_and_shared_store() -> Result<()> {
@@ -854,9 +872,11 @@ fn native_vm_setup_coordinates_root_private_and_shared_store() -> Result<()> {
         "root_source":setup.topology["domains"]["usr-home"]["backend"]["root"]["source"],
         "kernel_name":setup.topology["domains"]["usr-home"]["backend"]["kernel"]["name"],
         "device":"/dev/xvde", "mountpoint":"/nix/store"});
+    let root = native_root_reply(&setup);
     setup.peers.rules(
         "airlock-dom0-service",
         json!([
+            {"prefix":["storage","pool","resolve-root"],"stdout":format!("{root}\n")},
             {"prefix":["storage","domain","ensure-store"],"stdout":format!("{report}\n")},
             {"prefix":["storage","domain","verify-native-volumes"]}
         ]),
@@ -949,6 +969,13 @@ fn running_vm_keeps_its_root_store_and_boot_identity_until_restart() -> Result<(
     vm["features"]["airlock-system-source"] = vm["backend"]["system"]["source"].clone();
     vm["features"]["airlock-store-generation"] = json!("new-generation");
     setup.topology["domains"]["usr-home"] = vm;
+    let resolved = native_root_reply(&setup);
+    setup.peers.rules(
+        "airlock-dom0-service",
+        json!([
+            {"prefix":["storage","pool","resolve-root"],"stdout":format!("{resolved}\n")}
+        ]),
+    )?;
     let system = setup.peers.path("old-system").display().to_string();
     let root = setup.peers.path("old-root").display().to_string();
     let closure = setup.peers.path("old-closure").display().to_string();

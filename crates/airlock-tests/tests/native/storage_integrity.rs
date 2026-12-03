@@ -204,6 +204,7 @@ fn artifact_negotiation_rejects_changed_prepared_identity_and_bad_frames() -> Re
     let mut malformed = expected.clone();
     malformed["root_artifact"] = json!({"changed": true});
     inventory["objects"] = json!([]);
+    inventory["object_count"] = json!(0);
     let mut substituted = inventory.clone();
     substituted["kernel_name"] = json!("other-kernel");
     let receiver = || {

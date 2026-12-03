@@ -29,7 +29,7 @@ fn storage_bridge_persists_volume_identity_across_generation_switches() -> Resul
     fs::copy(&store.root, root_image)?;
     let mut systems = Vec::new();
     let mut closures = Vec::new();
-    for (index, (system_hash, unique_hash)) in [("b", "c"), ("d", "e")].into_iter().enumerate() {
+    for (index, (system_hash, unique_hash)) in [("b", "c"), ("d", "f")].into_iter().enumerate() {
         let system = format!("/nix/store/{hash}-system", hash = system_hash.repeat(32));
         let unique = format!("/nix/store/{hash}-unique", hash = unique_hash.repeat(32));
         for logical in [&system, &unique] {
