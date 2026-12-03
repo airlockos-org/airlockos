@@ -2,7 +2,7 @@
 
 use super::{
     policy::Paths,
-    report::{Counts, Mode, Phase, Schema, Scope, SetupReport},
+    report::{Counts, Mode, Phase, Schema, Scope, SetupEvent, SetupReport},
 };
 use crate::model::CheckStatus;
 use crate::process::Runner;
@@ -175,12 +175,16 @@ impl Session {
         domain: &str,
         field: &str,
         value: &str,
-    ) -> Result<Value> {
-        let mut event = json!({"type":kind, "action":action});
-        for (key, value) in [("domain", domain), ("field", field), ("value", value)] {
-            if !value.is_empty() {
-                event[key] = json!(value);
-            }
+    ) -> Result<SetupEvent> {
+        let mut event = SetupEvent {
+            kind: Some(kind.into()),
+            action: Some(action.into()),
+            domain: (!domain.is_empty()).then(|| domain.into()),
+            field: (!field.is_empty()).then(|| field.into()),
+            ..SetupEvent::default()
+        };
+        if !value.is_empty() {
+            event.details.insert("value".into(), value.into());
         }
         self.result.live_actions.push(event.clone());
         super::report::append(&self.directory, "setup-config-live-actions.jsonl", &event)?;
@@ -215,7 +219,15 @@ impl Session {
     /// Preserve a storage-change restart requirement without changing the live boot identity.
     pub fn defer(&mut self, domain: &str, kind: &str, field: &str, value: &str) -> Result<()> {
         let state = self.state(domain).unwrap_or_default();
-        let event = json!({"type":kind,"action":"restart","domain":domain,"field":field,"value":value,"state":state,"reason":"domain is running; stop it and re-run setup-config for this storage change to take effect"});
+        let mut event = SetupEvent {
+            kind: Some(kind.into()),
+            domain: Some(domain.into()),
+            field: Some(field.into()),
+            reason: Some("domain is running; stop it and re-run setup-config for this storage change to take effect".into()),
+            details: [("value".into(), value.into()), ("state".into(), state.into())].into(),
+            ..SetupEvent::default()
+        };
+        event.require_restart();
         self.result.restart_actions.push(event.clone());
         self.result.restart_required = true;
         super::report::append(
@@ -248,8 +260,8 @@ impl Session {
         };
         let mut event = self.action(kind, "set", domain, key, value)?;
         if self.apply && self.state(domain).is_ok_and(|state| state == "Running") {
-            event["action"] = json!("restart");
-            event["state"] = json!("Running");
+            event.require_restart();
+            event.details.insert("state".into(), "Running".into());
             self.result.restart_actions.push(event.clone());
             self.result.restart_required = true;
             super::report::append(

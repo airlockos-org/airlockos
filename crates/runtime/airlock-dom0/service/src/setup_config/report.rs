@@ -8,7 +8,7 @@ pub(crate) use boot::BootReport;
 
 pub(crate) use airlock_nix_core::configuration::setup::SetupSchema as Schema;
 pub(super) use wire::{Action, ActionKind, VmAction};
-pub(crate) use wire::{Counts, Mode, Phase, Scope, SetupReport};
+pub(crate) use wire::{Counts, Mode, Phase, Scope, SetupEvent, SetupReport};
 
 use crate::model::CheckStatus;
 use airlock_deployment_core::setup as verified;
@@ -118,7 +118,7 @@ impl ExpectedSetup {
             run = report.run_id.as_str(), expected = self.run.as_str(), topology = report.topology_hash,
             expected_topology = self.topology, scope = report.scope, status = report.status, mode = report.mode,
             phase = report.phase, unsupported = report.counts.unsupported_domains_count,
-            deferred = report.restart_actions.iter().map(|a| (&a["type"], &a["field"])).collect::<Vec<_>>()))?;
+            deferred = report.restart_actions.iter().map(|event| (&event.kind, &event.field)).collect::<Vec<_>>()))?;
         Ok(CompletedSetup {
             outcome: Completion::Native(evidence, Box::new(report)),
         })
@@ -275,18 +275,18 @@ pub(super) fn finalize(path: &Path) -> Result<()> {
     };
     root.restart_required = evidence.pending;
     root.counts.unsupported_domains_count = evidence.unsupported;
-    for mut event in lines::<VmAction>(&directory.join("rust-vm-actions.jsonl"))? {
+    for event in lines::<VmAction>(&directory.join("rust-vm-actions.jsonl"))? {
         if event.action != Action::Defer {
             let counter = event.kind.counter(&mut root.counts);
             *counter = counter.checked_add(1).context("setup count overflow")?;
         }
         let pending = event.pending();
-        event.restart = None;
-        root.live_actions.push(serde_json::to_value(&event)?);
+        let mut event = event.into_setup_event();
+        root.live_actions.push(event.clone());
         evidence = evidence.with_pending(pending);
         if pending {
-            event.action = Action::Restart;
-            root.restart_actions.push(serde_json::to_value(&event)?);
+            event.require_restart();
+            root.restart_actions.push(event);
         }
     }
     root.restart_required = evidence.pending;

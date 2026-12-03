@@ -127,11 +127,23 @@ pub(super) struct StatusSnapshot {
     pending_reboot: PendingReboot,
 }
 
-/// Return stable unique nonempty reason/target strings from restart observations.
-fn unique(actions: &[Value], key: &str) -> Vec<String> {
+/// Restart evidence present in native and compatibility setup reports.
+#[derive(Default, Deserialize)]
+struct RestartObservation {
+    /// Explicit pending-work flag, if the report included one.
+    restart_required: Option<bool>,
+    /// Deferred VM operations, independent of the reported flag.
+    restart_actions: Option<Vec<report::SetupEvent>>,
+}
+
+/// Return stable unique nonempty reason or guest strings from restart observations.
+fn unique<'a>(
+    actions: &'a [report::SetupEvent],
+    field: impl Fn(&'a report::SetupEvent) -> Option<&'a str>,
+) -> Vec<String> {
     actions
         .iter()
-        .filter_map(|action| action[key].as_str())
+        .filter_map(field)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .collect::<BTreeSet<_>>()
@@ -210,11 +222,14 @@ pub(super) fn observe() -> Result<StatusSnapshot> {
         .as_ref()
         .map_or(&empty_reboot, |record| &record.reboot);
     let pending = PendingReboot::observe(&current_reboot, last_reboot, active);
-    let restarts = setup["restart_actions"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let pending_restarts = json!({"required":setup["restart_required"].as_bool().unwrap_or(false)||!restarts.is_empty(),"actions":restarts,"domains":unique(&restarts,"domain"),"reasons":unique(&restarts,"reason")});
+    let restarts = RestartObservation::deserialize(setup).unwrap_or_default();
+    let actions = restarts.restart_actions.unwrap_or_default();
+    let pending_restarts = json!({
+        "required":restarts.restart_required.unwrap_or(false) || !actions.is_empty(),
+        "actions":actions,
+        "domains":unique(&actions, |event| event.domain.as_deref()),
+        "reasons":unique(&actions, |event| event.reason.as_deref()),
+    });
     let last_source = last_apply
         .as_ref()
         .and_then(|record| record.activation.host_system_source.as_deref());

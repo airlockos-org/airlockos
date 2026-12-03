@@ -362,7 +362,7 @@ fn apply_inner(
         let deferred = backend.as_ref().is_some_and(|report| {
             report.restart_actions.iter().any(|action| {
                 matches!(
-                    action["type"].as_str(),
+                    action.kind.as_deref(),
                     Some("domain-root" | "domain-store" | "domain-system")
                 )
             })
@@ -613,16 +613,9 @@ fn reconcile_setting(
                 action: Action::Defer,
                 domain: Some(definition.name.parse()?),
                 restart: None,
-                details: BTreeMap::from([
-                    ("field".into(), Value::from("netvm")),
-                    ("value".into(), Value::from(setting.value.as_str())),
-                    (
-                        "reason".into(),
-                        Value::from(
-                            "external NetVM does not exist yet; create the stock Qubes domain and rerun setup-config",
-                        ),
-                    ),
-                ]),
+                field: Some("netvm".into()),
+                reason: Some("external NetVM does not exist yet; create the stock Qubes domain and rerun setup-config".into()),
+                details: BTreeMap::from([("value".into(), Value::from(setting.value.as_str()))]),
             };
             super::report::append(log, "rust-vm-actions.jsonl", &event)?;
             return Ok(());
@@ -785,22 +778,19 @@ fn event(
     value: &str,
     restart: bool,
 ) -> Result<()> {
-    let mut details = BTreeMap::from([
-        ("field".into(), Value::from(field)),
-        ("value".into(), Value::from(value)),
-    ]);
+    let mut details = BTreeMap::from([("value".into(), Value::from(value))]);
     if restart {
         details.insert("state".into(), Value::from("Running"));
-        details.insert(
-            "reason".into(),
-            Value::from("domain is running; restart required for this change to fully take effect"),
-        );
     }
     let event = VmAction {
         kind,
         action,
         domain: Some(definition.name.parse()?),
         restart: Some(restart),
+        field: Some(field.into()),
+        reason: restart.then(|| {
+            "domain is running; restart required for this change to fully take effect".into()
+        }),
         details,
     };
     super::report::append(directory, "rust-vm-actions.jsonl", &event)

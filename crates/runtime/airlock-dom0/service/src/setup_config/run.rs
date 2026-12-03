@@ -689,7 +689,7 @@ mod tests {
             })?;
             assert!(dispatched);
             assert_eq!(
-                session.result.live_actions.last().unwrap()["value"],
+                session.result.live_actions.last().unwrap().details["value"],
                 json!(target)
             );
         }

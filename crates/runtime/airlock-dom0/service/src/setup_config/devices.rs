@@ -483,10 +483,9 @@ pub(crate) fn apply_deployment(
             action: Action::Assign,
             domain: Some(owner),
             restart: Some(false),
-            details: BTreeMap::from([
-                ("field".into(), Value::from("pci")),
-                ("value".into(), Value::from(target)),
-            ]),
+            field: Some("pci".into()),
+            reason: None,
+            details: BTreeMap::from([("value".into(), Value::from(target))]),
         };
         super::report::append(log, "rust-vm-actions.jsonl", &event)?;
     }

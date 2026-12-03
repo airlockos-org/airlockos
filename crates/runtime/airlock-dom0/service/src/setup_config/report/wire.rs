@@ -25,6 +25,16 @@ pub(in crate::setup_config) enum ActionKind {
 }
 
 impl ActionKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Domain => "domain",
+            Self::DomainPref => "domain-pref",
+            Self::DomainFeature => "domain-feature",
+            Self::DomainService => "domain-service",
+            Self::DomainDevice => "domain-device",
+        }
+    }
+
     /// Select the counter corresponding to this observed change.
     pub(super) fn counter(self, counts: &mut Counts) -> &mut u64 {
         match self {
@@ -53,6 +63,18 @@ pub(in crate::setup_config) enum Action {
     Restart,
 }
 
+impl Action {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Set => "set",
+            Self::Assign => "assign",
+            Self::Defer => "defer",
+            Self::Restart => "restart",
+        }
+    }
+}
+
 /// Common reconciliation event used to count changes and check for pending work.
 #[derive(Deserialize, Serialize)]
 pub(in crate::setup_config) struct VmAction {
@@ -71,6 +93,12 @@ pub(in crate::setup_config) struct VmAction {
         skip_serializing_if = "Option::is_none"
     )]
     pub(in crate::setup_config) restart: Option<bool>,
+    /// Name of the changed setting, when the observation concerns a specific property.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::setup_config) field: Option<String>,
+    /// Explanation for deferred or partially applied changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::setup_config) reason: Option<String>,
     /// Setting names, displayed values, and operator diagnostics.
     #[serde(flatten)]
     pub(in crate::setup_config) details: BTreeMap<String, Value>,
@@ -81,11 +109,54 @@ impl VmAction {
     pub(super) fn pending(&self) -> bool {
         self.restart.unwrap_or(false) || matches!(self.action, Action::Defer | Action::Restart)
     }
+
+    /// Present one observed change without the internal restart flag used by reconciliation.
+    pub(super) fn into_setup_event(self) -> SetupEvent {
+        SetupEvent {
+            kind: Some(self.kind.as_str().into()),
+            action: Some(self.action.as_str().into()),
+            domain: self.domain.as_ref().map(ToString::to_string),
+            field: self.field,
+            reason: self.reason,
+            details: self.details,
+        }
+    }
 }
 
 /// Earlier records could omit the restart flag. When present it must be boolean.
 fn restart_flag<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<bool>, D::Error> {
     bool::deserialize(decoder).map(Some)
+}
+
+/// A live action or pending change from the setup protocol. Older helper reports
+/// can omit event details, and helpers supply additional diagnostics by event kind.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct SetupEvent {
+    /// Group of affected settings or resources.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Operation reported by the helper, including `defer` for incomplete work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// Guest affected by this event, if one applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// Specific setting or resource that changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// Reported reason a change requires further work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Details such as displayed values or an observed domain state.
+    #[serde(flatten)]
+    pub details: BTreeMap<String, Value>,
+}
+
+impl SetupEvent {
+    /// Mark the same setting as pending until the guest restarts.
+    pub(in crate::setup_config) fn require_restart(&mut self) {
+        self.action = Some(Action::Restart.as_str().into());
+    }
 }
 
 /// A prediction is never evidence of applied configuration.
@@ -278,9 +349,9 @@ pub(crate) struct SetupReport {
     #[serde(flatten)]
     pub counts: Counts,
     /// Actual requests, retained for diagnostic consumers.
-    pub live_actions: Vec<Value>,
+    pub live_actions: Vec<SetupEvent>,
     /// Required restart/deferred-work evidence.
-    pub restart_actions: Vec<Value>,
+    pub restart_actions: Vec<SetupEvent>,
     /// Required unsupported-work evidence.
     pub unsupported_domains: Vec<Value>,
     /// Explicit remaining-work flag; missing never means false.
@@ -316,7 +387,7 @@ impl SetupReport {
                 || self
                     .live_actions
                     .iter()
-                    .any(|a| matches!(a["action"].as_str(), Some("defer"))),
+                    .any(|event| event.action.as_deref() == Some(Action::Defer.as_str())),
             unsupported: self
                 .counts
                 .unsupported_domains_count
