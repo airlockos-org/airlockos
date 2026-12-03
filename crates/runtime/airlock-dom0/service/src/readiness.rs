@@ -4,14 +4,16 @@
 use crate::{
     boot::{self, GuestState},
     process::{Captured, Runner},
+    setup_config::{BackendTag, BootDomain},
 };
 use airlock_machine_core::boot::{GUEST_READY_SECONDS, GUEST_START_SECONDS};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::Write,
@@ -27,6 +29,45 @@ pub(crate) struct Ready {
     domain: GuestName,
     /// Desired topology; the environment override applies when omitted.
     topology: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct ReadinessTopology {
+    /// Declared guests whose expected runtime identity may be checked.
+    domains: BTreeMap<GuestName, ReadyDomain>,
+}
+
+#[derive(Deserialize)]
+struct ReadyDomain {
+    /// Boot preferences shared with the setup scope and provider ordering.
+    #[serde(flatten)]
+    boot: BootDomain,
+    /// Minimal backend declaration accepted by the compatibility readiness command.
+    backend: Option<ReadyBackend>,
+    /// Guest features used to select built-in readiness operations.
+    features: Option<ReadyFeatures>,
+}
+
+#[derive(Deserialize)]
+struct ReadyBackend {
+    /// Hermit requires the complete checked boot declaration before inspection.
+    #[serde(rename = "type")]
+    kind: Option<BackendTag>,
+    /// Expected deployed generation, present for both Linux and Hermit guests.
+    system: Option<ReadySystem>,
+}
+
+#[derive(Deserialize)]
+struct ReadySystem {
+    /// Generation path the running guest must report.
+    source: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReadyFeatures {
+    /// Configured VM role, accepted only by the built-in worker probe table.
+    #[serde(rename = "airlock-role")]
+    role: Option<String>,
 }
 
 /// Observe a graphical login on the declared GUI generation before publishing desktop readiness.
@@ -338,11 +379,17 @@ pub(crate) fn start(request: Ready) -> Result<()> {
     });
     let raw: Value = crate::state::configuration(&topology)?;
     let domain = request.domain.as_str();
-    let definition = raw["domains"]
-        .get(domain)
+    let topology = ReadinessTopology::deserialize(&raw)?;
+    let definition = topology
+        .domains
+        .get(&request.domain)
         .context("VM is not declared by topology")?;
-    let hermit = if definition["backend"]["type"] == "hermit" {
-        let inputs = airlock_machine_core::boot::BootInputs::new(raw.clone())?;
+    let backend = definition
+        .backend
+        .as_ref()
+        .context("missing expected system generation")?;
+    let hermit = if matches!(backend.kind, Some(BackendTag::Hermit)) {
+        let inputs = airlock_machine_core::boot::BootInputs::new(raw)?;
         inputs.topology().domains[&request.domain]
             .backend
             .hermit()
@@ -350,13 +397,22 @@ pub(crate) fn start(request: Ready) -> Result<()> {
     } else {
         None
     };
-    let expected = definition["backend"]["system"]["source"]
-        .as_str()
+    let expected = backend
+        .system
+        .as_ref()
+        .and_then(|system| system.source.as_deref())
         .filter(|source| !source.is_empty())
         .context("missing expected system generation")?;
-    let provider = definition["prefs"]["provides_network"] == true;
-    let health = worker_probe(definition["features"]["airlock-role"].as_str())
-        .or_else(|| provider.then(|| PROVIDER_HEALTH.to_owned()));
+    let role = definition
+        .features
+        .as_ref()
+        .and_then(|features| features.role.as_deref());
+    let health = worker_probe(role).or_else(|| {
+        definition
+            .boot
+            .provides_network()
+            .then(|| PROVIDER_HEALTH.to_owned())
+    });
     let start = seconds("AIRLOCK_QUBE_START_TIMEOUT", GUEST_START_SECONDS)?;
     let ready = seconds("AIRLOCK_QUBE_READY_TIMEOUT", GUEST_READY_SECONDS)?;
     let boot_id = fs::read_to_string(path(
@@ -400,36 +456,34 @@ pub(crate) fn start(request: Ready) -> Result<()> {
     result
 }
 
+#[derive(Deserialize)]
+struct ProviderTopology {
+    /// Boot declarations used to select and order providers. Missing means no providers.
+    #[serde(default)]
+    domains: BTreeMap<GuestName, BootDomain>,
+}
+
 /// Select only autostart providers and order explicit local NetVM dependencies among them.
-fn providers(topology: &Value) -> Result<Vec<String>> {
-    let Some(domains) = topology.get("domains") else {
-        return Ok(Vec::new());
-    };
-    let domains = domains
-        .as_object()
-        .context("topology domains must be an object")?;
+fn providers(topology: &ProviderTopology) -> Result<Vec<GuestName>> {
+    let domains = &topology.domains;
     let mut pending = domains
         .iter()
-        .filter(|(_, vm)| {
-            vm["prefs"]["provides_network"] == true && vm["prefs"]["autostart"] == true
-        })
+        .filter(|(_, vm)| vm.provides_network() && vm.autostart())
         .map(|(name, _)| name.clone())
         .collect::<Vec<_>>();
-    for name in &pending {
-        let _: GuestName = name.parse()?;
-    }
     let selected: BTreeSet<_> = pending.iter().cloned().collect();
     let mut ordered = Vec::new();
     while !pending.is_empty() {
         let before = pending.len();
         let mut next = Vec::new();
         for name in pending {
-            let dependency = domains[&name]["netvm"].as_str().filter(|target| {
-                !target.is_empty()
-                    && !target.eq_ignore_ascii_case("none")
-                    && selected.contains(*target)
-            });
-            if dependency.is_none_or(|target| ordered.iter().any(|name| name == target)) {
+            let dependency = domains[&name]
+                .provider()
+                .filter(|target| selected.contains(target));
+            if dependency
+                .as_ref()
+                .is_none_or(|target| ordered.contains(target))
+            {
                 ordered.push(name);
             } else {
                 next.push(name);
@@ -451,8 +505,8 @@ pub(crate) fn start_providers() -> Result<()> {
     fs::create_dir_all(&directory)?;
     let command_log = directory.join("start-network-providers.commands.log");
     let mut log = File::create(&command_log)?;
-    let raw: Value = crate::state::configuration(&topology)?;
-    let providers = providers(&raw)?;
+    let declared: ProviderTopology = crate::state::configuration(&topology)?;
+    let providers = providers(&declared)?;
     let mut started = Vec::new();
     let mut failed = Vec::new();
     for name in &providers {
@@ -460,7 +514,10 @@ pub(crate) fn start_providers() -> Result<()> {
             &mut log,
             "AIRLOCK_START_QUBE_READY",
             "airlock-start-qube-ready",
-            &[name, topology.to_str().context("non-UTF-8 topology path")?],
+            &[
+                name.as_str(),
+                topology.to_str().context("non-UTF-8 topology path")?,
+            ],
             seconds("AIRLOCK_QUBE_START_TIMEOUT", GUEST_START_SECONDS)?
                 + seconds("AIRLOCK_QUBE_READY_TIMEOUT", GUEST_READY_SECONDS)?
                 + Duration::from_secs(240),
@@ -497,7 +554,10 @@ mod tests {
             "disabled":{"prefs":{"autostart":false,"provides_network":true}},
             "z-parent":{"prefs":{"autostart":true,"provides_network":true},"netvm":"disabled"}
         }});
-        assert_eq!(providers(&topology)?, ["b-external", "z-parent", "a-child"]);
+        let declared = ProviderTopology::deserialize(&topology)?;
+        let ordered = providers(&declared)?;
+        let names = ordered.iter().map(GuestName::as_str).collect::<Vec<_>>();
+        assert_eq!(names, ["b-external", "z-parent", "a-child"]);
         Ok(())
     }
 
@@ -508,6 +568,7 @@ mod tests {
             "a":{"prefs":{"autostart":true,"provides_network":true},"netvm":"b"},
             "b":{"prefs":{"autostart":true,"provides_network":true},"netvm":"a"}
         }});
-        assert!(providers(&topology).is_err());
+        let declared = ProviderTopology::deserialize(&topology)?;
+        assert!(providers(&declared).is_err());
     }
 }

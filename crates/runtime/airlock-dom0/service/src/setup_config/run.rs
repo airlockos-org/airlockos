@@ -4,7 +4,7 @@ use super::{
     backend, devices, policy,
     report::{Phase, Scope},
     runtime::{Session, path},
-    wire::{BackendTag, QubesScalar, TopologyDomains},
+    wire::{BackendTag, BootDomain, QubesScalar, TopologyDomains},
 };
 use crate::model::{Source, TOPOLOGY_SCHEMA};
 use airlock_nix_core::identity::GuestName;
@@ -60,22 +60,6 @@ pub(crate) struct Request {
     /// Reconcile only this VM's declared or automatic device assignments.
     #[arg(long)]
     devices_only: Option<airlock_nix_core::identity::GuestName>,
-}
-
-/// Properties shared by setup execution and its independent count of required work.
-#[derive(Deserialize)]
-struct ScopeDomain {
-    /// Local provider when explicitly configured.
-    #[serde(default)]
-    netvm: crate::model::VmReference,
-    /// Preferences needed to determine whether this VM starts during bootstrap.
-    prefs: Option<ScopePreferences>,
-}
-
-#[derive(Deserialize)]
-struct ScopePreferences {
-    /// Explicit autostart preference; absence or null does not select boot-critical work.
-    autostart: Option<bool>,
 }
 
 /// Global setup resources and per-VM preparation metadata in the effective topology.
@@ -152,16 +136,10 @@ struct SourceReference {
 
 /// Resolve only declared local NetVM relationships; external and disabled references add no edge.
 fn dependency<'a>(
-    domains: &'a BTreeMap<GuestName, ScopeDomain>,
+    domains: &'a BTreeMap<GuestName, BootDomain>,
     name: &GuestName,
 ) -> Option<&'a GuestName> {
-    let crate::model::VmReference::Named(provider) = &domains.get(name)?.netvm else {
-        return None;
-    };
-    let provider = GuestName::try_from(provider.clone()).ok()?;
-    if provider.as_str().eq_ignore_ascii_case("none") {
-        return None;
-    }
+    let provider = domains.get(name)?.provider()?;
     domains.get_key_value(&provider).map(|(name, _)| name)
 }
 
@@ -171,7 +149,7 @@ pub(super) fn selected(topology: &Value, scope: Scope) -> Result<Vec<String>> {
         scope != Scope::Single,
         "single helper is not a complete setup scope"
     );
-    let TopologyDomains { domains } = TopologyDomains::<ScopeDomain>::deserialize(topology)?;
+    let TopologyDomains { domains } = TopologyDomains::<BootDomain>::deserialize(topology)?;
     let mut pending = domains.keys().cloned().collect::<Vec<_>>();
     let mut ordered = Vec::<GuestName>::new();
     let network: GuestName = "sys-net".parse()?;
@@ -200,9 +178,7 @@ pub(super) fn selected(topology: &Value, scope: Scope) -> Result<Vec<String>> {
     }
     let mut critical = domains
         .iter()
-        .filter(|(_, definition)| {
-            definition.prefs.as_ref().and_then(|prefs| prefs.autostart) == Some(true)
-        })
+        .filter(|(_, definition)| definition.autostart())
         .map(|(name, _)| name.clone())
         .collect::<BTreeSet<_>>();
     loop {

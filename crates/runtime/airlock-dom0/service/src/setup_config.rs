@@ -17,6 +17,8 @@ mod status;
 
 mod wire;
 
+pub(crate) use wire::{BackendTag, BootDomain};
+
 pub(crate) mod xml;
 
 pub(crate) mod reconcile;

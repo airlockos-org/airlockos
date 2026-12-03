@@ -11,6 +11,46 @@ pub(super) struct TopologyDomains<T> {
     pub(super) domains: BTreeMap<GuestName, T>,
 }
 
+/// Boot selection fields shared by setup scoping and provider startup.
+#[derive(Deserialize)]
+pub(crate) struct BootDomain {
+    /// Explicit provider reference. Missing or disabled references create no local dependency.
+    #[serde(default)]
+    netvm: crate::model::VmReference,
+    /// Only preferences that affect whether and when setup starts the domain.
+    prefs: Option<BootPreferences>,
+}
+
+impl BootDomain {
+    /// Return a named guest provider when the configuration selects one explicitly.
+    pub(crate) fn provider(&self) -> Option<GuestName> {
+        let crate::model::VmReference::Named(name) = &self.netvm else {
+            return None;
+        };
+        GuestName::try_from(name.clone())
+            .ok()
+            .filter(|name| !name.as_str().eq_ignore_ascii_case("none"))
+    }
+
+    /// Return whether the topology explicitly requests autostart.
+    pub(crate) fn autostart(&self) -> bool {
+        self.prefs.as_ref().and_then(|prefs| prefs.autostart) == Some(true)
+    }
+
+    /// Return whether the topology explicitly declares this domain as a network provider.
+    pub(crate) fn provides_network(&self) -> bool {
+        self.prefs.as_ref().and_then(|prefs| prefs.provides_network) == Some(true)
+    }
+}
+
+#[derive(Deserialize)]
+struct BootPreferences {
+    /// Whether setup should start the VM automatically.
+    autostart: Option<bool>,
+    /// Whether this VM requires network-provider readiness checks.
+    provides_network: Option<bool>,
+}
+
 /// Values accepted by upstream Qubes for preferences, properties and features.
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -46,7 +86,7 @@ pub(super) struct BackendMarker {
 }
 
 #[derive(Deserialize)]
-pub(super) enum BackendTag {
+pub(crate) enum BackendTag {
     /// Native Linux configuration.
     #[serde(rename = "nix-closure")]
     Nix,
