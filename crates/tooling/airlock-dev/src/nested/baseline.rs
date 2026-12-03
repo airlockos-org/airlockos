@@ -4,6 +4,54 @@ use super::*;
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Baseline {
+    // Version of the saved cache record.
+    schema: String,
+    // Outcome of the baseline run.
+    status: BaselineStatus,
+    // Flake output used to build this image.
+    image_attr: String,
+    // Canonical path of the immutable image output.
+    source_image_output: PathBuf,
+    // Prepared guest disk.
+    disk: PathBuf,
+    // Prepared firmware variables.
+    ovmf_vars: PathBuf,
+    // Whether this receipt describes a cache hit.
+    reused: bool,
+    // Setup evidence retained only after successful setup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup_config: Option<SetupEvidence>,
+    // Timestamps, failure details, and other diagnostic context.
+    #[serde(flatten)]
+    diagnostics: std::collections::BTreeMap<String, Value>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum BaselineStatus {
+    Passed,
+    Failed,
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+struct SetupEvidence {
+    // Version of the setup report.
+    schema: String,
+    // Outcome reported by setup.
+    status: String,
+    // Remaining setup evidence, copied into the baseline receipt.
+    #[serde(flatten)]
+    details: std::collections::BTreeMap<String, Value>,
+}
+
+impl SetupEvidence {
+    fn passed(&self) -> bool {
+        self.schema == "airlock.setup-config.v1" && self.status == "passed"
+    }
+}
+
 /// Build a child runner invocation with exact per-phase environment values.
 fn runner(context: &Context, overrides: &[(&str, String)]) -> Result<()> {
     let mut command =
@@ -83,17 +131,21 @@ pub(super) fn execute(context: &Context) -> Result<()> {
     if !toggle("AIRLOCK_VM_BASELINE_FORCE", false)?
         && disk.is_file()
         && variables.is_file()
-        && let Ok(mut record) = support::json(&meta)
-        && record["schema"] == "airlock.vm-baseline.v1"
-        && record["status"] == "passed"
-        && record["image_attr"] == attribute
-        && record["source_image_output"] == json!(source)
-        && record["disk"] == json!(disk)
-        && record["ovmf_vars"] == json!(variables)
-        && record["setup_config"]["schema"] == "airlock.setup-config.v1"
-        && record["setup_config"]["status"] == "passed"
+        && let Some(mut record) = fs::File::open(&meta)
+            .ok()
+            .and_then(|file| serde_json::from_reader::<_, Baseline>(file).ok())
+        && record.schema == "airlock.vm-baseline.v1"
+        && record.status == BaselineStatus::Passed
+        && record.image_attr == attribute
+        && record.source_image_output == source
+        && record.disk == disk
+        && record.ovmf_vars == variables
+        && record
+            .setup_config
+            .as_ref()
+            .is_some_and(SetupEvidence::passed)
     {
-        record["reused"] = json!(true);
+        record.reused = true;
         support::atomic(
             &logs.join("vm-baseline.json"),
             &serde_json::to_vec_pretty(&record)?,
@@ -128,17 +180,15 @@ pub(super) fn execute(context: &Context) -> Result<()> {
         ("AIRLOCK_REQUIRE_CLEAN_SHUTDOWN", "1".into()),
         ("AIRLOCK_RUN_SETUP_CONFIG", "1".into()),
     ]);
-    let result: Result<Value> = (|| {
+    let result: Result<SetupEvidence> = (|| {
         runner(context, &overrides)?;
         ensure!(
             disk.is_file() && variables.is_file(),
             "baseline disk/firmware variables were not created"
         );
-        let setup = support::json(&logs.join("vm-gui-setup-config.json"))?;
-        ensure!(
-            setup["schema"] == "airlock.setup-config.v1" && setup["status"] == "passed",
-            "baseline setup did not pass"
-        );
+        let setup: SetupEvidence =
+            serde_json::from_reader(fs::File::open(logs.join("vm-gui-setup-config.json"))?)?;
+        ensure!(setup.passed(), "baseline setup did not pass");
         for file in [&disk, &variables] {
             let mut mode = fs::metadata(file)?.permissions();
             mode.set_mode(mode.mode() & !0o222);
@@ -150,12 +200,45 @@ pub(super) fn execute(context: &Context) -> Result<()> {
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
     let finished_at = support::text(Command::new("date").args(["-u", "+%Y-%m-%dT%H:%M:%SZ"]))?;
-    let mut record = json!({"schema":"airlock.vm-baseline.v1","status":if result.is_ok(){"passed"}else{"failed"},"reason":if result.is_ok(){"baseline setup completed"}else{"baseline setup run failed"},"image_attr":attribute,"source_image_result_link":shared,"source_image_output":source,"disk":disk,"ovmf_vars":variables,"started_at":started_at,"finished_at":finished_at,"duration_seconds":finished.saturating_sub(started),"reused":false});
+    let mut record = Baseline {
+        schema: "airlock.vm-baseline.v1".into(),
+        status: if result.is_ok() {
+            BaselineStatus::Passed
+        } else {
+            BaselineStatus::Failed
+        },
+        image_attr: attribute,
+        source_image_output: source,
+        disk: disk.clone(),
+        ovmf_vars: variables,
+        reused: false,
+        setup_config: None,
+        diagnostics: [
+            (
+                "reason".into(),
+                json!(if result.is_ok() {
+                    "baseline setup completed"
+                } else {
+                    "baseline setup run failed"
+                }),
+            ),
+            ("source_image_result_link".into(), json!(shared)),
+            ("started_at".into(), json!(started_at)),
+            ("finished_at".into(), json!(finished_at)),
+            (
+                "duration_seconds".into(),
+                json!(finished.saturating_sub(started)),
+            ),
+        ]
+        .into(),
+    };
     match &result {
-        Ok(setup) => record["setup_config"] = setup.clone(),
+        Ok(setup) => record.setup_config = Some(setup.clone()),
         Err(error) => {
-            record["error"] = json!(format!("{error:#}"));
-            record["exit_code"] = json!(1);
+            record
+                .diagnostics
+                .insert("error".into(), json!(format!("{error:#}")));
+            record.diagnostics.insert("exit_code".into(), json!(1));
         }
     }
     support::atomic(
