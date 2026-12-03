@@ -6,15 +6,17 @@ use airlock_nix_core::{
     configuration::{
         ArtifactHashes, PreparedArchive, PreparedSource, ValidationRecord, ValidationSchema,
         ValidatorRole, file_hash,
+        system::{Dom0, SourceDescriptor, SystemConfiguration, activation_path, direct_path},
     },
     runtime::process,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     os::unix::fs::PermissionsExt,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
@@ -124,39 +126,79 @@ fn nix(
     Ok(())
 }
 
-/// Select only declared source references; native VM dependencies and host components retain distinct sets.
-fn references(value: &Value, system: bool) -> Result<Vec<String>> {
+/// The evaluator emits separate topology and host documents. Host decisions consume the shared schema.
+enum EvaluatedConfiguration {
+    /// Evaluated integration fields with source descriptors checked at the reference boundary.
+    Topology(Value),
+    /// Checked schema for the emitted host declarations and plan.
+    System(Box<SystemConfiguration>),
+}
+
+impl EvaluatedConfiguration {
+    /// Decode the schema selected by the evaluator invocation before considering any source builds.
+    fn decode(path: &Path, system: bool) -> Result<Self> {
+        if system {
+            let system = airlock_nix_core::state::read_json(path, 16 * 1024 * 1024)?;
+            return Ok(Self::System(Box::new(system)));
+        }
+        let value = io::read(path)?;
+        ensure!(
+            value["schema"] == "airlock.qubes-topology.v1"
+                && ["templates", "kernels", "prefs", "domains", "qrexec_policy"]
+                    .iter()
+                    .all(|key| value[*key].is_object())
+                && value["qrexec_policy"]["rules"].is_array(),
+            "invalid evaluated topology schema"
+        );
+        Ok(Self::Topology(value))
+    }
+
+    /// Select only declared source references from the decoded document.
+    fn references(&self) -> Result<Vec<String>> {
+        match self {
+            Self::Topology(topology) => topology_references(topology),
+            Self::System(system) => {
+                let mut output = Vec::new();
+                for (_, source) in system.dom0.sources() {
+                    add_reference(source, &mut output)?;
+                }
+                Ok(output)
+            }
+        }
+    }
+}
+
+/// Validate that the reference is unambiguous and use only its checked Nix attribute.
+fn add_reference(source: &SourceDescriptor, output: &mut Vec<String>) -> Result<()> {
+    source.direct()?;
+    if let Some(reference) = &source.source_ref {
+        let (attr, _) = reference.selection()?;
+        output.push(attr.into());
+    }
+    Ok(())
+}
+
+/// Collect the source references allowed to be evaluated for a candidate topology.
+fn topology_references(value: &Value) -> Result<Vec<String>> {
     let mut output = Vec::new();
     let mut add = |descriptor: &Value| -> Result<()> {
-        if !descriptor["source_ref"].is_null() {
-            output.push(
-                descriptor["source_ref"]["attr"]
-                    .as_str()
-                    .context("source reference has no attr")?
-                    .into(),
-            );
+        if !descriptor.is_null() {
+            add_reference(&SourceDescriptor::deserialize(descriptor)?, &mut output)?;
         }
         Ok(())
     };
-    if system {
-        add(&value["dom0"]["profile"])?;
-        for name in ["system", "kernel", "xen", "bootloader", "qubes"] {
-            add(&value["dom0"]["nixos"][name])?;
+    if let Some(templates) = value["templates"].as_object() {
+        for template in templates.values() {
+            add(template)?;
         }
-    } else {
-        if let Some(templates) = value["templates"].as_object() {
-            for template in templates.values() {
-                add(template)?;
-            }
-        }
-        if let Some(domains) = value["domains"].as_object() {
-            for domain in domains
-                .values()
-                .filter(|domain| domain["backend"]["type"] == "nix-closure")
-            {
-                for name in ["system", "kernel", "initrd", "modules", "root", "store"] {
-                    add(&domain["backend"][name])?;
-                }
+    }
+    if let Some(domains) = value["domains"].as_object() {
+        for domain in domains
+            .values()
+            .filter(|domain| domain["backend"]["type"] == "nix-closure")
+        {
+            for name in ["system", "kernel", "initrd", "modules", "root", "store"] {
+                add(&domain["backend"][name])?;
             }
         }
     }
@@ -164,59 +206,30 @@ fn references(value: &Value, system: bool) -> Result<Vec<String>> {
 }
 
 /// Reject unsafe/missing direct host sources without executing their activation programs.
-fn direct_sources(value: &Value, worktree: &Path) -> Result<()> {
-    let mut components = vec![("dom0.profile", &value["dom0"]["profile"])];
-    for name in ["system", "kernel", "xen", "bootloader", "qubes"] {
-        components.push((
-            if name == "system" {
-                "dom0.nixos.system"
-            } else {
-                name
-            },
-            &value["dom0"]["nixos"][name],
-        ));
-    }
-    for (component, descriptor) in components {
-        if descriptor["source"].is_null() {
+fn direct_sources(dom0: &Dom0, worktree: &Path) -> Result<()> {
+    for (component, descriptor) in dom0.sources() {
+        let Some(source) = descriptor.direct()? else {
             continue;
-        }
-        let source = descriptor["source"]
-            .as_str()
-            .context("direct source must be a string")?;
-        ensure!(
-            !source.is_empty(),
-            "empty direct system source for {component}"
-        );
-        let source_path = Path::new(source);
-        ensure!(
-            source_path.is_absolute()
-                || (source != "."
-                    && source != "./"
-                    && !source.contains("//")
-                    && !source_path
-                        .components()
-                        .any(|part| matches!(part, Component::ParentDir))),
-            "unsafe relative system source for {component}: {source}"
-        );
-        let resolved = worktree.join(source_path);
+        };
+        let resolved = direct_path(worktree, source)?;
         ensure!(
             resolved.exists(),
             "direct system source is missing for {component}: {source}"
         );
         let activation = match component {
-            "dom0.profile" => Some(
-                descriptor["activation_command"]
-                    .as_str()
-                    .unwrap_or("bin/airlock-dom0-profile-activate"),
-            ),
-            "dom0.nixos.system" => Some("bin/switch-to-configuration"),
+            "dom0.profile" => Some(activation_path(
+                &resolved,
+                dom0.profile
+                    .as_ref()
+                    .and_then(|profile| profile.activation_command.as_deref()),
+            )?),
+            "dom0.nixos.system" => Some(resolved.join("bin/switch-to-configuration")),
             _ => None,
         };
         if let Some(activation) = activation {
             ensure!(
                 resolved.is_dir()
-                    && resolved
-                        .join(activation)
+                    && activation
                         .metadata()
                         .is_ok_and(|metadata| metadata.is_file()
                             && metadata.permissions().mode() & 0o111 != 0),
@@ -231,13 +244,12 @@ fn direct_sources(value: &Value, worktree: &Path) -> Result<()> {
 fn source_checks(
     config: &Config,
     worktree: &Path,
-    value: &Value,
-    system: bool,
+    document: &EvaluatedConfiguration,
     log: &Path,
 ) -> Result<()> {
     fs::write(log, [])?;
     let temporary = tempfile::tempdir()?;
-    for (index, attr) in references(value, system)?.iter().enumerate() {
+    for (index, attr) in document.references()?.iter().enumerate() {
         let action_log = temporary.path().join(format!("ref-{index}.log"));
         let result = nix(
             config,
@@ -262,8 +274,8 @@ fn source_checks(
             .write_all(&fs::read(&action_log)?)?;
         result?;
     }
-    if system {
-        direct_sources(value, worktree)?;
+    if let EvaluatedConfiguration::System(system) = document {
+        direct_sources(&system.dom0, worktree)?;
     }
     Ok(())
 }
@@ -437,34 +449,11 @@ pub(super) fn execute(config: &Config) -> Result<()> {
         let schema_log = logs.join(format!("{component}-json-{revision}.log"));
         let refs_log = logs.join(format!("{component}-source-refs-{revision}.log"));
         if passed {
-            let value = io::read(&output);
-            let schema = value
+            let document = EvaluatedConfiguration::decode(&output, component == "system");
+            let schema = document
                 .as_ref()
-                .map_err(|error| anyhow::anyhow!("{error:#}"))
-                .and_then(|value| {
-                    if component == "topology" {
-                        ensure!(
-                            value["schema"] == "airlock.qubes-topology.v1"
-                                && ["templates", "kernels", "prefs", "domains", "qrexec_policy"]
-                                    .iter()
-                                    .all(|key| value[*key].is_object())
-                                && value["qrexec_policy"]["rules"].is_array(),
-                            "invalid evaluated topology schema"
-                        );
-                    } else {
-                        ensure!(
-                            value["schema"] == "airlock.system.v1"
-                                && value["dom0"].is_object()
-                                && value["plan"].is_object()
-                                && ["live_actions", "reboot_actions", "reboot_reasons"]
-                                    .iter()
-                                    .all(|key| value["plan"][*key].is_array())
-                                && value["plan"]["reboot_required"].is_boolean(),
-                            "invalid evaluated system schema"
-                        );
-                    }
-                    Ok(())
-                });
+                .map(|_| ())
+                .map_err(|error| anyhow::anyhow!("{error:#}"));
             fs::write(
                 &schema_log,
                 match &schema {
@@ -478,9 +467,8 @@ pub(super) fn execute(config: &Config) -> Result<()> {
                 &format!("evaluated airlock.{component} JSON validation failed"),
                 json!({"path":format!("{component}.json"),"log":schema_log}),
             );
-            let refs = value.and_then(|value| {
-                source_checks(config, &worktree, &value, component == "system", &refs_log)
-            });
+            let refs = document
+                .and_then(|document| source_checks(config, &worktree, &document, &refs_log));
             validation.check(
                 refs_name,
                 refs,

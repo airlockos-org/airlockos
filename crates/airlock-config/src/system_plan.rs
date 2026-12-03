@@ -4,13 +4,13 @@ use crate::topology::{
     normalize::{is_set, map_attrs, non_null, require, source},
     schema::Schema,
 };
+use airlock_nix_core::configuration::system::{
+    ActivationAction, SCHEMA, ServiceAction, SwitchAction,
+};
 use rusix::{
     interop::{NixExpression, raw::NixValue},
     nix_record, nix_text,
 };
-
-/// Deployment plan format consumed by the configuration controller.
-const SCHEMA: &str = "airlock.system.v1";
 
 /// Export closed option validation and normalization with the caller's NixOS library.
 pub(crate) fn library() -> NixValue {
@@ -36,9 +36,9 @@ pub(crate) fn library() -> NixValue {
         nix_record! {
             "schema": SCHEMA,
             "mkSystem": normalize,
-            "activationActions": strings(&["none", "run"]),
-            "systemdActions": strings(&["none", "restart", "reload"]),
-            "switchActions": strings(&["switch", "boot", "test", "dry-activate"]),
+            "activationActions": strings(&ActivationAction::ALL.map(ActivationAction::as_str)),
+            "systemdActions": strings(&ServiceAction::ALL.map(ServiceAction::as_str)),
+            "switchActions": strings(&SwitchAction::ALL.map(SwitchAction::as_str)),
         }
     })
 }
@@ -53,8 +53,8 @@ fn declarations(schema: &Schema<'_>) -> NixValue {
             "Executable path within the admitted profile.",
         ),
         "activationAction": schema.option(
-            schema.enumeration(&["none", "run"]),
-            Some("run".into()),
+            schema.enumeration(&ActivationAction::ALL.map(ActivationAction::as_str)),
+            Some(ActivationAction::default().as_str().into()),
             "Whether to execute the profile's activation command.",
         ),
         "message": schema.option(
@@ -65,8 +65,8 @@ fn declarations(schema: &Schema<'_>) -> NixValue {
     }));
     let service = schema.record(nix_record! {
         "action": schema.option(
-            schema.enumeration(&["none", "restart", "reload"]),
-            Some("none".into()),
+            schema.enumeration(&ServiceAction::ALL.map(ServiceAction::as_str)),
+            Some(ServiceAction::None.as_str().into()),
             "Requested live operation on an existing systemd service.",
         ),
         "reason": schema.optional(
@@ -97,8 +97,8 @@ fn declarations(schema: &Schema<'_>) -> NixValue {
             if name == "system" {
                 options = options.merge_attrs(nix_record! {
                     "switchAction": schema.option(
-                        schema.enumeration(&["switch", "boot", "test", "dry-activate"]),
-                        Some("switch".into()),
+                        schema.enumeration(&SwitchAction::ALL.map(SwitchAction::as_str)),
+                        Some(SwitchAction::default().as_str().into()),
                         "NixOS activation mode requested for the host generation.",
                     ),
                 });
@@ -226,7 +226,7 @@ fn normalize(dom0: NixValue) -> NixValue {
                         service
                             .clone()
                             .select("action")
-                            .equals("none")
+                            .equals(ServiceAction::None.as_str())
                             .equals(false),
                         service.merge_attrs(nix_record! {
                             "type": "systemd-service",
@@ -253,10 +253,12 @@ fn normalize(dom0: NixValue) -> NixValue {
         ]);
         let reboot = NixValue::concat_lists(
             std::iter::once(optional(
-                system
-                    .clone()
-                    .select("enable")
-                    .and(system.clone().select("switch_action").equals("boot")),
+                system.clone().select("enable").and(
+                    system
+                        .clone()
+                        .select("switch_action")
+                        .equals(SwitchAction::Boot.as_str()),
+                ),
                 action("dom0-nixos-system", &system).merge_attrs(nix_record! {
                     "switch_action": system.select("switch_action"),
                 }),
@@ -314,7 +316,7 @@ fn component(name: &str, value: NixValue) -> NixValue {
                     enabled.equals(false).or(is_set(&source)),
                     "An enabled host system requires a source or sourceRef.",
                     normalized.merge_attrs(nix_record! {
-                        "switch_action": value.attr_or("switchAction", "switch"),
+                        "switch_action": value.attr_or("switchAction", SwitchAction::default().as_str()),
                     }),
                 );
             }

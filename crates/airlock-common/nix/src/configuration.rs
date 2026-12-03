@@ -12,6 +12,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io::Read, path::Path};
 
+pub mod system;
+
 pub mod vault;
 
 /// Mandatory successful checks, in the order used by the independent completeness specification.
@@ -586,15 +588,13 @@ fn documents(topology: &[u8], system: &[u8]) -> Result<(Value, Value)> {
             .iter()
             .all(|k| topology[*k].is_object())
         || !topology["qrexec_policy"]["rules"].is_array()
-        || system["schema"] != "airlock.system.v1"
-        || !system["dom0"].is_object()
-        || !["live_actions", "reboot_actions", "reboot_reasons"]
-            .iter()
-            .all(|k| system["plan"][*k].is_array())
-        || !system["plan"]["reboot_required"].is_boolean()
     {
-        return Err(invalid("supported evaluated topology and host contract"));
+        return Err(invalid("supported evaluated topology"));
     }
+    system::SystemConfiguration::deserialize(&system).map_err(|source| Error::Json {
+        path: "system.json".into(),
+        source,
+    })?;
     Ok((topology, system))
 }
 

@@ -3,16 +3,20 @@
 use super::io::{self, Operation};
 use crate::process::Files;
 use airlock_nix_core::{
-    configuration::{ResolvedConfiguration, ValidatedConfiguration},
+    configuration::{
+        ResolvedConfiguration, ValidatedConfiguration,
+        system::{Profile, SourceDescriptor, activation_path, direct_path},
+    },
     identity::GitRevision,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 /// Source resolution inputs supplied by the existing validated-candidate pipeline.
@@ -58,48 +62,6 @@ pub(super) fn safe(value: &str) -> String {
             }
         })
         .collect()
-}
-
-/// Resolve the declared executable within its profile without letting absolute or parent paths replace that profile.
-pub(super) fn activation_path(source: &Path, contract: &Value) -> Result<PathBuf> {
-    let command = match contract.get("activation_command") {
-        None | Some(Value::Null) => "bin/airlock-dom0-profile-activate",
-        Some(value) => value
-            .as_str()
-            .context("profile activation command must be a string")?,
-    };
-    ensure!(
-        !command.is_empty()
-            && command.split('/').all(|part| {
-                !part.is_empty()
-                    && part != "."
-                    && part != ".."
-                    && part
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"_.+-".contains(&byte))
-            }),
-        "profile activation command must be a relative executable path within the profile"
-    );
-    Ok(source.join(command))
-}
-
-/// Match candidate-relative source semantics while refusing parent traversal and empty components.
-fn direct(worktree: &Path, source: &str) -> Result<PathBuf> {
-    ensure!(!source.is_empty(), "empty direct system source");
-    let path = Path::new(source);
-    if path.is_absolute() {
-        return Ok(path.into());
-    }
-    ensure!(
-        source != "."
-            && source != "./"
-            && !source.contains("//")
-            && !path
-                .components()
-                .any(|part| matches!(part, Component::ParentDir)),
-        "unsafe relative system source: {source}"
-    );
-    Ok(worktree.join(path))
 }
 
 /// Validate the kind-specific files required by existing setup and activation adapters.
@@ -148,7 +110,8 @@ fn validate(kind: &str, source: &Path, contract: &Value) -> Result<()> {
             );
         }
         "dom0.profile" => {
-            let activation = activation_path(source, contract)?;
+            let declaration = Profile::deserialize(contract)?;
+            let activation = activation_path(source, declaration.activation_command.as_deref())?;
             ensure!(
                 source.is_dir()
                     && activation
@@ -187,11 +150,10 @@ impl Resolver<'_> {
         owner: &str,
         family: &str,
     ) -> Result<()> {
-        let reference = descriptor
-            .get("source_ref")
-            .filter(|value| !value.is_null())
-            .cloned();
-        if reference.is_none() && descriptor["source"].is_null() {
+        let declared = SourceDescriptor::deserialize(&*descriptor)?;
+        let direct = declared.direct()?;
+        let reference = declared.source_ref.as_ref();
+        if reference.is_none() && (direct.is_none() || family == "template") {
             return Ok(());
         }
         let retained_name = if family == "nix-domain" {
@@ -200,17 +162,7 @@ impl Resolver<'_> {
             kind.into()
         };
         let source = if let Some(reference) = reference {
-            let attr = reference["attr"]
-                .as_str()
-                .context("source reference attr")?;
-            let subpath = reference["subpath"].as_str().unwrap_or("");
-            ensure!(
-                !Path::new(subpath).is_absolute()
-                    && !Path::new(subpath)
-                        .components()
-                        .any(|part| matches!(part, Component::ParentDir)),
-                "unsafe source reference subpath"
-            );
+            let (attr, subpath) = reference.selection()?;
             let label = if family == "template" {
                 owner.to_owned()
             } else if family == "nix-domain" {
@@ -298,10 +250,8 @@ impl Resolver<'_> {
             result?;
             source
         } else {
-            let declared = descriptor["source"]
-                .as_str()
-                .context("direct source must be a string")?;
-            let source = direct(self.worktree, declared)?;
+            let declared = direct.context("missing direct source")?;
+            let source = direct_path(self.worktree, declared)?;
             let source_path = physical(&source);
             ensure!(
                 source_path.exists(),
@@ -422,7 +372,7 @@ fn resolve(
         .as_object_mut()
         .context("templates must be an object")?
     {
-        if !template["source_ref"].is_null() {
+        if !template.is_null() {
             resolver.resolve(template, "template", name, "template")?;
         }
     }
