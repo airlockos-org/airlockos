@@ -3,8 +3,8 @@
 
 use super::{GenerationId, StoreMode, StorePath};
 use airlock_nix_core::{
-    artifact::RootDescriptor,
     identity::{GuestName, StoreNamespace},
+    root_artifact::RootDescriptor,
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};

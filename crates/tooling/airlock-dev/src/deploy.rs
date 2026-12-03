@@ -16,7 +16,7 @@ use airlock_nix_core::{
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args as ClapArgs, ValueEnum};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     fs,
     io::{self, Write},
