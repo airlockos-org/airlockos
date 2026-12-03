@@ -7,7 +7,6 @@ use super::{
 use crate::{setup_config::selection, store::ResolvedRoot};
 use airlock_deployment_core::storage as verified;
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// Root observations retained until shared-store reconciliation and boot metadata publication finish.
@@ -153,15 +152,12 @@ pub(super) fn reconcile(
 pub(super) fn private(
     session: &mut Session,
     domain: &str,
-    desired: &Value,
+    desired: Option<u64>,
     authority: Option<&verified::Backend<'_>>,
 ) -> Result<()> {
-    if desired.is_null() {
+    let Some(desired) = desired else {
         return Ok(());
-    }
-    let desired = desired
-        .as_u64()
-        .context("invalid persistent state volume size")?;
+    };
     let mut current_size = None;
     if session.apply {
         let current = session.command("qvm-volume", &["info", &format!("{domain}:private")]);

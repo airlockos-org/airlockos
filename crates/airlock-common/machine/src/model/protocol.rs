@@ -37,6 +37,15 @@ pub enum StoreMode {
     SharedClosure,
 }
 
+impl StoreMode {
+    /// Return the upstream spelling of the shared store protocol.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SharedClosure => "shared-closure",
+        }
+    }
+}
+
 /// Protected link from one admitted release to its human source approval.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

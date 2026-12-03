@@ -2,7 +2,10 @@
 //! The installed setup launcher dispatches global, storage and device adapters to
 //! native Rust; common VM requests retain their existing deployment gates.
 
-use super::*;
+use super::{
+    wire::{BackendMarker, BackendTag},
+    *,
+};
 use crate::{
     model::{Backend, Record, VmReference},
     process::Runner,
@@ -56,26 +59,6 @@ enum DeclaredBackend {
     Nix,
     /// Admitted native executable definition.
     Hermit(Box<Backend>),
-}
-
-#[derive(Deserialize)]
-struct BackendMarker {
-    /// Topology backend discriminator, if specified by this declaration.
-    #[serde(rename = "type")]
-    kind: Option<BackendTag>,
-}
-
-#[derive(Deserialize)]
-enum BackendTag {
-    /// Native Linux configuration.
-    #[serde(rename = "nix-closure")]
-    Nix,
-    /// Native Xen executable.
-    #[serde(rename = "hermit")]
-    Hermit,
-    /// External or legacy Qubes backend.
-    #[serde(other)]
-    Other,
 }
 
 impl<'de> Deserialize<'de> for DeclaredBackend {

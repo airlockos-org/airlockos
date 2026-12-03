@@ -27,10 +27,7 @@ pub(crate) fn expected(
         root: backend.nixos()?.root.source.to_string(),
         source: backend.nixos()?.store.source.to_string(),
         kernel: backend.nixos()?.kernel.name.clone(),
-        mode: serde_json::to_value(backend.nixos()?.store.mode)?
-            .as_str()
-            .context("invalid store mode")?
-            .into(),
+        mode: backend.nixos()?.store.mode.as_str().into(),
         device: backend.nixos()?.store.device.clone(),
         blob_device: backend.nixos()?.store.blob_device.clone(),
         mountpoint: backend.nixos()?.store.mountpoint.clone(),
@@ -63,9 +60,7 @@ pub(crate) fn fields(domain: &GuestName, identity: &StorageIdentity) -> Selectio
         root: identity.root_source.clone(),
         source: identity.source.clone(),
         kernel: identity.kernel_name.clone(),
-        mode: match identity.mode {
-            crate::model::StoreMode::SharedClosure => "shared-closure".into(),
-        },
+        mode: identity.mode.as_str().into(),
         device: identity.device.clone(),
         blob_device: identity.blob_device.clone(),
         mountpoint: identity.mountpoint.clone(),

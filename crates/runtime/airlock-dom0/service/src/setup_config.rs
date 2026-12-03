@@ -15,6 +15,8 @@ pub(crate) mod selection;
 
 mod status;
 
+mod wire;
+
 pub(crate) mod xml;
 
 pub(crate) mod reconcile;

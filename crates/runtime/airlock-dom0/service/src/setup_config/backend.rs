@@ -11,10 +11,14 @@ mod root;
 mod store;
 
 use super::runtime::{Session, path};
+use super::wire::{BackendMarker, BackendTag};
 use airlock_deployment_core::storage as verified;
+use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
-use configuration::NativeConfig;
+use configuration::{BackendTopology, NativeConfig, NativeDeclaration};
+use serde::Deserialize;
 use serde_json::Value;
+
 use std::path::{Path, PathBuf};
 
 pub(super) use kernel::install as kernel;
@@ -44,24 +48,6 @@ fn physical(source: &str) -> PathBuf {
         return root.join(source.trim_start_matches('/'));
     }
     source.into()
-}
-
-/// Return a backend string default without accepting malformed object/array values.
-fn field<'a>(value: &'a Value, key: &str, default: &'a str) -> Result<&'a str> {
-    match value.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(value) => value
-            .as_str()
-            .with_context(|| format!("backend {key} must be a string")),
-    }
-}
-
-/// Read a declared source and reject an empty identity before any volume mutation.
-fn source<'a>(backend: &'a Value, component: &str) -> Result<&'a str> {
-    backend[component]["source"]
-        .as_str()
-        .filter(|source| !source.is_empty())
-        .with_context(|| format!("Nix-native domain {component} source is missing"))
 }
 
 /// Read one observed feature only in apply mode, keeping plan mode independent of mutable metadata.
@@ -95,32 +81,38 @@ fn reconcile_with(
     selected: Option<&airlock_deployment_core::boot::SelectedGeneration>,
 ) -> Result<()> {
     let authority = staged_authority.map(|staged| staged.backend());
-    let definition = session.topology["domains"][domain].clone();
-    if definition["backend"]["type"] != "nix-closure" {
-        ensure!(
-            selected.is_none(),
-            "selected boot backend is missing or unsupported"
-        );
+    let name: GuestName = domain.parse()?;
+    let mut topology = BackendTopology::deserialize(&session.topology)?;
+    let definition = topology
+        .domains
+        .remove(&name)
+        .with_context(|| format!("requested VM is not declared: {domain}"))?;
+    let Some(backend) = definition.backend else {
+        ensure!(selected.is_none(), "selected boot backend is missing");
+        return Ok(());
+    };
+    if !matches!(
+        BackendMarker::deserialize(&backend)?.kind,
+        Some(BackendTag::Nix)
+    ) {
+        ensure!(selected.is_none(), "unsupported selected boot backend");
         return Ok(());
     }
     ensure!(
-        field(&definition, "class", "StandaloneVM")? == "StandaloneVM",
+        definition.class_name.as_deref().unwrap_or("StandaloneVM") == "StandaloneVM",
         "nix-closure backend requires StandaloneVM class for {domain}"
     );
-    let backend = &definition["backend"];
+    let declared: NativeDeclaration = serde_json::from_value(backend)?;
+    let default_kernel = format!("airlock-{domain}");
+    let config = NativeConfig::decode(domain, &declared, &default_kernel)?;
     let checked = selected
-        .map(|selected| -> Result<_> {
-            let backend: crate::model::Backend = serde_json::from_value(backend.clone())?;
-            let generation = selected.selection().generation.to_string().parse()?;
-            let wanted = crate::store::handoff::expected(&domain.parse()?, &backend, generation)?;
+        .map(|selected| {
             selected
-                .setup(&wanted)
+                .setup(&config.selection(selected.selection().generation))
                 .context("backend differs from checked boot selection")
         })
         .transpose()?;
-    let default_kernel = format!("airlock-{domain}");
-    let config = configuration::decode(domain, &definition, checked.as_ref(), &default_kernel)?;
-    let generation = configuration::generation(session, domain, staged_authority, selected)?;
+    let generation = configuration::generation(session, &name, staged_authority, selected)?;
 
     if !config.kernel_source.is_empty() {
         if let Some(authority) = authority {
@@ -141,7 +133,7 @@ fn reconcile_with(
             .context("missing native backend")?;
         if let Some(expected) = native.generation {
             ensure!(
-                generation.as_ref().and_then(|g| g.parse::<u64>().ok()) == Some(expected),
+                generation.is_some_and(|generation| generation.get() == expected),
                 "staged generation differs from original release"
             );
         }
@@ -190,19 +182,15 @@ fn reconcile_with(
         store: store_request.as_ref(),
         selected,
     };
-    let root_state = root::reconcile(session, &config, generation.as_deref(), &requests)?;
-    root::private(
-        session,
-        domain,
-        &backend["state"]["persistent_size"],
-        authority,
-    )?;
+    let generation_text = generation.map(|generation| generation.to_string());
+    let root_state = root::reconcile(session, &config, generation_text.as_deref(), &requests)?;
+    root::private(session, domain, config.private_size, authority)?;
     let store_state = store::reconcile(session, &config, &artifact, &requests)?;
 
     boot::publish(
         session,
         &config,
-        &definition,
+        definition.prefs.as_ref(),
         exists,
         &root_state,
         &store_state,
@@ -219,91 +207,54 @@ pub(crate) fn definitions(
         crate::model::GenerationId,
     >,
 ) -> Result<Vec<verified::Definition>> {
-    topology["domains"]
-        .as_object()
-        .context("missing topology domains")?
-        .iter()
-        .map(|(name, d)| {
-            let native = if d["backend"]["type"] == "nix-closure" {
-                let b = &d["backend"];
-                ensure!(
-                    field(d, "class", "StandaloneVM")? == "StandaloneVM",
-                    "native backend requires StandaloneVM"
-                );
-                let system = source(b, "system")?;
-                let root = source(b, "root")?;
-                let store = source(b, "store")?;
-                ensure!(
-                    field(&b["store"], "mode", "shared-closure")? == "shared-closure"
-                        && field(&b["store"], "view_backend", "erofs-objectmap")?
-                            == "erofs-objectmap"
-                        && field(&b["store"], "mountpoint", "/nix/store")? == "/nix/store"
-                        && field(&b["store"], "device", "/dev/xvde")? == "/dev/xvde"
-                        && field(&b["store"], "blob_device", "/dev/xvdf")? == "/dev/xvdf",
-                    "unsupported native store layout"
-                );
-                let declared = field(&b["kernel"], "name", "")?;
-                let kernel = if declared.is_empty() || declared == "null" {
-                    format!("airlock-{name}")
-                } else {
-                    declared.into()
-                };
-                ensure!(
-                    !kernel.is_empty() && kernel != "." && kernel != ".." && !kernel.contains('/'),
-                    "invalid native kernel name"
-                );
-                let private_size = match &b["state"]["persistent_size"] {
-                    Value::Null => None,
-                    value => Some(value.as_u64().context("invalid private capacity")?),
-                };
-                let generation = generations
-                    .get(&name.parse()?)
-                    .map(|g| g.to_string().parse())
-                    .transpose()?;
-                let mut kernelopts = field(&d["prefs"], "kernelopts", "")?.to_owned();
-                if kernelopts.is_empty() || kernelopts == "null" {
-                    kernelopts = "console=hvc0 init=/sbin/init".into();
+    BackendTopology::deserialize(topology)?
+        .domains
+        .into_iter()
+        .map(|(name, definition)| {
+            let domain = name.to_string();
+            let mut native = None;
+            let mut executable = None;
+            if let Some(backend) = definition.backend {
+                match BackendMarker::deserialize(&backend)?.kind {
+                    Some(BackendTag::Nix) => {
+                        ensure!(
+                            definition.class_name.as_deref().unwrap_or("StandaloneVM")
+                                == "StandaloneVM",
+                            "native backend requires StandaloneVM"
+                        );
+                        let declaration: NativeDeclaration = serde_json::from_value(backend)?;
+                        let default_kernel = format!("airlock-{name}");
+                        let config = NativeConfig::decode(&domain, &declaration, &default_kernel)?;
+                        native = Some(verified::Native {
+                            system: config.system.into(),
+                            root: config.root.into(),
+                            source: config.store.into(),
+                            artifact: physical(config.store)
+                                .to_str()
+                                .context("invalid artifact path")?
+                                .into(),
+                            kernel: config.kernel.into(),
+                            kernel_source: config.kernel_source.into(),
+                            kernelopts: config.kernel_options(definition.prefs.as_ref())?,
+                            private_size: config.private_size,
+                            generation: generations.get(&name).map(|generation| generation.get()),
+                        });
+                    }
+                    Some(BackendTag::Hermit) => {
+                        let backend: crate::model::Backend = serde_json::from_value(backend)?;
+                        executable = Some(verified::Executable {
+                            system: backend.system.source.to_string(),
+                            descriptor: serde_json::to_string(
+                                backend.hermit().context("missing Hermit descriptor")?,
+                            )?,
+                        });
+                    }
+                    _ => (),
                 }
-                for (key, value) in [
-                    ("init", "/sbin/init"),
-                    ("airlock.system", system),
-                    ("airlock.storedev", "/dev/xvde"),
-                    ("airlock.storefmt", "erofs"),
-                    ("airlock.storeblobdev", "/dev/xvdf"),
-                ] {
-                    boot::option(&mut kernelopts, key, value)?;
-                }
-                Some(verified::Native {
-                    system: system.into(),
-                    root: root.into(),
-                    source: store.into(),
-                    artifact: physical(store)
-                        .to_str()
-                        .context("invalid artifact path")?
-                        .into(),
-                    kernel,
-                    kernel_source: field(&b["kernel"], "source", "")?.into(),
-                    kernelopts,
-                    private_size,
-                    generation,
-                })
-            } else {
-                None
-            };
-            let executable = if d["backend"]["type"] == "hermit" {
-                let backend: crate::model::Backend = serde_json::from_value(d["backend"].clone())?;
-                Some(verified::Executable {
-                    system: backend.system.source.to_string(),
-                    descriptor: serde_json::to_string(
-                        backend.hermit().context("missing Hermit descriptor")?,
-                    )?,
-                })
-            } else {
-                None
-            };
+            }
             Ok(verified::Definition {
                 executable,
-                name: name.clone(),
+                name: domain,
                 native,
                 service: service.into(),
             })

@@ -1,15 +1,16 @@
 //! Publish boot metadata only after root and store reconciliation permit the same identity.
 
-use super::{NativeConfig, Requests, Session, feature, field, power, root, store};
+use super::{
+    NativeConfig, Requests, Session, configuration::KernelPrefs, feature, power, root, store,
+};
 use airlock_deployment_core::storage as verified;
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
 
 /// Preserve deferred boot identities and derive every deployment setting from its checked request.
 pub(super) fn publish(
     session: &mut Session,
     config: &NativeConfig<'_>,
-    definition: &Value,
+    prefs: Option<&KernelPrefs>,
     exists: bool,
     root_state: &root::RootState,
     store_state: &store::StoreState,
@@ -60,19 +61,7 @@ pub(super) fn publish(
                 requests.setup,
                 ("qvm-prefs", domain, "kernel", kernel_name),
             )?;
-            let mut options = field(&definition["prefs"], "kernelopts", "")?.to_owned();
-            if options.is_empty() || options == "null" {
-                options = "console=hvc0 init=/sbin/init".into();
-            }
-            for (key, value) in [
-                ("init", "/sbin/init"),
-                ("airlock.system", system),
-                ("airlock.storedev", device),
-                ("airlock.storefmt", "erofs"),
-                ("airlock.storeblobdev", blob_device),
-            ] {
-                option(&mut options, key, value)?;
-            }
+            let options = config.kernel_options(prefs)?;
             setting(
                 session,
                 authority,
