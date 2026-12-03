@@ -136,10 +136,9 @@ fn invoke(
                 call(py, || {
                     firmware::verify_firmware(&current, settings.slot(), &report, &native)
                 })?;
-                vm.getattr("log")?.call_method1(
-                    "info",
-                    ("airlock-amd-vbios prepared %s", serialized.to_string()),
-                )?;
+                let diagnostic = call(py, || Ok(serde_json::to_string(report.as_ref())?))?;
+                vm.getattr("log")?
+                    .call_method1("info", ("airlock-amd-vbios prepared %s", diagnostic))?;
                 Ok(())
             };
             if let Err(error) = prepare() {
