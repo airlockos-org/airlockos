@@ -1,8 +1,10 @@
 //! Combine setup adapter receipts without treating logs as execution authority.
 
+mod boot;
+pub(crate) mod tasks;
 mod wire;
 
-pub(crate) mod tasks;
+pub(crate) use boot::BootReport;
 
 pub(crate) use wire::{Counts, Mode, Phase, Schema, Scope, SetupReport};
 
@@ -37,9 +39,9 @@ pub(crate) struct CompletedSetup {
 /// The legacy branch is never selected by malformed native report contents.
 enum Completion {
     /// Verus-checked outcome from a native typed report.
-    Native(verified::CompletedSetup),
+    Native(verified::CompletedSetup, Box<SetupReport>),
     /// Old admitted helper, checked under its separate compatibility contract.
-    Legacy,
+    Legacy(boot::LegacyReport),
 }
 
 impl ExpectedSetup {
@@ -115,7 +117,7 @@ impl ExpectedSetup {
             phase = report.phase, unsupported = report.counts.unsupported_domains_count,
             deferred = report.restart_actions.iter().map(|a| (&a["type"], &a["field"])).collect::<Vec<_>>()))?;
         Ok(CompletedSetup {
-            outcome: Completion::Native(evidence),
+            outcome: Completion::Native(evidence, Box::new(report)),
         })
     }
 }
@@ -124,7 +126,7 @@ impl CompletedSetup {
     /// Prevent downstream progress from substituting another attempt or effective configuration.
     pub(crate) fn require(&self, expected: &ExpectedSetup) -> Result<()> {
         match &self.outcome {
-            Completion::Native(evidence) => ensure!(
+            Completion::Native(evidence, _) => ensure!(
                 evidence.matches(
                     expected.run.as_str(),
                     expected.topology.as_str(),
@@ -132,47 +134,32 @@ impl CompletedSetup {
                 ),
                 "setup completion belongs to another attempt or configuration"
             ),
-            Completion::Legacy => {}
+            Completion::Legacy(_) => {}
         }
         Ok(())
     }
 
+    /// Hand boot reporting the exact report that established completion for this invocation.
+    pub(crate) fn into_boot_report(self, expected: &ExpectedSetup) -> Result<BootReport> {
+        self.require(expected)?;
+        Ok(match self.outcome {
+            Completion::Native(_, report) => {
+                ensure!(
+                    !report.diagnostics.contains_key("boot_outcome"),
+                    "reserved boot outcome in helper report"
+                );
+                BootReport::Applied(report)
+            }
+            Completion::Legacy(report) => BootReport::Legacy(report),
+        })
+    }
+
     /// Validate old admitted helpers without fabricating native run or configuration evidence.
     pub(crate) fn legacy(path: &Path) -> Result<Self> {
-        #[derive(serde::Deserialize)]
-        struct Legacy {
-            // Closed legacy result envelope.
-            schema: wire::Schema,
-            // Explicit success is required even if the process exited successfully.
-            status: CheckStatus,
-            // Missing or malformed unsupported counts are never zero.
-            unsupported_domains_count: u64,
-            // Legacy helpers used a boolean or an array of pending work.
-            restart_required: LegacyPending,
-        }
-
-        #[derive(serde::Deserialize)]
-        #[serde(untagged)]
-        enum LegacyPending {
-            // Old boolean completion flag.
-            Flag(bool),
-            // Old list representation; only an empty list permits completion.
-            Actions(Vec<Value>),
-        }
-
-        let report: Legacy = crate::state::read(path)?;
-        let _schema = report.schema;
-        ensure!(
-            report.status == CheckStatus::Passed
-                && report.unsupported_domains_count == 0
-                && match report.restart_required {
-                    LegacyPending::Flag(flag) => !flag,
-                    LegacyPending::Actions(actions) => actions.is_empty(),
-                },
-            "legacy setup left failed, unsupported or deferred work"
-        );
+        let report: boot::LegacyReport = crate::state::read(path)?;
+        report.check()?;
         Ok(Self {
-            outcome: Completion::Legacy,
+            outcome: Completion::Legacy(report),
         })
     }
 }

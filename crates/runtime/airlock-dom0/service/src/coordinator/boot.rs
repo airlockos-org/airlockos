@@ -291,7 +291,7 @@ fn system() -> Result<PathBuf> {
     configured_path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system")
 }
 
-fn public_save(path: &Path, value: &Value) -> Result<()> {
+fn public_save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     state::save(path, value)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
     fs::File::open(path)?.sync_all()?;
@@ -696,7 +696,7 @@ impl Coordinator {
                 } else {
                     CompletedSetup::legacy(&result_path)?
                 };
-                complete.require(&expected)?;
+                return complete.into_boot_report(&expected)?.helper_result();
             }
             return state::read(&result_path);
         }
@@ -740,8 +740,10 @@ impl Coordinator {
         } else if let Some(reason) = self.boot_cache_mismatch(&selected, &configured)? {
             bail!("GUI configuration changed after startup: {reason}; repair in recovery");
         }
-        let mut result = json!({});
-        if !reused {
+        use crate::setup_config::report::BootReport;
+        let result = if reused {
+            BootReport::Reused
+        } else {
             let path = runtime.join(if gui {
                 "gui-topology.json"
             } else {
@@ -777,10 +779,10 @@ impl Coordinator {
             } else {
                 crate::setup_config::report::CompletedSetup::legacy(&result_path)?
             };
-            complete.require(&expected)?;
-            result = state::read(&result_path)?;
+            let result = complete.into_boot_report(&expected)?;
             self.boot_record(&selected, &names)?;
-        }
+            result
+        };
         if gui {
             public_save(&runtime.join("gui-setup-result.json"), &result)?;
             self.start_foreground_guests(&selected, ReadyPhase::early(&plan), assistant.as_ref())?;
@@ -803,31 +805,8 @@ impl Coordinator {
         let report = json!({"schema":"airlock.boot-configuration-result.v1","status":"passed","scope":if gui { "gui" } else { "background" },"reused":reused,"domains":names,"elapsed_seconds":started.elapsed().as_secs_f64()});
         public_save(&log.join("boot-configuration.json"), &report)?;
         if background {
-            let gui_result: Value = state::read(&runtime.join("gui-setup-result.json"))?;
-            let mut combined = json!({"schema":"airlock.setup-config.v1","status":"passed","mode":"apply","scope":"all","reason":"GUI and background configuration are ready","boot_configuration":report,"unsupported_domains_count":0,"restart_required":false});
-            for key in [
-                "templates_changed",
-                "kernels_changed",
-                "domains_changed",
-                "prefs_changed",
-                "features_changed",
-                "services_changed",
-                "devices_changed",
-                "qrexec_policy_changed",
-                "root_images_changed",
-                "store_volumes_changed",
-                "state_volumes_changed",
-                "store_views_changed",
-                "qubesd_restarts",
-            ] {
-                combined[key] = json!(
-                    gui_result[key]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .checked_add(result[key].as_u64().unwrap_or(0))
-                        .context("setup count overflow")?
-                );
-            }
+            let gui_result = BootReport::read(&runtime.join("gui-setup-result.json"))?;
+            let combined = gui_result.combined(&result, &report)?;
             public_save(&system()?.join("current-setup.json"), &combined)?;
         }
         Ok(report)
