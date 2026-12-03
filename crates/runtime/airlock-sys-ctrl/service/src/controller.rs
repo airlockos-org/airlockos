@@ -169,14 +169,6 @@ fn ensure_idle() -> Result<()> {
         }
     }
 
-    for (id, phase) in records::legacy()? {
-        if phase.is_active() {
-            require(
-                !worker_alive(&id)?,
-                &format!("legacy controller request {id} is still active"),
-            )?;
-        }
-    }
     Ok(())
 }
 
@@ -915,11 +907,6 @@ struct JobObservation {
 }
 
 fn status(id: &JobId, refresh: bool) -> Result<Value> {
-    let path = records::record_path(&records::job_key(id))?;
-    if !path.try_exists()? {
-        return records::legacy_job(id);
-    }
-
     let job = records::job(id)?;
     let mut observation = JobObservation::default();
     let store = StateStore::open(&records::root()?)?;

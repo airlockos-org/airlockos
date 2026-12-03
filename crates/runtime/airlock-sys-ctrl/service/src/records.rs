@@ -1,15 +1,12 @@
-//! The Rust worker owns a separate versioned namespace. Legacy records stay
-//! intact and are checked for active work before admitting a new submission.
+//! Persist and load records owned by the controller worker.
 use super::{Result, now};
 use airlock_nix_core::{
     identity::JobId,
-    job::{JobSnapshot, JobStatus},
+    job::JobSnapshot,
     state::{OperationKind, OperationOwner, RecordPermissions, ResourceKey, StateStore},
 };
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    collections::BTreeMap,
     fs,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
@@ -101,69 +98,6 @@ pub(super) fn names(prefix: &str) -> Result<Vec<String>> {
 
     names.sort();
     Ok(names)
-}
-
-#[derive(Deserialize, Serialize)]
-struct LegacyJob {
-    /// Phase reported by the old worker, checked before allowing new work.
-    status: JobStatus,
-    /// Older writers could omit this ID. A present ID must match the record's directory.
-    #[serde(
-        default,
-        deserialize_with = "legacy_request_id",
-        skip_serializing_if = "Option::is_none"
-    )]
-    request_id: Option<JobId>,
-    /// Additional Python worker evidence retained for the status viewer.
-    #[serde(flatten)]
-    details: BTreeMap<String, Value>,
-}
-
-fn legacy_request_id<'de, D: Deserializer<'de>>(
-    decoder: D,
-) -> std::result::Result<Option<JobId>, D::Error> {
-    JobId::deserialize(decoder).map(Some)
-}
-
-pub(super) fn legacy() -> Result<Vec<(JobId, JobStatus)>> {
-    let path = home()?.join(".local/share/airlock/controller/jobs");
-    let mut result = Vec::new();
-    if !path.exists() {
-        return Ok(result);
-    }
-
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let id: JobId = entry.file_name().to_str().unwrap_or("").parse()?;
-        let job = read_legacy(&id, &entry.path().join("status.json"))?;
-        result.push((id, job.status));
-    }
-
-    Ok(result)
-}
-
-pub(super) fn legacy_job(id: &JobId) -> Result<Value> {
-    let mut job = read_legacy(
-        id,
-        &home()?
-            .join(".local/share/airlock/controller/jobs")
-            .join(id.as_str())
-            .join("status.json"),
-    )?;
-    job.details
-        .insert("record_format".into(), "legacy-python".into());
-    Ok(serde_json::to_value(job)?)
-}
-
-fn read_legacy(id: &JobId, path: &Path) -> Result<LegacyJob> {
-    let job: LegacyJob = airlock_nix_core::state::read_json(path, LIMIT)?;
-    super::require(
-        job.request_id
-            .as_ref()
-            .is_none_or(|recorded| recorded == id),
-        "legacy job identity differs from filename",
-    )?;
-    Ok(job)
 }
 
 pub(super) fn record_path(name: &str) -> Result<PathBuf> {
