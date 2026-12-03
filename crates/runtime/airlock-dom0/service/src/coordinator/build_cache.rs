@@ -7,7 +7,8 @@ use super::*;
 use airlock_deployment_core::publication::{Event, Publication};
 use airlock_nix_core::{
     build_cache::{
-        BuildPublicationReceipt, PublicationSchema, PublishedBuild, Request, SCHEMA, Tools,
+        BuildPreparation, BuildPublicationReceipt, PreparedBuild, PublicationSchema,
+        PublishedBuild, Request, Tools,
     },
     identity::LockHash,
 };
@@ -39,7 +40,7 @@ impl Coordinator {
     }
 
     /// Bind reusable compiled inputs to protected review before any bulk bytes enter the pool.
-    pub fn prepare_build_cache(&self) -> Result<Value> {
+    pub fn prepare_build_cache(&self) -> Result<BuildPreparation> {
         let request: Request = reviews::input(airlock_nix_core::runtime::process::LIMIT as u64)?;
         request.validate()?;
         let _guard = MachineLock::acquire(
@@ -89,7 +90,7 @@ impl Coordinator {
                 release_metadata_root(&fingerprint)?;
                 let mut published = receipt.build_publication.clone();
                 published.reused = Some(true);
-                return Ok(serde_json::to_value(published)?);
+                return Ok(BuildPreparation::Published(published));
             }
         }
         Tools {
@@ -124,10 +125,10 @@ impl Coordinator {
             previous_progress: previous.and_then(|journal| journal.stage.into_progress()),
         };
         state::save(&path, &record)?;
-        Ok(
-            json!({"schema":SCHEMA, "request_hash":record.request_hash, "result":record.request.result,
-            "build":"complete", "admission":"prepared", "publication":"pending", "activated":false}),
-        )
+        Ok(BuildPreparation::Pending(PreparedBuild::new(
+            record.request_hash,
+            record.request.result,
+        )))
     }
 
     /// Receive directly into the shared pool, then reconcile additive successors under fresh approval.

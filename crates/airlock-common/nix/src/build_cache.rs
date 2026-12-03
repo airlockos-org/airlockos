@@ -137,6 +137,69 @@ string_enum! {
     }
 }
 
+string_enum! {
+    enum Prepared ("prepared admission stage") {
+        /// Pool admission may begin under the checked request.
+        Prepared => "prepared",
+    }
+}
+
+string_enum! {
+    enum Pending ("pending publication stage") {
+        /// Views remain unpublished while awaiting admission.
+        Pending => "pending",
+    }
+}
+
+/// Approval of an input transfer that has yet to reach the pool.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PreparedBuild {
+    /// Expected build publication wire version.
+    schema: PublicationSchema,
+    /// Build whose metadata and protected review were checked.
+    request_hash: LockHash,
+    /// Exact completed build output associated with the inventory.
+    result: StorePath,
+    /// The original build finished.
+    build: Complete,
+    /// Dom0 has prepared admission.
+    admission: Prepared,
+    /// The builder successors still need publishing.
+    publication: Pending,
+    /// Prepare does not activate a guest.
+    activated: bool,
+}
+
+impl PreparedBuild {
+    /// Construct a reply after saving the request and its protected review binding.
+    pub fn new(request_hash: LockHash, result: StorePath) -> Self {
+        Self {
+            schema: PublicationSchema::V1,
+            request_hash,
+            result,
+            build: Complete::Complete,
+            admission: Prepared::Prepared,
+            publication: Pending::Pending,
+            activated: false,
+        }
+    }
+
+    /// Bind pending admission to the exact reviewed result and inventory.
+    pub fn matches(&self, request_hash: &LockHash, result: &StorePath) -> bool {
+        &self.request_hash == request_hash && &self.result == result && !self.activated
+    }
+}
+
+/// A preparation call either checked an existing publication or saved a fresh admission intent.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum BuildPreparation {
+    /// Both builder views are already committed.
+    Published(PublishedBuild),
+    /// Transfer is still needed before either view can be reported as published.
+    Pending(PreparedBuild),
+}
+
 /// Published views for both existing build consumers, retained for exact descriptor comparison.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BuilderViews {
@@ -205,6 +268,12 @@ pub struct BuildPublicationReceipt {
     pub admission: AdmissionReceipt,
     /// Completed publication of the admitted inputs.
     pub build_publication: PublishedBuild,
+}
+
+impl std::borrow::Borrow<AdmissionReceipt> for BuildPublicationReceipt {
+    fn borrow(&self) -> &AdmissionReceipt {
+        &self.admission
+    }
 }
 
 /// Installed Nix adapters; callers choose the existing worker overlay or host store.

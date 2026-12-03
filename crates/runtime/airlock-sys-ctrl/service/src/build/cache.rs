@@ -2,7 +2,7 @@
 //! Nix, and dom0 reauthenticates source approval before admitting and publishing them.
 
 use super::*;
-use airlock_nix_core::build_cache::{PublishedBuild, Request, SCHEMA, Tools};
+use airlock_nix_core::build_cache::{BuildPreparation, Request, SCHEMA, Tools};
 
 /// Send reusable inputs of this actual result; failure preserves the completed build for retry.
 pub(super) fn publish(
@@ -38,7 +38,7 @@ pub(super) fn publish(
     request.validate().map_err(|error| {
         Error::Message(format!("build completed; publication refused: {error:#}"))
     })?;
-    records::save(store, &request_name, &serde_json::to_value(&request)?)?;
+    records::save(store, &request_name, &request)?;
     let fingerprint = request
         .fingerprint()
         .map_err(|error| Error::Message(format!("build publication identity: {error:#}")))?;
@@ -51,24 +51,29 @@ pub(super) fn publish(
             &request.metadata,
         )
     })?;
-    if prepared["admission"] == "complete" && prepared["publication"] == "complete" {
-        check_receipt(&prepared, &fingerprint, result)?;
-        let mut receipt = prepared;
-        receipt["objects_total"] = json!(request.paths.len());
-        receipt["objects_transferred"] = json!(0);
-        receipt["payload_bytes_transferred"] = json!(0);
-        receipt["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
-        grant.check(lock)?;
-        records::save(store, &name(grant, "build-publication"), &receipt)?;
-        return Ok(receipt);
+    match BuildPreparation::deserialize(&prepared)? {
+        BuildPreparation::Published(published) => {
+            require(
+                published.matches(&fingerprint, result),
+                "build completed; invalid build publication receipt",
+            )?;
+            let mut receipt = prepared;
+            receipt["objects_total"] = json!(request.paths.len());
+            receipt["objects_transferred"] = json!(0);
+            receipt["payload_bytes_transferred"] = json!(0);
+            receipt["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
+            grant.check(lock)?;
+            records::save(store, &name(grant, "build-publication"), &receipt)?;
+            return Ok(receipt);
+        }
+        BuildPreparation::Pending(admission) => {
+            require(
+                admission.matches(&fingerprint, result),
+                "build completed; invalid protected build preparation",
+            )?;
+        }
     }
-    require(
-        prepared["schema"] == SCHEMA
-            && prepared["request_hash"] == json!(fingerprint)
-            && prepared["admission"] == "prepared"
-            && prepared["activated"] == false,
-        "build completed; invalid protected build preparation",
-    )?;
+
     grant.check(lock)?;
     let registration = match registration {
         Some(registration) => registration,
@@ -111,7 +116,7 @@ pub(super) fn publish(
                 ))
             })
     });
-    let admission = match transferred {
+    let completed = match transferred {
         Ok(receipt) => receipt,
         Err(error) => {
             records::save(
@@ -123,12 +128,12 @@ pub(super) fn publish(
             return Err(error);
         }
     };
-    let mut receipt = admission
-        .diagnostics
-        .get("build_publication")
-        .cloned()
-        .ok_or_else(|| Error::Message("build completed; publication receipt missing".into()))?;
-    check_receipt(&receipt, &fingerprint, result)?;
+    require(
+        completed.build_publication.matches(&fingerprint, result),
+        "build completed; invalid build publication receipt",
+    )?;
+    let mut receipt = serde_json::to_value(completed.build_publication)?;
+    let admission = completed.admission;
     grant.check(lock)?;
     receipt["objects_total"] = admission
         .diagnostics
@@ -149,15 +154,6 @@ pub(super) fn publish(
     receipt["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
     records::save(store, &name(grant, "build-publication"), &receipt)?;
     Ok(receipt)
-}
-
-/// Require a protected completion reply bound to this exact build inventory.
-fn check_receipt(receipt: &Value, fingerprint: &LockHash, result: &StorePath) -> Result<()> {
-    let completed = PublishedBuild::deserialize(receipt)?;
-    require(
-        completed.matches(fingerprint, result),
-        "build completed; invalid build publication receipt",
-    )
 }
 
 /// Freeze the actual Nix result's reusable inputs once, after source approval.

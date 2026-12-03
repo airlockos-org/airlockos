@@ -475,23 +475,29 @@ impl Source {
         output: &mut dyn Write,
         reuse_generation: bool,
     ) -> Result<AdmissionReceipt> {
-        self.transfer_registered(input, output, reuse_generation, None, None)
+        self.transfer_registered(input, output, Transfer::Guest { reuse_generation })
     }
 
     /// Reuse missing-object negotiation while carrying exact Nix registration for a build publication.
-    fn transfer_registered(
+    fn transfer_registered<T>(
         &self,
         input: &mut dyn BufRead,
         output: &mut dyn Write,
-        reuse_generation: bool,
-        registration: Option<&str>,
-        build_paths: Option<&BTreeMap<crate::store_path::StorePath, u64>>,
-    ) -> Result<AdmissionReceipt> {
+        transfer: Transfer<'_>,
+    ) -> Result<T>
+    where
+        T: serde::de::DeserializeOwned + std::borrow::Borrow<AdmissionReceipt>,
+    {
         component(&self.domain)?;
         validate_store_path(&self.system)?;
         validate_provenance(&self.source_revision, &self.lock_hash)?;
 
-        if reuse_generation {
+        if matches!(
+            transfer,
+            Transfer::Guest {
+                reuse_generation: true
+            }
+        ) {
             write_message(
                 output,
                 &json!({
@@ -507,15 +513,22 @@ impl Source {
             )?;
             let probe = receiver_message(input)?;
             if probe["schema"] != PROBE_SCHEMA {
-                let receipt = self.validate_receipt(probe)?;
+                let receipt: T = self.validate_receipt(probe)?;
                 ensure!(
-                    receipt.generation_reused == Some(true),
+                    receipt.borrow().generation_reused == Some(true),
                     "invalid generation reuse response"
                 );
                 return Ok(receipt);
             }
             ensure!(probe["reuse"] == false, "invalid generation reuse response");
         }
+        let (registration, build_paths) = match transfer {
+            Transfer::Guest { .. } => (None, None),
+            Transfer::Build {
+                request,
+                registration,
+            } => (Some(registration), Some(&request.paths)),
+        };
         let mut inventory =
             progress::phase("inventory", || self.inventory_paths(true, build_paths))?;
         if let Some(registration) = registration {
@@ -525,21 +538,24 @@ impl Source {
         let request = progress::phase("negotiating_objects", || receiver_message(input))?;
         let manifest = self.payload(output, inventory, Some(&request))?;
         output.flush()?;
-        let receipt = progress::phase("awaiting_dom0_admission", || {
+        let receipt: T = progress::phase("awaiting_dom0_admission", || {
             self.validate_receipt(receiver_message(input)?)
         })?;
         let root: Option<RootDescriptor> =
             serde_json::from_value(manifest["root_artifact"].clone())?;
         ensure!(
-            root == receipt.root_artifact,
+            root == receipt.borrow().root_artifact,
             "admission root identity differs from transferred artifact"
         );
         Ok(receipt)
     }
 
-    fn validate_receipt(&self, value: Value) -> Result<AdmissionReceipt> {
-        let receipt: AdmissionReceipt =
-            serde_json::from_value(value).context("invalid pool admission receipt")?;
+    fn validate_receipt<T>(&self, value: Value) -> Result<T>
+    where
+        T: serde::de::DeserializeOwned + std::borrow::Borrow<AdmissionReceipt>,
+    {
+        let reply: T = serde_json::from_value(value).context("invalid pool admission receipt")?;
+        let receipt = reply.borrow();
         let expected = SourceIdentity {
             revision: self.source_revision.parse()?,
             lock_hash: self.lock_hash.parse()?,
@@ -553,7 +569,7 @@ impl Source {
                 && receipt.kernel_name == self.kernel_name,
             "invalid pool admission receipt"
         );
-        Ok(receipt)
+        Ok(reply)
     }
 
     /// Send through policy-controlled qrexec and require both a valid receipt and successful exit.
@@ -569,7 +585,7 @@ impl Source {
         } else {
             format!("airlock.Pool.AdmitIncremental+{}", self.domain)
         };
-        self.send_channel(qrexec, &service, reuse_generation, None, None)
+        self.send_channel(qrexec, &service, Transfer::Guest { reuse_generation })
     }
 
     /// Publish through the controller-only build channel using a protected preparation token.
@@ -579,7 +595,7 @@ impl Source {
         qrexec: &str,
         request: &crate::build_cache::Request,
         registration: &str,
-    ) -> Result<AdmissionReceipt> {
+    ) -> Result<crate::build_cache::BuildPublicationReceipt> {
         request.validate()?;
         request.check_registration(registration)?;
         ensure!(
@@ -595,24 +611,21 @@ impl Source {
         self.send_channel(
             qrexec,
             &service,
-            false,
-            Some(registration),
-            Some(&request.paths),
+            Transfer::Build {
+                request,
+                registration,
+            },
         )
     }
 
     /// Own the same qrexec child and validated admission receipt for both existing artifact uses.
-    fn send_channel(
-        &self,
-        qrexec: &str,
-        service: &str,
-        reuse_generation: bool,
-        registration: Option<&str>,
-        build_paths: Option<&BTreeMap<crate::store_path::StorePath, u64>>,
-    ) -> Result<AdmissionReceipt> {
+    fn send_channel<T>(&self, qrexec: &str, service: &str, transfer: Transfer<'_>) -> Result<T>
+    where
+        T: serde::de::DeserializeOwned + std::borrow::Borrow<AdmissionReceipt>,
+    {
         // Coreutils owns the finite channel deadline, including a receiver which
         // stops reading payload bytes. Killing qrexec closes both guarded pipes.
-        let mut command = if build_paths.is_some() {
+        let mut command = if matches!(transfer, Transfer::Build { .. }) {
             let mut command = Command::new("timeout");
             command.args(["--signal=TERM", "--kill-after=5s", "1800", qrexec]);
             command
@@ -627,16 +640,26 @@ impl Source {
         let mut child = OwnedChild(child);
         let mut input = BufReader::new(child.0.stdout.take().context("qrexec stdout unavailable")?);
         let mut output = child.0.stdin.take().context("qrexec stdin unavailable")?;
-        let result = self.transfer_registered(
-            &mut input,
-            &mut output,
-            reuse_generation,
-            registration,
-            build_paths,
-        );
+        let result = self.transfer_registered(&mut input, &mut output, transfer);
         drop(output);
         let receipt = result?;
         ensure!(child.0.wait()?.success(), "pool admission receiver failed");
         Ok(receipt)
     }
+}
+
+/// A guest can reuse its selected generation. Build admission sends the bound recipe registration.
+enum Transfer<'a> {
+    /// Ordinary admitted guest artifact.
+    Guest {
+        /// Ask dom0 whether the exact admitted generation can be reused.
+        reuse_generation: bool,
+    },
+    /// Build input publication on the controller-only channel.
+    Build {
+        /// Review-bound object inventory whose metadata dom0 already imported.
+        request: &'a crate::build_cache::Request,
+        /// Nix registration bytes checked against the protected request.
+        registration: &'a str,
+    },
 }
