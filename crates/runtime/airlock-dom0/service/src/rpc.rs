@@ -391,12 +391,12 @@ impl Receiver {
             };
             ensure!(covers_guest, "source approval targets a different guest");
         }
-        let receipt = serde_json::to_value(receipt)?;
-        let result = self.engine(&self.engine, &["guest-plan", "-"], Some(&receipt))?;
-        let candidate: ReleasePath = serde_json::from_value(result["candidate"].clone())?;
+        let planned: PlannedDeployment =
+            self.engine_json(&self.engine, &["guest-plan", "-"], Some(&receipt))?;
+        let candidate =
+            ReleasePath::from_path(planned.candidate().context("guest plan has no candidate")?)?;
         self.candidate_path(&candidate)?;
 
-        let planned: PlannedDeployment = serde_json::from_value(result)?;
         self.bind(approval, &candidate)?;
         if action == GuestAction::Apply {
             let unit = self.detach(&self.engine, &["apply", candidate.as_str()])?;
