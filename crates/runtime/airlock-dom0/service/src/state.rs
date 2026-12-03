@@ -5,7 +5,6 @@ use airlock_nix_core::state::read_json;
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Permissions},
     io::Write,
@@ -428,54 +427,9 @@ pub fn profile() -> Result<MachineProfile> {
     p.trim().parse()
 }
 
-// Match Python json.dumps(sort_keys=True), including separators and ASCII escapes.
-// Existing protected review fingerprints and generation history use that encoding.
-fn python_json(value: &Value) -> Result<String> {
-    fn string(s: &str) -> Result<String> {
-        let encoded = serde_json::to_string(s)?;
-        let mut out = String::new();
-        for c in encoded.chars() {
-            if c.is_ascii() {
-                out.push(c)
-            } else {
-                let mut units = [0u16; 2];
-                for u in c.encode_utf16(&mut units) {
-                    out.push_str(&format!("\\u{u:04x}"));
-                }
-            }
-        }
-        Ok(out)
-    }
-    Ok(match value {
-        Value::String(s) => string(s)?,
-        Value::Array(a) => format!(
-            "[{}]",
-            a.iter()
-                .map(python_json)
-                .collect::<Result<Vec<_>>>()?
-                .join(", ")
-        ),
-        Value::Object(o) => {
-            let sorted: std::collections::BTreeMap<_, _> = o.iter().collect();
-            format!(
-                "{{{}}}",
-                sorted
-                    .into_iter()
-                    .map(|(k, v)| Ok(format!("{}: {}", string(k)?, python_json(v)?)))
-                    .collect::<Result<Vec<_>>>()?
-                    .join(", ")
-            )
-        }
-        _ => serde_json::to_string(value)?,
-    })
-}
-
 /// Hash canonical JSON using the Python-compatible encoding shared with existing records.
 pub fn digest(value: &Value) -> Result<String> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(python_json(value)?.as_bytes())
-    ))
+    Ok(airlock_nix_core::configuration::record_digest(value)?.to_string())
 }
 
 /// Hash the host system, setup program and topology to identify a retention-equivalent release.

@@ -153,6 +153,7 @@ dependencies = [
  "airlock-config",
  "airlock-dev-paths",
  "airlock-image",
+ "airlock-machine-core",
  "airlock-nix-core",
  "airlock-tests",
  "anyhow",

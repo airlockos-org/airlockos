@@ -2,6 +2,7 @@
 //! Formatting preserves loader directives while replacing only Airlock's presentation fields.
 
 use super::fs::*;
+use airlock_machine_core::development::BootSource;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -48,7 +49,7 @@ pub(super) fn generation(text: &str, upstream: bool) -> Result<u64> {
     Ok(number)
 }
 
-pub(super) fn source(system: &Path) -> Result<Option<Value>> {
+pub(super) fn source(system: &Path) -> Result<Option<BootSource>> {
     let path = system.join("etc/airlock/boot-source.json");
     if path.try_exists()? {
         Ok(Some(read(&path)?))
@@ -62,28 +63,36 @@ pub(super) fn format(
     number: u64,
     role: &str,
     system: &str,
-    source: Option<&Value>,
+    source: Option<&BootSource>,
 ) -> Result<String> {
     ensure!(
         ["normal", "recovery"].contains(&role) && number > 0,
         "invalid boot identity"
     );
     let identity = identity(text);
-    let saved=identity.get("airlock-revision").map(|revision|->Result<Value>{Ok(json!({"revision":revision,"timestamp":identity.get("airlock-timestamp").context("missing boot timestamp")?.parse::<u64>()?}))}).transpose()?;
+    let saved = identity
+        .get("airlock-revision")
+        .map(|revision| -> Result<BootSource> {
+            Ok(BootSource {
+                revision: revision.parse()?,
+                timestamp: Some(
+                    identity
+                        .get("airlock-timestamp")
+                        .context("missing boot timestamp")?
+                        .parse()?,
+                ),
+                details: BTreeMap::new(),
+            })
+        })
+        .transpose()?;
     let source = source
         .or(saved.as_ref())
         .context("boot entry requires committed source provenance")?;
-    // Source revisions in boot metadata are fixed SHA-1 Git identities.
-    let revision_text = super::fs::text(source, "revision")?;
-    ensure!(
-        revision_text.len() == 40
-            && revision_text
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "invalid boot revision"
-    );
-    let timestamp = super::fs::number(source, "timestamp")?;
-    ensure!(timestamp > 0, "invalid boot timestamp");
+    let revision_text = source.revision.as_str();
+    let timestamp = source
+        .timestamp
+        .filter(|time| *time > 0)
+        .context("invalid boot timestamp")?;
     let date = command(
         "date",
         &["-u", "-d", &format!("@{timestamp}"), "+%Y-%m-%d_%H:%M"],

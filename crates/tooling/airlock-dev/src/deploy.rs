@@ -9,14 +9,18 @@ use crate::{
     support::{self, git, quote},
     transport::{self, Session},
 };
+use airlock_machine_core::development::{DevelopmentSnapshot, ReleaseLaunch, RepairSnapshot};
 use airlock_nix_core::{
     identity::{GitRevision, GuestName},
+    runtime::protocol::deployment::PlannedDeployment,
     store_path::StorePath,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args as ClapArgs, ValueEnum};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::Path,
@@ -129,25 +133,33 @@ fn clean(root: &Path) -> Result<(String, String)> {
     Ok((git(root, &["rev-parse", "HEAD"])?, machine))
 }
 
-fn nix(root: &Path, args: &[&str]) -> Result<Value> {
+/// Outputs reported by one result from `nix build --json`.
+#[derive(Deserialize)]
+struct NixBuildResult {
+    /// Named store paths produced by this derivation.
+    outputs: BTreeMap<String, StorePath>,
+}
+
+fn nix<T: DeserializeOwned>(root: &Path, args: &[&str]) -> Result<T> {
     let (mut command, _source) = repository::command(root, args)?;
     command.current_dir(root);
     Ok(serde_json::from_slice(&support::output(&mut command)?)?)
 }
 
-fn built_path(value: &Value) -> Result<String> {
-    let result = value.as_array().context("Nix build result")?;
-    ensure!(result.len() == 1, "expected exactly one build output");
-    let path = result[0]["outputs"]["out"]
-        .as_str()
-        .context("missing build output")?;
-    let _: StorePath = path.parse()?;
-    Ok(path.to_owned())
+fn built_path(results: &[NixBuildResult]) -> Result<String> {
+    let [result] = results else {
+        anyhow::bail!("expected exactly one build output");
+    };
+    Ok(result
+        .outputs
+        .get("out")
+        .context("missing build output")?
+        .to_string())
 }
 
 fn build(root: &Path, profile: Profile) -> Result<(String, String, String)> {
     let (dev, machine) = clean(root)?;
-    let release = built_path(&nix(
+    let release = built_path(&nix::<Vec<NixBuildResult>>(
         root,
         &[
             "build",
@@ -185,59 +197,54 @@ fn build(root: &Path, profile: Profile) -> Result<(String, String, String)> {
     Ok((release, machine, dev))
 }
 
-fn repair_snapshot(root: &Path, profile: Profile, session: &mut Session) -> Result<Value> {
-    let mut snapshot: Value = serde_json::from_str(&session.command(&[
+fn repair_snapshot(root: &Path, profile: Profile, session: &mut Session) -> Result<RepairSnapshot> {
+    let snapshot: DevelopmentSnapshot = serde_json::from_str(&session.command(&[
         "/run/current-system/sw/bin/airlock-dom0-service",
         "development-snapshot",
     ])?)?;
     ensure!(
-        snapshot["devMode"] == true && snapshot["profile"] == profile.name(),
+        snapshot.dev_mode && snapshot.profile.as_str() == profile.name(),
         "host repair requires the matching development boot profile"
     );
-    let revision = if snapshot["manifest"].is_object() {
-        snapshot["manifest"]["revision"]
-            .as_str()
-            .context("selected source revision")?
-            .to_owned()
+    snapshot.check_topology()?;
+    let revision: GitRevision = if let Some(manifest) = &snapshot.manifest {
+        ensure!(
+            manifest.profile == snapshot.profile,
+            "selected release differs from the boot profile"
+        );
+        manifest.revision.clone()
     } else {
-        let boot: GitRevision = snapshot["boot"]["revision"]
-            .as_str()
-            .context("image has no verified boot source revision")?
-            .parse()?;
-        repository::pinned(root, boot.as_str())?
+        repository::pinned(root, snapshot.boot.revision.as_str())?.parse()?
     };
-    let revision: GitRevision = revision.parse()?;
     let lock = support::output(
         Command::new("git")
             .arg("-C")
             .arg(root.join("airlock-machine"))
             .args(["show", &format!("{revision}:flake.lock")]),
     )?;
-    let hash = support::digest(&lock);
+    let hash = support::digest(&lock).parse()?;
     ensure!(
-        snapshot["manifest"].is_null() || snapshot["manifest"]["lockHash"] == hash,
+        snapshot
+            .manifest
+            .as_ref()
+            .is_none_or(|manifest| manifest.lock_hash == hash),
         "selected machine lock differs from its committed source"
     );
-    let _: airlock_nix_core::identity::LockHash = snapshot["topologyHash"]
-        .as_str()
-        .context("native topology fingerprint")?
-        .parse()?;
-    snapshot["revision"] = json!(revision);
-    snapshot["lockHash"] = json!(hash);
-    snapshot["baselineFlake"] = json!(format!(
+    let baseline_flake = format!(
         "git+{}?rev={revision}",
         repository::file_uri(&root.join("airlock-machine"))?
-    ));
-    snapshot["repairRevision"] = json!(git(&root.join("airlock-machine"), &["rev-parse", "HEAD"])?);
-    snapshot
-        .as_object_mut()
-        .context("repair snapshot")?
-        .remove("manifest");
-    snapshot
-        .as_object_mut()
-        .context("repair snapshot")?
-        .remove("devMode");
-    Ok(snapshot)
+    );
+    Ok(RepairSnapshot {
+        host: snapshot.host,
+        profile: snapshot.profile,
+        boot: snapshot.boot,
+        topology: snapshot.topology,
+        topology_hash: snapshot.topology_hash,
+        revision,
+        lock_hash: hash,
+        baseline_flake,
+        repair_revision: git(&root.join("airlock-machine"), &["rev-parse", "HEAD"])?.parse()?,
+    })
 }
 
 fn repair(
@@ -267,7 +274,7 @@ fn repair(
     command
         .current_dir(root)
         .env("AIRLOCK_HOST_REPAIR_SNAPSHOT", &path);
-    let output: Value = serde_json::from_slice(&support::output(&mut command)?)?;
+    let output: Vec<NixBuildResult> = serde_json::from_slice(&support::output(&mut command)?)?;
     ensure!(
         clean(root)? == starting,
         "repository changed during the host repair build"
@@ -277,14 +284,7 @@ fn repair(
         &logs.join("build.json"),
         &json!({"release":release,"snapshot":snapshot}),
     )?;
-    Ok((
-        release,
-        snapshot["revision"]
-            .as_str()
-            .context("repair source")?
-            .into(),
-        starting.0,
-    ))
+    Ok((release, snapshot.revision.to_string(), starting.0))
 }
 
 fn confirm(message: &str) -> Result<bool> {
@@ -383,7 +383,7 @@ pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
         let starting = clean(root)?;
         let logs = airlock_dev_paths::path("AIRLOCK_LOG_DIR", "logs")?;
         fs::create_dir_all(&logs)?;
-        let package = built_path(&nix(
+        let package = built_path(&nix::<Vec<NixBuildResult>>(
             root,
             &[
                 "build",
@@ -422,17 +422,20 @@ pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
             return Ok(0);
         }
         command = if args.development_shell {
-            let plan: Value = serde_json::from_str(&preview)?;
-            let candidate = plan["candidate"].as_str().context("guest plan candidate")?;
+            let plan: PlannedDeployment = serde_json::from_str(&preview)?;
+            let candidate = plan.candidate().context("guest plan candidate")?;
             ensure!(
-                Path::new(candidate).parent()
-                    == Some(Path::new("/var/lib/airlock/machine/candidates")),
+                candidate.parent() == Some(Path::new("/var/lib/airlock/machine/candidates"))
+                    && candidate.file_name().is_some(),
                 "guest plan did not return a local machine candidate"
             );
             vec![
                 engine,
                 "apply".into(),
-                candidate.into(),
+                candidate
+                    .to_str()
+                    .context("non-UTF-8 guest candidate")?
+                    .into(),
                 "--administrative".into(),
             ]
         } else {
@@ -441,19 +444,17 @@ pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
     } else if matches!(action, Operation::Plan | Operation::Apply) {
         let (release, machine, _) = release.context("missing built release")?;
         transfer::send(root, target, args.bridge_vm.as_str(), &release, session)?;
-        let manifest: Value = serde_json::from_str(&session.command(&[
+        let manifest: ReleaseLaunch = serde_json::from_str(&session.command(&[
             "cat",
             "--",
             &format!("{release}/release.json"),
         ])?)?;
         ensure!(
-            manifest["revision"] == machine && manifest["profile"] == args.profile.name(),
+            manifest.revision.as_str() == machine
+                && manifest.profile.as_str() == args.profile.name(),
             "built release provenance does not match the requested commit/profile"
         );
-        let engine = manifest["coordinator"]
-            .as_str()
-            .context("release coordinator")?;
-        let _: airlock_nix_core::store_path::StoreFile = engine.parse()?;
+        let engine = manifest.coordinator.as_str();
         println!("{}", session.command(&[engine, "plan", &release])?);
         if action == Operation::Plan
             || !confirm("Apply this whole-machine release (may disconnect desktop and SSH)?")?

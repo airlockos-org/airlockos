@@ -17,6 +17,7 @@ airlock-dev-paths = { path = "paths" }
 airlock-build = { path = "../../airlock-common/build" }
 airlock-config = { path = "../../airlock-config" }
 airlock-image = { path = "../airlock-image", default-features = false }
+airlock-machine-core = { path = "../../airlock-common/machine" }
 airlock-nix-core = { path = "../../airlock-common/nix", features = ["runtime", "artifacts"] }
 anyhow = "1.0"
 base64 = "0.22"

@@ -1,6 +1,11 @@
 //! Explicit development observations and disposable nested-machine validation.
 
 use crate::{process::Runner, state};
+use airlock_machine_core::{
+    development::DevelopmentSnapshot,
+    model::{MANIFEST_SCHEMA, Manifest, Selection},
+};
+use airlock_nix_core::configuration::record_digest;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -11,25 +16,27 @@ use std::{
 
 pub(crate) fn snapshot() -> Result<Value> {
     let selection = Path::new("/var/lib/airlock/machine/selection.json");
-    let chosen: Option<Value> = if selection.try_exists()? {
-        Some(state::read(selection)?)
-    } else {
-        None
-    };
-    let manifest: Option<Value> = chosen
-        .as_ref()
-        .map(|s| {
-            state::read(
-                &Path::new(s["release"].as_str().context("selected release")?).join("release.json"),
-            )
-        })
+    let chosen: Option<Selection> = state::optional(selection)?;
+    let manifest: Option<Manifest> = chosen
+        .map(|selection| state::read(&selection.release.as_path().join("release.json")))
         .transpose()?;
+    ensure!(
+        manifest
+            .as_ref()
+            .is_none_or(|manifest| manifest.schema == MANIFEST_SCHEMA),
+        "unsupported selected release schema"
+    );
     let topology: Value = state::read(Path::new("/var/lib/airlock/system/current-topology.json"))?;
-    let topology_hash = state::digest(&topology)?;
-
-    Ok(
-        json!({"host":fs::canonicalize("/run/current-system")?,"profile":fs::read_to_string("/etc/airlock/machine-profile")?.trim(),"devMode":Path::new("/etc/airlock/dev-mode").exists(),"boot":state::configuration::<Value>(Path::new("/etc/airlock/boot-source.json"))?,"manifest":manifest,"topology":topology,"topologyHash":topology_hash}),
-    )
+    let topology_hash = record_digest(&topology)?;
+    Ok(serde_json::to_value(DevelopmentSnapshot {
+        host: state::host()?,
+        profile: state::profile()?,
+        dev_mode: Path::new("/etc/airlock/dev-mode").exists(),
+        boot: state::configuration(Path::new("/etc/airlock/boot-source.json"))?,
+        manifest,
+        topology,
+        topology_hash,
+    })?)
 }
 
 fn text(runner: &Runner, args: &[&str], input: Option<Vec<u8>>, timeout: u64) -> Result<String> {

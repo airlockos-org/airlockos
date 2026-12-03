@@ -11,7 +11,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 string_enum! {
     /// Supported machine release transfer protocol.
@@ -121,6 +124,9 @@ struct PlanFields {
         deserialize_with = "prepared_token"
     )]
     prepared: Option<PreparedPlanId>,
+    /// Candidate published by the local guest-plan endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate: Option<PathBuf>,
     /// Additional fields for the particular guest or machine transport.
     #[serde(flatten)]
     details: Map<String, Value>,
@@ -131,7 +137,7 @@ impl TryFrom<PlanFields> for PlannedDeployment {
 
     fn try_from(fields: PlanFields) -> Result<Self> {
         require(
-            ["unit", "plan", "source_release", "prepared"]
+            ["unit", "plan", "source_release", "prepared", "candidate"]
                 .iter()
                 .all(|key| !fields.details.contains_key(*key)),
             "planning metadata contains a reserved field",
@@ -151,6 +157,7 @@ impl PlannedDeployment {
             plan,
             source_release: None,
             prepared: None,
+            candidate: None,
             details: serde_json::from_value(metadata)?,
         }
         .try_into()
@@ -161,6 +168,17 @@ impl PlannedDeployment {
         self.0.source_release = Some(release);
         self.0.prepared = prepared;
         self
+    }
+
+    /// Attach the local candidate produced by guest planning.
+    pub fn for_candidate(mut self, candidate: PathBuf) -> Self {
+        self.0.candidate = Some(candidate);
+        self
+    }
+
+    /// Borrow the guest candidate path so a caller can verify its local namespace.
+    pub fn candidate(&self) -> Option<&Path> {
+        self.0.candidate.as_deref()
     }
 
     /// Return a reusable token only for the matching transport release.

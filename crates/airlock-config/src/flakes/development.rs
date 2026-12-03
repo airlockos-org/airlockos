@@ -9,6 +9,40 @@ use rusix::{
     nix_record, nix_text,
 };
 
+/// Check the Rust repair snapshot fields used by Nix before reading any derived source.
+fn repair_snapshot_shape(snapshot: &NixValue) -> NixValue {
+    let field = |name| snapshot.clone().attr_or(name, NixValue::null());
+    let valid = NixValue::builtin("isAttrs").call(snapshot.clone()).and(
+        NixValue::builtin("all")
+            .call(NixValue::builtin("isString"))
+            .call(NixValue::list(
+                [
+                    "baselineFlake",
+                    "host",
+                    "profile",
+                    "revision",
+                    "repairRevision",
+                    "lockHash",
+                    "topologyHash",
+                ]
+                .map(field),
+            )),
+    );
+    let is_hash = |name, pattern| {
+        NixValue::builtin("match")
+            .call(pattern)
+            .call(field(name))
+            .equals(NixValue::null())
+            .equals(false)
+    };
+    valid
+        .and(NixValue::builtin("isAttrs").call(field("topology")))
+        .and(is_hash("revision", "[0-9a-f]{40}"))
+        .and(is_hash("repairRevision", "[0-9a-f]{40}"))
+        .and(is_hash("lockHash", "[0-9a-f]{64}"))
+        .and(is_hash("topologyHash", "[0-9a-f]{64}"))
+}
+
 /// Keep image-only inputs outside production machine authoring and the runtime control plane.
 pub(super) fn outputs() -> NixValue {
     NixValue::function_attrs_open(
@@ -70,13 +104,15 @@ pub(super) fn outputs() -> NixValue {
                                     machine.clone().select("inputs.airlock-apps"),
                                 ));
 
-                                crate::image::repair_constructor(&apps).call(nix_record! {
+                                let valid = repair_snapshot_shape(&snapshot);
+                                let repair = crate::image::repair_constructor(&apps).call(nix_record! {
                                     "baseline": NixValue::builtin("getFlake")
                                         .call(snapshot.clone().select("baselineFlake")),
                                     "machine": machine.clone(),
                                     "repairRevision": snapshot.clone().select("repairRevision"),
                                     "snapshot": snapshot,
-                                })
+                                });
+                                crate::topology::normalize::require(valid, "Invalid host repair snapshot", repair)
                             });
 
                         packages.merge_attrs(NixValue::if_else(
