@@ -409,33 +409,65 @@ fn identity(args: &Args, inputs: &Inputs) -> Result<(Value, String)> {
     Ok((value, fingerprint))
 }
 
+#[derive(serde::Deserialize)]
+struct AcceptanceReceipt {
+    // Cache receipt version.
+    schema: String,
+    // Digest of the exact trial inputs.
+    fingerprint: String,
+    // Outcome recorded after all trials.
+    status: String,
+    // Exact input identity retained for equality and diagnosis.
+    identity: Value,
+    // Outcome and timing for each required scenario.
+    scenarios: BTreeMap<String, TrialResult>,
+    // Evidence retained for each required scenario.
+    evidence: BTreeMap<String, TrialEvidence>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrialEvidence {
+    // Path to the captured scenario output.
+    stdout: PathBuf,
+    // Path to the captured scenario diagnostics.
+    stderr: PathBuf,
+}
+
+#[derive(serde::Deserialize)]
+struct CapturedHashes {
+    // Hashes of the retained artifacts and tools.
+    hashes: AssemblyHashes,
+}
+
+#[derive(serde::Deserialize)]
+struct AssemblyHashes {
+    // Digest of the archive passed to final assembly.
+    seed_archive: String,
+    // Digest of the inputs manifest passed to final assembly.
+    manifest: String,
+}
+
 pub(crate) fn valid_receipt(path: &Path, fingerprint: &str, identity: &Value) -> Option<Value> {
     let receipt = json(path).ok()?;
-    if receipt["schema"] != RECEIPT_SCHEMA
-        || receipt["fingerprint"] != fingerprint
-        || receipt["status"] != "passed"
-        || receipt["identity"] != *identity
+    let fields = <AcceptanceReceipt as serde::Deserialize>::deserialize(&receipt).ok()?;
+    if fields.schema != RECEIPT_SCHEMA
+        || fields.fingerprint != fingerprint
+        || fields.status != "passed"
+        || fields.identity != *identity
+        || fields.scenarios.len() != SCENARIOS.len()
+        || fields.evidence.len() != SCENARIOS.len()
     {
         return None;
     }
-    let scenarios = receipt["scenarios"].as_object()?;
-    let evidence = receipt["evidence"].as_object()?;
-    if scenarios.len() != SCENARIOS.len() || evidence.len() != SCENARIOS.len() {
-        return None;
-    }
     for (name, _) in SCENARIOS {
-        let result: TrialResult = serde_json::from_value(scenarios.get(name)?.clone()).ok()?;
+        let result = fields.scenarios.get(name)?;
         if !result.elapsed_seconds.is_finite() || result.elapsed_seconds < 0.0 {
             return None;
         }
-        let files = evidence.get(name)?.as_object()?;
-        if files.len() != 2 {
+        let files = fields.evidence.get(name)?;
+        if !files.stdout.is_file() || !files.stderr.is_file() {
             return None;
-        }
-        for suffix in ["stdout", "stderr"] {
-            if !Path::new(files.get(suffix)?.as_str()?).is_file() {
-                return None;
-            }
         }
     }
     Some(receipt)
@@ -648,15 +680,10 @@ fn assemble(
     ] {
         fs::copy(source, snapshot.path().join(name))?;
     }
+    let captured = <CapturedHashes as serde::Deserialize>::deserialize(identity_value)?;
     let matches = || -> Result<bool> {
-        Ok(file_digest(&snapshot.path().join("seed.tar.gz"))?
-            == identity_value["hashes"]["seed_archive"]
-                .as_str()
-                .context("seed hash")?
-            && file_digest(&snapshot.path().join("inputs.json"))?
-                == identity_value["hashes"]["manifest"]
-                    .as_str()
-                    .context("manifest hash")?)
+        Ok(file_digest(&snapshot.path().join("seed.tar.gz"))? == captured.hashes.seed_archive
+            && file_digest(&snapshot.path().join("inputs.json"))? == captured.hashes.manifest)
     };
     ensure!(matches()?, "image input snapshot changed before assembly");
 
