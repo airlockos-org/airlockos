@@ -735,6 +735,44 @@ impl Coordinator {
                 (checked_plan, authority, Some(approval))
             };
 
+        let topology_path = release.path.join("topology.json");
+        let mut definitions = crate::setup_config::reconcile::definitions(
+            &release.raw_topology,
+            release.manifest.setup.as_str(),
+            &topology_path,
+        )?;
+        for definition in &mut definitions {
+            let Some(setting) = definition
+                .features
+                .iter_mut()
+                .find(|s| s.name == "airlock-hermit-generation")
+            else {
+                continue;
+            };
+            // A release-wide filename changes even when this VM's executable,
+            // configuration and network relationships stay identical. Retain its
+            // existing protected snapshot only after checking those inputs.
+            let name: GuestName = definition.name.parse()?;
+            if plan.changed.contains(&name)
+                || release.topology.domains[&name].backend.hermit().is_none()
+            {
+                continue;
+            }
+            if let Ok(current) = self
+                .runner
+                .text("qvm-features", &[name.as_str(), &setting.name])
+                && current != setting.value
+                && crate::hermit::matching_generation(
+                    &self.state,
+                    &name,
+                    &release.topology,
+                    Path::new(&current),
+                )
+            {
+                setting.value = current;
+            }
+        }
+
         // Policy exemptions skip human review, never exact resource-plan validation.
         Ok(CheckedAuthorization {
             authority,
@@ -782,11 +820,7 @@ impl Coordinator {
                 .context("private copy definitions differ from checked plan")?,
             configuration: checked_plan
                 .configuration(
-                    crate::setup_config::reconcile::definitions(
-                        &release.raw_topology,
-                        release.manifest.setup.as_str(),
-                        &release.path.join("topology.json"),
-                    )?,
+                    definitions,
                     airlock_deployment_core::configuration::Helper {
                         program: release.manifest.setup.as_str().into(),
                         topology: release

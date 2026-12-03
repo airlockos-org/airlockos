@@ -642,6 +642,32 @@ fn reviewed_firewall_change() -> Result<()> {
         &fixture.baseline.path.join("topology.json"),
         &serde_json::to_value(&before)?,
     )?;
+    let snapshot = fixture
+        .coordinator
+        .state
+        .join("candidates/previous/topology.json");
+    state::directory(snapshot.parent().unwrap())?;
+    state::save(&snapshot, &before)?;
+    assert!(crate::hermit::matching_generation(
+        &fixture.coordinator.state,
+        &firewall,
+        &before,
+        &snapshot
+    ));
+    assert!(!crate::hermit::matching_generation(
+        &fixture.coordinator.state,
+        &firewall,
+        &after,
+        &snapshot
+    ));
+    let untrusted = fixture.coordinator.state.join("other.json");
+    state::save(&untrusted, &before)?;
+    assert!(!crate::hermit::matching_generation(
+        &fixture.coordinator.state,
+        &firewall,
+        &before,
+        &untrusted
+    ));
     let (selected, fingerprint) = fixture.coordinator.review_baseline()?;
     approval.baseline_state = fingerprint;
     state::save(

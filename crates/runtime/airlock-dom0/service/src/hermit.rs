@@ -22,6 +22,50 @@ pub struct NetworkContract {
     pub parameters: Option<airlock_firewall_parameters::Document>,
 }
 
+/// Reuse a boot or candidate snapshot for an unchanged VM. Only paths produced
+/// by the coordinator are eligible. The firewall's clients can change even
+/// when its own domain definition remains the same.
+pub(crate) fn matching_generation(
+    machine: &Path,
+    name: &airlock_nix_core::identity::GuestName,
+    target: &airlock_machine_core::model::Topology,
+    path: &Path,
+) -> bool {
+    use airlock_machine_core::{model::Topology, relationships::Relationships};
+
+    let startup = Path::new("/run/airlock/startup");
+    let candidate = path.parent().and_then(Path::parent)
+        == Some(machine.join("candidates").as_path())
+        && path.file_name().is_some_and(|file| file == "topology.json");
+    if !(candidate
+        || path == machine.join("baseline/topology.json")
+        || path == startup.join("gui-topology.json")
+        || path == startup.join("background-topology.json")
+        || path == startup.join("topology.json"))
+    {
+        return false;
+    }
+
+    let matches = || -> Result<bool> {
+        crate::state::trusted(path)?;
+        let stored: Topology = crate::state::read(path)?;
+        stored.validate()?;
+        let domain = target.domains.get(name).context("missing target VM")?;
+        if stored.domains.get(name) != Some(domain) {
+            return Ok(false);
+        }
+        Ok(!domain
+            .backend
+            .hermit()
+            .context("expected a Hermit VM")?
+            .application
+            .networking()
+            || Relationships::from(&stored).network_clients(name)?
+                == Relationships::from(target).network_clients(name)?)
+    };
+    matches().unwrap_or(false)
+}
+
 /// Resolve network capabilities from protected source, never from guest QubesDB values.
 pub fn network_contract(
     name: &str,

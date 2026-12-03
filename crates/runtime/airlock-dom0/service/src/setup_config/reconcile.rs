@@ -604,16 +604,24 @@ fn reconcile_setting(
         let (name, power) = *matching.next().context("missing VM power observation")?;
         ensure!(matching.next().is_none(), "duplicate VM power observation");
         let kind = selection.kind;
-        if let Some(request) = authority.configuration_setting(
-            record,
-            selection,
-            &configuration::SettingObservation {
-                name,
-                current: current.as_deref(),
-                explicit,
-                power: airlock_deployment_core::inventory::PowerState::classify(power),
-            },
-        )? {
+        if let Some(request) = authority
+            .configuration_setting(
+                record,
+                selection,
+                &configuration::SettingObservation {
+                    name,
+                    current: current.as_deref(),
+                    explicit,
+                    power: airlock_deployment_core::inventory::PowerState::classify(power),
+                },
+            )
+            .with_context(|| {
+                format!(
+                    "reconcile {program} {name} {key} while {power}",
+                    key = setting.name
+                )
+            })?
+        {
             runner.setting_deployment(request)?;
             event(
                 log,
