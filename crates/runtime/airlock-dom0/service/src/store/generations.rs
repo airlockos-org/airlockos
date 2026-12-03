@@ -2,6 +2,7 @@
 //! Retention and retirement are separate from selection so rollback and running guests stay safe.
 
 use super::records::{
+    RetirementReceipt, RetirementStatus,
     manifest::{GenerationManifest, Retention, Status},
     transaction::PoolTransaction,
 };
@@ -512,16 +513,7 @@ pub(super) fn retention(root: &Path, domain: &str, generation: u64, retain: bool
 
 pub(super) fn retire(root: &Path, domain: &str, generation: u64) -> Result<Value> {
     let path = records::manifest_path(root, domain, generation)?;
-    let receipt = root
-        .join("domains")
-        .join(component(domain)?)
-        .join("retired-generations")
-        .join(format!("{generation}.json"));
-    let prior: Option<Value> = if receipt.try_exists()? {
-        Some(read(&receipt)?)
-    } else {
-        None
-    };
+    let (receipt, prior) = records::retirement(root, domain, generation)?;
     let current = records::current(root, domain)?;
     ensure!(
         !records::running_refs(root)?
@@ -532,19 +524,28 @@ pub(super) fn retire(root: &Path, domain: &str, generation: u64) -> Result<Value
     if !path.try_exists()? {
         let mut prior = prior.context("generation missing without retirement receipt")?;
         ensure!(current.is_none(), "another generation is selected");
-        prior["status"] = json!("retired");
+        prior.status = RetirementStatus::Retired;
         write(&receipt, &prior, 0o644)?;
-        return Ok(prior);
+        return Ok(serde_json::to_value(prior)?);
     }
     let mut manifest = records::load_generation(root, domain, generation)?;
     ensure!(
         current == Some(generation)
             || (current.is_none()
                 && (!manifest.retention.as_ref().is_some_and(|pin| pin.retain)
-                    || prior.as_ref().is_some_and(|v| v["status"] == "retiring"))),
+                    || prior
+                        .as_ref()
+                        .is_some_and(|v| v.status == RetirementStatus::Retiring))),
         "generation is not current"
     );
-    let mut result = json!({"schema":"airlock.closure-store.generation-retirement.v1","status":"retiring","pool_root":root,"domain":domain,"generation":generation,"manifest":path});
+    let details = [
+        ("pool_root".into(), json!(root)),
+        ("manifest".into(), json!(path)),
+    ]
+    .into_iter()
+    .collect();
+    let mut result =
+        RetirementReceipt::new(RetirementStatus::Retiring, domain, generation, details)?;
     write(&receipt, &result, 0o644)?;
     let retention = manifest
         .retention
@@ -558,9 +559,9 @@ pub(super) fn retire(root: &Path, domain: &str, generation: u64) -> Result<Value
         remove(&link)?;
         sync_dir(link.parent().context("missing selection parent")?)?;
     }
-    result["status"] = json!("retired");
+    result.status = RetirementStatus::Retired;
     write(&receipt, &result, 0o644)?;
-    Ok(result)
+    Ok(serde_json::to_value(result)?)
 }
 
 pub(super) fn find(

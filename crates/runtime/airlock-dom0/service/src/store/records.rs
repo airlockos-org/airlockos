@@ -2,6 +2,7 @@
 //! A transaction must commit before its generation or current pointer becomes usable.
 
 use super::{fs::*, root, views};
+use airlock_nix_core::identity::GenerationId;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -18,7 +19,7 @@ pub(super) mod transaction;
 
 use manifest::{GenerationManifest, Status};
 use running::RunningRef;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub(super) fn manifest_path(root: &Path, domain: &str, generation: u64) -> Result<PathBuf> {
     ensure!(generation > 0, "generation must be positive");
@@ -174,22 +175,97 @@ pub(super) fn next(root: &Path, domain: &str) -> Result<u64> {
     maximum.checked_add(1).context("generation ids exhausted")
 }
 
-pub(super) fn forget(root: &Path, domain: &str, generation: u64, reason: &str) -> Result<()> {
-    let directory = root.join("domains").join(component(domain)?);
-    let receipt = directory
+#[derive(Deserialize, Serialize)]
+enum RetirementSchema {
+    /// Durable record reserving a generation number after retirement or removal.
+    #[serde(rename = "airlock.closure-store.generation-retirement.v1")]
+    V1,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RetirementStatus {
+    /// Retirement was recorded before changing the generation's retention and selection.
+    Retiring,
+    /// The explicit retirement operation completed.
+    Retired,
+    /// Maintenance reserved the identity before deleting an unneeded generation.
+    Discarded,
+}
+
+/// Durable identity and outcome shared by explicit retirement and maintenance.
+#[derive(Deserialize, Serialize)]
+pub(super) struct RetirementReceipt {
+    /// Format common to explicit retirement and discarded admissions.
+    schema: RetirementSchema,
+    /// Phase used to resume an interrupted operation.
+    pub(super) status: RetirementStatus,
+    /// Pool namespace of the generation.
+    domain: String,
+    /// Issued number which must not be reused.
+    generation: GenerationId,
+    /// Informational paths and discard details, including older records without paths.
+    #[serde(flatten)]
+    details: serde_json::Map<String, Value>,
+}
+
+impl RetirementReceipt {
+    /// Take the scope from the caller's validated generation path.
+    pub(super) fn new(
+        status: RetirementStatus,
+        domain: &str,
+        generation: u64,
+        details: serde_json::Map<String, Value>,
+    ) -> Result<Self> {
+        Ok(Self {
+            schema: RetirementSchema::V1,
+            status,
+            domain: component(domain)?.to_owned(),
+            generation: generation.try_into()?,
+            details,
+        })
+    }
+}
+
+/// Read prior evidence only from its exact generation and independently checked pool path.
+pub(super) fn retirement(
+    root: &Path,
+    domain: &str,
+    generation: u64,
+) -> Result<(PathBuf, Option<RetirementReceipt>)> {
+    let path = root
+        .join("domains")
+        .join(component(domain)?)
         .join("retired-generations")
         .join(format!("{generation}.json"));
-    pool_path(root, &receipt)?;
-    if !receipt.try_exists()? {
+    pool_path(root, &path)?;
+    let prior: Option<RetirementReceipt> = path.try_exists()?.then(|| read(&path)).transpose()?;
+    if let Some(prior) = &prior {
+        ensure!(
+            prior.domain == domain && prior.generation.get() == generation,
+            "retirement receipt belongs to another generation"
+        );
+    }
+    Ok((path, prior))
+}
+
+pub(super) fn forget(root: &Path, domain: &str, generation: u64, reason: &str) -> Result<()> {
+    let path = manifest_path(root, domain, generation)?;
+    let (receipt, prior) = retirement(root, domain, generation)?;
+    if prior.is_none() {
+        let details = [
+            ("reason".into(), json!(reason)),
+            ("discarded_at".into(), json!(now())),
+        ]
+        .into_iter()
+        .collect();
         write(
             &receipt,
-            &json!({"schema":"airlock.closure-store.generation-retirement.v1",
-            "status":"discarded","domain":domain,"generation":generation,"reason":reason,"discarded_at":now()}),
+            &RetirementReceipt::new(RetirementStatus::Discarded, domain, generation, details)?,
             0o644,
         )?;
     }
 
-    let path = manifest_path(root, domain, generation)?;
     let parent = path.parent().context("missing generation directory")?;
     pool_path(root, parent)?;
     remove(parent)?;
