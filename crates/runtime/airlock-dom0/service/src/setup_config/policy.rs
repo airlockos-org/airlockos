@@ -22,12 +22,12 @@
 //! The bootstrap placeholder uses the same verified empty header, without claiming a live refresh.
 
 use crate::process::Runner;
+use airlock_machine_core::model::qrexec_declarations;
 use airlock_machine_planning::ipc_policy::{
-    CheckedPolicy, Declaration, Installation, PolicyPaths, PublishedPolicy, RefreshKind,
+    CheckedPolicy, Installation, PolicyPaths, PublishedPolicy, RefreshKind,
     RefreshOutcome, RefreshRequest,
 };
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
 use serde_json::Value;
 use std::{
     fs::{self, File, OpenOptions},
@@ -41,25 +41,10 @@ const MARKER: &str = "# Managed by Airlock setup-config.";
 
 const LIMIT: u64 = 4 * 1024 * 1024;
 
-/// Decode directly into the raw fields consumed by Verus; there is no second rule projection.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WirePolicy {
-    // Complete ordered declaration list; malformed/missing arrays cannot default to an empty policy.
-    rules: Vec<Declaration>,
-}
-
-/// Legacy omitted/null policy means no topology-owned rules; present policies must decode completely.
+/// Decode and validate the same rule declarations used by the planner.
 fn checked(topology: &Value) -> Result<CheckedPolicy> {
-    let raw = match topology.get("qrexec_policy") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(value) => {
-            serde_json::from_value::<WirePolicy>(value.clone())
-                .context("invalid topology qrexec policy")?
-                .rules
-        }
-    };
-    CheckedPolicy::decode(raw).context("unsupported or unsafe topology qrexec policy rule")
+    CheckedPolicy::decode(qrexec_declarations(topology.get("qrexec_policy"))?)
+        .context("unsupported or unsafe topology qrexec policy rule")
 }
 
 /// Resolve parent aliases without following the final file, including missing descendant directories.

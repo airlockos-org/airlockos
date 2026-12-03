@@ -357,6 +357,27 @@ pub fn kernel_bundle_source(declaration: &Value) -> anyhow::Result<String> {
         .context("declared kernel requires a source")
 }
 
+/// Decode the ordered Qubes RPC rules. An omitted or null policy has no rules.
+pub fn qrexec_declarations(
+    policy: Option<&Value>,
+) -> Result<Vec<airlock_machine_planning::ipc_policy::Declaration>> {
+    use airlock_machine_planning::ipc_policy::Declaration;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Policy {
+        // Complete ordered rule list, including unconditional denials if declared.
+        rules: Vec<Declaration>,
+    }
+
+    match policy {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(value) => Ok(Policy::deserialize(value)
+            .context("invalid topology qrexec policy")?
+            .rules),
+    }
+}
+
 /// Intended machine-wide Qubes configuration, including guests and RPC policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Topology {

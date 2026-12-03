@@ -117,17 +117,13 @@ pub fn plan(
         );
     }
 
-    if let Some(rules) = new.qrexec_policy.get("rules").and_then(Value::as_array) {
-        for r in rules {
-            for key in ["source", "target"] {
-                if let Some(s) = r.get(key).and_then(Value::as_str) {
-                    ensure!(
-                        !removed.iter().any(|n| n.as_str() == s),
-                        "policy references a removed VM"
-                    );
-                }
-            }
-        }
+    for rule in qrexec_declarations(Some(&new.qrexec_policy))? {
+        ensure!(
+            !removed.iter().any(|name| {
+                name.as_str() == rule.source || name.as_str() == rule.target
+            }),
+            "policy references a removed VM"
+        );
     }
 
     for (name, d) in &new.domains {
@@ -290,15 +286,7 @@ pub fn references_domain(topology: &Topology, name: &GuestName) -> Result<bool> 
             .prefs
             .string_claims()
             .any(|reference| reference == name.as_str())
-        || topology
-            .qrexec_policy
-            .get("rules")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .any(|r| {
-                ["source", "target"]
-                    .iter()
-                    .any(|key| r.get(key).and_then(Value::as_str) == Some(name.as_str()))
-            }))
+        || qrexec_declarations(Some(&topology.qrexec_policy))?
+            .iter()
+            .any(|rule| name.as_str() == rule.source || name.as_str() == rule.target))
 }
