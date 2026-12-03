@@ -49,7 +49,7 @@ pub struct InstallInput {
     /// Ordered semantic definitions, still requiring attachment authorization.
     pub definitions: Vec<Definition>,
     /// Full earlier upstream observation for the locked compare-and-swap check.
-    pub expected: Snapshot,
+    pub expected: Box<Snapshot>,
 }
 
 /// Native attachment policy invoked while upstream holds its database lock.

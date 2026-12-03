@@ -511,7 +511,7 @@ pub(super) fn objects_from_wire(
                     .into_iter()
                     .map(ImmutableVolumeDeclaration::into_definition)
                     .collect::<Result<_>>()?,
-                expected: observation,
+                expected: Box::new(observation),
             })
         }
     })
@@ -529,7 +529,7 @@ impl airlock_qubes::storage::Policy for ObjectsPolicy {
         observed: &airlock_machine_core::qubes_snapshot::Snapshot,
     ) -> Result<airlock_deployment_core::attachment::CheckedInstallation> {
         ensure!(
-            *observed == input.expected,
+            observed == input.expected.as_ref(),
             "Qubes storage changed since it was inspected"
         );
         let before = Snapshot(observed.clone());
