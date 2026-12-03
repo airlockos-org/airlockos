@@ -7,7 +7,10 @@ use super::{
     HostReceipt, boot_artifacts, builder, database,
     fs::*,
     generations::{self, Admission},
-    records::{self, manifest::GenerationManifest},
+    records::{
+        self,
+        manifest::{GenerationManifest, StoreView},
+    },
     views::{self, ViewBinding},
 };
 use airlock_nix_core::build_cache::{BuilderDescriptor, BuilderSchema};
@@ -86,14 +89,48 @@ pub(super) fn validate(
     system: &str,
     allow_retired: bool,
 ) -> Result<ValidatedHost> {
-    let path = root
+    validate_record(
+        root,
+        logical,
+        &boot_record_path(root, system)?,
+        allow_retired,
+    )
+}
+
+fn boot_record_path(root: &Path, system: &str) -> Result<PathBuf> {
+    Ok(root
         .join("host/boots")
-        .join(format!("{}.json", entry(system)?));
-    pool_path(root, &path)?;
-    let receipt: HostReceipt = read(&path)?;
+        .join(format!("{}.json", entry(system)?)))
+}
+
+fn read_boot_record(root: &Path, path: &Path) -> Result<HostReceipt> {
+    pool_path(root, path)?;
+    let receipt: HostReceipt = read(path)?;
     ensure!(
-        receipt.system.as_str() == system && (allow_retired || receipt.retired != Some(true)),
-        "host boot record identity mismatch or retired"
+        path == boot_record_path(root, receipt.system.as_str())?,
+        "host boot record filename does not match its system"
+    );
+    Ok(receipt)
+}
+
+fn matches_store(receipt: &HostReceipt, store: &StoreView) -> bool {
+    store.closure_hash.as_ref() == Some(&receipt.closure_hash)
+        && store.binding.canonical_metadata_image.as_ref() == Some(&receipt.metadata_image)
+        && store.binding.canonical_blob_map == receipt.blob_map
+}
+
+/// Authenticate a host receipt already located by the image or pool inventory.
+pub(super) fn validate_record(
+    root: &Path,
+    logical: &Path,
+    path: &Path,
+    allow_retired: bool,
+) -> Result<ValidatedHost> {
+    let receipt = read_boot_record(root, path)?;
+    let system = receipt.system.as_str();
+    ensure!(
+        allow_retired || receipt.retired != Some(true),
+        "host boot record retired"
     );
     let physical = |path: &Path| -> Result<PathBuf> {
         ensure!(
@@ -105,26 +142,24 @@ pub(super) fn validate(
         Ok(root.join(path.strip_prefix(logical)?))
     };
 
-    let manifest: Value = read(&physical(&receipt.manifest)?)?;
+    let manifest_path = physical(&receipt.manifest)?;
     ensure!(
-        records::committed(root, &manifest)?
-            && manifest["domain"] == "dom0"
-            && manifest["generation"] == receipt.generation.get()
-            && manifest["store"]["closure_hash"] == receipt.closure_hash.as_str()
-            && manifest["store"]["canonical_metadata_image"]
-                == receipt
-                    .metadata_image
-                    .to_str()
-                    .context("non-UTF-8 host metadata path")?
-            && manifest["store"]["canonical_blob_map"]
-                == receipt
-                    .blob_map
-                    .to_str()
-                    .context("non-UTF-8 host map path")?,
+        manifest_path == records::manifest_path(root, "dom0", receipt.generation.get())?,
+        "host receipt names another generation manifest"
+    );
+    let manifest = records::load_generation(root, "dom0", receipt.generation.get())?;
+    let store = manifest.store;
+    ensure!(
+        matches_store(&receipt, &store),
         "host generation differs from boot record"
     );
 
-    let paths: BTreeSet<String> = serde_json::from_value(manifest["store"]["paths"].clone())?;
+    let paths: BTreeSet<String> = store
+        .paths
+        .context("host view paths missing")?
+        .into_iter()
+        .map(Into::into)
+        .collect();
     ensure!(
         paths.contains(system),
         "host system absent from admitted view"
@@ -163,8 +198,7 @@ pub(super) fn validate(
     let refs = views::references(&map, &format!("running:dom0:{generation}:host-retained"))?;
     ensure!(
         pin.manifest.as_ref() == Some(&receipt.manifest)
-            && pin.closure_hash.as_ref().map(|hash| hash.as_str())
-                == Some(receipt.closure_hash.as_str())
+            && pin.closure_hash.as_ref() == Some(&receipt.closure_hash)
             && pin.physical_references.as_ref() == Some(&refs),
         "host retention pin mismatch"
     );
@@ -242,18 +276,18 @@ pub(super) fn publish(
     incremental: bool,
 ) -> Result<ValidatedHost> {
     pool_path(root, &root.join("host/boots"))?;
-    if root
-        .join("host/boots")
-        .join(format!("{}.json", entry(system)?))
-        .try_exists()?
-    {
+    if boot_record_path(root, system)?.try_exists()? {
         return validate(root, root, system, false);
     }
 
     let running = root.join("host/running.json");
     let previous = if running.try_exists()? {
-        let running: Value = read(&running)?;
-        let old = validate(root, root, &text(&running, "system")?, false)?;
+        let running: HostReceipt = read(&running)?;
+        let old = validate(root, root, running.system.as_str(), false)?;
+        ensure!(
+            running.binding()? == old.receipt().binding()?,
+            "running host receipt differs from its retained record"
+        );
         Some(
             read::<GenerationManifest>(&old.receipt().manifest)?
                 .store
@@ -272,42 +306,43 @@ pub(super) fn publish(
         previous.as_ref(),
     )?;
     let manifest_path = &result.manifest;
-    let manifest: Value = read(manifest_path)?;
+    let generation = result.identity.generation;
+    let manifest = records::load_generation(root, "dom0", generation.get())?;
 
     let registered = builder::registration(registration)?;
     ensure!(
         systems.iter().all(|system| registered.contains_key(system)),
         "host boot choice absent from admitted closure"
     );
-    let store = &manifest["store"];
+    let store = manifest.store;
+    let metadata_image = store
+        .binding
+        .canonical_metadata_image
+        .context("host metadata image missing")?;
+    let blob_map = store.binding.canonical_blob_map;
     let record = HostReceipt {
         schema: airlock_machine_core::host_store::HostSchema::V1,
         system: system.parse()?,
-        generation: result.identity.generation,
+        generation,
         manifest: manifest_path.clone(),
         registration: manifest_path
             .parent()
             .context("missing manifest parent")?
             .join("registration"),
         registration_sha256: hex(&Sha256::digest(registration)).parse()?,
-        metadata_image: text(store, "canonical_metadata_image")?.into(),
-        metadata_image_sha256: hash(Path::new(&text(store, "canonical_metadata_image")?))?
-            .parse()?,
-        blob_map: text(store, "canonical_blob_map")?.into(),
-        blob_map_sha256: hash(Path::new(&text(store, "canonical_blob_map")?))?.parse()?,
-        closure_hash: text(store, "closure_hash")?.parse()?,
+        metadata_image_sha256: hash(&metadata_image)?.parse()?,
+        metadata_image,
+        blob_map_sha256: hash(&blob_map)?.parse()?,
+        blob_map,
+        closure_hash: store
+            .closure_hash
+            .context("host closure identity missing")?,
         retired: None,
         timings: None,
         extensions: BTreeMap::new(),
     };
 
-    records::running(
-        root,
-        "dom0",
-        number(&manifest, "generation")?,
-        "host-retained",
-        true,
-    )?;
+    records::running(root, "dom0", generation.get(), "host-retained", true)?;
     let map: Value = read(&record.blob_map)?;
     let mut durable: BTreeSet<PathBuf> = views::extents(&map)?
         .iter()
@@ -329,9 +364,7 @@ pub(super) fn publish(
     {
         let mut selected = record.clone();
         selected.system = choice.parse()?;
-        let path = root
-            .join("host/boots")
-            .join(format!("{}.json", entry(choice)?));
+        let path = boot_record_path(root, choice)?;
         pool_path(root, &path)?;
         write(&path, &selected, 0o644)?;
     }
@@ -526,34 +559,36 @@ pub(super) fn select(
 }
 
 pub(super) fn retire(root: &Path, esp: &Path, system: &str) -> Result<Value> {
+    let path = boot_record_path(root, system)?;
     for name in ["selected", "running"] {
-        let path = root.join(format!("host/{name}.json"));
-        if path.try_exists()? {
+        let active = root.join(format!("host/{name}.json"));
+        if active.try_exists()? {
+            let receipt: HostReceipt = read(&active)?;
             ensure!(
-                read::<Value>(&path)?["system"] != system,
+                receipt.system.as_str() != system,
                 "cannot retire {name} host"
             );
         }
     }
-    let path = root
-        .join("host/boots")
-        .join(format!("{}.json", entry(system)?));
     if path.try_exists()? {
         let mut record = validate(root, root, system, true)?.receipt().clone();
         record.retired = Some(true);
         write(&path, &record, 0o644)?;
     }
     boot_artifacts::forget(root, esp, system)?;
-    let mut groups: BTreeMap<u64, Vec<(PathBuf, Value)>> = BTreeMap::new();
+    let mut groups: BTreeMap<u64, Vec<(PathBuf, HostReceipt)>> = BTreeMap::new();
     for path in children(&root.join("host/boots"))? {
-        let value: Value = read(&path)?;
+        let record = read_boot_record(root, &path)?;
         groups
-            .entry(number(&value, "generation")?)
+            .entry(record.generation.get())
             .or_default()
-            .push((path, value));
+            .push((path, record));
     }
     for (generation, records) in groups {
-        if !records.iter().all(|(_, v)| v["retired"] == true) {
+        if !records
+            .iter()
+            .all(|(_, receipt)| receipt.retired == Some(true))
+        {
             continue;
         }
         let refs = root.join("running/dom0").join(generation.to_string());
@@ -564,8 +599,19 @@ pub(super) fn retire(root: &Path, esp: &Path, system: &str) -> Result<Value> {
             continue;
         }
         let path = records::manifest_path(root, "dom0", generation)?;
-        let mut manifest: Value = read(&path)?;
-        manifest["retention"]["retain"] = json!(false);
+        let mut manifest = records::load_generation(root, "dom0", generation)?;
+        ensure!(
+            records
+                .iter()
+                .all(|(_, receipt)| receipt.manifest == path
+                    && matches_store(receipt, &manifest.store)),
+            "retired host receipt identifies another store view"
+        );
+        manifest
+            .retention
+            .as_mut()
+            .context("host generation retention pin missing")?
+            .retain = false;
         write(&path, &manifest, 0o644)?;
         for (path, _) in records {
             remove(&path)?;

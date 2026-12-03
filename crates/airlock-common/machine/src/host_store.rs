@@ -2,7 +2,7 @@
 //! The daemon and admission operations must open the same selected writable overlay.
 
 use crate::model::{GenerationId, StorePath};
-use airlock_nix_core::identity::LockHash;
+use airlock_nix_core::identity::{ClosureHash, FileHash};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
@@ -38,19 +38,19 @@ pub struct HostReceipt {
     /// Committed generation manifest authenticated by the storage loader.
     pub manifest: PathBuf,
     /// Complete closure identity retained by the generation.
-    pub closure_hash: LockHash,
+    pub closure_hash: ClosureHash,
     /// Registration database input for this host generation.
     pub registration: PathBuf,
     /// Authenticated registration bytes.
-    pub registration_sha256: LockHash,
+    pub registration_sha256: FileHash,
     /// Immutable metadata image belonging to the host generation.
     pub metadata_image: PathBuf,
     /// Authenticated metadata-image bytes.
-    pub metadata_image_sha256: LockHash,
+    pub metadata_image_sha256: FileHash,
     /// External-data map paired with the metadata image.
     pub blob_map: PathBuf,
     /// Authenticated external-data map bytes.
-    pub blob_map_sha256: LockHash,
+    pub blob_map_sha256: FileHash,
     /// Omission preserves old active records; malformed/null values never mean active.
     #[serde(
         default,

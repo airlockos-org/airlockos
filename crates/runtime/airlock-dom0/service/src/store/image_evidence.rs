@@ -133,8 +133,7 @@ impl VerifiedImageSeed {
         let observed = observations(&seed, &fingerprints)?;
         let mut hosts = Vec::new();
         for path in children(&pool.join("host/boots"))? {
-            let raw: Value = read(&path)?;
-            let view = host::validate(&pool, Path::new(host::POOL), &text(&raw, "system")?, false)?;
+            let view = host::validate_record(&pool, Path::new(host::POOL), &path, false)?;
             ensure!(
                 view.pool() == pool,
                 "validated host belongs to another image pool"

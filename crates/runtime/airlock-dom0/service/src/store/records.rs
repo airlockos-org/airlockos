@@ -31,10 +31,6 @@ pub(super) fn manifest_path(root: &Path, domain: &str, generation: u64) -> Resul
         .join("manifest.json"))
 }
 
-pub(super) fn committed(root: &Path, manifest: &Value) -> Result<bool> {
-    checked_commit(root, &GenerationManifest::deserialize(manifest)?)
-}
-
 /// Match the typed manifest to the exact committed transaction that owns it.
 pub(super) fn checked_commit(root: &Path, manifest: &GenerationManifest) -> Result<bool> {
     if manifest.status != Status::Committed {

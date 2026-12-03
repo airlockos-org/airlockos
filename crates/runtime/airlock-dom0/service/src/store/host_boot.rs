@@ -247,7 +247,7 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<Value> {
             generation,
             "host-upper",
             record.manifest.clone(),
-            record.closure_hash.as_str().parse()?,
+            record.closure_hash.clone(),
             views::references(&map, "host-upper")?,
         )?;
         write(&pin, &reference, 0o644)?;
