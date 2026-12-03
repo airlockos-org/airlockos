@@ -279,7 +279,9 @@ fn qubes_properties_use_native_storage_checks() -> Result<()> {
 /// Installation authorization compares a fresh locked snapshot and accepts stopped standalones only.
 #[test]
 fn qubes_installation_guard_uses_native_fresh_state() -> Result<()> {
+    use airlock_machine_core::qubes_snapshot::Snapshot;
     use airlock_tests::attachment::volume;
+    use serde::Deserialize;
 
     let writable = ["root", "private"].map(|name| {
         volume(&json!({
@@ -325,7 +327,7 @@ fn qubes_installation_guard_uses_native_fresh_state() -> Result<()> {
     else {
         anyhow::bail!("installation decoded as a read-only request");
     };
-    let installation = policy.authorize(input, &snapshot)?;
+    let installation = policy.authorize(input, &Snapshot::deserialize(&snapshot)?)?;
     assert_eq!(installation.plan().target(), "usr-home");
     assert_eq!(installation.pool().name(), "airlock-closure");
     assert_eq!(installation.pool().root(), "/pool");
@@ -384,10 +386,11 @@ fn qubes_installation_guard_uses_native_fresh_state() -> Result<()> {
         "volumes":volumes, "before":snapshot, "after":after,
     });
     airlock_dom0_service::storage_request(verification.clone())?;
-    policy.verify(&installation, &after)?;
+    policy.verify(&installation, &Snapshot::deserialize(&after)?)?;
     let mut replaced = verification;
     replaced["after"]["volumes"][1]["vid"] = json!("replacement-private");
-    assert!(policy.verify(&installation, &replaced["after"]).is_err());
+    let replacement = Snapshot::deserialize(&replaced["after"])?;
+    assert!(policy.verify(&installation, &replacement).is_err());
     assert!(airlock_dom0_service::storage_request(replaced).is_err());
 
     let mut stale = snapshot.clone();
@@ -396,6 +399,7 @@ fn qubes_installation_guard_uses_native_fresh_state() -> Result<()> {
     else {
         unreachable!();
     };
+    let stale = Snapshot::deserialize(&stale)?;
     assert!(policy.authorize(input, &stale).is_err());
     worker["unclassified-effect"] = json!(true);
     assert!(airlock_dom0_service::storage_objects_request(worker).is_err());
