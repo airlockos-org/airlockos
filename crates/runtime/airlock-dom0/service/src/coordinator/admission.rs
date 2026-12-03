@@ -8,6 +8,15 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct AdmissionState<S, R> {
+    // Exact deployed selection, including its serialized extensions.
+    selection: S,
+    // Exact latest transaction, including its serialized extensions.
+    latest: R,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Admission {
     // Version of the protected artifact-admission record.
     schema: MachineAdmissionSchema,
@@ -18,7 +27,7 @@ struct Admission {
     // Boot identity at which the candidate was authorized.
     boot_id: BootId,
     // Deployed selection and transaction at authorization time.
-    state: Value,
+    state: AdmissionState<Value, Value>,
     // Exact permitted system, closure, root and build identities for each guest.
     guests: BTreeMap<GuestName, ExpectedAdmission>,
     // Fingerprint preventing release edits after preparation.
@@ -26,7 +35,7 @@ struct Admission {
 }
 
 impl Coordinator {
-    fn admission_state(&self) -> Result<Value> {
+    fn admission_state(&self) -> Result<AdmissionState<Option<Selection>, Option<Record>>> {
         let latest: Option<Record> = state::optional(&self.state.join("latest.json"))?;
         if let Some(record) = &latest {
             ensure!(
@@ -34,7 +43,7 @@ impl Coordinator {
                 "finish or recover the current deployment and required reboot first"
             );
         }
-        Ok(json!({"selection":self.selection()?,"latest":latest}))
+        Ok(AdmissionState { selection: self.selection()?, latest })
     }
 
     /// Prepare a candidate-bound inactive artifact import for the controller caller only.
@@ -111,7 +120,7 @@ impl Coordinator {
             release: ReleasePath::from_path(&r.path)?,
             caller: caller.into(),
             boot_id: state::boot_id()?,
-            state: self.admission_state()?,
+            state: serde_json::from_value(serde_json::to_value(self.admission_state()?)?)?,
             guests,
             release_fingerprint: r.fingerprint().clone(),
         };
@@ -159,7 +168,7 @@ impl Coordinator {
             "candidate admission identity mismatch"
         );
         ensure!(
-            record.boot_id == state::boot_id()? && record.state == self.admission_state()?,
+            record.boot_id == state::boot_id()? && serde_json::to_value(&record.state)? == serde_json::to_value(self.admission_state()?)?,
             "candidate admission is stale; prepare the release again"
         );
         self.ensure_no_pruning()?;
