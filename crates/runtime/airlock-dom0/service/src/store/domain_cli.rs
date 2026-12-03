@@ -141,11 +141,11 @@ pub(super) fn run(request: Request) -> Result<Value> {
             metadata_size,
         } => Ok(serde_json::to_value(domain::shared_configs(
             &target,
-            &serde_json::from_value(request_value(&admission)?)?,
+            &request_record(&admission)?,
             Some(metadata_size),
         )?)?),
         Operation::VerifySnapshot { domain, request } => {
-            domain::verify_snapshot(&domain, &request_value(&request)?)?;
+            domain::verify_snapshot(&domain, request_record(&request)?)?;
             Ok(json!({"domain":domain,"status":"passed"}))
         }
         Operation::EnsureStore(args) => {
@@ -192,7 +192,7 @@ pub(super) fn run(request: Request) -> Result<Value> {
     }
 }
 
-fn request_value(path: &std::path::Path) -> Result<Value> {
+fn request_record<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T> {
     if path == std::path::Path::new("-") {
         Ok(serde_json::from_reader(std::io::stdin().lock())?)
     } else {

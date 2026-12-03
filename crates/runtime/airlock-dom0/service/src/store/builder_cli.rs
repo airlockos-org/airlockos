@@ -52,12 +52,20 @@ pub(super) fn run(command: Request) -> Result<Value> {
             logical_root,
             pool_name,
             domain,
-        } => builder::volume_configs(
-            &pool_root,
-            logical_root.as_deref().unwrap_or(&pool_root),
-            &pool_name,
-            &domain,
-        ),
+        } => {
+            let definitions = builder::volume_configs(
+                &pool_root,
+                logical_root.as_deref().unwrap_or(&pool_root),
+                &pool_name,
+                &domain,
+            )?;
+            let named: std::collections::BTreeMap<_, _> = definitions
+                .into_iter()
+                .flat_map(|(configs, _)| configs)
+                .map(|config| (config.name.clone(), config))
+                .collect();
+            Ok(serde_json::to_value(named)?)
+        }
         Operation::ReleasePredecessors {
             pool_root,
             domain,

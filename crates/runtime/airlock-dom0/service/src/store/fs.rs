@@ -99,13 +99,6 @@ pub(super) fn write<T: Serialize>(path: &Path, value: &T, mode: u32) -> Result<(
     atomic(path, &data, mode)
 }
 
-pub(super) fn text(value: &Value, key: &str) -> Result<String> {
-    Ok(value[key]
-        .as_str()
-        .with_context(|| format!("missing text field {key}"))?
-        .to_owned())
-}
-
 pub(super) fn component(value: &str) -> Result<&str> {
     ensure!(
         !value.is_empty() && value != "." && value != ".." && !value.contains(['/', '\0']),

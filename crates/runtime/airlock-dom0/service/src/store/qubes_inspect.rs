@@ -1,6 +1,7 @@
 //! Native requests used by the upstream Qubes pool, volume and database adapters.
 //! Qubes owns its objects; Rust owns view policy, filesystem work and lifecycle decisions.
 
+use super::domain::attachment::{WireDefinition, WirePool};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,9 +42,9 @@ enum Request {
         // Explicit consuming VM; must agree with the fresh locked snapshot.
         domain: airlock_nix_core::identity::GuestName,
         // Exact immutable pool definition requested by the coordinator.
-        pool: Value,
+        pool: WirePool,
         // Complete proposed pair, reclassified before any Qubes mutation.
-        volumes: Vec<Value>,
+        volumes: Vec<WireDefinition>,
         // Fresh objects read while the adapter holds Qubes' database lock.
         snapshot: Value,
         // Exact state previously inspected by the Rust storage coordinator.
@@ -53,9 +54,9 @@ enum Request {
         // Same consuming VM checked before installation.
         domain: airlock_nix_core::identity::GuestName,
         // Same checked immutable pool definition.
-        pool: Value,
+        pool: WirePool,
         // Same complete pair checked before installation.
-        volumes: Vec<Value>,
+        volumes: Vec<WireDefinition>,
         // Original writable identities and definitions retained before mutation.
         before: Value,
         // Fresh snapshot inspected before database publication.
@@ -222,12 +223,15 @@ pub(super) fn run() -> Result<Value> {
     );
 
     let request = airlock_nix_core::state::parse_json(&bytes, Path::new("<qubes-storage-query>"))?;
-    execute(request)
+    execute_request(request)
 }
 
 /// Run validated storage policy for both native CLI and loaded Qubes plugins.
 pub(super) fn execute(request: Value) -> Result<Value> {
-    let request: Request = serde_json::from_value(request)?;
+    execute_request(Request::deserialize(request)?)
+}
+
+fn execute_request(request: Request) -> Result<Value> {
     match request {
         Request::PoolRoot { root, create } => Ok(json!({"root": pool_root(&root, create)?})),
         Request::VolumeConfig {
@@ -242,7 +246,7 @@ pub(super) fn execute(request: Value) -> Result<Value> {
             volumes,
             snapshot,
             expected,
-        } => super::domain::authorize_install(&domain, &pool, &volumes, &snapshot, &expected),
+        } => super::domain::authorize_install(&domain, pool, &volumes, &snapshot, &expected),
         Request::VerifyInstalled {
             domain,
             pool,
@@ -250,7 +254,7 @@ pub(super) fn execute(request: Value) -> Result<Value> {
             before,
             after,
         } => {
-            super::domain::verify_installed(&domain, &pool, &volumes, &before, &after)?;
+            super::domain::verify_installed(&domain, pool, &volumes, &before, &after)?;
             Ok(json!({}))
         }
         Request::RequireStopped {

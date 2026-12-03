@@ -1,7 +1,11 @@
 //! Frozen builder bases share package payloads while retaining their own Nix metadata.
 //! A successor must include its predecessor's registrations until stopped-VM handoff completes.
 
-use super::{fs::*, records, records::manifest::GenerationManifest, views};
+use super::{
+    domain::attachment::WireDefinition, fs::*, records, records::manifest::GenerationManifest,
+    views,
+};
+use airlock_deployment_core::attachment::{Definition, Slot};
 use airlock_nix_core::{
     artifact::protocol::Object,
     build_cache::{
@@ -387,14 +391,19 @@ pub(super) fn prepare(
     Ok(descriptor)
 }
 
-pub(super) fn volume_configs(root: &Path, logical: &Path, pool: &str, role: &str) -> Result<Value> {
+pub(super) fn volume_configs(
+    root: &Path,
+    logical: &Path,
+    pool: &str,
+    role: &str,
+) -> Result<Option<([WireDefinition; 2], BuilderDescriptor)>> {
     ensure!(
         ["sys-ctrl", "usr-assistant"].contains(&role),
         "invalid builder role"
     );
     let descriptor_path = root.join("builders").join(format!("{role}.json"));
     if !descriptor_path.try_exists()? {
-        return Ok(json!({}));
+        return Ok(None);
     }
     pool_path(root, &descriptor_path)?;
     let descriptor: BuilderDescriptor = read(&descriptor_path)?;
@@ -427,7 +436,8 @@ pub(super) fn volume_configs(root: &Path, logical: &Path, pool: &str, role: &str
             && pin.closure_hash.is_some(),
         "builder persistent pin mismatch"
     );
-    configs_for_generation(root, logical, pool, domain, &manifest)
+    let definitions = configs_for_generation(root, logical, pool, domain, &manifest)?;
+    Ok(Some((definitions, descriptor)))
 }
 
 /// Describe an authenticated retained builder base, including approved predecessors.
@@ -437,7 +447,7 @@ pub(super) fn configs_for_generation(
     pool: &str,
     domain: &str,
     manifest: &GenerationManifest,
-) -> Result<Value> {
+) -> Result<[WireDefinition; 2]> {
     let descriptor = manifest
         .details
         .builder
@@ -463,43 +473,45 @@ pub(super) fn configs_for_generation(
     let relocate_path =
         |path: &Path| -> Result<PathBuf> { Ok(root.join(path.strip_prefix(logical)?)) };
     pool_path(root, &relocate_path(map_path)?)?;
-    let mut result = json!({});
-    for name in ["builder-store", "builder-data"] {
-        let mut volume = json!({
-            "pool": pool,
-            "rw": false,
-            "snap_on_start": false,
-            "save_on_stop": true,
-            "source": null,
-            "revisions_to_keep": 0,
-            "domain_name": domain,
-            "generation": generation.to_string(),
-            "closure_hash": closure_hash,
-            "manifest_path": records::manifest_path(logical,domain,generation)?,
-            "name": name,
-            "vid": format!("domains/{domain}/generations/{generation}/{name}"),
-        });
-        if name == "builder-data" {
-            volume["view_kind"] = json!("erofs-blob-map");
-            volume["blob_map_path"] = json!(map_path);
-            let size = manifest.store.blob_logical_size;
-            volume["blob_logical_size"] = json!(size);
-            volume["size"] = json!(size);
-        } else {
-            let path = &descriptor.metadata_image;
-            let physical = relocate_path(path)?;
-            pool_path(root, &physical)?;
-            ensure!(
-                fs::metadata(&physical)?.permissions().mode() & 0o222 == 0,
-                "builder metadata is writable"
-            );
-            volume["view_kind"] = json!("metadata-image");
-            volume["view_path"] = json!(path);
-            volume["size"] = json!(fs::metadata(physical)?.len());
-        }
-        result[name] = volume;
-    }
-    Ok(result)
+    let metadata = &descriptor.metadata_image;
+    let physical = relocate_path(metadata)?;
+    pool_path(root, &physical)?;
+    let file = fs::metadata(&physical)?;
+    ensure!(
+        file.permissions().mode() & 0o222 == 0,
+        "builder metadata is writable"
+    );
+    let data_size = manifest
+        .store
+        .blob_logical_size
+        .context("builder blob size missing")?;
+
+    let record_path = records::manifest_path(logical, domain, generation)?;
+    let encode = |slot, path: &Path, size| {
+        WireDefinition::encode(&Definition {
+            slot,
+            pool: pool.into(),
+            domain: domain.into(),
+            generation,
+            closure_hash: closure_hash.to_string(),
+            manifest: record_path
+                .to_str()
+                .context("non-UTF-8 builder manifest")?
+                .into(),
+            path: path
+                .to_str()
+                .context("non-UTF-8 builder volume path")?
+                .into(),
+            size,
+            writable: false,
+            persistent: true,
+            snap_on_start: false,
+        })
+    };
+    Ok([
+        encode(Slot::BuilderStore, metadata, file.len())?,
+        encode(Slot::BuilderData, map_path, data_size)?,
+    ])
 }
 
 fn predecessors_to_release(

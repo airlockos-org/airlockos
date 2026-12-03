@@ -2,15 +2,15 @@
 //! Decimal identifiers, JSON encoding and filesystem authentication are adapter duties;
 //! the deployment core owns pair selection and writable-state preservation decisions.
 
-use super::{Snapshot, Target, generations, snapshot::Volume};
+use super::{Snapshot, Target, WorkerRequest, generations, snapshot::Volume};
 use airlock_deployment_core::attachment::{
     self, AttachmentPlan, CheckedInstallation, Definition, Generation, Pool, Slot, StorePair,
     WritablePair,
 };
-use airlock_nix_core::identity::{GuestName, StoreNamespace};
+use airlock_nix_core::identity::{ClosureHash, GuestName, StoreNamespace};
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{fs, num::NonZeroU64, path::Path};
 
 /// Immutable generation loaded through the existing committed-record validator.
@@ -32,7 +32,7 @@ impl CommittedGeneration {
         })
     }
 
-    pub(super) fn definitions(&self, target: &Target) -> Result<Vec<Value>> {
+    pub(super) fn definitions(&self, target: &Target) -> Result<Vec<WireDefinition>> {
         project(target, &self.receipt, None)
     }
 }
@@ -42,7 +42,7 @@ pub(super) fn project(
     target: &Target,
     receipt: &crate::model::GenerationReceipt,
     metadata_size: Option<u64>,
-) -> Result<Vec<Value>> {
+) -> Result<Vec<WireDefinition>> {
     ensure!(
         receipt.identity.view_backend == "erofs-objectmap",
         "unsupported store view backend"
@@ -85,7 +85,10 @@ pub(super) fn project(
         },
     )
     .context("invalid or mismatched storage generation projection")?;
-    Ok(pair.definitions().iter().map(encode).collect())
+    pair.definitions()
+        .iter()
+        .map(WireDefinition::encode)
+        .collect()
 }
 
 /// Canonical driver identity; numeric rendering is kept at this wire boundary.
@@ -98,40 +101,26 @@ fn vid(definition: &Definition) -> String {
     )
 }
 
-/// Encode only fields selected by the checked definition, with fixed upstream driver semantics.
-fn encode(definition: &Definition) -> Value {
-    let mut wire = json!({
-        "name": definition.slot.name(), "pool": definition.pool, "vid": vid(definition),
-        "rw": definition.writable, "save_on_stop": definition.persistent,
-        "snap_on_start": definition.snap_on_start, "source": null, "revisions_to_keep": 0,
-        "domain_name": definition.domain, "generation": definition.generation.to_string(),
-        "closure_hash": definition.closure_hash, "manifest_path": definition.manifest,
-        "size": definition.size,
-    });
-    match definition.slot {
-        Slot::Store | Slot::BuilderStore => {
-            wire["view_kind"] = json!("metadata-image");
-            wire["view_path"] = json!(definition.path);
-        }
-        Slot::StoreData | Slot::BuilderData => {
-            wire["view_kind"] = json!("erofs-blob-map");
-            wire["blob_map_path"] = json!(definition.path);
-            wire["blob_logical_size"] = json!(definition.size);
-        }
-    }
-    wire
+/// View layout selected by an immutable slot's definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(in crate::store) enum ViewFormat {
+    /// The EROFS metadata device serves its own backing image.
+    MetadataImage,
+    /// The data device maps a checked set of immutable byte ranges.
+    ErofsBlobMap,
 }
 
 /// The accepted wire vocabulary is closed: extra storage effects cannot be silently discarded.
-#[derive(Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WireDefinition {
+pub(in crate::store) struct WireDefinition {
     // Immutable slot decoded through the core's exhaustive selector.
-    name: String,
+    pub(in crate::store) name: String,
     // Requested Qubes storage pool.
-    pool: String,
+    pub(super) pool: String,
     // Canonical driver identity compared with the typed coordinates below.
-    vid: String,
+    pub(super) vid: String,
     // Requested write access, rejected by the core when true.
     rw: bool,
     // Retention of this immutable view after shutdown.
@@ -145,26 +134,57 @@ pub(super) struct WireDefinition {
     // Storage namespace, distinct from the consuming VM for both runtime and build views.
     domain_name: StoreNamespace,
     // Canonical positive decimal generation as persisted by Qubes.
-    generation: String,
+    pub(super) generation: String,
     // Closure identity common to the complete pair.
-    closure_hash: String,
+    pub(super) closure_hash: ClosureHash,
     // Manifest common to the complete pair.
     manifest_path: String,
     // Requested logical volume size.
-    size: u64,
+    pub(super) size: u64,
     // Metadata-image and external-data views have distinct field requirements.
-    view_kind: String,
+    pub(super) view_kind: ViewFormat,
     // Metadata image, present only on metadata slots.
-    view_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) view_path: Option<String>,
     // Filtered external map, present only on data slots.
-    blob_map_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) blob_map_path: Option<String>,
     // Data address space must agree with the Qubes volume size.
+    #[serde(skip_serializing_if = "Option::is_none")]
     blob_logical_size: Option<u64>,
 }
 
 impl WireDefinition {
-    pub(super) fn decode(value: &Value) -> Result<Definition> {
-        let wire: Self = serde_json::from_value(value.clone())?;
+    /// Encode the immutable Qubes fields selected by a semantic volume definition.
+    pub(in crate::store) fn encode(definition: &Definition) -> Result<Self> {
+        let metadata = matches!(definition.slot, Slot::Store | Slot::BuilderStore);
+        Ok(Self {
+            name: definition.slot.name().to_owned(),
+            pool: definition.pool.clone(),
+            vid: vid(definition),
+            rw: definition.writable,
+            save_on_stop: definition.persistent,
+            snap_on_start: definition.snap_on_start,
+            source: None,
+            revisions_to_keep: 0,
+            domain_name: definition.domain.parse()?,
+            generation: definition.generation.to_string(),
+            closure_hash: definition.closure_hash.parse()?,
+            manifest_path: definition.manifest.clone(),
+            size: definition.size,
+            view_kind: if metadata {
+                ViewFormat::MetadataImage
+            } else {
+                ViewFormat::ErofsBlobMap
+            },
+            view_path: metadata.then(|| definition.path.clone()),
+            blob_map_path: (!metadata).then(|| definition.path.clone()),
+            blob_logical_size: (!metadata).then_some(definition.size),
+        })
+    }
+
+    pub(super) fn into_definition(self) -> Result<Definition> {
+        let wire = self;
         let generation: NonZeroU64 = wire.generation.parse()?;
         ensure!(
             generation.to_string() == wire.generation,
@@ -179,7 +199,7 @@ impl WireDefinition {
         let path = match slot {
             Slot::Store | Slot::BuilderStore => {
                 ensure!(
-                    wire.view_kind == "metadata-image"
+                    wire.view_kind == ViewFormat::MetadataImage
                         && wire.blob_map_path.is_none()
                         && wire.blob_logical_size.is_none(),
                     "invalid metadata volume definition"
@@ -188,7 +208,7 @@ impl WireDefinition {
             }
             Slot::StoreData | Slot::BuilderData => {
                 ensure!(
-                    wire.view_kind == "erofs-blob-map"
+                    wire.view_kind == ViewFormat::ErofsBlobMap
                         && wire.view_path.is_none()
                         && wire.blob_logical_size == Some(wire.size),
                     "invalid data volume definition"
@@ -203,7 +223,7 @@ impl WireDefinition {
             pool: wire.pool,
             domain: wire.domain_name.to_string(),
             generation: generation.get(),
-            closure_hash: wire.closure_hash,
+            closure_hash: wire.closure_hash.into(),
             manifest: wire.manifest_path,
             path,
             size: wire.size,
@@ -219,22 +239,38 @@ impl WireDefinition {
     }
 }
 
-/// Decode a closed pool declaration at the worker boundary.
-pub(super) fn pool(value: &Value) -> Result<Pool> {
-    let name = value["name"].as_str().context("missing attachment pool")?;
-    let root = value["root_dir"]
-        .as_str()
-        .context("missing attachment pool root")?;
-    super::super::qubes_inspect::absolute(Path::new(root))?;
-    ensure!(
-        value["driver"] == "airlock-closure" && value["revisions_to_keep"] == 0,
-        "unsupported attachment pool"
-    );
-    ensure!(
-        value.as_object().is_some_and(|fields| fields.len() == 4),
-        "unsupported attachment pool fields"
-    );
-    Pool::new(name.into(), root.into()).context("missing attachment pool identity")
+/// Closed pool declaration shared by the launcher and the isolated worker.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::store) struct WirePool {
+    // Upstream name shared by both immutable volumes.
+    name: String,
+    // Path to the pool's retained generations.
+    root_dir: String,
+    // Only Airlock's immutable closure driver is accepted.
+    driver: String,
+    // Upstream revisions are unsupported for an immutable pool.
+    revisions_to_keep: u64,
+}
+
+impl WirePool {
+    pub(super) fn new(name: &str, root: &str) -> Self {
+        Self {
+            name: name.into(),
+            root_dir: root.into(),
+            driver: "airlock-closure".into(),
+            revisions_to_keep: 0,
+        }
+    }
+
+    pub(super) fn into_pool(self) -> Result<Pool> {
+        super::super::qubes_inspect::absolute(Path::new(&self.root_dir))?;
+        ensure!(
+            self.driver == "airlock-closure" && self.revisions_to_keep == 0,
+            "unsupported attachment pool"
+        );
+        Pool::new(self.name, self.root_dir).context("missing attachment pool identity")
+    }
 }
 
 /// Checked request retained across the isolated worker's serialized transport.
@@ -249,24 +285,34 @@ impl<'a> Installation<'a> {
     pub(super) fn new(
         domain: &GuestName,
         before: &'a Snapshot,
-        pool: &Value,
-        configs: &[Value],
+        pool: WirePool,
+        configs: &[WireDefinition],
     ) -> Result<Self> {
         let definitions = configs
             .iter()
-            .map(WireDefinition::decode)
+            .cloned()
+            .map(WireDefinition::into_definition)
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
-            checked: checked(domain, before, self::pool(pool)?, definitions)?,
+            checked: checked(domain, before, pool.into_pool()?, definitions)?,
             before,
         })
     }
 
-    pub(super) fn wire(&self) -> Value {
+    pub(super) fn wire(&self) -> Result<WorkerRequest<&Snapshot>> {
         let pool = self.checked.pool();
-        json!({"operation": "install", "domain": self.checked.plan().target(), "expected": self.before,
-            "pool": {"name":pool.name(), "root_dir":pool.root(), "driver":"airlock-closure", "revisions_to_keep":0},
-            "volumes": self.checked.plan().definitions().iter().map(encode).collect::<Vec<_>>()})
+        Ok(WorkerRequest::Install {
+            domain: self.checked.plan().target().parse()?,
+            expected: self.before,
+            pool: WirePool::new(pool.name(), pool.root()),
+            volumes: self
+                .checked
+                .plan()
+                .definitions()
+                .iter()
+                .map(WireDefinition::encode)
+                .collect::<Result<_>>()?,
+        })
     }
 
     pub(super) fn check_after(&self, after: &Snapshot) -> Result<()> {
@@ -283,12 +329,7 @@ pub(super) fn checked(
 ) -> Result<CheckedInstallation> {
     before.validate(domain)?;
     super::super::qubes_inspect::absolute(Path::new(pool.root()))?;
-    if let Some(existing) = before.pools.get(pool.name()) {
-        ensure!(
-            existing["driver"] == "airlock-closure" && existing["root_dir"] == pool.root(),
-            "existing Qubes pool differs from the requested driver or root"
-        );
-    }
+    before.verify_pool_identity(pool.name(), pool.root())?;
     let (root, private, references) = before.writable()?;
     for definition in &definitions {
         let id = vid(definition);
@@ -311,8 +352,11 @@ pub(super) fn checked(
     .context(
         "attachment requires an isolated, halted standalone VM and one immutable generation pair",
     )?;
-    let configs = plan.definitions().iter().map(encode).collect::<Vec<_>>();
-    before.frontends(&configs, &frontends(plan.definitions()))?;
+    let names = plan
+        .definitions()
+        .iter()
+        .map(|definition| definition.slot.name());
+    before.frontends(names, &frontends(plan.definitions()))?;
     CheckedInstallation::new(plan, pool).context("attachment volume names another pool")
 }
 
@@ -329,12 +373,16 @@ pub(super) fn check_after(checked: &CheckedInstallation, after: &Snapshot) -> Re
         plan.preserves(&root, &private) && attachment::isolation(&root, &private, &references),
         "storage installation changed or shared writable root/private state"
     );
-    let configs = plan.definitions().iter().map(encode).collect::<Vec<_>>();
+    let configs = plan
+        .definitions()
+        .iter()
+        .map(WireDefinition::encode)
+        .collect::<Result<Vec<_>>>()?;
     ensure!(
         after.matches(&configs),
         "installed Qubes volumes differ from requested configuration"
     );
-    after.frontends(&[], &frontends(plan.definitions()))
+    after.frontends([], &frontends(plan.definitions()))
 }
 
 /// Fixed Xen slots for immutable views; writable disks keep their upstream assignments.

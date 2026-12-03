@@ -1457,8 +1457,8 @@ mod image_index_tests {
         let fixture = tempfile::tempdir()?;
         let root = fixture.path();
         let (store, map) = admitted_view(root, "package")?;
-        let path = PathBuf::from(text(&store, "canonical_blob_map")?);
         let binding = ViewBinding::deserialize(&store)?;
+        let path = &binding.canonical_blob_map;
         fs::write(
             segments::object_metadata(root, "package")?,
             "not parsed at startup",
@@ -1468,9 +1468,9 @@ mod image_index_tests {
 
         let mut changed = map.clone();
         changed["extents"][0]["segment_offset"] = json!(512);
-        write(&path, &changed, 0o644)?;
+        write(path, &changed, 0o644)?;
         assert!(verified_attachment(root, &binding).is_err());
-        write(&path, &map, 0o644)?;
+        write(path, &map, 0o644)?;
         assert!(verified_attachment(root, &binding).is_ok());
 
         let blob = segments::blob(root, "000001")?;
@@ -1484,7 +1484,13 @@ mod image_index_tests {
         assert!(verified_attachment(root, &binding).is_err());
         fs::remove_file(&blob)?;
         fs::write(&blob, vec![0u8; 1024])?;
-        fs::write(text(&store, "canonical_metadata_image")?, "damaged")?;
+        fs::write(
+            binding
+                .canonical_metadata_image
+                .as_deref()
+                .context("fixture metadata missing")?,
+            "damaged",
+        )?;
         assert!(verified_attachment(root, &binding).is_err());
         Ok(())
     }
@@ -1496,13 +1502,13 @@ mod image_index_tests {
         let fixture = tempfile::tempdir()?;
         let root = fixture.path().join("pool");
         let (store, mut map) = admitted_view(&root, "package")?;
-        let path = PathBuf::from(text(&store, "canonical_blob_map")?);
         let binding = ViewBinding::deserialize(&store)?;
-        fs::remove_file(admission_path(&path))?;
+        let path = &binding.canonical_blob_map;
+        fs::remove_file(admission_path(path))?;
         assert!(verified_attachment(&root, &binding).is_err());
         map["extents"][0]["segment_offset"] = json!(512);
-        write(&path, &map, 0o644)?;
-        certify_map(&path, &map)?;
+        write(path, &map, 0o644)?;
+        certify_map(path, &map)?;
         assert!(verified_attachment(&root, &binding).is_ok());
 
         let relocated = fixture.path().join("relocated");

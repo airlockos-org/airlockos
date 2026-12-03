@@ -3,6 +3,7 @@
 //! prevent one VM's private state from becoming another VM's backing storage.
 
 use super::super::domain_cli::Target;
+use super::attachment::{ViewFormat, WireDefinition};
 use airlock_deployment_core::{attachment, inventory::PowerState};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
@@ -222,56 +223,81 @@ impl Snapshot {
     }
 
     pub(super) fn verify_pool(&self, target: &Target) -> Result<()> {
-        if let Some(pool) = self.pools.get(&target.pool_name) {
+        let root = target
+            .pool_root
+            .to_str()
+            .context("non-UTF-8 attachment pool")?;
+        self.verify_pool_identity(&target.pool_name, root)
+    }
+
+    /// Compare only the upstream fields that identify an existing immutable pool.
+    pub(super) fn verify_pool_identity(&self, name: &str, root: &str) -> Result<()> {
+        #[derive(Deserialize)]
+        struct PoolIdentity<'a> {
+            // Driver used by the actual upstream pool.
+            driver: &'a str,
+            // Root spelling persisted by that driver.
+            root_dir: &'a str,
+        }
+
+        if let Some(pool) = self.pools.get(name) {
+            let identity = PoolIdentity::deserialize(pool)?;
             ensure!(
-                pool["driver"] == "airlock-closure"
-                    && pool["root_dir"].as_str() == target.pool_root.to_str(),
+                identity.driver == "airlock-closure" && identity.root_dir == root,
                 "existing Qubes pool differs from the requested driver or root"
             );
         }
         Ok(())
     }
 
-    pub(super) fn matches(&self, desired: &[Value]) -> bool {
+    pub(super) fn matches(&self, desired: &[WireDefinition]) -> bool {
         desired.iter().all(|config| {
-            let Some(name) = config["name"].as_str() else {
+            let Some(volume) = self.volume(&config.name) else {
                 return false;
             };
-            let Some(volume) = self.volume(name) else {
-                return false;
-            };
-            let metadata = config["view_kind"] == "metadata-image";
-            (metadata || config["view_kind"] == "erofs-blob-map")
-                && config_matches(&volume.config, config)
+            // Qubes versions spell primitive fields differently, and driver-owned
+            // extensions stay in the original config for exact observation comparison.
+            serde_json::to_value(config).is_ok_and(|fields| config_matches(&volume.config, &fields))
                 && !volume.rw
                 && !volume.snap_on_start
                 && volume.save_on_stop
                 && volume.source.is_none()
-                && config["pool"] == volume.identity.pool
-                && config["vid"] == volume.identity.vid
-                && config["generation"].as_str() == volume.generation.as_deref()
-                && config["closure_hash"].as_str() == volume.closure_hash.as_deref()
-                && config["size"].as_u64() == Some(volume.size)
-                && if metadata {
-                    config["view_path"].as_str().map(PathBuf::from) == volume.path
-                } else {
-                    config["blob_map_path"].as_str().map(PathBuf::from) == volume.blob_map_path
+                && config.pool == volume.identity.pool
+                && config.vid == volume.identity.vid
+                && Some(config.generation.as_str()) == volume.generation.as_deref()
+                && Some(config.closure_hash.as_str()) == volume.closure_hash.as_deref()
+                && config.size == volume.size
+                && match config.view_kind {
+                    ViewFormat::MetadataImage => {
+                        config.view_path.as_deref().map(PathBuf::from) == volume.path
+                    }
+                    ViewFormat::ErofsBlobMap => {
+                        config.blob_map_path.as_deref().map(PathBuf::from) == volume.blob_map_path
+                    }
                 }
         })
     }
 
-    pub(super) fn frontends(&self, desired: &[Value], expected: &[(&str, &str)]) -> Result<()> {
+    pub(super) fn frontends<'a>(
+        &'a self,
+        desired: impl IntoIterator<Item = &'a str>,
+        expected: &[(&str, &str)],
+    ) -> Result<()> {
         let mut names = self
             .volumes
             .iter()
             .map(|v| v.name.as_str())
             .collect::<Vec<_>>();
-        for config in desired {
-            let name = config["name"].as_str().context("volume has no name")?;
+        for name in desired {
             if !names.contains(&name) {
                 names.push(name);
             }
         }
+
+        ensure!(
+            expected.iter().all(|(name, _)| names.contains(name)),
+            "missing Qubes boot volume"
+        );
 
         let mut extra = b'e';
         for name in names {
@@ -295,11 +321,6 @@ impl Snapshot {
                 );
             }
         }
-        ensure!(
-            expected.iter().all(|(name, _)| self.volume(name).is_some()
-                || desired.iter().any(|c| c["name"] == *name)),
-            "missing Qubes boot volume"
-        );
         Ok(())
     }
 }

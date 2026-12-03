@@ -2,11 +2,14 @@
 //! A running VM keeps its existing boot identity; additive builder handoffs wait
 //! until it stops, and qubesd is restored even when an offline update fails.
 
-mod attachment;
+pub(super) mod attachment;
 
 mod snapshot;
 
-use self::snapshot::Snapshot;
+use self::{
+    attachment::{WireDefinition, WirePool},
+    snapshot::Snapshot,
+};
 use super::{
     builder,
     domain_cli::{Ensure, Target},
@@ -20,6 +23,7 @@ use airlock_nix_core::{
     identity::{ClosureHash, GenerationId, GuestName},
 };
 use anyhow::{Context, Result, anyhow, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -28,7 +32,29 @@ use std::{
     time::Duration,
 };
 
-fn bridge(request: &Value) -> Result<Snapshot> {
+/// Wire declarations shared by the launcher and the locked Qubes worker.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
+pub(super) enum WorkerRequest<Observation> {
+    /// Inspect the named domain without changing its configuration.
+    Snapshot {
+        // Guest identity that the reply must match.
+        domain: GuestName,
+    },
+    /// Install immutable volumes only after their original observation matches a fresh read.
+    Install {
+        // Consuming VM checked against the locked observation.
+        domain: GuestName,
+        // Exact immutable pool to authenticate before using it.
+        pool: WirePool,
+        // Complete proposed volumes, in boot order.
+        volumes: Vec<WireDefinition>,
+        // Keep upstream fields verbatim during the worker's compare-and-swap.
+        expected: Observation,
+    },
+}
+
+fn bridge(request: &WorkerRequest<&Snapshot>) -> Result<Snapshot> {
     let program = std::env::var_os("AIRLOCK_QUBES_OBJECTS_BIN")
         .map(PathBuf::from)
         .map(Ok)
@@ -40,13 +66,17 @@ fn bridge(request: &Value) -> Result<Snapshot> {
     )?
     .checked(&program.to_string_lossy())?;
     let snapshot: Snapshot = serde_json::from_slice(&output)?;
-    let domain: GuestName = serde_json::from_value(request["domain"].clone())?;
-    snapshot.validate(&domain)?;
+    let domain = match request {
+        WorkerRequest::Snapshot { domain } | WorkerRequest::Install { domain, .. } => domain,
+    };
+    snapshot.validate(domain)?;
     Ok(snapshot)
 }
 
 fn snapshot(domain: &GuestName) -> Result<Snapshot> {
-    bridge(&json!({"operation":"snapshot","domain":domain}))
+    bridge(&WorkerRequest::Snapshot {
+        domain: domain.clone(),
+    })
 }
 
 /// Reject shared or derived writable state before importing a root image.
@@ -54,28 +84,51 @@ pub(super) fn verify_native(domain: &GuestName) -> Result<()> {
     snapshot(domain)?.verify_isolation()
 }
 
+/// Reloaded Qubes objects and the exact declarations produced by image planning.
+#[derive(Deserialize)]
+pub(super) struct SnapshotCheck {
+    // Observed upstream state independently reloaded from the database.
+    snapshot: Snapshot,
+    // Expected immutable volumes for this VM.
+    volumes: Vec<WireDefinition>,
+    // Source identity expected in VM features.
+    source: String,
+}
+
 /// Check the image constructor's reloaded Qubes objects without contacting a daemon.
-pub(super) fn verify_snapshot(domain: &GuestName, request: &Value) -> Result<()> {
-    let snapshot: Snapshot = serde_json::from_value(request["snapshot"].clone())?;
+pub(super) fn verify_snapshot(domain: &GuestName, request: SnapshotCheck) -> Result<()> {
+    let SnapshotCheck {
+        snapshot,
+        volumes: configs,
+        source,
+    } = request;
     snapshot.validate(domain)?;
     snapshot.verify_isolation()?;
-    let configs: Vec<Value> = serde_json::from_value(request["volumes"].clone())?;
+    for config in &configs {
+        config.clone().into_definition()?;
+    }
     let metadata = configs
         .iter()
-        .find(|config| config["name"] == "store")
+        .find(|config| config.name == "store")
         .context("missing expected metadata volume")?;
     let data = configs
         .iter()
-        .find(|config| config["name"] == "store-data")
+        .find(|config| config.name == "store-data")
         .context("missing expected external-data volume")?;
     for (feature, value) in [
-        ("airlock-store-generation", &metadata["generation"]),
-        ("airlock-store-closure-hash", &metadata["closure_hash"]),
-        ("airlock-store-view-image", &metadata["view_path"]),
-        ("airlock-store-blob-map", &data["blob_map_path"]),
+        (
+            "airlock-store-generation",
+            Some(metadata.generation.as_str()),
+        ),
+        (
+            "airlock-store-closure-hash",
+            Some(metadata.closure_hash.as_str()),
+        ),
+        ("airlock-store-view-image", metadata.view_path.as_deref()),
+        ("airlock-store-blob-map", data.blob_map_path.as_deref()),
     ] {
         ensure!(
-            value.as_str() == Some(snapshot.feature(feature)),
+            value == Some(snapshot.feature(feature)),
             "prepared store feature binding mismatch: {feature}"
         );
     }
@@ -85,10 +138,7 @@ pub(super) fn verify_snapshot(domain: &GuestName, request: &Value) -> Result<()>
         "prepared store would require boot-time mutation: {domain}"
     );
     ensure!(
-        snapshot.feature("airlock-store-source")
-            == request["source"]
-                .as_str()
-                .context("missing source binding")?
+        snapshot.feature("airlock-store-source") == source
             && snapshot.feature("airlock-store-mode") == "shared-closure"
             && snapshot.feature("airlock-store-view-backend") == "erofs-objectmap",
         "prepared store feature mismatch"
@@ -97,7 +147,7 @@ pub(super) fn verify_snapshot(domain: &GuestName, request: &Value) -> Result<()>
     if ["usr-assistant", "sys-ctrl"].contains(&domain.as_str()) {
         expected.extend([("builder-store", "xvdg"), ("builder-data", "xvdh")]);
     }
-    snapshot.frontends(&[], &expected)
+    snapshot.frontends([], &expected)
 }
 
 fn load(target: &Target, generation: u64) -> Result<GenerationReceipt> {
@@ -115,7 +165,7 @@ pub(super) fn shared_configs(
     target: &Target,
     admission: &GenerationReceipt,
     metadata_size: Option<u64>,
-) -> Result<Vec<Value>> {
+) -> Result<Vec<WireDefinition>> {
     attachment::project(target, admission, metadata_size)
 }
 
@@ -297,7 +347,7 @@ pub(super) fn ensure(args: &Ensure) -> Result<InstalledStorageReceipt> {
     let vm = snapshot(&target.domain)?;
     vm.verify_isolation()?;
     vm.verify_pool(target)?;
-    let mut projected = vec![json!({"name":"store"}), json!({"name":"store-data"})];
+    let mut projected = vec!["store", "store-data"];
     let mut frontends = vec![
         ("store", target.device.as_str()),
         ("store-data", target.blob_device.as_str()),
@@ -305,7 +355,7 @@ pub(super) fn ensure(args: &Ensure) -> Result<InstalledStorageReceipt> {
     if ["usr-assistant", "sys-ctrl"].contains(&target.domain.as_str()) {
         if let Some((configs, descriptor)) = builder_configs(target)? {
             check_builder(target, &vm, &configs, &descriptor)?;
-            projected.extend(configs);
+            projected.extend(["builder-store", "builder-data"]);
             frontends.extend([("builder-store", "xvdg"), ("builder-data", "xvdh")]);
         } else {
             ensure!(
@@ -316,7 +366,7 @@ pub(super) fn ensure(args: &Ensure) -> Result<InstalledStorageReceipt> {
             );
         }
     }
-    vm.frontends(&projected, &frontends)?;
+    vm.frontends(projected, &frontends)?;
 
     let source_current = vm.feature("airlock-store-source") == args.source
         && vm.feature("airlock-store-mode") == "shared-closure"
@@ -340,7 +390,7 @@ pub(super) fn ensure(args: &Ensure) -> Result<InstalledStorageReceipt> {
 
     let mut result = if unchanged {
         vm.frontends(
-            &[],
+            [],
             &[
                 ("store", &target.device),
                 ("store-data", &target.blob_device),
@@ -409,11 +459,15 @@ pub(super) fn switch(target: &Target, generation: u64) -> Result<InstalledStorag
     install_shared(target, &admission, &vm, &admission.identity.source)
 }
 
-fn install(target: &Target, before: &Snapshot, configs: &[Value]) -> Result<Snapshot> {
+fn install(target: &Target, before: &Snapshot, configs: &[WireDefinition]) -> Result<Snapshot> {
     before.verify_pool(target)?;
-    let pool = json!({"name":target.pool_name,"driver":"airlock-closure","root_dir":target.pool_root,"revisions_to_keep":0});
-    let request = attachment::Installation::new(&target.domain, before, &pool, configs)?;
-    let result = bridge(&request.wire())?;
+    let root = target
+        .pool_root
+        .to_str()
+        .context("non-UTF-8 attachment pool")?;
+    let pool = WirePool::new(&target.pool_name, root);
+    let request = attachment::Installation::new(&target.domain, before, pool, configs)?;
+    let result = bridge(&request.wire()?)?;
     request.check_after(&result)?;
 
     // Reload after save: the in-memory objects alone do not establish persistence.
@@ -426,42 +480,30 @@ fn install(target: &Target, before: &Snapshot, configs: &[Value]) -> Result<Snap
 /// Decode serialized worker declarations once; this never creates installation authority.
 #[cfg(feature = "qubes")]
 pub(crate) fn objects_request(value: Value) -> Result<airlock_qubes::storage::Request> {
-    use airlock_qubes::storage::{InstallInput, Request};
-    use serde::Deserialize;
+    objects_from_wire(WorkerRequest::deserialize(value)?)
+}
 
-    #[derive(Deserialize)]
-    #[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
-    enum Wire {
-        Snapshot {
-            /// Explicit inspected VM; dom0 and invalid guest names are rejected.
-            domain: GuestName,
-        },
-        Install {
-            /// Consuming VM whose identity is checked again against the locked snapshot.
-            domain: GuestName,
-            /// Closed pool declaration, decoded below into the semantic pool type.
-            pool: Value,
-            /// Closed wire definitions, decoded once before entering the adapter.
-            volumes: Vec<Value>,
-            /// Complete prior observation used only for locked comparison.
-            expected: Value,
-        },
-    }
-    Ok(match serde_json::from_value(value)? {
-        Wire::Snapshot { domain } => Request::Snapshot {
+/// Translate decoded worker records to untrusted declarations for the locked policy.
+#[cfg(feature = "qubes")]
+pub(super) fn objects_from_wire(
+    wire: WorkerRequest<Value>,
+) -> Result<airlock_qubes::storage::Request> {
+    use airlock_qubes::storage::{InstallInput, Request};
+    Ok(match wire {
+        WorkerRequest::Snapshot { domain } => Request::Snapshot {
             target: domain.to_string(),
         },
-        Wire::Install {
+        WorkerRequest::Install {
             domain,
             pool,
             volumes,
             expected,
         } => Request::Install(InstallInput {
             target: domain.to_string(),
-            pool: attachment::pool(&pool)?,
+            pool: pool.into_pool()?,
             definitions: volumes
-                .iter()
-                .map(attachment::WireDefinition::decode)
+                .into_iter()
+                .map(WireDefinition::into_definition)
                 .collect::<Result<_>>()?,
             expected,
         }),
@@ -505,8 +547,8 @@ impl airlock_qubes::storage::Policy for ObjectsPolicy {
 /// Repeat semantic checks while Qubes holds its database lock and return only checked fields.
 pub(super) fn authorize_install(
     domain: &GuestName,
-    pool: &Value,
-    volumes: &[Value],
+    pool: WirePool,
+    volumes: &[WireDefinition],
     observed: &Value,
     expected: &Value,
 ) -> Result<Value> {
@@ -515,14 +557,16 @@ pub(super) fn authorize_install(
         "Qubes storage changed since it was inspected"
     );
     let snapshot: Snapshot = serde_json::from_value(observed.clone())?;
-    Ok(attachment::Installation::new(domain, &snapshot, pool, volumes)?.wire())
+    Ok(serde_json::to_value(
+        attachment::Installation::new(domain, &snapshot, pool, volumes)?.wire()?,
+    )?)
 }
 
 /// Refuse database publication if the adapter changed either writable volume or its isolation.
 pub(super) fn verify_installed(
     domain: &GuestName,
-    pool: &Value,
-    volumes: &[Value],
+    pool: WirePool,
+    volumes: &[WireDefinition],
     before: &Value,
     after: &Value,
 ) -> Result<()> {
@@ -542,10 +586,13 @@ fn install_shared(
         ("store", target.device.as_str()),
         ("store-data", target.blob_device.as_str()),
     ];
-    inspected.frontends(&configs, &frontends)?;
+    inspected.frontends(
+        configs.iter().map(|config| config.name.as_str()),
+        &frontends,
+    )?;
     let created = configs
         .iter()
-        .filter_map(|c| c["name"].as_str())
+        .map(|config| config.name.as_str())
         .filter(|name| inspected.volume(name).is_none())
         .map(str::to_owned)
         .collect();
@@ -568,7 +615,7 @@ fn install_shared(
             "domain started before storage installation"
         );
         let persisted = install(target, &before, &configs)?;
-        persisted.frontends(&[], &frontends)?;
+        persisted.frontends([], &frontends)?;
 
         generations::switch(
             &target.pool_root,
@@ -658,41 +705,20 @@ fn receipt(
     }
 }
 
-fn builder_configs(target: &Target) -> Result<Option<(Vec<Value>, BuilderDescriptor)>> {
+fn builder_configs(target: &Target) -> Result<Option<([WireDefinition; 2], BuilderDescriptor)>> {
     let _lock = PoolLock::acquire(&target.pool_root.join("admission.lock"))?;
-    let configs = builder::volume_configs(
+    builder::volume_configs(
         &target.pool_root,
         &target.pool_root,
         &target.pool_name,
         target.domain.as_str(),
-    )?;
-    if configs
-        .as_object()
-        .context("invalid builder volumes")?
-        .is_empty()
-    {
-        return Ok(None);
-    }
-    let descriptor = read(
-        &target
-            .pool_root
-            .join("builders")
-            .join(format!("{}.json", target.domain)),
-    )?;
-    // Metadata must precede external data regardless of JSON map key ordering.
-    Ok(Some((
-        ["builder-store", "builder-data"]
-            .iter()
-            .map(|name| configs[name].clone())
-            .collect(),
-        descriptor,
-    )))
+    )
 }
 
 fn check_builder(
     target: &Target,
     vm: &Snapshot,
-    configs: &[Value],
+    configs: &[WireDefinition],
     descriptor: &BuilderDescriptor,
 ) -> Result<bool> {
     for volume in &vm.volumes {
@@ -705,7 +731,7 @@ fn check_builder(
     }
     let attached = configs
         .iter()
-        .filter(|c| vm.volume(c["name"].as_str().unwrap_or("")).is_some())
+        .filter(|config| vm.volume(&config.name).is_some())
         .count();
     ensure!(
         attached == 0 || attached == configs.len(),
@@ -721,16 +747,21 @@ fn check_builder(
         .volume("builder-store")
         .context("missing builder metadata")?
         .config;
-    let generation: GenerationId = current["generation"]
-        .as_str()
-        .context("invalid builder generation")?
-        .parse()?;
-    let closure: ClosureHash = text(current, "closure_hash")?.parse()?;
+    #[derive(Deserialize)]
+    struct PreviousCoordinates {
+        // Qubes persists generations as decimal text.
+        generation: String,
+        // Closure identity checked against the descriptor's authorized history.
+        closure_hash: ClosureHash,
+    }
+
+    let coordinates = PreviousCoordinates::deserialize(current)?;
+    let generation: GenerationId = coordinates.generation.parse()?;
     let predecessor = descriptor
         .identity
         .predecessors()
         .iter()
-        .find(|old| old.generation == generation && old.closure_hash == closure)
+        .find(|old| old.generation == generation && old.closure_hash == coordinates.closure_hash)
         .context("unapproved persistent builder base transition")?;
     let _lock = PoolLock::acquire(&target.pool_root.join("admission.lock"))?;
     let domain = format!("{domain}-build-store", domain = target.domain);
@@ -752,12 +783,8 @@ fn check_builder(
         &domain,
         &manifest,
     )?;
-    let expected = ["builder-store", "builder-data"]
-        .iter()
-        .map(|name| previous[name].clone())
-        .collect::<Vec<_>>();
     ensure!(
-        vm.matches(&expected),
+        vm.matches(&previous),
         "builder volumes do not match one complete immutable predecessor"
     );
     Ok(true)
@@ -777,7 +804,10 @@ fn ensure_builder(target: &Target) -> Result<Attachment> {
     };
     let attached = check_builder(target, &vm, &configs, &descriptor)?;
     let frontends = [("builder-store", "xvdg"), ("builder-data", "xvdh")];
-    vm.frontends(&configs, &frontends)?;
+    vm.frontends(
+        configs.iter().map(|config| config.name.as_str()),
+        &frontends,
+    )?;
     let unchanged = vm.matches(&configs);
     if attached && vm.running {
         return Ok(Attachment::default());
@@ -791,7 +821,7 @@ fn ensure_builder(target: &Target) -> Result<Attachment> {
             current.matches(&configs),
             "builder volumes changed before completing handoff"
         );
-        current.frontends(&[], &frontends)?;
+        current.frontends([], &frontends)?;
         if !current.running {
             builder::release_predecessors(&target.pool_root, target.domain.as_str(), &descriptor)?;
         }
@@ -805,34 +835,21 @@ fn ensure_builder(target: &Target) -> Result<Attachment> {
 
     let created = configs
         .iter()
-        .filter_map(|config| {
-            let name = config["name"].as_str()?;
-            vm.volume(name).is_none().then(|| name.to_owned())
-        })
+        .filter(|config| vm.volume(&config.name).is_none())
+        .map(|config| config.name.clone())
         .collect();
     let ((), restarted, was_active) = with_qubesd_stopped(&integration_root(), || {
         let _lock = PoolLock::acquire(&target.pool_root.join("admission.lock"))?;
-        let current = builder::volume_configs(
+        let (current, current_descriptor) = builder::volume_configs(
             &target.pool_root,
             &target.pool_root,
             &target.pool_name,
             target.domain.as_str(),
-        )?;
+        )?
+        .context("builder base disappeared before attachment")?;
+        ensure!(current == configs, "builder base changed before attachment");
         ensure!(
-            ["builder-store", "builder-data"]
-                .iter()
-                .map(|name| current[name].clone())
-                .collect::<Vec<_>>()
-                == configs,
-            "builder base changed before attachment"
-        );
-        ensure!(
-            read::<BuilderDescriptor>(
-                &target
-                    .pool_root
-                    .join("builders")
-                    .join(format!("{}.json", target.domain))
-            )? == descriptor,
+            current_descriptor == descriptor,
             "builder descriptor changed before attachment"
         );
         let before = snapshot(&target.domain)?;
@@ -845,7 +862,7 @@ fn ensure_builder(target: &Target) -> Result<Attachment> {
             "builder started before completing its handoff"
         );
         let persisted = install(target, &before, &configs)?;
-        persisted.frontends(&[], &frontends)?;
+        persisted.frontends([], &frontends)?;
 
         builder::release_predecessors(&target.pool_root, target.domain.as_str(), &descriptor)?;
         Ok(())
