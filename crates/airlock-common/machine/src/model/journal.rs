@@ -108,6 +108,19 @@ pub enum GuestGenerationEntry {
 }
 
 /// Optional recovery links and diagnostics retained alongside an activation journal.
+/// Evidence that a guest retained its boot identity and reconnected to its GUI provider.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GuiReconnectEvidence {
+    /// Provider whose current Xen identity was checked.
+    pub provider: GuestName,
+    /// Guest boot identity observed before and after reconnection.
+    pub boot_id: BootId,
+    /// Xen ID reported for the provider, in its original decimal spelling.
+    pub gui_xid: String,
+    /// Connection status reported by the guest.
+    pub status: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct JournalDetails {
     /// Durable authorization-to-execution handoff required at publication.
@@ -129,7 +142,7 @@ pub struct JournalDetails {
     pub gui_preserved: Option<BTreeMap<GuestName, GuiSnapshot>>,
     /// Reconnection result retained for recovery diagnostics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gui_reconnected: Option<Value>,
+    pub gui_reconnected: Option<BTreeMap<GuestName, GuiReconnectEvidence>>,
     /// Original transaction this recovery attempt continues or rolls back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_of: Option<TransactionId>,

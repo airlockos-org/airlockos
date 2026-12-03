@@ -100,8 +100,8 @@ impl Coordinator {
         Ok(snapshots)
     }
 
-    pub(super) fn gui_verify(&self, snapshots: &BTreeMap<GuestName, GuiSnapshot>) -> Result<Value> {
-        let mut result = serde_json::Map::new();
+    pub(super) fn gui_verify(&self, snapshots: &BTreeMap<GuestName, GuiSnapshot>) -> Result<BTreeMap<GuestName, crate::model::GuiReconnectEvidence>> {
+        let mut result = BTreeMap::new();
         for (name, snapshot) in snapshots {
             let row = self.runner.text(
                 "qvm-ls",
@@ -166,9 +166,14 @@ impl Coordinator {
             }
 
             ensure!(connected, "{name}: GUI reconnection timed out");
-            result.insert(name.to_string(),json!({"provider":provider,"boot_id":snapshot.boot_id,"gui_xid":xid,"status":format!("connected {xid}")}));
+            result.insert(name.clone(), crate::model::GuiReconnectEvidence {
+                provider: snapshot.provider.clone(),
+                boot_id: snapshot.boot_id.clone(),
+                gui_xid: xid.to_owned(),
+                status: format!("connected {xid}"),
+            });
         }
 
-        Ok(Value::Object(result))
+        Ok(result)
     }
 }
