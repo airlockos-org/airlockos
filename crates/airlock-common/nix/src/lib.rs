@@ -43,6 +43,8 @@ pub mod build_cache;
 
 pub mod builder_store;
 
+pub mod verification;
+
 pub mod job;
 
 pub mod review;

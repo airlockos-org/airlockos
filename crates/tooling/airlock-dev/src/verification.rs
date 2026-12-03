@@ -2,22 +2,8 @@
 
 use crate::support;
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use airlock_nix_core::verification::{VerusPin, VerusVersion};
 use std::{fs, path::Path, process::Command};
-
-#[derive(Deserialize)]
-struct Pin {
-    // Release identity checked against the executable before verification.
-    version: String,
-    // Upstream source identity, independent of the human-readable version.
-    commit: String,
-    // Exact rustup toolchain used by this Verus compiler.
-    rust: String,
-    // Immutable release asset, shared with the Rust-authored Nix package.
-    url: String,
-    // SHA-256 checked before any downloaded executable is unpacked or run.
-    sha256: String,
-}
 
 /// Optionally prepare tools, then verify the production crates and their dependencies.
 pub(crate) fn run(root: &Path, prepare: bool) -> Result<u8> {
@@ -25,7 +11,7 @@ pub(crate) fn run(root: &Path, prepare: bool) -> Result<u8> {
         std::env::consts::OS == "linux" && std::env::consts::ARCH == "x86_64",
         "the pinned Verus distribution currently supports x86_64 Linux"
     );
-    let pin: Pin = serde_json::from_slice(&fs::read(root.join("crates/verus.json"))?)?;
+    let pin: VerusPin = serde_json::from_slice(&fs::read(root.join("crates/verus.json"))?)?;
     let cache = airlock_dev_paths::root()?
         .join("cache/verus")
         .join(&pin.version);
@@ -74,11 +60,11 @@ pub(crate) fn run(root: &Path, prepare: bool) -> Result<u8> {
         tools.join("verus").is_file(),
         "run make verify-prepare or enter the verification Nix shell first"
     );
-    let version: serde_json::Value = serde_json::from_slice(&support::output(
+    let version: VerusVersion = serde_json::from_slice(&support::output(
         Command::new(tools.join("verus")).args(["--version", "--output-json"]),
     )?)?;
     ensure!(
-        version["verus"]["version"] == pin.version && version["verus"]["commit"] == pin.commit,
+        version.verus.version == pin.version && version.verus.commit == pin.commit,
         "Verus executable does not match verus.json"
     );
 

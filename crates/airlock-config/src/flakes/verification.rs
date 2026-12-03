@@ -4,14 +4,14 @@ use rusix::{interop::raw::NixValue, nix_record, nix_text};
 
 /// Pin the release archive independently of nixpkgs' Verus version.
 pub(super) fn package(pkgs: &NixValue) -> NixValue {
-    let pin: serde_json::Value =
+    let pin: airlock_nix_core::verification::VerusPin =
         serde_json::from_str(include_str!("../../../verus.json")).expect("checked-in Verus pin");
     pkgs.clone().select("stdenvNoCC.mkDerivation").call(nix_record! {
         "pname": "airlock-verus",
-        "version": pin["version"].as_str().unwrap(),
+        "version": pin.version.as_str(),
         "src": pkgs.clone().select("fetchurl").call(nix_record! {
-            "url": pin["url"].as_str().unwrap(),
-            "sha256": pin["sha256"].as_str().unwrap(),
+            "url": pin.url.as_str(),
+            "sha256": pin.sha256.as_str(),
         }),
         "nativeBuildInputs": NixValue::list([
             pkgs.clone().select("unzip"), pkgs.clone().select("autoPatchelfHook"),
