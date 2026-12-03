@@ -30,6 +30,34 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// One timestamped boot-supervisor event written to the attempt log.
+#[derive(Serialize)]
+struct BootEvent<'a, S> {
+    // Attempt to which the event belongs.
+    boot_id: &'a AttemptId,
+    // Operator-facing description of the transition.
+    detail: &'a str,
+    // Seconds on the monotonic clock, for ordering events within this boot.
+    monotonic_seconds: f64,
+    // Boot stage that emitted the event.
+    stage: &'a str,
+    // Stage-specific status at the time of publication.
+    status: S,
+    // Wall-clock timestamp for correlation with other logs.
+    time: String,
+}
+
+/// Marker that gates the current attempt pending acknowledgement of the failed boot.
+#[derive(Serialize)]
+struct RecoveryRequired<'a> {
+    // Current boot in which the recovery gate applies.
+    boot_id: &'a AttemptId,
+    // Previous incomplete boot whose evidence is available for recovery.
+    failed_boot_id: &'a AttemptId,
+    // Wire version of the marker.
+    schema: &'static str,
+}
+
 /// Boot-supervision operation selected by a trusted local unit or restricted RPC wrapper.
 #[derive(Args)]
 pub(crate) struct Request {
@@ -191,7 +219,14 @@ impl Supervisor {
         let path = self.logs.join(id.to_string()).join("events.jsonl");
         state::directory(path.parent().context("event has no directory")?)?;
         let clock = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-        let value = json!({"boot_id":id,"time":timestamp()?,"monotonic_seconds":clock.tv_sec as f64 + clock.tv_nsec as f64 / 1e9,"stage":stage,"status":status,"detail":detail});
+        let value = BootEvent {
+            boot_id: id,
+            detail,
+            monotonic_seconds: clock.tv_sec as f64 + clock.tv_nsec as f64 / 1e9,
+            stage,
+            status,
+            time: timestamp()?,
+        };
         let mut line = serde_json::to_vec(&value)?;
         line.push(b'\n');
 
@@ -297,7 +332,11 @@ impl Supervisor {
         {
             state::save(
                 &self.runtime.join("recovery-required.json"),
-                &json!({"schema":"airlock.boot-recovery.v1","failed_boot_id":recovered,"boot_id":self.id}),
+                &RecoveryRequired {
+                    boot_id: &self.id,
+                    failed_boot_id: &recovered,
+                    schema: "airlock.boot-recovery.v1",
+                },
             )?;
             if self.marker()?.is_some_and(|m| m.boot_id == recovered) {
                 state::unlink(&self.state.join("in-progress.json"))?;
@@ -341,7 +380,11 @@ impl Supervisor {
             // Publish the gate before consuming the durable evidence of interruption.
             state::save(
                 &self.runtime.join("recovery-required.json"),
-                &json!({"schema":"airlock.boot-recovery.v1","failed_boot_id":recovered,"boot_id":self.id}),
+                &RecoveryRequired {
+                    boot_id: &self.id,
+                    failed_boot_id: recovered.as_ref().context("missing recovered boot")?,
+                    schema: "airlock.boot-recovery.v1",
+                },
             )?;
             let mut current = self.current()?;
             current.previous_boot_id = recovered.clone();

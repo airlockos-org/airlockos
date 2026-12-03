@@ -4,7 +4,7 @@ use super::{Supervisor, model::AttemptId};
 use crate::{process::Runner, state};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{Mode, OFlags, open};
-use serde_json::json;
+use serde::Serialize;
 use std::{
     fs::{self, File},
     io::{Read, Write},
@@ -13,6 +13,15 @@ use std::{
 };
 
 const COPY_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Index of files successfully copied into one attempt snapshot.
+#[derive(Serialize)]
+struct CopiedDiagnostics<'a> {
+    // Attempt whose diagnostics were collected.
+    boot_id: &'a AttemptId,
+    // Snapshot-relative paths in collection order.
+    files: Vec<String>,
+}
 
 fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("diagnostic file has no parent")?;
@@ -97,7 +106,10 @@ impl Supervisor {
         }
         state::save(
             &destination.join("copied.json"),
-            &json!({"boot_id":id,"files":copied}),
+            &CopiedDiagnostics {
+                boot_id: id,
+                files: copied,
+            },
         )
     }
 
