@@ -13,7 +13,7 @@ use airlock_nix_core::{
         ApplyInputs, ArchivedConfiguration, ResolutionRecord, ResolvedConfiguration,
         setup::{SetupSchema, SetupSummary},
         system::{ApplyReceipt, ApplyStatus},
-        vault::{AttemptSchema, DeploymentArchiveReceipt, DeploymentAttempt},
+        vault::{ApplyAttempt, AttemptSchema, DeploymentArchiveReceipt, DeploymentAttempt},
     },
     identity::{GitRevision, GuestName},
 };
@@ -223,11 +223,32 @@ struct Apply {
 
 impl Apply {
     /// Publish the compatibility apply receipt with both paths and embedded observations.
-    fn receipt(&self, status: CheckStatus, reason: &str) -> Result<Value> {
-        let commit = self.commit.as_ref().map_or("", GitRevision::as_str);
-        let mut receipt = json!({"schema":AttemptSchema::Apply, "status":status,"reason":reason,"stage":self.stage,"staging":self.request.staging,"validator":self.request.validator,"vault":self.request.vault,"candidate_commit":commit,"deployment_id":self.deployment,"deployment_archive_service":io::setting("AIRLOCK_CONFIG_DEPLOYMENT_ARCHIVE_SERVICE","airlock.Config.ArchiveDeployment")});
+    fn receipt<'a>(&'a self, status: CheckStatus, reason: &'a str) -> Result<impl Serialize + 'a> {
+        #[derive(Serialize)]
+        struct Report<'a> {
+            /// Identity and outcome that the vault checks against the deployment attempt.
+            #[serde(flatten)]
+            attempt: ApplyAttempt,
+            /// Explanation presented to the operator.
+            reason: &'a str,
+            /// Final or partial operation selected by the caller.
+            stage: &'a str,
+            /// VM supplying the candidate.
+            staging: &'a GuestName,
+            /// VM that validated the candidate.
+            validator: &'a GuestName,
+            /// VM that archives the deployment evidence.
+            vault: &'a GuestName,
+            /// Configured qrexec service name for the deployment archive operation.
+            deployment_archive_service: String,
+            /// Artifact paths and embedded helper reports for diagnostics.
+            #[serde(flatten)]
+            details: BTreeMap<&'static str, Value>,
+        }
+
+        let mut details = BTreeMap::new();
         for (key, file, _) in ARTIFACTS.iter().chain(LOGS) {
-            receipt[*key] = json!(self.operation.file(file));
+            details.insert(*key, json!(self.operation.file(file)));
         }
         for (key, file) in [
             ("archive", "config-archive.json"),
@@ -256,7 +277,7 @@ impl Apply {
             ("deployment", "config-deployment.json"),
             ("deployment_archive", "config-vault-deployment-archive.json"),
         ] {
-            receipt[key] = io::optional(&self.operation.file(file));
+            details.insert(key, io::optional(&self.operation.file(file)));
         }
         for (key, file) in [
             ("deployment_record", "config-deployment.json"),
@@ -271,8 +292,26 @@ impl Apply {
             ),
             ("validated_candidate_tar", "config-candidate-validated.tar"),
         ] {
-            receipt[key] = json!(self.operation.file(file));
+            details.insert(key, json!(self.operation.file(file)));
         }
+        let receipt = Report {
+            attempt: ApplyAttempt {
+                schema: AttemptSchema::Apply,
+                status,
+                deployment_id: self.deployment.clone(),
+                candidate_commit: self.commit.clone(),
+            },
+            reason,
+            stage: &self.stage,
+            staging: &self.request.staging,
+            validator: &self.request.validator,
+            vault: &self.request.vault,
+            deployment_archive_service: io::setting(
+                "AIRLOCK_CONFIG_DEPLOYMENT_ARCHIVE_SERVICE",
+                "airlock.Config.ArchiveDeployment",
+            ),
+            details,
+        };
         io::save(&self.operation.file("config-apply.json"), &receipt)?;
         Ok(receipt)
     }
@@ -709,7 +748,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
     };
     let receipt = apply.receipt(status, &reason)?;
     if result.is_ok() {
-        println!("{receipt}");
+        println!("{receipt}", receipt = serde_json::to_string(&receipt)?);
     }
     result
 }

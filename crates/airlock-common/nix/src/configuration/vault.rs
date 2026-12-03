@@ -28,6 +28,21 @@ pub struct DeploymentAttempt {
     pub candidate_commit: GitRevision,
 }
 
+/// Apply report coordinates shared by the dom0 writer and the configuration vault.
+/// An early failure can lack a selected commit. Archival still requires a matching commit.
+#[derive(Deserialize, Serialize)]
+pub struct ApplyAttempt {
+    /// Apply report protocol within the deployment archive.
+    pub schema: AttemptSchema,
+    /// Observed outcome of applying the candidate.
+    pub status: CheckStatus,
+    /// Identifier shared with the other documents for this deployment.
+    pub deployment_id: String,
+    /// Selected candidate, encoded as an empty string when apply failed before selection.
+    #[serde(default, with = "super::optional_revision")]
+    pub candidate_commit: Option<GitRevision>,
+}
+
 /// Version of the vault's candidate archive response.
 #[derive(Deserialize, Serialize)]
 pub enum CandidateArchiveSchema {

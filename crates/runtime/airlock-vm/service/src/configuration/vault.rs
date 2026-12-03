@@ -12,8 +12,9 @@ use airlock_nix_core::{
         setup::SetupSummary,
         system::{ApplyReceipt, ApplyStatus},
         vault::{
-            AttemptSchema, CandidateArchiveReceipt, CandidateArchiveSchema, CandidateArchiveStatus,
-            DeploymentArchiveReceipt, DeploymentArchiveSchema, DeploymentAttempt,
+            ApplyAttempt, AttemptSchema, CandidateArchiveReceipt, CandidateArchiveSchema,
+            CandidateArchiveStatus, DeploymentArchiveReceipt, DeploymentArchiveSchema,
+            DeploymentAttempt,
         },
     },
     identity::GitRevision,
@@ -477,13 +478,13 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
         archived.candidate_commit == revision,
         "archived candidate differs from deployment"
     );
-    let apply: DeploymentAttempt =
+    let apply: ApplyAttempt =
         airlock_nix_core::state::read_json(&temporary.path().join("apply.json"), 16 * 1024 * 1024)?;
     ensure!(
         apply.schema == AttemptSchema::Apply
             && apply.status == status
             && apply.deployment_id == id
-            && apply.candidate_commit == revision,
+            && apply.candidate_commit.as_ref() == Some(&revision),
         "apply outcome or identity differs from deployment"
     );
     ensure!(

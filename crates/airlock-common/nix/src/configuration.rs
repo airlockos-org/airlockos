@@ -437,7 +437,7 @@ pub struct StagingImportReceipt {
     /// Repository selected by staging.
     pub repo: std::path::PathBuf,
     /// Commit present after import. The legacy wire format uses an empty string if there is none.
-    #[serde(with = "staging_current")]
+    #[serde(with = "optional_revision")]
     pub current_commit: Option<GitRevision>,
     /// Candidate that staging received and checked.
     pub candidate_commit: GitRevision,
@@ -445,7 +445,7 @@ pub struct StagingImportReceipt {
     pub dirty: String,
 }
 
-mod staging_current {
+mod optional_revision {
     use crate::identity::GitRevision;
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
