@@ -6,6 +6,7 @@ use super::*;
 use airlock_firewall_parameters::{Limits, MAX_DOCUMENT_BYTES};
 use airlock_nix_core::runtime::protocol::{
     FIREWALL_SETTINGS_FILE, FirewallSettingsSchema, FirewallSettingsUpdate, MachineFirewallStatus,
+    control::STATUS_REQUEST,
 };
 
 /// Read a bounded regular file from the commit itself, independent of the worktree.
@@ -127,11 +128,7 @@ pub(super) fn execute(
     if !matches!(profile, "usb-lab" | "qemu-lab") {
         return Ok(None);
     }
-    let status = process::rpc(
-        "airlock.Ctrl.MachineControl",
-        &json!({"schema":"airlock.machine-control.v1","action":"status"}),
-        None,
-    )?;
+    let status = process::rpc("airlock.Ctrl.MachineControl", &STATUS_REQUEST, None)?;
     let status: MachineFirewallStatus = serde_json::from_value(status)?;
     let firewall = "sys-firewall".parse()?;
     let Some(baseline) = status

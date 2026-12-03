@@ -4,59 +4,11 @@
 
 use super::*;
 use crate::model::StorePath;
-use serde::Deserialize;
+use airlock_nix_core::runtime::protocol::control::{
+    MachineControlAction as Control, MachineControlRequest,
+};
 
-pub(super) const SCHEMA: &str = "airlock.machine-control.v1";
-
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
-enum Control {
-    // Empty struct variants reject extra fields; serde unit variants discard them.
-    Status {},
-    Verify {},
-    Resume {},
-    Rollback {},
-    TrashList {},
-    ReleaseList {},
-    TrashPurge {
-        // Exact retired-VM record; traversal and option-like names are rejected.
-        identity: String,
-        // Must repeat the complete target before irreversible removal.
-        confirm: String,
-        // Explicit permission to waive the ordinary trash retention interval.
-        #[serde(default)]
-        before_expiry: bool,
-    },
-    ReleasePrunePlan {
-        // Existing recorded release whose deletion blockers should be reported.
-        release: ReleasePath,
-        // Exact trash records exempted from the ordinary retention interval.
-        #[serde(default)]
-        allow_unexpired_trash: Vec<String>,
-    },
-    ReleasePrune {
-        // Existing recorded release selected for irreversible removal.
-        release: ReleasePath,
-        // Must repeat the complete release path before deletion.
-        confirm: ReleasePath,
-        // Exact trash records exempted from the ordinary retention interval.
-        #[serde(default)]
-        allow_unexpired_trash: Vec<String>,
-    },
-    ReleaseRetain {
-        // Existing recorded release whose manual retention marker changes.
-        release: ReleasePath,
-        // Wire values are strings, matching the public machine client protocol.
-        retain: Retain,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Retain {
-    True,
-    False,
-}
+pub(super) use airlock_nix_core::runtime::protocol::control::SCHEMA;
 
 fn record_name(name: &str) -> Result<()> {
     ensure!(
@@ -89,13 +41,8 @@ impl Receiver {
     }
 
     pub(super) fn control(&self, input: &mut impl BufRead) -> Result<Value> {
-        let mut raw: Value = message(input, 65536)?;
-        let object = raw.as_object_mut().context("invalid control request")?;
-        ensure!(
-            object.remove("schema") == Some(json!(SCHEMA)),
-            "unsupported machine control schema"
-        );
-        let request: Control = serde_json::from_value(raw)?;
+        let MachineControlRequest::V1(request): MachineControlRequest<ReleasePath, String> =
+            message(input, 65536)?;
         let mut args = Vec::<String>::new();
         let (action, synchronous) = match request {
             Control::Status {} => ("status", true),
@@ -148,11 +95,7 @@ impl Receiver {
                 args.extend([
                     release.to_string(),
                     "--retain".into(),
-                    match retain {
-                        Retain::True => "true",
-                        Retain::False => "false",
-                    }
-                    .into(),
+                    retain.as_str().into(),
                 ]);
                 ("release-retain", true)
             }

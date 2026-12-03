@@ -4,7 +4,15 @@
 use crate::submit;
 use airlock_nix_core::{
     identity::{GuestName, JobId},
-    runtime::{Result, process::OwnedChild, protocol::Action, report, require},
+    runtime::{
+        Result,
+        process::OwnedChild,
+        protocol::{
+            Action,
+            control::{MachineControlAction as Control, MachineControlRequest, ReleaseRetention},
+        },
+        report, require,
+    },
     store_path::StorePath,
 };
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
@@ -120,8 +128,7 @@ struct Prune {
 }
 
 /// Retention is a string on the existing dom0 protocol, rather than a JSON boolean.
-#[derive(Clone, Copy, Debug, Serialize, ValueEnum)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum Retention {
     True,
     False,
@@ -177,57 +184,6 @@ impl FromStr for RecordedRelease {
     }
 }
 
-#[derive(Serialize)]
-#[serde(tag = "action", rename_all = "kebab-case")]
-enum Control {
-    Status,
-    Verify,
-    Resume,
-    Rollback,
-    TrashList,
-    TrashPurge {
-        /// Record selected for permanent removal.
-        identity: TrashIdentity,
-        /// Exact record identity repeated by the caller.
-        confirm: TrashIdentity,
-        /// Whether the request explicitly permits early removal.
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        before_expiry: bool,
-    },
-    ReleasePrunePlan {
-        /// Recorded release to inspect for removal blockers.
-        release: RecordedRelease,
-        /// Explicit exceptions; omitted when the normal expiry policy applies.
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        allow_unexpired_trash: Vec<TrashIdentity>,
-    },
-    ReleaseList,
-    ReleasePrune {
-        /// Exact recorded release selected for removal.
-        release: RecordedRelease,
-        /// Complete release path repeated by the caller.
-        confirm: RecordedRelease,
-        /// Explicit early-removal exceptions to dom0's retention checks.
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        allow_unexpired_trash: Vec<TrashIdentity>,
-    },
-    ReleaseRetain {
-        /// Release whose retention marker is being changed.
-        release: RecordedRelease,
-        /// String-valued retention choice expected by the existing wire protocol.
-        retain: Retention,
-    },
-}
-
-#[derive(Serialize)]
-struct Request {
-    /// Existing dom0 control protocol; this record grants no authority by itself.
-    schema: &'static str,
-    /// Operation with only the fields valid for that operation.
-    #[serde(flatten)]
-    action: Control,
-}
-
 fn invalid(message: &str) -> ! {
     Arguments::command()
         .error(clap::error::ErrorKind::ValueValidation, message)
@@ -258,11 +214,11 @@ fn run(command: MachineCommand) -> Result<u8> {
             return submit::source(Action::GuestApply, Some(guest.target), guest.source.repo);
         }
         MachineCommand::ReviewStatus { request_id } => return submit::review_status(request_id),
-        MachineCommand::Status => Control::Status,
-        MachineCommand::Verify => Control::Verify,
-        MachineCommand::Resume => Control::Resume,
-        MachineCommand::Rollback => Control::Rollback,
-        MachineCommand::TrashList => Control::TrashList,
+        MachineCommand::Status => Control::Status {},
+        MachineCommand::Verify => Control::Verify {},
+        MachineCommand::Resume => Control::Resume {},
+        MachineCommand::Rollback => Control::Rollback {},
+        MachineCommand::TrashList => Control::TrashList {},
         MachineCommand::TrashPurge {
             identity,
             confirm,
@@ -284,7 +240,7 @@ fn run(command: MachineCommand) -> Result<u8> {
                 allow_unexpired_trash: plan.allow_unexpired_trash,
             }
         }
-        MachineCommand::ReleaseList => Control::ReleaseList,
+        MachineCommand::ReleaseList => Control::ReleaseList {},
         MachineCommand::ReleasePrune { plan, confirm } => {
             prune_limit(&plan);
             if plan.release != confirm {
@@ -296,15 +252,16 @@ fn run(command: MachineCommand) -> Result<u8> {
                 allow_unexpired_trash: plan.allow_unexpired_trash,
             }
         }
-        MachineCommand::ReleaseRetain { release, retain } => {
-            Control::ReleaseRetain { release, retain }
-        }
+        MachineCommand::ReleaseRetain { release, retain } => Control::ReleaseRetain {
+            release,
+            retain: match retain {
+                Retention::True => ReleaseRetention::True,
+                Retention::False => ReleaseRetention::False,
+            },
+        },
     };
 
-    let mut request = serde_json::to_vec(&Request {
-        schema: "airlock.machine-control.v1",
-        action,
-    })?;
+    let mut request = serde_json::to_vec(&MachineControlRequest::V1(action))?;
     request.push(b'\n');
     require(
         request.len() <= 65536,
