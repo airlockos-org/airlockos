@@ -330,11 +330,23 @@ pub(super) fn run(command: Request) -> Result<Value> {
         Operation::MarkRunning {
             generation: g,
             volume,
-        } => records::running(&root, &g.domain, g.generation, &volume, true),
+        } => Ok(serde_json::to_value(records::running(
+            &root,
+            &g.domain,
+            g.generation,
+            &volume,
+            true,
+        )?)?),
         Operation::ClearRunning {
             generation: g,
             volume,
-        } => records::running(&root, &g.domain, g.generation, &volume, false),
+        } => Ok(serde_json::to_value(records::running(
+            &root,
+            &g.domain,
+            g.generation,
+            &volume,
+            false,
+        )?)?),
         Operation::ResolveRoot {
             domain,
             root_source,

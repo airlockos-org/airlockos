@@ -301,16 +301,54 @@ pub(super) fn running_path(
         .join(format!("{}.json", component(volume)?)))
 }
 
-pub(super) fn running(
-    root: &Path,
-    domain: &str,
+/// Result of updating one exact running storage reference.
+#[derive(Serialize)]
+pub(super) struct RunningReceipt<'a> {
+    // Wire version for running reference replies.
+    schema: &'static str,
+    // Store whose reference directory was updated.
+    pool_root: &'a Path,
+    // Domain storage namespace.
+    domain: &'a str,
+    // Generation whose physical storage is pinned or released.
+    generation: u64,
+    // Volume whose current reference was updated.
+    volume: &'a str,
+    // Action-specific outcome and evidence.
+    #[serde(flatten)]
+    outcome: RunningOutcome,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum RunningOutcome {
+    Running {
+        // Manifest bound to the published physical reference.
+        manifest: PathBuf,
+    },
+    Cleared {
+        // Whether a reference existed and was removed.
+        removed: bool,
+    },
+}
+
+pub(super) fn running<'a>(
+    root: &'a Path,
+    domain: &'a str,
     selected: u64,
-    volume: &str,
+    volume: &'a str,
     mark: bool,
-) -> Result<Value> {
+) -> Result<RunningReceipt<'a>> {
     let path = running_path(root, domain, selected, volume)?;
     pool_path(root, &path)?;
-    let mut result = json!({"schema":"airlock.closure-store.running-ref.v1","status":if mark { "running" } else { "cleared" },"pool_root":root,"domain":domain,"generation":selected,"volume":volume});
+    let receipt = |outcome| RunningReceipt {
+        schema: "airlock.closure-store.running-ref.v1",
+        pool_root: root,
+        domain,
+        generation: selected,
+        volume,
+        outcome,
+    };
     if !mark {
         let removed = path.try_exists()? || path.is_symlink();
         remove(&path)?;
@@ -319,8 +357,7 @@ pub(super) fn running(
             let _ = fs::remove_dir(parent);
             let _ = fs::remove_dir(parent.parent().context("missing domain parent")?);
         }
-        result["removed"] = json!(removed);
-        return Ok(result);
+        return Ok(receipt(RunningOutcome::Cleared { removed }));
     }
     let manifest = load_generation(root, domain, selected)?;
     let binding = manifest.store.binding;
@@ -341,8 +378,9 @@ pub(super) fn running(
     pin.blob_map = Some(binding.canonical_blob_map);
     pin.started_at = Some(now());
     write(&path, &pin, 0o644)?;
-    result["manifest"] = json!(manifest_path);
-    Ok(result)
+    Ok(receipt(RunningOutcome::Running {
+        manifest: manifest_path,
+    }))
 }
 
 pub(super) fn manifests(root: &Path) -> Result<Vec<PathBuf>> {

@@ -65,7 +65,7 @@ fn admission_selection_running_pins_and_gc() -> Result<()> {
         true
     );
 
-    store.run(&[
+    let running_receipt = store.run(&[
         "pool",
         "mark-running",
         "--pool-root",
@@ -77,6 +77,9 @@ fn admission_selection_running_pins_and_gc() -> Result<()> {
         "--volume",
         "store-data",
     ])?;
+    assert_eq!(running_receipt["status"], "running");
+    assert!(running_receipt["manifest"].is_string());
+    assert!(running_receipt.get("removed").is_none());
     let collected = store.run(&[
         "pool",
         "gc",
@@ -117,7 +120,7 @@ fn admission_selection_running_pins_and_gc() -> Result<()> {
     );
     assert_eq!(fs::read(&running)?, physical_pin);
     fs::write(&manifest, saved)?;
-    store.run(&[
+    let clear_receipt = store.run(&[
         "pool",
         "clear-running",
         "--pool-root",
@@ -129,6 +132,9 @@ fn admission_selection_running_pins_and_gc() -> Result<()> {
         "--volume",
         "store-data",
     ])?;
+    assert_eq!(clear_receipt["status"], "cleared");
+    assert_eq!(clear_receipt["removed"], true);
+    assert!(clear_receipt.get("manifest").is_none());
     // Original journal pins protect a generation after it is neither selected nor running.
     for _ in 0..2 {
         let kept = store.run(&[
