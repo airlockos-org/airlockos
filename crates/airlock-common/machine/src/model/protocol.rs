@@ -340,14 +340,7 @@ pub struct ApprovalRecord {
 }
 
 /// Progress observation used for choosing which status to display.
-#[derive(Debug, Deserialize, Serialize)]
-pub struct ReviewProgress {
-    /// Time at which this stage last made observable progress.
-    pub last_progress_at: f64,
-    /// Display details forwarded from the progress collector.
-    #[serde(flatten)]
-    pub details: BTreeMap<String, Value>,
-}
+pub use airlock_nix_core::runtime::progress::ProgressSnapshot as ReviewProgress;
 
 /// Protected approval with current deployment and progress observations attached.
 #[derive(Debug, Deserialize, Serialize)]

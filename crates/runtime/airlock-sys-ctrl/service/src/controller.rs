@@ -840,7 +840,7 @@ fn status(id: &JobId, refresh: bool) -> Result<Value> {
     let store = StateStore::open(&records::root()?)?;
     let directory = records::root()?.join("progress").join(id.as_str());
     match airlock_nix_core::runtime::progress::status(&directory) {
-        Ok(Some(progress)) => value["progress"] = progress,
+        Ok(Some(progress)) => value["progress"] = serde_json::to_value(progress)?,
         Ok(None) => (),
         Err(error) => value["progress_error"] = json!(error.to_string()),
     }

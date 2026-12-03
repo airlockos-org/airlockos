@@ -129,7 +129,6 @@ impl Transcript {
             if part.ends_with(b"\n") {
                 if let Some(frame) = self.lines[stream].strip_prefix(b"@airlock-progress ")
                     && let Ok(event) = serde_json::from_slice::<progress::Event>(frame)
-                    && event.schema == "airlock.progress.v1"
                 {
                     if let Some(previous) = summary
                         .phases
@@ -308,8 +307,8 @@ pub(crate) fn run(root: &Path, arguments: &[OsString]) -> Result<u8> {
         "failed"
     };
     for event in &mut summary.phases {
-        if matches!(event.state.as_str(), "started" | "progress" | "heartbeat") {
-            event.state = "failed".into();
+        if !event.state.is_terminal() {
+            event.state = progress::StageState::Failed;
             event.error = Some("install command ended without a terminal stage event".into());
         }
     }

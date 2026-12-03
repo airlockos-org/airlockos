@@ -1,8 +1,9 @@
 //! Request diagnostics travel on stderr; stdout remains the command's result protocol.
 //! Remote events describe observations only and never supply paths or control decisions.
 
+use crate::wire::string_enum;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -19,6 +20,37 @@ const PREFIX: &str = "@airlock-progress ";
 const MAX_EVENT: usize = 4000;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+string_enum! {
+    /// Wire version carried by structured diagnostics on stderr.
+    pub enum EventSchema ("progress event schema") {
+        /// Scoped stage timing and observations.
+        V1 => "airlock.progress.v1",
+    }
+}
+
+string_enum! {
+    /// Lifecycle of an observed stage, independent of deployment authority.
+    pub enum StageState ("progress stage state") {
+        /// An operation started.
+        Started => "started",
+        /// New measured work was observed.
+        Progress => "progress",
+        /// An ongoing stage remains alive without new measured work.
+        Heartbeat => "heartbeat",
+        /// The stage completed successfully.
+        Completed => "completed",
+        /// The stage failed or was interrupted.
+        Failed => "failed",
+    }
+}
+
+impl StageState {
+    /// Return whether the stage has no more work after this observation.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed)
+    }
+}
+
 thread_local! {
     static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
     static ACTIVE: RefCell<BTreeMap<String, (Event, Instant)>> = const { RefCell::new(BTreeMap::new()) };
@@ -31,7 +63,7 @@ thread_local! {
 #[serde(deny_unknown_fields)]
 pub struct Event {
     /// Version identifying this diagnostic protocol.
-    pub schema: String,
+    pub schema: EventSchema,
     /// Span identity qualified by emitter, process, start time and local sequence.
     pub id: String,
     /// VM or computer which measured the duration.
@@ -39,13 +71,13 @@ pub struct Event {
     /// Concrete operation, such as packing or receiving artifacts.
     pub stage: String,
     /// Stage lifecycle: started, progress, heartbeat, completed or failed.
-    pub state: String,
+    pub state: StageState,
     /// Emitter's wall-clock Unix seconds, never subtracted across machines.
     pub timestamp: f64,
     /// Duration measured with the emitter's monotonic clock.
     pub elapsed_seconds: f64,
     /// Measured counters or a bounded current activity description.
-    pub metrics: Value,
+    pub metrics: Map<String, Value>,
     /// Error associated with a failed stage.
     pub error: Option<String>,
 }
@@ -70,7 +102,7 @@ impl Span {
             .trim()
             .to_owned();
         let event = Event {
-            schema: "airlock.progress.v1".into(),
+            schema: EventSchema::V1,
             id: format!(
                 "{source}:{pid}:{time}:{sequence}",
                 pid = std::process::id(),
@@ -79,10 +111,10 @@ impl Span {
             ),
             source,
             stage: stage.into(),
-            state: "started".into(),
+            state: StageState::Started,
             timestamp: super::now(),
             elapsed_seconds: 0.0,
-            metrics: json!({}),
+            metrics: Map::new(),
             error: None,
         };
         emit(&event);
@@ -96,13 +128,11 @@ impl Span {
 
     /// Publish actual counters, at most four times per second unless a stage finishes.
     pub fn update(&mut self, metrics: Value) {
-        if let (Some(current), Some(update)) =
-            (self.event.metrics.as_object_mut(), metrics.as_object())
-        {
-            current.extend(update.clone());
+        if let Value::Object(update) = metrics {
+            self.event.metrics.extend(update);
         }
         if self.updated.elapsed() >= Duration::from_millis(250) {
-            self.publish("progress", None);
+            self.publish(StageState::Progress, None);
         }
     }
 
@@ -113,12 +143,12 @@ impl Span {
 
     /// Close a successful stage and retain its final counters.
     pub fn complete(mut self) {
-        self.publish("completed", None);
+        self.publish(StageState::Completed, None);
         self.finished = true;
     }
 
-    fn publish(&mut self, state: &str, error: Option<String>) {
-        self.event.state = state.into();
+    fn publish(&mut self, state: StageState, error: Option<String>) {
+        self.event.state = state;
         self.event.timestamp = super::now();
         self.event.elapsed_seconds = self.started.elapsed().as_secs_f64();
         self.event.error = error;
@@ -130,7 +160,10 @@ impl Span {
 impl Drop for Span {
     fn drop(&mut self) {
         if !self.finished {
-            self.publish("failed", Some("stage interrupted before completion".into()));
+            self.publish(
+                StageState::Failed,
+                Some("stage interrupted before completion".into()),
+            );
         }
     }
 }
@@ -144,9 +177,9 @@ pub fn phase<T, E: std::fmt::Display>(
     let result = operation();
     span.publish(
         if result.is_ok() {
-            "completed"
+            StageState::Completed
         } else {
-            "failed"
+            StageState::Failed
         },
         result
             .as_ref()
@@ -159,9 +192,9 @@ pub fn phase<T, E: std::fmt::Display>(
 
 fn emit(event: &Event) {
     ACTIVE.with_borrow_mut(|active| {
-        if matches!(event.state.as_str(), "completed" | "failed") {
+        if event.state.is_terminal() {
             active.remove(&event.id);
-        } else if event.state != "heartbeat" {
+        } else if event.state != StageState::Heartbeat {
             let started = active
                 .get(&event.id)
                 .map(|(_, start)| *start)
@@ -179,12 +212,14 @@ fn emit(event: &Event) {
 fn wire(event: &Event) -> Option<String> {
     let mut event = event.clone();
     event.error = event.error.map(|error| error.chars().take(512).collect());
-    if let Some(activity) = event.metrics.get("activity").and_then(Value::as_str) {
-        event.metrics["activity"] = json!(activity.chars().take(256).collect::<String>());
+    if let Some(Value::String(activity)) = event.metrics.get_mut("activity") {
+        *activity = activity.chars().take(256).collect();
     }
     let mut bytes = serde_json::to_string(&event).ok()?;
     if bytes.len() > MAX_EVENT {
-        event.metrics = json!({"details_truncated":true});
+        event.metrics = [("details_truncated".into(), Value::Bool(true))]
+            .into_iter()
+            .collect();
         bytes = serde_json::to_string(&event).ok()?;
     }
     (bytes.len() <= MAX_EVENT).then(|| format!("{PREFIX}{bytes}\n"))
@@ -201,15 +236,9 @@ pub fn receive(line: &[u8]) -> bool {
     let Ok(event) = serde_json::from_slice::<Event>(bytes) else {
         return false;
     };
-    if event.schema != "airlock.progress.v1"
-        || !matches!(
-            event.state.as_str(),
-            "started" | "progress" | "heartbeat" | "completed" | "failed"
-        )
-        || event.id.len() > 256
+    if event.id.len() > 256
         || event.source.len() > 128
         || event.stage.len() > 128
-        || !event.metrics.is_object()
         || !event.elapsed_seconds.is_finite()
         || event.elapsed_seconds < 0.0
         || !event.timestamp.is_finite()
@@ -231,6 +260,66 @@ fn observe(event: &Event) {
     });
 }
 
+/// Stage observation augmented with the controller's receipt and ordering information.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RecordedEvent {
+    /// Observation supplied by the stage emitter.
+    #[serde(flatten)]
+    event: Event,
+    /// Wall-clock time at which the recorder saw this event.
+    received_at: f64,
+    /// Duration since the recording began, measured on the recorder's clock.
+    request_elapsed_seconds: f64,
+    /// Position of this observation in the recorder's sequence.
+    sequence: u64,
+    /// Sequence position of the first observation of this stage.
+    started_sequence: u64,
+}
+
+string_enum! {
+    enum SnapshotSchema ("progress snapshot schema") {
+        /// Bounded view of the request's recorded stages.
+        V1 => "airlock.progress-status.v1",
+    }
+}
+
+/// Latest bounded request progress shared by the recorder, dom0 and sys-ctrl.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ProgressSnapshot<Observation = RecordedEvent> {
+    /// Format of the saved observation.
+    schema: SnapshotSchema,
+    /// Stage selected for display, including a terminal request when it finishes.
+    current: Observation,
+    /// Active stages, newest start first and bounded for display.
+    active: Vec<Observation>,
+    /// Latest observation for every retained stage.
+    operations: Vec<Observation>,
+    /// Number of observations received by the recorder.
+    sequence: u64,
+    /// Time at which the recorder last observed actual progress.
+    pub last_progress_at: f64,
+    /// Time when the current snapshot was published.
+    last_observation_at: f64,
+    /// Request duration measured on the recorder's monotonic clock.
+    request_elapsed_seconds: f64,
+    /// Local log paths added when status is read for display.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logs: Option<ProgressLogs>,
+    /// Diagnostic extensions a newer writer may add to the view.
+    #[serde(flatten)]
+    details: Map<String, Value>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ProgressLogs {
+    /// Local host or VM holding the recorded logs.
+    source: String,
+    /// Structured append-only stage log.
+    events: std::path::PathBuf,
+    /// Helper stderr transcript.
+    stderr: std::path::PathBuf,
+}
+
 /// A private request event log and its atomically replaced, bounded status projection.
 struct Recorder {
     // Directory chosen locally by the request owner, never by incoming events.
@@ -238,7 +327,7 @@ struct Recorder {
     // Append-only detailed event history.
     log: File,
     // Latest event for each stage invocation, retaining completed attempts.
-    operations: BTreeMap<String, Value>,
+    operations: BTreeMap<String, RecordedEvent>,
     // Total received events, including repeats of a stage's progress.
     sequence: u64,
     // Request start on the controller's own clock.
@@ -261,31 +350,26 @@ impl Recorder {
             let oldest = self
                 .operations
                 .iter()
-                .min_by_key(|(_, event)| {
-                    (
-                        !matches!(event["state"].as_str(), Some("completed" | "failed")),
-                        event["sequence"].as_u64(),
-                    )
-                })
+                .min_by_key(|(_, event)| (!event.event.state.is_terminal(), event.sequence))
                 .map(|(id, _)| id.clone());
             if let Some(id) = oldest {
                 self.operations.remove(&id);
             }
         }
         self.sequence += 1;
-        if event.state != "heartbeat" {
+        if event.state != StageState::Heartbeat {
             self.last_progress = super::now();
         }
-        let mut value = serde_json::to_value(event)?;
-        value["received_at"] = json!(super::now());
-        value["request_elapsed_seconds"] = json!(self.started.elapsed().as_secs_f64());
-        value["sequence"] = json!(self.sequence);
-        value["started_sequence"] = self
-            .operations
-            .get(&event.id)
-            .and_then(|old| old.get("started_sequence"))
-            .cloned()
-            .unwrap_or(json!(self.sequence));
+        let value = RecordedEvent {
+            event: event.clone(),
+            received_at: super::now(),
+            request_elapsed_seconds: self.started.elapsed().as_secs_f64(),
+            sequence: self.sequence,
+            started_sequence: self
+                .operations
+                .get(&event.id)
+                .map_or(self.sequence, |old| old.started_sequence),
+        };
         let bytes = serde_json::to_vec(&value)?;
         if self.bytes < 64 * 1024 * 1024 {
             self.log.write_all(&bytes)?;
@@ -293,23 +377,17 @@ impl Recorder {
             self.bytes += bytes.len() + 1;
         }
         self.operations.insert(event.id.clone(), value.clone());
-        let terminal = matches!(event.stage.as_str(), "request" | "activation")
-            && matches!(event.state.as_str(), "completed" | "failed");
+        let terminal =
+            matches!(event.stage.as_str(), "request" | "activation") && event.state.is_terminal();
         let mut active = self
             .operations
             .values()
-            .filter(|event| {
-                !terminal
-                    && matches!(
-                        event["state"].as_str(),
-                        Some("started" | "progress" | "heartbeat")
-                    )
-            })
+            .filter(|event| !terminal && !event.event.state.is_terminal())
             .collect::<Vec<_>>();
-        active.sort_by_key(|event| std::cmp::Reverse(event["started_sequence"].as_u64()));
+        active.sort_by_key(|event| std::cmp::Reverse(event.started_sequence));
         active.truncate(32);
         if !terminal
-            && event.state != "failed"
+            && event.state != StageState::Failed
             && !active.is_empty()
             && self
                 .snapshot_at
@@ -318,12 +396,18 @@ impl Recorder {
             return Ok(());
         }
         self.snapshot_at = Some(Instant::now());
-        let current = active
-            .iter()
-            .max_by_key(|event| event["started_sequence"].as_u64())
-            .map(|event| (*event).clone())
-            .unwrap_or(value);
-        let snapshot = json!({"schema":"airlock.progress-status.v1", "current":current, "active":active, "operations":self.operations.values().collect::<Vec<_>>(), "sequence":self.sequence, "last_progress_at":self.last_progress, "last_observation_at":super::now(), "request_elapsed_seconds":self.started.elapsed().as_secs_f64()});
+        let snapshot = ProgressSnapshot {
+            schema: SnapshotSchema::V1,
+            current: active.first().copied().unwrap_or(&value),
+            active,
+            operations: self.operations.values().collect(),
+            sequence: self.sequence,
+            last_progress_at: self.last_progress,
+            last_observation_at: super::now(),
+            request_elapsed_seconds: self.started.elapsed().as_secs_f64(),
+            logs: None,
+            details: Map::new(),
+        };
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
         serde_json::to_writer(&mut file, &snapshot)?;
         file.persist(self.directory.join("status.json"))
@@ -380,12 +464,19 @@ pub fn record_to(directory: &Path) -> io::Result<Recording> {
 }
 
 /// Read the latest snapshot without mutating the request or interpreting diagnostics as decisions.
-pub fn status(directory: &Path) -> io::Result<Option<Value>> {
+pub fn status(directory: &Path) -> io::Result<Option<ProgressSnapshot>> {
     match File::open(directory.join("status.json")) {
         Ok(file) => {
-            let mut value: Value =
+            let mut value: ProgressSnapshot =
                 serde_json::from_reader(file.take(8 * 1024 * 1024)).map_err(io::Error::other)?;
-            value["logs"] = json!({"source":fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim(),"events":directory.join("events.jsonl"), "stderr":directory.join("tools.stderr.log")});
+            value.logs = Some(ProgressLogs {
+                source: fs::read_to_string("/proc/sys/kernel/hostname")
+                    .unwrap_or_default()
+                    .trim()
+                    .into(),
+                events: directory.join("events.jsonl"),
+                stderr: directory.join("tools.stderr.log"),
+            });
             Ok(Some(value))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -499,7 +590,7 @@ pub fn heartbeat() {
             .values()
             .map(|(event, started)| {
                 let mut event = event.clone();
-                event.state = "heartbeat".into();
+                event.state = StageState::Heartbeat;
                 event.timestamp = super::now();
                 event.elapsed_seconds = started.elapsed().as_secs_f64();
                 event
@@ -532,14 +623,16 @@ fn activity(bytes: &[u8]) {
             .max_by_key(|(_, start)| *start)
             .map(|(event, start)| {
                 let mut event = event.clone();
-                event.state = "progress".into();
+                event.state = StageState::Progress;
                 event.timestamp = super::now();
                 event.elapsed_seconds = start.elapsed().as_secs_f64();
-                event.metrics["activity"] = json!(
+                event.metrics.insert(
+                    "activity".into(),
                     String::from_utf8_lossy(bytes)
                         .chars()
                         .take(1024)
                         .collect::<String>()
+                        .into(),
                 );
                 event
             })
@@ -581,7 +674,8 @@ mod tests {
             remote.stage = "receiving_payload".into();
             remote.timestamp = super::super::now() + 86400.0;
             remote.elapsed_seconds = 2.5;
-            remote.metrics = json!({"bytes_completed":10,"bytes_total":20});
+            remote.metrics =
+                serde_json::from_value(json!({"bytes_completed":10,"bytes_total":20}))?;
             let frame = format!("{PREFIX}{}\n", serde_json::to_string(&remote)?);
             let mut frames = Frames::default();
             for chunk in frame.as_bytes().chunks(7) {
@@ -593,7 +687,7 @@ mod tests {
             assert_eq!(observed["elapsed_seconds"], 2.5);
             assert_eq!(observed["metrics"]["bytes_completed"], 10);
             assert!(observed.get("decision").is_none());
-            remote.state = "failed".into();
+            remote.state = StageState::Failed;
             remote.error = Some("receiver rejected checksum".into());
             assert!(receive(
                 format!("{PREFIX}{}", serde_json::to_string(&remote)?).as_bytes()
@@ -602,14 +696,17 @@ mod tests {
             Err(io::Error::other("transfer failed"))
         });
         assert!(result.is_err());
-        let observed = status(temporary.path())?.unwrap();
+        let observed = serde_json::to_value(status(temporary.path())?.unwrap())?;
         assert_eq!(observed["current"]["state"], "failed");
         assert_eq!(observed["current"]["error"], "transfer failed");
         assert!(observed["active"].as_array().unwrap().is_empty());
         assert!(!receive(b"@airlock-progress {}"));
         let mut large = Span::start("bounded_diagnostics");
         large.event.error = Some("界".repeat(4000));
-        large.event.metrics = json!({"activity":"界".repeat(4000)});
+        large
+            .event
+            .metrics
+            .insert("activity".into(), "界".repeat(4000).into());
         let encoded = wire(&large.event).unwrap();
         assert!(encoded.len() <= 4096);
         assert!(receive(encoded.trim_end().as_bytes()));
@@ -645,7 +742,7 @@ mod tests {
         .map_err(io::Error::other)?;
         assert!(!result.status.success());
         assert!(!String::from_utf8_lossy(&result.stderr).contains(PREFIX));
-        let observed = status(temporary.path())?.unwrap();
+        let observed = serde_json::to_value(status(temporary.path())?.unwrap())?;
         assert!(observed["current"]["elapsed_seconds"].as_f64().unwrap() >= 1.0);
         assert!(
             observed["last_observation_at"].as_f64().unwrap()
@@ -658,8 +755,8 @@ mod tests {
         span.update(json!({"bytes_completed":0,"bytes_total":1}));
         drop(span);
         assert_eq!(
-            status(temporary.path())?.unwrap()["current"]["state"],
-            "failed"
+            status(temporary.path())?.unwrap().current.event.state,
+            StageState::Failed
         );
         Ok(())
     }

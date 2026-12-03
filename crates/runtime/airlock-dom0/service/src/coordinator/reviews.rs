@@ -27,15 +27,7 @@ pub(crate) fn input<T: serde::de::DeserializeOwned>(limit: u64) -> Result<T> {
 
 /// Read observational progress while preserving any decoding failure in the status report.
 fn review_progress(directory: &Path, error: &mut Option<String>) -> Option<ReviewProgress> {
-    let progress = airlock_nix_core::runtime::progress::status(directory)
-        .map_err(anyhow::Error::from)
-        .and_then(|value| {
-            value
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(Into::into)
-        });
-    match progress {
+    match airlock_nix_core::runtime::progress::status(directory) {
         Ok(progress) => progress,
         Err(failure) => {
             *error = Some(failure.to_string());

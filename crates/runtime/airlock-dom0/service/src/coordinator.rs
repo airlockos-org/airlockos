@@ -194,7 +194,7 @@ impl Coordinator {
                 &self.state.join("progress").join(record.id.as_str()),
             ) {
                 Ok(Some(progress)) => {
-                    details.insert("progress".into(), progress);
+                    details.insert("progress".into(), serde_json::to_value(progress)?);
                 }
                 Ok(None) => (),
                 Err(error) => {
