@@ -257,6 +257,7 @@ fn boot_binding_protocol_is_typed_and_fail_closed() -> Result<()> {
     }
     for (field, value) in [
         ("schema", json!("unknown")),
+        ("schema", json!("airlock.host-machine.v1")),
         ("generation", json!(0)),
         ("staged", json!({"usr-home":0})),
         ("staged", json!({"dom0":7})),
@@ -280,7 +281,12 @@ fn boot_binding_protocol_is_typed_and_fail_closed() -> Result<()> {
         decoded.selection().unwrap(),
     )?;
     let mut missing_fingerprint = decoded.verified()?;
-    missing_fingerprint.selection.as_mut().unwrap().fingerprint = None;
+    missing_fingerprint
+        .selection
+        .as_mut()
+        .unwrap()
+        .fingerprint
+        .clear();
     assert!(!boot::snapshot(
         &missing_fingerprint,
         &boot,

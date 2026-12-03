@@ -146,7 +146,7 @@ fn namespace_unapproved_or_stale_candidates_cannot_disrupt_vms() -> Result<()> {
 fn namespace_failed_setup_has_durable_resume_and_rollback() -> Result<()> {
     for recovery in ["resume", "rollback"] {
         let mut machine = Machine::new()?;
-        let request = machine.approve(None)?;
+        machine.approve(None)?;
         machine.data["fail"] = json!("airlock-setup-config");
         machine.persist()?;
         machine.run(&["apply", &machine.candidate], None, false)?;
