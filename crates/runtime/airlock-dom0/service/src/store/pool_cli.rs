@@ -308,8 +308,16 @@ pub(super) fn run(command: Request) -> Result<Value> {
         Operation::DescribeGeneration(g) => generations::describe(&root, &g.domain, g.generation),
         Operation::Switch(g) => generations::switch(&root, &g.domain, g.generation, false),
         Operation::Rollback(g) => generations::switch(&root, &g.domain, g.generation, true),
-        Operation::AttachBlobView(g) => views::attach(&root, &g.domain, g.generation, true),
-        Operation::DetachBlobView(g) => views::attach(&root, &g.domain, g.generation, false),
+        Operation::AttachBlobView(g) => Ok(serde_json::to_value(views::attach(
+            &root,
+            &g.domain,
+            g.generation,
+        )?)?),
+        Operation::DetachBlobView(g) => Ok(serde_json::to_value(views::detach_generation(
+            &root,
+            &g.domain,
+            g.generation,
+        )?)?),
         Operation::RetireGeneration(g) => generations::retire(&root, &g.domain, g.generation),
         Operation::ReleaseAutomatic {
             generation: g,

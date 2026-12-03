@@ -42,14 +42,15 @@ fn filtered_devices_reject_backing_aliases_and_unfiltered_paths() {
     symlink("../filtered", root.join("mapper/safe")).unwrap();
     symlink("../backing", root.join("mapper/alias")).unwrap();
     let resolve = |path: &Path| fs::canonicalize(root.join(path.strip_prefix("/dev").unwrap()));
-    let reply = |device: &str| json!({"device": device, "backing_paths":["/dev/backing"]});
+    let backings = [PathBuf::from("/dev/backing")];
+    let check = |device: &str| filtered_device(Path::new(device), &backings, resolve);
 
     assert_eq!(
-        filtered_device(reply("/dev/mapper/safe"), resolve).unwrap(),
+        check("/dev/mapper/safe").unwrap(),
         Path::new("/dev/mapper/safe")
     );
     assert!(
-        filtered_device(reply("/dev/mapper/alias"), resolve)
+        check("/dev/mapper/alias")
             .unwrap_err()
             .to_string()
             .contains("backing storage")
@@ -59,18 +60,7 @@ fn filtered_devices_reject_backing_aliases_and_unfiltered_paths() {
         "/dev/mapper/nested/device",
         "/dev/mapper/../backing",
     ] {
-        assert!(
-            filtered_device(reply(device), resolve).is_err(),
-            "device: {device}"
-        );
-    }
-
-    for malformed in [
-        json!({"backing_paths":[]}),
-        json!({"device":"/dev/mapper/safe"}),
-        json!({"device":"/dev/mapper/safe", "backing_paths":[false]}),
-    ] {
-        assert!(filtered_device(malformed, resolve).is_err());
+        assert!(check(device).is_err(), "device: {device}");
     }
 }
 

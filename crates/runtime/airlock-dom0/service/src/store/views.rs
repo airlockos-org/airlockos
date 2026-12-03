@@ -5,7 +5,7 @@ use super::{fs::*, records, runtime, segments};
 use airlock_deployment_core::retention::runtime::{Context as ReleaseContext, Phase, Presence};
 use airlock_nix_core::{
     artifact::cache::{self, LogicalLayout},
-    identity::FileHash,
+    identity::{ClosureHash, FileHash},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -333,11 +333,6 @@ pub(super) fn verified_attachment(root: &Path, view: &ViewBinding) -> Result<Val
     Ok(map)
 }
 
-/// Decode the canonical attachment fields at callers still using an untyped view.
-pub(super) fn attachment_map(root: &Path, store: &Value) -> Result<Value> {
-    verified_attachment(root, &ViewBinding::deserialize(store)?)
-}
-
 /// Authenticate a newly assembled view against already admitted object identities.
 /// Unchanged package payloads are reused; only their small extent records are read.
 pub(super) fn verify(root: &Path, binding: &ViewBinding) -> Result<Vec<MapExtent>> {
@@ -535,7 +530,7 @@ fn runtime_reference(
     name: &str,
     domain: &str,
     generation: u64,
-    path: &str,
+    path: &Path,
     map: &Value,
     status: Phase,
 ) -> Result<()> {
@@ -551,7 +546,7 @@ fn runtime_reference(
         /// Conventional path to the kernel device node.
         device: String,
         /// Source map used to construct the kernel mapping.
-        blob_map: &'a str,
+        blob_map: &'a Path,
         /// Labels copied from the map for diagnostics.
         #[serde(flatten)]
         labels: MapLabels,
@@ -586,84 +581,171 @@ fn runtime_reference(
     )
 }
 
-pub(super) fn attach(root: &Path, domain: &str, generation: u64, attaching: bool) -> Result<Value> {
-    let manifest = records::generation(root, domain, generation)?;
-    let store = &manifest["store"];
-    let path = text(store, "canonical_blob_map")?;
-    let map: Value = if attaching {
-        attachment_map(root, store)?
-    } else {
-        read(Path::new(&path))?
-    };
-    let name = dm_name(domain, generation, &text(store, "closure_hash")?);
-    let reference = root.join("runtime").join(format!("{name}.json"));
-    let mut result = json!({
-        "schema": if attaching { "airlock.closure-store.attach.v1" } else { "airlock.closure-store.detach.v1" },
-        "status": "passed",
-        "pool_root": root,
-        "domain": domain,
-        "generation": generation,
-        "dm_name": name,
-        "device": format!("/dev/mapper/{name}"),
-    });
-    if attaching {
-        runtime_reference(
-            root,
-            &name,
+/// Immutable view coordinates shared by both mapper command receipts.
+#[derive(Serialize)]
+struct MapperReceipt<'a> {
+    // Successful command completion marker.
+    status: &'static str,
+    // Original pool that owns the generation and its physical pin.
+    pool_root: &'a Path,
+    // Store namespace whose generation is attached or detached.
+    domain: &'a str,
+    // Generation addressed by the command.
+    generation: u64,
+    // Exact kernel mapping name produced for this generation.
+    dm_name: String,
+    // Device node in the filtered mapper namespace.
+    device: PathBuf,
+}
+
+impl<'a> MapperReceipt<'a> {
+    fn new(root: &'a Path, domain: &'a str, generation: u64, closure: &ClosureHash) -> Self {
+        let dm_name = dm_name(domain, generation, closure.as_str());
+        Self {
+            status: "passed",
+            pool_root: root,
             domain,
             generation,
-            &path,
-            &map,
-            Phase::Preparing,
-        )?;
-        let view = attach_map(root, &name, &map)?;
-        runtime_reference(root, &name, domain, generation, &path, &map, Phase::Active)?;
-        result["loops"] = json!(
-            view.segments
-                .iter()
-                .map(|segment| &segment.device)
-                .collect::<Vec<_>>()
-        );
-        result["backing_paths"] = json!(
-            view.segments
-                .iter()
-                .map(|segment| &segment.blob)
-                .collect::<Vec<_>>()
-        );
-        result["segments"] = serde_json::to_value(view.segments)?;
-        result["blob_map"] = json!(path);
-        result["read_only"] = json!(true);
-        result["view_backend"] = json!("erofs-objectmap");
-    } else {
-        let removed = detach(&name, true)?;
-        let observation = runtime::observe(&name);
-        ensure!(
-            observation.presence() != Presence::Unknown,
-            "unknown mapper removal outcome: {name}"
-        );
-        let request = observation.release(
-            root.to_str().context("non-UTF-8 pool path")?.to_owned(),
-            Phase::Retiring,
-            ReleaseContext::Reconciliation,
-        );
-        let reference_removed = request.is_some() && reference.try_exists()?;
-        if let Some(request) = request {
-            runtime::release(request)?;
-        } else {
-            runtime_reference(
-                root,
-                &name,
-                domain,
-                generation,
-                &path,
-                &map,
-                Phase::Retiring,
-            )?;
+            device: Path::new("/dev/mapper").join(&dm_name),
+            dm_name,
         }
-        result["removed"] = json!(removed);
-        result["runtime_ref_removed"] = json!(reference_removed);
     }
-    Ok(result)
+}
+
+/// Read-only mapping and the physical devices it references.
+#[derive(Serialize)]
+pub(super) struct Attachment<'a> {
+    // Attach command response protocol.
+    schema: &'static str,
+    // Attached generation and mapper identity.
+    #[serde(flatten)]
+    mapper: MapperReceipt<'a>,
+    // Loop devices backing the mapper, in segment order.
+    loops: Vec<String>,
+    // Physical pool files that must never be exposed to the guest directly.
+    pub(super) backing_paths: Vec<PathBuf>,
+    // Segment and loop relationships for diagnostics.
+    segments: Vec<AttachedSegment>,
+    // Canonical source of the mapping's extent layout.
+    blob_map: PathBuf,
+    // Whether guests can write to the mapped bytes.
+    read_only: bool,
+    // Storage adapter used to serve the immutable mapping.
+    view_backend: &'static str,
+}
+
+impl Attachment<'_> {
+    /// Return the path of the filtered mapper the kernel attached.
+    pub(super) fn device(&self) -> &Path {
+        &self.mapper.device
+    }
+}
+
+/// Mapper removal and pin outcome for a durable view.
+#[derive(Serialize)]
+pub(super) struct Detachment<'a> {
+    // Detach command response protocol.
+    schema: &'static str,
+    // Generation and mapper requested for removal.
+    #[serde(flatten)]
+    mapper: MapperReceipt<'a>,
+    // The kernel accepted removal, which can still be deferred.
+    removed: bool,
+    // Complete inventory confirmed absence and the existing pin was removed.
+    runtime_ref_removed: bool,
+}
+
+pub(super) fn attach<'a>(
+    root: &'a Path,
+    domain: &'a str,
+    generation: u64,
+) -> Result<Attachment<'a>> {
+    let store = records::load_generation(root, domain, generation)?.store;
+    let closure = store
+        .closure_hash
+        .context("missing view closure identity")?;
+    let mut mapper = MapperReceipt::new(root, domain, generation, &closure);
+    let map = verified_attachment(root, &store.binding)?;
+    let path = store.binding.canonical_blob_map;
+
+    runtime_reference(
+        root,
+        &mapper.dm_name,
+        domain,
+        generation,
+        &path,
+        &map,
+        Phase::Preparing,
+    )?;
+    let view = attach_map(root, &mapper.dm_name, &map)?;
+    mapper.device = PathBuf::from(view.device);
+    runtime_reference(
+        root,
+        &mapper.dm_name,
+        domain,
+        generation,
+        &path,
+        &map,
+        Phase::Active,
+    )?;
+    Ok(Attachment {
+        schema: "airlock.closure-store.attach.v1",
+        mapper,
+        loops: view
+            .segments
+            .iter()
+            .map(|segment| segment.device.clone())
+            .collect(),
+        backing_paths: view
+            .segments
+            .iter()
+            .map(|segment| segment.blob.clone())
+            .collect(),
+        segments: view.segments,
+        blob_map: path,
+        read_only: true,
+        view_backend: "erofs-objectmap",
+    })
+}
+
+pub(super) fn detach_generation<'a>(
+    root: &'a Path,
+    domain: &'a str,
+    generation: u64,
+) -> Result<Detachment<'a>> {
+    let store = records::load_generation(root, domain, generation)?.store;
+    let closure = store
+        .closure_hash
+        .context("missing view closure identity")?;
+    let mapper = MapperReceipt::new(root, domain, generation, &closure);
+    let name = &mapper.dm_name;
+    let path = store.binding.canonical_blob_map;
+    let map: Value = read(&path)?;
+    let reference = root.join("runtime").join(format!("{name}.json"));
+
+    let removed = detach(name, true)?;
+    let observation = runtime::observe(name);
+    ensure!(
+        observation.presence() != Presence::Unknown,
+        "unknown mapper removal outcome: {name}"
+    );
+    let request = observation.release(
+        root.to_str().context("non-UTF-8 pool path")?.to_owned(),
+        Phase::Retiring,
+        ReleaseContext::Reconciliation,
+    );
+    let runtime_ref_removed = request.is_some() && reference.try_exists()?;
+    if let Some(request) = request {
+        runtime::release(request)?;
+    } else {
+        runtime_reference(root, name, domain, generation, &path, &map, Phase::Retiring)?;
+    }
+    Ok(Detachment {
+        schema: "airlock.closure-store.detach.v1",
+        mapper,
+        removed,
+        runtime_ref_removed,
+    })
 }
 
 /// A frozen closure and optional predecessor used to assemble one exact EROFS view.
@@ -704,7 +786,7 @@ impl<'a> IndexMapping<'a> {
             name,
             "index-build",
             0,
-            map_path.to_str().context("invalid index map path")?,
+            map_path,
             map,
             Phase::Preparing,
         )?;
@@ -1100,13 +1182,15 @@ mod image_index_tests {
         write(
             &segments::object_metadata(root, object)?,
             &json!({
+                "schema":"airlock.closure-store.object-tar-fragment.v1",
+                "path":format!("/nix/store/{object}"),"entry":object,"tree_hash":"b".repeat(64),
                 "segment_id":"000001","segment_offset":0,"size":512,"sha256":"a".repeat(64)
             }),
             0o644,
         )?;
         let mut store = json!({"canonical_metadata_image":metadata,"canonical_blob_map":path});
         store["integrity"] = integrity(&store)?;
-        verify(root, &store)?;
+        verify(root, &ViewBinding::deserialize(&store)?)?;
         certify_map(&path, &map)?;
         Ok((store, map))
     }
@@ -1220,33 +1304,34 @@ mod image_index_tests {
         let root = fixture.path();
         let (store, map) = admitted_view(root, "package")?;
         let path = PathBuf::from(text(&store, "canonical_blob_map")?);
+        let binding = ViewBinding::deserialize(&store)?;
         fs::write(
             segments::object_metadata(root, "package")?,
             "not parsed at startup",
         )?;
-        assert!(verify(root, &store).is_err());
-        assert_eq!(attachment_map(root, &store)?, map);
+        assert!(verify(root, &binding).is_err());
+        assert_eq!(verified_attachment(root, &binding)?, map);
 
         let mut changed = map.clone();
         changed["extents"][0]["segment_offset"] = json!(512);
         write(&path, &changed, 0o644)?;
-        assert!(attachment_map(root, &store).is_err());
+        assert!(verified_attachment(root, &binding).is_err());
         write(&path, &map, 0o644)?;
-        assert!(attachment_map(root, &store).is_ok());
+        assert!(verified_attachment(root, &binding).is_ok());
 
         let blob = segments::blob(root, "000001")?;
         fs::write(&blob, vec![0u8; 256])?;
-        assert!(attachment_map(root, &store).is_err());
+        assert!(verified_attachment(root, &binding).is_err());
         fs::remove_file(&blob)?;
-        assert!(attachment_map(root, &store).is_err());
+        assert!(verified_attachment(root, &binding).is_err());
         let outside = fixture.path().join("outside");
         fs::write(&outside, vec![0u8; 1024])?;
         symlink(&outside, &blob)?;
-        assert!(attachment_map(root, &store).is_err());
+        assert!(verified_attachment(root, &binding).is_err());
         fs::remove_file(&blob)?;
         fs::write(&blob, vec![0u8; 1024])?;
         fs::write(text(&store, "canonical_metadata_image")?, "damaged")?;
-        assert!(attachment_map(root, &store).is_err());
+        assert!(verified_attachment(root, &binding).is_err());
         Ok(())
     }
 
@@ -1258,12 +1343,13 @@ mod image_index_tests {
         let root = fixture.path().join("pool");
         let (store, mut map) = admitted_view(&root, "package")?;
         let path = PathBuf::from(text(&store, "canonical_blob_map")?);
+        let binding = ViewBinding::deserialize(&store)?;
         fs::remove_file(admission_path(&path))?;
-        assert!(attachment_map(&root, &store).is_err());
+        assert!(verified_attachment(&root, &binding).is_err());
         map["extents"][0]["segment_offset"] = json!(512);
         write(&path, &map, 0o644)?;
         certify_map(&path, &map)?;
-        assert!(attachment_map(&root, &store).is_ok());
+        assert!(verified_attachment(&root, &binding).is_ok());
 
         let relocated = fixture.path().join("relocated");
         fs::rename(&root, &relocated)?;
@@ -1278,7 +1364,7 @@ mod image_index_tests {
             &root.to_string_lossy(),
             &relocated.to_string_lossy(),
         );
-        assert!(attachment_map(&relocated, &store).is_ok());
+        assert!(verified_attachment(&relocated, &ViewBinding::deserialize(&store)?).is_ok());
         Ok(())
     }
 

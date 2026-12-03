@@ -164,38 +164,25 @@ pub(super) struct Request {
     definition: Definition,
 }
 
-/// Validate a filtered mapper returned by the engine before exposing it to Qubes.
-fn attached_device(value: Value) -> Result<PathBuf> {
-    filtered_device(value, |path| fs::canonicalize(path))
-}
-
 /// Check the mapper namespace and resolved backing aliases with one filesystem resolver.
 fn filtered_device(
-    value: Value,
+    device: &Path,
+    backing_paths: &[PathBuf],
     resolve: impl Fn(&Path) -> std::io::Result<PathBuf>,
 ) -> Result<PathBuf> {
-    let device = PathBuf::from(
-        value["device"]
-            .as_str()
-            .context("blob-map attach returned no device")?,
-    );
     ensure!(
         device.starts_with("/dev/mapper")
             && device.parent() == Some(std::path::Path::new("/dev/mapper")),
         "blob-map attach returned an unfiltered device"
     );
-    let resolved = resolve(&device)?;
-    for backing in value["backing_paths"]
-        .as_array()
-        .context("missing blob backing paths")?
-    {
-        let backing = backing.as_str().context("invalid blob backing path")?;
+    let resolved = resolve(device)?;
+    for backing in backing_paths {
         ensure!(
-            resolved != resolve(Path::new(backing))?,
+            resolved != resolve(backing)?,
             "refusing to expose global Airlock backing storage to a VM"
         );
     }
-    Ok(device)
+    Ok(device.to_path_buf())
 }
 
 /// Preserve the serialized CLI while native callbacks use the typed entry point directly.
@@ -270,23 +257,23 @@ pub(crate) fn execute_typed(mut request: LifecycleRequest) -> Result<Option<Path
                     .identity
                     .as_ref()
                     .context("missing retained mapper identity")?;
-                request.definition.view_path = Some(attached_device(views::attach(
-                    &request.root,
-                    &identity.domain,
-                    identity.generation.get(),
-                    true,
-                )?)?);
+                let attached =
+                    views::attach(&request.root, &identity.domain, identity.generation.get())?;
+                request.definition.view_path = Some(filtered_device(
+                    attached.device(),
+                    &attached.backing_paths,
+                    |path| fs::canonicalize(path),
+                )?);
             }
             Effect::Detach => {
                 let identity = request
                     .identity
                     .as_ref()
                     .context("missing retained mapper identity")?;
-                views::attach(
+                views::detach_generation(
                     &request.root,
                     &identity.domain,
                     identity.generation.get(),
-                    false,
                 )?;
                 request.definition.view_path = None;
             }

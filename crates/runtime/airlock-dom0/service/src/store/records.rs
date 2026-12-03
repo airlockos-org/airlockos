@@ -73,19 +73,6 @@ pub(super) fn checked_commit(root: &Path, manifest: &GenerationManifest) -> Resu
     Ok(true)
 }
 
-pub(super) fn generation(root: &Path, domain: &str, generation: u64) -> Result<Value> {
-    let path = manifest_path(root, domain, generation)?;
-    pool_path(root, &path)?;
-    let manifest: Value = read(&path)?;
-    validate_generation(
-        root,
-        domain,
-        generation,
-        &GenerationManifest::deserialize(&manifest)?,
-    )?;
-    Ok(manifest)
-}
-
 /// Read a committed manifest for a caller using the typed storage record.
 pub(super) fn load_generation(
     root: &Path,
