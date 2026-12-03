@@ -1165,7 +1165,7 @@ pub(super) struct PoolStatus {
     /// Per-segment usage and protection evidence.
     segments: Vec<SegmentSummary>,
     /// Attached builder accounting and seed evidence.
-    builder_cache: Value,
+    builder_cache: super::build_cache::CacheSummary,
     /// Generation state grouped by domain.
     domains: BTreeMap<String, DomainSummary>,
     /// Persisted references protecting running generations.

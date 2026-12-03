@@ -67,7 +67,7 @@ mod prepared;
 
 mod image_evidence;
 
-pub use image_evidence::VerifiedImageSeed;
+pub use image_evidence::{VerifiedImageReport, VerifiedImageSeed};
 
 mod progress;
 

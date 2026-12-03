@@ -9,8 +9,9 @@ use super::{
 };
 use airlock_deployment_core::boot::artifacts::{CheckedImage, Identity, Profile};
 use airlock_machine_core::boot::artifacts::SelectedBoot;
+use airlock_nix_core::admission::CheckStatus;
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde::Serialize;
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -78,6 +79,15 @@ fn observations(
         .collect()
 }
 
+/// Canonical digest input for the integrity inventory and its ordered host bindings.
+#[derive(Serialize)]
+struct SeedManifestBinding<'a> {
+    /// Pool file fingerprints verified against the seed.
+    fingerprints: &'a prepared::Fingerprints,
+    /// Exact host receipt bindings in boot-record enumeration order.
+    hosts: Vec<String>,
+}
+
 /// Bind immutable wire inputs and authenticated host records without serializing evidence itself.
 fn identity(
     seed: &Path,
@@ -94,8 +104,32 @@ fn identity(
         topology: crate::state::digest(selection.inputs().raw())?,
         seed: seed.to_str().context("non-UTF-8 image seed")?.into(),
         host: selection.system().to_string(),
-        manifest: crate::state::digest(&json!({"fingerprints":fingerprints,"hosts":records}))?,
+        manifest: crate::state::digest_record(&SeedManifestBinding {
+            fingerprints,
+            hosts: records,
+        })?,
     })
+}
+
+/// Diagnostic coordinates emitted after verifying a prepared image seed.
+#[derive(Debug, Serialize)]
+pub struct VerifiedImageReport {
+    /// Version of the image verification reply.
+    schema: &'static str,
+    /// Successful verification of the selected boot profile.
+    status: CheckStatus,
+    /// Canonical seed path used for verification.
+    seed: String,
+    /// Exact selected host system path.
+    host: String,
+    /// Digest of the complete selected topology document.
+    topology: String,
+    /// Digest of the integrity inventory and host bindings.
+    manifest: String,
+    /// Selected normal or independent recovery boot profile.
+    profile: &'static str,
+    /// Number of guest boot requirements checked.
+    guests: usize,
 }
 
 /// An exact seed and selected boot profile whose complete packaged inventory passed validation.
@@ -204,12 +238,19 @@ impl VerifiedImageSeed {
         Ok(verified)
     }
 
-    /// Report the checked coordinates; this JSON cannot be decoded back into evidence.
-    pub fn report(&self) -> Value {
+    /// Report the checked coordinates for diagnostics.
+    pub fn report(&self) -> VerifiedImageReport {
         let binding = self.evidence.identity();
-        json!({"schema":"airlock.unified-seed-check.v2","status":"passed", "seed":binding.seed,
-            "host":binding.host,"topology":binding.topology,"manifest":binding.manifest,
-            "profile":profile(binding.profile),"guests":self.evidence.requirements().guests().len()})
+        VerifiedImageReport {
+            schema: "airlock.unified-seed-check.v2",
+            status: CheckStatus::Passed,
+            seed: binding.seed.clone(),
+            host: binding.host.clone(),
+            topology: binding.topology.clone(),
+            manifest: binding.manifest.clone(),
+            profile: profile(binding.profile),
+            guests: self.evidence.requirements().guests().len(),
+        }
     }
 
     /// Refuse evidence reuse after a seed file or binding changes.
@@ -236,7 +277,7 @@ impl VerifiedImageSeed {
     }
 
     /// Execute upstream assembly only while owning the checked seed and its unchanged binding.
-    pub fn assemble(self, program: &OsStr, arguments: &[OsString]) -> Result<Value> {
+    pub fn assemble(self, program: &OsStr, arguments: &[OsString]) -> Result<VerifiedImageReport> {
         self.ensure_current()?;
         let binding = self.evidence.identity();
         let status = Command::new(program)

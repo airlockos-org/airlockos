@@ -229,9 +229,9 @@ fn execute(command: Request) -> Result<Value> {
             })
         })?
         .into_value(),
-        Operation::VerifyOutputs { root, descriptors } => {
-            prepared::verify_outputs(&root, &descriptors)
-        }
+        Operation::VerifyOutputs { root, descriptors } => Ok(serde_json::to_value(
+            prepared::verify_outputs(&root, &descriptors)?,
+        )?),
         Operation::VerifyHandoff {
             topology,
             pool,
@@ -279,7 +279,9 @@ fn execute(command: Request) -> Result<Value> {
             seed,
             topology,
             selection,
-        } => Ok(super::VerifiedImageSeed::verify(&seed, selection.decode(&topology)?)?.report()),
+        } => Ok(serde_json::to_value(
+            super::VerifiedImageSeed::verify(&seed, selection.decode(&topology)?)?.report(),
+        )?),
         Operation::AssembleHost {
             seed,
             topology,
@@ -287,7 +289,9 @@ fn execute(command: Request) -> Result<Value> {
             command,
         } => {
             let evidence = super::VerifiedImageSeed::verify(&seed, selection.decode(&topology)?)?;
-            evidence.assemble(&command[0], &command[1..])
+            Ok(serde_json::to_value(
+                evidence.assemble(&command[0], &command[1..])?,
+            )?)
         }
         Operation::VerifyPrepared { request: path } => {
             #[derive(Deserialize)]

@@ -412,8 +412,19 @@ pub(super) fn prepare_pool(
     Ok(PreparedPoolReport { status: "prepared" })
 }
 
+/// Coverage of a successful prepared-pool verification.
+#[derive(Serialize)]
+pub(super) struct VerifiedOutputs {
+    /// Completion of both checksum and root-artifact checks.
+    status: airlock_nix_core::admission::CheckStatus,
+    /// Number of prepared descriptors checked.
+    variants: usize,
+    /// Number of unique pool files authenticated.
+    files: usize,
+}
+
 /// Authenticate each file once across descriptors of the same immutable pool, within this call only.
-pub(super) fn verify_outputs(root: &Path, descriptors: &Path) -> Result<Value> {
+pub(super) fn verify_outputs(root: &Path, descriptors: &Path) -> Result<VerifiedOutputs> {
     let mut manifests = Vec::new();
     let mut files = Fingerprints::new();
     for directory in children(descriptors)? {
@@ -456,7 +467,11 @@ pub(super) fn verify_outputs(root: &Path, descriptors: &Path) -> Result<Value> {
         records::verified_root_image(root, manifest.details.root.as_ref())?;
     }
 
-    Ok(json!({"status":"passed","variants":manifests.len(),"files":files}))
+    Ok(VerifiedOutputs {
+        status: airlock_nix_core::admission::CheckStatus::Passed,
+        variants: manifests.len(),
+        files,
+    })
 }
 
 /// Software identity supplied independently of a prepared descriptor.
@@ -638,7 +653,7 @@ pub(super) struct PreparedHostReport {
     /// Digest of the Nix registration being installed.
     registration_sha256: String,
     /// Builder accounting details attached to the seed receipt.
-    builder_cache: Value,
+    builder_cache: super::build_cache::CacheSummary,
 }
 
 pub(super) fn prepare_host(

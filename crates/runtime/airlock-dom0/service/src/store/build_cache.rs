@@ -9,9 +9,15 @@ use super::{
     records::{self, manifest::GenerationManifest},
 };
 use airlock_deployment_core::retention::{ProtectedGenerations, Protection};
-use airlock_nix_core::build_cache::{BuildPublicationReceipt, BuilderDescriptor, DOMAIN};
+use airlock_nix_core::{
+    build_cache::{
+        BuildPublicationReceipt, BuilderDescriptor, BuilderSeed, BuilderSeedSchema, DOMAIN,
+    },
+    identity::{FileHash, GenerationId},
+};
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path};
 
 /// Counts and coordinates from the scratch-admission retention pass.
@@ -62,10 +68,90 @@ pub(crate) fn release(protections: Vec<Protection>) -> Result<ReleasedBuildCache
     })
 }
 
+/// Original seed inputs summarized without listing individual store roots.
+#[derive(Serialize)]
+struct SeedInputsSummary {
+    /// Count of exact roots checked in the seed registration.
+    root_count: usize,
+    /// Remaining source diagnostics from the seed.
+    #[serde(flatten)]
+    details: BTreeMap<String, Value>,
+}
+
+/// Immutable seed accounting attached to a builder's current base.
+#[derive(Serialize)]
+struct SeedSummary {
+    /// Seed record version from the image derivation.
+    schema: BuilderSeedSchema,
+    /// Original inputs with their roots summarized.
+    inputs: SeedInputsSummary,
+    /// Digest of the original image seed registration.
+    registration_sha256: FileHash,
+    /// Logical bytes in the original complete builder base.
+    builder_nar_bytes: u64,
+    /// Logical bytes in the runtime closure.
+    runtime_nar_bytes: u64,
+    /// Logical bytes attributable only to build inputs.
+    build_only_nar_bytes: u64,
+    /// Additional image metadata captured in the seed record.
+    #[serde(flatten)]
+    details: BTreeMap<String, Value>,
+}
+
+impl From<BuilderSeed> for SeedSummary {
+    fn from(seed: BuilderSeed) -> Self {
+        let mut details = seed.inputs.details;
+        details.remove("root_count");
+        Self {
+            schema: seed.schema,
+            inputs: SeedInputsSummary {
+                root_count: seed.inputs.roots.len(),
+                details,
+            },
+            registration_sha256: seed.registration_sha256,
+            builder_nar_bytes: seed.builder_nar_bytes,
+            runtime_nar_bytes: seed.runtime_nar_bytes,
+            build_only_nar_bytes: seed.build_only_nar_bytes,
+            details: seed.details,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RoleSummary {
+    /// Generation of the role's published base in the shared pool.
+    generation: GenerationId,
+    /// Number of objects in the builder registration.
+    object_count: usize,
+    /// Logical NAR bytes for this role, including objects shared with other roles.
+    nar_bytes: u64,
+    /// Digest of the role's current checked registration.
+    registration_sha256: FileHash,
+    /// Original seed accounting, if available.
+    image_seed: Option<SeedSummary>,
+    /// Description of protections applying to the builder's generations.
+    retention: &'static str,
+}
+
+/// Builder closure accounting shared by pool status and prepared seed receipts.
+#[derive(Serialize)]
+pub(super) struct CacheSummary {
+    /// Published base observations keyed by builder role.
+    roles: BTreeMap<&'static str, RoleSummary>,
+    /// Object count after deduplicating the builder registrations.
+    unique_objects: usize,
+    /// NAR size after deduplicating the builder registrations.
+    unique_nar_bytes: u64,
+    /// Duplicate registrations of the same object across builders.
+    shared_object_references: u64,
+    /// Explanation of the relationship to physical pool usage.
+    physical_accounting: &'static str,
+}
+
 /// Report logical NAR footprint separately from the pool's physical segment accounting.
 /// These observations never authorize collection or change an attached builder base.
-pub(super) fn summary(root: &Path) -> Result<Value> {
-    let mut roles = json!({});
+pub(super) fn summary(root: &Path) -> Result<CacheSummary> {
+    let mut roles = BTreeMap::new();
     let mut unique = BTreeMap::new();
     let mut logical_objects = 0u64;
     for role in ["sys-ctrl", "usr-assistant"] {
@@ -109,27 +195,26 @@ pub(super) fn summary(root: &Path) -> Result<Value> {
                 );
             }
         }
-        let mut seed = serde_json::to_value(&manifest.details.build_seed)?;
-        if let Some(seed_record) = &manifest.details.build_seed {
-            let inputs = seed["inputs"]
-                .as_object_mut()
-                .context("missing seed report inputs")?;
-            inputs.remove("roots");
-            inputs.insert("root_count".into(), json!(seed_record.inputs.roots.len()));
-        }
-        roles[role] = json!({"generation":generation,"object_count":entries.len(),"nar_bytes":nar_bytes,
-            "registration_sha256":descriptor.identity.registration_sha256,"image_seed":seed,
-            "retention":"current base and persistent private-overlay dependencies; predecessor views until stopped handoff"});
+        roles.insert(role, RoleSummary {
+            generation: descriptor.identity.generation,
+            object_count: entries.len(),
+            nar_bytes,
+            registration_sha256: descriptor.identity.registration_sha256,
+            image_seed: manifest.details.build_seed.map(SeedSummary::from),
+            retention: "current base and persistent private-overlay dependencies; predecessor views until stopped handoff",
+        });
     }
     let bytes = unique.values().try_fold(0u64, |sum, size| {
         sum.checked_add(*size)
             .context("shared builder NAR accounting overflow")
     })?;
-    Ok(
-        json!({"roles":roles,"unique_objects":unique.len(),"unique_nar_bytes":bytes,
-        "shared_object_references":logical_objects.saturating_sub(unique.len() as u64),
-        "physical_accounting":"shared pool segment and allocated-byte totals; NAR bytes are logical"}),
-    )
+    Ok(CacheSummary {
+        roles,
+        unique_objects: unique.len(),
+        unique_nar_bytes: bytes,
+        shared_object_references: logical_objects.saturating_sub(unique.len() as u64),
+        physical_accounting: "shared pool segment and allocated-byte totals; NAR bytes are logical",
+    })
 }
 
 /// Reuse only a committed publication whose exact admission and current builder
@@ -226,4 +311,35 @@ pub(super) fn completed_at(
         super::builder::volume_configs(root, root, "airlock", role)?;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BuilderSeed, SeedSummary};
+    use anyhow::Result;
+    use serde_json::{Value, json};
+
+    /// The seed attachment exposes the verified root count and retains unrelated diagnostics.
+    #[test]
+    fn seed_summary_preserves_diagnostics_with_authoritative_root_count() -> Result<()> {
+        let mut expected = json!({
+            "schema": "airlock.build-seed.v1",
+            "registration_sha256": "a".repeat(64),
+            "builder_nar_bytes": 70,
+            "runtime_nar_bytes": 40,
+            "build_only_nar_bytes": 30,
+            "inputs": {
+                "roots": ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-package"],
+                "root_count": 9,
+                "source": {"label": "fixture"}
+            },
+            "seed_metadata": ["retained"]
+        });
+        let seed: BuilderSeed = serde_json::from_value(expected.clone())?;
+        let inputs = expected["inputs"].as_object_mut().unwrap();
+        inputs.remove("roots");
+        inputs.insert("root_count".into(), Value::from(1));
+        assert_eq!(serde_json::to_value(SeedSummary::from(seed))?, expected);
+        Ok(())
+    }
 }

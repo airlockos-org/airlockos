@@ -243,6 +243,21 @@ fn mixed_image_assembly_requires_checked_seed_and_complete_host_artifacts() -> R
     };
     let checked = common::json(&mut command("verify-host"), None)?;
     assert_eq!(checked["guests"], 2);
+    let fingerprints: Value =
+        serde_json::from_slice(&fs::read(seed.join("pool-fingerprints.json"))?)?;
+    let mut boots = fs::read_dir(seed.join("pool/host/boots"))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    boots.sort();
+    let bindings = boots
+        .into_iter()
+        .map(|path| binding(&serde_json::from_slice(&fs::read(path)?)?))
+        .collect::<Result<Vec<_>>>()?;
+    let original_digest = airlock_nix_core::configuration::record_digest(&json!({
+        "fingerprints": fingerprints,
+        "hosts": bindings,
+    }))?;
+    assert_eq!(checked["manifest"], original_digest.to_string());
     let mut assemble = command("assemble-host");
     assemble
         .arg("--")
