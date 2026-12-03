@@ -1,8 +1,7 @@
 //! A builder base binds its packages and Nix registrations to one immutable generation.
 //! Only an explicitly listed predecessor may carry private build output into a successor.
 
-use crate::identity::GuestName;
-use anyhow::{Result, ensure};
+use crate::{Error, Result, identity::GuestName};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, num::NonZeroU64};
 
@@ -14,16 +13,19 @@ struct Sha256(
 );
 
 impl TryFrom<String> for Sha256 {
-    type Error = anyhow::Error;
+    type Error = Error;
 
     fn try_from(value: String) -> Result<Self> {
-        ensure!(
-            value.len() == 64
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-            "invalid builder SHA-256 digest"
-        );
+        if value.len() != 64
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(Error::InvalidField {
+                field: "builder SHA-256 digest",
+                expected: "64 lowercase hexadecimal digits",
+            });
+        }
         Ok(Self(value))
     }
 }
@@ -71,20 +73,23 @@ impl Identity {
     /// Reject incompatible role schemas and ambiguous predecessor histories.
     pub fn validate(&self) -> Result<()> {
         let role = self.domain.as_str().strip_suffix("-build-store");
-        ensure!(
-            role.is_some_and(
-                |role| !role.is_empty() && self.schema == format!("airlock.{role}-build-store.v1")
-            ),
-            "invalid pinned builder identity"
-        );
+        if !role.is_some_and(|role| {
+            !role.is_empty() && self.schema == format!("airlock.{role}-build-store.v1")
+        }) {
+            return Err(Error::InvalidField {
+                field: "pinned builder identity",
+                expected: "schema and namespace for the same builder role",
+            });
+        }
         let mut generations = BTreeSet::new();
-        ensure!(
-            self.predecessors
-                .iter()
-                .all(|previous| previous.generation < self.generation
-                    && generations.insert(previous.generation)),
-            "invalid builder predecessor history"
-        );
+        if !self.predecessors.iter().all(|previous| {
+            previous.generation < self.generation && generations.insert(previous.generation)
+        }) {
+            return Err(Error::InvalidField {
+                field: "builder predecessor history",
+                expected: "distinct generations older than the current generation",
+            });
+        }
         Ok(())
     }
 
