@@ -10,8 +10,18 @@ use crate::{model::MachineBinding, store::AdmissionReceipt};
 use airlock_nix_core::{
     admission::{BoundSet, ExpectedAdmission},
     root_artifact::RootDescriptor,
+    identity::BaselineFingerprint,
 };
 use receipt::CheckedAdmission;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PreparedCheck {
+    // Complete validated effects, compared again immediately before apply.
+    pub(crate) plan: crate::model::Plan,
+    // Fingerprint of runtime state and retained artifacts used for that plan.
+    pub(crate) state: BaselineFingerprint,
+}
 
 impl Coordinator {
     pub(super) fn local_candidate(&self, path: &Path) -> Result<PathBuf> {
@@ -336,15 +346,15 @@ impl Coordinator {
         )
     }
 
-    pub(super) fn preparation_state(&self) -> Result<String> {
+    pub(super) fn preparation_state(&self) -> Result<BaselineFingerprint> {
         let live = self.runner.text("nix-store", &["--gc", "--print-live"])?;
-        state::digest(
+        Ok(state::digest(
             &json!({"selection":self.selection()?,"latest":state::optional::<Value>(&self.state.join("latest.json"))?,"running":self.running()?,"host_live_paths":live.lines().collect::<BTreeSet<_>>(),"booted_host":state::host()?}),
-        )
+        )?.parse()?)
     }
 
     /// Revalidate admitted storage and return a mutable-state token for a later apply.
-    pub fn prepared_check(&self, path: &Path) -> Result<Value> {
+    pub fn prepared_check(&self, path: &Path) -> Result<PreparedCheck> {
         let _guard = MachineLock::acquire(
             &self.state,
             "Candidate validation",
@@ -355,6 +365,6 @@ impl Coordinator {
         r.trust()?;
         let plan = self.plan(&r)?;
         self.supported_apply(&r, &plan)?;
-        Ok(json!({"plan":plan,"state":self.preparation_state()?}))
+        Ok(PreparedCheck { plan, state: self.preparation_state()? })
     }
 }

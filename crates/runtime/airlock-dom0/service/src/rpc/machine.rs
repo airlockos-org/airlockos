@@ -125,15 +125,6 @@ struct Manifest {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Checked {
-    // Complete validated effects, compared again immediately before apply.
-    plan: crate::model::Plan,
-    // Fingerprint of runtime state and retained artifacts used for that plan.
-    state: BaselineFingerprint,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 struct Prepared {
     // Release family bound to this prepared plan.
     profile: ReleaseProfile,
@@ -168,7 +159,7 @@ impl Receiver {
         Ok(())
     }
 
-    fn checked(&self, engine: &Path, candidate: &ReleasePath) -> Result<Checked> {
+    fn checked(&self, engine: &Path, candidate: &ReleasePath) -> Result<crate::coordinator::PreparedCheck> {
         self.candidate_path(candidate)?;
         Ok(serde_json::from_value(self.engine(
             engine,

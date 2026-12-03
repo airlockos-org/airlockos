@@ -99,7 +99,7 @@ impl Coordinator {
         )?;
         if let Some(expected) = expected {
             ensure!(
-                self.preparation_state()? == expected,
+                self.preparation_state()?.as_str() == expected,
                 "prepared candidate is stale; run machine-plan again"
             );
         }

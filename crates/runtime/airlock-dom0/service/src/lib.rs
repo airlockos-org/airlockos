@@ -439,7 +439,7 @@ fn run(args: Args) -> Result<Value> {
         Action::MachineBind { release, receipts } => {
             serde_json::to_value(c.machine_bind(&release, input_json(&receipts)?)?)?
         }
-        Action::PreparedCheck { release } => c.prepared_check(&release)?,
+        Action::PreparedCheck { release } => serde_json::to_value(c.prepared_check(&release)?)?,
         Action::GuestPlan { receipt } => {
             let path = c.guest_candidate(input_json(&receipt)?)?;
             serde_json::to_value(

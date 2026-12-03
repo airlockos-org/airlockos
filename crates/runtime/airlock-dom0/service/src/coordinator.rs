@@ -49,6 +49,7 @@ pub(crate) mod approval;
 mod boot;
 
 mod candidates;
+pub(crate) use candidates::PreparedCheck;
 
 mod reviews;
 
