@@ -313,7 +313,7 @@ pub(crate) fn execute(request: Request) -> Result<()> {
             return Ok(());
         }
         Action::Firmware(args) => firmware::execute(args)?,
-        Action::Qubes => qubes_request(crate::input_value("-")?)?,
+        Action::Qubes => qubes_request(crate::input_json("-")?)?,
         #[cfg(feature = "qubes")]
         Action::Check {
             config,

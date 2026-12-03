@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::{
-    model::{GuestTransport, StoreFile, StorePath, TransferredMachineAdmission},
+    model::{GuestTransport, MachineBinding, StoreFile, StorePath, TransferredMachineAdmission},
     state,
 };
 use airlock_nix_core::{
@@ -294,15 +294,14 @@ impl Receiver {
             .receipts
             .as_ref()
             .context("missing guest admission receipts")?;
-        let binding: Value = self.engine_json(
+        let binding: MachineBinding = self.engine_json(
             &engine,
             &["machine-bind", header.release.as_str(), "-"],
             Some(receipts),
         )?;
-        let candidate: ReleasePath = serde_json::from_value(binding["candidate"].clone())?;
+        let candidate = binding.candidate;
         self.candidate_path(&candidate)?;
-        let plan: crate::model::Plan =
-            serde_json::from_value(self.engine(&engine, &["plan", candidate.as_str()], None)?)?;
+        let plan = self.engine_json(&engine, &["plan", candidate.as_str()], None::<&Value>)?;
         self.bind(header.review_authorization.as_ref(), &candidate)?;
 
         state::directory(&self.state.join("roots"))?;
@@ -329,11 +328,11 @@ impl Receiver {
             "paths_transferred":missing.len(),"nar_bytes":imported.nar_bytes,
             "compressed_bytes":imported.compressed_bytes,"timings":{
                 "inventory_validation_seconds":inventory_seconds,"transfer_decompress_import_seconds":import_seconds}});
-        if let Some(timings) = binding["timings"].as_object() {
+        if let Value::Object(timings) = binding.timings {
             result["timings"]
                 .as_object_mut()
                 .expect("timings object")
-                .extend(timings.clone());
+                .extend(timings);
         }
         if action == MachineAction::Plan {
             let (token, checked) = self.save_prepared(&header, candidate, &engine)?;

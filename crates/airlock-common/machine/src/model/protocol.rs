@@ -419,6 +419,16 @@ pub struct TransferredMachineAdmission {
     pub timings: TransferTimings,
 }
 
+/// Candidate produced by binding admitted guest generations and host storage to a release.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct MachineBinding {
+    /// Immutable candidate location. The caller still checks its local namespace.
+    pub candidate: ReleasePath,
+    /// Optional host publication diagnostics, whose keys vary by build and storage path.
+    #[serde(default)]
+    pub timings: Value,
+}
+
 /// Guest-only admission context restricting a release to one VM.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GuestAdmission {

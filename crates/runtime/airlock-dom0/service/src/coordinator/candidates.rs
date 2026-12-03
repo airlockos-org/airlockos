@@ -6,7 +6,7 @@ mod receipt;
 use crate::store::HostReceiptExt;
 
 use super::*;
-use crate::store::AdmissionReceipt;
+use crate::{model::MachineBinding, store::AdmissionReceipt};
 use airlock_nix_core::{
     admission::{BoundSet, ExpectedAdmission},
     root_artifact::RootDescriptor,
@@ -123,7 +123,7 @@ impl Coordinator {
         &self,
         path: &Path,
         receipts: BTreeMap<GuestName, AdmissionReceipt>,
-    ) -> Result<Value> {
+    ) -> Result<MachineBinding> {
         let _guard = MachineLock::acquire(
             &self.state,
             "Candidate preparation",
@@ -246,7 +246,10 @@ impl Coordinator {
             &r.raw_topology,
             BTreeMap::from([("admissions.json", json!(checked_receipts))]),
         )?;
-        Ok(json!({"candidate":path,"timings":timings}))
+        Ok(MachineBinding {
+            candidate: ReleasePath::from_path(&path)?,
+            timings,
+        })
     }
 
     /// Create a one-guest candidate while retaining all unchanged baseline identities.

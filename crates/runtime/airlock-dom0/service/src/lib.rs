@@ -437,11 +437,11 @@ fn run(args: Args) -> Result<Value> {
             release,
         } => c.review_bind(&request_id, &release)?,
         Action::MachineBind { release, receipts } => {
-            c.machine_bind(&release, serde_json::from_value(input_value(&receipts)?)?)?
+            serde_json::to_value(c.machine_bind(&release, input_json(&receipts)?)?)?
         }
         Action::PreparedCheck { release } => c.prepared_check(&release)?,
         Action::GuestPlan { receipt } => {
-            let path = c.guest_candidate(serde_json::from_value(input_value(&receipt)?)?)?;
+            let path = c.guest_candidate(input_json(&receipt)?)?;
             serde_json::to_value(
                 airlock_nix_core::runtime::protocol::deployment::PlannedDeployment::new(
                     c.inspect(&path)?,
@@ -451,7 +451,7 @@ fn run(args: Args) -> Result<Value> {
             )?
         }
         Action::GuestApply { receipt } => {
-            let path = c.guest_candidate(serde_json::from_value(input_value(&receipt)?)?)?;
+            let path = c.guest_candidate(input_json(&receipt)?)?;
             json!(c.apply(&path, ApplyMode::New, None, false)?)
         }
         Action::Apply {
@@ -479,7 +479,7 @@ fn run(args: Args) -> Result<Value> {
     })
 }
 
-fn input_value(path: &str) -> Result<Value> {
+fn input_json<T: serde::de::DeserializeOwned>(path: &str) -> Result<T> {
     use std::io::Read;
     if path != "-" {
         return state::read(std::path::Path::new(path));
