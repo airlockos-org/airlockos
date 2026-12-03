@@ -497,15 +497,23 @@ pub(super) fn objects_from_wire(
             pool,
             volumes,
             expected,
-        } => Request::Install(InstallInput {
-            target: domain.to_string(),
-            pool: pool.into_pool()?,
-            definitions: volumes
-                .into_iter()
-                .map(ImmutableVolumeDeclaration::into_definition)
-                .collect::<Result<_>>()?,
-            expected,
-        }),
+        } => {
+            let observation =
+                airlock_machine_core::qubes_snapshot::Snapshot::deserialize(&expected)?;
+            ensure!(
+                serde_json::to_value(&observation)? == expected,
+                "incomplete or unknown fields in the expected Qubes observation"
+            );
+            Request::Install(InstallInput {
+                target: domain.to_string(),
+                pool: pool.into_pool()?,
+                definitions: volumes
+                    .into_iter()
+                    .map(ImmutableVolumeDeclaration::into_definition)
+                    .collect::<Result<_>>()?,
+                expected: observation,
+            })
+        }
     })
 }
 
@@ -518,13 +526,13 @@ impl airlock_qubes::storage::Policy for ObjectsPolicy {
     fn authorize(
         &self,
         input: airlock_qubes::storage::InstallInput,
-        observed: &Value,
+        observed: &airlock_machine_core::qubes_snapshot::Snapshot,
     ) -> Result<airlock_deployment_core::attachment::CheckedInstallation> {
         ensure!(
             *observed == input.expected,
             "Qubes storage changed since it was inspected"
         );
-        let before: Snapshot = serde_json::from_value(observed.clone())?;
+        let before = Snapshot(observed.clone());
         attachment::checked(
             &input.target.parse()?,
             &before,
@@ -536,9 +544,9 @@ impl airlock_qubes::storage::Policy for ObjectsPolicy {
     fn verify(
         &self,
         installation: &airlock_deployment_core::attachment::CheckedInstallation,
-        observed: &Value,
+        observed: &airlock_machine_core::qubes_snapshot::Snapshot,
     ) -> Result<()> {
-        let after: Snapshot = serde_json::from_value(observed.clone())?;
+        let after = Snapshot(observed.clone());
         attachment::check_after(installation, &after)
     }
 }

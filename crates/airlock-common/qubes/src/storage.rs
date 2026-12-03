@@ -4,9 +4,9 @@ use super::snapshot;
 use airlock_deployment_core::attachment::{
     CheckedInstallation, Definition, Pool, Slot, VolumeRequest,
 };
+use airlock_machine_core::qubes_snapshot::Snapshot;
 use anyhow::{Context, Result, ensure};
 use pyo3::{prelude::*, types::PyDict};
-use serde_json::Value;
 
 /// Await upstream APIs that may return either synchronous values or coroutine objects.
 pub fn complete(value: Bound<'_, PyAny>, runner: &Bound<'_, PyAny>) -> Result<()> {
@@ -49,7 +49,7 @@ pub struct InstallInput {
     /// Ordered semantic definitions, still requiring attachment authorization.
     pub definitions: Vec<Definition>,
     /// Full earlier upstream observation for the locked compare-and-swap check.
-    pub expected: Value,
+    pub expected: Snapshot,
 }
 
 /// Native attachment policy invoked while upstream holds its database lock.
@@ -57,10 +57,10 @@ pub struct InstallInput {
 /// retain upstream fields for exact comparisons; they do not grant authority.
 pub trait Policy {
     /// Revalidate declarations and the exact fresh observation before any volume changes.
-    fn authorize(&self, input: InstallInput, observed: &Value) -> Result<CheckedInstallation>;
+    fn authorize(&self, input: InstallInput, observed: &Snapshot) -> Result<CheckedInstallation>;
 
     /// Check installed state against the original checked request before database save.
-    fn verify(&self, installation: &CheckedInstallation, observed: &Value) -> Result<()>;
+    fn verify(&self, installation: &CheckedInstallation, observed: &Snapshot) -> Result<()>;
 }
 
 /// Read or install exact native volume definitions through upstream Qubes objects.
@@ -68,7 +68,7 @@ pub trait Policy {
 /// independent hypervisor activity; direct administrative starts remain external
 /// interference, detected by the power checks when observable. Run this in a
 /// short-lived worker because Qubes extension singletons are process-global.
-pub fn execute(request: Request, policy: impl Policy) -> Result<Value> {
+pub fn execute(request: Request, policy: impl Policy) -> Result<Snapshot> {
     Python::attach(|py| {
         let runner = py.import("asyncio")?.getattr("Runner")?.call0()?;
         runner.call_method0("__enter__")?;
@@ -97,7 +97,7 @@ fn with_app(
     request: Request,
     policy: &impl Policy,
     runner: &Bound<'_, PyAny>,
-) -> Result<Value> {
+) -> Result<Snapshot> {
     let options = PyDict::new(py);
     if matches!(request, Request::Install(_)) {
         options.set_item("load", false)?;
@@ -131,7 +131,7 @@ pub fn on_app(
     request: Request,
     policy: &impl Policy,
     runner: &Bound<'_, PyAny>,
-) -> Result<Value> {
+) -> Result<Snapshot> {
     let py = app.py();
     let locked = PyDict::new(py);
     locked.set_item("lock", true)?;
@@ -158,7 +158,7 @@ pub fn on_app(
                 .call1((&vm,))?,
         )?;
     }
-    let before = snapshot::read(app, &vm)?;
+    let before = snapshot::capture(app, &vm)?;
     let Request::Install(input) = request else {
         return Ok(before);
     };
@@ -177,10 +177,10 @@ pub fn on_app(
     let completed = dispatch
         .finish()
         .context("incomplete checked volume dispatch")?;
-    let after = snapshot::read(app, &vm)?;
+    let after = snapshot::capture(app, &vm)?;
     policy.verify(completed, &after)?;
     app.call_method("save", (), Some(&locked))?;
-    snapshot::read(app, &vm)
+    snapshot::capture(app, &vm)
 }
 
 /// Create only the checked immutable pool; driver and retention settings are fixed.

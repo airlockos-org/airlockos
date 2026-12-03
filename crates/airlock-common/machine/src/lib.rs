@@ -6,6 +6,9 @@
 
 pub mod model;
 
+/// Shared storage observations captured from Qubes.
+pub mod qubes_snapshot;
+
 pub mod boot;
 
 pub mod development;

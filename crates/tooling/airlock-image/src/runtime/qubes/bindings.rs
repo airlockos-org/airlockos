@@ -303,7 +303,7 @@ impl<'py> Session<'py> {
                     label: label.getattr("name")?.extract()?,
                     color: label.getattr("color")?.extract()?,
                     root_source,
-                    snapshot: snapshot::read(self.app()?, &vm)?,
+                    snapshot: snapshot::capture(self.app()?, &vm)?,
                 },
             );
         }

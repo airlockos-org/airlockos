@@ -9,140 +9,22 @@ use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::path::PathBuf;
 
-/// Stable backing identity, independent of a VM's current device frontend.
+pub(super) use airlock_machine_core::qubes_snapshot::Volume;
+use airlock_machine_core::qubes_snapshot::{Snapshot as Observation, VolumeIdentity};
+
+/// Storage policy methods over a shared Qubes observation.
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub(super) struct VolumeIdentity {
-    // Qubes pool namespace containing this backing object.
-    pub(super) pool: String,
-    // Driver-defined backing-object identity, unique within its pool.
-    pub(super) vid: String,
-}
+#[serde(transparent)]
+pub(super) struct Snapshot(pub(super) Observation);
 
-/// Both persisted definition and live driver properties of one ordered boot volume.
-#[derive(Debug, Deserialize, Serialize)]
-pub(super) struct Volume {
-    /// Boot-volume key; order in the containing vector is significant.
-    pub(super) name: String,
-    // Stable backing identity used for writable-volume isolation.
-    #[serde(flatten)]
-    pub(super) identity: VolumeIdentity,
-    // Whether the guest may mutate this backing object.
-    pub(super) rw: bool,
-    // Whether Qubes derives a fresh snapshot at VM start.
-    pub(super) snap_on_start: bool,
-    // Whether Qubes preserves changes and backing identity after stop.
-    pub(super) save_on_stop: bool,
-    // Optional backing volume from which this volume derives its contents.
-    pub(super) source: Option<VolumeIdentity>,
-    // Immutable Airlock generation, absent on conventional Qubes volumes.
-    generation: Option<String>,
-    // Closure digest binding an Airlock volume to its committed manifest.
-    closure_hash: Option<String>,
-    // Metadata image or currently attached runtime device.
-    path: Option<PathBuf>,
-    // Filtered external-data map, absent for metadata images.
-    blob_map_path: Option<PathBuf>,
-    // Guest-visible logical size reported by the storage driver.
-    size: u64,
-    /// Exact persisted definition, retained for compare-and-swap and policy checks.
-    pub(super) config: Value,
-}
+impl std::ops::Deref for Snapshot {
+    type Target = Observation;
 
-// Snapshot freshness compares recorded spellings, not filesystem-equivalent paths.
-// Exhaustive destructuring keeps every volume field in this comparison as the record evolves.
-impl PartialEq for Volume {
-    fn eq(&self, other: &Self) -> bool {
-        let Self {
-            name,
-            identity,
-            rw,
-            snap_on_start,
-            save_on_stop,
-            source,
-            generation,
-            closure_hash,
-            path,
-            blob_map_path,
-            size,
-            config,
-        } = self;
-        let Self {
-            name: other_name,
-            identity: other_identity,
-            rw: other_rw,
-            snap_on_start: other_snap,
-            save_on_stop: other_save,
-            source: other_source,
-            generation: other_generation,
-            closure_hash: other_closure,
-            path: other_path,
-            blob_map_path: other_blob,
-            size: other_size,
-            config: other_config,
-        } = other;
-
-        (name, identity, rw, snap_on_start, save_on_stop, source)
-            == (
-                other_name,
-                other_identity,
-                other_rw,
-                other_snap,
-                other_save,
-                other_source,
-            )
-            && (
-                generation,
-                closure_hash,
-                path.as_ref().map(|p| p.as_os_str()),
-                blob_map_path.as_ref().map(|p| p.as_os_str()),
-                size,
-                config,
-            ) == (
-                other_generation,
-                other_closure,
-                other_path.as_ref().map(|p| p.as_os_str()),
-                other_blob.as_ref().map(|p| p.as_os_str()),
-                other_size,
-                other_config,
-            )
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
-}
-
-impl Eq for Volume {}
-
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
-struct Reference {
-    // Other VM owning or deriving from the observed backing volume.
-    domain: String,
-    // Stable backing identity of that VM's volume.
-    #[serde(flatten)]
-    identity: VolumeIdentity,
-    // Optional parent backing identity that also counts as sharing.
-    source: Option<VolumeIdentity>,
-}
-
-/// One observed Qubes state used for policy validation and compare-and-swap updates.
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub(super) struct Snapshot {
-    /// VM whose exact state was inspected through Qubes.
-    pub(super) domain: GuestName,
-    // Upstream VM class; immutable system views require StandaloneVM.
-    pub(super) klass: String,
-    /// Runtime state observed through libvirt rather than inferred from XML.
-    pub(super) running: bool,
-    // Missing legacy power evidence is readable but cannot authorize installation.
-    #[serde(default)]
-    power_state: Option<String>,
-    /// Persisted feature bindings used by setup to identify the attached generation.
-    pub(super) features: BTreeMap<String, String>,
-    /// Current boot-volume order, including standard and additional volumes.
-    pub(super) volumes: Vec<Volume>,
-    /// Persisted pool definitions, including their driver and installed root.
-    pub(super) pools: BTreeMap<String, Value>,
-    // Backing identities of other VMs needed to detect shared writable storage.
-    references: Vec<Reference>,
 }
 
 impl Snapshot {

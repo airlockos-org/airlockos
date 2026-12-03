@@ -225,7 +225,7 @@ pub(super) fn observe(py: Python<'_>) -> Result<Value> {
         fn authorize(
             &self,
             input: storage::InstallInput,
-            observed: &Value,
+            observed: &airlock_machine_core::qubes_snapshot::Snapshot,
         ) -> Result<CheckedInstallation> {
             ensure!(
                 contended(self.store)?,
@@ -235,7 +235,11 @@ pub(super) fn observe(py: Python<'_>) -> Result<Value> {
             airlock_dom0_service::storage_objects_policy().authorize(input, observed)
         }
 
-        fn verify(&self, installation: &CheckedInstallation, observed: &Value) -> Result<()> {
+        fn verify(
+            &self,
+            installation: &CheckedInstallation,
+            observed: &airlock_machine_core::qubes_snapshot::Snapshot,
+        ) -> Result<()> {
             airlock_dom0_service::storage_objects_policy().verify(installation, observed)
         }
     }

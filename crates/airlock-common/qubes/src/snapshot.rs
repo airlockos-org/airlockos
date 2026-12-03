@@ -1,9 +1,10 @@
 //! Observe reloaded upstream storage objects for the native image verifier.
 
-use super::values::{identity, optional, plain};
+use super::values::{optional, plain};
+use airlock_machine_core::qubes_snapshot::{Reference, Snapshot, Volume, VolumeIdentity};
 use anyhow::{Context, Result, ensure};
 use pyo3::{prelude::*, types::PyDict};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// Qubes keeps a kernel slot even when no kernel is selected; that slot has no backing object.
 /// Reject missing identities on every other volume, especially writable root/private storage.
@@ -27,7 +28,14 @@ fn backed(volume: &Bound<'_, PyAny>) -> Result<bool> {
 }
 
 /// Read each volume's persisted configuration and resolved upstream metadata.
-fn volumes(vm: &Bound<'_, PyAny>) -> Result<Vec<Value>> {
+fn identity(volume: &Bound<'_, PyAny>) -> Result<VolumeIdentity> {
+    Ok(VolumeIdentity {
+        pool: volume.getattr("pool")?.getattr("name")?.extract()?,
+        vid: volume.getattr("vid")?.extract()?,
+    })
+}
+
+fn volumes(vm: &Bound<'_, PyAny>) -> Result<Vec<Volume>> {
     let configurations = vm
         .getattr("volume_config")?
         .cast_into::<PyDict>()
@@ -50,39 +58,38 @@ fn volumes(vm: &Bound<'_, PyAny>) -> Result<Vec<Value>> {
                 .get_item(&name)?
                 .context("missing volume configuration")?;
             let source = volume.getattr("source")?;
-            let source = if source.is_none() {
-                Value::Null
-            } else {
-                identity(&source)?
-            };
+            let source = (!source.is_none()).then(|| identity(&source)).transpose()?;
             let generation = optional(&volume, "generation")?;
             let generation = if generation.is_none() {
-                Value::Null
+                None
             } else {
-                json!(generation.str()?.to_str()?)
+                Some(generation.str()?.to_str()?.to_owned())
             };
 
-            Ok(json!({
-                "name": name,
-                "pool": volume.getattr("pool")?.getattr("name")?.extract::<String>()?,
-                "vid": volume.getattr("vid")?.extract::<String>()?,
-                "rw": volume.getattr("rw")?.is_truthy()?,
-                "snap_on_start": volume.getattr("snap_on_start")?.is_truthy()?,
-                "save_on_stop": volume.getattr("save_on_stop")?.is_truthy()?,
-                "source": source,
-                "generation": generation,
-                "closure_hash": plain(&optional(&volume, "closure_hash")?)?,
-                "path": plain(&optional(&volume, "path")?)?,
-                "blob_map_path": plain(&optional(&volume, "blob_map_path")?)?,
-                "size": volume.getattr("size")?.extract::<u64>()?,
-                "config": plain(&config)?,
-            }))
+            Ok(Volume {
+                name,
+                identity: identity(&volume)?,
+                rw: volume.getattr("rw")?.is_truthy()?,
+                snap_on_start: volume.getattr("snap_on_start")?.is_truthy()?,
+                save_on_stop: volume.getattr("save_on_stop")?.is_truthy()?,
+                source,
+                generation,
+                closure_hash: optional(&volume, "closure_hash")?.extract()?,
+                path: optional(&volume, "path")?
+                    .extract::<Option<String>>()?
+                    .map(Into::into),
+                blob_map_path: optional(&volume, "blob_map_path")?
+                    .extract::<Option<String>>()?
+                    .map(Into::into),
+                size: volume.getattr("size")?.extract()?,
+                config: plain(&config)?,
+            })
         })
         .collect()
 }
 
 /// Capture the same Qubes identities checked by native generation and attachment policy.
-pub fn read(app: &Bound<'_, PyAny>, vm: &Bound<'_, PyAny>) -> Result<Value> {
+pub fn capture(app: &Bound<'_, PyAny>, vm: &Bound<'_, PyAny>) -> Result<Snapshot> {
     let name: String = vm.getattr("name")?.extract()?;
     let mut references = Vec::new();
     for other in app.getattr("domains")?.try_iter()? {
@@ -102,14 +109,11 @@ pub fn read(app: &Bound<'_, PyAny>, vm: &Bound<'_, PyAny>) -> Result<Value> {
                 continue;
             }
             let source = volume.getattr("source")?;
-            let mut reference = identity(&volume)?;
-            reference["domain"] = json!(other_name);
-            reference["source"] = if source.is_none() {
-                Value::Null
-            } else {
-                identity(&source)?
-            };
-            references.push(reference);
+            references.push(Reference {
+                domain: other_name.clone(),
+                identity: identity(&volume)?,
+                source: (!source.is_none()).then(|| identity(&source)).transpose()?,
+            });
         }
     }
 
@@ -119,7 +123,7 @@ pub fn read(app: &Bound<'_, PyAny>, vm: &Bound<'_, PyAny>) -> Result<Value> {
         .map_err(PyErr::from)?
         .iter()
         .map(|(name, pool)| Ok((name.extract::<String>()?, plain(&pool.getattr("config")?)?)))
-        .collect::<Result<serde_json::Map<_, _>>>()?;
+        .collect::<Result<_>>()?;
     let features = vm
         .py()
         .import("builtins")?
@@ -132,14 +136,19 @@ pub fn read(app: &Bound<'_, PyAny>, vm: &Bound<'_, PyAny>) -> Result<Value> {
         klass.extract()?
     };
 
-    Ok(json!({
-        "domain": name,
-        "klass": klass,
-        "running": vm.call_method0("is_running")?.is_truthy()?,
-        "power_state": vm.call_method0("get_power_state")?.extract::<String>()?,
-        "features": plain(&features)?,
-        "volumes": volumes(vm)?,
-        "pools": pools,
-        "references": references,
-    }))
+    Ok(Snapshot {
+        domain: name.parse()?,
+        klass,
+        running: vm.call_method0("is_running")?.is_truthy()?,
+        power_state: Some(vm.call_method0("get_power_state")?.extract()?),
+        features: features.extract()?,
+        volumes: volumes(vm)?,
+        pools,
+        references,
+    })
+}
+
+/// Serialize the typed snapshot for consumers of the original diagnostic document.
+pub fn read(app: &Bound<'_, PyAny>, vm: &Bound<'_, PyAny>) -> Result<Value> {
+    Ok(serde_json::to_value(capture(app, vm)?)?)
 }

@@ -66,20 +66,12 @@ pub(super) struct VmObservation {
     // Root image identity, absent for diskless VMs.
     pub(super) root_source: Option<String>,
     // Exact upstream observation passed to the storage verifier.
-    pub(super) snapshot: Value,
+    pub(super) snapshot: airlock_machine_core::qubes_snapshot::Snapshot,
 }
 
 impl VmObservation {
     pub(super) fn diskless(&self) -> Result<bool> {
-        #[derive(Deserialize)]
-        struct VolumeObservation {
-            // Backed volumes reported by upstream, including all storage metadata.
-            volumes: Vec<serde::de::IgnoredAny>,
-        }
-
-        Ok(VolumeObservation::deserialize(&self.snapshot)?
-            .volumes
-            .is_empty())
+        Ok(self.snapshot.volumes.is_empty())
     }
 }
 
