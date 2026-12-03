@@ -178,7 +178,6 @@ impl Machine {
         }
         let mut data = json!({
             "running": ["usr-home"], "selected": {"usr-home": 1}, "generations": {},
-            "native_setup": true,
             "host_pool": {"schema":"airlock.host-store.v1", "system":HOST, "generation":1,
                 "manifest":"/var/lib/airlock/closure-store/domains/dom0/generations/1/manifest.json",
                 "closure_hash":"d".repeat(64), "registration":"/var/lib/airlock/closure-store/host/registration",

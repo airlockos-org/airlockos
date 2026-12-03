@@ -1683,7 +1683,6 @@ fn namespace_native_pci_assignment_rejects_foreign_ownership_and_reconciles_lost
     save(baseline_path, &baseline)?;
     fs::create_dir_all(machine.path("sys-pci/0000:01:00.0"))?;
     fs::write(machine.path("sys-pci/0000:01:00.0/class"), "0x020000\n")?;
-    machine.data["native_setup"] = json!(true);
     machine.data["pci_available"] = json!(
         "00_1c.0-00_00.0:8086:1234::p020000 device_id='8086:1234::p020000' port_id='00_1c.0-00_00.0' backend_domain='dom0' devclass='pci' _sbdf='0000:01:00.0'"
     );
@@ -1741,7 +1740,6 @@ fn namespace_native_backend_reconciles_lost_root_and_store_replies() -> Result<(
         &json!({}),
     )?;
     machine.data["generations"]["usr-home:2"]["approval"]["approved_by"] = json!("usr-assistant");
-    machine.data["native_setup"] = json!(true);
     machine.data["lose_root_reply"] = json!(true);
     machine.persist()?;
     machine.approve(None)?;
