@@ -2,7 +2,7 @@
 
 use crate::support;
 use anyhow::{Result, ensure};
-use serde_json::{Value, json};
+use airlock_machine_core::development::PoolAdmissionSmoke;
 use std::{path::Path, process::Command, time::Duration};
 
 pub(super) fn execute(root: &Path) -> Result<()> {
@@ -32,13 +32,13 @@ pub(super) fn execute(root: &Path) -> Result<()> {
     )?;
     let bytes = result.checked("nested pool admission smoke")?;
     let text = std::str::from_utf8(&bytes)?;
-    let payload: Value = serde_json::from_str(text.lines().last().unwrap_or(""))?;
+    let payload: PoolAdmissionSmoke = serde_json::from_str(text.lines().last().unwrap_or(""))?;
     ensure!(
-        payload["schema"] == "airlock.pool-admission-smoke.v1" && payload["status"] == "passed",
+        payload.schema == PoolAdmissionSmoke::SCHEMA && payload.status == "passed",
         "invalid smoke result"
     );
     support::record(&logs.join("pool-admission-smoke.json"), &payload)?;
-    support::print(&json!(payload))?;
+    support::print(&payload)?;
     support::output(ssh()?.args(["sudo", "-n", "systemctl", "poweroff"]))?;
     Ok(())
 }

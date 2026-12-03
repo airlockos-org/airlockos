@@ -2,7 +2,7 @@
 
 use crate::{process::Runner, state};
 use airlock_machine_core::{
-    development::DevelopmentSnapshot,
+    development::{DevelopmentSnapshot, PoolAdmissionSmoke},
     model::{MANIFEST_SCHEMA, Manifest, Record, Selection, Topology},
 };
 use airlock_nix_core::{
@@ -89,7 +89,7 @@ fn vm(runner: &Runner, script: &str, timeout: u64) -> Result<String> {
     text(runner, &words, Some(script.as_bytes().to_vec()), timeout)
 }
 
-pub(crate) fn pool_smoke() -> Result<Value> {
+pub(crate) fn pool_smoke() -> Result<PoolAdmissionSmoke> {
     ensure!(
         rustix::process::geteuid().is_root(),
         "nested admission smoke requires root"
@@ -193,7 +193,12 @@ airlock artifact send --domain usr-assistant --system {system} --closure-source 
         )? == sentinel,
         "private sentinel did not survive coordinator rollback"
     );
-    Ok(
-        json!({"schema":"airlock.pool-admission-smoke.v1","status":"passed","admission":admission,"apply_phase":apply.phase,"rollback_phase":rollback.phase,"sentinel_preserved":true}),
-    )
+    Ok(PoolAdmissionSmoke {
+        schema: PoolAdmissionSmoke::SCHEMA.into(),
+        status: "passed".into(),
+        admission,
+        apply_phase: apply.phase,
+        rollback_phase: rollback.phase,
+        sentinel_preserved: true,
+    })
 }

@@ -319,7 +319,7 @@ fn run(args: Args) -> Result<Value> {
         }
         Action::BootCache(request) => store::boot_cache::execute(&c.state, request)?,
         Action::DevelopmentSnapshot => development::snapshot()?,
-        Action::PoolAdmissionSmoke => development::pool_smoke()?,
+        Action::PoolAdmissionSmoke => serde_json::to_value(development::pool_smoke()?)?,
         Action::Gpu(request) => {
             gpu::execute(request)?;
             Value::Null

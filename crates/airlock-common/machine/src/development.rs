@@ -100,3 +100,25 @@ enum ReleaseSchema {
     #[serde(rename = "airlock.machine-release.v1")]
     V1,
 }
+
+/// Evidence from the disposable pool-admission and rollback scenario.
+#[derive(Deserialize, Serialize)]
+pub struct PoolAdmissionSmoke {
+    /// Protocol version of the smoke receipt.
+    pub schema: String,
+    /// Overall outcome reported by the scenario.
+    pub status: String,
+    /// Result of importing the guest closure through the pool transport.
+    pub admission: airlock_nix_core::admission::AdmissionReceipt,
+    /// Deployment phase recorded after applying the admitted guest.
+    pub apply_phase: crate::model::Phase,
+    /// Deployment phase recorded after rolling it back.
+    pub rollback_phase: crate::model::Phase,
+    /// Whether the guest's private file survived both operations.
+    pub sentinel_preserved: bool,
+}
+
+impl PoolAdmissionSmoke {
+    /// Identify the supported pool admission smoke receipt.
+    pub const SCHEMA: &str = "airlock.pool-admission-smoke.v1";
+}
