@@ -3,7 +3,7 @@
 //! selects reusable build inputs, never authority. Dom0 separately authenticates review.
 
 use crate::{
-    admission::AdmissionReceipt,
+    admission::{AdmissionReceipt, TransferCounts},
     identity::{
         ClosureHash, FileHash, GenerationId, GitRevision, GuestName, LockHash, ReviewId,
         StoreNamespace,
@@ -202,6 +202,28 @@ pub enum BuildPreparation {
     Published(PublishedBuild),
     /// Transfer is still needed before either view can be reported as published.
     Pending(PreparedBuild),
+}
+
+/// The dom0 preparation reply with observations from its metadata import.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TransferredBuildPreparation<P = BuildPreparation> {
+    /// Nix metadata traffic measured during this preparation.
+    #[serde(flatten)]
+    pub counts: TransferCounts,
+    /// Time spent on inventory and transfer in the metadata transport.
+    pub timings: BuildPreparationTimings,
+    /// Prepared admission or the existing publication checked by the coordinator.
+    #[serde(flatten)]
+    pub preparation: P,
+}
+
+/// Elapsed times from the build metadata transport.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct BuildPreparationTimings {
+    /// Time spent checking the inventory and choosing missing objects.
+    pub inventory_seconds: f64,
+    /// Time spent receiving, decompressing and importing the missing objects.
+    pub import_seconds: f64,
 }
 
 string_enum! {

@@ -217,7 +217,7 @@ pub(super) struct BuiltRelease {
     #[serde(flatten)]
     source: SourceIdentity,
     // Diagnostic receipt from cache publication.
-    build_publication: Value,
+    build_publication: cache::PublicationRecord,
 }
 
 impl Outcome {
@@ -296,7 +296,10 @@ pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -
     result
         .as_object_mut()
         .ok_or_else(|| Error::Message("invalid guest deployment response".into()))?
-        .insert("build_publication".into(), publication);
+        .insert(
+            "build_publication".into(),
+            serde_json::to_value(publication)?,
+        );
     let outcome = Outcome::deployment(result, grant)?;
 
     records::save(

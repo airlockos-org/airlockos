@@ -2,7 +2,97 @@
 //! Nix, and dom0 reauthenticates source approval before admitting and publishing them.
 
 use super::*;
-use airlock_nix_core::build_cache::{BuildPreparation, Request, SCHEMA, Tools};
+use airlock_nix_core::build_cache::{
+    BuildPreparation, PreparedBuild, PublicationSchema, PublishedBuild, Request, SCHEMA, Tools,
+    TransferredBuildPreparation,
+};
+
+/// Controller record written before transfer, after an uncertain reply, and on completion.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+pub(super) enum PublicationRecord {
+    /// Both builder views were published and checked for this build.
+    Completed(Box<PublicationReport>),
+    /// A transfer is pending or its final outcome is uncertain.
+    Incomplete(IncompletePublication),
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct IncompletePublication {
+    // Wire version of the protected publication.
+    schema: PublicationSchema,
+    // Fingerprint of the build input request submitted to dom0.
+    request_hash: LockHash,
+    // The local compilation finished before publication started.
+    build: CompletedLocalBuild,
+    // Diagnostic stages observed by the controller.
+    #[serde(flatten)]
+    progress: PublicationProgress,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CompletedLocalBuild {
+    Complete,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "publication", rename_all = "snake_case")]
+enum PublicationProgress {
+    Pending {
+        // Dom0 accepted the request for admission.
+        admission: PreparedAdmission,
+    },
+    Uncertain {
+        // The transfer error does not establish the admission outcome.
+        admission: UncertainAdmission,
+        // Transport error for diagnostics and operator follow-up.
+        error: String,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PreparedAdmission {
+    Prepared,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UncertainAdmission {
+    Uncertain,
+}
+
+/// Completed publication with the transfer measurements reported to the caller.
+#[derive(Deserialize, Serialize)]
+pub(super) struct PublicationReport {
+    // Checked publication and the metadata traffic associated with it.
+    #[serde(flatten)]
+    details: PublicationDetails,
+    // Total object count, when reported by the admitting dom0 version.
+    objects_total: Option<usize>,
+    // Number of build input fragments sent, excluding metadata.
+    objects_transferred: Option<usize>,
+    // Bytes of build input fragments sent, excluding metadata.
+    payload_bytes_transferred: Option<u64>,
+    // Controller time spent checking or publishing the build inputs.
+    elapsed_seconds: f64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum PublicationDetails {
+    /// An existing publication was checked during metadata transfer.
+    Reused(TransferredBuildPreparation<PublishedBuild>),
+    /// Inputs were transferred following preparation of a new publication.
+    Published {
+        // Evidence that the prepared publication completed.
+        #[serde(flatten)]
+        published: PublishedBuild,
+        // Earlier metadata transfer and the corresponding prepared admission.
+        metadata_transfer: TransferredBuildPreparation<PreparedBuild>,
+    },
+}
 
 /// Send reusable inputs of this actual result; failure preserves the completed build for retry.
 pub(super) fn publish(
@@ -10,7 +100,7 @@ pub(super) fn publish(
     grant: &Grant,
     lock: &OperationLock,
     result: &StorePath,
-) -> Result<Value> {
+) -> Result<PublicationRecord> {
     grant.check(lock)?;
     let start = Instant::now();
     let request_name = name(grant, "build-publication-request");
@@ -43,7 +133,11 @@ pub(super) fn publish(
         .fingerprint()
         .map_err(|error| Error::Message(format!("build publication identity: {error:#}")))?;
     grant.check(lock)?;
-    let prepared: Value = progress::phase("preparing_build_publication", || {
+    let TransferredBuildPreparation {
+        counts,
+        timings,
+        preparation,
+    } = progress::phase("preparing_build_publication", || {
         super::send_objects(
             "airlock.Ctrl.BuildPrepare",
             &request,
@@ -51,17 +145,23 @@ pub(super) fn publish(
             &request.metadata,
         )
     })?;
-    match BuildPreparation::deserialize(&prepared)? {
+    let metadata_transfer = match preparation {
         BuildPreparation::Published(published) => {
             require(
                 published.matches(&fingerprint, result),
                 "build completed; invalid build publication receipt",
             )?;
-            let mut receipt = prepared;
-            receipt["objects_total"] = json!(request.paths.len());
-            receipt["objects_transferred"] = json!(0);
-            receipt["payload_bytes_transferred"] = json!(0);
-            receipt["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
+            let receipt = PublicationRecord::Completed(Box::new(PublicationReport {
+                details: PublicationDetails::Reused(TransferredBuildPreparation {
+                    counts,
+                    timings,
+                    preparation: published,
+                }),
+                objects_total: Some(request.paths.len()),
+                objects_transferred: Some(0),
+                payload_bytes_transferred: Some(0),
+                elapsed_seconds: start.elapsed().as_secs_f64(),
+            }));
             grant.check(lock)?;
             records::save(store, &name(grant, "build-publication"), &receipt)?;
             return Ok(receipt);
@@ -71,8 +171,13 @@ pub(super) fn publish(
                 admission.matches(&fingerprint, result),
                 "build completed; invalid protected build preparation",
             )?;
+            TransferredBuildPreparation {
+                counts,
+                timings,
+                preparation: admission,
+            }
         }
-    }
+    };
 
     grant.check(lock)?;
     let registration = match registration {
@@ -101,11 +206,20 @@ pub(super) fn publish(
         path_info: None,
     };
     let saved_name = name(grant, "build-publication");
+    let attempt = |progress| {
+        PublicationRecord::Incomplete(IncompletePublication {
+            schema: PublicationSchema::V1,
+            request_hash: fingerprint.clone(),
+            build: CompletedLocalBuild::Complete,
+            progress,
+        })
+    };
     records::save(
         store,
         &saved_name,
-        &json!({"schema":SCHEMA,"request_hash":fingerprint,
-        "build":"complete","admission":"prepared","publication":"pending"}),
+        &attempt(PublicationProgress::Pending {
+            admission: PreparedAdmission::Prepared,
+        }),
     )?;
     let transferred = progress::phase("publishing_build_inputs", || {
         source
@@ -122,8 +236,10 @@ pub(super) fn publish(
             records::save(
                 store,
                 &saved_name,
-                &json!({"schema":SCHEMA,"request_hash":fingerprint,
-                "build":"complete","admission":"uncertain","publication":"uncertain","error":error.to_string()}),
+                &attempt(PublicationProgress::Uncertain {
+                    admission: UncertainAdmission::Uncertain,
+                    error: error.to_string(),
+                }),
             )?;
             return Err(error);
         }
@@ -132,14 +248,18 @@ pub(super) fn publish(
         completed.build_publication.matches(&fingerprint, result),
         "build completed; invalid build publication receipt",
     )?;
-    let mut receipt = serde_json::to_value(completed.build_publication)?;
-    let admission = completed.admission;
+    let traffic = completed.admission.traffic;
     grant.check(lock)?;
-    receipt["objects_total"] = json!(admission.traffic.objects_total);
-    receipt["objects_transferred"] = json!(admission.traffic.objects_transferred);
-    receipt["payload_bytes_transferred"] = json!(admission.traffic.payload_bytes_transferred);
-    receipt["metadata_transfer"] = prepared;
-    receipt["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
+    let receipt = PublicationRecord::Completed(Box::new(PublicationReport {
+        details: PublicationDetails::Published {
+            published: completed.build_publication,
+            metadata_transfer,
+        },
+        objects_total: traffic.objects_total,
+        objects_transferred: traffic.objects_transferred,
+        payload_bytes_transferred: traffic.payload_bytes_transferred,
+        elapsed_seconds: start.elapsed().as_secs_f64(),
+    }));
     records::save(store, &name(grant, "build-publication"), &receipt)?;
     Ok(receipt)
 }

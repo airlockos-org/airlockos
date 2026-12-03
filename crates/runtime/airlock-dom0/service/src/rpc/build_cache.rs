@@ -2,11 +2,19 @@
 //! The wrapper admits only sys-ctrl; protected review is mandatory even on development images.
 
 use super::*;
-use airlock_nix_core::build_cache::{MAX_BYTES, Request, SCHEMA};
+use airlock_nix_core::{
+    admission::TransferCounts,
+    build_cache::{
+        BuildPreparationTimings, MAX_BYTES, Request, SCHEMA, TransferredBuildPreparation,
+    },
+};
 
 impl Receiver {
     /// Authenticate before receiving bytes, then let the locked coordinator publish checked inputs.
-    pub(super) fn build_cache(&self, input: &mut transfer::Input) -> Result<Value> {
+    pub(super) fn build_cache(
+        &self,
+        input: &mut transfer::Input,
+    ) -> Result<TransferredBuildPreparation> {
         let request: Request = message(input, process::LIMIT as u64)?;
         request.validate()?;
         let mut lock = self.transfer_lock(Some(&request.review_authorization))?;
@@ -22,16 +30,19 @@ impl Receiver {
         let imported =
             self.import_paths(&request.metadata, SCHEMA, input, Some(&mut lock), MAX_BYTES)?;
         lock.update_phase("Preparing pool build admission".into())?;
-        let mut result = self.engine(
-            &self.engine,
-            &["build-prepare"],
-            Some(&serde_json::to_value(&request)?),
-        )?;
-        result["paths_transferred"] = json!(imported.missing.len());
-        result["nar_bytes"] = json!(imported.imported.nar_bytes);
-        result["compressed_bytes"] = json!(imported.imported.compressed_bytes);
-        result["timings"] = json!({"inventory_seconds":imported.inventory_seconds,
-            "import_seconds":imported.import_seconds});
-        Ok(result)
+        let preparation = self.engine_json(&self.engine, &["build-prepare"], Some(&request))?;
+
+        Ok(TransferredBuildPreparation {
+            counts: TransferCounts {
+                paths_transferred: imported.missing.len(),
+                nar_bytes: imported.imported.nar_bytes,
+                compressed_bytes: imported.imported.compressed_bytes,
+            },
+            timings: BuildPreparationTimings {
+                inventory_seconds: imported.inventory_seconds,
+                import_seconds: imported.import_seconds,
+            },
+            preparation,
+        })
     }
 }

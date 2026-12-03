@@ -141,7 +141,7 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
         };
         let mut input = transfer::input()?;
         match request.operation {
-            Operation::BuildPrepare => receiver.build_cache(&mut input),
+            Operation::BuildPrepare => Ok(serde_json::to_value(receiver.build_cache(&mut input)?)?),
             Operation::MachineReceive { action } => receiver.machine(action, &mut input),
             Operation::GuestReceive { action } => receiver.guest(action, &mut input),
             Operation::MachineControl => receiver.control(&mut input),
