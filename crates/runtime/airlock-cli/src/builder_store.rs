@@ -2,13 +2,11 @@
 //! A saved base identity prevents persistent build outputs from silently moving
 //! to an unrelated base; approved additive successors preserve those outputs.
 
-mod identity;
-
-use self::identity::Identity;
+use airlock_nix_core::builder_store::{Identity, Ready};
 use airlock_nix_core::state::{OperationKind, OperationOwner, StateStore};
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
@@ -72,16 +70,6 @@ struct Request {
     // Nix database loader; it imports metadata without evaluating or building.
     #[arg(long, global = true, default_value = "nix-store")]
     nix_store: String,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Ready {
-    // Authenticated base accepted before mounting writable state.
-    identity: Identity,
-    // Nix local-overlay URI consumed by unprivileged build processes.
-    uri: String,
-    // Mount order retained so shutdown can unmount in reverse dependency order.
-    mounts: Vec<PathBuf>,
 }
 
 pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {

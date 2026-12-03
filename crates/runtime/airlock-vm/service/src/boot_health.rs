@@ -6,7 +6,6 @@ use airlock_vm_service::{
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
-use serde_json::Value;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -153,11 +152,10 @@ pub(crate) fn execute(request: Request) -> Result<()> {
                 &runtime,
                 deadline.saturating_duration_since(Instant::now()),
             )?;
-            let ready: Value =
+            let ready: airlock_nix_core::builder_store::Ready =
                 airlock_nix_core::state::read_json(&runtime.join("ready.json"), 1024 * 1024)?;
             ensure!(
-                ready["identity"]["domain"] == format!("{role}-build-store")
-                    && ready["identity"]["schema"] == format!("airlock.{role}-build-store.v1"),
+                ready.identity.matches_role(role),
                 "worker build store belongs to another role"
             );
             Ok(())

@@ -1,7 +1,7 @@
 //! A builder base binds its packages and Nix registrations to one immutable generation.
 //! Only an explicitly listed predecessor may carry private build output into a successor.
 
-use airlock_nix_core::identity::GuestName;
+use crate::identity::GuestName;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, num::NonZeroU64};
@@ -48,7 +48,7 @@ struct Binding {
 /// Authenticated on-disk builder metadata, independent of its mount locations.
 #[derive(PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Identity {
+pub struct Identity {
     // Versioned format also identifying the builder role.
     schema: String,
     // Builder namespace; kept distinct from the VM consuming it.
@@ -69,7 +69,7 @@ pub(super) struct Identity {
 
 impl Identity {
     /// Reject incompatible role schemas and ambiguous predecessor histories.
-    pub(super) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         let role = self.domain.as_str().strip_suffix("-build-store");
         ensure!(
             role.is_some_and(
@@ -88,25 +88,31 @@ impl Identity {
         Ok(())
     }
 
+    /// Verify the schema and namespace expected by the worker role.
+    pub fn matches_role(&self, role: &str) -> bool {
+        self.domain.as_str() == format!("{role}-build-store")
+            && self.schema == format!("airlock.{role}-build-store.v1")
+    }
+
     /// Return the builder namespace authenticated by this base.
-    pub(super) fn domain(&self) -> &str {
+    pub fn domain(&self) -> &str {
         self.domain.as_str()
     }
 
     /// Return the digest required before importing the base Nix database.
-    pub(super) fn registration_hash(&self) -> &str {
+    pub fn registration_hash(&self) -> &str {
         &self.registration_sha256.0
     }
 
     /// Return the optional digest required for offline flake input metadata.
-    pub(super) fn inputs_hash(&self) -> Option<&str> {
+    pub fn inputs_hash(&self) -> Option<&str> {
         self.flake_inputs_sha256
             .as_ref()
             .map(|digest| digest.0.as_str())
     }
 
     /// Permit private output reuse only for an explicitly authorized older base.
-    pub(super) fn accepts(&self, previous: &Self) -> bool {
+    pub fn accepts(&self, previous: &Self) -> bool {
         self.domain == previous.domain
             && self.predecessors.contains(&Binding {
                 generation: previous.generation,
@@ -114,4 +120,15 @@ impl Identity {
                 registration_sha256: previous.registration_sha256.clone(),
             })
     }
+}
+
+/// Readiness receipt emitted after the pinned builder store has been mounted.
+#[derive(Deserialize, Serialize)]
+pub struct Ready {
+    /// Authenticated base accepted before mounting writable state.
+    pub identity: Identity,
+    /// Nix local-overlay URI consumed by unprivileged build processes.
+    pub uri: String,
+    /// Mount order retained so shutdown can unmount in reverse dependency order.
+    pub mounts: Vec<std::path::PathBuf>,
 }

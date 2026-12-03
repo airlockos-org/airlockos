@@ -3,7 +3,7 @@
 use airlock_nix_core::runtime::process;
 use anyhow::{Result, ensure};
 use clap::Args;
-use serde_json::Value;
+use airlock_nix_core::builder_store::Ready;
 use std::{
     ffi::OsString,
     fs,
@@ -56,13 +56,10 @@ pub(crate) fn pinned_at(root: &Path, runtime: &Path, timeout: Duration) -> Resul
             "pool-backed build store is not ready; inspect its build-store service"
         );
     }
-    let ready: Value =
+    let ready: Ready =
         airlock_nix_core::state::read_json(&runtime.join("ready.json"), 1024 * 1024)?;
-    Ok(ready["uri"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("worker readiness record has no store URI"))?
-        .into())
+    ensure!(!ready.uri.is_empty(), "worker readiness record has no store URI");
+    Ok(ready.uri)
 }
 
 /// Preserve explicit store overrides while refusing implicit fallback from a pinned worker store.

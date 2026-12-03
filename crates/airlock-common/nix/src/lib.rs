@@ -41,6 +41,8 @@ pub mod artifact;
 #[cfg(feature = "artifacts")]
 pub mod build_cache;
 
+pub mod builder_store;
+
 pub mod job;
 
 pub mod review;
