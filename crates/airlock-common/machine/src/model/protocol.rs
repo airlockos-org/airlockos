@@ -8,12 +8,14 @@ pub use airlock_nix_core::admission::{
 use super::{GenerationId, ReleasePath, StoreArtifact, StoreFile, StorePath};
 use airlock_nix_core::{
     admission::{TransferCounts, TransferTimings},
+    artifact::RootDescriptor,
     identity::{
-        BaselineFingerprint, CandidateAdmissionId, GitRevision, GuestName, LockHash,
+        BaselineFingerprint, CandidateAdmissionId, ClosureHash, GitRevision, GuestName, LockHash,
         ReviewFingerprint, ReviewId, StoreNamespace,
     },
     review::{Decision, DeploymentPlan, Scope},
 };
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -449,7 +451,7 @@ pub struct GenerationStore {
     #[serde(rename = "mode")]
     pub _mode: StoreMode,
     /// Content identity shared by the inspected generation's immutable volumes.
-    pub closure_hash: String,
+    pub closure_hash: ClosureHash,
     /// Guest mount location exposing the shared Nix closure.
     pub mountpoint: String,
     /// Block-device identifier providing the guest closure view.
@@ -509,35 +511,60 @@ pub struct GenerationInfo {
     pub verification: VerificationReport,
     /// Whether this generation is currently selected; omission cannot mean inactive.
     pub selected: bool,
-    /// Optional storage artifact metadata supplied for the guest root.
-    #[serde(default)]
-    pub root_artifact: Option<Value>,
     /// Optional protection from automatic generation removal.
     #[serde(default)]
     pub retention: Option<RetentionReport>,
-    /// Admission metadata, decoded strictly only when staging a new activation.
-    /// Older selected generations need not carry modern admission records.
-    #[serde(default)]
-    pub approval: Value,
-    /// Build-source information retained for admission and identity checks.
-    #[serde(default)]
-    pub provenance: Value,
+    /// Root, approval and source evidence shared with the publisher's inspection response.
+    #[serde(flatten)]
+    pub evidence: GenerationEvidence,
     /// Additional inspection diagnostics retained without extending the typed decision fields.
     #[serde(flatten)]
     pub diagnostics: BTreeMap<String, Value>,
 }
 
-/// Admission transport, sender and source identity required for newly staged output.
-#[derive(Debug, Deserialize)]
+/// Optional storage claims present in both guest and administrative inspection replies.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct GenerationEvidence {
+    /// Retained immutable root artifact, absent when there is no separate root disk.
+    #[serde(default)]
+    pub root_artifact: Option<RootDescriptor>,
+    /// Admission supplied by a local publisher or an authenticated Qubes sender.
+    #[serde(default)]
+    pub approval: Option<GenerationApproval>,
+    /// Build identity. The compatibility reply used an empty object when no build was recorded.
+    #[serde(default, with = "inspection_provenance")]
+    pub provenance: Option<GenerationProvenance>,
+}
+
+/// Admission context shared by manifest writers and inspection readers.
+#[derive(Debug, Deserialize, Serialize)]
 pub struct GenerationApproval {
-    /// Required qrexec admission transport marker.
-    #[serde(rename = "transport")]
-    pub _transport: AdmissionTransport,
-    /// Recognized submitting VM recorded by storage admission.
-    #[serde(rename = "approved_by")]
-    pub _approved_by: AdmissionSender,
-    /// Closure descriptor artifact admitted by the existing Qubes transport.
-    pub source: StoreArtifact,
+    /// Local approval label or authenticated submitting VM.
+    pub approved_by: String,
+    /// Original source identity, which may be a local path for administrative admission.
+    pub source: String,
+    /// Protocol used for a transfer. Local admission has no transport marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<AdmissionTransport>,
+    /// Additional provenance retained for inspection.
+    #[serde(flatten)]
+    pub diagnostics: BTreeMap<String, Value>,
+}
+
+impl GenerationApproval {
+    /// Require a recognized qrexec sender and a valid Nix source before using transfer claims.
+    pub fn transferred(&self) -> Result<(AdmissionSender, StoreArtifact)> {
+        ensure!(
+            matches!(self.transport, Some(AdmissionTransport::Qrexec)),
+            "generation approval came from local admission"
+        );
+        let sender = match self.approved_by.as_str() {
+            "usr-assistant" => AdmissionSender::Assistant,
+            "sys-ctrl" => AdmissionSender::Controller,
+            _ => bail!("unrecognized generation approval sender"),
+        };
+        Ok((sender, self.source.parse()?))
+    }
 }
 
 /// Build source identities required when validating newly staged guest output.
@@ -550,6 +577,43 @@ pub struct GenerationProvenance {
     /// Transport details retained alongside the source coordinates.
     #[serde(flatten)]
     pub diagnostics: BTreeMap<String, Value>,
+}
+
+mod inspection_provenance {
+    use super::GenerationProvenance;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        /// Complete source coordinates with optional transport details.
+        Recorded(GenerationProvenance),
+        /// Compatibility placeholder for locally admitted generations.
+        Absent(Empty),
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        decoder: D,
+    ) -> Result<Option<GenerationProvenance>, D::Error> {
+        Ok(match Option::<Wire>::deserialize(decoder)? {
+            Some(Wire::Recorded(provenance)) => Some(provenance),
+            Some(Wire::Absent(_)) | None => None,
+        })
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        provenance: &Option<GenerationProvenance>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match provenance {
+            Some(provenance) => provenance.serialize(serializer),
+            None => serializer.serialize_map(Some(0))?.end(),
+        }
+    }
 }
 
 /// Version marker accepted when reading release-pruning history.

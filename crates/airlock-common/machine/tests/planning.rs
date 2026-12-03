@@ -1,7 +1,7 @@
 //! Check Qubes reference projection and deployment effects through the production planner.
 
 use airlock_machine_core::{
-    model::{GenerationApproval, GenerationInfo, Topology, VmReference},
+    model::{GenerationInfo, Topology, VmReference},
     planning,
     relationships::{Relationships, VmRelationships},
 };
@@ -58,7 +58,7 @@ fn prepared_descriptor_children_decode_across_runtime_records() {
             "domain":"sys-gui-runtime-store", "generation":1, "selected":false, "manifest":"/pool/manifest.json", "system":backend.system.source,
             "root_source":backend.nixos().unwrap().root.source, "kernel_name":backend.nixos().unwrap().kernel.name,
             "closure_source":source, "store":{
-                "mode":"shared-closure", "closure_hash":"fixture", "mountpoint":backend.nixos().unwrap().store.mountpoint,
+                "mode":"shared-closure", "closure_hash":"a".repeat(64), "mountpoint":backend.nixos().unwrap().store.mountpoint,
                 "device":backend.nixos().unwrap().store.device, "blob_device":backend.nixos().unwrap().store.blob_device,
                 "view_backend":backend.nixos().unwrap().store.view_backend,
             },
@@ -66,9 +66,9 @@ fn prepared_descriptor_children_decode_across_runtime_records() {
             "approval":{"transport":"qrexec", "approved_by":"usr-assistant", "source":source},
         }))
         .unwrap();
-        let approval: GenerationApproval = serde_json::from_value(info.approval).unwrap();
+        let (_, approved_source) = info.evidence.approval.unwrap().transferred().unwrap();
         assert_eq!(info.closure_source, backend.nixos().unwrap().store.source);
-        assert_eq!(approval.source, backend.nixos().unwrap().store.source);
+        assert_eq!(approved_source, backend.nixos().unwrap().store.source);
 
         // Whole system identities still cannot name a child within a store object.
         raw["domains"]["sys-gui"]["backend"]["system"]["source"] = json!(format!("{root}/system"));

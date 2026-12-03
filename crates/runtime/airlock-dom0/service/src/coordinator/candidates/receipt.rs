@@ -1,15 +1,10 @@
 //! Candidate admission keeps typed transport claims distinct from freshly inspected storage records.
 //! Shared wire types project into the production Verus authentication and candidate-binding gates.
 
-use crate::model::{
-    AdmissionSender, CheckStatus, GenerationApproval, GenerationInfo, GenerationProvenance,
-};
+use crate::model::{AdmissionSender, CheckStatus, GenerationInfo};
 use crate::store::AdmissionReceipt;
 use airlock_deployment_core::admission as verified;
-use airlock_nix_core::{
-    admission::{self, ExpectedAdmission},
-    root_artifact::RootDescriptor,
-};
+use airlock_nix_core::admission::{self, ExpectedAdmission};
 use anyhow::{Context, Result};
 
 /// A receipt matched against its retained, verified generation and recorded admission provenance.
@@ -36,15 +31,22 @@ pub(super) struct GenerationBinding {
 impl CheckedAdmission {
     /// Authenticate receipt claims against independently inspected, verified and retained storage.
     pub(super) fn check(receipt: AdmissionReceipt, info: GenerationInfo) -> Result<Self> {
-        let root: RootDescriptor = serde_json::from_value(
-            info.root_artifact
-                .clone()
-                .context("missing generation root artifact")?,
-        )?;
-        let provenance: GenerationProvenance = serde_json::from_value(info.provenance.clone())
-            .context("invalid generation provenance")?;
-        let approval: GenerationApproval =
-            serde_json::from_value(info.approval.clone()).context("invalid generation approval")?;
+        let root = info
+            .evidence
+            .root_artifact
+            .as_ref()
+            .context("missing generation root artifact")?;
+        let provenance = info
+            .evidence
+            .provenance
+            .as_ref()
+            .context("missing generation provenance")?;
+        let (sender, source) = info
+            .evidence
+            .approval
+            .as_ref()
+            .context("missing generation approval")?
+            .transferred()?;
         let inspection = admission::Inspection {
             namespace: info.domain.as_str().to_owned(),
             generation: info.generation.get(),
@@ -57,10 +59,10 @@ impl CheckedAdmission {
                 system: info.system.as_str().to_owned(),
                 root_source: info.root_source.as_str().to_owned(),
                 kernel: info.kernel_name.clone(),
-                root: admission::root_identity(&root)?,
+                root: admission::root_identity(root)?,
             },
             closure_source: info.closure_source.as_str().to_owned(),
-            closure_hash: info.store.closure_hash.clone(),
+            closure_hash: info.store.closure_hash.to_string(),
             source: verified::Source {
                 revision: provenance.source_revision.as_str().to_owned(),
                 lock_hash: provenance.lock_hash.as_str().to_owned(),
@@ -68,11 +70,11 @@ impl CheckedAdmission {
             passed: info.status == CheckStatus::Passed,
             verified: info.verification.status == CheckStatus::Passed,
             retained: info.retention.as_ref().is_some_and(|r| r.retain),
-            sender: match approval._approved_by {
+            sender: match sender {
                 AdmissionSender::Controller => admission::Sender::Controller,
                 AdmissionSender::Assistant => admission::Sender::Assistant,
             },
-            approval_source: approval.source.as_str().to_owned(),
+            approval_source: source.to_string(),
         };
         let evidence = admission::Authenticated::check(receipt.evidence()?, inspection).context(
             "admission receipt identity mismatch or independently inspected authority mismatch",

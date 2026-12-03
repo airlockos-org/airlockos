@@ -2,8 +2,8 @@
 //! Negotiation pins reused extents until the validated manifest and its transaction commit.
 
 use super::records::manifest::{
-    GenerationApproval, GenerationDetails, GenerationKernel, GenerationManifest, GenerationRoot,
-    Retention, Status as ManifestStatus, StoreView,
+    GenerationDetails, GenerationKernel, GenerationManifest, GenerationRoot, Retention,
+    Status as ManifestStatus, StoreView,
 };
 use super::{
     builder,
@@ -12,7 +12,7 @@ use super::{
     records::transaction::{PoolTransaction, Status},
     root, segments, views,
 };
-use airlock_machine_core::model::{GenerationProvenance, VerificationReport};
+use airlock_machine_core::model::{GenerationApproval, GenerationProvenance, VerificationReport};
 use airlock_nix_core::artifact::{
     self, MAX_MESSAGE,
     protocol::{

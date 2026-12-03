@@ -1,7 +1,10 @@
 //! A release pairs built NixOS systems with the intended Qubes VM configuration.
 //! These records let dom0 compare releases, record activation and verify what runs.
 
-use airlock_nix_core::identity::{ConfigurationHash, GitRevision, GuestName, LockHash, VmName};
+use airlock_nix_core::{
+    artifact::RootDescriptor,
+    identity::{ConfigurationHash, GitRevision, GuestName, LockHash, VmName},
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -520,7 +523,7 @@ pub struct Manifest {
     pub private_volume_copies: BTreeMap<GuestName, GuestName>,
     /// Per-guest storage artifact metadata carried by the release.
     #[serde(default)]
-    pub guest_root_artifacts: BTreeMap<GuestName, Value>,
+    pub guest_root_artifacts: BTreeMap<GuestName, RootDescriptor>,
     /// Per-guest source identities for mixed-source guest updates.
     #[serde(default)]
     pub guest_provenance: BTreeMap<GuestName, Provenance>,
@@ -584,6 +587,9 @@ impl Manifest {
                 topology.domains.contains_key(name),
                 "invalid staged generation for {name}"
             );
+        }
+        for root in self.guest_root_artifacts.values() {
+            root.validate()?;
         }
 
         for name in &self.retire_domains {

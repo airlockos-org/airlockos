@@ -207,6 +207,7 @@ use crate::{
 use airlock_deployment_core::retention::{Candidate, Pin};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
     ffi::OsString,
@@ -255,12 +256,8 @@ impl<'a> Store<'a> {
         Self { runner }
     }
 
-    fn pool(&self, args: &[&str]) -> Result<Value> {
+    fn pool<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T> {
         self.json("pool", args, Duration::from_secs(60))
-    }
-
-    fn host(&self, args: &[&str]) -> Result<Value> {
-        self.json("host", args, Duration::from_secs(60))
     }
 
     fn service(&self) -> Result<String> {
@@ -285,7 +282,12 @@ impl<'a> Store<'a> {
         self.runner.run(&self.service()?, &args, timeout, &[])
     }
 
-    fn json(&self, subsystem: &str, args: &[&str], timeout: Duration) -> Result<Value> {
+    fn json<T: DeserializeOwned>(
+        &self,
+        subsystem: &str,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<T> {
         let output = self.call(subsystem, args, timeout)?;
         Ok(airlock_nix_core::state::parse_json(
             output.as_bytes(),
@@ -349,13 +351,13 @@ impl<'a> Store<'a> {
         domain: &GuestName,
         generation: GenerationId,
     ) -> Result<crate::model::GenerationInfo> {
-        Ok(serde_json::from_value(self.pool(&[
+        self.pool(&[
             "describe-generation",
             "--domain",
             &runtime_namespace(domain.as_str()),
             "--generation",
             &generation.to_string(),
-        ])?)?)
+        ])
     }
 
     /// Find a retained generation matching every supplied guest artifact identity.
@@ -365,7 +367,7 @@ impl<'a> Store<'a> {
         backend: &Backend,
         approved_by: &str,
     ) -> Result<GenerationMatch> {
-        Ok(serde_json::from_value(self.pool(&[
+        self.pool(&[
             "find-generation",
             "--domain",
             &runtime_namespace(domain.as_str()),
@@ -381,7 +383,7 @@ impl<'a> Store<'a> {
             &backend.nixos()?.store.view_backend,
             "--approved-by",
             approved_by,
-        ])?)?)
+        ])
     }
 
     /// Retire a guest generation after storage checks its running references.
@@ -449,18 +451,20 @@ impl<'a> Store<'a> {
 
     /// Publish and validate the host software view without selecting its boot entry.
     pub(crate) fn publish_host(&self, system: &StorePath) -> Result<HostReceipt> {
-        Ok(serde_json::from_value(self.json(
+        self.json(
             "host",
             &["publish", system.as_str()],
             HOST_PUBLICATION_TIMEOUT,
-        )?)?)
+        )
     }
 
     /// Verify the already published host view and return its recorded identity.
     pub(crate) fn validate_host(&self, system: &StorePath) -> Result<HostReceipt> {
-        Ok(serde_json::from_value(
-            self.host(&["validate", system.as_str()])?,
-        )?)
+        self.json(
+            "host",
+            &["validate", system.as_str()],
+            Duration::from_secs(60),
+        )
     }
 
     /// Install boot artifacts in the existing isolated host installation path.

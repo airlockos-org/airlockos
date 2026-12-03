@@ -3,7 +3,9 @@
 use super::{Result, ensure};
 use crate::store::views::ViewBinding;
 use airlock_deployment_core::retention::{Candidate, Generation, Pin};
-use airlock_machine_core::model::{GenerationProvenance, VerificationReport};
+use airlock_machine_core::model::{
+    GenerationApproval, GenerationProvenance, StoreMode, VerificationReport,
+};
 use airlock_nix_core::{
     artifact::RootDescriptor,
     configuration::CheckOutcome,
@@ -80,6 +82,21 @@ pub(in crate::store) struct StoreView {
     /// Exact Nix store objects retained in the closure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::store) paths: Option<Vec<StorePath>>,
+    /// Immutable store mounting protocol, required for a guest-facing inspection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) mode: Option<StoreMode>,
+    /// Guest mountpoint for the immutable view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) mountpoint: Option<String>,
+    /// Guest block-device frontend for the metadata image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) device: Option<String>,
+    /// Guest block-device frontend for external package data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) blob_device: Option<String>,
+    /// Storage adapter that serves the immutable view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) view_backend: Option<String>,
     /// Remaining view properties interpreted by the Qubes and image adapters.
     #[serde(flatten)]
     pub(in crate::store) properties: Map<String, Value>,
@@ -104,21 +121,6 @@ pub(in crate::store) struct GenerationKernel {
     /// Kernel name in the Qubes kernel directory.
     pub(in crate::store) name: String,
     /// Additional kernel metadata retained across manifest updates.
-    #[serde(flatten)]
-    pub(in crate::store) diagnostics: BTreeMap<String, Value>,
-}
-
-/// Approval recorded by either local admission or the authenticated guest transfer.
-#[derive(Deserialize, Serialize)]
-pub(in crate::store) struct GenerationApproval {
-    /// Identity recorded by the admission adapter.
-    pub(in crate::store) approved_by: String,
-    /// Source for which the admission adapter recorded approval.
-    pub(in crate::store) source: String,
-    /// Transfer marker when approval came over an authenticated channel.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) transport: Option<airlock_nix_core::admission::AdmissionTransport>,
-    /// Informational approval fields retained for compatibility.
     #[serde(flatten)]
     pub(in crate::store) diagnostics: BTreeMap<String, Value>,
 }

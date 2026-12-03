@@ -153,10 +153,6 @@ impl Coordinator {
             "admission receipts or root catalog differ from guests"
         );
         let mut manifest = r.manifest.clone();
-        manifest.guest_root_artifacts = roots
-            .iter()
-            .map(|(name, root)| Ok((name.clone(), serde_json::to_value(root)?)))
-            .collect::<Result<_>>()?;
         manifest.guest_provenance.clear();
         manifest.staged_generations.clear();
         let requirements: BTreeMap<_, _> = r
@@ -180,6 +176,7 @@ impl Coordinator {
                 ))
             })
             .collect::<Result<_>>()?;
+        manifest.guest_root_artifacts = roots;
         let expected = requirements
             .values()
             .map(|e| e.evidence(r.fingerprint().as_str()))
@@ -320,9 +317,13 @@ impl Coordinator {
         manifest.retire_domains.clear();
         manifest.private_volume_copies.clear();
         manifest.staged_generations.insert(name.clone(), generation);
-        manifest
-            .guest_root_artifacts
-            .insert(name.clone(), serde_json::to_value(&receipt.root_artifact)?);
+        manifest.guest_root_artifacts.insert(
+            name.clone(),
+            receipt
+                .root_artifact
+                .clone()
+                .context("missing admitted root artifact")?,
+        );
         manifest.guest_provenance.insert(
             name.clone(),
             Provenance {

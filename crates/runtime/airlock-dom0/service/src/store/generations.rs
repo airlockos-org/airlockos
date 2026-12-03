@@ -4,8 +4,8 @@
 use super::records::{
     RetirementReceipt, RetirementStatus,
     manifest::{
-        GenerationApproval, GenerationDetails, GenerationKernel, GenerationManifest,
-        GenerationRoot, Retention, Status, StoreView,
+        GenerationDetails, GenerationKernel, GenerationManifest, GenerationRoot, Retention, Status,
+        StoreView,
     },
     transaction::PoolTransaction,
 };
@@ -13,9 +13,15 @@ use super::{
     GenerationMatch, GenerationMatchOutcome, GenerationMatchSchema, fs::*, records, root, segments,
     views,
 };
-use airlock_machine_core::model::VerificationReport;
-use airlock_nix_core::configuration::CheckOutcome;
+use airlock_machine_core::model::{
+    GenerationApproval, GenerationEvidence, GenerationSchema, GenerationStore, VerificationReport,
+};
+use airlock_nix_core::{
+    admission::CheckStatus, configuration::CheckOutcome, identity::GenerationId,
+    store_path::StorePath,
+};
 use anyhow::{Context, Result, ensure};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Instant};
 
@@ -438,40 +444,81 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
 }
 
 pub(super) fn describe(root: &Path, domain: &str, generation: u64) -> Result<Value> {
-    let manifest = records::generation(root, domain, generation)?;
-    records::root_image(root, &manifest)?;
-    let selected = records::current(root, domain)?;
-
-    let mut store = json!({});
-    for key in [
-        "mode",
-        "mountpoint",
-        "device",
-        "blob_device",
-        "view_backend",
-        "closure_hash",
-    ] {
-        store[key] = manifest["store"][key].clone();
+    /// Pool command response for both guest and administrative generations.
+    /// Administrative identities can name an empty root or a locally staged closure.
+    #[derive(Serialize)]
+    struct Inspection<'a> {
+        /// Wire version also recognized by the guest-only coordinator reader.
+        schema: GenerationSchema,
+        /// Outcome of inspecting the committed generation.
+        status: CheckStatus,
+        /// Pool namespace as it appears on disk.
+        domain: &'a str,
+        /// Number read from the committed manifest.
+        generation: GenerationId,
+        /// Selected generation in the same pool namespace.
+        current_generation: Option<u64>,
+        /// Whether the requested generation is selected.
+        selected: bool,
+        /// Filesystem location confirmed against the generation's committed transaction.
+        manifest: std::path::PathBuf,
+        /// Software root used by the generation.
+        system: StorePath,
+        /// Configured root disk source if this generation records one.
+        root_source: Option<String>,
+        /// Kernel selected at admission, if recorded.
+        kernel_name: Option<String>,
+        /// Original closure source from admission.
+        closure_source: Option<String>,
+        /// Guest-facing layout of the software view.
+        store: GenerationStore,
+        /// Original verification, which local administration can disable explicitly.
+        verification: Option<VerificationReport<CheckOutcome>>,
+        /// Retention protection attached to the generation.
+        retention: Option<Retention>,
+        /// Optional checked root identity and recorded admission provenance.
+        #[serde(flatten)]
+        evidence: GenerationEvidence,
     }
-    Ok(json!({
-        "schema": "airlock.closure-store.generation-info.v1",
-        "status": "passed",
-        "domain": domain,
-        "generation": generation,
-        "current_generation": selected,
-        "selected": selected == Some(generation),
-        "manifest": records::manifest_path(root,domain,generation)?,
-        "system": manifest["system"],
-        "root_source": manifest["root"]["source"],
-        "root_artifact": manifest["root"]["artifact"],
-        "kernel_name": manifest["kernel"]["name"],
-        "closure_source": manifest["store"]["source"],
-        "store": store,
-        "approval": manifest["approval"],
-        "provenance": manifest.get("provenance").cloned().unwrap_or(json!({})),
-        "verification": manifest["verification"],
-        "retention": manifest["retention"],
-    }))
+
+    let manifest = records::load_generation(root, domain, generation)?;
+    records::verified_root_image(root, manifest.details.root.as_ref())?;
+    let selected = records::current(root, domain)?;
+    let view = manifest.store;
+    let details = manifest.details;
+    let (root_source, root_artifact) = details
+        .root
+        .map(|root| (root.source, root.artifact))
+        .unwrap_or_default();
+
+    Ok(serde_json::to_value(Inspection {
+        schema: GenerationSchema::V1,
+        status: CheckStatus::Passed,
+        domain,
+        generation: manifest.generation,
+        current_generation: selected,
+        selected: selected == Some(generation),
+        manifest: records::manifest_path(root, domain, generation)?,
+        system: manifest.system,
+        root_source,
+        kernel_name: details.kernel.map(|kernel| kernel.name),
+        closure_source: view.source,
+        store: GenerationStore {
+            _mode: view.mode.context("missing storage mode")?,
+            closure_hash: view.closure_hash.context("missing closure hash")?,
+            mountpoint: view.mountpoint.context("missing storage mountpoint")?,
+            device: view.device.context("missing metadata device")?,
+            blob_device: view.blob_device.context("missing blob device")?,
+            view_backend: view.view_backend.context("missing storage backend")?,
+        },
+        verification: details.verification,
+        retention: manifest.retention,
+        evidence: GenerationEvidence {
+            root_artifact,
+            approval: details.approval,
+            provenance: details.provenance,
+        },
+    })?)
 }
 
 pub(super) fn switch(root: &Path, domain: &str, generation: u64, rollback: bool) -> Result<Value> {

@@ -90,7 +90,7 @@ impl Coordinator {
 
         if let Some(artifact) = r.manifest.guest_root_artifacts.get(name) {
             ensure!(
-                info.root_artifact.as_ref() == Some(artifact),
+                info.evidence.root_artifact.as_ref() == Some(artifact),
                 "{name}: selected root artifact differs from release"
             );
         }
@@ -109,19 +109,26 @@ impl Coordinator {
                 .get(name)
                 .context("missing staged root artifact")?;
             ensure!(
-                info.root_artifact.as_ref() == Some(artifact),
+                info.evidence.root_artifact.as_ref() == Some(artifact),
                 "{name}: root artifact differs"
             );
 
-            let approval: GenerationApproval = serde_json::from_value(info.approval.clone())
-                .context("invalid generation approval")?;
+            let (_, source) = info
+                .evidence
+                .approval
+                .as_ref()
+                .context("missing generation approval")?
+                .transferred()?;
             ensure!(
-                approval.source == b.nixos()?.store.source,
+                source == b.nixos()?.store.source,
                 "{name}: generation approval differs"
             );
 
-            let actual: GenerationProvenance = serde_json::from_value(info.provenance.clone())
-                .context("invalid generation provenance")?;
+            let actual = info
+                .evidence
+                .provenance
+                .as_ref()
+                .context("missing generation provenance")?;
             let expected = r
                 .manifest
                 .guest_provenance
