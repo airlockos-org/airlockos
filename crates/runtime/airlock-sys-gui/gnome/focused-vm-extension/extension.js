@@ -8,7 +8,7 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
-import {FocusState, WindowIdentityCache, LOCAL, UNKNOWN} from './state.js';
+import {FocusState, WindowIdentityCache, LOCAL, UNKNOWN, parseIdentityReply} from './state.js';
 
 const READER = '@identityReader@';
 
@@ -151,7 +151,7 @@ export default class FocusedVMExtension extends Extension {
                     this._process = null;
                 try {
                     const [, stdout] = source.communicate_utf8_finish(result);
-                    resolve(source.get_successful() ? JSON.parse(stdout) : UNKNOWN);
+                    resolve(source.get_successful() ? parseIdentityReply(stdout) : UNKNOWN);
                 } catch (_error) {
                     resolve(UNKNOWN);
                 }

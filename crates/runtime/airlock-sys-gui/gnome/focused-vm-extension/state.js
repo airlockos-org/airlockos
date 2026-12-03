@@ -15,6 +15,14 @@ export function validateIdentity(value) {
     return {...UNKNOWN};
 }
 
+// Decode the reader reply before a caller can use absence to try another window.
+export function parseIdentityReply(text) {
+    const value = JSON.parse(text);
+    if (value?.kind === 'absent' && value.name === UNKNOWN.name && value.color === null)
+        return {...UNKNOWN, kind: 'absent'};
+    return validateIdentity(value);
+}
+
 // Keys are live Meta.Window objects, never reusable XIDs or application names.
 // Only direct, verified identities are retained. Transient-parent fallback and
 // failed reads are resolved again so a changed parent cannot inherit stale data.

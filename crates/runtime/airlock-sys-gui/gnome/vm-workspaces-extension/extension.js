@@ -9,7 +9,7 @@ import * as DND from 'resource:///org/gnome/shell/ui/dnd.js';
 import * as Workspace from 'resource:///org/gnome/shell/ui/workspace.js';
 import * as WorkspaceThumbnail from 'resource:///org/gnome/shell/ui/workspaceThumbnail.js';
 import {Extension, InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
-import {WindowIdentityCache, LOCAL, UNKNOWN, validateIdentity} from './identity.js';
+import {WindowIdentityCache, LOCAL, UNKNOWN, validateIdentity, parseIdentityReply} from './identity.js';
 import {parseInventory} from './inventory.js';
 import {MAX_SLOTS, describeWorkspace, groupOwnedWorkspaces} from './model.js';
 
@@ -856,7 +856,7 @@ export default class VMWorkspacesExtension extends Extension {
             const process = Gio.Subprocess.new([READER, xid],
                 Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
             const [, stdout] = process.communicate_utf8(null, null);
-            const identity = process.get_successful() ? JSON.parse(stdout) : UNKNOWN;
+            const identity = process.get_successful() ? parseIdentityReply(stdout) : UNKNOWN;
             if (identity.kind === 'absent')
                 return this._resolveSync(window.get_transient_for(), seen);
             this._cache.remember(window, identity);
@@ -1026,7 +1026,7 @@ export default class VMWorkspacesExtension extends Extension {
                     this._process = null;
                 try {
                     const [, stdout] = source.communicate_utf8_finish(result);
-                    resolve(source.get_successful() ? JSON.parse(stdout) : UNKNOWN);
+                    resolve(source.get_successful() ? parseIdentityReply(stdout) : UNKNOWN);
                 } catch (_error) {
                     resolve(UNKNOWN);
                 }
