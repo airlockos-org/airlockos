@@ -133,6 +133,30 @@ pub(super) fn publish(request: PublishRequest) -> Result<()> {
     publish_checked(publication, value)
 }
 
+/// Replacement fields derived from the checked relocation. Other fragment fields are retained.
+#[derive(serde::Serialize)]
+struct FragmentUpdate<'a> {
+    /// Complete location history after retiring the previous coordinates.
+    locations: Vec<segments::LocationEntry>,
+    /// Time the placement was replaced.
+    relocated_at: String,
+    /// Compaction operation that owns the new placement.
+    relocated_by_transaction: &'a str,
+    /// Current transaction in the published fragment metadata.
+    transaction: &'a str,
+}
+
+fn patch_record(document: &mut Value, update: impl serde::Serialize) -> Result<()> {
+    let Value::Object(fields) = serde_json::to_value(update)? else {
+        anyhow::bail!("record update is not an object");
+    };
+    document
+        .as_object_mut()
+        .context("updated record is not an object")?
+        .extend(fields);
+    Ok(())
+}
+
 /// Publish canonical authority only after the proposed contents also pass mirror-repair preflight.
 fn publish_checked(publication: Publication, mut value: Value) -> Result<()> {
     let request = publication.request();
@@ -145,11 +169,13 @@ fn publish_checked(publication: Publication, mut value: Value) -> Result<()> {
     );
     let replacement = extent(request.target())?;
     let transaction = request.transaction();
-    let history = segments::History::decode(&value)?.replace(&replacement, transaction);
-    value["locations"] = json!(history);
-    value["relocated_at"] = json!(now());
-    value["relocated_by_transaction"] = json!(transaction);
-    value["transaction"] = json!(transaction);
+    let update = FragmentUpdate {
+        locations: segments::History::decode(&value)?.replace(&replacement, transaction),
+        relocated_at: now(),
+        relocated_by_transaction: transaction,
+        transaction,
+    };
+    patch_record(&mut value, update)?;
     let repair = prepare_mirror(snapshot(root, name, &value, &replacement)?)?;
 
     write(&segments::object_metadata(root, name)?, &value, 0o444)?;
@@ -241,14 +267,7 @@ fn write_mirror(
         tar_fragment: canonical,
         tree_materialized: false,
     };
-    let fields = serde_json::to_value(patch)?;
-    let Value::Object(fields) = fields else {
-        anyhow::bail!("invalid mirror update");
-    };
-    object
-        .as_object_mut()
-        .context("invalid object mirror")?
-        .extend(fields);
+    patch_record(&mut object, patch)?;
     let path = root.join("objects/metadata").join(format!("{name}.json"));
     pool_path(root, &path)?;
     write(&path, &object, 0o644)?;

@@ -20,7 +20,7 @@ use std::{
 
 mod location;
 
-pub(super) use location::History;
+pub(super) use location::{Entry as LocationEntry, History};
 
 mod record;
 
