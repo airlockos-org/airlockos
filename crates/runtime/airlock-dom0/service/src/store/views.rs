@@ -415,10 +415,15 @@ pub(super) fn verify(root: &Path, binding: &ViewBinding) -> Result<Vec<MapExtent
     let (map, _) = checked_map(root, binding)?;
     let extents = map.geometry.rows.extents;
     for item in &extents {
-        let meta: Value = read(&segments::object_metadata(root, &item.object)?)?;
-        segments::FragmentOwner::decode(&meta, &item.object)?;
+        let fragment: segments::FragmentRecord =
+            read(&segments::object_metadata(root, &item.object)?)?;
         ensure!(
-            segments::History::decode(&meta)?
+            fragment.owner.name()? == item.object,
+            "fragment owner identity mismatch"
+        );
+        ensure!(
+            fragment
+                .history
                 .extents()
                 .any(|location| location.segment_id == item.segment_id
                     && location.segment_offset == item.segment_offset
@@ -1046,17 +1051,16 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
             .map(String::as_str)
             .chain(std::iter::once(".tar-eof"))
         {
-            let value: Value = if name == ".tar-eof" {
-                eof.clone()
+            let fragment;
+            let record = if name == ".tar-eof" {
+                &eof
             } else {
-                read(&segments::object_metadata(root, name)?)?
+                fragment =
+                    read::<segments::FragmentRecord>(&segments::object_metadata(root, name)?)?;
+                &fragment
             };
-            segments::FragmentOwner::decode(&value, name)?;
-            let extent = segments::extent(
-                root,
-                &value,
-                !trusted.contains(&format!("/nix/store/{name}")),
-            )?;
+            let extent =
+                record.extent(root, name, !trusted.contains(&format!("/nix/store/{name}")))?;
             ensure!(
                 extent.size % 512 == 0 && extent.segment_offset % 512 == 0,
                 "object extent not tar aligned"
@@ -1142,8 +1146,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                     if item.object == ".tar-eof" {
                         continue;
                     }
-                    let value: Value = read(&segments::object_metadata(root, &item.object)?)?;
-                    let entries = segments::index(root, &item.object, &value)?;
+                    let entries = segments::index(root, &item.object)?;
                     reused += 1;
                     airlock_nix_core::artifact::fragment::append_index(
                         &mut archive,

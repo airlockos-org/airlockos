@@ -200,19 +200,21 @@ fn liveness(root: &Path, keep: usize) -> Result<(Liveness, ProtectionInventory)>
     }
 
     #[derive(Deserialize)]
-    struct FragmentTransaction<'a> {
+    struct FragmentTransaction {
         // Admission transaction claiming this fragment. Only a pending one adds a pin.
-        transaction: &'a str,
+        transaction: String,
+        // Decode the owner only for fragments belonging to a pending admission.
+        #[serde(flatten)]
+        owner: serde_json::Map<String, Value>,
     }
 
     for path in children(&root.join("objects/blob-metadata"))? {
         if path.extension().is_none_or(|s| s != "json") {
             continue;
         }
-        let value: Value = read(&path)?;
-        let transaction = FragmentTransaction::deserialize(&value)?;
-        if live.transactions.contains(transaction.transaction) {
-            let owner = segments::FragmentOwner::deserialize(&value)?;
+        let fragment: FragmentTransaction = read(&path)?;
+        if live.transactions.contains(&fragment.transaction) {
+            let owner = segments::FragmentOwner::deserialize(Value::Object(fragment.owner))?;
             let name = owner.name()?;
             ensure!(
                 path.file_stem().and_then(|s| s.to_str()) == Some(name),
@@ -1025,8 +1027,7 @@ pub(super) fn recover(root: &Path) -> Result<Value> {
         {
             continue;
         }
-        let value: Value = read(&path)?;
-        let owner = segments::FragmentOwner::deserialize(&value)?;
+        let owner: segments::FragmentOwner = read(&path)?;
         let name = owner.name()?;
         ensure!(
             path == segments::object_metadata(root, name)?,

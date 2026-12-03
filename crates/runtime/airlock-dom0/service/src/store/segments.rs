@@ -479,7 +479,7 @@ pub(super) struct FragmentRecord {
     /// Fragment owner decoded before checking the expected filename.
     pub(super) owner: FragmentOwner,
     /// Checked selection of the current extent from the recorded location history.
-    history: History,
+    pub(super) history: History,
 }
 
 impl<'de> Deserialize<'de> for FragmentRecord {
@@ -639,7 +639,11 @@ fn publish_fragment(
     // identity with a different payload under the same Nix store name.
     let fragment_path = object_metadata(root, &identity.entry)?;
     if fragment_path.try_exists()? {
-        let existing = FragmentOwner::decode(&read(&fragment_path)?, &identity.entry)?;
+        let existing: FragmentOwner = read(&fragment_path)?;
+        ensure!(
+            existing.name()? == identity.entry,
+            "fragment owner identity mismatch"
+        );
         ensure!(
             matches!(existing, FragmentOwner::Package { identity: owner } if owner == *identity),
             "existing fragment identity mismatch"
@@ -692,17 +696,17 @@ fn publish_fragment(
 }
 
 /// Read the file index authenticated when the package fragment was admitted.
-pub(super) fn index(root: &Path, name: &str, value: &Value) -> Result<Vec<IndexEntry>> {
+pub(super) fn index(root: &Path, name: &str) -> Result<Vec<IndexEntry>> {
     #[derive(Deserialize)]
     struct IndexChecksum {
         // Digest binding the file index to the admitted package fragment.
         index_sha256: FileHash,
     }
 
-    let expected = IndexChecksum::deserialize(value)?.index_sha256;
+    let expected: IndexChecksum = read(&object_metadata(root, name)?)?;
     let index: Vec<IndexEntry> = read(&file_index(root, name)?)?;
     ensure!(
-        expected.as_str() == hex(&Sha256::digest(serde_json::to_vec(&index)?)),
+        expected.index_sha256.as_str() == hex(&Sha256::digest(serde_json::to_vec(&index)?)),
         "cached file index checksum mismatch"
     );
     Ok(index)
@@ -727,24 +731,23 @@ pub(super) fn admit_fragment(
     }
     let meta = object_metadata(root, name)?;
     let existing = if meta.try_exists()? {
-        Some(read::<Value>(&meta)?)
+        Some(read::<FragmentRecord>(&meta)?)
     } else {
         None
     };
     let (value, admitted) = if let Some(value) = existing {
-        let owner = FragmentOwner::decode(&value, name)?;
         ensure!(
-            matches!(owner, FragmentOwner::Package { identity: owner } if owner == identity),
+            matches!(&value.owner, FragmentOwner::Package { identity: owner } if owner == &identity),
             "existing object identity mismatch"
         );
-        let extent = extent(root, &value, true)?;
+        let extent = value.extent(root, name, true)?;
         if let Some(cached) = &cached {
             ensure!(
                 extent.sha256 == cached.identity.sha256 && extent.size == cached.identity.size,
                 "cached object extent mismatch"
             );
         }
-        (value, false)
+        (value.document, false)
     } else {
         let location = append(root, fragment, name, transaction, target)?;
         if let Some(cached) = &cached {
@@ -834,12 +837,11 @@ pub(super) fn admit(
     )
 }
 
-pub(super) fn eof(root: &Path, transaction: &str, target: u64) -> Result<Value> {
+pub(super) fn eof(root: &Path, transaction: &str, target: u64) -> Result<FragmentRecord> {
     let path = object_metadata(root, ".tar-eof")?;
     if path.try_exists()? {
-        let value = read(&path)?;
-        FragmentOwner::decode(&value, ".tar-eof")?;
-        extent(root, &value, true)?;
+        let value: FragmentRecord = read(&path)?;
+        value.extent(root, ".tar-eof", true)?;
         return Ok(value);
     }
     let mut temporary = tempfile::NamedTempFile::new_in(root.join("tmp"))?;
@@ -865,7 +867,7 @@ pub(super) fn eof(root: &Path, transaction: &str, target: u64) -> Result<Value> 
         transaction,
     };
     write(&path, &value, 0o644)?;
-    Ok(serde_json::to_value(value)?)
+    Ok(serde_json::from_value(serde_json::to_value(value)?)?)
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
