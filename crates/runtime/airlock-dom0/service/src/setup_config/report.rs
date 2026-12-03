@@ -292,11 +292,10 @@ pub(super) fn finalize(path: &Path) -> Result<()> {
     root.restart_required = evidence.pending;
     if matches!(root.phase, Phase::All | Phase::FinishOnly) && root.status == CheckStatus::Passed {
         let topology = root
-            .diagnostics
-            .get("topology")
-            .and_then(Value::as_str)
+            .topology
+            .as_deref()
             .context("setup topology path is missing")?;
-        let topology = crate::state::configuration(Path::new(topology))?;
+        let topology = crate::state::configuration(topology)?;
         ensure!(
             fingerprint(&topology)? == root.topology_hash,
             "setup topology changed before finalization"

@@ -97,7 +97,8 @@ impl Session {
             task: None,
             task_results: Vec::new(),
             reason: "setup interrupted".into(),
-            diagnostics: serde_json::from_value(json!({"topology":topology,
+            topology: Some(topology.to_path_buf()),
+            diagnostics: serde_json::from_value(json!({
                 "live_actions_log":directory.join("setup-config-live-actions.jsonl"), "restart_actions_log":directory.join("setup-config-restart-actions.jsonl"), "unsupported_domains_log":directory.join("setup-config-unsupported-domains.jsonl"),
                 "qrexec_policy_file":policy_paths.target(), "qrexec_policy_rendered":policy_paths.rendered(), "command_log":command_log}))?,
         };

@@ -367,6 +367,9 @@ pub(crate) struct SetupReport {
     pub task_results: Vec<super::tasks::Outcome>,
     /// Human-readable outcome, independent of success classification.
     pub reason: String,
+    /// Topology file used by the helper, rechecked before finalization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<std::path::PathBuf>,
     /// Paths and informational extensions retained for external diagnostic consumers.
     #[serde(flatten)]
     pub diagnostics: BTreeMap<String, Value>,

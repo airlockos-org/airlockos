@@ -93,6 +93,38 @@ impl LegacyReport {
     }
 }
 
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum BootOutcome {
+    Reused,
+    Applied,
+    Legacy,
+}
+
+#[derive(Deserialize)]
+struct HandoffHeader {
+    // New reports mark their outcome explicitly; legacy reports omit it.
+    #[serde(default, deserialize_with = "boot_outcome")]
+    boot_outcome: Option<BootOutcome>,
+    // Presence indicates a native helper even when the value fails validation.
+    #[serde(default, deserialize_with = "present")]
+    run_id: bool,
+    // An alternative discriminator for older native helper reports.
+    #[serde(default, deserialize_with = "present")]
+    topology_hash: bool,
+    // Remaining fields distinguish an empty legacy cache marker from a report.
+    #[serde(flatten)]
+    other: Map<String, Value>,
+}
+
+fn boot_outcome<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<BootOutcome>, D::Error> {
+    BootOutcome::deserialize(decoder).map(Some)
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(decoder).map(|_| true)
+}
+
 impl BootReport {
     /// Return the helper's own envelope to an unscoped setup caller.
     pub(crate) fn helper_result(self) -> Result<Value> {
@@ -107,19 +139,18 @@ impl BootReport {
     /// This handoff is used only to aggregate diagnostics after both scopes have completed.
     pub(crate) fn read(path: &Path) -> Result<Self> {
         let value: Value = crate::state::read(path)?;
-        let fields = value.as_object().context("invalid GUI setup handoff")?;
-        let report = if fields.contains_key("boot_outcome") {
-            ensure!(
-                fields["boot_outcome"] != "reused" || fields.len() == 1,
-                "unexpected fields in reused boot scope"
-            );
-            serde_json::from_value(value)?
-        } else if fields.is_empty() {
-            Self::Reused
-        } else if fields.contains_key("run_id") || fields.contains_key("topology_hash") {
-            Self::Applied(serde_json::from_value(value)?)
-        } else {
-            Self::Legacy(serde_json::from_value(value)?)
+        let header = HandoffHeader::deserialize(&value).context("invalid GUI setup handoff")?;
+        let native = header.run_id || header.topology_hash;
+        let empty = !native && header.other.is_empty();
+        let report = match header.boot_outcome {
+            Some(BootOutcome::Reused) => {
+                ensure!(empty, "unexpected fields in reused boot scope");
+                Self::Reused
+            }
+            Some(BootOutcome::Applied | BootOutcome::Legacy) => serde_json::from_value(value)?,
+            None if empty => Self::Reused,
+            None if native => Self::Applied(serde_json::from_value(value)?),
+            None => Self::Legacy(serde_json::from_value(value)?),
         };
         match &report {
             Self::Applied(report) => {
