@@ -2,6 +2,7 @@
 
 use super::io::{self, Operation};
 use crate::process::Files;
+use airlock_machine_core::model::StoreMode;
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
@@ -100,10 +101,17 @@ fn validate(kind: &str, source: &Path, contract: &Value) -> Result<()> {
             "Nix-native domain root image directory is missing root.img"
         ),
         "store" => {
-            ensure!(
-                contract["mode"].as_str().unwrap_or("shared-closure") == "shared-closure",
-                "unsupported Nix-native domain store mode"
-            );
+            #[derive(Deserialize)]
+            struct StoreContract {
+                // Sharing protocol, omitted by legacy shared-closure declarations.
+                mode: Option<StoreMode>,
+            }
+
+            let StoreContract { mode } = StoreContract::deserialize(contract)
+                .context("unsupported Nix-native domain store mode")?;
+            match mode {
+                None | Some(StoreMode::SharedClosure) => {}
+            }
             ensure!(
                 source.is_dir()
                     && source.join("store-paths").is_file()
