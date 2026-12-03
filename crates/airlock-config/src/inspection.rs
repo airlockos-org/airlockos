@@ -10,29 +10,30 @@ use std::process::Command;
 /// Returns the recorded host path for explicit baseline comparison; malformed input
 /// or filesystem failures are errors. Writing a snapshot does not build or admit a release.
 fn snapshot(input: &Path, directory: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    let evaluated: Value = serde_json::from_slice(&std::fs::read(input)?)?;
-    let manifest = evaluated
-        .get("manifest")
-        .ok_or("missing evaluated manifest")?;
-    let topology = evaluated
-        .get("topology")
-        .ok_or("missing evaluated topology")?;
-    let host = manifest
-        .get("host")
-        .and_then(Value::as_str)
-        .ok_or("missing evaluated host path")?;
+    #[derive(serde::Deserialize)]
+    struct Snapshot {
+        // Original manifest retained for exact release identity.
+        manifest: Value,
+        // Original topology retained for exact release identity.
+        topology: Value,
+    }
+
+    let bytes = std::fs::read(input)?;
+    let evaluated: EvaluatedMachine = serde_json::from_slice(&bytes)?;
+    let Snapshot { manifest, topology } = serde_json::from_slice(&bytes)?;
+    let host = evaluated.manifest.host;
 
     std::fs::create_dir_all(directory)?;
     std::fs::write(
         directory.join("release.json"),
-        serde_json::to_vec_pretty(manifest)?,
+        serde_json::to_vec_pretty(&manifest)?,
     )?;
     std::fs::write(
         directory.join("topology.json"),
-        serde_json::to_vec_pretty(topology)?,
+        serde_json::to_vec_pretty(&topology)?,
     )?;
 
-    Ok(host.to_owned())
+    Ok(host.to_string())
 }
 
 /// Runs the existing service's offline planner against two evaluated snapshots.
@@ -110,9 +111,7 @@ pub fn plan(
     }
 
     let value: Value = serde_json::from_slice(&result.stdout)?;
-    if value.get("authority").and_then(Value::as_str) != Some("local-inspection-only") {
-        return Err("planner did not return local-inspection-only authority".into());
-    }
+    let _: Inspection = serde::Deserialize::deserialize(&value)?;
 
     if value != expected {
         return Err("service inspection differs from the shared planning library".into());
