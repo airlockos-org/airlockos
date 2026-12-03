@@ -35,12 +35,14 @@ fn expected() -> ExpectedAdmission {
 fn common_wire_contract_preserves_reuse_presence_and_diagnostics() {
     for reused in [None, Some(false), Some(true)] {
         let mut original = receipt();
+        original["transfer_note"] = json!("retained for diagnosis");
         if let Some(value) = reused {
             original["generation_reused"] = json!(value);
         }
         let typed: AdmissionReceipt = serde_json::from_value(original.clone()).unwrap();
         assert_eq!(typed.generation.get(), 2);
-        assert_eq!(typed.diagnostics["objects_transferred"], 3);
+        assert_eq!(typed.traffic.objects_transferred, Some(3));
+        assert_eq!(typed.diagnostics["transfer_note"], "retained for diagnosis");
         assert_eq!(serde_json::to_value(&typed).unwrap(), original);
         typed.check_expected(&expected()).unwrap();
     }

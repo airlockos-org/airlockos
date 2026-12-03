@@ -55,10 +55,21 @@ pub(super) struct ImagePreferences {
     pub(super) guivm: ProviderReference,
     // Linux guest command line, when overridden by the image declaration.
     #[serde(default)]
-    kernelopts: Option<String>,
+    kernelopts: Option<KernelOptions>,
     // Upstream properties applied directly or interpreted by the kernel adapter.
     #[serde(flatten)]
     pub(super) other: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum KernelOptions {
+    Text(
+        // Explicit kernel command line from the topology.
+        String,
+    ),
+    // Reject unsupported shapes when validating a Linux image domain.
+    Invalid(serde::de::IgnoredAny),
 }
 
 use airlock_machine_core::model::Backend;
@@ -106,12 +117,11 @@ pub(crate) fn custom_color(domain: &Domain) -> Result<Option<String>> {
 }
 
 pub(crate) fn kernelopts(domain: &Domain) -> Result<String> {
-    let initial = domain
-        .prefs
-        .kernelopts
-        .as_deref()
-        .filter(|text| !text.is_empty())
-        .unwrap_or("console=hvc0 init=/sbin/init");
+    let initial = match &domain.prefs.kernelopts {
+        Some(KernelOptions::Text(text)) if !text.is_empty() => text,
+        Some(KernelOptions::Text(_)) | None => "console=hvc0 init=/sbin/init",
+        Some(KernelOptions::Invalid(_)) => anyhow::bail!("kernelopts must be a string or null"),
+    };
     let mut words: Vec<String> = initial.split_whitespace().map(str::to_owned).collect();
 
     for (key, value) in [

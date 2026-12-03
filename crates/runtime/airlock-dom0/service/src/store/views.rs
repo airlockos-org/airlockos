@@ -1446,7 +1446,8 @@ mod image_index_tests {
             metadata: BTreeMap::from([(derivation.parse()?, 512)]),
             registration_sha256: registration_hash(registration)?,
         };
-        let (mut store, _) = admitted_view(root, entry(&derivation)?)?;
+        let (mut store, map) = admitted_view(root, entry(&derivation)?)?;
+        store["blob_logical_size"] = map["logical_size"].clone();
         store["closure_hash"] = json!("e".repeat(64));
         let namespace = super::super::runtime_namespace(DOMAIN);
         let path = committed_generation(root, &namespace, &store, &Value::Null, &derivation)?;
