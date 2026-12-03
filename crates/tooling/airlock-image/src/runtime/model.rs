@@ -1,7 +1,7 @@
 //! Qubes gives each VM a label, a kernel bundle and storage volumes. Validate
 //! those declarations before its offline API writes the initial machine state.
 
-use airlock_machine_core::model::{ProviderReference, VmReference};
+use airlock_machine_core::model::{KernelOptions, ProviderReference, VmReference};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -61,17 +61,6 @@ pub(super) struct ImagePreferences {
     pub(super) other: BTreeMap<String, Value>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum KernelOptions {
-    Text(
-        // Explicit kernel command line from the topology.
-        String,
-    ),
-    // Reject unsupported shapes when validating a Linux image domain.
-    Invalid(serde::de::IgnoredAny),
-}
-
 use airlock_machine_core::model::Backend;
 
 fn green() -> String {
@@ -117,11 +106,15 @@ pub(crate) fn custom_color(domain: &Domain) -> Result<Option<String>> {
 }
 
 pub(crate) fn kernelopts(domain: &Domain) -> Result<String> {
-    let initial = match &domain.prefs.kernelopts {
-        Some(KernelOptions::Text(text)) if !text.is_empty() => text,
-        Some(KernelOptions::Text(_)) | None => "console=hvc0 init=/sbin/init",
-        Some(KernelOptions::Invalid(_)) => anyhow::bail!("kernelopts must be a string or null"),
-    };
+    let initial = domain
+        .prefs
+        .kernelopts
+        .as_ref()
+        .map(KernelOptions::command_line)
+        .transpose()?
+        .flatten()
+        .filter(|text| !text.is_empty())
+        .unwrap_or("console=hvc0 init=/sbin/init");
     let mut words: Vec<String> = initial.split_whitespace().map(str::to_owned).collect();
 
     for (key, value) in [

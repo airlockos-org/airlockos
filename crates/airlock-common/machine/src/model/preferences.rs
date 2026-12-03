@@ -26,6 +26,13 @@ pub struct GuestPreferences {
     /// Qubes provider overrides consumed by authoring and dependency planning.
     #[serde(flatten)]
     pub references: GuestReferences,
+    /// Linux command line. A present null resets the Qubes override.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    kernelopts: Option<KernelOptions>,
     /// Other Qubes properties forwarded to their owning adapters without losing values.
     #[serde(flatten)]
     other: BTreeMap<String, Value>,
@@ -52,6 +59,35 @@ impl BootFlag {
     }
 }
 
+/// Linux command-line override shared by image assembly and guest release preparation.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum KernelOptions {
+    /// Explicit kernel command line, including an empty override.
+    Text(
+        /// Command line as stored by Qubes.
+        String,
+    ),
+    /// Explicit reset to the Qubes default.
+    Reset,
+    /// Unusable override retained for exact topology comparison.
+    Invalid(
+        /// Original value, preserved until an operation interprets it.
+        Value,
+    ),
+}
+
+impl KernelOptions {
+    /// Return the explicit command line or report an unsupported override.
+    pub fn command_line(&self) -> Result<Option<&str>> {
+        match self {
+            Self::Text(text) => Ok(Some(text)),
+            Self::Reset => Ok(None),
+            Self::Invalid(_) => anyhow::bail!("kernelopts must be a string or null"),
+        }
+    }
+}
+
 impl GuestPreferences {
     /// Select a declared boolean for planning. A reset supplies no autostart decision.
     pub fn autostart(&self) -> Option<bool> {
@@ -61,6 +97,16 @@ impl GuestPreferences {
     /// Check whether the declaration explicitly enables network-provider behavior.
     pub fn provides_network(&self) -> bool {
         self.provides_network.as_ref().and_then(BootFlag::boolean) == Some(true)
+    }
+
+    /// Return a command-line override after checking its shape.
+    pub fn kernel_options(&self) -> Result<Option<&str>> {
+        Ok(self
+            .kernelopts
+            .as_ref()
+            .map(KernelOptions::command_line)
+            .transpose()?
+            .flatten())
     }
 
     /// Borrow properties passed through to Qubes or interpreted by another adapter.
@@ -108,6 +154,7 @@ impl GuestPreferences {
     pub(crate) fn retains(&self, prior: &Self) -> bool {
         (prior.autostart.is_none() || self.autostart.is_some())
             && (prior.provides_network.is_none() || self.provides_network.is_some())
+            && (prior.kernelopts.is_none() || self.kernelopts.is_some())
             && self.references.retains(&prior.references)
             && prior.other.keys().all(|key| self.other.contains_key(key))
     }

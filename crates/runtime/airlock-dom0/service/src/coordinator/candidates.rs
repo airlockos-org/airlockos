@@ -289,7 +289,7 @@ impl Coordinator {
         domain["backend"]["system"]["source"] = json!(info.system);
         domain["backend"]["root"]["source"] = json!(info.root_source);
         domain["backend"]["store"]["source"] = json!(info.closure_source);
-        if let Some(opts) = domain["prefs"]["kernelopts"].as_str() {
+        if let Some(opts) = before.prefs.kernel_options()? {
             let mut tokens: Vec<_> = opts.split_whitespace().map(str::to_owned).collect();
             let matches: Vec<_> = tokens
                 .iter()
