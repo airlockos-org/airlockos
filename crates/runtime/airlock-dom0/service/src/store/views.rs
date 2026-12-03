@@ -3,7 +3,7 @@
 
 use super::{fs::*, records, runtime, segments};
 use airlock_deployment_core::retention::runtime::{Context as ReleaseContext, Phase, Presence};
-use airlock_nix_core::artifact::cache::layout_hash;
+use airlock_nix_core::{artifact::cache::layout_hash, identity::FileHash};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -63,10 +63,48 @@ pub(super) fn references(
         .collect()
 }
 
-pub(super) fn integrity(store: &Value) -> Result<Value> {
-    let metadata = PathBuf::from(text(store, "canonical_metadata_image")?);
-    let map: Value = read(&PathBuf::from(text(store, "canonical_blob_map")?))?;
-    Ok(json!({"metadata_sha256":hash(&metadata)?,"layout_sha256":layout_hash(&map)?}))
+/// Canonical files required to authenticate an attached view.
+#[derive(Deserialize, Serialize)]
+pub(in crate::store) struct ViewBinding {
+    /// Map located in the canonical closure directory rather than its generation symlink.
+    pub(in crate::store) canonical_blob_map: PathBuf,
+    /// Canonical metadata image, required for attachment but optional in older retention records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canonical_metadata_image: Option<PathBuf>,
+    /// Measurement stored by the view publisher, required before attachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    integrity: Option<ViewIntegrity>,
+}
+
+/// Exact content observations bound to the map and its metadata image.
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ViewIntegrity {
+    /// SHA-256 of the EROFS metadata image.
+    metadata_sha256: FileHash,
+    /// SHA-256 of the canonical logical tar layout.
+    layout_sha256: FileHash,
+}
+
+impl ViewIntegrity {
+    /// Measure the metadata bytes and the mount-independent layout.
+    fn measure(metadata: &Path, map: &Value) -> Result<Self> {
+        Ok(Self {
+            metadata_sha256: hash(metadata)?.parse()?,
+            layout_sha256: layout_hash(map)?.parse()?,
+        })
+    }
+}
+
+fn integrity(store: &Value) -> Result<Value> {
+    let view = ViewBinding::deserialize(store)?;
+    let metadata = view
+        .canonical_metadata_image
+        .context("missing metadata image")?;
+    let map = read(&view.canonical_blob_map)?;
+    Ok(serde_json::to_value(ViewIntegrity::measure(
+        &metadata, &map,
+    )?)?)
 }
 
 /// One index produced during this image command, before VM-specific builder metadata is injected.
@@ -135,14 +173,18 @@ fn remember_image_index(key: String, path: &Path) -> Result<()> {
 /// Check a committed view's content binding and current backing without reopening
 /// package admission records or build-only file indexes. Admission and relocation
 /// validate those records before publishing the checksums recorded by the generation.
-fn checked_map(root: &Path, store: &Value) -> Result<Value> {
-    for key in ["canonical_metadata_image", "canonical_blob_map"] {
-        pool_path(root, Path::new(&text(store, key)?))?;
+fn checked_map(root: &Path, view: &ViewBinding) -> Result<(Value, ViewIntegrity)> {
+    let metadata = view
+        .canonical_metadata_image
+        .as_deref()
+        .context("missing metadata image")?;
+    for path in [metadata, view.canonical_blob_map.as_path()] {
+        pool_path(root, path)?;
     }
-    let map: Value = read(Path::new(&text(store, "canonical_blob_map")?))?;
+    let map: Value = read(&view.canonical_blob_map)?;
+    let measured = ViewIntegrity::measure(metadata, &map)?;
     ensure!(
-        json!({"metadata_sha256":hash(Path::new(&text(store, "canonical_metadata_image")?))?,"layout_sha256":layout_hash(&map)?})
-            == store["integrity"],
+        view.integrity.as_ref() == Some(&measured),
         "retained view checksum mismatch"
     );
     let mut backing = BTreeMap::new();
@@ -178,12 +220,12 @@ fn checked_map(root: &Path, store: &Value) -> Result<Value> {
         logical == number(&map, "logical_size")?,
         "view logical length mismatch"
     );
-    Ok(map)
+    Ok((map, measured))
 }
 
 /// Bind placement independently of the physical pool mountpoint. Unlike the
 /// logical layout hash, this includes segment identities and physical offsets.
-fn placement_hash(map: &Value) -> Result<String> {
+fn placement_hash(map: &Value) -> Result<FileHash> {
     use sha2::{Digest, Sha256};
 
     let rows: Vec<_> = extents(map)?
@@ -199,7 +241,26 @@ fn placement_hash(map: &Value) -> Result<String> {
             ])
         })
         .collect();
-    Ok(hex(&Sha256::digest(serde_json::to_vec(&rows)?)))
+    Ok(hex(&Sha256::digest(serde_json::to_vec(&rows)?)).parse()?)
+}
+
+/// Version of the durable view admission evidence.
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
+enum ViewAdmissionSchema {
+    /// Receipt issued after measuring and checking an object map's placement.
+    #[serde(rename = "airlock.closure-store.view-admission.v1")]
+    V1,
+}
+
+/// Checked layout and backing placement of one canonical object map.
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
+struct ViewAdmission {
+    /// Accepted evidence format.
+    schema: ViewAdmissionSchema,
+    /// Layout identity also measured from the retained view.
+    layout_sha256: FileHash,
+    /// Physical segment identities and offsets used for this layout.
+    placement_sha256: FileHash,
 }
 
 /// Root-owned admission evidence travels with its canonical view and is reclaimed with it.
@@ -210,16 +271,16 @@ pub(super) fn admission_path(map: &Path) -> PathBuf {
 /// Publish only after object admission or checked relocation has validated every row.
 /// Atomic publication fails closed after interruption: a changed map cannot use an old receipt.
 pub(super) fn certify_map(path: &Path, map: &Value) -> Result<()> {
-    let receipt = json!({
-        "schema":"airlock.closure-store.view-admission.v1",
-        "layout_sha256":layout_hash(map)?,
-        "placement_sha256":placement_hash(map)?,
-    });
+    let receipt = ViewAdmission {
+        schema: ViewAdmissionSchema::V1,
+        layout_sha256: layout_hash(map)?.parse()?,
+        placement_sha256: placement_hash(map)?,
+    };
     let path = admission_path(path);
     // Recovery and no-op maintenance preserve already published evidence.
     if !path.is_symlink()
         && path.try_exists()?
-        && read::<Value>(&path).is_ok_and(|old| old == receipt)
+        && read::<ViewAdmission>(&path).is_ok_and(|old| old == receipt)
     {
         return Ok(());
     }
@@ -228,24 +289,28 @@ pub(super) fn certify_map(path: &Path, map: &Value) -> Result<()> {
 
 /// Reuse admission evidence while checking the selected generation and actual backing.
 /// No package records, package payloads or build indexes are opened at VM startup.
-pub(super) fn attachment_map(root: &Path, store: &Value) -> Result<Value> {
-    let map = checked_map(root, store)?;
-    let path = admission_path(Path::new(&text(store, "canonical_blob_map")?));
+pub(super) fn verified_attachment(root: &Path, view: &ViewBinding) -> Result<Value> {
+    let (map, measured) = checked_map(root, view)?;
+    let path = admission_path(&view.canonical_blob_map);
     pool_path(root, &path)?;
-    let admitted: Value = read(&path)?;
+    let admitted: ViewAdmission = read(&path)?;
     ensure!(
-        admitted["schema"] == "airlock.closure-store.view-admission.v1"
-            && admitted["layout_sha256"] == store["integrity"]["layout_sha256"]
-            && admitted["placement_sha256"] == placement_hash(&map)?,
+        admitted.layout_sha256 == measured.layout_sha256
+            && admitted.placement_sha256 == placement_hash(&map)?,
         "view admission does not match retained placement"
     );
     Ok(map)
 }
 
+/// Decode the canonical attachment fields at callers still using an untyped view.
+pub(super) fn attachment_map(root: &Path, store: &Value) -> Result<Value> {
+    verified_attachment(root, &ViewBinding::deserialize(store)?)
+}
+
 /// Authenticate a newly assembled view against already admitted object identities.
 /// Unchanged package payloads are reused; only their small extent records are read.
 pub(super) fn verify(root: &Path, store: &Value) -> Result<()> {
-    let map = checked_map(root, store)?;
+    let (map, _) = checked_map(root, &ViewBinding::deserialize(store)?)?;
     for item in extents(&map)? {
         let meta: Value = read(&segments::object_metadata(root, &item.object)?)?;
         ensure!(

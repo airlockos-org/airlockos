@@ -53,7 +53,7 @@ pub(crate) enum GenerationMatchOutcome {
         /// Independently addressed committed manifest returned by the pool.
         manifest: PathBuf,
         /// Immutable closure hash retained in that manifest.
-        closure_hash: airlock_nix_core::identity::LockHash,
+        closure_hash: airlock_nix_core::identity::ClosureHash,
     },
     /// No retained generation matches; deployments refuse new implicit admission.
     #[serde(rename = "missing")]

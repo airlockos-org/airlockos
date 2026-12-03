@@ -69,6 +69,7 @@ pub(super) fn checked_commit(root: &Path, manifest: &GenerationManifest) -> Resu
             && declared == logical.join(expected.strip_prefix(root)?)
             && manifest
                 .store
+                .binding
                 .canonical_blob_map
                 .starts_with(logical.join("views/by-closure")),
         "transaction names another generation manifest"
@@ -331,10 +332,9 @@ pub(super) fn running(
         result["removed"] = json!(removed);
         return Ok(result);
     }
-    let manifest = generation(root, domain, selected)?;
-    let store = &manifest["store"];
-    let checked_map = views::attachment_map(root, store)?;
-    let map = text(store, "canonical_blob_map")?;
+    let manifest = load_generation(root, domain, selected)?;
+    let binding = manifest.store.binding;
+    let checked_map = views::verified_attachment(root, &binding)?;
     let references = views::references(
         &checked_map,
         &format!("running:{domain}:{selected}:{volume}"),
@@ -345,10 +345,13 @@ pub(super) fn running(
         selected,
         volume,
         manifest_path.clone(),
-        text(store, "closure_hash")?.parse()?,
+        manifest
+            .store
+            .closure_hash
+            .context("missing closure hash")?,
         references,
     )?;
-    pin.blob_map = Some(map.into());
+    pin.blob_map = Some(binding.canonical_blob_map);
     pin.started_at = Some(now());
     write(&path, &pin, 0o644)?;
     result["manifest"] = json!(manifest_path);

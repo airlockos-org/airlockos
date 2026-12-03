@@ -1,8 +1,9 @@
 //! Generation identity and retention fields shared by admission and pool recovery.
 
-use super::{PathBuf, Result, ensure};
+use super::{Result, ensure};
+use crate::store::views::ViewBinding;
 use airlock_nix_core::{
-    identity::{GenerationId, LockHash},
+    identity::{ClosureHash, GenerationId},
     store_path::StorePath,
 };
 use serde::{Deserialize, Serialize};
@@ -61,11 +62,12 @@ impl Retention {
 /// The selected closure view and its canonical attachment metadata.
 #[derive(Deserialize, Serialize)]
 pub(in crate::store) struct StoreView {
-    /// Actual logical map whose placement is checked before attachment or reclamation.
-    pub(in crate::store) canonical_blob_map: PathBuf,
+    /// Canonical view files and content binding used to authenticate attachment.
+    #[serde(flatten)]
+    pub(in crate::store) binding: ViewBinding,
     /// Content identity used to select the canonical view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) closure_hash: Option<LockHash>,
+    pub(in crate::store) closure_hash: Option<ClosureHash>,
     /// Remaining view properties interpreted by the Qubes and image adapters.
     #[serde(flatten)]
     pub(in crate::store) properties: Map<String, Value>,
