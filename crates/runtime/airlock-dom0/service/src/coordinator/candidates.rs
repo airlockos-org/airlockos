@@ -284,28 +284,8 @@ impl Coordinator {
                 || before.backend.nixos()?.root.source != info.root_source,
             "admitted guest system is already selected"
         );
-        let mut topology = baseline.raw_topology.clone();
-        let domain = &mut topology["domains"][name.as_str()];
-        domain["backend"]["system"]["source"] = json!(info.system);
-        domain["backend"]["root"]["source"] = json!(info.root_source);
-        domain["backend"]["store"]["source"] = json!(info.closure_source);
-        if let Some(opts) = before.prefs.kernel_options()? {
-            let mut tokens: Vec<_> = opts.split_whitespace().map(str::to_owned).collect();
-            let matches: Vec<_> = tokens
-                .iter()
-                .filter_map(|s| s.strip_prefix("airlock.system="))
-                .collect();
-            ensure!(
-                matches.is_empty() || matches == [before.backend.system.source.as_str()],
-                "baseline guest boot system differs from topology"
-            );
-            for token in &mut tokens {
-                if token.starts_with("airlock.system=") {
-                    *token = format!("airlock.system={system}", system = info.system);
-                }
-            }
-            domain["prefs"]["kernelopts"] = json!(tokens.join(" "));
-        }
+        let topology =
+            super::topology_edit::guest_sources(&baseline.raw_topology, name, before, info)?;
 
         let mut manifest = baseline.manifest.clone();
         manifest.host_repair = None;

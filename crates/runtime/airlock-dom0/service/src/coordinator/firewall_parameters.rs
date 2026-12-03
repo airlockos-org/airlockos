@@ -113,11 +113,11 @@ impl Coordinator {
                 && request.before != request.after,
             "reviewed settings differ from the selected firewall document"
         );
-        let settings = airlock_firewall_parameters::encode(*request.after.document())
-            .map_err(|error| anyhow::anyhow!("invalid firewall settings: {error:?}"))?;
-        let mut topology = baseline.raw_topology.clone();
-        topology["domains"][name.as_str()]["features"][airlock_firewall_parameters::FEATURE] =
-            json!(settings);
+        let topology = super::topology_edit::firewall_settings(
+            &baseline.raw_topology,
+            &name,
+            *request.after.document(),
+        )?;
         let after = serde_json::from_value(topology.clone())?;
         let running = self.deployment_running()?;
         let plan = planning::plan(&baseline.topology, &after, &running, &[], false)?;

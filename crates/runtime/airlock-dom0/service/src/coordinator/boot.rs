@@ -518,46 +518,11 @@ impl Coordinator {
     }
 
     fn scoped_topology(&self, selection: &BootSelection, names: &[GuestName]) -> Result<Value> {
-        let mut raw = selection.inputs.raw().clone();
-        raw["domains"]
-            .as_object_mut()
-            .context("invalid topology domains")?
-            .retain(|n, _| names.iter().any(|v| v.as_str() == n));
-        let topology = selection.inputs.topology();
-        if let Some(prefs) = raw.get_mut("prefs").and_then(Value::as_object_mut) {
-            for (field, reference) in topology.prefs.references.declarations() {
-                if let Ok(Some(target)) = reference.string_claim()
-                    && topology.domains.keys().any(|name| name.as_str() == target)
-                    && !names.iter().any(|name| name.as_str() == target)
-                {
-                    prefs.remove(field);
-                }
-            }
-        }
-        let mut kernels = BTreeSet::new();
-        let mut templates = BTreeSet::new();
-        for name in names {
-            let d = &topology.domains[name];
-            if let Ok(linux) = d.backend.nixos() {
-                kernels.insert(linux.kernel.name.clone());
-            }
-            if let Some(k) = d.prefs.kernel_name() {
-                kernels.insert(k.into());
-            }
-            if let Some(t) = d.template.as_deref() {
-                templates.insert(t.to_owned());
-            }
-        }
-        if let Some(k) = topology.prefs.default_kernel_name() {
-            kernels.insert(k.into());
-        }
-        if let Some(catalog) = raw.get_mut("kernels").and_then(Value::as_object_mut) {
-            catalog.retain(|n, _| kernels.contains(n));
-        }
-        if let Some(catalog) = raw.get_mut("templates").and_then(Value::as_object_mut) {
-            catalog.retain(|n, _| templates.contains(n));
-        }
-        Ok(raw)
+        super::topology_edit::scoped_boot(
+            selection.inputs.raw(),
+            selection.inputs.topology(),
+            names,
+        )
     }
 
     /// Bind the process invocation to the published topology and checked selection together.

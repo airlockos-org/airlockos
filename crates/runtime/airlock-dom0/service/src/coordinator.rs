@@ -32,6 +32,8 @@ pub struct Coordinator {
 
 mod firewall_parameters;
 
+mod topology_edit;
+
 mod activation;
 
 mod staging;
