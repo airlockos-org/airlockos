@@ -3,19 +3,23 @@
 
 // Reuse the runtime identity that excludes dom0 from VM targets.
 use airlock_nix_core::identity::GuestName as VmName;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
 /// Review operations can fail on filesystem access, JSON decoding or invalid identities.
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Reads normalized topology domains into a map keyed by validated VM names.
-/// Missing domains, malformed data and invalid Airlock identities are errors.
-fn vms(value: &Value) -> Result<BTreeMap<VmName, Value>> {
-    let domains = value
-        .pointer("/topology/domains")
-        .ok_or("missing evaluated topology domains")?;
-    Ok(serde_json::from_value(domains.clone())?)
+#[derive(Deserialize)]
+struct ReviewInput {
+    // The evaluated topology selected for comparison, even in a topology-only snapshot.
+    topology: ReviewTopology,
+}
+
+#[derive(Deserialize)]
+struct ReviewTopology {
+    // Preserve upstream properties for an exact, recursive comparison of each VM.
+    domains: BTreeMap<VmName, Value>,
 }
 
 /// Appends field differences using escaped JSON Pointer paths.
@@ -48,10 +52,10 @@ fn changes(path: &str, before: &Value, after: &Value, output: &mut Vec<Value>) {
 /// The result describes configuration differences only; the existing service
 /// separately determines staging and lifecycle actions. Input errors are propagated.
 pub fn compare_files(before: &Path, after: &Path) -> Result<Value> {
-    let before: Value = serde_json::from_slice(&std::fs::read(before)?)?;
-    let after: Value = serde_json::from_slice(&std::fs::read(after)?)?;
-    let left = vms(&before)?;
-    let right = vms(&after)?;
+    let before: ReviewInput = serde_json::from_slice(&std::fs::read(before)?)?;
+    let after: ReviewInput = serde_json::from_slice(&std::fs::read(after)?)?;
+    let left = before.topology.domains;
+    let right = after.topology.domains;
 
     let mut changed = BTreeMap::new();
     for (name, previous) in &left {
