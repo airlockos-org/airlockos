@@ -1,6 +1,7 @@
 //! Explicit development-only warm tool import through the existing loopback SSH connection.
 
 use super::*;
+use airlock_machine_core::model::TOPOLOGY_SCHEMA;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -104,10 +105,14 @@ pub(super) fn execute(context: &Context) -> Result<()> {
             "nixosConfigurations.vm-gui-config-dev.config.airlock.qubes.topology",
             "vm-gui-current-qubes-topology.json",
         )?;
-        ensure!(
-            topology["schema"] == "airlock.qubes-topology.v1",
-            "invalid topology schema"
-        );
+        #[derive(serde::Deserialize)]
+        struct TopologyHeader<'a> {
+            // Wire version governing the store roots in this evaluated document.
+            schema: &'a str,
+        }
+
+        let header: TopologyHeader<'_> = serde::Deserialize::deserialize(&topology)?;
+        ensure!(header.schema == TOPOLOGY_SCHEMA, "invalid topology schema");
         roots(&topology, &mut topology_sources);
         topology_sources
             .insert(context.build("packages.x86_64-linux.airlock-qubes-vm-kernel", None)?);

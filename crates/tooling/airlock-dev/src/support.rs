@@ -77,7 +77,7 @@ pub(crate) fn hash(path: &Path) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-pub(crate) fn json(path: &Path) -> Result<serde_json::Value> {
+pub(crate) fn json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let mut bytes = Vec::new();
     regular(path)?
         .take(32 * 1024 * 1024 + 1)

@@ -1,6 +1,7 @@
 //! Nested live smoke orchestration with Rust-owned deadlines, result checks and cleanup.
 
 use super::*;
+use airlock_nix_core::configuration::AttemptStatus;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -455,9 +456,17 @@ fn scenario(
         captured.status.success(),
         "{prefix} failed; see retained stdout/stderr"
     );
-    let record = support::json(&output)?;
+    #[derive(serde::Deserialize)]
+    struct ScenarioOutcome {
+        // Expected format selected by the caller for this smoke scenario.
+        schema: String,
+        // Recorded completion state emitted by the scenario.
+        status: AttemptStatus,
+    }
+
+    let record: ScenarioOutcome = support::json(&output)?;
     ensure!(
-        record["schema"] == schema && record["status"] == "passed",
+        record.schema == schema && record.status == AttemptStatus::Passed,
         "{prefix} did not report a passing {schema} result"
     );
     Ok(())
@@ -659,7 +668,7 @@ pub(super) fn execute(context: &Context) -> Result<()> {
                 &BTreeMap::new(),
             )?;
         } else if let Ok(record) =
-            support::json(&context.logs.join("vm-gui-setup-config-boot.json"))
+            support::json::<Value>(&context.logs.join("vm-gui-setup-config-boot.json"))
         {
             context.save("vm-gui-setup-config.json", &record)?;
         } else {
