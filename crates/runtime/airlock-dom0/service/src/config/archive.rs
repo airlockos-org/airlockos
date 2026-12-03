@@ -11,11 +11,17 @@ use airlock_nix_core::{
         ArchiveSchema, ArchiveSummary, ArchivedConfiguration, SubmittedConfiguration,
         vault::CandidateArchiveReceipt,
     },
+    identity::ConfigurationHash,
 };
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use serde_json::json;
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Existing archive command options, retaining role-specific environment defaults.
 #[derive(Args)]
@@ -47,6 +53,39 @@ pub(crate) struct Request {
     /// Validate without requesting archival in the vault.
     #[arg(long)]
     validate_only: bool,
+}
+
+/// Informational failure receipt, which may be written before any candidate is available.
+#[derive(Deserialize, Serialize)]
+struct ArchiveFailure {
+    // Version of the archive command's existing receipt.
+    schema: ArchiveSchema,
+    // Terminal outcome of this command.
+    status: CheckStatus,
+    // Error displayed to the caller, where supplied by the archive command.
+    reason: Option<String>,
+    // Known candidate identity, or an empty string if preflight failed first.
+    #[serde(default)]
+    candidate_commit: String,
+    // Original submission if the staging step completed.
+    submitted: Option<SubmittedConfiguration>,
+    // Candidate digest if there were evaluated files to authenticate.
+    validated_candidate_sha256: Option<ConfigurationHash>,
+    // Partial validator feedback is for display only after a failed archive.
+    #[serde(default)]
+    validation: Value,
+    // Other diagnostic paths and observations.
+    #[serde(flatten)]
+    details: BTreeMap<String, Value>,
+}
+
+/// Recover the command's failure explanation without treating it as candidate evidence.
+pub(super) fn failure_reason(path: &Path) -> Option<String> {
+    let failure: ArchiveFailure = crate::state::read(path).ok()?;
+    match failure.status {
+        CheckStatus::Failed => failure.reason,
+        CheckStatus::Passed => None,
+    }
 }
 
 /// Require exact original source, complete successful evidence and bound evaluated artifacts.
@@ -144,12 +183,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
         }
         Ok(candidate)
     })();
-    let reason = match &result {
-        Ok(_) => "config candidate validated in sys-config-validator".into(),
-        Err(error) => format!("{error:#}"),
-    };
     let mut details = BTreeMap::from([
-        ("reason".into(), json!(reason)),
         ("staging".into(), json!(staging)),
         ("validator".into(), json!(validator)),
         ("vault".into(), json!(vault)),
@@ -190,6 +224,10 @@ pub(super) fn execute(request: Request) -> Result<()> {
     match result {
         Ok(candidate) => {
             let submitted = submitted.context("missing original submission")?;
+            details.insert(
+                "reason".into(),
+                json!("config candidate validated in sys-config-validator"),
+            );
             let receipt = ArchivedConfiguration {
                 summary: ArchiveSummary {
                     schema: ArchiveSchema::V1,
@@ -206,22 +244,17 @@ pub(super) fn execute(request: Request) -> Result<()> {
             Ok(())
         }
         Err(error) => {
-            // Failures may occur before a candidate or a validation record exists.
-            details.extend([
-                ("schema".into(), json!(ArchiveSchema::V1)),
-                ("status".into(), json!(CheckStatus::Failed)),
-                ("candidate_commit".into(), json!(commit)),
-                ("submitted".into(), json!(submitted)),
-                (
-                    "validated_candidate_sha256".into(),
-                    json!(validated_candidate_sha256),
-                ),
-                (
-                    "validation".into(),
-                    io::optional(&operation.file("config-candidate-validation.json")),
-                ),
-            ]);
-            io::save(&path, &details)?;
+            let receipt = ArchiveFailure {
+                schema: ArchiveSchema::V1,
+                status: CheckStatus::Failed,
+                reason: Some(format!("{error:#}")),
+                candidate_commit: commit,
+                submitted,
+                validated_candidate_sha256,
+                validation: io::optional(&operation.file("config-candidate-validation.json")),
+                details,
+            };
+            io::save(&path, &receipt)?;
             Err(error)
         }
     }

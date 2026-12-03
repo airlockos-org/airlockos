@@ -1,7 +1,7 @@
 //! Stage the existing configuration apply protocol without evaluating source or dispatching effects in shell.
 
 use super::{
-    build,
+    archive, build,
     candidate::{self, Candidate},
     host,
     io::{self, Operation},
@@ -342,10 +342,9 @@ impl Apply {
                 &[],
             );
             if let Err(error) = result {
-                let receipt = io::optional(&self.operation.file("config-archive.json"));
-                anyhow::bail!(
-                    "{reason}",
-                    reason = receipt["reason"].as_str().unwrap_or(&error.to_string())
+                return Err(
+                    archive::failure_reason(&self.operation.file("config-archive.json"))
+                        .map_or(error, anyhow::Error::msg),
                 );
             }
         }
