@@ -69,7 +69,11 @@ impl Coordinator {
         topology: &Value,
         mut files: BTreeMap<&str, Value>,
     ) -> Result<PathBuf> {
-        let id = state::digest(&json!({"release":manifest,"topology":topology}))?;
+        // Previous candidates included transport receipts with per-attempt observations.
+        // Their immutable records and outstanding approvals keep their original names.
+        let id = state::digest(
+            &json!({"schema":"airlock.candidate.v2","release":manifest,"topology":topology}),
+        )?;
         let parent = self.state.join("candidates");
         state::directory(&parent)?;
         let path = parent.join(&id);
@@ -84,7 +88,7 @@ impl Coordinator {
             for (name, expected) in &files {
                 ensure!(
                     state::read::<Value>(&path.join(name))? == *expected,
-                    "existing candidate differs"
+                    "existing candidate differs in {name}"
                 );
             }
         } else {
@@ -185,10 +189,10 @@ impl Coordinator {
                 key == receipt.domain,
                 "admission domain differs from release"
             );
-            let (receipt, evidence) = self
-                .receipt_identity(receipt)?
-                .bind(&requirements[&key], r.fingerprint().as_str())?;
-            checked_receipts.insert(key, receipt);
+            let checked = self.receipt_identity(receipt)?;
+            let identity = checked.generation_binding();
+            let (_, evidence) = checked.bind(&requirements[&key], r.fingerprint().as_str())?;
+            checked_receipts.insert(key, identity);
             bound.push(evidence);
         }
         let admissions = BoundSet::new(&expected, bound, r.fingerprint().as_str().to_owned())
@@ -243,7 +247,7 @@ impl Coordinator {
         let path = self.publish_candidate(
             &manifest,
             &r.raw_topology,
-            BTreeMap::from([("receipts.json", json!(checked_receipts))]),
+            BTreeMap::from([("admissions.json", json!(checked_receipts))]),
         )?;
         Ok(json!({"candidate":path,"timings":timings}))
     }
@@ -341,7 +345,10 @@ impl Coordinator {
         self.publish_candidate(
             &manifest,
             &topology,
-            BTreeMap::from([("receipt.json", serde_json::to_value(receipt)?)]),
+            BTreeMap::from([(
+                "admissions.json",
+                json!({name.as_str(): checked.generation_binding()}),
+            )]),
         )
     }
 

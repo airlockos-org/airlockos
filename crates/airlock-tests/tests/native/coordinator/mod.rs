@@ -651,6 +651,12 @@ fn namespace_candidate_binding_checks_pool_identity_and_baseline() -> Result<()>
         read(candidate.join("release.json"))?["guestProvenance"]["usr-home"]["revision"],
         "e".repeat(40)
     );
+    // The second transport returns a reuse receipt. Its delivery statistics
+    // describe this attempt, while the admitted storage and candidate stay identical.
+    receipt["generation_reused"] = json!(true);
+    receipt["objects_transferred"] = json!(0);
+    receipt["timings"] = json!({"admission_seconds": 0.1});
+    save(machine.path("receipts.json"), &json!({"usr-home": receipt}))?;
     assert_eq!(
         machine.run(
             &["machine-bind", HOST, "/var/lib/airlock/receipts.json"],

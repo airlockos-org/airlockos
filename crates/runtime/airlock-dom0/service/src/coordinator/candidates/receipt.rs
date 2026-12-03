@@ -22,6 +22,17 @@ pub(super) struct CheckedAdmission {
     evidence: admission::Authenticated,
 }
 
+/// Immutable storage identity retained alongside the candidate's typed artifacts and provenance.
+#[derive(serde::Serialize)]
+pub(super) struct GenerationBinding {
+    /// Positive generation in this guest's independently inspected namespace.
+    generation: crate::model::GenerationId,
+    /// Committed pool record that owns the system, root and closure.
+    manifest: std::path::PathBuf,
+    /// Digest of the admitted store closure.
+    closure_hash: airlock_nix_core::identity::ClosureHash,
+}
+
 impl CheckedAdmission {
     /// Authenticate receipt claims against independently inspected, verified and retained storage.
     pub(super) fn check(receipt: AdmissionReceipt, info: GenerationInfo) -> Result<Self> {
@@ -84,6 +95,15 @@ impl CheckedAdmission {
             .bind(expected.evidence(candidate)?)
             .context("admission artifacts, sender or provenance differ from candidate")?;
         Ok((self.receipt, bound))
+    }
+
+    /// Preserve storage identity without persisting transfer counters, timings or per-attempt reuse.
+    pub(super) fn generation_binding(&self) -> GenerationBinding {
+        GenerationBinding {
+            generation: self.receipt.generation,
+            manifest: self.receipt.manifest.clone(),
+            closure_hash: self.receipt.closure_hash.clone(),
+        }
     }
 
     /// Original claims after comparison with the independently inspected generation.
