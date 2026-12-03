@@ -2,7 +2,7 @@
 
 use super::{
     policy::Paths,
-    report::{Counts, Mode, Schema, SetupReport},
+    report::{Counts, Mode, Phase, Schema, Scope, SetupReport},
 };
 use crate::model::CheckStatus;
 use crate::process::Runner;
@@ -53,7 +53,7 @@ pub(super) fn text(value: &Value) -> Result<String> {
 
 impl Session {
     /// Initialize a receipt and reset only this invocation's fixed evidence files.
-    pub fn new(topology: &Path, apply: bool, scope: &str, phase: &str) -> Result<Self> {
+    pub fn new(topology: &Path, apply: bool, scope: Scope, phase: Phase) -> Result<Self> {
         let directory = path("AIRLOCK_LOG_DIR", "/var/log/airlock");
         Self::at(topology, apply, scope, phase, directory)
     }
@@ -62,16 +62,15 @@ impl Session {
     pub fn at(
         topology: &Path,
         apply: bool,
-        scope: &str,
-        phase: &str,
+        scope: Scope,
+        phase: Phase,
         directory: PathBuf,
     ) -> Result<Self> {
         // Decode before opening/truncating evidence: retain the actual read error.
         let decoded = crate::state::configuration(topology)?;
 
         fs::create_dir_all(&directory)?;
-        if matches!(phase, "all" | "prepare-only") {
-            let scope = serde_json::from_value(json!(scope))?;
+        if matches!(phase, Phase::All | Phase::PrepareOnly) {
             for task in super::report::tasks::required(&decoded, scope)? {
                 super::report::clear_result(&task.path(&directory))?;
             }
@@ -79,7 +78,7 @@ impl Session {
         for name in ["live-actions", "restart-actions", "unsupported-domains"] {
             File::create(directory.join(format!("setup-config-{name}.jsonl")))?;
         }
-        if phase != "finish-only" {
+        if phase != Phase::FinishOnly {
             File::create(directory.join("rust-vm-actions.jsonl"))?;
             File::create(directory.join("rust-setup-helpers.jsonl"))?;
         }
@@ -87,16 +86,16 @@ impl Session {
         let log = OpenOptions::new()
             .create(true)
             .write(true)
-            .append(phase == "finish-only")
-            .truncate(phase != "finish-only")
+            .append(phase == Phase::FinishOnly)
+            .truncate(phase != Phase::FinishOnly)
             .open(&command_log)?;
         let policy_paths = Paths::configured(&directory)?;
         let result = SetupReport {
             schema: Schema::V1,
             status: CheckStatus::Failed,
             mode: if apply { Mode::Apply } else { Mode::Plan },
-            scope: serde_json::from_value(json!(scope))?,
-            phase: serde_json::from_value(json!(phase))?,
+            scope,
+            phase,
             run_id: std::env::var("AIRLOCK_SETUP_RUN_ID")
                 .unwrap_or_else(|_| std::process::id().to_string())
                 .try_into()?,
@@ -309,8 +308,8 @@ mod tests {
         let session = Session::at(
             &topology,
             false,
-            "all",
-            "all",
+            Scope::All,
+            Phase::All,
             temporary.path().join("logs"),
         )?;
         assert_eq!(
@@ -334,7 +333,7 @@ mod tests {
         let evidence = logs.join("setup-config-live-actions.jsonl");
         fs::write(&evidence, "previous evidence\n")?;
         fs::write(&topology, b"{broken")?;
-        let error = Session::at(&topology, true, "all", "all", logs)
+        let error = Session::at(&topology, true, Scope::All, Phase::All, logs)
             .err()
             .context("invalid input accepted")?;
         assert!(format!("{error:#}").contains("topology.json"));

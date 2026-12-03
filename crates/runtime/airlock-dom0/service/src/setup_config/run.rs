@@ -2,12 +2,19 @@
 
 use super::{
     backend, devices, policy,
+    report::{Phase, Scope},
     runtime::{Session, path, text},
 };
+use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
+use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::BTreeSet, fs, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::PathBuf,
+};
 
 /// Compatibility command line used by installed setup units and durable deployment helpers.
 #[derive(Args)]
@@ -53,38 +60,62 @@ pub(crate) struct Request {
     devices_only: Option<airlock_nix_core::identity::GuestName>,
 }
 
-/// Resolve only declared local NetVM relationships; omitted/external/disabled references add no edge.
-fn dependency<'a>(topology: &'a Value, name: &str) -> Option<&'a str> {
-    topology["domains"][name]["netvm"]
-        .as_str()
-        .filter(|target| {
-            !target.is_empty()
-                && !target.eq_ignore_ascii_case("none")
-                && topology["domains"].get(*target).is_some()
-        })
+/// Properties shared by setup execution and its independent count of required work.
+#[derive(Deserialize)]
+struct ScopeTopology {
+    /// VM names with the fields needed to determine setup order and scope.
+    domains: BTreeMap<GuestName, ScopeDomain>,
 }
 
-/// Retain setup's provider-first NetVM ordering and boot-scope selection, independently of deployment planning.
-pub(super) fn selected(topology: &Value, scope: &str) -> Result<Vec<String>> {
-    let domains = topology["domains"]
-        .as_object()
-        .context("topology domains must be an object")?;
-    let mut pending = domains.keys().cloned().collect::<Vec<_>>();
-    for name in &pending {
-        let _: airlock_nix_core::identity::GuestName = name.parse()?;
+#[derive(Deserialize)]
+struct ScopeDomain {
+    /// Local provider when explicitly configured.
+    #[serde(default)]
+    netvm: crate::model::VmReference,
+    /// Preferences needed to determine whether this VM starts during bootstrap.
+    prefs: Option<ScopePreferences>,
+}
+
+#[derive(Deserialize)]
+struct ScopePreferences {
+    /// Explicit autostart preference; absence or null does not select boot-critical work.
+    autostart: Option<bool>,
+}
+
+/// Resolve only declared local NetVM relationships; external and disabled references add no edge.
+fn dependency<'a>(
+    domains: &'a BTreeMap<GuestName, ScopeDomain>,
+    name: &GuestName,
+) -> Option<&'a GuestName> {
+    let crate::model::VmReference::Named(provider) = &domains.get(name)?.netvm else {
+        return None;
+    };
+    let provider = GuestName::try_from(provider.clone()).ok()?;
+    if provider.as_str().eq_ignore_ascii_case("none") {
+        return None;
     }
-    let mut ordered = Vec::<String>::new();
-    if domains.contains_key("sys-net") && dependency(topology, "sys-net").is_none() {
-        ordered.push("sys-net".into());
-        pending.retain(|name| name != "sys-net");
+    domains.get_key_value(&provider).map(|(name, _)| name)
+}
+
+/// Preserve setup's provider-first NetVM ordering and typed boot-scope selection.
+pub(super) fn selected(topology: &Value, scope: Scope) -> Result<Vec<String>> {
+    ensure!(
+        scope != Scope::Single,
+        "single helper is not a complete setup scope"
+    );
+    let ScopeTopology { domains } = ScopeTopology::deserialize(topology)?;
+    let mut pending = domains.keys().cloned().collect::<Vec<_>>();
+    let mut ordered = Vec::<GuestName>::new();
+    let network: GuestName = "sys-net".parse()?;
+    if domains.contains_key(&network) && dependency(&domains, &network).is_none() {
+        pending.retain(|name| *name != network);
+        ordered.push(network);
     }
     while !pending.is_empty() {
         let before = pending.len();
         let mut next = Vec::new();
         for name in pending {
-            if dependency(topology, &name)
-                .is_none_or(|parent| ordered.iter().any(|name| name == parent))
-            {
+            if dependency(&domains, &name).is_none_or(|parent| ordered.contains(parent)) {
                 ordered.push(name);
             } else {
                 next.push(name);
@@ -96,19 +127,21 @@ pub(super) fn selected(topology: &Value, scope: &str) -> Result<Vec<String>> {
         );
         pending = next;
     }
-    if scope == "all" {
-        return Ok(ordered);
+    if scope == Scope::All {
+        return Ok(ordered.into_iter().map(|name| name.to_string()).collect());
     }
     let mut critical = domains
         .iter()
-        .filter(|(_, definition)| definition["prefs"]["autostart"] == true)
+        .filter(|(_, definition)| {
+            definition.prefs.as_ref().and_then(|prefs| prefs.autostart) == Some(true)
+        })
         .map(|(name, _)| name.clone())
         .collect::<BTreeSet<_>>();
     loop {
         let before = critical.len();
         let parents = critical
             .iter()
-            .filter_map(|name| dependency(topology, name).map(str::to_owned))
+            .filter_map(|name| dependency(&domains, name).cloned())
             .collect::<Vec<_>>();
         critical.extend(parents);
         if critical.len() == before {
@@ -117,7 +150,8 @@ pub(super) fn selected(topology: &Value, scope: &str) -> Result<Vec<String>> {
     }
     Ok(ordered
         .into_iter()
-        .filter(|name| critical.contains(name) == (scope == "boot-critical"))
+        .filter(|name| critical.contains(name) == (scope == Scope::BootCritical))
+        .map(|name| name.to_string())
         .collect())
 }
 
@@ -304,22 +338,22 @@ pub(super) fn execute(request: Request) -> Result<()> {
         "setup requires --apply or --plan"
     );
     let scope = if request.boot_critical {
-        "boot-critical"
+        Scope::BootCritical
     } else if request.deferred {
-        "deferred"
+        Scope::Deferred
     } else {
-        "all"
+        Scope::All
     };
     let phase = if request.prepare_only {
-        "prepare-only"
+        Phase::PrepareOnly
     } else if request.finish_only {
-        "finish-only"
+        Phase::FinishOnly
     } else if request.backend_only.is_some() {
-        "backend-only"
+        Phase::BackendOnly
     } else if request.devices_only.is_some() {
-        "devices-only"
+        Phase::DevicesOnly
     } else {
-        "all"
+        Phase::All
     };
     let persist = match std::env::var("AIRLOCK_SETUP_CONFIG_PERSIST_STATE")
         .as_deref()
@@ -505,7 +539,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
             && !request.prepare_only
             && request.backend_only.is_none()
             && request.devices_only.is_none()
-            && scope != "boot-critical"
+            && scope != Scope::BootCritical
             && persist
         {
             let state = path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
@@ -537,7 +571,7 @@ mod tests {
             serde_json::to_vec(&json!({"schema":"airlock.qubes-topology.v1","domains":{}}))?,
         )?;
         let logs = temporary.path().join("logs");
-        let mut session = Session::at(&topology, false, "all", "all", logs.clone())?;
+        let mut session = Session::at(&topology, false, Scope::All, Phase::All, logs.clone())?;
         let target = temporary.path().join("selected.policy");
         let rendered = logs.join("selected.rendered");
         session.policy_paths = policy::Paths::new(&target, &rendered)?;
@@ -606,14 +640,14 @@ mod tests {
             super::super::report::tasks::Task::Preparation
         ));
         assert_eq!(
-            selected(&topology, "all")?,
+            selected(&topology, Scope::All)?,
             ["sys-net", "idle", "sys-firewall", "app"]
         );
         assert_eq!(
-            selected(&topology, "boot-critical")?,
+            selected(&topology, Scope::BootCritical)?,
             ["sys-net", "sys-firewall", "app"]
         );
-        assert_eq!(selected(&topology, "deferred")?, ["idle"]);
+        assert_eq!(selected(&topology, Scope::Deferred)?, ["idle"]);
         Ok(())
     }
 
@@ -623,7 +657,7 @@ mod tests {
         assert!(
             selected(
                 &json!({"domains":{"a":{"netvm":"b"},"b":{"netvm":"a"}}}),
-                "all"
+                Scope::All
             )
             .is_err()
         );

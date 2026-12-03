@@ -1,5 +1,6 @@
 //! Best-effort boot-console progress; this renderer never performs setup operations.
 
+use super::report::Scope;
 use std::{
     fs,
     path::PathBuf,
@@ -24,11 +25,11 @@ pub(super) struct Display {
 
 impl Display {
     /// Keep progress disabled unless a console is explicitly configured for this scope.
-    pub fn new(scope: &str, log: PathBuf) -> Self {
+    pub fn new(scope: Scope, log: PathBuf) -> Self {
         Self {
             stop: None,
             worker: None,
-            device: (scope != "deferred")
+            device: (scope != Scope::Deferred)
                 .then(|| {
                     std::env::var_os("AIRLOCK_SETUP_CONFIG_STATUS_DEVICE")
                         .filter(|path| !path.is_empty())

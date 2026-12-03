@@ -387,8 +387,8 @@ pub(crate) fn apply_boot(
     let mut session = Session::at(
         Path::new(&helper.topology),
         apply,
-        "single",
-        "backend-only",
+        super::report::Scope::Single,
+        super::report::Phase::BackendOnly,
         directory,
     )?;
     session.result.task = Some(super::report::tasks::Task::Vm {
@@ -427,8 +427,8 @@ pub(crate) fn apply_deployment(
     let mut session = Session::at(
         Path::new(&helper.topology),
         true,
-        "single",
-        "backend-only",
+        super::report::Scope::Single,
+        super::report::Phase::BackendOnly,
         directory,
     )?;
     // Native deployment carries its checked selection in memory, without ambient staging input.

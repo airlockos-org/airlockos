@@ -134,7 +134,7 @@ pub(super) fn domains(topology: &Value, scope: Scope) -> Result<Vec<String>> {
         scope != Scope::Single,
         "single helper is not a complete setup scope"
     );
-    let mut domains = super::super::run::selected(topology, scope.as_str())?;
+    let mut domains = super::super::run::selected(topology, scope)?;
     domains.sort();
     Ok(domains)
 }
