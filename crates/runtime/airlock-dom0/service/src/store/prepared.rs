@@ -10,7 +10,7 @@ use super::{
     runtime_namespace, segments,
 };
 use airlock_machine_core::boot::PreparedIdentity;
-use airlock_nix_core::{identity::ClosureHash, store_path::StorePath};
+use airlock_nix_core::{build_cache::BuilderSeed, identity::ClosureHash, store_path::StorePath};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -626,7 +626,7 @@ pub(super) fn prepare_host(
     output: &Path,
     registration: &Path,
     system: &str,
-    choices: &Value,
+    choices: &host::HostAliases,
     builder_closure: Option<&Path>,
 ) -> Result<Value> {
     mkdir(output)?;
@@ -672,21 +672,21 @@ pub(super) fn prepare_host(
         .map(|path| fs::read_to_string(path.join("registration")))
         .transpose()?;
     if let Some(source) = builder_closure {
-        let metadata: Value = crate::state::read(&source.join("build-seed.json"))?;
+        let metadata: BuilderSeed = crate::state::read(&source.join("build-seed.json"))?;
         ensure!(
-            metadata["registration_sha256"] == hash(&source.join("registration"))?,
+            metadata.registration_sha256.as_str() == hash(&source.join("registration"))?,
             "builder seed registration differs from its input record"
         );
     }
+    for alias in choices.keys() {
+        let specialisation = alias
+            .strip_prefix(system)
+            .and_then(|suffix| suffix.strip_prefix("/specialisation/"))
+            .context("boot alias must belong to the configured host system")?;
+        component(specialisation)?;
+    }
     let mut systems = vec![system.to_owned()];
-    systems.extend(
-        choices
-            .as_object()
-            .context("invalid host choices")?
-            .values()
-            .map(|v| v.as_str().map(str::to_owned).context("invalid host choice"))
-            .collect::<Result<Vec<_>>>()?,
-    );
+    systems.extend(choices.values().map(StorePath::to_string));
     systems.sort();
     systems.dedup();
 
@@ -722,10 +722,11 @@ pub(super) fn prepare_host(
         seal(&root)?;
         relocate_pool(&root, &root.to_string_lossy(), host::POOL)?;
         for path in children(&root.join("host/boots"))? {
-            let mut value: Value = read(&path)?;
-            let blob = root.join(Path::new(&text(&value, "blob_map")?).strip_prefix(host::POOL)?);
-            value["blob_map_sha256"] = json!(hash(&blob)?);
-            write(&path, &value, 0o644)?;
+            let mut record = host::read_boot_record(&root, &path)?;
+            let blob = root.join(record.blob_map.strip_prefix(host::POOL)?);
+            pool_path(&root, &blob)?;
+            record.blob_map_sha256 = hash(&blob)?.parse()?;
+            write(&path, &record, 0o644)?;
         }
         Ok(())
     })?;
@@ -773,6 +774,18 @@ pub(super) fn install_host(
     recovery_paths: &Path,
     recovery_system: &str,
 ) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct BootstrapInventory {
+        // The initial host view contributes its complete object inventory.
+        store: BootstrapStore,
+    }
+
+    #[derive(Deserialize)]
+    struct BootstrapStore {
+        // Exact object roots used to compare the staging store before moving any files.
+        paths: Vec<StorePath>,
+    }
+
     let pool = root.join(host::POOL.trim_start_matches('/'));
     let recovery: BTreeSet<String> = fs::read_to_string(recovery_paths)?
         .lines()
@@ -785,12 +798,14 @@ pub(super) fn install_host(
         "missing host publication or recovery closure"
     );
     for path in records {
-        let record: Value = read(&path)?;
-        let manifest = pool.join(Path::new(&text(&record, "manifest")?).strip_prefix(host::POOL)?);
-        let manifest: Value = read(&manifest)?;
-        admitted.extend(serde_json::from_value::<BTreeSet<String>>(
-            manifest["store"]["paths"].clone(),
-        )?);
+        let record: super::boot_artifacts::BootRecord = read(&path)?;
+        let manifest = record
+            .manifest
+            .context("host bootstrap record has no manifest")?;
+        let manifest = pool.join(manifest.strip_prefix(host::POOL)?);
+        pool_path(&pool, &manifest)?;
+        let inventory: BootstrapInventory = read(&manifest)?;
+        admitted.extend(inventory.store.paths.into_iter().map(String::from));
     }
 
     let store = root.join("nix/store");

@@ -21,6 +21,8 @@ pub(super) struct BootRecord {
     pub(super) system: StorePath,
     /// Positive storage generation named by that descriptor.
     pub(super) generation: GenerationId,
+    /// Manifest available to image installation when enumerating the bootstrap store.
+    pub(super) manifest: Option<PathBuf>,
     /// Retired systems are excluded from ordinary boot-file installation.
     #[serde(default)]
     pub(super) retired: Option<bool>,

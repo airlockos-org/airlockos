@@ -1,7 +1,7 @@
 //! Assemble only the host generation named by the boot entry, before stage two starts.
 //! Its writable upper and Nix metadata stay independent of every other retained generation.
 
-use super::{builder, database, fs::*, host, host_machine, prepared, records, views};
+use super::{builder, database, fs::*, host, host_machine, prepared, records, segments, views};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -107,7 +107,11 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<Value> {
     ensure_pool(&root)?;
     let _lock = PoolLock::acquire(&root.join("admission.lock"))?;
     if system.contains("/specialisation/") {
-        system = text(&read(&root.join("host/aliases.json"))?, &system)?;
+        let aliases: host::HostAliases = read(&root.join("host/aliases.json"))?;
+        system = aliases
+            .get(&system)
+            .context("unknown host boot specialisation")?
+            .to_string();
     }
 
     let checked = host::validate(&root, Path::new(host::POOL), &system, false)?;
@@ -230,10 +234,11 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<Value> {
             if !registered.contains_key(&format!("/nix/store/{name}")) {
                 continue;
             }
-            let metadata: Value =
+            let metadata: segments::ObjectRecord =
                 read(&root.join("objects/metadata").join(format!("{name}.json")))?;
+            metadata.identity.check_name(name)?;
             ensure!(
-                tree_hash(&path)? == text(&metadata, "tree_hash")?,
+                tree_hash(&path)? == metadata.identity.tree_hash.as_str(),
                 "upper differs from immutable object: {name}"
             );
             let destination = trash.join(name);

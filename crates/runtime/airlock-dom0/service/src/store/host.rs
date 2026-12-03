@@ -13,7 +13,10 @@ use super::{
     },
     views::{self, ViewBinding},
 };
-use airlock_nix_core::build_cache::{BuilderDescriptor, BuilderSchema};
+use airlock_nix_core::{
+    build_cache::{BuilderDescriptor, BuilderSchema},
+    store_path::StorePath,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,6 +33,9 @@ pub(super) const POOL: &str = "/var/lib/airlock/closure-store";
 pub(super) const HOST: &str = airlock_machine_core::host_store::ROOT;
 
 pub(super) const MACHINE: &str = "/var/lib/airlock/machine";
+
+/// Prepared boot aliases map exact specialisation paths to immutable systems.
+pub(super) type HostAliases = BTreeMap<String, StorePath>;
 
 /// A retained host view whose records, files and complete inventory were authenticated.
 /// Wire records are diagnostic claims and cannot construct this evidence.
@@ -103,7 +109,7 @@ fn boot_record_path(root: &Path, system: &str) -> Result<PathBuf> {
         .join(format!("{}.json", entry(system)?)))
 }
 
-fn read_boot_record(root: &Path, path: &Path) -> Result<HostReceipt> {
+pub(super) fn read_boot_record(root: &Path, path: &Path) -> Result<HostReceipt> {
     pool_path(root, path)?;
     let receipt: HostReceipt = read(path)?;
     ensure!(
