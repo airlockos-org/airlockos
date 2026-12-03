@@ -453,13 +453,13 @@ impl Runner {
             .into_iter()
             .map(OsString::from)
             .collect::<Vec<_>>();
-        let timeout = if matches!(request.action(), Action::InstallBoot) {
-            600
-        } else {
-            60
+        let timeout = match request.action() {
+            Action::Publish => crate::store::HOST_PUBLICATION_TIMEOUT,
+            Action::InstallBoot => Duration::from_secs(600),
+            _ => Duration::from_secs(60),
         };
         let program = OsStr::new(request.program());
-        let captured = self.capture_inner(program, &args, Duration::from_secs(timeout), &[])?;
+        let captured = self.capture_inner(program, &args, timeout, &[])?;
         Self::successful(program, captured)
     }
 

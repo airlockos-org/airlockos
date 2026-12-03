@@ -276,6 +276,9 @@ pub(crate) fn validate_root_descriptor(value: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Cold host publication can materialize both the host closure and retained builder views.
+pub(crate) const HOST_PUBLICATION_TIMEOUT: Duration = Duration::from_secs(1800);
+
 /// Storage operations using the coordinator's existing bounded process runner.
 /// This shares transaction logging and process cleanup without another service.
 pub(crate) struct Store<'a> {
@@ -477,12 +480,10 @@ impl<'a> Store<'a> {
 
     /// Publish and validate the host software view without selecting its boot entry.
     pub(crate) fn publish_host(&self, system: &StorePath) -> Result<HostReceipt> {
-        // Publishing a cold host closure also materializes retained builder views.
-        // Use the release-preparation budget rather than the metadata-query limit.
         Ok(serde_json::from_value(self.json(
             "host",
             &["publish", system.as_str()],
-            Duration::from_secs(1800),
+            HOST_PUBLICATION_TIMEOUT,
         )?)?)
     }
 
