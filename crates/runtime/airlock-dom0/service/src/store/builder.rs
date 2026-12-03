@@ -423,11 +423,9 @@ pub(super) fn volume_configs(
             .strip_prefix(logical)?,
     );
     pool_path(root, &map_path)?;
-    let map: Value = read(&map_path)?;
-    let references = views::references(
-        &map,
-        &format!("running:{domain}:{generation}:builder-persistent"),
-    )?;
+    let map: views::MapRows = read(&map_path)?;
+    let references =
+        map.references(&format!("running:{domain}:{generation}:builder-persistent"))?;
     ensure!(
         pin.physical_references.as_ref() == Some(&references)
             && pin.closure_hash.as_ref() == manifest.store.closure_hash.as_ref()

@@ -79,9 +79,9 @@ pub(super) struct BlobMap {
 }
 
 #[derive(Deserialize)]
-struct MapRows {
+pub(super) struct MapRows {
     /// Addressed physical extents, in logical tar order.
-    extents: Vec<MapExtent>,
+    pub(super) extents: Vec<MapExtent>,
     /// Deprecated backing form that cannot be used as a segmented view.
     #[serde(
         rename = "central_blob",
@@ -96,7 +96,7 @@ fn reject_central_blob<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::
 }
 
 #[derive(Deserialize)]
-struct MapGeometry {
+pub(super) struct MapGeometry {
     /// Size the complete ordered extents must cover.
     logical_size: u64,
     /// Extent layout shared with reference and relocation readers.
@@ -113,11 +113,42 @@ fn layout_hash(map: &Value) -> Result<String> {
     cache::layout_hash(&LogicalLayout::deserialize(map)?)
 }
 
-pub(super) fn references(
-    map: &Value,
-    source: &str,
-) -> Result<Vec<super::records::running::SegmentReference>> {
-    references_for_rows(&extents(map)?, source)
+impl MapRows {
+    /// Project physical pins from the recorded extent order.
+    pub(super) fn references(
+        &self,
+        source: &str,
+    ) -> Result<Vec<super::records::running::SegmentReference>> {
+        references_for_rows(&self.extents, source)
+    }
+}
+
+impl MapGeometry {
+    /// Translate installed host backing paths to their physical pool prefix.
+    pub(super) fn relocate_backings(&mut self, old: &str, new: &str) -> Result<()> {
+        for item in &mut self.rows.extents {
+            let path = item.segment_blob.to_str().context("invalid backing path")?;
+            if let Some(suffix) = path.strip_prefix(old)
+                && (suffix.is_empty() || suffix.starts_with('/'))
+            {
+                item.segment_blob = PathBuf::from(format!("{new}{suffix}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Attach the decoded geometry after checking its backing identities and bounds.
+    pub(super) fn attach(&self, root: &Path, name: &str) -> Result<AttachedMap> {
+        attach_geometry(root, name, self.logical_size, &self.rows.extents)
+    }
+
+    /// Project the same physical pins used by retention.
+    pub(super) fn references(
+        &self,
+        source: &str,
+    ) -> Result<Vec<super::records::running::SegmentReference>> {
+        self.rows.references(source)
+    }
 }
 
 fn references_for_rows(
@@ -435,14 +466,13 @@ pub(super) fn verify(root: &Path, binding: &ViewBinding) -> Result<Vec<MapExtent
     Ok(extents)
 }
 
-pub(super) fn reconstruct(root: &Path, map: &Value, target: &Path) -> Result<()> {
-    let geometry = MapGeometry::deserialize(map)?;
+fn reconstruct(root: &Path, size: u64, rows: &[MapExtent], target: &Path) -> Result<()> {
     let mut output = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .open(target)?;
-    for item in geometry.rows.extents {
+    for item in rows {
         let path = segments::blob(root, &item.segment_id)?;
         ensure!(path == item.segment_blob, "backing identity mismatch");
         let mut source = File::open(path)?;
@@ -453,7 +483,7 @@ pub(super) fn reconstruct(root: &Path, map: &Value, target: &Path) -> Result<()>
             "truncated view extent"
         );
     }
-    output.set_len(geometry.logical_size)?;
+    output.set_len(size)?;
     output.sync_all()?;
     Ok(())
 }
@@ -517,12 +547,7 @@ pub(super) struct AttachedMap {
     pub device: String,
 }
 
-pub(super) fn attach_map(root: &Path, name: &str, map: &Value) -> Result<AttachedMap> {
-    attach_geometry(root, name, &MapGeometry::deserialize(map)?)
-}
-
-fn attach_geometry(root: &Path, name: &str, geometry: &MapGeometry) -> Result<AttachedMap> {
-    let items = &geometry.rows.extents;
+fn attach_geometry(root: &Path, name: &str, size: u64, items: &[MapExtent]) -> Result<AttachedMap> {
     let mut backings = BTreeMap::new();
     let mut logical = 0;
     for item in items {
@@ -541,7 +566,7 @@ fn attach_geometry(root: &Path, name: &str, geometry: &MapGeometry) -> Result<At
         ensure!(path == item.segment_blob, "blob map backing escapes pool");
         backings.insert(item.segment_id.clone(), path);
     }
-    ensure!(logical == geometry.logical_size, "blob map size mismatch");
+    ensure!(logical == size, "blob map size mismatch");
 
     let mut devices = BTreeMap::new();
     let mut results = Vec::new();
@@ -774,7 +799,7 @@ pub(super) fn attach<'a>(
         (&map.document, &map.geometry.rows.extents),
         Phase::Preparing,
     )?;
-    let view = attach_geometry(root, &mapper.dm_name, &map.geometry)?;
+    let view = map.geometry.attach(root, &mapper.dm_name)?;
     mapper.device = PathBuf::from(view.device);
     runtime_reference_for_rows(
         root,
@@ -944,14 +969,20 @@ struct IndexMapping<'a> {
 }
 
 impl<'a> IndexMapping<'a> {
-    fn new(root: &'a Path, name: &'a str, map_path: &Path, map: &Value) -> Result<Self> {
-        runtime_reference(
+    fn new(
+        root: &'a Path,
+        name: &'a str,
+        map_path: &Path,
+        document: &Value,
+        rows: &[MapExtent],
+    ) -> Result<Self> {
+        runtime_reference_for_rows(
             root,
             name,
             "index-build",
             0,
             map_path,
-            map,
+            (document, rows),
             Phase::Preparing,
         )?;
         Ok(Self {
@@ -1116,7 +1147,6 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
             }))?,
         };
         let map = serde_json::to_value(&placements)?;
-        let source_map = map.clone();
 
         let temporary_metadata = tempfile::NamedTempFile::new_in(&directory)?;
         let started = std::time::Instant::now();
@@ -1193,12 +1223,18 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
             let use_dm = source_mode == "dm"
                 || (source_mode == "auto" && rustix::process::geteuid().is_root());
             let mut mapping = if use_dm {
-                Some(IndexMapping::new(root, &name, &blob_path, &source_map)?)
+                Some(IndexMapping::new(
+                    root,
+                    &name,
+                    &blob_path,
+                    &map,
+                    &placements.extents,
+                )?)
             } else {
                 None
             };
             let dm_view = if use_dm {
-                match attach_map(root, &name, &source_map) {
+                match attach_geometry(root, &name, logical, &placements.extents) {
                     Ok(value) => Some(value),
                     Err(error) if source_mode == "dm" => return Err(error),
                     Err(error) => {
@@ -1214,7 +1250,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                 None
             };
             if dm_view.is_none() {
-                reconstruct(root, &source_map, temporary.path())?;
+                reconstruct(root, logical, &placements.extents, temporary.path())?;
                 temporary.flush()?;
             }
 
@@ -1615,6 +1651,23 @@ mod image_index_tests {
         assert!(verified_attachment(&root, &binding).is_ok());
 
         let relocated = fixture.path().join("relocated");
+        let mut geometry = MapGeometry::deserialize(&map)?;
+        let pins = serde_json::to_value(geometry.references("host-upper")?)?;
+        geometry.relocate_backings(&root.to_string_lossy(), &relocated.to_string_lossy())?;
+        let mut relocated_wire = map;
+        super::super::prepared::relocate(
+            &mut relocated_wire,
+            &root.to_string_lossy(),
+            &relocated.to_string_lossy(),
+        );
+        assert_eq!(
+            serde_json::to_value(&geometry.rows.extents)?,
+            serde_json::to_value(extents(&relocated_wire)?)?,
+        );
+        assert_eq!(
+            serde_json::to_value(geometry.references("host-upper")?)?,
+            pins
+        );
         fs::rename(&root, &relocated)?;
         super::super::prepared::relocate_pool(
             &relocated,

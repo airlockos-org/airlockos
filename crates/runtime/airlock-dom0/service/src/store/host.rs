@@ -200,8 +200,8 @@ pub(super) fn validate_record(
     let generation = receipt.generation.get();
     let pin_path = records::running_path(root, "dom0", generation, "host-retained")?;
     let pin = records::running::RunningRef::read(root, &pin_path)?;
-    let map: Value = read(&physical(&receipt.blob_map)?)?;
-    let refs = views::references(&map, &format!("running:dom0:{generation}:host-retained"))?;
+    let map: views::MapRows = read(&physical(&receipt.blob_map)?)?;
+    let refs = map.references(&format!("running:dom0:{generation}:host-retained"))?;
     ensure!(
         pin.manifest.as_ref() == Some(&receipt.manifest)
             && pin.closure_hash.as_ref() == Some(&receipt.closure_hash)
@@ -349,11 +349,9 @@ pub(super) fn publish(
     };
 
     records::running(root, "dom0", generation.get(), "host-retained", true)?;
-    let map: Value = read(&record.blob_map)?;
-    let mut durable: BTreeSet<PathBuf> = views::extents(&map)?
-        .iter()
-        .map(|e| e.segment_blob.clone())
-        .collect();
+    let map: views::MapRows = read(&record.blob_map)?;
+    let mut durable: BTreeSet<PathBuf> =
+        map.extents.iter().map(|e| e.segment_blob.clone()).collect();
     durable.extend([
         record.registration.clone(),
         record.metadata_image.clone(),

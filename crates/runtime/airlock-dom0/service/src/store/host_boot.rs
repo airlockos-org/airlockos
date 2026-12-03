@@ -1,7 +1,7 @@
 //! Assemble only the host generation named by the boot entry, before stage two starts.
 //! Its writable upper and Nix metadata stay independent of every other retained generation.
 
-use super::{builder, database, fs::*, host, host_machine, prepared, records, segments, views};
+use super::{builder, database, fs::*, host, host_machine, records, segments, views};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -167,10 +167,9 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<Value> {
             "host base already mounted"
         );
 
-        let map: Value = read(&physical(&record.blob_map)?)?;
-        let mut mapped = map.clone();
-        prepared::relocate(&mut mapped, host::POOL, &root.to_string_lossy());
-        let device = views::attach_map(&root, &format!("airlock-host-{generation}"), &mapped)?;
+        let mut map: views::MapGeometry = read(&physical(&record.blob_map)?)?;
+        map.relocate_backings(host::POOL, &root.to_string_lossy())?;
+        let device = map.attach(&root, &format!("airlock-host-{generation}"))?;
         eprintln!("Airlock host store: mounting EROFS base {generation}");
         command(
             "mount",
@@ -253,7 +252,7 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<Value> {
             "host-upper",
             record.manifest.clone(),
             record.closure_hash.clone(),
-            views::references(&map, "host-upper")?,
+            map.references("host-upper")?,
         )?;
         write(&pin, &reference, 0o644)?;
         let merged = sysroot.join("nix/store");

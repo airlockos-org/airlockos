@@ -148,7 +148,8 @@ pub(super) fn resolve<'a>(
                 if !cached_views.contains_key(directory) {
                     let path = Path::new(directory).join("store.blob-map.json");
                     pool_path(root, &path)?;
-                    let extents = views::extents(&read(&path)?)?;
+                    let map: views::MapRows = read(&path)?;
+                    let extents = map.extents;
                     cached_views.insert(directory.clone(), extents);
                 }
                 let extents = cached_views[directory]
