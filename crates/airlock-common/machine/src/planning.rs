@@ -178,8 +178,7 @@ pub fn plan(
                 reconnect: old
                     .domains
                     .get(name)
-                    .and_then(|d| d.features.other().get("airlock-gui-reconnect"))
-                    .and_then(Value::as_str)
+                    .and_then(|d| d.features.reconnect())
                     .map(str::to_owned),
             })
         })

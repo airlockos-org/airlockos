@@ -5,7 +5,7 @@ use super::*;
 use airlock_nix_core::{
     identity::SourceIdentity,
     runtime::protocol::{
-        FIREWALL_SETTINGS_FILE, FIREWALL_SETTINGS_SOURCE, FirewallParameterActivation,
+        FIREWALL_SETTINGS_FILE, FirewallParameterActivation,
         FirewallParameterStatus, FirewallSettingsUpdate, MachineFirewallStatus,
     },
 };
@@ -151,12 +151,7 @@ fn settings_source(release: &Release, domain: &Domain) -> bool {
     matches!(release.manifest.profile.as_str(), "usb-lab" | "qemu-lab")
         && release.manifest.guest_admission.is_none()
         && release.manifest.host_repair.is_none()
-        && domain
-            .features
-            .other()
-            .get(FIREWALL_SETTINGS_SOURCE)
-            .and_then(Value::as_str)
-            == Some(FIREWALL_SETTINGS_FILE)
+        && domain.features.firewall_settings_source() == Some(FIREWALL_SETTINGS_FILE)
         && domain
             .features
             .contains_key(airlock_firewall_parameters::FEATURE)

@@ -32,6 +32,22 @@ pub struct GuestFeatures {
         skip_serializing_if = "Option::is_none"
     )]
     internal: Option<Feature<bool>>,
+    // Marker declaring that the GUI client supports reconnect after a provider restart.
+    #[serde(
+        rename = "airlock-gui-reconnect",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    reconnect: Option<Feature<String>>,
+    // Source declaration for the Hermit firewall parameter file.
+    #[serde(
+        rename = "airlock-hermit-firewall-settings-source",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    firewall_settings_source: Option<Feature<String>>,
     // Other feature values belong to Qubes or separate Airlock protocols.
     #[serde(flatten)]
     other: BTreeMap<String, Value>,
@@ -81,6 +97,22 @@ impl GuestFeatures {
         self.internal == Some(Feature::Declared(true))
     }
 
+    /// Return the declared GUI reconnect marker, when it is a string.
+    pub fn reconnect(&self) -> Option<&str> {
+        match self.reconnect.as_ref() {
+            Some(Feature::Declared(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Return the declared firewall settings source, when it is a string.
+    pub fn firewall_settings_source(&self) -> Option<&str> {
+        match self.firewall_settings_source.as_ref() {
+            Some(Feature::Declared(value)) => Some(value),
+            _ => None,
+        }
+    }
+
     /// Borrow features interpreted by Qubes or another protocol adapter.
     pub fn other(&self) -> &BTreeMap<String, Value> {
         &self.other
@@ -91,6 +123,8 @@ impl GuestFeatures {
         match key {
             "airlock-role" => self.role.is_some(),
             "airlock-boot-foreground" => self.foreground.is_some(),
+            "airlock-gui-reconnect" => self.reconnect.is_some(),
+            "airlock-hermit-firewall-settings-source" => self.firewall_settings_source.is_some(),
             "internal" => self.internal.is_some(),
             _ => self.other.contains_key(key),
         }
@@ -101,6 +135,8 @@ impl GuestFeatures {
         (prior.role.is_none() || self.role.is_some())
             && (prior.foreground.is_none() || self.foreground.is_some())
             && (prior.internal.is_none() || self.internal.is_some())
+            && (prior.reconnect.is_none() || self.reconnect.is_some())
+            && (prior.firewall_settings_source.is_none() || self.firewall_settings_source.is_some())
             && prior.other.keys().all(|key| self.other.contains_key(key))
     }
 }
