@@ -51,7 +51,7 @@ fn declaration(machine: &Machine, version: u8) -> Result<Value> {
     fs::write(&file, &bytes)?;
     fs::set_permissions(file, fs::Permissions::from_mode(0o444))?;
     let artifact = json!({
-        "schema":"airlock.hermit-pvh.v1", "executable":format!("{system}/kernel.elf"),
+        "schema":"airlock.hermit-pvh.v1","application":"clipboard", "executable":format!("{system}/kernel.elf"),
         "sha256":format!("{digest:x}", digest=Sha256::digest(&bytes)), "bytes":bytes.len(),
         "source_revision": if version == 1 { revision() } else { "e".repeat(40) },
         "integration_revision":"c".repeat(40),"build_lock":lock_hash(),"authority":"disconnected"

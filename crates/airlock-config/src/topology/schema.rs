@@ -304,7 +304,11 @@ impl Schema<'_> {
         let mut fields = vec![
             (
                 "application",
-                self.option(self.enumeration(&["clipboard", "firewall"]), Some("clipboard".into()), "Reviewed executable capability profile; legacy descriptors remain clipboard-only."),
+                self.option(
+                    self.enumeration(&["clipboard", "firewall"]),
+                    None,
+                    "Reviewed executable capability profile.",
+                ),
             ),
             (
                 "schema",

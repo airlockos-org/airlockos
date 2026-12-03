@@ -1161,7 +1161,7 @@ mod tests {
     /// A structurally valid identity; XML checks do not open this test artifact.
     fn artifact() -> Descriptor {
         serde_json::from_value(serde_json::json!({
-            "schema":"airlock.hermit-pvh.v1", "executable":"/nix/store/00000000000000000000000000000000-clipboard/kernel.elf",
+            "schema":"airlock.hermit-pvh.v1","application":"clipboard", "executable":"/nix/store/00000000000000000000000000000000-clipboard/kernel.elf",
             "sha256":"a".repeat(64), "bytes":1024, "source_revision":"b".repeat(40),
             "integration_revision":"c".repeat(40), "build_lock":"d".repeat(64), "authority":"disconnected"
         })).unwrap()

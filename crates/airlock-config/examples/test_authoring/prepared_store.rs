@@ -37,7 +37,7 @@ pub(super) fn retention(inputs: NixValue) -> NixValue {
                     "prefs":rusix::nix_record! { "memory":32_i64,"maxmem":32_i64,"vcpus":1_i64,
                         "virt_mode":"pvh","kernel":"","guivm":NixValue::null(),"audiovm":NixValue::null() },
                     "backend":rusix::nix_record! { "type":"hermit","system":rusix::nix_record! { "source":executable.clone().to_text() },
-                        "artifact":rusix::nix_record! { "schema":"airlock.hermit-pvh.v1", "executable":rusix::nix_text!("{image}/kernel.elf",image=executable.clone()),
+                        "artifact":rusix::nix_record! { "schema":"airlock.hermit-pvh.v1","application":"clipboard", "executable":rusix::nix_text!("{image}/kernel.elf",image=executable.clone()),
                             "bytes":64_i64,"sha256":"a".repeat(64),"source_revision":"b".repeat(40),
                             "integration_revision":"c".repeat(40),"build_lock":"d".repeat(64),"authority":"disconnected" } },
                 },

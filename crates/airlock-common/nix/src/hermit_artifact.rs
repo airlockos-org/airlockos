@@ -13,11 +13,6 @@ use sha2::{Digest, Sha256};
 
 pub use airlock_boot_core::application::Application;
 
-/// Old admitted descriptors predate network capabilities and remain clipboard-only.
-fn legacy_application() -> Application {
-    Application::Clipboard
-}
-
 /// Largest executable accepted, including debugging information.
 pub const MAX_EXECUTABLE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -105,8 +100,7 @@ pub struct Descriptor {
     pub build_lock: LockHash,
     /// Whether the executable contains the controlled test authority.
     pub authority: AuthorityMode,
-    /// Reviewed executable capability profile; omission never grants networking.
-    #[serde(default = "legacy_application")]
+    /// Reviewed executable capability profile.
     pub application: Application,
 }
 

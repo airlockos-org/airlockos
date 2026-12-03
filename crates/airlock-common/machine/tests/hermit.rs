@@ -11,7 +11,7 @@ fn topology() -> Value {
         "prefs":{"virt_mode":"pvh", "kernel":"", "memory":32,"maxmem":32,"vcpus":1,"guivm":null,"audiovm":null},
         "features":{"qrexec":"", "gui":""},
         "backend":{"type":"hermit", "system":{"source":system}, "artifact":{
-            "schema":"airlock.hermit-pvh.v1", "executable":format!("{system}/kernel.elf"),
+            "schema":"airlock.hermit-pvh.v1","application":"clipboard", "executable":format!("{system}/kernel.elf"),
             "sha256":"a".repeat(64), "bytes":1024, "source_revision":"b".repeat(40),
             "integration_revision":"c".repeat(40),"build_lock":"d".repeat(64),"authority":"disconnected"
         }}

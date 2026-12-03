@@ -506,7 +506,7 @@ fn image_plan_and_reloaded_snapshot_are_checked() -> Result<()> {
                     "type":"hermit",
                     "system":{"source":"/nix/store/dddddddddddddddddddddddddddddddd-hermit"},
                     "artifact":{
-                        "schema":"airlock.hermit-pvh.v1",
+                        "schema":"airlock.hermit-pvh.v1","application":"clipboard",
                         "executable":"/nix/store/dddddddddddddddddddddddddddddddd-hermit/kernel.elf",
                         "sha256":"0".repeat(64), "bytes":1024,
                         "source_revision":"a".repeat(40), "integration_revision":"b".repeat(40),

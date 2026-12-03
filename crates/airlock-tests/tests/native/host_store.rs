@@ -218,7 +218,7 @@ fn mixed_image_assembly_requires_checked_seed_and_complete_host_artifacts() -> R
             "class":"HermitVM", "netvm":null, "template":null, "features":{"qrexec":"","gui":""},
             "prefs":{"memory":32,"maxmem":32,"vcpus":1,"kernel":"","virt_mode":"pvh","guivm":null,"audiovm":null},
             "backend":{"type":"hermit","system":{"source":host.store.system},"artifact":{
-                "schema":"airlock.hermit-pvh.v1", "executable":format!("{system}/kernel.elf", system = host.store.system),
+                "schema":"airlock.hermit-pvh.v1","application":"clipboard", "executable":format!("{system}/kernel.elf", system = host.store.system),
                 "bytes":64,"sha256":"a".repeat(64),"source_revision":"b".repeat(40),
                 "integration_revision":"c".repeat(40),"build_lock":"d".repeat(64),"authority":"disconnected"}}
         },
