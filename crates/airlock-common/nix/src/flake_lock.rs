@@ -2,6 +2,7 @@
 
 use crate::{
     Error, Result,
+    identity::GitRevision,
     store_path::{StoreArtifact, StorePath},
     wire::{present, string_enum},
 };
@@ -92,6 +93,28 @@ pub struct LockedInput {
         skip_serializing_if = "Option::is_none"
     )]
     pub revision: Option<String>,
+    /// Repository URL supplied to the selected fetcher.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub url: Option<String>,
+    /// Git reference used to reach the locked commit, if selected by the fetcher.
+    #[serde(
+        rename = "ref",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reference: Option<String>,
+    /// Whether the Git fetcher includes submodules in the tree.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub submodules: Option<bool>,
     /// Nix's recursive tree hash, interpreted by the fetcher.
     #[serde(
         rename = "narHash",
@@ -103,6 +126,19 @@ pub struct LockedInput {
     /// Attributes the fetcher interprets. Airlock passes these through to Nix.
     #[serde(flatten)]
     fetcher_attributes: BTreeMap<String, Value>,
+}
+
+impl LockedInput {
+    /// Decode a full Git revision after the caller has selected a Git-backed input.
+    pub fn git_revision(&self) -> Result<GitRevision> {
+        self.revision
+            .as_deref()
+            .ok_or(Error::InvalidField {
+                field: "locked Git revision",
+                expected: "a full Git commit ID",
+            })?
+            .parse()
+    }
 }
 
 /// Nix's archived flake root and the materialized dependencies reachable from it.

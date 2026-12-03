@@ -22,11 +22,7 @@ impl<'a> Pin<'a> {
             input.kind.as_deref() == Some("git") && input.dir.as_deref() == Some("crates"),
             "application source must be a locked Git input with dir=crates"
         );
-        let revision = input
-            .revision
-            .as_deref()
-            .context("application input has no locked revision")?
-            .parse()?;
+        let revision = input.git_revision()?;
         let hash = input
             .nar_hash
             .as_deref()

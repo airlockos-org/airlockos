@@ -1,6 +1,10 @@
 //! Make a committed local gitlink available without rewriting either checkout.
 
 use crate::support::{git, output};
+use airlock_nix_core::{
+    flake_lock::{FlakeLock, LockedInput},
+    state::{parse_json, read_json},
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeSet,
@@ -77,14 +81,9 @@ pub(crate) fn local(root: &Path) -> Result<(PathBuf, String)> {
 /// Compare committed application content rather than commit age or working edits.
 pub(crate) fn check_image_source(root: &Path) -> Result<()> {
     let source = git(root, &["rev-parse", "HEAD"])?;
-    let lock: serde_json::Value =
-        serde_json::from_str(&git(root, &["show", &format!("{source}:flake.lock")])?)?;
-    // The parent lock selects the applications actually installed by the image.
-    let revision: airlock_nix_core::identity::GitRevision = lock["nodes"]["airlock-apps"]["locked"]
-        ["rev"]
-        .as_str()
-        .context("USB image application source revision is missing")?
-        .parse()?;
+    let lock = git(root, &["show", &format!("{source}:flake.lock")])?;
+    let lock = parse_json(lock.as_bytes(), Path::new("committed flake.lock"))?;
+    let revision = locked_applications(&lock)?.git_revision()?;
     let pinned = git(root, &["rev-parse", &format!("{revision}:crates")])?;
     let intended = git(root, &["rev-parse", &format!("{source}:crates")])?;
     ensure!(
@@ -94,6 +93,16 @@ pub(crate) fn check_image_source(root: &Path) -> Result<()> {
 
     eprintln!("USB image application source matches committed crates/ ({revision}).");
     Ok(())
+}
+
+/// Follow the machine's actual input edge. Nix may give its target a suffixed node ID.
+fn locked_applications(lock: &FlakeLock) -> Result<&LockedInput> {
+    let (machine, _) = lock.direct_input(&lock.root, COMPONENT)?;
+    let (_, applications) = lock.direct_input(machine, "airlock-apps")?;
+    applications
+        .locked
+        .as_ref()
+        .context("machine application source is unlocked")
 }
 
 fn url(root: &Path) -> Result<String> {
@@ -260,19 +269,18 @@ fn apps_source(command: &mut Command, root: &Path, temporary: &Path) -> Result<(
     if !lock.is_file() {
         return Ok(());
     }
-    let lock = crate::support::json(&lock)?;
-    let input = &lock["nodes"]["airlock-apps"]["locked"];
-    if input["type"] != "git"
-        || !matches!(input["dir"].as_str(), Some("apps" | "crates"))
-        || input["submodules"] == true
+    let lock = read_json(&lock, 32 * 1024 * 1024)?;
+    let Ok(input) = locked_applications(&lock) else {
+        return Ok(());
+    };
+    if input.kind.as_deref() != Some("git")
+        || !matches!(input.dir.as_deref(), Some("apps" | "crates"))
+        || input.submodules == Some(true)
     {
         return Ok(());
     }
-    let revision: airlock_nix_core::identity::GitRevision = input["rev"]
-        .as_str()
-        .context("application source revision")?
-        .parse()?;
-    let upstream = input["url"].as_str().context("application source URL")?;
+    let revision = input.git_revision()?;
+    let upstream = input.url.as_deref().context("application source URL")?;
     // A shallow contributor clone may not contain the pinned source commit.
     // In that case Nix can fetch its published URL normally.
     let available = Command::new("git")
@@ -285,7 +293,7 @@ fn apps_source(command: &mut Command, root: &Path, temporary: &Path) -> Result<(
         return Ok(());
     }
 
-    let reference = input["ref"].as_str().unwrap_or("refs/heads/main");
+    let reference = input.reference.as_deref().unwrap_or("refs/heads/main");
     let reference = if reference.starts_with("refs/") {
         reference.to_owned()
     } else {
