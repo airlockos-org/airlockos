@@ -4,8 +4,9 @@ use crate::{
     identity::{GuestName, LockHash, TreeHash},
     root_artifact::RootDescriptor,
     store_path::StorePath,
+    wire::present,
 };
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -170,13 +171,6 @@ impl Manifest<'_> {
                             .is_none_or(|hash| object.tree_hash.as_ref() == Some(hash))
                 })
     }
-}
-
-/// A missing field may be supplied by a later protocol phase. A present field requires a value.
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    decoder: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(decoder).map(Some)
 }
 
 /// Negative result of the lightweight reuse probe. A hit sends the normal admission receipt.

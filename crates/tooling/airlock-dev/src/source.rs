@@ -6,6 +6,7 @@ use crate::{
 };
 use airlock_nix_core::{
     build_cache::{OfflineInputs, OfflineInputsSchema},
+    flake_lock::{ArchivedInput, FlakeArchive, FlakeLock},
     identity::{FileHash, SourceIdentity},
     runtime::{
         protocol::identity,
@@ -253,8 +254,8 @@ fn relative(parent: &str, relative: &str) -> Result<String> {
 }
 
 fn collect(
-    nodes: &Value,
-    archived: &Value,
+    lock: &FlakeLock,
+    archived: &BTreeMap<String, ArchivedInput>,
     parent: &str,
     node_id: &str,
     prefix: &str,
@@ -266,10 +267,9 @@ fn collect(
         "archived input graph exceeds limit"
     );
 
-    for (name, node) in archived.as_object().context("invalid archived inputs")? {
+    for (name, node) in archived {
         ensure!(
-            node.is_object()
-                && !name.is_empty()
+            !name.is_empty()
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
@@ -280,26 +280,19 @@ fn collect(
         } else {
             format!("{prefix}/{name}")
         };
-        let id = nodes[node_id]["inputs"][name]
-            .as_str()
-            .context("unexpected followed archived input")?;
-        let mut path = match node.get("path") {
-            Some(value) => value
-                .as_str()
-                .context("archived input lacks a store path")?
-                .to_owned(),
+        let (id, target) = lock.direct_input(node_id, name)?;
+        let locked = target.locked.as_ref();
+        let mut path = match &node.path {
+            Some(path) => path.to_string(),
             None => relative(
                 parent,
-                nodes[id]["locked"]["path"]
-                    .as_str()
+                locked
+                    .and_then(|input| input.path.as_deref())
                     .context("archived input lacks a store path")?,
             )?,
         };
         let _: StoreArtifact = path.parse()?;
-        if let Some(directory) = nodes[id]["locked"].get("dir") {
-            let directory = directory
-                .as_str()
-                .context("invalid archived flake directory")?;
+        if let Some(directory) = locked.and_then(|input| input.dir.as_deref()) {
             ensure!(
                 directory.is_empty()
                     || directory
@@ -313,8 +306,8 @@ fn collect(
             }
         }
         output.insert(key.clone(), path.parse()?);
-        if let Some(children) = node.get("inputs") {
-            collect(nodes, children, &path, id, &key, output, depth + 1)?;
+        if let Some(children) = &node.inputs {
+            collect(lock, children, &path, id, &key, output, depth + 1)?;
         }
     }
     Ok(())
@@ -331,23 +324,19 @@ fn offline(repo: &Path, destination: &Path) -> Result<Value> {
 /// Bind archived flake inputs to a clean machine source using the normal first-boot manifest.
 pub(crate) fn offline_archive(repo: &Path, destination: &Path, bytes: &[u8]) -> Result<Value> {
     let source = identity(repo)?;
-    let lock = support::json(&repo.join("flake.lock"))?;
+    let lock: FlakeLock = state::read_json(&repo.join("flake.lock"), 32 * 1024 * 1024)?;
     ensure!(
         bytes.len() <= 32 * 1024 * 1024,
         "flake archive JSON exceeds limit"
     );
-    let archive: Value = airlock_nix_core::runtime::decode(bytes)?;
-    let root = archive["path"]
-        .as_str()
-        .context("machine flake archive lacks a store path")?;
-    let _: airlock_nix_core::store_path::StorePath = root.parse()?;
+    let archive: FlakeArchive = airlock_nix_core::runtime::decode(bytes)?;
 
     let mut inputs = BTreeMap::new();
     collect(
-        &lock["nodes"],
-        &archive["inputs"],
-        root,
-        lock["root"].as_str().context("flake lock root")?,
+        &lock,
+        &archive.inputs,
+        archive.path.as_str(),
+        &lock.root,
         "",
         &mut inputs,
         0,

@@ -4,47 +4,49 @@
 
 use super::*;
 use airlock_machine_planning::application_source::matches_pin;
+use airlock_nix_core::flake_lock::{ApplicationBinding, FlakeLock, LockedInput};
+use serde::Deserialize;
 
-/// One parsed application input. Nix interprets the opaque fetcher attributes.
-struct Pin {
+/// Identity extracted from a locked application input, before any source can be reused.
+struct Pin<'a> {
     /// Full Git identity from the machine's locked application input.
     revision: GitRevision,
     /// Recursive source hash interpreted and checked by Nix, not by a custom parser.
-    hash: String,
-    /// Original locked fetcher attributes, excluding the separately applied crates directory.
-    fetch: Value,
+    hash: &'a str,
 }
 
-impl Pin {
+impl<'a> Pin<'a> {
     /// Validate the supported application-input shape before delegating source retrieval to Nix.
-    fn read(value: &Value) -> Result<Self> {
+    fn read(input: &'a LockedInput) -> Result<Self> {
         ensure!(
-            value["type"] == "git" && value["dir"] == "crates",
+            input.kind.as_deref() == Some("git") && input.dir.as_deref() == Some("crates"),
             "application source must be a locked Git input with dir=crates"
         );
-        let revision = value["rev"]
-            .as_str()
+        let revision = input
+            .revision
+            .as_deref()
             .context("application input has no locked revision")?
             .parse()?;
-        let hash = value["narHash"]
-            .as_str()
-            .context("application input has no recursive tree hash")?
-            .to_owned();
-        ensure!(
-            !hash.is_empty(),
-            "application input has an empty recursive tree hash"
-        );
-        let mut fetch = value.clone();
-        fetch
-            .as_object_mut()
-            .context("application input is not an object")?
-            .remove("dir");
-        Ok(Self {
-            revision,
-            hash,
-            fetch,
-        })
+        let hash = input
+            .nar_hash
+            .as_deref()
+            .filter(|hash| !hash.is_empty())
+            .context("application input has no recursive tree hash")?;
+        Ok(Self { revision, hash })
     }
+}
+
+/// Observation emitted by the Nix fetch expression before Airlock checks the pin.
+#[derive(Deserialize)]
+struct Fetched {
+    /// Immutable store object containing the fetched tree.
+    path: StorePath,
+    /// Git commit Nix actually fetched.
+    #[serde(rename = "rev")]
+    revision: GitRevision,
+    /// Recursive tree hash Nix verified.
+    #[serde(rename = "narHash")]
+    nar_hash: String,
 }
 
 /// Source retained until the build helper exits; no source-selection cache grants approval.
@@ -93,21 +95,20 @@ pub(super) fn select(request: &Request, offline: bool) -> Result<Selected> {
         "application revision file exceeds its size limit"
     );
     let requested: GitRevision = revision.trim().parse()?;
-    let lock: Value = read(&request.repo.join("flake.lock"))?;
-    let root = lock["root"]
-        .as_str()
-        .context("dependency lock has no root")?;
-    let node = lock["nodes"][root]["inputs"]["airlock-apps"]
-        .as_str()
-        .context("application input must reference an explicit locked node")?;
-    let pin = Pin::read(&lock["nodes"][node]["locked"])?;
+    let lock: FlakeLock = read(&request.repo.join("flake.lock"))?;
+    let (_, node) = lock.direct_input(&lock.root, "airlock-apps")?;
+    let locked = node
+        .locked
+        .as_ref()
+        .context("application input is unlocked")?;
+    let pin = Pin::read(locked)?;
     ensure!(
         matches_pin(
             requested.as_str(),
             pin.revision.as_str(),
-            &pin.hash,
+            pin.hash,
             pin.revision.as_str(),
-            &pin.hash
+            pin.hash
         ),
         "application-revision differs from the locked application source"
     );
@@ -116,23 +117,16 @@ pub(super) fn select(request: &Request, offline: bool) -> Result<Selected> {
         // NixOS installs this trusted configuration through /etc symlinks. Resolve
         // those before the regular-file reader, which still rejects final symlinks
         // for mutable protocol records elsewhere in the worker.
-        let binding: Value = read(&fs::canonicalize(&request.applications_binding)?)?;
-        ensure!(
-            binding["schema"] == "airlock.authoring-applications.v1",
-            "unsupported installed application-source binding"
-        );
-        let installed = Pin::read(&binding["locked"])?;
+        let binding: ApplicationBinding = read(&fs::canonicalize(&request.applications_binding)?)?;
+        let installed = Pin::read(&binding.locked)?;
         if matches_pin(
             requested.as_str(),
             pin.revision.as_str(),
-            &pin.hash,
+            pin.hash,
             installed.revision.as_str(),
-            &installed.hash,
+            installed.hash,
         ) {
-            let path: StorePath = binding["applications"]
-                .as_str()
-                .context("installed application binding has no store path")?
-                .parse()?;
+            let path = binding.applications;
             let path = if Path::new(path.as_str()).is_dir() {
                 PathBuf::from(path.as_str())
             } else {
@@ -156,9 +150,11 @@ pub(super) fn select(request: &Request, offline: bool) -> Result<Selected> {
     let root = tempfile::Builder::new()
         .prefix("application-source-")
         .tempdir_in(&request.state)?;
+    let mut fetch_input = locked.clone();
+    fetch_input.dir = None;
     fs::write(
         root.path().join("locked.json"),
-        serde_json::to_vec(&pin.fetch)?,
+        serde_json::to_vec(&fetch_input)?,
     )?;
     let expression = root.path().join("fetch.nix");
     // An `outPath` field would make Nix serialize this whole record as a path
@@ -176,7 +172,7 @@ in { path = source.outPath; inherit (source) rev narHash; }
     if offline {
         fetch.arg("--offline");
     }
-    let fetched: Value = serde_json::from_str(
+    let fetched: Fetched = serde_json::from_str(
         &text(&mut fetch)
             .context("selected application source is unavailable; refusing to use image source")?,
     )?;
@@ -184,20 +180,13 @@ in { path = source.outPath; inherit (source) rev narHash; }
         matches_pin(
             requested.as_str(),
             pin.revision.as_str(),
-            &pin.hash,
-            fetched["rev"]
-                .as_str()
-                .context("Nix source has no revision")?,
-            fetched["narHash"]
-                .as_str()
-                .context("Nix source has no tree hash")?
+            pin.hash,
+            fetched.revision.as_str(),
+            &fetched.nar_hash
         ),
         "Nix application source differs from the reviewed pin"
     );
-    let source: StorePath = fetched["path"]
-        .as_str()
-        .context("Nix source has no store path")?
-        .parse()?;
+    let source = fetched.path;
     let mut retain = Command::new("airlock-config-nix");
     retain
         .args([

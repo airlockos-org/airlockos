@@ -52,6 +52,8 @@ pub mod state;
 
 pub mod store_path;
 
+pub mod flake_lock;
+
 pub mod path_info;
 
 mod wire;

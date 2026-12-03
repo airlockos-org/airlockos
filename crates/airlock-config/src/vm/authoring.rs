@@ -1,6 +1,7 @@
 //! Supply the admitted Rust toolchain and dependency vendor tree to machine-authoring VMs.
 
 use airlock_build::Workspace;
+use airlock_nix_core::flake_lock::ApplicationBindingSchema;
 use rusix::{
     interop::{NixPath, raw::NixValue},
     nix_record, nix_text,
@@ -57,7 +58,7 @@ pub(super) fn module(machine: &NixPath, workspace: &Workspace) -> NixValue {
                 }).merge_attrs(context.lib.clone().select("optionalAttrs").call(machine_compiler.clone()).call(nix_record! {
                     "airlock/authoring/applications.json": nix_record! {
                         "text": NixValue::builtin("toJSON").call(nix_record! {
-                            "schema": "airlock.authoring-applications.v1",
+                            "schema": ApplicationBindingSchema::V1.as_str(),
                             "locked": locked_applications,
                             "applications": workspace.root(),
                         }),

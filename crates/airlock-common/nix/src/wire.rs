@@ -52,6 +52,13 @@ use serde::{
 };
 use std::{collections::HashSet, fmt};
 
+/// Decode an optional field when present, requiring its concrete type instead of `null`.
+pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    decoder: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(decoder).map(Some)
+}
+
 // Validate the original bytes before maps/Value can discard duplicate keys.
 // Values are traversed without retaining a second copy of the record.
 struct UniqueKeys;
