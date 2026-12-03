@@ -252,10 +252,18 @@ mod tests {
 
 mod snapshot;
 
+/// Format of the persisted evidence considered for reuse during startup.
+#[derive(Serialize, Deserialize)]
+enum BootReceiptSchema {
+    /// Applied configuration bound to the setup program and verified guest snapshots.
+    #[serde(rename = "airlock.applied-boot-configuration.v1")]
+    V1,
+}
+
 #[derive(Serialize, Deserialize)]
 struct BootReceipt {
     // Version of the saved configuration optimization receipt.
-    schema: String,
+    schema: BootReceiptSchema,
     // Hash of setup program, intended topology and selected storage generations.
     identity: LockHash,
     // Hash of shared Qubes configuration and policy.
@@ -426,15 +434,8 @@ impl Coordinator {
     }
 
     fn boot_receipt(&self) -> Result<Option<BootReceipt>> {
-        let receipt: Option<BootReceipt> =
-            state::optional(&self.state.join("boot-configuration.json"))?;
-        if let Some(r) = &receipt {
-            ensure!(
-                r.schema == "airlock.applied-boot-configuration.v1",
-                "unsupported applied boot configuration; use recovery"
-            );
-        }
-        Ok(receipt)
+        state::optional(&self.state.join("boot-configuration.json"))
+            .context("cannot read applied boot configuration; use recovery")
     }
 
     fn boot_cached(&self, selection: &BootSelection, names: &[GuestName]) -> Result<bool> {
@@ -525,7 +526,7 @@ impl Coordinator {
         state::save(
             &self.state.join("boot-configuration.json"),
             &BootReceipt {
-                schema: "airlock.applied-boot-configuration.v1".into(),
+                schema: BootReceiptSchema::V1,
                 identity: selection.identity.clone(),
                 shared,
                 domains,
