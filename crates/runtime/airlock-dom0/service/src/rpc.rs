@@ -11,7 +11,10 @@ mod transfer;
 mod build_cache;
 
 use crate::{
-    model::{ApprovalRecord, ApprovalStatus, ReleasePath, ReviewControl, ReviewTarget},
+    model::{
+        ApprovalRecord, ApprovalStatus, MachineFailureKind, ReleasePath, ReviewControl,
+        ReviewTarget,
+    },
     process::ProtocolFailed,
 };
 use airlock_nix_core::{
@@ -81,7 +84,7 @@ enum GuestAction {
 #[derive(Debug, Default, serde::Deserialize)]
 struct FailureFields {
     // Coordinator's failure category, when it emitted a structured response.
-    status: Option<crate::model::MachineFailureKind>,
+    status: Option<MachineFailureKind>,
     // Lock diagnostics supplied by the coordinator.
     lock: Option<Value>,
     // Operator-facing detail emitted by the coordinator.
@@ -116,9 +119,32 @@ struct Receiver {
     review_required: bool,
 }
 
+#[derive(Serialize)]
+struct RpcFailure<'a> {
+    // Failure schema for the selected qrexec endpoint.
+    schema: &'static str,
+    // Outcome interpreted by the controller's failure reader.
+    status: MachineFailureKind,
+    // Bounded operator-facing error description.
+    error: &'a str,
+    // Diagnostic lock observation in its original helper format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lock: Option<Value>,
+    // Additional fields required by the guest error wire format.
+    #[serde(flatten)]
+    guest: Option<GuestFailure>,
+}
+
+#[derive(Serialize)]
+struct GuestFailure {
+    // Guest request that produced the failure.
+    operation: &'static str,
+    // Coordinator's exit status, or null when unavailable.
+    exit_code: Option<i32>,
+}
+
 /// Own the response stream, preserving structured failures without a second reply.
 pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
-    let guest = matches!(request.operation, Operation::GuestReceive { .. });
     let schema = match request.operation {
         Operation::BuildPrepare => airlock_nix_core::build_cache::SCHEMA,
         Operation::MachineReceive { .. } => machine::SCHEMA,
@@ -163,20 +189,23 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
         Err(error) => {
             let remote = error.downcast_ref::<RemoteFailure>();
             let detail: String = format!("{error:#}").chars().take(4096).collect();
-            let mut response = json!({"schema":schema,"status":crate::model::MachineFailureKind::Failed,"error":detail});
-            if let Some(remote) = remote {
-                if let Some(status) = remote.response.status {
-                    response["status"] = json!(status);
-                }
-                if let Some(lock) = &remote.response.lock {
-                    response["lock"] = lock.clone();
-                }
-            }
+            let mut response = RpcFailure {
+                schema,
+                status: remote
+                    .and_then(|remote| remote.response.status)
+                    .unwrap_or(MachineFailureKind::Failed),
+                error: &detail,
+                lock: remote.and_then(|remote| remote.response.lock.clone()),
+                guest: action.map(|operation| GuestFailure {
+                    operation,
+                    exit_code: remote.and_then(|remote| remote.code),
+                }),
+            };
             if let Some(airlock_nix_core::Error::Busy { path, holder }) =
                 error.downcast_ref::<airlock_nix_core::Error>()
             {
-                response["status"] = json!(crate::model::MachineFailureKind::Busy);
-                response["lock"] = match holder {
+                response.status = MachineFailureKind::Busy;
+                response.lock = Some(match holder {
                     LockHolder::Verified(details) => json!({
                         "held":true,"verified":true,"path":path,"holder":holder,
                         "owner":details.owner().name(),"reason":details.owner().reason(),
@@ -184,16 +213,10 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
                     }),
                     LockHolder::Unknown => json!({"held":true,"verified":false,"path":path,
                         "owner":"Unknown operation","reason":"Current owner details could not be verified"}),
-                };
+                });
             }
-            if guest {
-                response["operation"] = json!(action);
-                response["exit_code"] = json!(remote.and_then(|r| r.code));
-                response
-                    .as_object_mut()
-                    .expect("object")
-                    .entry("lock")
-                    .or_insert(Value::Null);
+            if response.guest.is_some() {
+                response.lock.get_or_insert(Value::Null);
             }
             eprintln!("airlock-dom0-service RPC: {detail}");
             let _ = emit(&response);
