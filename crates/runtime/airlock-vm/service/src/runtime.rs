@@ -1,9 +1,12 @@
 //! Local Qubes guest setup and probes; upstream agents retain device and protocol ownership.
 
-use airlock_nix_core::runtime::process;
+use airlock_nix_core::{
+    configuration::{ConfigurationInputs, INPUT_NAMES},
+    runtime::process,
+    state,
+};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
-use serde_json::Value;
 use std::{
     fs,
     os::unix::{
@@ -172,34 +175,15 @@ fn mount_inputs(inputs: &Path, store: &Path, public: &Path) -> Result<()> {
     if !manifest.is_file() {
         return Ok(());
     }
-    let value: Value = airlock_nix_core::state::parse_json(&fs::read(&manifest)?, &manifest)?;
-    let entries = value["inputs"]
-        .as_object()
-        .context("invalid input manifest")?;
+    let manifest: ConfigurationInputs = state::read_json(&manifest, 16 * 1024 * 1024)?;
     // Validate the complete set before making any public mount changes.
     let mut mounts = Vec::new();
-    for (name, source) in entries {
+    for (name, source) in manifest.inputs {
         ensure!(
-            [
-                "nixpkgs",
-                "nixpkgs-libvirt_10_5",
-                "nixos-qubes",
-                "airlock-support",
-                "airlock-apps"
-            ]
-            .contains(&name.as_str()),
+            INPUT_NAMES.contains(&name.as_str()),
             "invalid config input name: {name}"
         );
-        let source = Path::new(source.as_str().context("config input is not a path")?);
-        ensure!(
-            source.starts_with("/nix/store")
-                && source
-                    .components()
-                    .all(|component| !matches!(component, std::path::Component::ParentDir))
-                && source.components().count() > 3,
-            "invalid config input path"
-        );
-        let physical = store.join(source.strip_prefix("/")?);
+        let physical = store.join(source.as_str().trim_start_matches('/'));
         ensure!(
             physical.is_dir(),
             "imported config input is missing: {physical}",

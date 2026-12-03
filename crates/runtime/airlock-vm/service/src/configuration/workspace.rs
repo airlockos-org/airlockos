@@ -1,7 +1,10 @@
 //! Seed and refresh editable configuration inputs without overwriting dirty user work.
 
 use super::{Config, io};
-use airlock_nix_core::{configuration::Sources, state};
+use airlock_nix_core::{
+    configuration::{INPUT_NAMES, Sources},
+    state,
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
@@ -59,15 +62,7 @@ pub(super) fn seed(config: &Config, repo: &Path) -> Result<()> {
 
 /// All five input trees must exist before attempting an offline lock refresh.
 pub(super) fn ready(root: &Path) -> bool {
-    [
-        "nixpkgs",
-        "nixpkgs-libvirt_10_5",
-        "nixos-qubes",
-        "airlock-support",
-        "airlock-apps",
-    ]
-    .iter()
-    .all(|name| root.join(name).is_dir())
+    INPUT_NAMES.iter().all(|name| root.join(name).is_dir())
 }
 
 /// Relocate Cargo paths and source-input declarations to the installed admitted-input view.
