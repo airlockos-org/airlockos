@@ -289,6 +289,16 @@ impl Machine {
                 .args(["--overlay-src", "/nix/store", "--overlay-src"])
                 .arg(self.path("view"))
                 .args(["--ro-overlay", "/nix/store"]);
+            // Each command creates a fresh overlay superblock. Keep synthetic
+            // artifacts on their original device so boot-cache comparisons
+            // observe the same immutable file across coordinator invocations.
+            for entry in fs::read_dir(self.path("view"))? {
+                let entry = entry?;
+                command
+                    .arg("--ro-bind")
+                    .arg(entry.path())
+                    .arg(Path::new("/nix/store").join(entry.file_name()));
+            }
         } else {
             command
                 .arg("--ro-bind")
