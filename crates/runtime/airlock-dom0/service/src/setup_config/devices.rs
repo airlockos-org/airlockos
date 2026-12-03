@@ -1,9 +1,16 @@
 //! Reconcile declared PCI assignments and retain dom0's active recovery network route.
 
 use super::runtime::Session;
+use crate::model::VmReference;
+use airlock_deployment_core::devices::{Assignment, Definition, Matching, Mode, OptionValue};
+use airlock_nix_core::identity::{GuestName, VmName};
 use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+};
 
 /// Split human-supplied device lists while preserving first occurrence order.
 fn words(value: &str) -> Vec<String> {
@@ -46,47 +53,231 @@ fn recovery_ports(mut command: impl FnMut(&str, &[&str]) -> Result<String>) -> R
     crate::qubes::pci::recovery_ports(&ports.into_iter().collect::<Vec<_>>())
 }
 
-/// The conventional root provider, or an explicit opt-in provider, receives automatic network PCI.
-fn automatic(domain: &str, definition: &Value) -> bool {
-    definition["devices"]["pci"]
-        .as_array()
-        .is_none_or(Vec::is_empty)
-        && (domain == "sys-net" || definition["features"]["airlock-auto-network-pci"] == "1")
-        && definition["prefs"]["provides_network"] == true
-        && definition["netvm"]
-            .as_str()
-            .is_none_or(|target| target.is_empty() || target.eq_ignore_ascii_case("none"))
+/// PCI-relevant declarations also accepted from legacy partial setup input.
+#[derive(Deserialize)]
+struct DeviceTopology {
+    /// Exact declared VM names and their device-assignment settings.
+    domains: BTreeMap<GuestName, DeviceDomain>,
+}
+
+#[derive(Deserialize)]
+struct DeviceDomain {
+    /// Optional assignments grouped by upstream device class.
+    devices: Option<DeviceClasses>,
+    /// Provider relationship used for automatic network PCI selection.
+    #[serde(default)]
+    netvm: VmReference,
+    /// Preferences that decide whether networking is provided.
+    prefs: Option<DevicePrefs>,
+    /// Feature selecting automatic PCI network assignment.
+    features: Option<DeviceFeatures>,
+}
+
+#[derive(Deserialize)]
+struct DeviceClasses {
+    /// Ordered PCI declarations. Null or omission means automatic or no assignment.
+    pci: Option<Vec<PciAssignment>>,
+}
+
+#[derive(Deserialize)]
+struct DevicePrefs {
+    /// Whether this VM provides a network to other domains.
+    provides_network: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct DeviceFeatures {
+    /// Only the literal string 1 opts in to automatic network assignment.
+    #[serde(rename = "airlock-auto-network-pci")]
+    automatic_pci: Option<String>,
+}
+
+/// Exact PCI declaration consumed by both manual and reviewed reconciliation.
+#[derive(Deserialize)]
+struct PciAssignment {
+    /// Qubes backend naming the PCI bus.
+    backend: VmName,
+    /// Qubes PCI port and optional device identity.
+    id: String,
+    /// Requested attachment policy.
+    mode: AttachMode,
+    /// Match rule for device and port identity.
+    #[serde(rename = "match")]
+    matching: MatchRule,
+    /// Upstream options, retaining their original JSON scalar or structured value.
+    options: Option<BTreeMap<String, Value>>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum AttachMode {
+    /// Attach when the device is available.
+    AutoAttach,
+    /// Ask before attaching the device.
+    AskToAttach,
+    /// Require the device for startup.
+    Required,
+}
+
+impl AttachMode {
+    /// Upstream spelling used in the assignment protocol and observations.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoAttach => "auto-attach",
+            Self::AskToAttach => "ask-to-attach",
+            Self::Required => "required",
+        }
+    }
+}
+
+impl From<AttachMode> for Mode {
+    fn from(value: AttachMode) -> Self {
+        match value {
+            AttachMode::AutoAttach => Self::Auto,
+            AttachMode::AskToAttach => Self::Ask,
+            AttachMode::Required => Self::Required,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum MatchRule {
+    /// Match the declared port and identity.
+    PortAndDevice,
+    /// Match only the declared port.
+    Port,
+    /// Match the declared device independently of its port.
+    Device,
+}
+
+impl MatchRule {
+    /// Upstream spelling included in live-action diagnostics.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::PortAndDevice => "port-and-device",
+            Self::Port => "port",
+            Self::Device => "device",
+        }
+    }
+}
+
+impl From<MatchRule> for Matching {
+    fn from(value: MatchRule) -> Self {
+        match value {
+            MatchRule::PortAndDevice => Self::Exact,
+            MatchRule::Port => Self::Port,
+            MatchRule::Device => Self::Device,
+        }
+    }
+}
+
+impl DeviceDomain {
+    fn assignments(&self) -> &[PciAssignment] {
+        self.devices
+            .as_ref()
+            .and_then(|devices| devices.pci.as_deref())
+            .unwrap_or_default()
+    }
+
+    fn provides_network(&self) -> bool {
+        self.prefs.as_ref().and_then(|prefs| prefs.provides_network) == Some(true)
+    }
+
+    fn auto_feature(&self) -> &str {
+        self.features
+            .as_ref()
+            .and_then(|features| features.automatic_pci.as_deref())
+            .unwrap_or("")
+    }
+
+    fn netvm(&self) -> &str {
+        self.netvm.as_deref().unwrap_or("")
+    }
+
+    /// The conventional root provider, or an explicit opt-in provider, receives automatic network PCI.
+    fn automatic(&self, domain: &str) -> bool {
+        self.assignments().is_empty()
+            && (domain == "sys-net" || self.auto_feature() == "1")
+            && self.provides_network()
+            && (self.netvm().is_empty() || self.netvm().eq_ignore_ascii_case("none"))
+    }
+}
+
+impl PciAssignment {
+    fn options(&self) -> impl Iterator<Item = (&str, String)> {
+        self.options.iter().flatten().map(|(key, value)| {
+            let value = match value {
+                Value::String(value) => value.clone(),
+                other => other.to_string(),
+            };
+            (key.as_str(), value)
+        })
+    }
+
+    /// Validate reviewed physical coordinates before they enter a privileged request.
+    fn reviewed(&self) -> Result<Assignment> {
+        ensure!(
+            self.backend.as_str() == "dom0",
+            "reviewed PCI assignments require the physical dom0 backend"
+        );
+        let (port, identity) = self
+            .id
+            .split_once(':')
+            .map_or((self.id.as_str(), None), |(port, identity)| {
+                (port, Some(identity))
+            });
+        crate::qubes::pci::validate_port(port)?;
+        let mut options = self
+            .options()
+            .map(|(key, value)| {
+                ensure!(
+                    !key.is_empty()
+                        && key
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
+                    "invalid PCI option key"
+                );
+                ensure!(
+                    value.is_ascii() && !value.bytes().any(|b| b.is_ascii_control()),
+                    "invalid PCI option value"
+                );
+                Ok((key.to_owned(), value))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        // Qubes normalizes the older ro option into its current read-only property.
+        if let Some(ro) = options.remove("ro") {
+            let value = match ro.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => "yes",
+                "0" | "false" | "no" => "no",
+                _ => bail!("invalid read-only assignment option"),
+            };
+            options.insert("read-only".into(), value.into());
+        }
+        Ok(Assignment {
+            backend: self.backend.to_string(),
+            port: port.into(),
+            identity: identity.map(str::to_owned),
+            mode: self.mode.into(),
+            matching: self.matching.into(),
+            options: options
+                .into_iter()
+                .map(|(name, value)| OptionValue { name, value })
+                .collect(),
+        })
+    }
 }
 
 /// Issue one exact upstream assignment, retaining the original mode and match semantics.
-fn assign(session: &mut Session, domain: &str, assignment: &Value) -> Result<()> {
-    let field = |key: &str| {
-        assignment[key]
-            .as_str()
-            .with_context(|| format!("missing PCI {key} for {domain}"))
-    };
-    let backend = field("backend")?;
-    let device = field("id")?;
-    let mode = field("mode")?;
-    let matching = field("match")?;
-    let target = format!("{backend}:{device}");
-    let options = match assignment.get("options") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(value) => value
-            .as_object()
-            .context("PCI options must be an object")?
-            .iter()
-            .map(|(key, value)| {
-                Ok(format!(
-                    "{key}={value}",
-                    value = match value {
-                        Value::String(value) => value.clone(),
-                        _ => value.to_string(),
-                    }
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?,
-    };
+fn assign(session: &mut Session, domain: &str, assignment: &PciAssignment) -> Result<()> {
+    let backend = assignment.backend.as_str();
+    let target = format!("{backend}:{device}", device = assignment.id);
+    let mode = assignment.mode.as_str();
+    let matching = assignment.matching.as_str();
+    let options: Vec<_> = assignment
+        .options()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
     if session.apply && matching == "port" {
         let current = session
             .command("qvm-device", &["pci", "list", "--assignments", backend])
@@ -100,17 +291,15 @@ fn assign(session: &mut Session, domain: &str, assignment: &Value) -> Result<()>
         }
     }
     let mut args = vec!["pci", "assign"];
-    match mode {
-        "auto-attach" => {}
-        "ask-to-attach" => args.push("--ask"),
-        "required" => args.push("--required"),
-        _ => bail!("unsupported PCI assignment mode for {domain}: {mode}"),
+    match assignment.mode {
+        AttachMode::AutoAttach => {}
+        AttachMode::AskToAttach => args.push("--ask"),
+        AttachMode::Required => args.push("--required"),
     }
-    match matching {
-        "port-and-device" => {}
-        "port" => args.push("--port"),
-        "device" => args.push("--device"),
-        _ => bail!("unsupported PCI assignment match mode for {domain}: {matching}"),
+    match assignment.matching {
+        MatchRule::PortAndDevice => {}
+        MatchRule::Port => args.push("--port"),
+        MatchRule::Device => args.push("--device"),
     }
     for option in &options {
         args.extend(["--option", option]);
@@ -128,19 +317,14 @@ fn assign(session: &mut Session, domain: &str, assignment: &Value) -> Result<()>
 
 /// Apply explicit assignments or automatic network discovery; never silently replace an empty result.
 pub(super) fn reconcile(session: &mut Session, domain: &str) -> Result<()> {
-    let definition = session.topology["domains"][domain].clone();
-    ensure!(
-        definition.is_object(),
-        "requested VM is not declared: {domain}"
-    );
-    let explicit = match definition["devices"].get("pci") {
-        None | Some(Value::Null) => &[][..],
-        Some(value) => value
-            .as_array()
-            .context("PCI devices must be an array")?
-            .as_slice(),
-    };
-    let auto = automatic(domain, &definition);
+    let topology = DeviceTopology::deserialize(&session.topology)?;
+    let name: GuestName = domain.parse()?;
+    let definition = topology
+        .domains
+        .get(&name)
+        .with_context(|| format!("requested VM is not declared: {domain}"))?;
+    let explicit = definition.assignments();
+    let auto = definition.automatic(domain);
     if session.apply && (!explicit.is_empty() || auto) {
         let names = session.command(
             "qvm-ls",
@@ -179,7 +363,13 @@ pub(super) fn reconcile(session: &mut Session, domain: &str) -> Result<()> {
             assign(
                 session,
                 domain,
-                &json!({"backend":"dom0","id":device,"mode":"required","match":"port","options":{}}),
+                &PciAssignment {
+                    backend: "dom0".parse()?,
+                    id: device,
+                    mode: AttachMode::Required,
+                    matching: MatchRule::Port,
+                    options: None,
+                },
             )?;
         }
     }
@@ -190,118 +380,20 @@ pub(super) fn reconcile(session: &mut Session, domain: &str) -> Result<()> {
 pub(crate) fn definitions(
     topology: &Value,
 ) -> Result<Vec<airlock_deployment_core::devices::Definition>> {
-    use airlock_deployment_core::devices::{Assignment, Definition, Matching, Mode, OptionValue};
-    let domains = topology["domains"]
-        .as_object()
-        .context("topology domains must be an object")?;
-    domains
+    DeviceTopology::deserialize(topology)?
+        .domains
         .iter()
         .map(|(name, domain)| {
-            let _: airlock_nix_core::identity::GuestName = name.parse()?;
-            let assignments = match domain["devices"].get("pci") {
-                None | Some(Value::Null) => &[][..],
-                Some(value) => value
-                    .as_array()
-                    .context("PCI declarations must be an array")?
-                    .as_slice(),
-            };
-            let assignments = assignments
-                .iter()
-                .map(|a| {
-                    let field = |key: &str| a[key].as_str().context("missing PCI assignment field");
-                    let backend = field("backend")?;
-                    ensure!(
-                        backend == "dom0",
-                        "reviewed PCI assignments require the physical dom0 backend"
-                    );
-                    let id = field("id")?;
-                    let (port, identity) = id
-                        .split_once(':')
-                        .map_or((id, None), |(port, identity)| (port, Some(identity)));
-                    crate::qubes::pci::validate_port(port)?;
-                    let options = match a.get("options") {
-                        None | Some(Value::Null) => Vec::new(),
-                        Some(options) => options
-                            .as_object()
-                            .context("PCI options must be an object")?
-                            .iter()
-                            .map(|(key, value)| {
-                                ensure!(
-                                    !key.is_empty()
-                                        && key.bytes().all(
-                                            |b| b.is_ascii_alphanumeric() || b"_-".contains(&b)
-                                        ),
-                                    "invalid PCI option key"
-                                );
-                                let value = match value {
-                                    Value::String(value) => value.clone(),
-                                    _ => value.to_string(),
-                                };
-                                ensure!(
-                                    value.is_ascii()
-                                        && !value.bytes().any(|b| b.is_ascii_control()),
-                                    "invalid PCI option value"
-                                );
-                                Ok(OptionValue {
-                                    name: key.clone(),
-                                    value,
-                                })
-                            })
-                            .collect::<Result<Vec<_>>>()?,
-                    };
-                    // Match qvm-device's legacy ro option normalization before retaining the definition.
-                    let mut options = options
-                        .into_iter()
-                        .map(|option| (option.name, option.value))
-                        .collect::<std::collections::BTreeMap<_, _>>();
-                    if let Some(ro) = options.remove("ro") {
-                        let value = match ro.to_ascii_lowercase().as_str() {
-                            "1" | "true" | "yes" => "yes",
-                            "0" | "false" | "no" => "no",
-                            _ => bail!("invalid read-only assignment option"),
-                        };
-                        options.insert("read-only".into(), value.into());
-                    }
-                    let options = options
-                        .into_iter()
-                        .map(|(name, value)| OptionValue { name, value })
-                        .collect();
-                    Ok(Assignment {
-                        backend: backend.into(),
-                        port: port.into(),
-                        identity: identity.map(str::to_owned),
-                        mode: match field("mode")? {
-                            "auto-attach" => Mode::Auto,
-                            "ask-to-attach" => Mode::Ask,
-                            "required" => Mode::Required,
-                            _ => bail!("unsupported PCI mode"),
-                        },
-                        matching: match field("match")? {
-                            "port-and-device" => Matching::Exact,
-                            "port" => Matching::Port,
-                            "device" => Matching::Device,
-                            _ => bail!("unsupported PCI matching rule"),
-                        },
-                        options,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let netvm = match domain.get("netvm") {
-                None | Some(Value::Null) => String::new(),
-                Some(value) => value
-                    .as_str()
-                    .context("NetVM must be a string")?
-                    .to_lowercase(),
-            };
             Ok(Definition {
-                name: name.clone(),
-                assignments,
-                provides_network: domain["prefs"]["provides_network"] == true,
-                auto_feature: domain["features"]["airlock-auto-network-pci"]
-                    .as_str()
-                    .unwrap_or("")
-                    .into(),
-                netvm,
+                name: name.to_string(),
+                assignments: domain
+                    .assignments()
+                    .iter()
+                    .map(PciAssignment::reviewed)
+                    .collect::<Result<_>>()?,
+                provides_network: domain.provides_network(),
+                auto_feature: domain.auto_feature().into(),
+                netvm: domain.netvm().to_lowercase(),
                 excludes: words(&std::env::var("AIRLOCK_SYS_NET_PCI_EXCLUDE").unwrap_or_default()),
             })
         })
