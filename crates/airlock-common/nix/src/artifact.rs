@@ -21,7 +21,12 @@ pub use root::{RootDescriptor, decode as decode_root, encode as encode_root};
 pub use airlock_store_packer::{create_tar_fragment, tree_hash, validate_store_path};
 
 use crate::runtime::{process::OwnedChild, progress};
-use crate::{admission::AdmissionReceipt, identity::SourceIdentity, store_path::StorePath};
+use crate::{
+    admission::AdmissionReceipt,
+    identity::SourceIdentity,
+    path_info::{NarMetadata, PathInfo},
+    store_path::StorePath,
+};
 use anyhow::{Context, Result, ensure};
 use protocol::{
     Failure, Header, Manifest, ManifestIdentity, MissingObjects, Object, ObjectIdentity,
@@ -81,30 +86,6 @@ pub struct Source {
     pub nix_store: Option<String>,
     /// Optional cached metadata; may contain a union of several machine closures.
     pub path_info: Option<Value>,
-}
-
-/// Both JSON response formats emitted by supported Nix versions of `path-info`.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum NixPathInfo {
-    /// Older output carries the path on each record.
-    Records(Vec<NixObject>),
-    /// Newer output uses the logical path as the key.
-    ByPath(BTreeMap<StorePath, NixObject>),
-}
-
-/// Nix metadata that becomes part of a frozen artifact offer.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NixObject {
-    /// Explicit store path when present in the upstream record.
-    path: Option<StorePath>,
-    /// Full list of this object's declared dependencies.
-    references: Vec<StorePath>,
-    /// Content identity reported by Nix, including its hash encoding.
-    nar_hash: String,
-    /// Canonical archive size reported by Nix.
-    nar_size: u64,
 }
 
 /// Reject uncommitted or malformed source provenance before requesting package bytes.
@@ -262,7 +243,7 @@ impl Source {
                 .collect::<crate::Result<_>>()?,
         };
         let batches = if let Some(value) = &self.path_info {
-            vec![NixPathInfo::deserialize(value)?]
+            vec![PathInfo::<NarMetadata>::deserialize(value)?]
         } else {
             let mut batches = Vec::new();
             for chunk in paths.chunks(128) {
@@ -278,27 +259,16 @@ impl Source {
                     Some(std::time::Duration::from_secs(120)),
                 )?
                 .checked("query artifact metadata")?;
-                batches.push(serde_json::from_slice(&output)?);
+                batches.push(crate::state::parse_json(
+                    &output,
+                    Path::new("nix path-info"),
+                )?);
             }
             batches
         };
         let mut info = BTreeMap::new();
         for batch in batches {
-            let records = match batch {
-                NixPathInfo::Records(items) => items
-                    .into_iter()
-                    .map(|mut object| {
-                        let path = object.path.take().context("path-info record has no path")?;
-                        Ok((path, object))
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-                NixPathInfo::ByPath(items) => items.into_iter().collect(),
-            };
-            for (path, value) in records {
-                ensure!(
-                    value.path.as_ref().is_none_or(|declared| declared == &path),
-                    "conflicting path-info record identity"
-                );
+            for (path, value) in batch.into_paths()? {
                 ensure!(
                     info.insert(path, value).is_none(),
                     "duplicate path-info record"
@@ -319,7 +289,7 @@ impl Source {
                     entry: name,
                     references: info.references,
                     nar_hash: info.nar_hash,
-                    nar_size: info.nar_size,
+                    nar_size: info.size.nar_size,
                     extensions: BTreeMap::new(),
                 },
                 tree_hash: None,

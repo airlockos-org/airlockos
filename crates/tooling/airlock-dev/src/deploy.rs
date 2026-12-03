@@ -143,7 +143,10 @@ struct NixBuildResult {
 fn nix<T: DeserializeOwned>(root: &Path, args: &[&str]) -> Result<T> {
     let (mut command, _source) = repository::command(root, args)?;
     command.current_dir(root);
-    Ok(serde_json::from_slice(&support::output(&mut command)?)?)
+    Ok(airlock_nix_core::state::parse_json(
+        &support::output(&mut command)?,
+        Path::new("workstation Nix output"),
+    )?)
 }
 
 fn built_path(results: &[NixBuildResult]) -> Result<String> {

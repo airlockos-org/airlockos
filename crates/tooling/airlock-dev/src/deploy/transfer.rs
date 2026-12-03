@@ -4,13 +4,16 @@ use crate::{
     support::{self, join, quote},
     transport::{self, Session},
 };
-use airlock_nix_core::{runtime::process::OwnedChild, store_path::StorePath};
+use airlock_nix_core::{
+    path_info::{NarSize, PathInfo},
+    runtime::process::OwnedChild,
+};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     io::{Read, Write},
     path::Path,
     process::{Command, Stdio},
@@ -24,21 +27,9 @@ pub(super) fn send(
     release: &str,
     session: &mut Session,
 ) -> Result<()> {
-    let value = super::nix(root, &["path-info", "--recursive", "--json", release])?;
-    let mut paths = BTreeMap::new();
-    match value {
-        Value::Array(entries) => {
-            for entry in entries {
-                let path = entry["path"]
-                    .as_str()
-                    .context("Nix path metadata")?
-                    .to_owned();
-                paths.insert(path, entry);
-            }
-        }
-        Value::Object(entries) => paths.extend(entries),
-        _ => anyhow::bail!("invalid Nix closure metadata"),
-    }
+    let value: PathInfo<NarSize> =
+        super::nix(root, &["path-info", "--recursive", "--json", release])?;
+    let paths = value.into_paths()?;
     let inventory = session.run(
         "nix --extra-experimental-features nix-command path-info --all",
         Duration::from_secs(120),
@@ -47,12 +38,11 @@ pub(super) fn send(
     let mut missing = Vec::new();
     let mut needed = 0u64;
     for (path, entry) in paths {
-        let _: StorePath = path.parse()?;
         if !valid.contains(path.as_str()) {
             needed = needed
-                .checked_add(entry["narSize"].as_u64().context("missing NAR size")?)
+                .checked_add(entry.nar_size)
                 .context("closure size overflow")?;
-            missing.push(path);
+            missing.push(path.to_string());
         }
     }
     if missing.is_empty() {

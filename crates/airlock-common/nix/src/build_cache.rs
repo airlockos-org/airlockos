@@ -15,6 +15,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::Path,
     process::Command,
     time::Duration,
 };
@@ -411,32 +412,12 @@ impl Tools<'_> {
                 "--json",
             ];
             args.extend(chunk.iter().map(StorePath::as_str));
-            let raw: Value = serde_json::from_slice(&self.run(self.nix, &args)?)?;
-            let entries: Vec<_> = match &raw {
-                Value::Array(entries) => entries
-                    .iter()
-                    .map(|v| {
-                        Ok((
-                            v["path"]
-                                .as_str()
-                                .context("missing Nix path")?
-                                .parse::<StorePath>()?,
-                            v,
-                        ))
-                    })
-                    .collect::<Result<_>>()?,
-                Value::Object(entries) => entries
-                    .iter()
-                    .map(|(path, value)| Ok((path.parse::<StorePath>()?, value)))
-                    .collect::<Result<_>>()?,
-                _ => anyhow::bail!("invalid Nix path metadata"),
-            };
-            for (path, value) in entries {
+            let raw: crate::path_info::PathInfo<crate::path_info::NarSize> =
+                crate::state::parse_json(&self.run(self.nix, &args)?, Path::new("nix path-info"))?;
+            for (path, value) in raw.into_paths()? {
                 ensure!(chunk.contains(&path), "unexpected Nix metadata path");
                 ensure!(
-                    result
-                        .insert(path, value["narSize"].as_u64().context("missing NAR size")?)
-                        .is_none(),
+                    result.insert(path, value.nar_size).is_none(),
                     "duplicate Nix metadata path"
                 );
             }

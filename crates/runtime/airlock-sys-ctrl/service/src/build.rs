@@ -366,40 +366,25 @@ impl Backend {
     }
 }
 
-fn metadata(paths: &[String], recursive: bool) -> Result<BTreeMap<StorePath, Value>> {
+/// Decode either upstream Nix inventory envelope into the requested field projection.
+fn metadata<T: serde::de::DeserializeOwned>(
+    paths: &[String],
+    recursive: bool,
+) -> Result<BTreeMap<StorePath, T>> {
     let mut command = Command::new("airlock-config-nix");
     command.args(["path-info", "--json"]);
     if recursive {
         command.arg("--recursive");
     }
     command.args(paths);
-    let raw: Value =
+    let raw: airlock_nix_core::path_info::PathInfo<T> =
         decode(&process::run(&mut command, None, None)?.checked("query Nix metadata")?)?;
-    let mut metadata = BTreeMap::new();
-    match raw {
-        Value::Array(entries) => {
-            for entry in entries {
-                let path: StorePath = decode(&serde_json::to_vec(&entry["path"])?)?;
-                require(
-                    metadata.insert(path, entry).is_none(),
-                    "duplicate store path metadata",
-                )?;
-            }
-        }
-        Value::Object(entries) => {
-            for (path, entry) in entries {
-                require(
-                    metadata.insert(StorePath::try_from(path)?, entry).is_none(),
-                    "duplicate store path metadata",
-                )?;
-            }
-        }
-        _ => return Err(Error::Message("invalid Nix metadata response".into())),
-    }
-    Ok(metadata)
+    Ok(raw.into_paths()?)
 }
 
-fn machine_metadata(topology: &Topology) -> Result<BTreeMap<StorePath, Value>> {
+fn machine_metadata(
+    topology: &Topology,
+) -> Result<BTreeMap<StorePath, airlock_nix_core::path_info::NarMetadata>> {
     let mut paths = BTreeSet::new();
     for domain in topology
         .domains
@@ -439,7 +424,12 @@ fn machine_metadata(topology: &Topology) -> Result<BTreeMap<StorePath, Value>> {
         .map(|p| p.as_str().to_owned())
         .collect::<Vec<_>>();
     for chunk in ordered.chunks(512) {
-        result.extend(metadata(chunk, false)?);
+        for (path, record) in metadata(chunk, false)? {
+            require(
+                result.insert(path, record).is_none(),
+                "duplicate store path across machine metadata batches",
+            )?;
+        }
     }
 
     require(
@@ -709,15 +699,12 @@ fn send_transport(
     receipts: BTreeMap<GuestName, AdmissionReceipt>,
 ) -> Result<Value> {
     grant.check(lock)?;
-    let metadata = metadata(&[transport.as_str().to_owned()], true)?;
-    let mut paths = BTreeMap::new();
-    for (path, entry) in &metadata {
-        let size = entry
-            .get("narSize")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| Error::Message("Nix metadata lacks narSize".into()))?;
-        paths.insert(path.clone(), size);
-    }
+    let metadata =
+        metadata::<airlock_nix_core::path_info::NarSize>(&[transport.as_str().to_owned()], true)?;
+    let paths = metadata
+        .into_iter()
+        .map(|(path, entry)| (path, entry.nar_size))
+        .collect();
 
     let service = match action {
         "prepare" => "airlock.Ctrl.MachinePrepare",
