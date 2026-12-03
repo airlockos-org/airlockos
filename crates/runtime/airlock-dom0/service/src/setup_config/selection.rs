@@ -54,7 +54,7 @@ impl WireSelection {
             root: selection.root.parse()?,
             source: selection.source.parse()?,
             kernel: selection.kernel.clone(),
-            mode: serde_json::from_value(Value::String(selection.mode.clone()))?,
+            mode: selection.mode.parse()?,
             device: selection.device.clone(),
             blob_device: selection.blob_device.clone(),
             mountpoint: selection.mountpoint.clone(),
@@ -70,10 +70,7 @@ impl WireSelection {
             root: self.root.to_string(),
             source: self.source.to_string(),
             kernel: self.kernel,
-            mode: serde_json::to_value(self.mode)?
-                .as_str()
-                .context("invalid store mode")?
-                .into(),
+            mode: self.mode.as_str().into(),
             device: self.device,
             blob_device: self.blob_device,
             mountpoint: self.mountpoint,

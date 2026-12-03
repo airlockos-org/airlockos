@@ -18,7 +18,7 @@ use airlock_nix_core::{
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, de::value::StrDeserializer};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, str::FromStr};
 
 /// Guest backend protocol supported by this coordinator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +45,14 @@ impl StoreMode {
         match self {
             Self::SharedClosure => "shared-closure",
         }
+    }
+}
+
+impl FromStr for StoreMode {
+    type Err = serde::de::value::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::deserialize(StrDeserializer::new(value))
     }
 }
 

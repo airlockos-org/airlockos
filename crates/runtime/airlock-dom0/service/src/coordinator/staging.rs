@@ -266,7 +266,7 @@ fn encode_snapshot(
                             root_source: s.root.clone(),
                             source: s.source.clone(),
                             kernel_name: s.kernel.clone(),
-                            mode: serde_json::from_value(json!(s.mode))?,
+                            mode: s.mode.parse()?,
                             device: s.device.clone(),
                             blob_device: s.blob_device.clone(),
                             mountpoint: s.mountpoint.clone(),
