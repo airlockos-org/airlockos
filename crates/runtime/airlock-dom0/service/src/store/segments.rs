@@ -691,42 +691,21 @@ fn publish_fragment(
     Ok(serde_json::to_value(value)?)
 }
 
-/// Return locally cached file metadata, deriving it once for older admitted objects.
-/// Report whether the index was reused after verifying its stored checksum.
-pub(super) fn index(root: &Path, name: &str, value: &Value) -> Result<(Vec<IndexEntry>, bool)> {
+/// Read the file index authenticated when the package fragment was admitted.
+pub(super) fn index(root: &Path, name: &str, value: &Value) -> Result<Vec<IndexEntry>> {
     #[derive(Deserialize)]
     struct IndexChecksum {
-        // Only an absent field means the legacy record needs an index. Reject explicit null.
-        #[serde(default, deserialize_with = "checksum")]
-        index_sha256: Option<FileHash>,
+        // Digest binding the file index to the admitted package fragment.
+        index_sha256: FileHash,
     }
 
-    fn checksum<'de, D: serde::Deserializer<'de>>(
-        decoder: D,
-    ) -> std::result::Result<Option<FileHash>, D::Error> {
-        FileHash::deserialize(decoder).map(Some)
-    }
-
-    if let Some(expected) = IndexChecksum::deserialize(value)?.index_sha256 {
-        let index: Vec<IndexEntry> = read(&file_index(root, name)?)?;
-        ensure!(
-            expected.as_str() == hex(&Sha256::digest(serde_json::to_vec(&index)?)),
-            "cached file index checksum mismatch"
-        );
-        return Ok((index, true));
-    }
-    let extent = extent(root, value, false)?;
-    let index = airlock_nix_core::artifact::fragment::index(
-        File::open(extent.segment_blob)?,
-        extent.segment_offset,
-        extent.size,
-    )?;
-    let checksum: FileHash = hex(&Sha256::digest(serde_json::to_vec(&index)?)).parse()?;
-    let mut value = value.clone();
-    write(&file_index(root, name)?, &index, 0o444)?;
-    value["index_sha256"] = serde_json::to_value(checksum)?;
-    write(&object_metadata(root, name)?, &value, 0o644)?;
-    Ok((index, false))
+    let expected = IndexChecksum::deserialize(value)?.index_sha256;
+    let index: Vec<IndexEntry> = read(&file_index(root, name)?)?;
+    ensure!(
+        expected.as_str() == hex(&Sha256::digest(serde_json::to_vec(&index)?)),
+        "cached file index checksum mismatch"
+    );
+    Ok(index)
 }
 
 pub(super) fn admit_fragment(

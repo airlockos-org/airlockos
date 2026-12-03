@@ -363,10 +363,8 @@ pub(super) fn prepare_pool(
         {
             component(name)?;
             files.insert(format!("objects/blob-metadata/{name}.json"));
-            if super::segments::file_index(root, name)?.exists() {
-                files.insert(format!("objects/file-indexes/{name}.json"));
-            }
             if name != ".tar-eof" {
+                files.insert(format!("objects/file-indexes/{name}.json"));
                 files.insert(format!("objects/metadata/{name}.json"));
             }
         }

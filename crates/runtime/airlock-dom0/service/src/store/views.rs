@@ -1093,8 +1093,8 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                         continue;
                     }
                     let value: Value = read(&segments::object_metadata(root, &item.object)?)?;
-                    let (entries, index_reused) = segments::index(root, &item.object, &value)?;
-                    reused += usize::from(index_reused);
+                    let entries = segments::index(root, &item.object, &value)?;
+                    reused += 1;
                     airlock_nix_core::artifact::fragment::append_index(
                         &mut archive,
                         &entries,
