@@ -251,6 +251,74 @@ pub(super) fn execute(context: &Context) -> Result<()> {
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct BootStage {
+    // Configuration smoke report version.
+    schema: String,
+    // Outcome of the disposable configuration run.
+    status: BaselineStatus,
+    // Host activation requested during the first boot.
+    dom0_system_apply: HostApply,
+    // Machine observation taken before reboot.
+    config_status: BootStatus,
+}
+
+#[derive(serde::Deserialize)]
+struct HostApply {
+    // Activation outcome.
+    status: BaselineStatus,
+    // Selected candidate system.
+    host_system_source: String,
+    // NixOS activation operation requested by the scenario.
+    host_system_switch_action: String,
+    // Whether activation requires a reboot.
+    reboot_required: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct Reboot {
+    // Whether outstanding actions require rebooting.
+    required: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct HostGeneration {
+    // Whether the selected host generation is running.
+    active: bool,
+    // Source selected for next boot, when reported.
+    staged_source: Option<String>,
+    // Source currently running, when reported.
+    current_source: Option<String>,
+    // Pending reboot observed for the selected generation.
+    pending_reboot: Reboot,
+}
+
+#[derive(serde::Deserialize)]
+struct BootStatus {
+    // Configuration-wide pending reboot evidence.
+    pending_reboot: Reboot,
+    // Selected and running generation evidence.
+    host_generation: HostGeneration,
+}
+
+#[derive(serde::Deserialize)]
+struct BootVerification {
+    // Boot verification report version.
+    schema: String,
+    // Outcome of comparing selected and running systems.
+    status: BaselineStatus,
+    // Candidate system expected to run.
+    expected_host_system_source: String,
+    // System selected in the persistent profile.
+    host_system_profile_resolved_target: String,
+    // System running after reboot.
+    run_current_system_resolved_target: String,
+    // Pending reboot evidence after the second boot.
+    pending_reboot: Reboot,
+    // Complete configuration observation after reboot.
+    status_json: BootStatus,
+}
+
 /// Stage and boot the exact same overlay; a rebuilt base cannot erase the staged profile.
 pub(super) fn boot_flow(context: &Context) -> Result<()> {
     let attribute = setting("AIRLOCK_VM_IMAGE_ATTR", "airlock-vm-gui-config-dev-image");
@@ -286,22 +354,22 @@ pub(super) fn boot_flow(context: &Context) -> Result<()> {
         runner(context, &first)?;
         stage = support::json(&context.logs.join("vm-gui-config-vms-smoke.json"))?;
         context.save("vm-config-boot-activate-stage.json", &stage)?;
-        expected = stage["dom0_system_apply"]["host_system_source"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .context("stage omitted host system source")?
-            .into();
-        let host = &stage["config_status"]["host_generation"];
+        let evidence = <BootStage as serde::Deserialize>::deserialize(&stage)?;
+        let apply = evidence.dom0_system_apply;
+        expected = apply.host_system_source;
+        ensure!(!expected.is_empty(), "stage omitted host system source");
+        let status = evidence.config_status;
+        let host = status.host_generation;
         ensure!(
-            stage["schema"] == "airlock.config-vms-smoke.v1"
-                && stage["status"] == "passed"
-                && stage["dom0_system_apply"]["status"] == "passed"
-                && stage["dom0_system_apply"]["host_system_switch_action"] == "boot"
-                && stage["dom0_system_apply"]["reboot_required"] == true
-                && stage["config_status"]["pending_reboot"]["required"] == true
-                && host["active"] == false
-                && host["staged_source"] == expected
-                && host["pending_reboot"]["required"] == true,
+            evidence.schema == "airlock.config-vms-smoke.v1"
+                && evidence.status == BaselineStatus::Passed
+                && apply.status == BaselineStatus::Passed
+                && apply.host_system_switch_action == "boot"
+                && apply.reboot_required
+                && status.pending_reboot.required
+                && !host.active
+                && host.staged_source.as_deref() == Some(expected.as_str())
+                && host.pending_reboot.required,
             "stage did not leave the expected pending boot generation"
         );
         let mut second = common;
@@ -315,17 +383,18 @@ pub(super) fn boot_flow(context: &Context) -> Result<()> {
         runner(context, &second)?;
         verify = support::json(&context.logs.join("vm-gui-config-boot-verify.json"))?;
         context.save("vm-config-boot-activate-verify.json", &verify)?;
-        let host = &verify["status_json"]["host_generation"];
+        let evidence = <BootVerification as serde::Deserialize>::deserialize(&verify)?;
+        let host = evidence.status_json.host_generation;
         ensure!(
-            verify["schema"] == "airlock.config-boot-verify.v1"
-                && verify["status"] == "passed"
-                && verify["expected_host_system_source"] == expected
-                && verify["host_system_profile_resolved_target"] == expected
-                && verify["run_current_system_resolved_target"] == expected
-                && verify["pending_reboot"]["required"] == false
-                && host["active"] == true
-                && host["current_source"] == expected
-                && host["pending_reboot"]["required"] == false,
+            evidence.schema == "airlock.config-boot-verify.v1"
+                && evidence.status == BaselineStatus::Passed
+                && evidence.expected_host_system_source == expected
+                && evidence.host_system_profile_resolved_target == expected
+                && evidence.run_current_system_resolved_target == expected
+                && !evidence.pending_reboot.required
+                && host.active
+                && host.current_source.as_deref() == Some(expected.as_str())
+                && !host.pending_reboot.required,
             "verify did not boot the staged generation"
         );
         Ok(())
