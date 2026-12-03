@@ -3,7 +3,7 @@
 
 // Reuse the runtime identity that excludes dom0 from VM targets.
 use airlock_machine_core::{
-    model::{GuestReferences, HostReferences, VmReference as ReferenceSetting},
+    model::{GuestReferences, HostReferences, ProviderClaim, VmReference as ReferenceSetting},
     relationships::{Relationships, VmRelationships},
     services::{CaptureConnection, ClipboardConnection},
 };
@@ -1130,7 +1130,7 @@ impl MachineSnapshot {
                         .filter_map(|key| {
                             vm.features
                                 .get(*key)
-                                .map(|value| serde_json::Value::String(value.clone()))
+                                .map(|value| ProviderClaim::Named(value.clone()))
                         })
                         .collect(),
                         ..VmRelationships::default()

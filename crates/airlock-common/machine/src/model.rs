@@ -347,6 +347,22 @@ pub struct Domain {
     pub extra: BTreeMap<String, Value>,
 }
 
+impl Domain {
+    /// Observe the declared Qubes GUI service boolean.
+    fn provides_gui_service(&self) -> bool {
+        #[derive(Deserialize)]
+        struct GuiService {
+            // Boolean enablement of the Linux GUI provider service.
+            guivm: Option<bool>,
+        }
+
+        let decoded = serde_json::to_value(&self.services)
+            .and_then(serde_json::from_value::<GuiService>);
+        decoded.is_ok_and(|services| services.guivm == Some(true))
+    }
+}
+
+
 /// Read the resolved bundle source from a kernel catalog declaration.
 pub fn kernel_bundle_source(declaration: &Value) -> anyhow::Result<String> {
     use airlock_nix_core::configuration::system::SourceDescriptor;
@@ -537,9 +553,7 @@ impl Topology {
                     );
                     let gui = d
                         .features
-                        .other()
-                        .get("airlock-clipboard-authority")
-                        .and_then(Value::as_str)
+                        .clipboard_authority()
                         .context("normal clipboard has no GUI authority")?;
                     let authority = self
                         .domains
@@ -548,7 +562,7 @@ impl Topology {
                     ensure!(
                         gui != name.as_str()
                             && authority.backend.hermit().is_none()
-                            && authority.services.get("guivm") == Some(&Value::Bool(true)),
+                            && authority.provides_gui_service(),
                         "{name}: clipboard authority must be a Linux GUI VM"
                     );
                 } else {

@@ -48,6 +48,15 @@ pub struct GuestFeatures {
         skip_serializing_if = "Option::is_none"
     )]
     firewall_settings_source: Option<Feature<String>>,
+    // GUI VM authorized to use the clipboard service.
+    #[serde(rename = "airlock-clipboard-authority", default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    clipboard_authority: Option<ProviderClaim>,
+    // Clipboard service VM required by a client.
+    #[serde(rename = "airlock-clipboard-service", default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    clipboard_service: Option<ProviderClaim>,
+    // Opt-in to automatic assignment of network PCI devices.
+    #[serde(rename = "airlock-auto-network-pci", default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    auto_network_pci: Option<Feature<String>>,
     // Other feature values belong to Qubes or separate Airlock protocols.
     #[serde(flatten)]
     other: BTreeMap<String, Value>,
@@ -60,6 +69,24 @@ enum Feature<T> {
     Declared(T),
     /// Legacy or invalid shapes preserved for comparison and rejected where required.
     Other(Value),
+}
+
+/// Explicit provider spelling carried by a service or device declaration.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ProviderClaim {
+    /// Provider name before graph validation.
+    Named(
+        /// Exact string supplied in the declaration.
+        String,
+    ),
+    /// Explicit null means no provider is required.
+    Disabled,
+    /// Unsupported representation retained for topology comparison.
+    Invalid(
+        /// Original unsupported value.
+        Value,
+    ),
 }
 
 impl GuestFeatures {
@@ -113,6 +140,24 @@ impl GuestFeatures {
         }
     }
 
+    /// Read the declared clipboard GUI authority.
+    pub fn clipboard_authority(&self) -> Option<&str> {
+        match self.clipboard_authority.as_ref() {
+            Some(ProviderClaim::Named(name)) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Observe both explicit clipboard relationships, retaining malformed claims.
+    pub fn clipboard_providers(&self) -> impl Iterator<Item = &ProviderClaim> {
+        self.clipboard_authority.iter().chain(self.clipboard_service.iter())
+    }
+
+    /// Whether this domain explicitly opts into automatic network PCI assignment.
+    pub fn auto_network_pci(&self) -> bool {
+        matches!(&self.auto_network_pci, Some(Feature::Declared(value)) if value == "1")
+    }
+
     /// Borrow features interpreted by Qubes or another protocol adapter.
     pub fn other(&self) -> &BTreeMap<String, Value> {
         &self.other
@@ -125,6 +170,9 @@ impl GuestFeatures {
             "airlock-boot-foreground" => self.foreground.is_some(),
             "airlock-gui-reconnect" => self.reconnect.is_some(),
             "airlock-hermit-firewall-settings-source" => self.firewall_settings_source.is_some(),
+            "airlock-clipboard-authority" => self.clipboard_authority.is_some(),
+            "airlock-clipboard-service" => self.clipboard_service.is_some(),
+            "airlock-auto-network-pci" => self.auto_network_pci.is_some(),
             "internal" => self.internal.is_some(),
             _ => self.other.contains_key(key),
         }
@@ -137,6 +185,9 @@ impl GuestFeatures {
             && (prior.internal.is_none() || self.internal.is_some())
             && (prior.reconnect.is_none() || self.reconnect.is_some())
             && (prior.firewall_settings_source.is_none() || self.firewall_settings_source.is_some())
+            && (prior.clipboard_authority.is_none() || self.clipboard_authority.is_some())
+            && (prior.clipboard_service.is_none() || self.clipboard_service.is_some())
+            && (prior.auto_network_pci.is_none() || self.auto_network_pci.is_some())
             && prior.other.keys().all(|key| self.other.contains_key(key))
     }
 }

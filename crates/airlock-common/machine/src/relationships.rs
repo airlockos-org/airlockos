@@ -2,7 +2,7 @@
 //! This projection needs VM references and defaults, without invented artifact paths.
 
 use crate::model::{
-    Domain, GuestReferences, HostReferences, ProviderReference, Topology, VmReference,
+    Domain, GuestReferences, HostReferences, ProviderClaim, ProviderReference, Topology, VmReference,
 };
 use airlock_machine_planning::topology::{
     Declaration, Defaults, InvalidTopology, NamedGraph, Reference,
@@ -24,7 +24,7 @@ pub struct VmRelationships {
     /// Qubes device assignments whose backend VMs supply startup dependencies.
     pub devices: Value,
     /// Explicit component service providers interpreted with the same checked reference rules.
-    pub service_providers: Vec<Value>,
+    pub service_providers: Vec<ProviderClaim>,
 }
 
 impl From<&Domain> for VmRelationships {
@@ -35,10 +35,7 @@ impl From<&Domain> for VmRelationships {
             template: domain.template.clone(),
             prefs: domain.prefs.references.clone(),
             devices: domain.devices.clone(),
-            service_providers: ["airlock-clipboard-authority", "airlock-clipboard-service"]
-                .iter()
-                .filter_map(|key| domain.features.other().get(*key).cloned())
-                .collect(),
+            service_providers: domain.features.clipboard_providers().cloned().collect(),
         }
     }
 }
@@ -172,7 +169,11 @@ impl Relationships {
                 devices.extend(
                     d.service_providers
                         .iter()
-                        .map(|value| raw_reference(Some(value))),
+                        .map(|claim| match claim {
+                            ProviderClaim::Named(name) => Reference::Named(name.clone()),
+                            ProviderClaim::Disabled => Reference::Disabled,
+                            ProviderClaim::Invalid(_) => Reference::Invalid,
+                        }),
                 );
                 Declaration {
                     name: name.to_string(),
