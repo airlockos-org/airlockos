@@ -2,11 +2,8 @@
 //! Durable journals retain exact root and profile targets across interrupted pruning.
 
 use super::*;
-use airlock_deployment_core::retention::{
-    Candidate, Generation, Pin,
-    inventory::{
-        EffectiveSystem, GuestPin, JournalSource, ProtectionInventory, ReleaseSource, ReleaseState,
-    },
+use airlock_deployment_core::retention::inventory::{
+    EffectiveSystem, GuestPin, JournalSource, ProtectionInventory, ReleaseSource, ReleaseState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -844,29 +841,11 @@ impl Coordinator {
             result["build_cache"] = self.maintain_build_cache()?;
             let protected = self.protected_generations()?;
             for (name, generation) in storage {
-                let Some(info) = self.store().generation_record(&name, generation)? else {
+                let Some((candidate, pin)) = self.store().retention_candidate(&name, generation)?
+                else {
                     continue;
                 };
-                let domain = crate::store::runtime_namespace(name.as_str());
-                ensure!(
-                    info["domain"] == domain && info["generation"] == generation.get(),
-                    "retention generation record identity differs"
-                );
-                let system: StorePath = serde_json::from_value(info["system"].clone())?;
-                let retain = info["retention"]["retain"]
-                    .as_bool()
-                    .context("invalid retention pin")?;
-                let pin = Pin::classify(retain, info["retention"].get("updated_at").is_some());
-                if let Some(request) = protected.release(
-                    Candidate {
-                        generation: Generation {
-                            domain,
-                            number: generation.get(),
-                        },
-                        system: system.to_string(),
-                    },
-                    pin,
-                ) {
+                if let Some(request) = protected.release(candidate, pin) {
                     self.store().release_retention(&request)?;
                 }
             }

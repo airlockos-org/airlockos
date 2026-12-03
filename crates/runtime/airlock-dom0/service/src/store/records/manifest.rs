@@ -2,6 +2,7 @@
 
 use super::{Result, ensure};
 use crate::store::views::ViewBinding;
+use airlock_deployment_core::retention::{Candidate, Generation, Pin};
 use airlock_machine_core::model::{GenerationProvenance, VerificationReport};
 use airlock_nix_core::{
     artifact::RootDescriptor,
@@ -9,6 +10,7 @@ use airlock_nix_core::{
     identity::{ClosureHash, GenerationId},
     store_path::StorePath,
 };
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -203,6 +205,22 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 impl GenerationManifest {
+    /// Project the same observed generation and pin into advisory and locked retention decisions.
+    pub(in crate::store) fn retention_candidate(&self) -> Result<(Candidate, Pin)> {
+        let retention = self.retention.as_ref().context("invalid retention pin")?;
+        let candidate = Candidate {
+            generation: Generation {
+                domain: self.domain.clone(),
+                number: self.generation.get(),
+            },
+            system: self.system.to_string(),
+        };
+        Ok((
+            candidate,
+            Pin::classify(retention.retain, retention.updated_at.is_some()),
+        ))
+    }
+
     /// Bind typed identity fields before publishing the prepared manifest.
     pub(in crate::store) fn prepared(
         domain: &str,

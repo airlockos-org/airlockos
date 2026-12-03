@@ -509,21 +509,11 @@ pub(super) fn release_automatic(
     generation: u64,
     references: Vec<airlock_deployment_core::retention::Protection>,
 ) -> Result<Value> {
-    use airlock_deployment_core::retention::{Candidate, Generation, Pin, ProtectedGenerations};
+    use airlock_deployment_core::retention::ProtectedGenerations;
     let manifest = records::load_generation(root, domain, generation)?;
-    let saved_pin = manifest.retention.context("invalid retention pin")?;
-    let pin = Pin::classify(saved_pin.retain, saved_pin.updated_at.is_some());
+    let (candidate, pin) = manifest.retention_candidate()?;
     let protection = ProtectedGenerations::new(references).context("invalid protection set")?;
-    let request = protection.release(
-        Candidate {
-            generation: Generation {
-                domain: domain.to_owned(),
-                number: generation,
-            },
-            system: manifest.system.to_string(),
-        },
-        pin,
-    );
+    let request = protection.release(candidate, pin);
     match request {
         Some(request) => retention(root, request.domain(), request.generation(), false),
         None => Ok(json!({"status":"unchanged", "domain":domain, "generation":generation})),

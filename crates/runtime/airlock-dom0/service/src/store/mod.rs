@@ -204,11 +204,11 @@ use crate::{
     model::{Backend, GenerationId, StorePath},
     process::Runner,
 };
-use airlock_nix_core::identity::{GuestName, LockHash};
+use airlock_deployment_core::retention::{Candidate, Pin};
+use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
     ffi::OsString,
     path::{Path, PathBuf},
     time::Duration,
@@ -237,42 +237,6 @@ fn protection_arguments(
         }
     }
     args
-}
-
-/// Reject root-image descriptors with unknown fields, formats or invalid sizes.
-pub(crate) fn validate_root_descriptor(value: &Value) -> Result<()> {
-    let object = value.as_object().context("invalid root descriptor")?;
-    ensure!(
-        object.keys().map(String::as_str).collect::<BTreeSet<_>>()
-            == BTreeSet::from([
-                "schema",
-                "sha256",
-                "logical_bytes",
-                "payload_bytes",
-                "format",
-                "boot_abi"
-            ]),
-        "invalid root descriptor fields"
-    );
-    let _: LockHash = serde_json::from_value(value["sha256"].clone())?;
-    let logical = value["logical_bytes"]
-        .as_u64()
-        .context("invalid root logical size")?;
-    let payload = value["payload_bytes"]
-        .as_u64()
-        .context("invalid root payload size")?;
-    let header = b"AIRLOCK-ROOT-SPARSE-1\n".len() as u64 + 8;
-    ensure!(
-        value["schema"] == "airlock.root-artifact.v1"
-            && value["format"] == "ext4"
-            && value["boot_abi"] == "airlock.nix-closure-root.v1"
-            && logical > 0
-            && logical <= 64 * 1024u64.pow(3)
-            && payload >= header
-            && payload <= logical + 12 * logical.div_ceil(65536) + header,
-        "invalid root artifact identity or size"
-    );
-    Ok(())
 }
 
 /// Cold host publication can materialize both the host closure and retained builder views.
@@ -331,18 +295,24 @@ impl<'a> Store<'a> {
 
     /// Read optional retained metadata for deciding whether to release a generation.
     /// A missing record means storage has already reclaimed that generation.
-    pub(crate) fn generation_record(
+    pub(crate) fn retention_candidate(
         &self,
         domain: &GuestName,
         generation: GenerationId,
-    ) -> Result<Option<Value>> {
-        let path = Path::new("/var/lib/airlock/closure-store/domains")
-            .join(runtime_namespace(domain.as_str()))
-            .join("generations")
-            .join(generation.to_string())
-            .join("manifest.json");
-
-        crate::state::optional(&path)
+    ) -> Result<Option<(Candidate, Pin)>> {
+        let pool = Path::new("/var/lib/airlock/closure-store");
+        let namespace = runtime_namespace(domain.as_str());
+        let path = records::manifest_path(pool, &namespace, generation.get())?;
+        let manifest: Option<records::manifest::GenerationManifest> =
+            crate::state::optional(&path)?;
+        let Some(manifest) = manifest else {
+            return Ok(None);
+        };
+        ensure!(
+            manifest.domain == namespace && manifest.generation == generation,
+            "retention generation record identity differs"
+        );
+        Ok(Some(manifest.retention_candidate()?))
     }
 
     /// Locate the image's boot generation map when no deployment has selected one.
@@ -358,15 +328,15 @@ impl<'a> Store<'a> {
         manifest: &Path,
         pool_root: Option<&str>,
     ) -> Result<Vec<PathBuf>> {
-        let manifest: Value = crate::state::read(manifest)?;
-        let Some(artifact) = manifest["root"].get("artifact").filter(|a| !a.is_null()) else {
+        let manifest: records::manifest::GenerationManifest = crate::state::read(manifest)?;
+        let Some(artifact) = manifest.details.root.and_then(|root| root.artifact) else {
             return Ok(Vec::new());
         };
-        validate_root_descriptor(artifact)?;
+        artifact.validate()?;
 
         let directory = Path::new(pool_root.context("missing closure pool root")?)
             .join("root-artifacts")
-            .join(artifact["sha256"].as_str().context("invalid root digest")?);
+            .join(artifact.sha256);
         Ok(["root.img", "artifact.json"]
             .iter()
             .map(|name| directory.join(name))
