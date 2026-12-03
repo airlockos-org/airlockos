@@ -222,12 +222,8 @@ fn recovery_repairs_only_current_authority_even_after_old_mirror_bytes_are_retir
     let fixture = Fixture::new()?;
     let path = segments::object_metadata(fixture.root(), "object")?;
     let mut canonical: Value = read(&path)?;
-    for (key, value) in serde_json::to_value(&fixture.replacement)?
-        .as_object()
-        .unwrap()
-    {
-        canonical[key] = value.clone();
-    }
+    let history = segments::History::decode(&canonical)?.replace(&fixture.replacement, "test");
+    canonical["locations"] = json!(history);
     // Model a completed canonical rename whose convenience mirror was not yet updated.
     write(&path, &canonical, 0o600)?;
     fs::remove_file(&fixture.source.segment_blob)?;

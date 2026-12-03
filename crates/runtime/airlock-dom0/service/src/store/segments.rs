@@ -316,7 +316,7 @@ pub(super) fn extent(root: &Path, meta: &Value, verify: bool) -> Result<Extent> 
 }
 
 fn resolve_extent(root: &Path, history: &History, verify: bool) -> Result<Extent> {
-    let claimed = history.current().resolve(root)?;
+    let claimed = history.current(root)?;
     let checked = check_extent(root, &claimed, verify)?;
     let location = checked.location();
     Ok(Extent {

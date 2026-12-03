@@ -164,7 +164,7 @@ fn publish_checked(publication: Publication, mut value: Value) -> Result<()> {
 fn mirror_snapshot(root: &Path, name: &str, value: &Value) -> Result<Snapshot> {
     let object = segments::ObjectRecord::deserialize(value)?;
     object.identity.check_name(name)?;
-    let extent: segments::Extent = serde_json::from_value(object.tar_fragment)?;
+    let extent = segments::History::decode(&object.tar_fragment)?.current(root)?;
     Ok(Snapshot {
         identity: object.identity.into(),
         location: location(root, &extent)?,

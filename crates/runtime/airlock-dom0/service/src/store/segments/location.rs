@@ -132,9 +132,9 @@ impl History {
         })
     }
 
-    /// Coordinates selected for new readers.
-    pub(super) fn current(&self) -> &RecordedExtent {
-        &self.entries[self.current].extent
+    /// Resolve the selected coordinates without requiring the backing file to remain present.
+    pub(in crate::store) fn current(&self, root: &Path) -> Result<Extent> {
+        self.entries[self.current].extent.resolve(root)
     }
 
     /// Coordinates available to authenticate a retained view, including its older placement.
