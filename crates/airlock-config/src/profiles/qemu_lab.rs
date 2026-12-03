@@ -12,6 +12,13 @@ use rusix::{
 /// Declare two application VMs, the shared clipboard and normal network and management services.
 /// Fixed memory bounds keep this machine within a 32 GiB outer guest without changing role defaults.
 pub fn machine() -> Result<MachineSnapshot, AuthoringError> {
+    with_firewall_settings(None)
+}
+
+/// Exercise the physical machine's reviewed parameter document on the lab's own network topology.
+pub(crate) fn with_firewall_settings(
+    settings: Option<&str>,
+) -> Result<MachineSnapshot, AuthoringError> {
     let mut machine = Machine::default();
     let network = Vm::network("sys-net", GiB(2))?;
     network.set_memory(Memory::Fixed(MiB(512)));
@@ -30,6 +37,13 @@ pub fn machine() -> Result<MachineSnapshot, AuthoringError> {
     let native_firewall = Vm::hermit_firewall("sys-firewall", &network)?;
     native_firewall.set_autostart(true);
     native_firewall.set_feature("ipv6", "1")?;
+    if let Some(settings) = settings {
+        native_firewall.set_firewall_parameters_json(settings.as_bytes())?;
+        native_firewall.set_feature(
+            crate::model::FIREWALL_SETTINGS_SOURCE,
+            crate::model::FIREWALL_SETTINGS_FILE,
+        )?;
+    }
     machine.add(&native_firewall)?;
     for name in ["usr-firewall-a", "usr-firewall-b"] {
         let client = Vm::command(name, &native_firewall, GiB(1))?;

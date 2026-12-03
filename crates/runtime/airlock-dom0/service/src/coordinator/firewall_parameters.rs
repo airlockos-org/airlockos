@@ -140,9 +140,9 @@ impl Coordinator {
     }
 }
 
-/// Only full physical releases with the compiler's explicit source declaration can be reused.
+/// Only full releases with the compiler's explicit parameter-source declaration can be reused.
 fn settings_source(release: &Release, domain: &Domain) -> bool {
-    release.manifest.profile.as_str() == "usb-lab"
+    matches!(release.manifest.profile.as_str(), "usb-lab" | "qemu-lab")
         && release.manifest.guest_admission.is_none()
         && !release.manifest.extra.contains_key("hostRepair")
         && domain

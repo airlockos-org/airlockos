@@ -286,7 +286,17 @@ pub fn export_machine(
 ) -> Result<(), Box<dyn std::error::Error>> {
     export_installation(physical, &directory.join("generated/machine"))?;
     export_installation(bootstrap, &directory.join("generated/bootstrap"))?;
-    let qemu = profiles::qemu_lab::machine()?;
+    let firewall_settings = physical
+        .vms()
+        .find(|vm| {
+            vm.name.as_str() == "sys-firewall"
+                && vm
+                    .features
+                    .get(model::FIREWALL_SETTINGS_SOURCE)
+                    .is_some_and(|source| source == model::FIREWALL_SETTINGS_FILE)
+        })
+        .and_then(|vm| vm.features.get(airlock_firewall_parameters::FEATURE));
+    let qemu = profiles::qemu_lab::with_firewall_settings(firewall_settings.map(String::as_str))?;
     export_installation(&qemu, &directory.join("generated/qemu-lab"))?;
     let flake = crate::compile(flakes::machine_configuration(application_revision))
         .map_err(|diagnostic| diagnostic.render(directory))?;
