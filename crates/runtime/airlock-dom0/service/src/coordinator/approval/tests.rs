@@ -786,9 +786,7 @@ fn effect_requests() -> Result<()> {
     let gui_review = Fixture::new()?;
     let mut gui_baseline = lifecycle_topology(&gui_review)?;
     let home = gui_baseline.domains.get_mut(&"usr-home".parse()?).unwrap();
-    let mut prefs = serde_json::to_value(&home.prefs)?;
-    prefs["guivm"] = json!("sys-gui");
-    home.prefs = serde_json::from_value(prefs)?;
+    home.prefs.references.guivm = VmReference::Named("sys-gui".parse()?).into();
     set_feature(home, "airlock-gui-reconnect", json!("1"))?;
     let mut gui_candidate = gui_baseline.clone();
     set_feature(

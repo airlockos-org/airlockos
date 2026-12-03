@@ -583,6 +583,7 @@ impl Coordinator {
             .inputs
             .topology()
             .prefs
+            .other()
             .get("default_kernel")
             .and_then(Value::as_str)
         {

@@ -110,13 +110,11 @@ pub fn plan(
         );
     }
 
-    for v in new.prefs.values() {
-        if let Some(s) = v.as_str() {
-            ensure!(
-                !removed.iter().any(|n| n.as_str() == s),
-                "topology still references a removed VM"
-            );
-        }
+    for reference in new.prefs.string_claims() {
+        ensure!(
+            !removed.iter().any(|name| name.as_str() == reference),
+            "topology still references a removed VM"
+        );
     }
 
     if let Some(rules) = new.qrexec_policy.get("rules").and_then(Value::as_array) {
@@ -154,16 +152,15 @@ pub fn plan(
         }
     }
 
-    for (a, b) in [
-        (&old.prefs, &new.prefs),
-        (&old.kernels, &new.kernels),
-        (&old.templates, &new.templates),
-    ] {
-        ensure!(
-            a.keys().all(|k| b.contains_key(k)),
-            "removing topology defaults requires migration"
-        );
-    }
+    ensure!(
+        new.prefs.retains(&old.prefs)
+            && old.kernels.keys().all(|key| new.kernels.contains_key(key))
+            && old
+                .templates
+                .keys()
+                .all(|key| new.templates.contains_key(key)),
+        "removing topology defaults requires migration"
+    );
 
     // Serializing the complete values makes equality part of the verified decision,
     // rather than supplying unchecked changed/eligible flags. serde_json's default
@@ -291,8 +288,8 @@ pub fn references_domain(topology: &Topology, name: &GuestName) -> Result<bool> 
             .any(|refs| refs.contains(name))
         || topology
             .prefs
-            .values()
-            .any(|v| v.as_str() == Some(name.as_str()))
+            .string_claims()
+            .any(|reference| reference == name.as_str())
         || topology
             .qrexec_policy
             .get("rules")

@@ -671,15 +671,16 @@ fn host_preserves_required_upstream_identities() {
 /// Use runtime semantics for inherited, disabled and external provider references.
 #[test]
 fn common_dependencies_cover_defaults_devices_and_resets() {
+    use airlock_machine_core::model::{GuestReferences, HostReferences};
     use airlock_machine_core::relationships::{Relationships, VmRelationships};
     use serde_json::json;
     let mut graph = Relationships {
-        prefs: [
-            ("default_netvm".into(), json!("sys-net")),
-            ("default_guivm".into(), json!("sys-gui")),
-            ("default_audiovm".into(), json!("sys-audio")),
-        ]
-        .into(),
+        prefs: HostReferences {
+            default_netvm: ReferenceSetting::Named("sys-net".parse().unwrap()).into(),
+            default_guivm: ReferenceSetting::Named("sys-gui".parse().unwrap()).into(),
+            default_audiovm: ReferenceSetting::Named("sys-audio".parse().unwrap()).into(),
+            ..HostReferences::default()
+        },
         ..Relationships::default()
     };
     let app = "usr-home".parse().unwrap();
@@ -688,11 +689,11 @@ fn common_dependencies_cover_defaults_devices_and_resets() {
         VmRelationships {
             netvm: ReferenceSetting::Inherit,
             template: ReferenceSetting::Named("tpl-base".parse().unwrap()),
-            prefs: [
-                ("audiovm".into(), json!(null)),
-                ("dispvm".into(), json!("disp-web")),
-            ]
-            .into(),
+            prefs: GuestReferences {
+                audiovm: ReferenceSetting::Disabled.into(),
+                dispvm: ReferenceSetting::Named("disp-web".parse().unwrap()).into(),
+                ..GuestReferences::default()
+            },
             devices: json!({"usb": [{"backend": "sys-usb"}]}),
             service_providers: Vec::new(),
         },

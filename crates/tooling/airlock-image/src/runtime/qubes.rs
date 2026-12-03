@@ -214,8 +214,8 @@ fn assemble_objects(
         } else {
             providers.insert("netvm".into(), json!(vm.netvm));
         }
-        if let Some(guivm) = &vm.guivm {
-            providers.insert("guivm".into(), guivm.clone());
+        if !vm.guivm.is_inherited() {
+            providers.insert("guivm".into(), serde_json::to_value(&vm.guivm)?);
         }
         session.vm_properties(&vm.name, &providers)?;
     }

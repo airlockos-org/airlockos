@@ -1,6 +1,7 @@
 //! Validate every topology reference before configuration apply, including external NetVM capability.
 
 use crate::process::Runner;
+use airlock_machine_core::model::{GuestReferences, HostReferences};
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::references::{
@@ -33,19 +34,13 @@ struct Domain {
     /// Upstream network VM, if configured.
     netvm: Option<String>,
     /// Settings with optional guest references.
-    prefs: Option<DomainPreferences>,
+    prefs: Option<GuestReferences>,
     /// Template declared on the domain itself before backend-local template support.
     template: Option<String>,
     /// Guest backend and its optional template dependency.
     backend: Option<Backend>,
     /// Configured device classes with possible backends.
     devices: Option<Devices>,
-}
-
-#[derive(Deserialize)]
-struct DomainPreferences {
-    /// GUI provider selected for this domain.
-    guivm: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -82,14 +77,9 @@ struct PciAssignment {
 struct GlobalPreferences {
     /// VM from which dom0 reads the clock.
     clockvm: Option<String>,
-    /// Default disposable VM used by services.
-    default_dispvm: Option<String>,
-    /// Default GUI provider.
-    default_guivm: Option<String>,
-    /// Default network provider.
-    default_netvm: Option<String>,
-    /// Default template for new guests.
-    default_template: Option<String>,
+    /// Provider default declarations shared with runtime planning.
+    #[serde(flatten)]
+    providers: HostReferences,
     /// Disposable VM used by management operations.
     management_dispvm: Option<String>,
     /// VM used for the host's update path.
@@ -126,7 +116,7 @@ fn reference(
 }
 
 /// Collect concrete reference targets while retaining disabled and policy sentinel semantics.
-fn collect(topology: &Topology) -> Vec<DomainReference> {
+fn collect(topology: &Topology) -> Result<Vec<DomainReference>> {
     use ReferenceKind::*;
 
     let mut references = Vec::new();
@@ -141,7 +131,7 @@ fn collect(topology: &Topology) -> Vec<DomainReference> {
         let owner = Some(name.as_str());
         record(Netvm, owner, "netvm", domain.netvm.as_deref());
         if let Some(prefs) = &domain.prefs {
-            record(Guivm, owner, "prefs.guivm", prefs.guivm.as_deref());
+            record(Guivm, owner, "prefs.guivm", prefs.guivm.string_claim()?);
         }
         let backend = domain.backend.as_ref();
         if backend
@@ -172,15 +162,27 @@ fn collect(topology: &Topology) -> Vec<DomainReference> {
     }
     if let Some(prefs) = &topology.prefs {
         for (field, value) in [
-            ("clockvm", &prefs.clockvm),
-            ("default_dispvm", &prefs.default_dispvm),
-            ("default_guivm", &prefs.default_guivm),
-            ("default_netvm", &prefs.default_netvm),
-            ("default_template", &prefs.default_template),
-            ("management_dispvm", &prefs.management_dispvm),
-            ("updatevm", &prefs.updatevm),
+            ("clockvm", prefs.clockvm.as_deref()),
+            (
+                "default_dispvm",
+                prefs.providers.default_dispvm.string_claim()?,
+            ),
+            (
+                "default_guivm",
+                prefs.providers.default_guivm.string_claim()?,
+            ),
+            (
+                "default_netvm",
+                prefs.providers.default_netvm.string_claim()?,
+            ),
+            (
+                "default_template",
+                prefs.providers.default_template.string_claim()?,
+            ),
+            ("management_dispvm", prefs.management_dispvm.as_deref()),
+            ("updatevm", prefs.updatevm.as_deref()),
         ] {
-            record(GlobalPref, None, field, value.as_deref());
+            record(GlobalPref, None, field, value);
         }
     }
     if let Some(rules) = topology
@@ -203,7 +205,7 @@ fn collect(topology: &Topology) -> Vec<DomainReference> {
             );
         }
     }
-    references
+    Ok(references)
 }
 
 /// Save a compatibility observation report.
@@ -254,7 +256,7 @@ pub(super) fn validate(topology_path: &Path, output: &Path) -> Result<()> {
     use ReferenceKind::{GlobalPref, Netvm, NetworkCapability, StockNetworkChain};
 
     let topology: Topology = crate::state::configuration(topology_path)?;
-    let references = collect(&topology);
+    let references = collect(&topology)?;
     if references.is_empty() {
         return report(
             output,

@@ -32,7 +32,7 @@ fn relationships(names: &[&str]) -> Relationships {
             .iter()
             .map(|name| (name.parse().unwrap(), VmRelationships::default()))
             .collect(),
-        prefs: BTreeMap::new(),
+        prefs: Default::default(),
     }
 }
 
@@ -90,15 +90,15 @@ fn prepared_descriptor_children_decode_across_runtime_records() {
 #[test]
 fn inherited_disabled_external_and_gui_relationships_keep_their_meaning() {
     let mut graph = relationships(&["usr-home", "sys-net", "sys-gui"]);
-    graph.prefs.insert("default_netvm".into(), json!("sys-net"));
-    graph.prefs.insert("default_guivm".into(), json!("sys-gui"));
+    graph.prefs.default_netvm = VmReference::Named("sys-net".parse().unwrap()).into();
+    graph.prefs.default_guivm = VmReference::Named("sys-gui".parse().unwrap()).into();
     for provider in ["sys-net", "sys-gui"] {
         let provider = graph.domains.get_mut(&provider.parse().unwrap()).unwrap();
         provider.netvm = VmReference::Disabled;
-        provider.prefs.insert("guivm".into(), json!(null));
+        provider.prefs.guivm = VmReference::Disabled.into();
     }
     let home = graph.domains.get_mut(&"usr-home".parse().unwrap()).unwrap();
-    home.prefs.insert("audiovm".into(), json!("sys-audio"));
+    home.prefs.audiovm = VmReference::Named("sys-audio".parse().unwrap()).into();
     home.devices = json!({"block": [{"backend": "sys-usb"}, {"backend": "dom0"}]});
     let home = "usr-home".parse().unwrap();
     assert_eq!(
@@ -114,7 +114,7 @@ fn inherited_disabled_external_and_gui_relationships_keep_their_meaning() {
 
     let domain = graph.domains.get_mut(&home).unwrap();
     domain.netvm = VmReference::Disabled;
-    domain.prefs.insert("guivm".into(), json!(null));
+    domain.prefs.guivm = VmReference::Disabled.into();
     assert_eq!(
         graph.dependencies(false).unwrap()[&home],
         names(&["sys-audio", "sys-usb"])
@@ -154,14 +154,14 @@ fn cycles_and_invalid_references_fail_but_self_and_dom0_references_are_ignored()
         .get_mut(&"usr-home".parse().unwrap())
         .unwrap()
         .prefs
-        .insert("guivm".into(), json!(42));
+        .guivm = serde_json::from_value(json!(42)).unwrap();
     assert!(graph.dependencies(false).is_err());
     graph
         .domains
         .get_mut(&"usr-home".parse().unwrap())
         .unwrap()
         .prefs
-        .insert("guivm".into(), json!("dom0"));
+        .guivm = VmReference::Named("dom0".parse().unwrap()).into();
     assert!(graph.dependencies(false).is_ok());
     graph
         .domains
@@ -325,7 +325,7 @@ fn declaration_order_does_not_change_the_serialized_plan() {
 #[test]
 fn wire_shapes_retain_optional_reset_and_invalid_reference_semantics() {
     let mut graph = relationships(&["usr-home", "sys-net"]);
-    graph.prefs.insert("default_netvm".into(), json!(42));
+    graph.prefs.default_netvm = serde_json::from_value(json!(42)).unwrap();
     graph
         .domains
         .get_mut(&"sys-net".parse().unwrap())
@@ -334,9 +334,7 @@ fn wire_shapes_retain_optional_reset_and_invalid_reference_semantics() {
     let home = "usr-home".parse().unwrap();
     assert!(graph.dependencies(false).is_err());
     graph.domains.get_mut(&home).unwrap().netvm = VmReference::Named("sys-net".parse().unwrap());
-    graph
-        .prefs
-        .insert("default_dispvm".into(), json!("disp-external"));
+    graph.prefs.default_dispvm = VmReference::Named("disp-external".parse().unwrap()).into();
     let refs = &graph.dependencies(false).unwrap()[&home];
     assert_eq!(refs, &names(&["sys-net", "disp-external"]));
     assert_eq!(
@@ -345,15 +343,10 @@ fn wire_shapes_retain_optional_reset_and_invalid_reference_semantics() {
     );
 
     let d = graph.domains.get_mut(&home).unwrap();
-    d.prefs.insert("guivm".into(), json!([]));
+    d.prefs.guivm = serde_json::from_value(json!([])).unwrap();
     assert!(graph.dependencies(false).is_err());
     assert!(graph.dependencies(true).is_ok());
-    graph
-        .domains
-        .get_mut(&home)
-        .unwrap()
-        .prefs
-        .insert("guivm".into(), json!(null));
+    graph.domains.get_mut(&home).unwrap().prefs.guivm = VmReference::Disabled.into();
     graph.domains.get_mut(&home).unwrap().devices = json!({"block": {"backend": "sys-net"}});
     assert!(graph.dependencies(false).is_err());
     // Non-object device containers and assignment rows without a backend remain optional.
@@ -443,7 +436,7 @@ fn only_kernel_and_host_preference_changes_seed_all_candidate_vms() {
     assert!(plan.start.is_empty());
 
     let mut new = old.clone();
-    new.prefs.insert("update".into(), json!(true));
+    new.prefs = serde_json::from_value(json!({"update":true})).unwrap();
     let plan = planning::plan(&old, &new, &names(&["first"]), &[], false).unwrap();
     assert_eq!(
         plan.changed.into_iter().collect::<BTreeSet<_>>(),
@@ -523,7 +516,7 @@ fn gui_preservation_respects_opt_in_changes_defaults_and_transitive_hard_depende
 
     // A host-default change seeds all VMs even when their local declarations are equal.
     let mut new = old.clone();
-    new.prefs.insert("unrelated-default".into(), json!(true));
+    new.prefs = serde_json::from_value(json!({"unrelated-default":true})).unwrap();
     assert!(
         planning::plan(&old, &new, &running, &[], false)
             .unwrap()

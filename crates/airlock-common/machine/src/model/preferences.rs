@@ -1,6 +1,6 @@
 //! Preserve Qubes property overrides while decoding the flags Airlock uses for boot.
 
-use super::journal::present;
+use super::{VmReference, journal::present};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,6 +23,9 @@ pub struct GuestPreferences {
         skip_serializing_if = "Option::is_none"
     )]
     pub provides_network: Option<BootFlag>,
+    /// Qubes provider overrides consumed by authoring and dependency planning.
+    #[serde(flatten)]
+    pub references: GuestReferences,
     /// Other Qubes properties forwarded to their owning adapters without losing values.
     #[serde(flatten)]
     other: BTreeMap<String, Value>,
@@ -105,6 +108,154 @@ impl GuestPreferences {
     pub(crate) fn retains(&self, prior: &Self) -> bool {
         (prior.autostart.is_none() || self.autostart.is_some())
             && (prior.provides_network.is_none() || self.provides_network.is_some())
+            && self.references.retains(&prior.references)
             && prior.other.keys().all(|key| self.other.contains_key(key))
+    }
+}
+
+/// A dependency-bearing Qubes property. Malformed values remain visible until
+/// the relationship interpreter knows whether the setting is effective.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct ProviderReference(
+    // Omission can inherit. A declared null explicitly clears the provider.
+    #[serde(deserialize_with = "present")] Option<DeclaredProvider>,
+);
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+enum DeclaredProvider {
+    /// Provider in the existing Qubes reference syntax.
+    Reference(VmReference),
+    /// Exact unsupported value, preserved for equality and rejected when used.
+    Invalid(Value),
+}
+
+impl From<VmReference> for ProviderReference {
+    fn from(value: VmReference) -> Self {
+        Self((!value.is_inherited()).then_some(DeclaredProvider::Reference(value)))
+    }
+}
+
+impl ProviderReference {
+    /// Distinguish an omitted override from an explicit value or reset.
+    pub fn is_inherited(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// Return the validated wire form without resolving host defaults.
+    pub fn reference(&self) -> Result<&VmReference> {
+        match &self.0 {
+            None => Ok(&VmReference::Inherit),
+            Some(DeclaredProvider::Reference(value)) => Ok(value),
+            Some(DeclaredProvider::Invalid(_)) => anyhow::bail!("invalid VM provider reference"),
+        }
+    }
+
+    /// Return a string claim for legacy reference inventories. Callers decide
+    /// whether to accept special tokens and must check a claimed target.
+    pub fn string_claim(&self) -> Result<Option<&str>> {
+        match &self.0 {
+            Some(DeclaredProvider::Invalid(Value::String(value))) => Ok(Some(value)),
+            _ => Ok(self.reference()?.as_deref()),
+        }
+    }
+}
+
+/// Local provider overrides used by runtime and machine authoring.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct GuestReferences {
+    /// VM responsible for displaying this guest's windows.
+    #[serde(default, skip_serializing_if = "ProviderReference::is_inherited")]
+    pub guivm: ProviderReference,
+    /// VM supplying audio for this guest.
+    #[serde(default, skip_serializing_if = "ProviderReference::is_inherited")]
+    pub audiovm: ProviderReference,
+    /// Disposable-VM provider override.
+    #[serde(default, skip_serializing_if = "ProviderReference::is_inherited")]
+    pub dispvm: ProviderReference,
+    /// Default disposable used by services within the guest.
+    #[serde(default, skip_serializing_if = "ProviderReference::is_inherited")]
+    pub default_dispvm: ProviderReference,
+}
+
+impl GuestReferences {
+    fn retains(&self, prior: &Self) -> bool {
+        [
+            (&self.guivm, &prior.guivm),
+            (&self.audiovm, &prior.audiovm),
+            (&self.dispvm, &prior.dispvm),
+            (&self.default_dispvm, &prior.default_dispvm),
+        ]
+        .into_iter()
+        .all(|(after, before)| before.is_inherited() || !after.is_inherited())
+    }
+}
+
+/// The host providers inherited by guests without local overrides.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct HostReferences {
+    /// Default network provider.
+    #[serde(default, skip_serializing_if = "ProviderReference::is_inherited")]
+    pub default_netvm: ProviderReference,
+    /// Default template backing template-based VMs.
+    #[serde(default, skip_serializing_if = "ProviderReference::is_inherited")]
+    pub default_template: ProviderReference,
+    /// Default graphical display provider.
+    #[serde(default, skip_serializing_if = "ProviderReference::is_inherited")]
+    pub default_guivm: ProviderReference,
+    /// Default audio provider.
+    #[serde(default, skip_serializing_if = "ProviderReference::is_inherited")]
+    pub default_audiovm: ProviderReference,
+    /// Default disposable provider inherited by either guest disposable setting.
+    #[serde(default, skip_serializing_if = "ProviderReference::is_inherited")]
+    pub default_dispvm: ProviderReference,
+}
+
+impl HostReferences {
+    fn all(&self) -> [&ProviderReference; 5] {
+        [
+            &self.default_netvm,
+            &self.default_template,
+            &self.default_guivm,
+            &self.default_audiovm,
+            &self.default_dispvm,
+        ]
+    }
+}
+
+/// Machine-wide Qubes settings with the inherited providers decoded separately.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct HostPreferences {
+    /// Default providers interpreted by the dependency planner.
+    #[serde(flatten)]
+    pub references: HostReferences,
+    /// Other Qubes defaults passed through to their owning adapters.
+    #[serde(flatten)]
+    other: BTreeMap<String, Value>,
+}
+
+impl HostPreferences {
+    /// Borrow other host properties while keeping provider fields in their shared type.
+    pub fn other(&self) -> &BTreeMap<String, Value> {
+        &self.other
+    }
+
+    pub(crate) fn retains(&self, prior: &Self) -> bool {
+        self.references
+            .all()
+            .into_iter()
+            .zip(prior.references.all())
+            .all(|(after, before)| before.is_inherited() || !after.is_inherited())
+            && prior.other.keys().all(|key| self.other.contains_key(key))
+    }
+
+    // Keep the conservative retirement check for other, schema-flexible Qubes defaults.
+    pub(crate) fn string_claims(&self) -> impl Iterator<Item = &str> {
+        self.references
+            .all()
+            .into_iter()
+            .filter_map(|value| value.string_claim().ok().flatten())
+            .chain(self.other.values().filter_map(Value::as_str))
     }
 }

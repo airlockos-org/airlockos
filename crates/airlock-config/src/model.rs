@@ -3,7 +3,7 @@
 
 // Reuse the runtime identity that excludes dom0 from VM targets.
 use airlock_machine_core::{
-    model::VmReference as ReferenceSetting,
+    model::{GuestReferences, HostReferences, VmReference as ReferenceSetting},
     relationships::{Relationships, VmRelationships},
     services::{CaptureConnection, ClipboardConnection},
 };
@@ -1109,15 +1109,6 @@ impl MachineSnapshot {
             .vms
             .iter()
             .map(|vm| {
-                let mut prefs = BTreeMap::new();
-                if !vm.guivm.is_inherited() {
-                    prefs.insert(
-                        "guivm".to_owned(),
-                        serde_json::to_value(&vm.guivm)
-                            .expect("reference settings serialize to strings or null"),
-                    );
-                }
-
                 let netvm = vm.role.uplink().map_or(ReferenceSetting::Disabled, |name| {
                     ReferenceSetting::Named(name.as_vm_name().clone())
                 });
@@ -1127,7 +1118,10 @@ impl MachineSnapshot {
                     VmRelationships {
                         netvm,
                         template: ReferenceSetting::Disabled,
-                        prefs,
+                        prefs: GuestReferences {
+                            guivm: vm.guivm.clone().into(),
+                            ..GuestReferences::default()
+                        },
                         service_providers: [
                             "airlock-clipboard-authority",
                             "airlock-clipboard-service",
@@ -1145,11 +1139,14 @@ impl MachineSnapshot {
             })
             .collect();
 
-        let mut prefs = BTreeMap::new();
-        if let Some(host) = &self.host {
-            prefs.insert("default_guivm".to_owned(), host.gui.to_string().into());
-            prefs.insert("default_netvm".to_owned(), host.network.to_string().into());
-        }
+        let prefs = self
+            .host
+            .as_ref()
+            .map_or_else(HostReferences::default, |host| HostReferences {
+                default_guivm: ReferenceSetting::Named(host.gui.as_vm_name().clone()).into(),
+                default_netvm: ReferenceSetting::Named(host.network.as_vm_name().clone()).into(),
+                ..HostReferences::default()
+            });
 
         Relationships { domains, prefs }
     }

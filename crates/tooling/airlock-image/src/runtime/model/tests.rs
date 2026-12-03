@@ -148,8 +148,12 @@ fn provider_declarations_preserve_inheritance() {
     let explicit: Topology = serde_json::from_value(topology()).unwrap();
     assert_eq!(explicit.domains["usr-home"].netvm, VmReference::Disabled);
     assert_eq!(
-        explicit.domains["usr-home"].prefs.get("guivm"),
-        Some(&Value::Null)
+        explicit.domains["usr-home"]
+            .prefs
+            .guivm
+            .reference()
+            .unwrap(),
+        &VmReference::Disabled
     );
 
     let mut raw = topology();
@@ -163,5 +167,5 @@ fn provider_declarations_preserve_inheritance() {
         .remove("guivm");
     let inherited: Topology = serde_json::from_value(raw).unwrap();
     assert!(inherited.domains["usr-home"].netvm.is_inherited());
-    assert!(!inherited.domains["usr-home"].prefs.contains_key("guivm"));
+    assert!(inherited.domains["usr-home"].prefs.guivm.is_inherited());
 }

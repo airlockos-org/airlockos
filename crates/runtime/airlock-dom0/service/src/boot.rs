@@ -584,17 +584,18 @@ impl Supervisor {
         let names =
             crate::planning::plan(topology, topology, &Default::default(), &[], false)?.start;
 
-        Ok(names
+        names
             .into_iter()
             .map(|name| {
                 let domain = &topology.domains[&name];
-                let gui = domain
-                    .prefs
-                    .other()
-                    .get("guivm")
-                    .or_else(|| topology.prefs.get("default_guivm"));
+                let gui = &domain.prefs.references.guivm;
+                let gui = if gui.is_inherited() {
+                    &topology.prefs.references.default_guivm
+                } else {
+                    gui
+                };
                 let applications = name.as_str() != "sys-gui"
-                    && gui.and_then(Value::as_str) == Some("sys-gui")
+                    && gui.reference()?.as_deref() == Some("sys-gui")
                     && !domain.features.internal();
 
                 let phase = if current.is_some_and(|value| {
@@ -608,13 +609,13 @@ impl Supervisor {
                         .copied()
                         .unwrap_or_default()
                 };
-                DesktopGuest {
+                Ok(DesktopGuest {
                     name,
                     phase,
                     applications,
-                }
+                })
             })
-            .collect())
+            .collect()
     }
 }
 

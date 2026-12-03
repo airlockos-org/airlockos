@@ -1,7 +1,9 @@
 //! Dependency semantics shared before and after Nix evaluation.
 //! This projection needs VM references and defaults, without invented artifact paths.
 
-use crate::model::{Domain, Topology, VmReference};
+use crate::model::{
+    Domain, GuestReferences, HostReferences, ProviderReference, Topology, VmReference,
+};
 use airlock_machine_planning::topology::{
     Declaration, Defaults, InvalidTopology, NamedGraph, Reference,
 };
@@ -18,7 +20,7 @@ pub struct VmRelationships {
     /// Template provider with the same Qubes reference semantics.
     pub template: VmReference,
     /// Display, audio and disposable-VM references, including explicit reset values.
-    pub prefs: BTreeMap<String, Value>,
+    pub prefs: GuestReferences,
     /// Qubes device assignments whose backend VMs supply startup dependencies.
     pub devices: Value,
     /// Explicit component service providers interpreted with the same checked reference rules.
@@ -31,7 +33,7 @@ impl From<&Domain> for VmRelationships {
         Self {
             netvm: domain.netvm.clone(),
             template: domain.template.clone(),
-            prefs: domain.prefs.other().clone(),
+            prefs: domain.prefs.references.clone(),
             devices: domain.devices.clone(),
             service_providers: ["airlock-clipboard-authority", "airlock-clipboard-service"]
                 .iter()
@@ -47,7 +49,7 @@ pub struct Relationships {
     /// VM declarations whose references are interpreted together.
     pub domains: BTreeMap<GuestName, VmRelationships>,
     /// Host defaults inherited only when the VM omits the corresponding setting.
-    pub prefs: BTreeMap<String, Value>,
+    pub prefs: HostReferences,
 }
 
 impl From<&Topology> for Relationships {
@@ -59,7 +61,7 @@ impl From<&Topology> for Relationships {
                 .iter()
                 .map(|(name, domain)| (name.clone(), VmRelationships::from(domain)))
                 .collect(),
-            prefs: topology.prefs.clone(),
+            prefs: topology.prefs.references.clone(),
         }
     }
 }
@@ -126,15 +128,21 @@ fn typed_reference(value: &VmReference) -> Reference {
     }
 }
 
+fn preference_reference(value: &ProviderReference) -> Reference {
+    value
+        .reference()
+        .map_or(Reference::Invalid, typed_reference)
+}
+
 impl Relationships {
     /// Decode the five host defaults; both disposable settings share default_dispvm.
     pub(crate) fn defaults(&self) -> Defaults {
         Defaults {
-            netvm: raw_reference(self.prefs.get("default_netvm")),
-            template: raw_reference(self.prefs.get("default_template")),
-            guivm: raw_reference(self.prefs.get("default_guivm")),
-            audiovm: raw_reference(self.prefs.get("default_audiovm")),
-            dispvm: raw_reference(self.prefs.get("default_dispvm")),
+            netvm: preference_reference(&self.prefs.default_netvm),
+            template: preference_reference(&self.prefs.default_template),
+            guivm: preference_reference(&self.prefs.default_guivm),
+            audiovm: preference_reference(&self.prefs.default_audiovm),
+            dispvm: preference_reference(&self.prefs.default_dispvm),
         }
     }
 
@@ -170,10 +178,10 @@ impl Relationships {
                     name: name.to_string(),
                     netvm: typed_reference(&d.netvm),
                     template: typed_reference(&d.template),
-                    guivm: raw_reference(d.prefs.get("guivm")),
-                    audiovm: raw_reference(d.prefs.get("audiovm")),
-                    dispvm: raw_reference(d.prefs.get("dispvm")),
-                    default_dispvm: raw_reference(d.prefs.get("default_dispvm")),
+                    guivm: preference_reference(&d.prefs.guivm),
+                    audiovm: preference_reference(&d.prefs.audiovm),
+                    dispvm: preference_reference(&d.prefs.dispvm),
+                    default_dispvm: preference_reference(&d.prefs.default_dispvm),
                     devices,
                     omit_display: omit_display.contains(name),
                 }

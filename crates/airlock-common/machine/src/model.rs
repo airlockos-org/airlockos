@@ -356,7 +356,7 @@ pub struct Topology {
     pub domains: BTreeMap<GuestName, Domain>,
     /// Host-wide Qubes preferences declared by this topology.
     #[serde(default)]
-    pub prefs: BTreeMap<String, Value>,
+    pub prefs: HostPreferences,
     /// Kernel definitions available to configured guests.
     #[serde(default)]
     pub kernels: BTreeMap<String, Value>,
@@ -468,8 +468,14 @@ impl Topology {
                     props.get("virt_mode") == Some(&Value::from("pvh"))
                         && props.get("kernel") == Some(&Value::from(""))
                         && props.get("vcpus") == Some(&Value::from(1))
-                        && props.get("guivm") == Some(&Value::Null)
-                        && props.get("audiovm") == Some(&Value::Null),
+                        && matches!(
+                            d.prefs.references.guivm.reference(),
+                            Ok(VmReference::Disabled)
+                        )
+                        && matches!(
+                            d.prefs.references.audiovm.reference(),
+                            Ok(VmReference::Disabled)
+                        ),
                     "{name}: incompatible Hermit properties"
                 );
                 let memory = props.get("memory").and_then(Value::as_u64).unwrap_or(0);

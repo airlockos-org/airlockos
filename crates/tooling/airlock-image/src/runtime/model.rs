@@ -1,7 +1,7 @@
 //! Qubes gives each VM a label, a kernel bundle and storage volumes. Validate
 //! those declarations before its offline API writes the initial machine state.
 
-use airlock_machine_core::model::VmReference;
+use airlock_machine_core::model::{ProviderReference, VmReference};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -37,7 +37,7 @@ pub(crate) struct Domain {
     pub(super) netvm: VmReference,
     // Upstream VM preferences, with kernel and providers handled separately.
     #[serde(default)]
-    pub(super) prefs: BTreeMap<String, Value>,
+    pub(super) prefs: ImagePreferences,
     // Airlock and upstream flags converted to Qubes string feature values.
     #[serde(default)]
     pub(super) features: BTreeMap<String, Value>,
@@ -46,6 +46,16 @@ pub(crate) struct Domain {
     pub(super) services: BTreeMap<String, Value>,
     // Immutable software and initial state selected for this VM.
     pub(super) backend: Backend,
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct ImagePreferences {
+    // GUI override applied after the provider VMs have been created.
+    #[serde(default)]
+    pub(super) guivm: ProviderReference,
+    // Upstream properties applied directly or interpreted by the kernel adapter.
+    #[serde(flatten)]
+    pub(super) other: BTreeMap<String, Value>,
 }
 
 use airlock_machine_core::model::Backend;
@@ -94,7 +104,7 @@ pub(crate) fn custom_color(domain: &Domain) -> Result<Option<String>> {
 }
 
 pub(crate) fn kernelopts(domain: &Domain) -> Result<String> {
-    let initial = match domain.prefs.get("kernelopts") {
+    let initial = match domain.prefs.other.get("kernelopts") {
         None | Some(Value::Null) => "console=hvc0 init=/sbin/init",
         Some(Value::String(text)) if text.is_empty() => "console=hvc0 init=/sbin/init",
         Some(Value::String(text)) => text,
@@ -146,7 +156,7 @@ pub(crate) fn validate(topology: &Topology) -> Result<()> {
     let mut labels = BTreeMap::new();
     for (name, domain) in &topology.domains {
         let _: GuestName = name.parse()?;
-        for key in domain.prefs.keys() {
+        for key in domain.prefs.other.keys() {
             ensure!(
                 !matches!(
                     key.as_str(),
@@ -196,10 +206,9 @@ pub(crate) fn validate(topology: &Topology) -> Result<()> {
                 "missing network provider {netvm}"
             );
         }
-        if let Some(gui) = domain.prefs.get("guivm").filter(|v| !v.is_null()) {
+        if let Some(gui) = domain.prefs.guivm.reference()?.as_deref() {
             ensure!(
-                gui.as_str()
-                    .is_some_and(|s| s == "dom0" || topology.domains.contains_key(s)),
+                gui == "dom0" || topology.domains.contains_key(gui),
                 "missing GUI provider for {name}"
             );
         }

@@ -48,8 +48,8 @@ pub(super) struct VmPlan {
     pub(super) volumes: Vec<ImmutableVolumeDeclaration>,
     // Runtime provider declaration; omission inherits Qubes defaults after temporary isolation.
     pub(super) netvm: VmReference,
-    // Explicit GUI override after providers exist; None retains the upstream default.
-    pub(super) guivm: Option<Value>,
+    // GUI override applied after providers exist. Omission retains the upstream default.
+    pub(super) guivm: VmReference,
     // Prepared source used when verifying the reloaded Qubes snapshot.
     pub(super) source: String,
 }
@@ -110,10 +110,9 @@ pub(super) fn plan(name: &str, domain: &Domain, pool: &Path) -> Result<VmPlan> {
             color: custom_color(domain)?,
             prefs: domain
                 .prefs
+                .other
                 .iter()
-                .filter(|(key, _)| {
-                    !matches!(key.as_str(), "netvm" | "guivm" | "kernelopts" | "kernel")
-                })
+                .filter(|(key, _)| !matches!(key.as_str(), "netvm" | "kernelopts" | "kernel"))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
             kernel: String::new(),
@@ -123,7 +122,7 @@ pub(super) fn plan(name: &str, domain: &Domain, pool: &Path) -> Result<VmPlan> {
             private_size: None,
             volumes: Vec::new(),
             netvm: domain.netvm.clone(),
-            guivm: domain.prefs.get("guivm").cloned(),
+            guivm: domain.prefs.guivm.reference()?.clone(),
             source: system.to_string(),
         });
     }
@@ -236,8 +235,9 @@ pub(super) fn plan(name: &str, domain: &Domain, pool: &Path) -> Result<VmPlan> {
 
     let prefs = domain
         .prefs
+        .other
         .iter()
-        .filter(|(key, _)| !matches!(key.as_str(), "netvm" | "guivm" | "kernelopts" | "kernel"))
+        .filter(|(key, _)| !matches!(key.as_str(), "netvm" | "kernelopts" | "kernel"))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
@@ -259,7 +259,7 @@ pub(super) fn plan(name: &str, domain: &Domain, pool: &Path) -> Result<VmPlan> {
             .filter(|size| *size > 0),
         volumes,
         netvm: domain.netvm.clone(),
-        guivm: domain.prefs.get("guivm").cloned(),
+        guivm: domain.prefs.guivm.reference()?.clone(),
         source: backend.store.source.to_string(),
     })
 }
