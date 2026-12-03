@@ -106,6 +106,9 @@ pub(in crate::store) struct StoreView {
     /// Historical name for the canonical metadata image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::store) canonical_image: Option<PathBuf>,
+    /// Canonical list of retained object names used to build the prepared inventory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) canonical_object_refs: Option<PathBuf>,
     /// Generation-local address map for the external data volume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::store) blob_map: Option<PathBuf>,

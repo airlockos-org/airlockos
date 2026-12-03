@@ -284,16 +284,6 @@ pub(super) fn select(root: &Path, domain: &str, selected: u64) -> Result<()> {
     failpoint("switch-after-current-replace")
 }
 
-pub(super) fn root_image(root: &Path, manifest: &Value) -> Result<Option<PathBuf>> {
-    #[derive(Deserialize)]
-    struct RootRecord {
-        /// Separate root disk recorded by this generation, if any.
-        root: Option<GenerationRoot>,
-    }
-
-    verified_root_image(root, RootRecord::deserialize(manifest)?.root.as_ref())
-}
-
 /// Authenticate the retained disk represented by this generation's root selection.
 pub(super) fn verified_root_image(
     root: &Path,

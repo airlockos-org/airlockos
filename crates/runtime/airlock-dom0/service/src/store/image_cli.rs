@@ -242,7 +242,8 @@ fn execute(command: Request) -> Result<Value> {
             cache,
         } => super::image_cache::with(cache.as_deref(), || {
             with_image_build(|| {
-                prepared::prepare_pool(&root, &descriptors, &read(&specs)?, &runtime_root)
+                let specs: Vec<prepared::PreparedSpec> = read(&specs)?;
+                prepared::prepare_pool(&root, &descriptors, &specs, &runtime_root)
             })
         }),
         Operation::VerifyOutputs { root, descriptors } => {

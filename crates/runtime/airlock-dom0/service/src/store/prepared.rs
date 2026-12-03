@@ -5,7 +5,9 @@ use super::{
     builder,
     fs::*,
     generations::{self, Admission},
-    host, progress, records, runtime_namespace, segments,
+    host, progress, records,
+    records::manifest::GenerationManifest,
+    runtime_namespace, segments,
 };
 use airlock_machine_core::boot::PreparedIdentity;
 use airlock_nix_core::{identity::ClosureHash, store_path::StorePath};
@@ -161,10 +163,46 @@ fn fingerprint(root: &Path, relative: &str) -> Result<Fingerprint> {
     })
 }
 
+/// Evaluated guest or builder input produced by the image's Nix configuration.
+#[derive(Deserialize)]
+pub(super) struct PreparedSpec {
+    /// Directory name assigned to this prepared descriptor.
+    name: String,
+    /// Pool namespace of the guest or builder generation.
+    domain: String,
+    /// Immutable software root included in the source closure.
+    system: StorePath,
+    /// Source boot disk, or an empty string for builder generations.
+    root_source: String,
+    /// Kernel installed for this generation, empty for builder generations.
+    kernel_name: String,
+    /// Directory providing closure files and optional builder registration.
+    closure_source: PathBuf,
+    /// Physical source store used by callers outside the ordinary Nix build.
+    physical_store_root: Option<PathBuf>,
+    /// Whether to seed the persisted builder as well as its immutable closure view.
+    builder: Option<bool>,
+}
+
+/// Members of the canonical map required by an immutable prepared generation.
+#[derive(Deserialize)]
+struct PreparedMembers {
+    /// Segment files named by the map.
+    segments: Vec<PreparedSegment>,
+    /// Object names with retained metadata and optional builder indexes.
+    objects: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct PreparedSegment {
+    /// Pool-local identity used to name the segment and its metadata file.
+    id: String,
+}
+
 pub(super) fn prepare_pool(
     root: &Path,
     descriptors: &Path,
-    specs: &Value,
+    specs: &[PreparedSpec],
     runtime: &Path,
 ) -> Result<Value> {
     ensure!(
@@ -177,15 +215,12 @@ pub(super) fn prepare_pool(
     ensure_pool(root)?;
 
     let mut prepared = Vec::new();
-    for spec in specs
-        .as_array()
-        .context("prepared specs must be an array")?
-    {
-        let name = text(spec, "name")?;
-        component(&name)?;
-        let target = descriptors.join(&name);
+    for spec in specs {
+        let name = component(&spec.name)?;
+        let domain = component(&spec.domain)?;
+        let target = descriptors.join(name);
         mkdir(&target)?;
-        let source = PathBuf::from(text(spec, "closure_source")?);
+        let source = &spec.closure_source;
         for name in ["store-paths", "manifest.json"] {
             fs::copy(source.join(name), target.join(name))?;
         }
@@ -196,21 +231,20 @@ pub(super) fn prepare_pool(
         }
 
         eprintln!("Preparing guest configuration: {name}");
-        let domain = text(spec, "domain")?;
-        let system = text(spec, "system")?;
-        let root_source = text(spec, "root_source")?;
-        let kernel = text(spec, "kernel_name")?;
-        let physical = PathBuf::from(spec["physical_store_root"].as_str().unwrap_or("/nix/store"));
+        let physical = spec
+            .physical_store_root
+            .as_deref()
+            .unwrap_or(Path::new("/nix/store"));
 
         let result = generations::admit(&Admission {
             pool: root,
-            domain: &domain,
-            system: &system,
+            domain,
+            system: spec.system.as_str(),
             source: &target,
             source_identity: &target.to_string_lossy(),
-            root_source: &root_source,
-            kernel: &kernel,
-            physical: &physical,
+            root_source: &spec.root_source,
+            kernel: &spec.kernel_name,
+            physical,
             segment_target: SEGMENT_TARGET,
             verification: "tree",
             approved_by: "image-build",
@@ -223,7 +257,7 @@ pub(super) fn prepare_pool(
             mountpoint: "/nix/store",
         })?;
 
-        if spec["builder"] == true {
+        if spec.builder == Some(true) {
             builder::prepare(
                 root,
                 &result.manifest,
@@ -239,8 +273,8 @@ pub(super) fn prepare_pool(
     let mut fingerprints = BTreeMap::new();
     for (target, result) in prepared {
         let path = result.manifest;
-        let manifest: Value = read(&path)?;
-        let store = &manifest["store"];
+        let manifest: GenerationManifest = read(&path)?;
+        let store = &manifest.store;
         let relative = path
             .strip_prefix(root)?
             .to_str()
@@ -248,40 +282,58 @@ pub(super) fn prepare_pool(
             .to_owned();
         let mut files = BTreeSet::from([
             relative,
-            format!("transactions/{}.json", text(&manifest, "transaction")?),
+            format!("transactions/{}.json", component(&manifest.transaction)?),
         ]);
-        if let Some(digest) = manifest["root"]["artifact"]["sha256"].as_str() {
+        if let Some(artifact) = manifest
+            .details
+            .root
+            .as_ref()
+            .and_then(|root| root.artifact.as_ref())
+        {
+            let digest = &artifact.sha256;
             files.insert(format!("root-artifacts/{digest}/artifact.json"));
         }
-        for key in [
-            "canonical_metadata_image",
-            "canonical_blob_map",
-            "canonical_object_refs",
+        for path in [
+            store
+                .binding
+                .canonical_metadata_image
+                .as_deref()
+                .context("missing metadata image")?,
+            store.binding.canonical_blob_map.as_path(),
+            store
+                .canonical_object_refs
+                .as_deref()
+                .context("missing canonical object references")?,
         ] {
             files.insert(
-                Path::new(&text(store, key)?)
-                    .strip_prefix(runtime)?
+                path.strip_prefix(runtime)?
                     .to_str()
                     .context("invalid view path")?
                     .to_owned(),
             );
         }
         files.insert(
-            super::views::admission_path(Path::new(&text(store, "canonical_blob_map")?))
+            super::views::admission_path(&store.binding.canonical_blob_map)
                 .strip_prefix(runtime)?
                 .to_str()
                 .context("invalid admission path")?
                 .to_owned(),
         );
-        if !manifest["builder"].is_null() {
+        if let Some(builder) = manifest
+            .details
+            .diagnostics
+            .get("builder")
+            .filter(|value| !value.is_null())
+        {
             files.insert(
-                Path::new(&text(&manifest["builder"], "metadata_image")?)
+                Path::new(&text(builder, "metadata_image")?)
                     .strip_prefix(runtime)?
                     .to_str()
                     .context("invalid builder path")?
                     .to_owned(),
             );
-            let domain = text(&manifest, "domain")?;
+            let domain = &manifest.domain;
+            let generation = manifest.generation;
             let role = domain
                 .strip_suffix("-build-store")
                 .context("invalid builder domain")?;
@@ -293,28 +345,24 @@ pub(super) fn prepare_pool(
                 .is_file()
             {
                 files.insert(format!(
-                    "domains/{domain}/generations/{generation}/build-seed.json",
-                    generation = number(&manifest, "generation")?
+                    "domains/{domain}/generations/{generation}/build-seed.json"
                 ));
             }
             files.insert(format!(
-                "running/{domain}/{}/builder-persistent.json",
-                number(&manifest, "generation")?
+                "running/{domain}/{generation}/builder-persistent.json"
             ));
         }
-        let map: Value = read(
-            &root.join(Path::new(&text(store, "canonical_blob_map")?).strip_prefix(runtime)?),
-        )?;
-        for segment in map["segments"].as_array().context("missing segments")? {
-            let id = text(segment, "id")?;
+        let map: PreparedMembers =
+            read(&root.join(store.binding.canonical_blob_map.strip_prefix(runtime)?))?;
+        for segment in &map.segments {
+            let id = segments::segment_id(&segment.id)?;
             files.insert(format!("objects/segments/{id}.blob"));
             files.insert(format!("objects/segments/{id}.json"));
         }
-        for name in map["objects"]
-            .as_array()
-            .context("missing map objects")?
+        for name in map
+            .objects
             .iter()
-            .filter_map(Value::as_str)
+            .map(String::as_str)
             .chain(std::iter::once(".tar-eof"))
         {
             component(name)?;
@@ -337,15 +385,23 @@ pub(super) fn prepare_pool(
             &target.join("prepared.json"),
             &PreparedDescriptor {
                 binding: PreparedBinding {
-                    identity: PreparedIdentity::new(
-                        text(&manifest, "domain")?,
-                        number(&manifest, "generation")?.try_into()?,
-                    ),
+                    identity: PreparedIdentity::new(manifest.domain, manifest.generation),
                     pool_root: runtime.to_owned(),
-                    system: text(&manifest, "system")?.try_into()?,
-                    root_source: text(&manifest["root"], "source")?,
-                    kernel_name: text(&manifest["kernel"], "name")?,
-                    closure_hash: text(store, "closure_hash")?.try_into()?,
+                    system: manifest.system,
+                    root_source: manifest
+                        .details
+                        .root_source()
+                        .context("missing prepared root source")?
+                        .into(),
+                    kernel_name: manifest
+                        .details
+                        .kernel_name()
+                        .context("missing prepared kernel")?
+                        .into(),
+                    closure_hash: manifest
+                        .store
+                        .closure_hash
+                        .context("missing prepared closure hash")?,
                 },
                 files: selected,
             },
@@ -394,8 +450,9 @@ pub(super) fn verify_outputs(root: &Path, descriptors: &Path) -> Result<Value> {
 
     // Check agreement before reading shared bytes; retain every variant's root-artifact validation.
     let files = verify_files(root, &files, false)?;
-    for manifest in &manifests {
-        records::root_image(root, &read(manifest)?)?;
+    for path in &manifests {
+        let manifest: GenerationManifest = read(path)?;
+        records::verified_root_image(root, manifest.details.root.as_ref())?;
     }
 
     Ok(json!({"status":"passed","variants":manifests.len(),"files":files}))
@@ -483,10 +540,18 @@ pub(super) fn verify_prepared(
         "prepared manifest checksum missing"
     );
     verify_files(root, &descriptor.files, true)?;
-    let manifest = records::generation(root, &namespace, generation)?;
-    records::root_image(root, &manifest)?;
-    let store = &manifest["store"];
-    ensure!(store["paths"] == json!(paths), "prepared paths mismatch");
+    let manifest = records::load_generation(root, &namespace, generation)?;
+    records::verified_root_image(root, manifest.details.root.as_ref())?;
+    let store = manifest.store;
+    ensure!(
+        store.paths.as_ref().is_some_and(|recorded| {
+            recorded
+                .iter()
+                .map(StorePath::as_str)
+                .eq(paths.iter().map(String::as_str))
+        }),
+        "prepared paths mismatch"
+    );
 
     // Record decoding and authenticated-byte hashing are external to this verified decision.
     let expected = Expected {
@@ -526,20 +591,33 @@ pub(super) fn verify_prepared(
     let loaded = Manifest {
         boot: Boot {
             pool: pool.into(),
-            namespace: text(&manifest, "domain")?,
-            system: text(&manifest, "system")?,
-            root: text(&manifest["root"], "source")?,
-            kernel: text(&manifest["kernel"], "name")?,
-            closure: text(store, "closure_hash")?,
+            namespace: manifest.domain,
+            system: manifest.system.to_string(),
+            root: manifest
+                .details
+                .root_source()
+                .context("missing prepared root source")?
+                .into(),
+            kernel: manifest
+                .details
+                .kernel_name()
+                .context("missing prepared kernel")?
+                .into(),
+            closure: store
+                .closure_hash
+                .context("missing prepared closure hash")?
+                .to_string(),
         },
         layout: Layout {
-            source: text(store, "source")?,
-            device: text(store, "device")?,
-            blob_device: text(store, "blob_device")?,
-            mountpoint: text(store, "mountpoint")?,
-            backend: text(store, "view_backend")?,
+            source: store.source.context("missing prepared closure source")?,
+            device: store.device.context("missing prepared metadata device")?,
+            blob_device: store.blob_device.context("missing prepared blob device")?,
+            mountpoint: store.mountpoint.context("missing prepared mountpoint")?,
+            backend: store
+                .view_backend
+                .context("missing prepared storage backend")?,
         },
-        number: number(&manifest, "generation")?,
+        number: manifest.generation.get(),
     };
     Ok(Some(
         CheckedGeneration::check(&expected, &described, loaded)

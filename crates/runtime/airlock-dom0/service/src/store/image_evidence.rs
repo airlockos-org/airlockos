@@ -4,7 +4,9 @@
 
 use crate::store::HostReceiptExt;
 
-use super::{ValidatedHost, builder, fs::*, host, prepared, records};
+use super::{
+    ValidatedHost, builder, fs::*, host, prepared, records, records::manifest::GenerationManifest,
+};
 use airlock_deployment_core::boot::artifacts::{CheckedImage, Identity, Profile};
 use airlock_machine_core::boot::artifacts::SelectedBoot;
 use anyhow::{Context, Result, ensure};
@@ -178,7 +180,8 @@ impl VerifiedImageSeed {
             .check_image(identity(&seed, &selection, &fingerprints, &hosts)?, &paths)?;
         prepared::verify_files(&pool, &fingerprints, false)?;
         for path in records::manifests(&pool)? {
-            records::root_image(&pool, &read(&path)?)?;
+            let manifest: GenerationManifest = read(&path)?;
+            records::verified_root_image(&pool, manifest.details.root.as_ref())?;
         }
         for role in ["usr-assistant", "sys-ctrl"] {
             if selection
