@@ -195,7 +195,63 @@ fn xml(path: &Path) -> Result<Node> {
     root.context("missing Qubes XML root")
 }
 
-fn metadata(path: &Path) -> Result<Value> {
+/// Existing six-element metadata sequence used in the boot fingerprint.
+#[derive(serde::Serialize)]
+struct ArtifactMetadata(
+    // Filesystem device identifier.
+    u64,
+    // Inode identity.
+    u64,
+    // File size in bytes.
+    u64,
+    // Modification timestamp in nanoseconds since the epoch.
+    i128,
+    // Inode-change timestamp in nanoseconds since the epoch.
+    i128,
+    // Mode bits, including the file type.
+    u32,
+);
+
+/// Global inputs bound by the boot snapshot.
+#[derive(serde::Serialize)]
+struct SharedFingerprint<'a> {
+    // Original Qubes pool attributes keyed by pool name.
+    pools: &'a BTreeMap<String, BTreeMap<String, String>>,
+    // Canonical Qubes XML projection of labels.
+    labels: Value,
+    // Canonical Qubes XML projection of global properties.
+    prefs: Value,
+    // Pool, volume identity and owner in the original order.
+    owners: Vec<(&'a String, &'a String, &'a String)>,
+    // Digest of the managed qrexec policy bytes.
+    policy: String,
+}
+
+/// Per-domain inputs bound by the boot snapshot.
+#[derive(serde::Serialize)]
+struct DomainFingerprint<'a> {
+    // Canonical Qubes XML projection after normalization.
+    xml: &'a Value,
+    // Identity and metadata of required immutable artifacts.
+    artifacts: &'a BTreeMap<PathBuf, ArtifactMetadata>,
+    // Capacity of the checked persistent disk files.
+    disks: &'a BTreeMap<PathBuf, u64>,
+}
+
+/// Diagnostic names retained in the existing snapshot record.
+#[derive(serde::Serialize)]
+struct DomainCategories<'a> {
+    // The same normalized XML used in the aggregate digest.
+    configuration: &'a Value,
+    // The same required artifact observations.
+    #[serde(rename = "artifact metadata")]
+    artifacts: &'a BTreeMap<PathBuf, ArtifactMetadata>,
+    // The same persistent disk capacities.
+    #[serde(rename = "persistent disks")]
+    disks: &'a BTreeMap<PathBuf, u64>,
+}
+
+fn metadata(path: &Path) -> Result<ArtifactMetadata> {
     let m = fs::metadata(path)
         .with_context(|| format!("read required boot artifact {path}", path = path.display()))?;
     ensure!(
@@ -203,14 +259,14 @@ fn metadata(path: &Path) -> Result<Value> {
         "artifact is not a regular file: {}",
         path.display()
     );
-    Ok(json!([
+    Ok(ArtifactMetadata(
         m.dev(),
         m.ino(),
         m.size(),
         m.mtime() as i128 * 1000000000 + m.mtime_nsec() as i128,
         m.ctime() as i128 * 1000000000 + m.ctime_nsec() as i128,
-        m.mode()
-    ]))
+        m.mode(),
+    ))
 }
 
 /// Index all saved domains while retaining duplicate checks across explicit and implicit names.
@@ -386,8 +442,16 @@ impl Coordinator {
             policy_bytes.len() as u64 <= state::LIMIT,
             "policy exceeds size limit"
         );
-        let owners: Vec<_> = owners.iter().map(|((p, v), n)| json!([p, v, n])).collect();
-        let shared_value = json!({"pools":pools,"labels":root.child("labels")?.value(),"prefs":root.child("properties")?.value(),"owners":owners,"policy":format!("{:x}",Sha256::digest(policy_bytes))});
+        let shared_value = serde_json::to_value(SharedFingerprint {
+            pools: &pools,
+            labels: root.child("labels")?.value(),
+            prefs: root.child("properties")?.value(),
+            owners: owners
+                .iter()
+                .map(|((pool, volume), guest)| (pool, volume, guest))
+                .collect(),
+            policy: format!("{:x}", Sha256::digest(policy_bytes)),
+        })?;
         let shared = state::digest(&shared_value)?.parse()?;
         let mut details = Details {
             shared: categories(&shared_value)?,
@@ -557,14 +621,21 @@ impl Coordinator {
                 }
             }
             let configuration = node.value();
-            details.domains.insert(name.clone(), categories(&json!({
-                "configuration":configuration, "artifact metadata":artifacts, "persistent disks":disks
-            }))?);
-            snapshots.insert(
-                name.clone(),
-                state::digest(&json!({"xml":configuration,"artifacts":artifacts,"disks":disks}))?
-                    .parse()?,
-            );
+            let diagnostics = serde_json::to_value(DomainCategories {
+                configuration: &configuration,
+                artifacts: &artifacts,
+                disks: &disks,
+            })?;
+            details
+                .domains
+                .insert(name.clone(), categories(&diagnostics)?);
+
+            let domain = serde_json::to_value(DomainFingerprint {
+                xml: &configuration,
+                artifacts: &artifacts,
+                disks: &disks,
+            })?;
+            snapshots.insert(name.clone(), state::digest(&domain)?.parse()?);
         }
         Ok(Snapshot {
             shared,
@@ -586,6 +657,60 @@ mod tests {
             format!("<qubes><domains>{domains}</domains></qubes>"),
         )?;
         xml(file.path())
+    }
+
+    /// Boot cache receipts written before the typed projection must retain their exact digest inputs.
+    #[test]
+    fn typed_boot_fingerprints_preserve_canonical_documents() -> Result<()> {
+        let pools = BTreeMap::from([(
+            "default".into(),
+            BTreeMap::from([("driver".into(), "file".into())]),
+        )]);
+        let pool = String::from("default");
+        let volume = String::from("home/private");
+        let owner = String::from("usr-home");
+        let xml = json!(["domain", [], "", []]);
+        let shared = serde_json::to_value(SharedFingerprint {
+            pools: &pools,
+            labels: xml.clone(),
+            prefs: xml.clone(),
+            owners: vec![(&pool, &volume, &owner)],
+            policy: "policy-digest".into(),
+        })?;
+        assert_eq!(
+            serde_json::to_vec(&shared)?,
+            serde_json::to_vec(&json!({
+                "pools": pools, "labels": xml, "prefs": xml,
+                "owners": [[pool, volume, owner]], "policy": "policy-digest",
+            }))?,
+        );
+
+        let path = PathBuf::from("/boot/kernel");
+        let artifacts =
+            BTreeMap::from([(path.clone(), ArtifactMetadata(1, 2, 3, -4, 5, 0o100644))]);
+        let disks = BTreeMap::from([(PathBuf::from("/var/private.img"), 4096)]);
+        let prior_artifacts = json!({path.to_str().unwrap(): [1, 2, 3, -4, 5, 0o100644]});
+        let domain = serde_json::to_value(DomainFingerprint {
+            xml: &xml,
+            artifacts: &artifacts,
+            disks: &disks,
+        })?;
+        assert_eq!(
+            serde_json::to_vec(&domain)?,
+            serde_json::to_vec(&json!({"xml":xml,"artifacts":prior_artifacts,"disks":disks}))?,
+        );
+        let diagnostic = serde_json::to_value(DomainCategories {
+            configuration: &xml,
+            artifacts: &artifacts,
+            disks: &disks,
+        })?;
+        assert_eq!(
+            categories(&diagnostic)?,
+            categories(&json!({
+                "configuration": xml, "artifact metadata": prior_artifacts, "persistent disks": disks,
+            }))?,
+        );
+        Ok(())
     }
 
     /// Runtime layout and empty collections are equivalent; declared layouts and assignments remain checked.
