@@ -1,9 +1,11 @@
 //! Explicit controller test-artifact preparation binds the executable to the GUI and shared review sources.
 
 use crate::support;
+use airlock_nix_core::{identity::FileHash, state::read_json};
 use anyhow::{Context, Result, ensure};
 use clap::{Subcommand, ValueEnum};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -43,6 +45,17 @@ pub(crate) enum Action {
     },
 }
 
+/// Explicitly prepared GUI executable and the source snapshot it came from.
+#[derive(Deserialize, Serialize)]
+struct BuildReceipt {
+    // Canonical executable path selected by the build command.
+    binary: PathBuf,
+    // SHA-256 of the set of sources used to prepare the executable.
+    source_sha256: FileHash,
+    // SHA-256 of the executable's bytes at preparation time.
+    binary_sha256: FileHash,
+}
+
 /// Include every file under implementation and asset roots without following directory symlinks.
 fn collect(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     if !root.exists() {
@@ -64,12 +77,12 @@ fn collect(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 /// Hash file contents independently of timestamps or build output location.
-fn digest(path: &Path) -> Result<String> {
-    Ok(format!("{hash:x}", hash = Sha256::digest(fs::read(path)?)))
+fn digest(path: &Path) -> Result<FileHash> {
+    Ok(format!("{hash:x}", hash = Sha256::digest(fs::read(path)?)).parse()?)
 }
 
 /// Bind the GUI implementation, assets, manifest/lock and shared review core to one stable digest.
-fn sources(root: &Path) -> Result<String> {
+fn sources(root: &Path) -> Result<FileHash> {
     let mut files = [
         "crates/Cargo.toml",
         "crates/Cargo.lock",
@@ -98,34 +111,34 @@ fn sources(root: &Path) -> Result<String> {
     for path in files {
         hash.update(path.strip_prefix(root)?.as_os_str().as_encoded_bytes());
         hash.update([0]);
-        hash.update(digest(&path)?.as_bytes());
+        hash.update(digest(&path)?.as_str().as_bytes());
         hash.update([0]);
     }
-    Ok(format!("{hash:x}", hash = hash.finalize()))
+    Ok(format!("{hash:x}", hash = hash.finalize()).parse()?)
 }
 
 /// Refuse an artifact whose source or executable changed after preparation.
-fn verify(root: &Path, record: &Value, selected: Option<&Path>) -> Result<PathBuf> {
-    let binary = PathBuf::from(record["binary"].as_str().context("controller binary")?);
+fn verify(root: &Path, record: &BuildReceipt, selected: Option<&Path>) -> Result<PathBuf> {
+    let binary = &record.binary;
     if let Some(selected) = selected {
         ensure!(
-            fs::canonicalize(selected)? == fs::canonicalize(&binary)?,
+            fs::canonicalize(selected)? == fs::canonicalize(binary)?,
             "AIRLOCK_CTRL_BIN differs from the verified build; run make ctrl-build"
         );
     }
     ensure!(
-        record["source_sha256"] == sources(root)?,
+        record.source_sha256 == sources(root)?,
         "GUI sources changed after the build; run make ctrl-build"
     );
     ensure!(
-        record["binary_sha256"] == digest(&binary)?,
+        record.binary_sha256 == digest(binary)?,
         "GUI binary changed after the build; run make ctrl-build"
     );
     Ok(fs::canonicalize(binary)?)
 }
 
 /// Persist a receipt only when the entire build retained the selected source identity.
-fn record(root: &Path, binary: &Path, before: &str) -> Result<()> {
+fn record(root: &Path, binary: &Path, before: FileHash) -> Result<()> {
     ensure!(
         sources(root)? == before,
         "GUI sources changed during the build; rebuild before testing"
@@ -133,8 +146,11 @@ fn record(root: &Path, binary: &Path, before: &str) -> Result<()> {
     let binary = fs::canonicalize(binary)?;
     let receipt = airlock_dev_paths::path("AIRLOCK_LOG_DIR", "logs")?.join("ctrl-build.json");
     fs::create_dir_all(receipt.parent().unwrap())?;
-    let record =
-        json!({"binary": binary, "source_sha256": before, "binary_sha256": digest(&binary)?});
+    let record = BuildReceipt {
+        binary_sha256: digest(&binary)?,
+        binary,
+        source_sha256: before,
+    };
     support::record(&receipt, &record)?;
     support::print(&record)
 }
@@ -145,11 +161,11 @@ pub(crate) fn execute(root: &Path, action: Action) -> Result<()> {
         Action::Verify { binary } => {
             let receipt =
                 airlock_dev_paths::path("AIRLOCK_LOG_DIR", "logs")?.join("ctrl-build.json");
-            let record = support::json(&receipt)
+            let record = read_json(&receipt, 32 * 1024 * 1024)
                 .context("GUI build receipt missing; run make ctrl-build")?;
             support::print(&json!({"binary": verify(root, &record, binary.as_deref())?}))
         }
-        Action::Record { binary } => record(root, &binary, &sources(root)?),
+        Action::Record { binary } => record(root, &binary, sources(root)?),
         Action::Build { builder } => {
             let before = sources(root)?;
             let binary = match builder {
@@ -207,7 +223,7 @@ pub(crate) fn execute(root: &Path, action: Action) -> Result<()> {
                         .join("bin/airlock-sys-ctrl-gui")
                 }
             };
-            record(root, &binary, &before)
+            record(root, &binary, before)
         }
     }
 }
@@ -240,7 +256,11 @@ mod regression {
         }
         let binary = root.join("controller");
         fs::write(&binary, "built binary")?;
-        let receipt = json!({"binary": binary, "source_sha256": sources(root)?, "binary_sha256": digest(&binary)?});
+        let receipt = BuildReceipt {
+            binary: binary.clone(),
+            source_sha256: sources(root)?,
+            binary_sha256: digest(&binary)?,
+        };
         assert_eq!(verify(root, &receipt, None)?, binary);
         let other = root.join("other");
         fs::write(&other, "other binary")?;
