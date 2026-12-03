@@ -67,10 +67,23 @@ fn evidence(
             // Early image baselines omitted this file. Candidates copied from them
             // wrote null for the absent manifest field. A modern declaration must
             // always have independent, typed staging evidence, even when empty.
-            let manifest: Value = state::read(&release.path.join("release.json"))?;
+            #[derive(serde::Deserialize)]
+            struct StagingDeclaration {
+                // Presence of this field, including an explicit null, requires staging evidence.
+                #[serde(rename = "stagedGenerations", default, deserialize_with = "present_staging")]
+                staged: bool,
+            }
+
+            fn present_staging<'de, D: serde::Deserializer<'de>>(
+                decoder: D,
+            ) -> std::result::Result<bool, D::Error> {
+                <serde::de::IgnoredAny as serde::Deserialize>::deserialize(decoder).map(|_| true)
+            }
+
+            let manifest: StagingDeclaration = state::read(&release.path.join("release.json"))?;
             ensure!(
                 release.manifest.staged_generations.is_empty()
-                    && manifest.get("stagedGenerations").is_none(),
+                    && !manifest.staged,
                 "missing generation map for an explicit staging declaration"
             );
             Generations::new()

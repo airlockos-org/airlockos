@@ -237,13 +237,26 @@ impl Retained<'_> {
 fn staged(args: &Ensure) -> Result<Option<Retained<'_>>> {
     let supplied = match std::env::var_os("AIRLOCK_STAGED_GENERATIONS") {
         Some(path) => {
-            let mapping: Value = read(Path::new(&path))?;
+            #[derive(Deserialize)]
+            #[serde(untagged)]
+            enum StagedGeneration {
+                Number(
+                    // Current numeric generation representation.
+                    u64,
+                ),
+                Text(
+                    // Legacy decimal generation representation.
+                    String,
+                ),
+            }
+
+            let mapping: std::collections::BTreeMap<String, StagedGeneration> =
+                read(Path::new(&path))?;
             mapping
                 .get(args.target.domain.as_str())
-                .map(|g| {
-                    g.as_u64()
-                        .or_else(|| g.as_str()?.parse().ok())
-                        .context("invalid staged generation")
+                .map(|generation| match generation {
+                    StagedGeneration::Number(number) => Ok(*number),
+                    StagedGeneration::Text(text) => text.parse().context("invalid staged generation"),
                 })
                 .transpose()?
         }
