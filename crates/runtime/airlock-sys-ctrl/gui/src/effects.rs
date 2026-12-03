@@ -1,5 +1,5 @@
 //! User-facing effects derived from the supplied plan, without changing its contents.
-use serde_json::Value;
+use crate::model::PlanPreview;
 use std::collections::BTreeSet;
 
 /// User-facing VM restart/start/stop and host reboot summary derived from a supplied plan.
@@ -16,25 +16,15 @@ pub struct PlannedEffects {
 
 impl PlannedEffects {
     /// Summarize restart, start, stop and reboot effects from the supplied plan fields.
-    pub fn from_plan(plan: &Value) -> Self {
-        let names = |key| {
-            plan.get(key)
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect::<BTreeSet<_>>()
-        };
-
-        let stop = names("stop");
-        let start = names("start");
+    pub fn from_plan(plan: &PlanPreview) -> Self {
+        let stop = plan.stop.iter().cloned().collect::<BTreeSet<_>>();
+        let start = plan.start.iter().cloned().collect::<BTreeSet<_>>();
 
         Self {
             restarting: stop.intersection(&start).cloned().collect(),
             starting: start.difference(&stop).cloned().collect(),
             stopping: stop.difference(&start).cloned().collect(),
-            reboot: plan.get("host_reboot_required").and_then(Value::as_bool),
+            reboot: plan.host_reboot_required,
         }
     }
 }

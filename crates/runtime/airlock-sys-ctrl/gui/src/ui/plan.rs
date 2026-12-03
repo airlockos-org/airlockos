@@ -71,10 +71,10 @@ impl Controller {
             ui.separator();
             ui.add_space(4.0);
             ui.label(RichText::new("Configuration changes").strong().size(16.0));
-            for (key, title) in [("changed", "Changed"), ("retire", "Retired"), ("restore", "Restored")] {
+            for (title, names) in [("Changed", Some(plan.changed.as_slice())), ("Retired", plan.retire.as_deref()), ("Restored", plan.restore.as_deref())] {
                 plan_row(ui, title, |ui| {
-                    if let Some(names) = plan.get(key).and_then(|value| value.as_array()) {
-                        vm_names(ui, names.iter().filter_map(|name| name.as_str()));
+                    if let Some(names) = names {
+                        vm_names(ui, names.iter().map(String::as_str));
                     } else {
                         ui.label(RichText::new("Not reported").size(13.0).color(MUTED));
                     }
@@ -86,12 +86,12 @@ impl Controller {
                 ui.label(RichText::new("Stop and start sequences, in the supplied order.").color(MUTED).size(12.0));
                 if ui.available_width() >= 600.0 {
                     ui.columns(2, |columns| {
-                        ordered_plan(&mut columns[0], plan, "stop", "Stop VMs", RED);
-                        ordered_plan(&mut columns[1], plan, "start", "Start VMs", GREEN);
+                        ordered_plan(&mut columns[0], &plan.stop, "Stop VMs", RED);
+                        ordered_plan(&mut columns[1], &plan.start, "Start VMs", GREEN);
                     });
                 } else {
-                    ordered_plan(ui, plan, "stop", "Stop VMs", RED);
-                    ordered_plan(ui, plan, "start", "Start VMs", GREEN);
+                    ordered_plan(ui, &plan.stop, "Stop VMs", RED);
+                    ordered_plan(ui, &plan.start, "Start VMs", GREEN);
                 }
                 ui.add_space(8.0);
                 ui.label(RichText::new("Complete supplied plan · JSON").strong());
@@ -239,24 +239,12 @@ pub(super) fn plan_frame(
     });
 }
 
-fn ordered_plan(
-    ui: &mut egui::Ui,
-    plan: &serde_json::Value,
-    key: &str,
-    title: &str,
-    color: Color32,
-) {
-    let names = plan.get(key).and_then(|value| value.as_array());
+fn ordered_plan(ui: &mut egui::Ui, names: &[String], title: &str, color: Color32) {
     ui.label(RichText::new(title).strong().color(color));
-    let Some(names) = names else {
-        ui.label(RichText::new("Not reported").color(MUTED));
-        return;
-    };
     if names.is_empty() {
         ui.label(RichText::new("None").color(MUTED));
     } else {
         for (index, name) in names.iter().enumerate() {
-            let name = name.as_str().unwrap_or("[unexpected entry]");
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("{number:02}", number = index + 1))

@@ -3,7 +3,7 @@ use crate::{
     effects::{self, PlannedEffects},
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
@@ -25,6 +25,98 @@ pub struct Revision {
     pub commit: String,
     /// First line of the commit message displayed beside its identity.
     pub subject: String,
+}
+
+/// Supplied plan and its checked display fields. Serialization retains the exact
+/// original content used for the review fingerprint and decision receipt.
+#[derive(Clone, Serialize)]
+#[serde(transparent)]
+pub struct PlanDocument {
+    /// Complete input, including diagnostic and release-specific extensions.
+    original: Value,
+    /// Fields interpreted by the GUI after validating the applicable source binding.
+    #[serde(skip)]
+    preview: PlanPreview,
+}
+
+/// Lifecycle fields available in both bare and wrapped saved plans.
+#[derive(Clone, Deserialize)]
+pub struct PlanPreview {
+    /// Candidate revision when the plan reports one.
+    #[serde(default, deserialize_with = "present")]
+    revision: Option<String>,
+    /// Guests whose configured state differs from the baseline.
+    pub changed: Vec<String>,
+    /// Guests stopped in the supplied order.
+    pub stop: Vec<String>,
+    /// Guests started in the supplied order.
+    pub start: Vec<String>,
+    /// Retired guests, with omission distinct from an explicitly empty list.
+    #[serde(default, deserialize_with = "present")]
+    pub retire: Option<Vec<String>>,
+    /// Restored guests, with omission distinct from an explicitly empty list.
+    #[serde(default, deserialize_with = "present")]
+    pub restore: Option<Vec<String>>,
+    /// Extra impact names checked on ingress and retained in the full source document.
+    #[serde(rename = "stage", default, deserialize_with = "present")]
+    _stage: Option<Vec<String>>,
+    /// Additional guest names checked on ingress for the complete supplied plan.
+    #[serde(rename = "affected", default, deserialize_with = "present")]
+    _affected: Option<Vec<String>>,
+    /// Reboot requirement, absent when the plan cannot establish it.
+    pub host_reboot_required: Option<bool>,
+}
+
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    decoder: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(decoder).map(Some)
+}
+
+impl PlanDocument {
+    /// Decode the display fields and check both envelope and inner candidate claims.
+    fn decode(original: Value, candidate: &str, lock_hash: Option<&str>) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Envelope {
+            /// Wrapped plan when this input uses an envelope.
+            #[serde(default, deserialize_with = "present")]
+            plan: Option<serde_json::Map<String, Value>>,
+            /// Revision reported alongside the plan or in a bare document.
+            #[serde(default, deserialize_with = "present")]
+            revision: Option<String>,
+            /// Dependency selection, including explicit absence when supplied.
+            #[serde(default, deserialize_with = "present")]
+            lock_hash: Option<Option<String>>,
+        }
+
+        ensure!(
+            original.is_object(),
+            "deployment plan must be a JSON object"
+        );
+        let envelope =
+            Envelope::deserialize(&original).context("invalid deployment plan envelope")?;
+        let preview = match envelope.plan {
+            Some(plan) => {
+                PlanPreview::deserialize(Value::Object(plan)).context("invalid deployment plan")?
+            }
+            None => PlanPreview::deserialize(&original).context("invalid deployment plan")?,
+        };
+        ensure!(
+            [&envelope.revision, &preview.revision]
+                .into_iter()
+                .flatten()
+                .all(|revision| revision == candidate),
+            "plan revision differs from candidate commit"
+        );
+        ensure!(
+            envelope
+                .lock_hash
+                .as_ref()
+                .is_none_or(|hash| hash.as_deref() == lock_hash),
+            "plan lock hash differs from candidate flake.lock"
+        );
+        Ok(Self { original, preview })
+    }
 }
 
 /// One changed Git path with full source for expanding context and producing a faithful patch.
@@ -72,7 +164,7 @@ pub struct Review {
     /// Changed files with their complete source and Git metadata.
     pub files: Vec<FileChange>,
     /// Optional supplied deployment effects, retained in the copied review.
-    pub deployment: Option<Value>,
+    pub deployment: Option<PlanDocument>,
     /// Digest binding the decision to the complete displayed review record.
     pub fingerprint: String,
 }
@@ -291,45 +383,13 @@ impl Review {
 
         let deployment = if let Some(path) = plan {
             ensure!(fs::metadata(path)?.len() <= MAX_PLAN, "plan exceeds 16 MiB");
-            let value: Value =
-                serde_json::from_slice(&fs::read(path)?).context("reading plan JSON")?;
-            ensure!(value.is_object(), "deployment plan must be a JSON object");
-            let plan = value.get("plan").unwrap_or(&value);
-            ensure!(plan.is_object(), "plan field must be a JSON object");
-            for key in ["changed", "stop", "start"] {
-                ensure!(
-                    plan.get(key).and_then(Value::as_array).is_some(),
-                    "plan must contain a {key} array"
-                );
-            }
-            for key in [
-                "changed", "stop", "start", "retire", "restore", "stage", "affected",
-            ] {
-                if let Some(names) = plan.get(key) {
-                    ensure!(
-                        names
-                            .as_array()
-                            .is_some_and(|names| names.iter().all(Value::is_string)),
-                        "plan {key} must be an array of strings"
-                    );
-                }
-            }
-
-            for object in [&value, plan] {
-                if let Some(revision) = object.get("revision") {
-                    ensure!(
-                        revision.as_str() == Some(candidate.commit.as_str()),
-                        "plan revision differs from candidate commit"
-                    );
-                }
-            }
-            if let Some(hash) = value.get("lock_hash") {
-                ensure!(
-                    hash.as_str() == lock_hash.as_deref(),
-                    "plan lock hash differs from candidate flake.lock"
-                );
-            }
-            Some(value)
+            let value = airlock_nix_core::state::parse_json(&fs::read(path)?, path)
+                .context("reading plan JSON")?;
+            Some(PlanDocument::decode(
+                value,
+                &candidate.commit,
+                lock_hash.as_deref(),
+            )?)
         } else {
             None
         };
@@ -421,10 +481,8 @@ impl Review {
     }
 
     /// Borrow the supplied plan from either a plan envelope or bare deployment record.
-    pub fn plan(&self) -> Option<&Value> {
-        self.deployment
-            .as_ref()
-            .map(|value| value.get("plan").unwrap_or(value))
+    pub fn plan(&self) -> Option<&PlanPreview> {
+        self.deployment.as_ref().map(|plan| &plan.preview)
     }
 
     /// A self-contained clipboard report; the patch remains separately extractable.
@@ -653,9 +711,10 @@ pub fn rules() -> &'static [&'static str] {
             },
             lock_hash: None,
             files,
-            deployment: Some(
+            deployment: Some(PlanDocument::decode(
                 json!({"plan": {"changed": ["sys-ctrl", "usr-home", "usr-media"], "stop": ["usr-home", "sys-ctrl"], "start": ["sys-ctrl", "usr-home", "usr-media"], "retire": [], "restore": [], "host_reboot_required": false}, "phase": "prepared", "example": true}),
-            ),
+                "example-candidate", None,
+            ).expect("embedded demonstration plan is valid")),
             fingerprint: String::new(),
         };
         review.fingerprint = review.calculate_fingerprint().unwrap();
