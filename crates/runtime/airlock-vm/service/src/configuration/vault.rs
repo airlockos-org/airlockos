@@ -120,6 +120,29 @@ fn current(repo: &Path, revision: &GitRevision) -> Result<()> {
     Ok(())
 }
 
+/// Resolve the recorded deployment before using it as a source of current configuration.
+fn latest_deployment(repo: &Path) -> Result<Option<DeploymentAttempt>> {
+    let Ok(latest) = fs::read_to_string(repo.join("latest-deployment")) else {
+        return Ok(None);
+    };
+    let Some(id) = latest.lines().next() else {
+        return Ok(None);
+    };
+    let id = identity(id)?;
+    let file = repo.join("deployments").join(id).join("deployment.json");
+    if !file.is_file() {
+        return Ok(None);
+    }
+    let record: DeploymentAttempt = airlock_nix_core::state::read_json(&file, 16 * 1024 * 1024)?;
+    ensure!(
+        record.schema == AttemptSchema::Deployment
+            && record.deployment_id == id
+            && record.status == CheckStatus::Passed,
+        "latest deployment pointer has no matching successful deployment"
+    );
+    Ok(Some(record))
+}
+
 /// Create or repair the vault's archive and trusted initial runtime baseline.
 pub(super) fn init(config: &Config) -> Result<()> {
     let repo = io::path("AIRLOCK_CONFIG_ARCHIVE_PATH", &config.archive);
@@ -166,29 +189,18 @@ pub(super) fn init(config: &Config) -> Result<()> {
             return Ok(());
         }
     }
-    if let Ok(latest) = fs::read_to_string(repo.join("latest-deployment"))
-        && let Some(id) = latest.lines().next()
-    {
-        let id = identity(id)?;
-        let file = repo.join("deployments").join(id).join("deployment.json");
-        if file.is_file() {
-            let record: DeploymentAttempt =
-                airlock_nix_core::state::read_json(&file, 16 * 1024 * 1024)?;
-            ensure!(
-                record.schema == AttemptSchema::Deployment
-                    && record.deployment_id == id
-                    && record.status == CheckStatus::Passed,
-                "latest deployment pointer has no matching successful deployment"
-            );
-            current(&repo, &record.candidate_commit)?;
-            io::commit(
-                &repo,
-                &format!("record current config from deployment {id}"),
-                "Airlock Config Vault",
-                "airlock-config-vault@localhost",
-            )?;
-            return Ok(());
-        }
+    if let Some(record) = latest_deployment(&repo)? {
+        current(&repo, &record.candidate_commit)?;
+        io::commit(
+            &repo,
+            &format!(
+                "record current config from deployment {id}",
+                id = record.deployment_id
+            ),
+            "Airlock Config Vault",
+            "airlock-config-vault@localhost",
+        )?;
+        return Ok(());
     }
     let temporary = tempfile::tempdir()?;
     let initial = temporary.path().join("initial");
@@ -266,31 +278,16 @@ pub(super) fn init(config: &Config) -> Result<()> {
 pub(super) fn export(config: &Config) -> Result<()> {
     init(config)?;
     let repo = io::path("AIRLOCK_CONFIG_ARCHIVE_PATH", &config.archive);
-    let mut selected = None;
-    if let Ok(latest) = fs::read_to_string(repo.join("latest-deployment"))
-        && let Some(id) = latest.lines().next()
-    {
-        let record = repo
-            .join("deployments")
-            .join(identity(id)?)
-            .join("deployment.json");
-        if record.is_file() {
-            selected = io::read(&record)?["candidate_commit"]
-                .as_str()
-                .filter(|value| !value.is_empty() && *value != "null")
-                .map(str::to_owned);
-        }
-    }
+    let mut selected = latest_deployment(&repo)?.map(|record| record.candidate_commit);
     for pointer in ["latest-current", "latest-candidate"] {
-        if selected.is_none() {
-            selected = fs::read_to_string(repo.join(pointer))
-                .ok()
-                .and_then(|value| value.lines().next().map(str::to_owned));
+        if selected.is_none()
+            && let Ok(contents) = fs::read_to_string(repo.join(pointer))
+            && let Some(revision) = contents.lines().next()
+        {
+            selected = Some(revision.parse()?);
         }
     }
-    let selected: GitRevision = selected
-        .context("vault has no current candidate")?
-        .parse()?;
+    let selected = selected.context("vault has no current candidate")?;
     let directory = repo.join("candidates").join(selected.as_str());
     let manifest: CandidateManifest =
         airlock_nix_core::state::read_json(&directory.join("manifest.json"), 16 * 1024 * 1024)?;
@@ -417,6 +414,12 @@ enum HistoricalValidationSchema {
 
 /// Archive one deployment attempt, validating every required document and its shared candidate identity.
 pub(super) fn deployment(config: &Config) -> Result<()> {
+    #[derive(Deserialize)]
+    struct ArchiveHeader {
+        /// Artifact kind retained verbatim with the accompanying diagnostic payload.
+        schema: String,
+    }
+
     let temporary = tempfile::tempdir()?;
     let archive = io::receive(temporary.path())?;
     let mut allowed = DOCUMENTS
@@ -434,8 +437,10 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
     io::unpack(&archive, temporary.path(), &allowed, &required)?;
     for (file, schema) in DOCUMENTS {
         if let Some(schema) = schema {
+            let header: ArchiveHeader =
+                airlock_nix_core::state::read_json(&temporary.path().join(file), 16 * 1024 * 1024)?;
             ensure!(
-                io::read(&temporary.path().join(file))?["schema"] == *schema,
+                header.schema == *schema,
                 "unsupported deployment artifact schema: {file}"
             );
         }
