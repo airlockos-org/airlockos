@@ -2,7 +2,7 @@
 //! Hardware recovery and PCI ownership changes belong to the VM that owns those operations.
 
 use anyhow::{Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::BTreeSet,
@@ -17,7 +17,7 @@ use std::{
 };
 
 /// Bounded diagnostic outcome; missing tools and timeouts remain visible in the report.
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Observation {
     /// Executable and arguments actually passed, without shell interpretation.
     pub command: Vec<String>,

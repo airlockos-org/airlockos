@@ -11,6 +11,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::Read,
     os::unix::fs::{DirBuilderExt, MetadataExt},
@@ -18,6 +19,78 @@ use std::{
     process::Command,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use uuid::Uuid;
+
+/// Outcome recorded durably within a boot-scoped recovery attempt.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum RecoveryStatus {
+    /// Diagnostics are still being captured.
+    Capturing,
+    /// Capture finished without requesting a reset.
+    Captured,
+    /// Recovery is claimed and its one reset may be consumed.
+    ResetRequested,
+    /// The reset helper returned a result that still needs inspection.
+    ResetReturned,
+    /// The recovery helper exceeded its deadline and may still own its lock.
+    Unknown,
+    /// The display-manager restart command returned.
+    DesktopRestartReturned,
+    /// The requested operation failed.
+    Failed,
+}
+
+/// Operator-visible action of a top-level recovery command.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum RecoveryAction {
+    /// Evidence was requested without changing the GPU.
+    Capture,
+    /// An explicit recovery was requested.
+    Recover,
+    /// A display-manager restart was requested after the GPU reset.
+    RestartDesktop,
+}
+
+/// Record shared by capture, the one-shot reset helper and desktop restart.
+#[derive(Deserialize, Serialize)]
+struct RecoveryReport {
+    /// A command exit does not establish physical recovery of graphics output.
+    physical_recovery_verified: bool,
+    /// Exact Linux boot in which the event was recorded.
+    boot_id: Uuid,
+    /// PCI function owned by sys-gui during inspection.
+    gpu: String,
+    /// Command under which the report was produced.
+    action: RecoveryAction,
+    /// Unix epoch time when the top-level attempt began.
+    started_at: f64,
+    /// Current status carried through capture and subsequent helpers.
+    status: RecoveryStatus,
+    /// Bounded kernel journal result checked before requesting a reset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recent_kernel: Option<RecentKernel>,
+    /// Actual reset helper result checked before allowing a desktop restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reset: Option<Observation>,
+    /// Other bounded captures and diagnostic error details.
+    #[serde(flatten)]
+    diagnostics: BTreeMap<String, Value>,
+}
+
+/// Keep a capture failure distinct from an observed command exit.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum RecentKernel {
+    /// Captured output from running journalctl.
+    Captured(Observation),
+    /// Result omitted after reaching the evidence budget.
+    Omitted {
+        /// Reason the capture could not be retained.
+        error: String,
+    },
+}
 
 fn path(key: &str, default: &str) -> PathBuf {
     std::env::var_os(key)
@@ -62,26 +135,14 @@ fn logs() -> PathBuf {
     path("AIRLOCK_GPU_RECOVERY_LOGS", "/var/log/airlock/gpu-recovery")
 }
 
-fn boot() -> Result<String> {
+fn boot() -> Result<Uuid> {
     let value = fs::read_to_string(path(
         "AIRLOCK_GPU_BOOT_ID",
         "/proc/sys/kernel/random/boot_id",
-    ))?
-    .trim()
-    .to_owned();
-    ensure!(
-        value.len() == 36
-            && value
-                .bytes()
-                .enumerate()
-                .all(|(i, b)| if [8, 13, 18, 23].contains(&i) {
-                    b == b'-'
-                } else {
-                    b.is_ascii_hexdigit()
-                }),
-        "invalid GPU recovery boot identity"
-    );
-    Ok(value)
+    ))?;
+    let value = value.trim();
+    ensure!(value.len() == 36, "invalid GPU recovery boot identity");
+    Uuid::parse_str(value).context("invalid GPU recovery boot identity")
 }
 
 fn lock(key: &str, reason: &str) -> Result<OperationLock> {
@@ -135,21 +196,36 @@ fn command(program: &str, args: &[&str], timeout: Duration) -> Result<Observatio
     observe(Command::new(executable).args(args), timeout)
 }
 
-fn capture_record(record: &Path, report: &mut Value, key: &str) -> Result<()> {
+fn capture_record(record: &Path, report: &mut RecoveryReport, key: &str) -> Result<()> {
     if serde_json::to_vec(report)?.len() > 8 * 1024 * 1024 {
         // Retain earlier evidence while discarding only the step that exceeded
         // the total budget. A partial capture must never authorize recovery.
-        report[key] = json!({"error":"total GPU evidence limit exceeded"});
+        let error = "total GPU evidence limit exceeded";
+        if key == "recent_kernel" {
+            report.recent_kernel = Some(RecentKernel::Omitted {
+                error: error.into(),
+            });
+        } else {
+            report
+                .diagnostics
+                .insert(key.into(), json!({"error":error}));
+        }
         support::save(record, report)?;
         anyhow::bail!("total GPU evidence limit exceeded");
     }
     support::save(record, report)
 }
 
-fn capture(directory: &Path, report: &mut Value, record: &Path) -> Result<()> {
+fn capture(directory: &Path, report: &mut RecoveryReport, record: &Path) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(15);
-    report["kernel_release"] = json!(fs::read_to_string("/proc/sys/kernel/osrelease")?.trim());
-    report["cmdline"] = json!(fs::read_to_string("/proc/cmdline")?.trim());
+    report.diagnostics.insert(
+        "kernel_release".into(),
+        json!(fs::read_to_string("/proc/sys/kernel/osrelease")?.trim()),
+    );
+    report.diagnostics.insert(
+        "cmdline".into(),
+        json!(fs::read_to_string("/proc/cmdline")?.trim()),
+    );
 
     fn diagnostic(program: &str, args: &[&str], deadline: Instant) -> Result<Observation> {
         let remaining = deadline
@@ -157,13 +233,16 @@ fn capture(directory: &Path, report: &mut Value, record: &Path) -> Result<()> {
             .context("GPU diagnostic capture deadline exceeded")?;
         command(program, args, remaining.min(Duration::from_secs(10)))
     }
-    report["kernel"] = serde_json::to_value(diagnostic(
-        "journalctl",
-        &["-k", "-b", "-n", "200", "--no-pager"],
-        deadline,
-    )?)?;
+    report.diagnostics.insert(
+        "kernel".into(),
+        serde_json::to_value(diagnostic(
+            "journalctl",
+            &["-k", "-b", "-n", "200", "--no-pager"],
+            deadline,
+        )?)?,
+    );
     capture_record(record, report, "kernel")?;
-    report["recent_kernel"] = serde_json::to_value(diagnostic(
+    report.recent_kernel = Some(RecentKernel::Captured(diagnostic(
         "journalctl",
         &[
             "-k",
@@ -175,29 +254,35 @@ fn capture(directory: &Path, report: &mut Value, record: &Path) -> Result<()> {
             "--no-pager",
         ],
         deadline,
-    )?)?;
+    )?));
     capture_record(record, report, "recent_kernel")?;
-    report["desktop"] = serde_json::to_value(diagnostic(
-        "journalctl",
-        &["-b", "-u", "display-manager", "-n", "80", "--no-pager"],
-        deadline,
-    )?)?;
+    report.diagnostics.insert(
+        "desktop".into(),
+        serde_json::to_value(diagnostic(
+            "journalctl",
+            &["-b", "-u", "display-manager", "-n", "80", "--no-pager"],
+            deadline,
+        )?)?,
+    );
     capture_record(record, report, "desktop")?;
     for (key, name) in [
         ("fences", "amdgpu_fence_info"),
         ("firmware", "amdgpu_firmware_info"),
     ] {
-        report[key] = serde_json::to_value(diagnostic(
-            "cat",
-            &[directory
-                .join(name)
-                .to_str()
-                .context("non-UTF-8 GPU path")?],
-            deadline,
-        )?)?;
+        report.diagnostics.insert(
+            key.into(),
+            serde_json::to_value(diagnostic(
+                "cat",
+                &[directory
+                    .join(name)
+                    .to_str()
+                    .context("non-UTF-8 GPU path")?],
+                deadline,
+            )?)?,
+        );
         capture_record(record, report, key)?;
     }
-    report["psr"] = json!({});
+    report.diagnostics.insert("psr".into(), json!({}));
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         if !entry.file_name().to_string_lossy().starts_with("eDP-") {
@@ -207,7 +292,13 @@ fn capture(directory: &Path, report: &mut Value, record: &Path) -> Result<()> {
             let file = entry.path().join(name);
             if file.try_exists()? {
                 let key = file.to_str().context("non-UTF-8 PSR path")?;
-                report["psr"][key] = serde_json::to_value(diagnostic("cat", &[key], deadline)?)?;
+                let result = serde_json::to_value(diagnostic("cat", &[key], deadline)?)?;
+                report
+                    .diagnostics
+                    .get_mut("psr")
+                    .and_then(Value::as_object_mut)
+                    .context("missing PSR diagnostics")?
+                    .insert(key.into(), result);
                 capture_record(record, report, "psr")?;
             }
         }
@@ -222,7 +313,7 @@ struct Marker {
     // Durable evidence record that must show success before desktop restart.
     report: PathBuf,
     // Runtime records from a different boot cannot authorize hardware operations.
-    boot_id: String,
+    boot_id: Uuid,
     // PCI identity captured before diagnostics; a different GPU cannot reuse the claim.
     gpu: String,
 }
@@ -251,9 +342,10 @@ pub(super) fn reset() -> Result<()> {
         "perform the single prepared GPU reset; a blocked kernel read retains this lock",
     )?;
     let marker = marker()?;
-    let report: Value = support::read(&marker.report)?.context("GPU reset report missing")?;
+    let report: RecoveryReport =
+        support::read(&marker.report)?.context("GPU reset report missing")?;
     ensure!(
-        report["status"] == "reset-requested",
+        report.status == RecoveryStatus::ResetRequested,
         "no prepared GPU recovery attempt"
     );
     let consumed = runtime().join("reset-started.json");
@@ -263,10 +355,10 @@ pub(super) fn reset() -> Result<()> {
     );
     let directory = device()?;
     ensure!(
-        report["boot_id"] == marker.boot_id
-            && report["gpu"] == marker.gpu
+        report.boot_id == marker.boot_id
+            && report.gpu == marker.gpu
             && directory.file_name().and_then(|s| s.to_str()) == Some(marker.gpu.as_str())
-            && report["physical_recovery_verified"] == false,
+            && !report.physical_recovery_verified,
         "GPU recovery identity changed after evidence capture"
     );
     let mut file = File::from(rustix::fs::open(
@@ -316,15 +408,26 @@ pub(super) fn execute(action: Action, confirmed: bool) -> Result<()> {
         started.as_nanos(),
         std::process::id()
     ));
-    let mut report = json!({"physical_recovery_verified":false,"boot_id":boot()?,"gpu":directory.file_name().and_then(|s|s.to_str())});
-    report["action"] = json!(match action {
-        Action::Capture => "capture",
-        Action::Recover => "recover",
-        Action::RestartDesktop => "restart-desktop",
-        Action::Reset => unreachable!(),
-    });
-    report["started_at"] = json!(started.as_secs_f64());
-    report["status"] = json!("capturing");
+    let mut report = RecoveryReport {
+        physical_recovery_verified: false,
+        boot_id: boot()?,
+        gpu: directory
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("non-UTF-8 GPU identity")?
+            .into(),
+        action: match action {
+            Action::Capture => RecoveryAction::Capture,
+            Action::Recover => RecoveryAction::Recover,
+            Action::RestartDesktop => RecoveryAction::RestartDesktop,
+            Action::Reset => unreachable!(),
+        },
+        started_at: started.as_secs_f64(),
+        status: RecoveryStatus::Capturing,
+        recent_kernel: None,
+        reset: None,
+        diagnostics: BTreeMap::new(),
+    };
     support::save(&file, &report)?;
 
     let result = (|| -> Result<()> {
@@ -335,18 +438,17 @@ pub(super) fn execute(action: Action, confirmed: bool) -> Result<()> {
         );
 
         match action {
-            Action::Capture => report["status"] = json!("captured"),
+            Action::Capture => report.status = RecoveryStatus::Captured,
             Action::Recover => {
-                let recent = &report["recent_kernel"];
                 ensure!(
-                    recent["returncode"] == 0
-                        && recent["stdout"].as_str().is_some_and(|s| [
+                    matches!(&report.recent_kernel, Some(RecentKernel::Captured(recent))
+                        if recent.returncode == Some(0) && [
                             "flip_done timed out",
                             "flip_done or hw_done timed out",
                             "hw_done or flip_done timed out"
                         ]
                         .iter()
-                        .any(|needle| s.contains(needle))),
+                        .any(|needle| recent.stdout.contains(needle))),
                     "no recent display flip timeout; reset refused"
                 );
                 let claim = runtime().join("reset-attempted.json");
@@ -359,33 +461,32 @@ pub(super) fn execute(action: Action, confirmed: bool) -> Result<()> {
                     &claim,
                     &Marker {
                         report: file.clone(),
-                        boot_id: boot()?,
-                        gpu: directory
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .context("non-UTF-8 GPU identity")?
-                            .into(),
+                        boot_id: report.boot_id,
+                        gpu: report.gpu.clone(),
                     },
                 )?;
-                report["status"] = json!("reset-requested");
+                report.status = RecoveryStatus::ResetRequested;
                 support::save(&file, &report)?;
                 let reset = observe(
                     Command::new(std::env::current_exe()?).args(["gpu", "reset"]),
                     Duration::from_secs(25),
                 )?;
                 let success = reset.returncode == Some(0) && !reset.timeout;
-                report["status"] = json!(if reset.timeout {
-                    "unknown"
+                report.status = if reset.timeout {
+                    RecoveryStatus::Unknown
                 } else {
-                    "reset-returned"
-                });
-                report["reset"] = serde_json::to_value(reset)?;
+                    RecoveryStatus::ResetReturned
+                };
+                report.reset = Some(reset);
                 support::save(&file, &report)?;
-                report["after_kernel"] = serde_json::to_value(command(
-                    "journalctl",
-                    &["-k", "-b", "-n", "80", "--no-pager"],
-                    Duration::from_secs(10),
-                )?)?;
+                report.diagnostics.insert(
+                    "after_kernel".into(),
+                    serde_json::to_value(command(
+                        "journalctl",
+                        &["-k", "-b", "-n", "80", "--no-pager"],
+                        Duration::from_secs(10),
+                    )?)?,
+                );
                 ensure!(
                     success,
                     "reset failed or timed out; inspect {}",
@@ -393,18 +494,19 @@ pub(super) fn execute(action: Action, confirmed: bool) -> Result<()> {
                 );
             }
             Action::RestartDesktop => {
-                let previous: Value = support::read(&marker()?.report)?
+                let previous: RecoveryReport = support::read(&marker()?.report)?
                     .context("previous GPU reset report missing")?;
                 ensure!(
-                    previous["boot_id"] == boot()?
-                        && previous["gpu"].as_str()
-                            == directory.file_name().and_then(|s| s.to_str()),
+                    previous.boot_id == report.boot_id && previous.gpu == report.gpu,
                     "GPU recovery identity changed before desktop restart"
                 );
                 ensure!(
-                    previous["reset"]["returncode"] == 0
-                        && previous["reset"]["timeout"] == false
-                        && previous["reset"]["error"].is_null(),
+                    previous
+                        .reset
+                        .as_ref()
+                        .is_some_and(|reset| reset.returncode == Some(0)
+                            && !reset.timeout
+                            && reset.error.is_none()),
                     "previous reset did not finish successfully; desktop restart refused"
                 );
                 let claim = runtime().join("desktop-restart-attempted.json");
@@ -420,8 +522,10 @@ pub(super) fn execute(action: Action, confirmed: bool) -> Result<()> {
                     Duration::from_secs(30),
                 )?;
                 let success = restart.returncode == Some(0) && !restart.timeout;
-                report["restart"] = serde_json::to_value(restart)?;
-                report["status"] = json!("desktop-restart-returned");
+                report
+                    .diagnostics
+                    .insert("restart".into(), serde_json::to_value(restart)?);
+                report.status = RecoveryStatus::DesktopRestartReturned;
                 ensure!(
                     success,
                     "desktop restart failed or timed out; inspect {}",
@@ -433,15 +537,17 @@ pub(super) fn execute(action: Action, confirmed: bool) -> Result<()> {
         Ok(())
     })();
     if let Err(error) = &result {
-        report["error"] = json!(format!("{error:#}"));
-        if report["status"] != "unknown" {
-            report["status"] = json!("failed");
+        report
+            .diagnostics
+            .insert("error".into(), json!(format!("{error:#}")));
+        if report.status != RecoveryStatus::Unknown {
+            report.status = RecoveryStatus::Failed;
         }
     }
     support::save(&file, &report)?;
     println!(
         "{}",
-        json!({"report":file,"status":report["status"],"physical_recovery_verified":false})
+        json!({"report":file,"status":report.status,"physical_recovery_verified":report.physical_recovery_verified})
     );
     result
 }
