@@ -476,7 +476,10 @@ impl Coordinator {
             }
         }
         let copies = self.private_copy_plan(baseline, release, None)?;
-        p.private_copies = serde_json::from_value(serde_json::to_value(copies)?)?;
+        p.private_copies = copies
+            .iter()
+            .map(migration::PrivateCopy::reviewed)
+            .collect::<Result<_>>()?;
         p.host_reboot_required = Some(state::host()? != release.manifest.host);
         p.revision = Some(release.manifest.revision.clone());
         Ok(p)
