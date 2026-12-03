@@ -1,4 +1,4 @@
-//! Decode legacy physical coordinates and the current and retired locations of an object.
+//! Decode the current and retired physical locations of an object.
 
 use super::{Extent, blob, now};
 use anyhow::{Context, Result, ensure};
@@ -99,39 +99,22 @@ impl Entry {
 
 /// A decoded location record with exactly one current coordinate set.
 pub(in crate::store) struct History {
-    /// Legacy objects keep their sole coordinates at the top level.
-    legacy: Option<RecordedExtent>,
-    /// Newer objects carry their current and retired placements together.
+    /// Current and retired placements in publication order.
     entries: Vec<Entry>,
-    /// Position of the current entry when an explicit history exists.
+    /// Position of the sole current entry.
     current: usize,
 }
 
 #[derive(Deserialize)]
 struct Wire {
-    /// Explicit history when the object uses the newer format.
-    #[serde(default, deserialize_with = "history")]
-    locations: Option<Vec<Entry>>,
-}
-
-/// Only a missing history can select the legacy layout.
-fn history<'de, D: serde::Deserializer<'de>>(
-    decoder: D,
-) -> std::result::Result<Option<Vec<Entry>>, D::Error> {
-    Vec::deserialize(decoder).map(Some)
+    /// All placements. Every written object has one current entry.
+    locations: Vec<Entry>,
 }
 
 impl History {
-    /// Require one current row whenever a history is present.
+    /// Require one current row in the object's location history.
     pub(in crate::store) fn decode(record: &Value) -> Result<Self> {
-        let wire = Wire::deserialize(record)?;
-        let Some(entries) = wire.locations else {
-            return Ok(Self {
-                legacy: Some(RecordedExtent::deserialize(record)?),
-                entries: Vec::new(),
-                current: 0,
-            });
-        };
+        let Wire { locations: entries } = Wire::deserialize(record)?;
         let mut current = entries
             .iter()
             .enumerate()
@@ -144,7 +127,6 @@ impl History {
             "ambiguous current object location"
         );
         Ok(Self {
-            legacy: None,
             entries,
             current: index,
         })
@@ -152,31 +134,20 @@ impl History {
 
     /// Coordinates selected for new readers.
     pub(super) fn current(&self) -> &RecordedExtent {
-        self.legacy
-            .as_ref()
-            .unwrap_or_else(|| &self.entries[self.current].extent)
+        &self.entries[self.current].extent
     }
 
     /// Coordinates available to authenticate a retained view, including its older placement.
     pub(in crate::store) fn extents(&self) -> impl Iterator<Item = &RecordedExtent> {
-        self.legacy
-            .iter()
-            .chain(self.entries.iter().map(|entry| &entry.extent))
+        self.entries.iter().map(|entry| &entry.extent)
     }
 
     /// Retire the checked source and append the new current placement.
     pub(in crate::store) fn replace(
         mut self,
-        old: &Extent,
         replacement: &Extent,
         transaction: &str,
     ) -> Vec<Entry> {
-        if self.legacy.is_some() {
-            let mut legacy = Entry::new(old, transaction);
-            legacy.created_at = None;
-            legacy.transaction = None;
-            self.entries.push(legacy);
-        }
         let prior = &mut self.entries[self.current];
         prior.status = Status::Retired;
         prior.retired_at = Some(now());

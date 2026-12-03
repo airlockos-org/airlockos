@@ -53,7 +53,9 @@ impl Fixture {
                 0o600,
             )?;
         }
-        let mut value = serde_json::to_value(&source)?;
+        let mut placement = serde_json::to_value(&source)?;
+        placement["status"] = json!("current");
+        let mut value = json!({"locations":[placement]});
         for (key, field) in json!({
             "schema":"airlock.closure-store.object-tar-fragment.v1", "entry":"object",
             "path":"/nix/store/object", "tree_hash":"0".repeat(64), "transaction":"admission",
@@ -129,7 +131,7 @@ fn mirror_disagreement_refuses_before_canonical_publication() -> Result<()> {
     let request = fixture.request()?;
     let path = fixture.root().join("objects/metadata/object.json");
     let mut mirror: Value = read(&path)?;
-    mirror["tar_fragment"]["sha256"] = json!("0".repeat(64));
+    mirror["tar_fragment"]["locations"][0]["sha256"] = json!("0".repeat(64));
     write(&path, &mirror, 0o600)?;
     let canonical_path = segments::object_metadata(fixture.root(), "object")?;
     let canonical_before = fs::read(&canonical_path)?;

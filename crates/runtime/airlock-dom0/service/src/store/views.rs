@@ -1387,7 +1387,7 @@ mod image_index_tests {
             &json!({
                 "schema":"airlock.closure-store.object-tar-fragment.v1",
                 "path":format!("/nix/store/{object}"),"entry":object,"tree_hash":"b".repeat(64),
-                "segment_id":"000001","segment_offset":0,"size":512,"sha256":"a".repeat(64)
+                "locations":[{"status":"current","segment_id":"000001","segment_offset":0,"size":512,"sha256":"a".repeat(64)}]
             }),
             0o644,
         )?;

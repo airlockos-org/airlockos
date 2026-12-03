@@ -662,9 +662,6 @@ fn publish_fragment(
         /// Object identity common to the fragment and its mirror.
         #[serde(flatten)]
         owner: FragmentOwner,
-        /// Current placement duplicated for legacy extent readers.
-        #[serde(flatten)]
-        location: &'a Extent,
         /// Format of the admitted raw tar data.
         format: &'static str,
         /// Time the fragment was admitted.
@@ -682,7 +679,6 @@ fn publish_fragment(
         owner: FragmentOwner::Package {
             identity: identity.clone(),
         },
-        location,
         format: "posix-tar-fragment-v1",
         admitted_at: now(),
         transaction,
@@ -874,18 +870,18 @@ pub(super) fn eof(root: &Path, transaction: &str, target: u64) -> Result<Value> 
         /// Schema reserved for the shared tar trailer.
         #[serde(flatten)]
         owner: FragmentOwner,
-        /// First physical location of the trailer.
-        #[serde(flatten)]
-        location: Extent,
+        /// Physical placements of the shared trailer.
+        locations: [location::Entry; 1],
         /// Time the trailer was admitted.
         admitted_at: String,
         /// Transaction that wrote the trailer bytes.
         transaction: &'a str,
     }
 
+    let extent = append(root, temporary.path(), ".tar-eof", transaction, target)?;
     let value = WrittenTerminator {
         owner: FragmentOwner::Terminator {},
-        location: append(root, temporary.path(), ".tar-eof", transaction, target)?,
+        locations: [location::Entry::new(&extent, transaction)],
         admitted_at: now(),
         transaction,
     };

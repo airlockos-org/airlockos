@@ -843,10 +843,16 @@ fn interrupted_or_corrupt_compaction_preserves_selected_data() -> Result<()> {
         .unwrap()
         .path();
     let value = read(metadata)?;
-    let path = Path::new(value["segment_blob"].as_str().unwrap());
+    let current = value["locations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|location| location["status"] == "current")
+        .unwrap();
+    let path = Path::new(current["segment_blob"].as_str().unwrap());
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     let mut file = fs::OpenOptions::new().write(true).open(path)?;
-    file.seek(SeekFrom::Start(value["segment_offset"].as_u64().unwrap()))?;
+    file.seek(SeekFrom::Start(current["segment_offset"].as_u64().unwrap()))?;
     file.write_all(b"damaged")?;
     let before = snapshot(&store.pool)?;
     assert!(!common::run(&mut compact(&store), None)?.status.success());

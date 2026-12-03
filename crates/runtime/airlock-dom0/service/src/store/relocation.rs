@@ -144,15 +144,8 @@ fn publish_checked(publication: Publication, mut value: Value) -> Result<()> {
         "publication record differs from checked source"
     );
     let replacement = extent(request.target())?;
-    let old = extent(&source.location)?;
     let transaction = request.transaction();
-    let history = segments::History::decode(&value)?.replace(&old, &replacement, transaction);
-    for (key, field) in serde_json::to_value(&replacement)?
-        .as_object()
-        .context("invalid replacement extent")?
-    {
-        value[key] = field.clone();
-    }
+    let history = segments::History::decode(&value)?.replace(&replacement, transaction);
     value["locations"] = json!(history);
     value["relocated_at"] = json!(now());
     value["relocated_by_transaction"] = json!(transaction);
