@@ -490,8 +490,6 @@ fn diagnostic_fields(value: &impl Serialize) -> Result<serde_json::Map<String, V
 
 /// Preserve compatibility fields as diagnostics without shadowing the structured receipt.
 fn storage_diagnostics(view: &StoreView) -> Result<serde_json::Map<String, Value>> {
-    use std::path::PathBuf;
-
     #[derive(Serialize)]
     struct ViewDiagnostics<'a> {
         /// Canonical files and their integrity binding.
@@ -513,8 +511,8 @@ fn storage_diagnostics(view: &StoreView) -> Result<serde_json::Map<String, Value
     let mut diagnostics = diagnostic_fields(&ViewDiagnostics {
         binding: &view.binding,
         paths: view.paths.as_deref(),
-        canonical_image: view.canonical_image.as_ref().map(PathBuf::as_path),
-        canonical_object_refs: view.canonical_object_refs.as_ref().map(PathBuf::as_path),
+        canonical_image: view.canonical_image.as_deref(),
+        canonical_object_refs: view.canonical_object_refs.as_deref(),
         object_count: view.object_count,
     })?;
     diagnostics.extend(view.properties.clone());

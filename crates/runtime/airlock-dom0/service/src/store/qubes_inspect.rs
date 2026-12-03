@@ -61,7 +61,7 @@ enum Request {
         // Original writable identities and definitions retained before mutation.
         before: Snapshot,
         // Fresh snapshot inspected before database publication.
-        after: Snapshot,
+        after: Box<Snapshot>,
     },
     RequireStopped {
         // Upstream VM class checked again before its database is saved.
