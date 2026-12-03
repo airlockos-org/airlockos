@@ -199,12 +199,19 @@ struct PreparedSegment {
     id: String,
 }
 
+/// Successful preparation of the guest pool and its descriptors.
+#[derive(Serialize)]
+pub(super) struct PreparedPoolReport {
+    /// Completion state of the guest preparation operation.
+    status: &'static str,
+}
+
 pub(super) fn prepare_pool(
     root: &Path,
     descriptors: &Path,
     specs: &[PreparedSpec],
     runtime: &Path,
-) -> Result<Value> {
+) -> Result<PreparedPoolReport> {
     ensure!(
         !root.try_exists()? && !descriptors.try_exists()?,
         "prepared outputs must not already exist"
@@ -402,7 +409,7 @@ pub(super) fn prepare_pool(
             0o644,
         )?;
     }
-    Ok(json!({"status":"prepared"}))
+    Ok(PreparedPoolReport { status: "prepared" })
 }
 
 /// Authenticate each file once across descriptors of the same immutable pool, within this call only.
@@ -619,6 +626,21 @@ pub(super) fn verify_prepared(
     ))
 }
 
+/// Immutable seed evidence written before installation.
+#[derive(Serialize)]
+pub(super) struct PreparedHostReport {
+    /// Version of the unified seed receipt.
+    schema: &'static str,
+    /// Host boot systems present in this seed, in canonical order.
+    systems: Vec<String>,
+    /// Allocated size of the unified pool in bytes.
+    pool_allocated_bytes: u64,
+    /// Digest of the Nix registration being installed.
+    registration_sha256: String,
+    /// Builder accounting details attached to the seed receipt.
+    builder_cache: Value,
+}
+
 pub(super) fn prepare_host(
     seed: &Path,
     output: &Path,
@@ -626,7 +648,7 @@ pub(super) fn prepare_host(
     system: &str,
     choices: &host::HostAliases,
     builder_closure: Option<&Path>,
-) -> Result<Value> {
+) -> Result<PreparedHostReport> {
     mkdir(output)?;
     let root = output.join("pool");
     progress::phase("Copying prepared guest pool", || {
@@ -760,9 +782,19 @@ pub(super) fn prepare_host(
     write(&output.join("pool-fingerprints.json"), &fingerprints, 0o644)?;
 
     progress::phase("Writing unified-store receipt", || {
-        let receipt = json!({"schema":"airlock.unified-seed.v1","systems":systems,"pool_allocated_bytes":host::allocated(&root)?,"registration_sha256":hash(registration)?,
-            "builder_cache":super::build_cache::summary(&root)?});
-        write(&output.join("receipt.json"), &receipt, 0o644)?;
+        let receipt = PreparedHostReport {
+            schema: "airlock.unified-seed.v1",
+            systems,
+            pool_allocated_bytes: host::allocated(&root)?,
+            registration_sha256: hash(registration)?,
+            builder_cache: super::build_cache::summary(&root)?,
+        };
+        // Preserve the existing lexical JSON key order in the seed evidence.
+        write(
+            &output.join("receipt.json"),
+            &serde_json::to_value(&receipt)?,
+            0o644,
+        )?;
         Ok(receipt)
     })
 }

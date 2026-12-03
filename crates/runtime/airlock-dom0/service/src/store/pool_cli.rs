@@ -359,18 +359,17 @@ pub(super) fn run(command: Request) -> Result<Value> {
             generation,
         )?)?),
         Operation::Status(_) => maintenance::status(&root),
-        Operation::Recover(_) => super::segments::with_verification(|| maintenance::recover(&root)),
+        Operation::Recover(_) => {
+            super::segments::with_verification(|| maintenance::recover(&root))?.into_value()
+        }
         Operation::Gc {
             keep_generations,
             protections,
             ..
         } => super::segments::with_verification(|| {
-            Ok(serde_json::to_value(maintenance::gc(
-                &root,
-                keep_generations,
-                protections.decode(),
-            )?)?)
-        }),
+            maintenance::gc(&root, keep_generations, protections.decode())
+        })?
+        .into_value(),
         Operation::Compact {
             dry_run,
             threshold_percent,
@@ -387,6 +386,7 @@ pub(super) fn run(command: Request) -> Result<Value> {
                 target(segment_target_bytes)?,
                 dry_run,
             )
-        }),
+        })?
+        .into_value(),
     }
 }

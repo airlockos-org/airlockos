@@ -5,7 +5,6 @@ use super::fs::*;
 use airlock_nix_core::artifact::cache::{self, Fragment, Index};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use serde_json::Value;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -48,10 +47,7 @@ thread_local! {
 }
 
 /// Keep the explicit cache scoped to one image command, including error and unwind paths.
-pub(super) fn with(
-    path: Option<&Path>,
-    operation: impl FnOnce() -> Result<Value>,
-) -> Result<Value> {
+pub(super) fn with<T>(path: Option<&Path>, operation: impl FnOnce() -> Result<T>) -> Result<T> {
     let cache = if let Some(path) = path {
         let manifest: Manifest = read(path)?;
         ensure!(

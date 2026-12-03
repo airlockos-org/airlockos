@@ -227,7 +227,8 @@ fn execute(command: Request) -> Result<Value> {
                 let specs: Vec<prepared::PreparedSpec> = read(&specs)?;
                 prepared::prepare_pool(&root, &descriptors, &specs, &runtime_root)
             })
-        }),
+        })?
+        .into_value(),
         Operation::VerifyOutputs { root, descriptors } => {
             prepared::verify_outputs(&root, &descriptors)
         }
@@ -265,7 +266,8 @@ fn execute(command: Request) -> Result<Value> {
                     builder_closure.as_deref(),
                 )
             })
-        }),
+        })?
+        .into_value(),
         Operation::InstallHost {
             root,
             recovery_paths,

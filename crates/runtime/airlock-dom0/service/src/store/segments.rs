@@ -9,7 +9,7 @@ use airlock_deployment_core::retention::relocation::{
 use airlock_nix_core::{artifact::fragment::IndexEntry, identity::FileHash};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -892,7 +892,44 @@ thread_local! {
     static VERIFICATION: std::cell::RefCell<Option<Verification>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(super) fn with_verification(operation: impl FnOnce() -> Result<Value>) -> Result<Value> {
+/// Payload checks performed within the operation's verification scope.
+#[derive(Serialize)]
+struct VerificationMeasurements {
+    /// Payload bytes actually reread and hashed during the operation.
+    payload_bytes_hashed: u64,
+    /// Checks served by the scoped cache.
+    cache_hits: u64,
+    /// Wall-clock time the verification scope was active.
+    elapsed_seconds: f64,
+}
+
+/// Successful operation and the measurements observed while it ran.
+pub(super) struct VerifiedOperation<T> {
+    // Operation-specific fields kept typed until the command emits its reply.
+    outcome: T,
+    // Measurements from the enclosing scope take precedence in the flat reply.
+    verification: VerificationMeasurements,
+}
+
+impl<T: Serialize> VerifiedOperation<T> {
+    /// Produce the flat CLI report with the scope's authoritative verification counters.
+    pub(super) fn into_value(self) -> Result<Value> {
+        let mut output = serde_json::to_value(self.outcome)?;
+        output
+            .as_object_mut()
+            .context("verified operation must report a JSON object")?
+            .insert(
+                "verification".into(),
+                serde_json::to_value(self.verification)?,
+            );
+        Ok(output)
+    }
+}
+
+/// Run with an isolated cache, restoring the previous scope on return or unwind.
+pub(super) fn with_verification<T>(
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<VerifiedOperation<T>> {
     struct Reset(
         // Previous operation scope restored if validation or publication fails.
         Option<Verification>,
@@ -906,18 +943,25 @@ pub(super) fn with_verification(operation: impl FnOnce() -> Result<Value>) -> Re
 
     let _reset = Reset(VERIFICATION.replace(Some(Verification::default())));
     let started = std::time::Instant::now();
-    let mut result = operation()?;
-    VERIFICATION.with_borrow(|scope| {
-        if let Some(scope) = scope {
-            result["verification"] = json!({"payload_bytes_hashed": scope.bytes, "cache_hits": scope.hits, "elapsed_seconds": started.elapsed().as_secs_f64()});
+    let outcome = operation()?;
+    let verification = VERIFICATION.with_borrow(|scope| {
+        let scope = scope.as_ref().expect("verification scope is active");
+        VerificationMeasurements {
+            payload_bytes_hashed: scope.bytes,
+            cache_hits: scope.hits,
+            elapsed_seconds: started.elapsed().as_secs_f64(),
         }
     });
-    Ok(result)
+    Ok(VerifiedOperation {
+        outcome,
+        verification,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// A fragment occupies an interior byte range; its neighboring bytes are not part of its digest.
     fn fragment() -> Result<(tempfile::TempDir, Extent)> {
@@ -945,11 +989,18 @@ mod tests {
             assert_eq!(checked.location().offset, 7);
             assert_eq!(checked.end(), 15);
             assert_eq!(checked.backing(), claimed.segment_blob.to_str().unwrap());
+            let failed = with_verification(|| -> Result<()> {
+                check_extent(root, &claimed, true)?;
+                anyhow::bail!("nested verification failed")
+            });
+            assert!(failed.is_err());
             check_extent(root, &claimed, true)?;
-            Ok(json!({}))
+            Ok(json!({"status": "passed", "verification": "superseded"}))
         })?;
-        assert_eq!(result["verification"]["payload_bytes_hashed"], 8);
-        assert_eq!(result["verification"]["cache_hits"], 1);
+        let report = result.into_value()?;
+        assert_eq!(report["status"], "passed");
+        assert_eq!(report["verification"]["payload_bytes_hashed"], 8);
+        assert_eq!(report["verification"]["cache_hits"], 1);
 
         with_verification(|| {
             check_extent(root, &claimed, true)?;
@@ -960,7 +1011,7 @@ mod tests {
             assert!(check_extent(root, &claimed, true).is_err());
             // Metadata-only admission retains its existing explicit policy.
             check_extent(root, &claimed, false)?;
-            Ok(json!({}))
+            Ok(())
         })?;
         Ok(())
     }
@@ -1045,7 +1096,7 @@ mod tests {
             backing.write_all(&[0xff])?;
             backing.sync_all()?;
             assert!(admit(&root, &logical, &physical, "corrupt", SEGMENT_TARGET).is_err());
-            Ok(json!({}))
+            Ok(())
         })?;
         Ok(())
     }

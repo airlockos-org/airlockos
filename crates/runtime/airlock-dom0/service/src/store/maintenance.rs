@@ -595,7 +595,7 @@ pub(super) fn refresh_maps(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 #[derive(Serialize)]
-struct CompactionHeader<'a> {
+struct CompactionHeader {
     /// Version of the compaction result protocol.
     schema: &'static str,
     /// Successful planning or application.
@@ -603,7 +603,7 @@ struct CompactionHeader<'a> {
     /// Whether the operation only measured eligible work.
     dry_run: bool,
     /// Pool which was inspected.
-    pool_root: &'a Path,
+    pool_root: PathBuf,
     /// Utilization ceiling used when selecting candidates.
     threshold_percent: u64,
     /// Maximum number of candidates considered in this pass.
@@ -611,29 +611,38 @@ struct CompactionHeader<'a> {
     /// Configured size for new segment files.
     segment_target_bytes: u64,
     /// Candidates selected from the original inventory.
-    candidate_segments: &'a [&'a SegmentSummary],
+    candidate_segments: Vec<SegmentSummary>,
     /// Implemented compaction strategy.
     segment_compaction: &'static str,
 }
 
 #[derive(Serialize)]
-struct CompactionReport<'a, D: Serialize> {
+pub(super) struct CompactionReport {
     /// Fields shared by estimated and applied compaction reports.
     #[serde(flatten)]
-    header: CompactionHeader<'a>,
+    header: CompactionHeader,
     /// Measurements specific to the planning or execution path.
     #[serde(flatten)]
-    details: D,
+    details: CompactionDetails,
 }
 
 #[derive(Serialize)]
-struct CompactionEstimate<'a> {
+#[serde(untagged)]
+enum CompactionDetails {
+    /// Measurements from a dry run without any store changes.
+    Estimate(CompactionEstimate),
+    /// Outcome of copying fragments and retiring eligible backing files.
+    Applied(CompactionApplied),
+}
+
+#[derive(Serialize)]
+struct CompactionEstimate {
     /// Complete inventory at planning time.
-    segments: &'a [SegmentSummary],
+    segments: Vec<SegmentSummary>,
     /// Number of observed segments.
     segment_count: usize,
     /// Segments with neither current contents nor physical references.
-    directly_reclaimable_segments: &'a [&'a SegmentSummary],
+    directly_reclaimable_segments: Vec<SegmentSummary>,
     /// Number of fragments that would move.
     objects_to_move: usize,
     /// Estimated bytes to copy.
@@ -643,11 +652,11 @@ struct CompactionEstimate<'a> {
 }
 
 #[derive(Serialize)]
-struct MovedFragment<'a> {
+struct MovedFragment {
     /// Immutable object whose placement changed.
-    entry: &'a str,
+    entry: String,
     /// Original segment coordinate.
-    old_segment_id: &'a str,
+    old_segment_id: String,
     /// Original offset within the segment.
     old_segment_offset: u64,
     /// Replacement segment written by this attempt.
@@ -661,13 +670,13 @@ struct MovedFragment<'a> {
 }
 
 #[derive(Serialize)]
-struct CompactionApplied<'a> {
+struct CompactionApplied {
     /// No segment qualified for copying or immediate retirement.
     noop: bool,
     /// Durable compaction operation, null for an empty pass.
-    transaction: Option<&'a str>,
+    transaction: Option<String>,
     /// Successful location publications.
-    objects_moved: Vec<MovedFragment<'a>>,
+    objects_moved: Vec<MovedFragment>,
     /// Historical field retained as an empty list for this compaction strategy.
     objects_reused: [(); 0],
     /// Observed bytes written to replacement segments.
@@ -691,7 +700,7 @@ pub(super) fn compact(
     maximum: usize,
     target: u64,
     dry_run: bool,
-) -> Result<Value> {
+) -> Result<CompactionReport> {
     ensure!(
         (1..=100).contains(&threshold) && maximum > 0,
         "invalid compaction bounds"
@@ -730,19 +739,18 @@ pub(super) fn compact(
         schema: "airlock.closure-store.compaction.v1",
         status: "passed",
         dry_run,
-        pool_root: root,
+        pool_root: root.to_path_buf(),
         threshold_percent: threshold,
         max_segments: maximum,
         segment_target_bytes: target,
-        candidate_segments: &candidates,
+        candidate_segments: candidates.iter().map(|item| (*item).clone()).collect(),
         segment_compaction: "copy-and-switch",
     };
     if dry_run {
-        return Ok(serde_json::to_value(CompactionReport {
-            details: CompactionEstimate {
-                segments: &plan_inventory,
+        return Ok(CompactionReport {
+            details: CompactionDetails::Estimate(CompactionEstimate {
                 segment_count: plan_inventory.len(),
-                directly_reclaimable_segments: &zero,
+                directly_reclaimable_segments: zero.iter().map(|item| (*item).clone()).collect(),
                 objects_to_move: candidates
                     .iter()
                     .map(|segment| segment.current_live_entries.len())
@@ -752,9 +760,10 @@ pub(super) fn compact(
                     .map(|segment| segment.current_live_bytes)
                     .sum(),
                 bytes_reclaimable_now: zero.iter().map(|segment| segment.used_bytes).sum(),
-            },
+                segments: plan_inventory,
+            }),
             header,
-        })?);
+        });
     }
 
     let tx = transaction("compaction")?;
@@ -814,8 +823,8 @@ pub(super) fn compact(
             copied += extent.size;
             new_segments.insert(extent.segment_id.clone());
             moved.push(MovedFragment {
-                entry: name,
-                old_segment_id: &old.segment_id,
+                entry: name.clone(),
+                old_segment_id: old.segment_id.clone(),
                 old_segment_offset: old.segment_offset,
                 new_segment_id: extent.segment_id,
                 new_segment_offset: extent.segment_offset,
@@ -853,10 +862,10 @@ pub(super) fn compact(
     let retirement = delete_segments(root, &retirement_inventory, &protection)?;
     failpoint("compact-after-retirement")?;
     let dead: u64 = candidates.iter().map(|segment| segment.dead_bytes).sum();
-    Ok(serde_json::to_value(CompactionReport {
-        details: CompactionApplied {
+    Ok(CompactionReport {
+        details: CompactionDetails::Applied(CompactionApplied {
             noop,
-            transaction: (!noop).then_some(tx.as_str()),
+            transaction: (!noop).then_some(tx),
             objects_moved: moved,
             objects_reused: [],
             bytes_copied: copied,
@@ -865,12 +874,37 @@ pub(super) fn compact(
             segments_blocked_from_deletion: retirement.blocked_segments,
             views_refreshed: refreshed,
             write_amplification: copied as f64 / dead.max(1) as f64,
-        },
+        }),
         header,
-    })?)
+    })
 }
 
-pub(super) fn recover(root: &Path) -> Result<Value> {
+/// State repaired or discarded by one recovery pass.
+#[derive(Serialize)]
+pub(super) struct RecoveryReport {
+    /// Version of the recovery report.
+    schema: &'static str,
+    /// Successful completion of the pass.
+    status: &'static str,
+    /// Pool inspected and repaired.
+    pool_root: PathBuf,
+    /// Preparing transactions marked aborted.
+    aborted_transactions: Vec<PathBuf>,
+    /// Prepared manifests finalized from committed transactions.
+    finalized_generations: Vec<PathBuf>,
+    /// Unprotected generation directories discarded after incomplete admission.
+    removed_incomplete_generations: Vec<PathBuf>,
+    /// Runtime references released after reconciling attachment state.
+    removed_runtime_refs: Vec<PathBuf>,
+    /// Open segments sealed after their owning transaction aborted.
+    sealed_aborted_segments: Vec<String>,
+    /// Objects whose published fragment metadata was reconciled.
+    reconciled_objects: Vec<String>,
+    /// Canonical view maps refreshed after repair.
+    refreshed_blob_maps: Vec<PathBuf>,
+}
+
+pub(super) fn recover(root: &Path) -> Result<RecoveryReport> {
     let mut protected: BTreeSet<(String, u64)> = records::running_refs(root)?
         .into_iter()
         .map(|(_, value)| (value.domain, value.generation.get()))
@@ -1039,18 +1073,18 @@ pub(super) fn recover(root: &Path) -> Result<Value> {
     }
 
     let refreshed = refresh_maps(root)?;
-    Ok(json!({
-        "schema": "airlock.closure-store.recovery.v1",
-        "status": "passed",
-        "pool_root": root,
-        "aborted_transactions": aborted,
-        "finalized_generations": finalized,
-        "removed_incomplete_generations": removed,
-        "removed_runtime_refs": removed_runtime,
-        "sealed_aborted_segments": sealed,
-        "reconciled_objects": reconciled,
-        "refreshed_blob_maps": refreshed,
-    }))
+    Ok(RecoveryReport {
+        schema: "airlock.closure-store.recovery.v1",
+        status: "passed",
+        pool_root: root.to_path_buf(),
+        aborted_transactions: aborted,
+        finalized_generations: finalized,
+        removed_incomplete_generations: removed,
+        removed_runtime_refs: removed_runtime,
+        sealed_aborted_segments: sealed,
+        reconciled_objects: reconciled,
+        refreshed_blob_maps: refreshed,
+    })
 }
 
 pub(super) fn status(root: &Path) -> Result<Value> {

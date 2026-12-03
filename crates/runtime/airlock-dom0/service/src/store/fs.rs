@@ -4,7 +4,6 @@
 use airlock_nix_core::identity::FileHash;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -249,7 +248,9 @@ pub(super) fn image_build() -> bool {
     IMAGE_BUILD.get()
 }
 
-pub(super) fn with_image_build(operation: impl FnOnce() -> Result<Value>) -> Result<Value> {
+pub(super) fn with_image_build<T>(
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<super::segments::VerifiedOperation<T>> {
     struct Reset(
         // Previous reproducibility context restored on every exit path.
         bool,

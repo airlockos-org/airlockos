@@ -121,7 +121,7 @@ fn copied_extent_cannot_substitute_its_backing_path() -> Result<()> {
             "compaction",
         )?;
         assert!(copied(planned, &replacement).is_err());
-        Ok(json!({}))
+        Ok(())
     })?;
     Ok(())
 }
