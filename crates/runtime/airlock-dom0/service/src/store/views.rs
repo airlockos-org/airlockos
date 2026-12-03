@@ -1003,7 +1003,8 @@ mod image_index_tests {
             "root_artifact":null,"kernel_name":"","closure_hash":"e".repeat(64),
             "source_revision":request.revision,"lock_hash":request.lock_hash,
             "build_publication":{"schema":SCHEMA,"request_hash":request.fingerprint()?,
-                "result":request.result,"admission":"complete","publication":"complete","views":{}}});
+                "result":request.result,"build":"complete","admission":"complete","publication":"complete",
+                "adoption":"next-stopped-start","activated":false,"views":{}}});
         for role in ["sys-ctrl", "usr-assistant"] {
             let domain = format!("{role}-build-store");
             let image = root.join(format!("{role}.erofs"));
@@ -1025,6 +1026,7 @@ mod image_index_tests {
             )?;
             receipt["build_publication"]["views"][role] = builder;
         }
+        let receipt = serde_json::from_value(receipt)?;
         let check = || super::super::build_cache::completed_at(root, &request, &receipt);
         assert!(check()?);
         let descriptor = root.join("builders/sys-ctrl.json");

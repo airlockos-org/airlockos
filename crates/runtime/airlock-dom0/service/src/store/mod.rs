@@ -117,14 +117,17 @@ pub(crate) fn receive_build_cache(
     attempt: &str,
     binding: &str,
     mut saved: impl FnMut(&str, &serde_json::Value) -> anyhow::Result<()>,
-) -> anyhow::Result<serde_json::Value> {
+) -> anyhow::Result<(
+    AdmissionReceipt,
+    airlock_nix_core::build_cache::BuilderViews,
+)> {
     use anyhow::{Context, ensure};
     let root = std::path::Path::new(host::POOL);
     ensure!(
         gate.executing(attempt, binding),
         "build admission lacks durable authorization"
     );
-    let mut receipt = artifacts::receive(
+    let receipt = artifacts::receive(
         &mut crate::rpc::publication_input()?,
         &mut std::io::stdout().lock(),
         root,
@@ -134,11 +137,8 @@ pub(crate) fn receive_build_cache(
         artifacts::Expectation::Build(request),
     )?;
     saved("admission", &receipt)?;
-    let manifest = std::path::Path::new(
-        receipt["manifest"]
-            .as_str()
-            .context("missing admitted manifest")?,
-    );
+    let admission: AdmissionReceipt = serde_json::from_value(receipt)?;
+    let manifest = &admission.manifest;
     fs::pool_path(root, manifest)?;
     let registration = std::fs::read_to_string(
         manifest
@@ -150,8 +150,7 @@ pub(crate) fn receive_build_cache(
     let views = publish_build_cache(&registration, gate, attempt, binding, |role, view| {
         saved(role, view)
     })?;
-    receipt["builder_views"] = views;
-    Ok(receipt)
+    Ok((admission, serde_json::from_value(views)?))
 }
 
 /// Emit the same bounded duplex error used by ordinary artifact admission.

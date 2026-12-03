@@ -2,7 +2,7 @@
 //! Nix, and dom0 reauthenticates source approval before admitting and publishing them.
 
 use super::*;
-use airlock_nix_core::build_cache::{Request, SCHEMA, Tools};
+use airlock_nix_core::build_cache::{PublishedBuild, Request, SCHEMA, Tools};
 
 /// Send reusable inputs of this actual result; failure preserves the completed build for retry.
 pub(super) fn publish(
@@ -153,21 +153,11 @@ pub(super) fn publish(
 
 /// Require a protected completion reply bound to this exact build inventory.
 fn check_receipt(receipt: &Value, fingerprint: &LockHash, result: &StorePath) -> Result<()> {
+    let completed = PublishedBuild::deserialize(receipt)?;
     require(
-        receipt["schema"] == SCHEMA
-            && receipt["request_hash"] == json!(fingerprint)
-            && receipt["result"] == json!(result)
-            && receipt["activated"] == false
-            && receipt["build"] == "complete"
-            && receipt["admission"] == "complete"
-            && receipt["publication"] == "complete"
-            && receipt["adoption"] == "next-stopped-start"
-            && ["sys-ctrl", "usr-assistant"]
-                .iter()
-                .all(|role| receipt["views"][*role].is_object()),
+        completed.matches(fingerprint, result),
         "build completed; invalid build publication receipt",
-    )?;
-    Ok(())
+    )
 }
 
 /// Freeze the actual Nix result's reusable inputs once, after source approval.

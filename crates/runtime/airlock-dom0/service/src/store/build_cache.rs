@@ -6,7 +6,7 @@ use super::{builder, fs::*, generations, records};
 use airlock_deployment_core::retention::{
     Candidate, Generation, Pin, ProtectedGenerations, Protection,
 };
-use airlock_nix_core::build_cache::DOMAIN;
+use airlock_nix_core::build_cache::{BuildPublicationReceipt, DOMAIN};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -138,7 +138,7 @@ pub(super) fn summary(root: &Path) -> Result<Value> {
 /// fresh source authorization is required by the coordinator before this call.
 pub(crate) fn completed(
     request: &airlock_nix_core::build_cache::Request,
-    receipt: &Value,
+    receipt: &BuildPublicationReceipt,
 ) -> Result<bool> {
     completed_at(Path::new(super::host::POOL), request, receipt)
 }
@@ -147,10 +147,10 @@ pub(crate) fn completed(
 pub(super) fn completed_at(
     root: &Path,
     request: &airlock_nix_core::build_cache::Request,
-    receipt: &Value,
+    receipt: &BuildPublicationReceipt,
 ) -> Result<bool> {
     let _lock = PoolLock::acquire(&root.join("admission.lock"))?;
-    let admitted: super::AdmissionReceipt = serde_json::from_value(receipt.clone())?;
+    let admitted = &receipt.admission;
     admitted.check_transfer(
         &DOMAIN.parse()?,
         &airlock_nix_core::identity::SourceIdentity {
@@ -174,11 +174,9 @@ pub(super) fn completed_at(
     let manifest = records::generation(root, &namespace, admitted.generation.get())?;
     ensure!(
         manifest["system"] == json!(request.derivation)
-            && receipt["build_publication"]["schema"] == airlock_nix_core::build_cache::SCHEMA
-            && receipt["build_publication"]["request_hash"] == json!(request.fingerprint()?)
-            && receipt["build_publication"]["result"] == json!(request.result)
-            && receipt["build_publication"]["publication"] == "complete"
-            && receipt["build_publication"]["admission"] == "complete",
+            && receipt
+                .build_publication
+                .matches(&request.fingerprint()?, &request.result),
         "committed publication binding differs"
     );
     request.check_registration(&fs::read_to_string(
@@ -187,13 +185,16 @@ pub(super) fn completed_at(
             .join("registration"),
     )?)?;
     super::views::attachment_map(root, &manifest["store"])?;
-    for role in ["sys-ctrl", "usr-assistant"] {
+    for (role, published) in [
+        ("sys-ctrl", &receipt.build_publication.views.controller),
+        ("usr-assistant", &receipt.build_publication.views.assistant),
+    ] {
         let descriptor = root.join("builders").join(format!("{role}.json"));
         if !descriptor.try_exists()? {
             return Ok(false);
         }
         let current: Value = read(&descriptor)?;
-        if current != receipt["build_publication"]["views"][role] {
+        if current.as_object() != Some(published) {
             return Ok(false);
         }
         // Older descriptors have no immutable image digest; retain their normal

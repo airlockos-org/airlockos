@@ -7,7 +7,6 @@ use super::*;
 use airlock_deployment_core::attachment::runtime_namespace;
 use airlock_deployment_core::retention::Protection;
 use airlock_machine_planning::build_publication::{self as policy, Retirement};
-use serde::Deserialize;
 
 /// Complete bounded source inventory, retaining decoded maps only for the current record.
 struct Inventory {
@@ -15,24 +14,6 @@ struct Inventory {
     retire: Vec<Retirement>,
     // Live or deferred preparations protecting their full admitted derivation closure.
     protections: Vec<Protection>,
-}
-
-/// Protected record stages; a durable retirement intent cannot be used by a receiver.
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Stage {
-    /// Metadata and original review are durable; bulk transfer has not begun.
-    Prepared,
-    /// The receiver owns durable transfer intent.
-    Receiving,
-    /// Durable authorization permits the current pool transfer.
-    Authorized,
-    /// A failed attempt retains its original inputs for a freshly authorized retry.
-    Interrupted,
-    /// Complete builder views now retain the admitted inputs.
-    Committed,
-    /// Durable retirement intent ends receiver ownership and permits cleanup recovery.
-    Retiring,
 }
 
 /// Enumerate a bounded private namespace; malformed records remain errors, never empty state.
@@ -77,19 +58,6 @@ pub(super) fn capacity(directory: &Path, roots: &Path, identity: &LockHash) -> R
     Ok(())
 }
 
-/// Decode the exact original request before an observation can affect ownership.
-fn request(record: &Value, identity: &LockHash) -> Result<Request> {
-    let request: Request = serde_json::from_value(record["request"].clone())?;
-    request.validate()?;
-    ensure!(
-        record["schema"] == SCHEMA
-            && record["request_hash"] == json!(identity)
-            && request.fingerprint()? == *identity,
-        "build preparation record identity differs"
-    );
-    Ok(request)
-}
-
 impl Coordinator {
     /// Keep all preparations in the machine's complete protection inventory until retirement.
     pub(in crate::coordinator) fn build_cache_protections(&self) -> Result<Vec<Protection>> {
@@ -121,8 +89,9 @@ impl Coordinator {
                 .context("invalid build preparation filename")?
                 .parse()?;
             known.insert(identity.to_string());
-            let record: Value = state::read(&path)?;
-            let request = request(&record, &identity)?;
+            let record: Journal = state::read(&path)?;
+            record.check_request(&identity)?;
+            let request = &record.request;
             if maximum == 0 {
                 inventory.protections.push(Protection::System {
                     domain: runtime_namespace(airlock_nix_core::build_cache::DOMAIN),
@@ -130,12 +99,8 @@ impl Coordinator {
                 });
                 continue;
             }
-            let stage: Stage = serde_json::from_value(record["status"].clone())?;
-            let completed = matches!(stage, Stage::Committed | Stage::Retiring);
-            let same_boot = record["boot_id"]
-                .as_str()
-                .context("missing build boot identity")?
-                == boot.as_str();
+            let completed = matches!(record.stage, Stage::Committed { .. } | Stage::Retiring);
+            let same_boot = record.boot_id == boot;
             let live = if same_boot && !completed {
                 let approval_path = self.review_path(&request.review_authorization);
                 let approval: Option<ApprovalRecord> = state::optional(&approval_path)?;
@@ -144,9 +109,9 @@ impl Coordinator {
                     approval.request_id == request.review_authorization
                         && approval.status == ApprovalStatus::Approved
                         && approval.review_fingerprint.is_some()
-                        && approval.binding == Self::build_binding(&request)
+                        && approval.binding == Self::build_binding(request)
                         && baseline.as_ref() == Some(&approval.baseline_state)
-                        && record["approval_hash"]
+                        && record.approval_hash.as_str()
                             == state::digest(&serde_json::to_value(&approval)?)?
                 } else {
                     false
@@ -200,10 +165,11 @@ impl Coordinator {
             let identity: LockHash = retirement.identity().parse()?;
             let journal = directory.join(format!("{identity}.json"));
             let mut expected = None;
-            if let Some(mut record) = state::optional::<Value>(&journal)? {
+            if let Some(mut record) = state::optional::<Journal>(&journal)? {
                 state::trusted(&journal)?;
-                expected = Some(request(&record, &identity)?.derivation);
-                record["status"] = json!("retiring");
+                record.check_request(&identity)?;
+                expected = Some(record.request.derivation.clone());
+                record.stage = Stage::Retiring;
                 state::save(&journal, &record)?;
             }
             let pin = roots.join(retirement.identity());

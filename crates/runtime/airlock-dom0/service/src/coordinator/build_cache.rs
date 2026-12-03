@@ -6,12 +6,18 @@
 use super::*;
 use airlock_deployment_core::publication::{Event, Publication};
 use airlock_nix_core::{
-    build_cache::{Request, SCHEMA, Tools},
+    build_cache::{
+        BuildPublicationReceipt, PublicationSchema, PublishedBuild, Request, SCHEMA, Tools,
+    },
     identity::LockHash,
 };
 use std::fs::File;
 
+mod journal;
+
 mod retention;
+
+use journal::{Attempt, Journal, Stage};
 
 /// Temporary Nix roots are owned by protected preparation records, never by the guest.
 const METADATA_ROOTS: &str = "/nix/var/nix/gcroots/airlock-build-publications";
@@ -55,27 +61,35 @@ impl Coordinator {
         let fingerprint = request.fingerprint()?;
         let directory = self.state.join("build-publications");
         let path = directory.join(format!("{fingerprint}.json"));
-        let previous: Option<Value> = state::optional(&path)?;
-        let approval_hash = state::digest(&serde_json::to_value(&approval)?)?;
+        let previous: Option<Journal> = state::optional(&path)?;
+        let approval_hash: LockHash = state::digest(&serde_json::to_value(&approval)?)?.parse()?;
+        let boot_id = state::boot_id()?;
         if let Some(previous) = &previous {
+            previous.check_request(&fingerprint)?;
             ensure!(
-                previous["request"] == serde_json::to_value(&request)?,
+                previous.request == request,
                 "build preparation identity conflict"
             );
-            if airlock_deployment_core::publication::completion_matches(
-                previous["status"] == "committed",
-                previous["request_hash"].as_str().unwrap_or_default(),
-                fingerprint.as_str(),
-                previous["approval_hash"].as_str().unwrap_or_default(),
-                &approval_hash,
-                previous["boot_id"].as_str().unwrap_or_default(),
-                state::boot_id()?.as_str(),
-            ) && crate::store::completed_build_cache(&request, &previous["receipt"])?
+            ensure!(
+                !matches!(previous.stage, Stage::Retiring),
+                "build preparation is retiring; finish retirement before preparing again"
+            );
+            if let Stage::Committed { receipt, .. } = &previous.stage
+                && airlock_deployment_core::publication::completion_matches(
+                    true,
+                    previous.request_hash.as_str(),
+                    fingerprint.as_str(),
+                    previous.approval_hash.as_str(),
+                    approval_hash.as_str(),
+                    previous.boot_id.as_str(),
+                    boot_id.as_str(),
+                )
+                && crate::store::completed_build_cache(&request, receipt)?
             {
                 release_metadata_root(&fingerprint)?;
-                let mut receipt = previous["receipt"]["build_publication"].clone();
-                receipt["reused"] = json!(true);
-                return Ok(receipt);
+                let mut published = receipt.build_publication.clone();
+                published.reused = Some(true);
+                return Ok(serde_json::to_value(published)?);
             }
         }
         Tools {
@@ -99,18 +113,29 @@ impl Coordinator {
             std::os::unix::fs::symlink(request.derivation.as_str(), &pin)?;
         }
         File::open(roots)?.sync_all()?;
-        let record = json!({"schema":SCHEMA, "request":request, "request_hash":fingerprint,
-            "approval_hash":approval_hash, "boot_id":state::boot_id()?, "metadata_root":pin,
-            "status":"prepared", "previous_progress":previous.and_then(|v|v.get("progress").cloned())});
+        let record = Journal {
+            schema: PublicationSchema::V1,
+            request,
+            request_hash: fingerprint,
+            approval_hash,
+            boot_id,
+            metadata_root: pin,
+            stage: Stage::Prepared,
+            previous_progress: previous.and_then(|journal| journal.stage.into_progress()),
+        };
         state::save(&path, &record)?;
         Ok(
-            json!({"schema":SCHEMA, "request_hash":fingerprint, "result":request.result,
+            json!({"schema":SCHEMA, "request_hash":record.request_hash, "result":record.request.result,
             "build":"complete", "admission":"prepared", "publication":"pending", "activated":false}),
         )
     }
 
     /// Receive directly into the shared pool, then reconcile additive successors under fresh approval.
-    pub fn receive_build_cache(&self, token: &LockHash, caller: &str) -> Result<Value> {
+    pub fn receive_build_cache(
+        &self,
+        token: &LockHash,
+        caller: &str,
+    ) -> Result<BuildPublicationReceipt> {
         ensure!(caller == "sys-ctrl", "build publication requires sys-ctrl");
         let _guard = MachineLock::acquire(
             &self.state,
@@ -124,93 +149,111 @@ impl Coordinator {
             .join("build-publications")
             .join(format!("{token}.json"));
         state::trusted(&journal)?;
-        let mut record: Value = state::read(&journal)?;
+        let mut record: Journal = state::read(&journal)?;
         ensure!(
-            record["status"] != "retiring",
+            !matches!(record.stage, Stage::Retiring),
             "build preparation is retiring; prepare the approved build again"
         );
-        let request: Request = serde_json::from_value(record["request"].clone())?;
-        request.validate()?;
+        record.check_request(token)?;
         ensure!(
-            request.fingerprint()? == *token
-                && record["schema"] == SCHEMA
-                && record["boot_id"] == json!(state::boot_id()?),
-            "build preparation is invalid or stale"
+            record.boot_id == state::boot_id()?,
+            "build preparation is stale"
         );
+        let request = &record.request;
         let approval = self.approved_review(
             &request.review_authorization,
             &request.revision,
             &request.lock_hash,
         )?;
         ensure!(
-            approval.binding == Self::build_binding(&request)
-                && record["approval_hash"] == state::digest(&serde_json::to_value(&approval)?)?,
+            approval.binding == Self::build_binding(request)
+                && record.approval_hash.as_str()
+                    == state::digest(&serde_json::to_value(&approval)?)?,
             "protected source approval changed before build admission"
         );
         Tools {
             nix: "nix",
             nix_store: "nix-store",
         }
-        .prepare(&request)?;
+        .prepare(request)?;
         let attempt = format!(
             "{boot}:{pid}:{time}",
             boot = state::boot_id()?,
             pid = std::process::id(),
             time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         );
-        let binding = state::digest(&json!({"request":request, "approval":approval}))?;
-        let mut gate = Publication::new(attempt.clone(), binding.clone());
-        record["attempt"] = json!(attempt);
-        record["binding"] = json!(binding);
-        record["status"] = json!("receiving");
-        record["progress"] = json!({});
+        let binding: LockHash =
+            state::digest(&json!({"request":request, "approval":approval}))?.parse()?;
+        let mut gate = Publication::new(attempt.clone(), binding.to_string());
+        let active = Attempt {
+            attempt: attempt.clone(),
+            binding: binding.clone(),
+            progress: BTreeMap::new(),
+        };
+        record.stage = Stage::Receiving { active };
         state::save(&journal, &record)?;
         gate.advance(Event::IntentSaved);
-        record["status"] = json!("authorized");
+        let Stage::Receiving { active } = record.stage else {
+            bail!("publication intent was not saved");
+        };
+        record.stage = Stage::Authorized { active };
         state::save(&journal, &record)?;
         gate.advance(Event::ApprovalSaved);
         ensure!(
-            gate.begin(&attempt, &binding),
+            gate.begin(&attempt, binding.as_str()),
             "publication intent was not acknowledged"
         );
         let _recording = self.progress(&format!(
             "build-{review}",
             review = request.review_authorization
         ));
+        // Keep the immutable transfer request separate from the journal updates saved by the callback.
+        let transfer_request = record.request.clone();
         let received = crate::store::receive_build_cache(
-            &request,
+            &transfer_request,
             &gate,
             &attempt,
-            &binding,
+            binding.as_str(),
             |stage, observation| {
-                record["progress"][stage] = observation.clone();
+                let Stage::Authorized { active } = &mut record.stage else {
+                    bail!("publication attempt is not authorized");
+                };
+                active.progress.insert(stage.into(), observation.clone());
                 state::save(&journal, &record)
             },
         );
+        let Stage::Authorized { active } = record.stage else {
+            bail!("publication attempt lost its authorization");
+        };
         match received {
-            Ok(mut receipt) => {
+            Ok((admission, views)) => {
                 gate.advance(Event::Verified);
-                receipt["build_publication"] = json!({"schema":SCHEMA, "request_hash":token,
-                    "result":request.result, "build":"complete", "admission":"complete",
-                    "publication":"complete", "views":receipt["builder_views"],
-                    "adoption":"next-stopped-start", "activated":false});
-                receipt
-                    .as_object_mut()
-                    .context("invalid admission receipt")?
-                    .remove("builder_views");
-                record["status"] = json!("committed");
-                record["receipt"] = receipt.clone();
+                let receipt = BuildPublicationReceipt {
+                    admission,
+                    build_publication: PublishedBuild::new(
+                        token.clone(),
+                        record.request.result.clone(),
+                        views,
+                    ),
+                };
+                record.stage = Stage::Committed {
+                    active,
+                    receipt: Box::new(receipt),
+                };
                 state::save(&journal, &record)?;
                 // Committed pool generations now retain the source and recipe objects.
-                // Release temporary host-store ownership only after that acknowledgement;
-                // an interrupted attempt keeps its recorded root for recovery/retirement.
                 release_metadata_root(token)?;
-                Ok(receipt)
+                let Stage::Committed { receipt, .. } = record.stage else {
+                    bail!("publication receipt was not committed");
+                };
+                Ok(*receipt)
             }
             Err(error) => {
                 gate.advance(Event::Interrupted);
-                record["status"] = json!("interrupted");
-                record["error"] = json!(format!("{error:#}"));
+                record.stage = Stage::Interrupted {
+                    active,
+                    error: format!("{error:#}"),
+                };
                 state::save(&journal, &record)?;
                 Err(error
                     .context("admission/publication may be partial; retry the same approved build"))

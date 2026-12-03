@@ -3,9 +3,11 @@
 //! selects reusable build inputs, never authority. Dom0 separately authenticates review.
 
 use crate::{
+    admission::AdmissionReceipt,
     identity::{GitRevision, GuestName, LockHash, ReviewId},
     runtime::process,
     store_path::StorePath,
+    wire::string_enum,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -18,7 +20,7 @@ use std::{
 };
 
 /// Publication protocol, distinct from deployment and guest activation.
-pub const SCHEMA: &str = "airlock.build-publication.v1";
+pub const SCHEMA: &str = PublicationSchema::V1.as_str();
 
 /// Retained software namespace for admitted compilation inputs; it is never a guest activation target.
 pub const DOMAIN: &str = "sys-ctrl-build-inputs";
@@ -30,7 +32,7 @@ pub const MAX_PATHS: usize = airlock_machine_planning::build_publication::MAX_OB
 pub const MAX_BYTES: u64 = airlock_machine_planning::build_publication::MAX_BYTES;
 
 /// Exact approved build and requested immutable objects. Decoding this grants no authority.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     /// Closed protocol version checked before import.
@@ -109,6 +111,100 @@ impl Request {
         )
         .parse()?)
     }
+}
+
+string_enum! {
+    /// Wire version of a protected build publication.
+    pub enum PublicationSchema ("build publication schema") {
+        /// Compilation inputs have a separate lifecycle from guest activation.
+        V1 => "airlock.build-publication.v1",
+    }
+}
+
+string_enum! {
+    /// Outcome required for each stage in a completed publication receipt.
+    enum Complete ("completed publication stage") {
+        /// The stage finished and its receipt has been published.
+        Complete => "complete",
+    }
+}
+
+string_enum! {
+    /// When builder VMs change to their newly published views.
+    enum Adoption ("builder adoption") {
+        /// The existing builder remains attached until the next stopped start.
+        NextStoppedStart => "next-stopped-start",
+    }
+}
+
+/// Published views for both existing build consumers, retained for exact descriptor comparison.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BuilderViews {
+    /// Complete descriptor of the controller's builder view.
+    #[serde(rename = "sys-ctrl")]
+    pub controller: serde_json::Map<String, Value>,
+    /// Complete descriptor of the assistant's builder view.
+    #[serde(rename = "usr-assistant")]
+    pub assistant: serde_json::Map<String, Value>,
+}
+
+/// Completed admission and publication associated with one exact build.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PublishedBuild {
+    /// Expected publication wire version.
+    schema: PublicationSchema,
+    /// Exact originally authorized build inventory.
+    request_hash: LockHash,
+    /// Completed build result associated with the reusable inputs.
+    result: StorePath,
+    /// Builder finished before any pool publication.
+    build: Complete,
+    /// Inputs were admitted into the pool.
+    admission: Complete,
+    /// Both successor views are durable.
+    publication: Complete,
+    /// Descriptors that each successor must still match when reusing the receipt.
+    pub views: BuilderViews,
+    /// Timing of adoption by the builder VM lifecycle.
+    adoption: Adoption,
+    /// Build publication never activates a guest.
+    activated: bool,
+    /// Present when the coordinator checked and reused the existing publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused: Option<bool>,
+}
+
+impl PublishedBuild {
+    /// Report completion after dom0 has admitted inputs and published both views.
+    pub fn new(request_hash: LockHash, result: StorePath, views: BuilderViews) -> Self {
+        Self {
+            schema: PublicationSchema::V1,
+            request_hash,
+            result,
+            build: Complete::Complete,
+            admission: Complete::Complete,
+            publication: Complete::Complete,
+            views,
+            adoption: Adoption::NextStoppedStart,
+            activated: false,
+            reused: None,
+        }
+    }
+
+    /// Match the receipt to the original build and ensure it claims no activation.
+    pub fn matches(&self, request_hash: &LockHash, result: &StorePath) -> bool {
+        &self.request_hash == request_hash && &self.result == result && !self.activated
+    }
+}
+
+/// Receipt from the build admission channel after both builder views are published.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct BuildPublicationReceipt {
+    /// Pool claim to check against the retained admission manifest.
+    #[serde(flatten)]
+    pub admission: AdmissionReceipt,
+    /// Completed publication of the admitted inputs.
+    pub build_publication: PublishedBuild,
 }
 
 /// Installed Nix adapters; callers choose the existing worker overlay or host store.
