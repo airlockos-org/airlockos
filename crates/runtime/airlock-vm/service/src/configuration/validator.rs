@@ -4,16 +4,18 @@ use super::{Config, io};
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
-        ArtifactHashes, PreparedArchive, PreparedSource, ValidationRecord, ValidationSchema,
-        ValidatorRole, file_hash,
+        ArtifactHashes, CheckKind, CheckOutcome, PreparedArchive, PreparedSource, ValidationCheck,
+        ValidationRecord, ValidationSchema, ValidatorRole, file_hash,
         system::{Dom0, SourceDescriptor, SystemConfiguration, activation_path, direct_path},
     },
+    identity::GitRevision,
     runtime::process,
 };
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -24,29 +26,25 @@ use std::{
 /// Captured validation evidence and first failure, kept distinct from the archive payload.
 struct Validation {
     /// Candidate source identity checked against the Git bundle and checkout.
-    commit: String,
+    commit: GitRevision,
     /// Overall status becomes failed at the first failed check and never returns to passed.
-    status: &'static str,
+    status: CheckStatus,
     /// First meaningful failure; subsequent checks still retain their individual results.
     reason: String,
     /// Existing check records consumed by dom0 and local staging validation.
-    checks: Vec<Value>,
+    checks: Vec<ValidationCheck>,
 }
 
 impl Validation {
     /// Publish the shared receipt shape; only successful evaluation can supply complete content hashes.
-    fn record(&self, directory: &Path, prepared: bool) -> Result<ValidationRecord> {
+    fn record(self, directory: &Path, prepared: bool) -> Result<ValidationRecord> {
         Ok(ValidationRecord {
             schema: ValidationSchema::V2,
-            status: if self.status == "passed" {
-                CheckStatus::Passed
-            } else {
-                CheckStatus::Failed
-            },
-            reason: self.reason.clone(),
+            status: self.status,
+            reason: self.reason,
             validator_role: ValidatorRole::Validator,
-            commit: self.commit.parse()?,
-            artifacts: if self.status == "passed" {
+            commit: self.commit,
+            artifacts: if self.status == CheckStatus::Passed {
                 Some(ArtifactHashes::read(directory)?)
             } else {
                 None
@@ -59,35 +57,44 @@ impl Validation {
             } else {
                 None
             },
-            checks: self
-                .checks
-                .iter()
-                .cloned()
-                .map(serde_json::from_value)
-                .collect::<Result<_, _>>()?,
+            checks: self.checks,
         })
     }
 
     /// Add one check and preserve the first failed reason while continuing independent checks.
-    fn check(&mut self, name: &str, result: Result<()>, reason: &str, mut evidence: Value) -> bool {
-        let passed = result.is_ok();
-        evidence["name"] = json!(name);
-        evidence["status"] = json!(if passed { "passed" } else { "failed" });
-        if let Err(error) = result {
-            evidence["error"] = json!(format!("{error:#}"));
-            if self.status == "passed" {
-                self.status = "failed";
-                self.reason = reason.into();
+    fn check(
+        &mut self,
+        name: CheckKind,
+        result: Result<()>,
+        reason: &str,
+        mut details: BTreeMap<String, Value>,
+    ) -> bool {
+        let status = match result {
+            Ok(()) => CheckOutcome::Passed,
+            Err(error) => {
+                details.insert("error".into(), format!("{error:#}").into());
+                if self.status == CheckStatus::Passed {
+                    self.status = CheckStatus::Failed;
+                    self.reason = reason.into();
+                }
+                CheckOutcome::Failed
             }
-        }
-        self.checks.push(evidence);
-        passed
+        };
+        self.checks.push(ValidationCheck {
+            name,
+            status,
+            details,
+        });
+        status == CheckOutcome::Passed
     }
 
     /// Record a deliberately skipped dependent check without granting it success.
-    fn skip(&mut self, name: &str, log: &Path) {
-        self.checks
-            .push(json!({"name":name,"status":"skipped","log":log}));
+    fn skip(&mut self, name: CheckKind, log: &Path) {
+        self.checks.push(ValidationCheck {
+            name,
+            status: CheckOutcome::Skipped,
+            details: [("log".into(), json!(log))].into(),
+        });
     }
 }
 
@@ -308,32 +315,39 @@ pub(super) fn execute(config: &Config) -> Result<()> {
     let logs = validation_dir.join("logs");
     fs::create_dir_all(&logs)?;
     let mut validation = Validation {
-        commit: revision.to_string(),
-        status: "passed",
+        commit: revision.clone(),
+        status: CheckStatus::Passed,
         reason: "validation passed".into(),
-        checks: vec![
-            json!({"name":"candidate-manifest","status":"passed","manifest":directory.join("manifest.json")}),
-            json!({"name":"git-bundle-verify","status":"passed","log":directory.join("bundle-verify.log")}),
-            json!({"name":"git-clone","status":"passed","log":directory.join("snapshot-git-clone.log")}),
-        ],
+        checks: [
+            (CheckKind::Manifest, "manifest", "manifest.json"),
+            (CheckKind::Bundle, "log", "bundle-verify.log"),
+            (CheckKind::Clone, "log", "snapshot-git-clone.log"),
+        ]
+        .into_iter()
+        .map(|(name, field, file)| ValidationCheck {
+            name,
+            status: CheckOutcome::Passed,
+            details: [(field.into(), json!(directory.join(file)))].into(),
+        })
+        .collect(),
     };
     validation.check(
-        "git-clean",
+        CheckKind::Clean,
         if dirty.is_empty() {
             Ok(())
         } else {
             Err(anyhow::anyhow!("validated candidate worktree is dirty"))
         },
         "validated candidate worktree is dirty",
-        json!({"details":dirty}),
+        [("details".into(), dirty.clone().into())].into(),
     );
     if !dirty.is_empty() {
-        let record = serde_json::to_value(validation.record(directory, false)?)?;
+        let record = validation.record(directory, false)?;
         io::save(&validation_dir.join(format!("{revision}.json")), &record)?;
         anyhow::bail!("validated candidate worktree is dirty");
     }
     let mut prepared_source = false;
-    if validation.status == "passed" && worktree.join("Cargo.toml").is_file() {
+    if validation.status == CheckStatus::Passed && worktree.join("Cargo.toml").is_file() {
         let prepared = io::run(
             Command::new("make")
                 .current_dir(&worktree)
@@ -384,10 +398,10 @@ pub(super) fn execute(config: &Config) -> Result<()> {
         Err(anyhow::anyhow!("flake.nix is missing"))
     };
     let flake_ok = validation.check(
-        "nix-flake-check-no-build",
+        CheckKind::Flake,
         flake_result,
         "nix flake check --no-build failed",
-        json!({"log":flake_log}),
+        [("log".into(), json!(flake_log))].into(),
     );
     let full_log = logs.join(format!("flake-check-build-{revision}.log"));
     if flake_ok && full == "1" {
@@ -406,27 +420,27 @@ pub(super) fn execute(config: &Config) -> Result<()> {
             &full_log,
         );
         validation.check(
-            "nix-flake-check",
+            CheckKind::FullBuild,
             result,
             "nix flake check failed",
-            json!({"log":full_log}),
+            [("log".into(), json!(full_log))].into(),
         );
     } else {
         fs::write(&full_log, "full flake build skipped\n")?;
-        validation.skip("nix-flake-check", &full_log);
+        validation.skip(CheckKind::FullBuild, &full_log);
     }
     for (component, eval_name, schema_name, refs_name) in [
         (
             "topology",
-            "nix-eval-airlock-topology",
-            "airlock-topology-json",
-            "nix-template-source-refs-dry-run",
+            CheckKind::TopologyEval,
+            CheckKind::TopologySchema,
+            CheckKind::TopologyReferences,
         ),
         (
             "system",
-            "nix-eval-airlock-system",
-            "airlock-system-json",
-            "nix-system-source-refs-dry-run",
+            CheckKind::SystemEval,
+            CheckKind::SystemSchema,
+            CheckKind::SystemReferences,
         ),
     ] {
         let output = directory.join(format!("{component}.json"));
@@ -445,7 +459,17 @@ pub(super) fn execute(config: &Config) -> Result<()> {
             Some(&output),
             &log,
         );
-        let passed = validation.check(eval_name, result, &format!("nix eval .#airlock.{component} failed"), json!({"attr":format!("airlock.{component}"),"output":format!("{component}.json"),"log":log}));
+        let passed = validation.check(
+            eval_name,
+            result,
+            &format!("nix eval .#airlock.{component} failed"),
+            [
+                ("attr".into(), format!("airlock.{component}").into()),
+                ("output".into(), format!("{component}.json").into()),
+                ("log".into(), json!(log)),
+            ]
+            .into(),
+        );
         let schema_log = logs.join(format!("{component}-json-{revision}.log"));
         let refs_log = logs.join(format!("{component}-source-refs-{revision}.log"));
         if passed {
@@ -465,7 +489,11 @@ pub(super) fn execute(config: &Config) -> Result<()> {
                 schema_name,
                 schema,
                 &format!("evaluated airlock.{component} JSON validation failed"),
-                json!({"path":format!("{component}.json"),"log":schema_log}),
+                [
+                    ("path".into(), format!("{component}.json").into()),
+                    ("log".into(), json!(schema_log)),
+                ]
+                .into(),
             );
             let refs = document
                 .and_then(|document| source_checks(config, &worktree, &document, &refs_log));
@@ -477,19 +505,20 @@ pub(super) fn execute(config: &Config) -> Result<()> {
                 } else {
                     "template source reference dry-run failed"
                 },
-                json!({"log":refs_log}),
+                [("log".into(), json!(refs_log))].into(),
             );
         } else {
             validation.skip(schema_name, &schema_log);
             validation.skip(refs_name, &refs_log);
         }
     }
-    let record = serde_json::to_value(validation.record(directory, prepared_source)?)?;
+    let record = validation.record(directory, prepared_source)?;
     io::save(&validation_dir.join(format!("{revision}.json")), &record)?;
     io::save(&directory.join("validation.json"), &record)?;
     ensure!(
-        validation.status == "passed",
-        "candidate validation failed: {record}"
+        record.status == CheckStatus::Passed,
+        "candidate validation failed: {record}",
+        record = serde_json::to_string(&record)?
     );
     let mut members = vec![
         "config.bundle",
