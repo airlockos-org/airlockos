@@ -3,51 +3,144 @@
 //! native Rust; common VM requests retain their existing deployment gates.
 
 use super::*;
-use crate::{model::Record, process::Runner};
+use crate::{
+    model::{Backend, Record, VmReference},
+    process::Runner,
+};
 use airlock_deployment_core::configuration::{self, Definition, Helper, Kind, Setting};
+use serde::Deserialize;
 use serde_json::Value;
-use std::{ffi::OsString, path::Path, time::Duration};
+use std::{collections::BTreeMap, ffi::OsString, path::Path, time::Duration};
 
-/// Normalize values exactly as the setup wire protocol: booleans use Qubes spelling.
-fn value(v: &Value) -> Result<String> {
-    Ok(match v {
-        Value::Null => "none".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        _ => anyhow::bail!("Qubes setting must be a scalar"),
-    })
+/// The configuration portion of a topology, including supported partial setup inputs.
+#[derive(Deserialize)]
+struct ConfigurationTopology {
+    /// Every declared VM and the properties set by the common Qubes reconciler.
+    domains: BTreeMap<GuestName, DeclaredDomain>,
 }
 
-/// Decode one named settings map, refusing malformed containers and service values.
-fn settings(domain: &Value, name: &str) -> Result<Vec<Setting>> {
-    let Some(values) = domain.get(name) else {
-        return Ok(Vec::new());
-    };
-    let values = values
-        .as_object()
-        .context("Qubes settings must be an object")?;
+#[derive(Deserialize)]
+struct DeclaredDomain {
+    /// Known backend, or an older non-native VM declaration.
+    #[serde(default)]
+    backend: DeclaredBackend,
+    /// Qubes class override. Omission uses the setup default for the backend.
+    #[serde(rename = "class")]
+    class_name: Option<String>,
+    /// Optional Qubes label.
+    label: Option<String>,
+    /// Scalar property requests, including explicit clears.
+    #[serde(default)]
+    prefs: BTreeMap<String, QubesScalar>,
+    /// Scalar feature requests, including explicit clears.
+    #[serde(default)]
+    features: BTreeMap<String, QubesScalar>,
+    /// Boolean Qubes service selections.
+    #[serde(default)]
+    services: BTreeMap<String, bool>,
+    /// Optional NetVM override, with distinct inherit and disable forms.
+    #[serde(default)]
+    netvm: VmReference,
+    /// Optional template supplied when creating the VM.
+    #[serde(default)]
+    template: VmReference,
+}
+
+/// Reuse the admitted Backend for Hermit. Legacy Qubes setup only needs a Nix role marker.
+#[derive(Default)]
+enum DeclaredBackend {
+    /// Older VM configurations can have an absent or non-native backend.
+    #[default]
+    Other,
+    /// NixOS store configuration is handled by the native backend adapter.
+    Nix,
+    /// Admitted native executable definition.
+    Hermit(Box<Backend>),
+}
+
+#[derive(Deserialize)]
+struct BackendMarker {
+    /// Topology backend discriminator, if specified by this declaration.
+    #[serde(rename = "type")]
+    kind: Option<BackendTag>,
+}
+
+#[derive(Deserialize)]
+enum BackendTag {
+    /// Native Linux configuration.
+    #[serde(rename = "nix-closure")]
+    Nix,
+    /// Native Xen executable.
+    #[serde(rename = "hermit")]
+    Hermit,
+    /// External or legacy Qubes backend.
+    #[serde(other)]
+    Other,
+}
+
+impl<'de> Deserialize<'de> for DeclaredBackend {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        let document = Option::<Value>::deserialize(decoder)?;
+        let Some(document) = document else {
+            return Ok(Self::Other);
+        };
+        let marker = BackendMarker::deserialize(&document).map_err(serde::de::Error::custom)?;
+        match marker.kind {
+            Some(BackendTag::Nix) => Ok(Self::Nix),
+            Some(BackendTag::Hermit) => serde_json::from_value(document)
+                .map(Box::new)
+                .map(Self::Hermit)
+                .map_err(serde::de::Error::custom),
+            _ => Ok(Self::Other),
+        }
+    }
+}
+
+/// Forms accepted by Qubes for scalar features and properties.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum QubesScalar {
+    /// Explicit request to clear the setting.
+    Clear,
+    /// Boolean rendered using Qubes spelling.
+    Flag(bool),
+    /// Native string value supplied to Qubes.
+    Text(String),
+    /// Numeric setting rendered as its JSON number.
+    Number(serde_json::Number),
+}
+
+impl QubesScalar {
+    /// Normalize a decoded setting into the upstream argument format.
+    fn render(&self) -> String {
+        match self {
+            Self::Clear => "none".into(),
+            Self::Flag(true) => "True".into(),
+            Self::Flag(false) => "False".into(),
+            Self::Text(text) => text.clone(),
+            Self::Number(number) => number.to_string(),
+        }
+    }
+}
+
+/// Preserve the existing argument grammar for dynamic Qubes setting names.
+fn settings<T>(
+    values: &BTreeMap<String, T>,
+    render: impl Fn(&T) -> String,
+) -> Result<Vec<Setting>> {
     values
         .iter()
-        .map(|(key, v)| {
+        .map(|(key, value)| {
             ensure!(
                 !key.is_empty()
                     && key
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)),
                 "invalid Qubes setting name"
             );
             Ok(Setting {
                 name: key.clone(),
-                value: if name == "services" {
-                    match v.as_bool().context("service setting must be boolean")? {
-                        true => "on".into(),
-                        false => "off".into(),
-                    }
-                } else {
-                    value(v)?
-                },
+                value: render(value),
             })
         })
         .collect()
@@ -56,35 +149,26 @@ fn settings(domain: &Value, name: &str) -> Result<Vec<Setting>> {
 /// Decode the complete definition set from the same immutable release as plan binding.
 /// This is a trusted wire adapter; request selection and argv construction are verified.
 pub(crate) fn definitions(topology: &Value, program: &str, path: &Path) -> Result<Vec<Definition>> {
-    let domains = topology["domains"]
-        .as_object()
-        .context("topology domains must be an object")?;
-    domains
-        .iter()
+    ConfigurationTopology::deserialize(topology)?
+        .domains
+        .into_iter()
         .map(|(name, domain)| {
-            let _: GuestName = name.parse()?;
-            ensure!(domain.is_object(), "VM definition must be an object");
-            let native = domain["backend"]["type"].as_str() == Some("nix-closure");
-            let class = domain
-                .get("class")
-                .filter(|v| !v.is_null())
-                .map(|v| v.as_str().context("VM class must be a string"))
-                .transpose()?
-                .unwrap_or(if native { "StandaloneVM" } else { "AppVM" });
+            let native = matches!(domain.backend, DeclaredBackend::Nix);
+            let class = domain.class_name.as_deref().unwrap_or(if native {
+                "StandaloneVM"
+            } else {
+                "AppVM"
+            });
             let label = domain
-                .get("label")
-                .filter(|v| !v.is_null())
-                .map(|v| v.as_str().context("VM label must be a string"))
-                .transpose()?
+                .label
+                .as_deref()
                 .unwrap_or(if native { "green" } else { "red" });
             ensure!(
                 !native || class == "StandaloneVM",
                 "nix-closure requires StandaloneVM"
             );
-            let mut features = settings(domain, "features")?;
-            if domain["backend"]["type"] == "hermit" {
-                let backend: crate::model::Backend =
-                    serde_json::from_value(domain["backend"].clone())?;
+            let mut features = settings(&domain.features, QubesScalar::render)?;
+            if let DeclaredBackend::Hermit(backend) = &domain.backend {
                 let artifact = backend.hermit().context("missing Hermit image")?;
                 artifact.validate(false)?;
                 ensure!(
@@ -126,7 +210,7 @@ pub(crate) fn definitions(topology: &Value, program: &str, path: &Path) -> Resul
                 name: "label".into(),
                 value: label.into(),
             }];
-            let mut prefs = settings(domain, "prefs")?;
+            let mut prefs = settings(&domain.prefs, QubesScalar::render)?;
             let order = [
                 "virt_mode",
                 "kernel",
@@ -147,31 +231,32 @@ pub(crate) fn definitions(topology: &Value, program: &str, path: &Path) -> Resul
                     .into_iter()
                     .filter(|s| !native || !matches!(s.name.as_str(), "kernel" | "kernelopts")),
             );
-            if let Some(reference) = domain.get("netvm") {
-                let reference = value(reference)?;
+            if !domain.netvm.is_inherited() {
+                let reference = domain.netvm.as_deref().unwrap_or("none");
                 properties.push(Setting {
                     name: "netvm".into(),
-                    value: if ["", "none", "None", "null"].contains(&reference.as_str()) {
+                    value: if ["", "none", "None", "null"].contains(&reference) {
                         "none".into()
                     } else {
-                        reference
+                        reference.into()
                     },
                 });
             }
             let template = domain
-                .get("template")
-                .filter(|v| !v.is_null())
-                .map(value)
-                .transpose()?
-                .filter(|s| !s.is_empty() && s != "none");
+                .template
+                .as_deref()
+                .filter(|reference| !reference.is_empty() && *reference != "none")
+                .map(str::to_owned);
             Ok(Definition {
-                name: name.clone(),
+                name: name.to_string(),
                 class: class.into(),
                 label: label.into(),
                 template,
                 properties,
                 features,
-                services: settings(domain, "services")?,
+                services: settings(&domain.services, |enabled| {
+                    if *enabled { "on" } else { "off" }.into()
+                })?,
                 helper: Some(Helper {
                     program: program.into(),
                     topology: path.to_str().context("non-UTF8 topology path")?.into(),
