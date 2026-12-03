@@ -11,6 +11,7 @@ use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
         ApplyInputs, ArchivedConfiguration, ResolutionRecord, ResolvedConfiguration,
+        system::{ApplyReceipt, ApplyStatus},
         vault::{DeploymentArchiveReceipt, DeploymentAttempt},
     },
     identity::{GitRevision, GuestName},
@@ -681,10 +682,17 @@ pub(super) fn execute(request: Request) -> Result<()> {
         if apply.stage == "system" {
             return Ok(());
         }
-        for file in ["setup-config.json", "config-system-apply.json"] {
-            let record: Value = crate::state::read(&apply.operation.file(file))?;
-            ensure!(record["status"] == "passed", "{file} status is not passed");
-        }
+        let setup: Value = crate::state::read(&apply.operation.file("setup-config.json"))?;
+        ensure!(
+            setup["status"] == "passed",
+            "setup-config.json status is not passed"
+        );
+        let host: ApplyReceipt =
+            crate::state::read(&apply.operation.file("config-system-apply.json"))?;
+        ensure!(
+            host.status == ApplyStatus::Passed,
+            "config-system-apply.json status is not passed"
+        );
         apply.archive(CheckStatus::Passed, "validated config candidate applied")
     })();
     let reason = match &result {

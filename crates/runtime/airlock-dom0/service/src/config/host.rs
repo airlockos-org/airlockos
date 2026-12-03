@@ -8,29 +8,19 @@ use super::{
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::system::{
-        ActivationAction, Dom0, ServiceAction, SystemConfiguration, SystemPlan, activation_path,
+        ActivationAction, ActivationEvidence, ApplyReceipt, ApplySchema, ApplyStatus, Dom0,
+        ServiceAction, SystemConfiguration, SystemPlan, activation_path,
     },
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
-
-/// Status for a particular host step, including explicit absence of attempted work.
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum StepOutcome {
-    /// The step completed.
-    Passed,
-    /// The step failed.
-    Failed,
-    /// No action was attempted for the step.
-    Skipped,
-}
 
 /// Evidence from executing the declared service actions.
 #[derive(Serialize)]
@@ -38,7 +28,7 @@ struct ServiceActions {
     /// Existing service action report version.
     schema: &'static str,
     /// Overall outcome of the executed prefix of the request.
-    status: StepOutcome,
+    status: ApplyStatus,
     /// Explanation for the aggregate outcome.
     reason: String,
     /// Individual operations that were attempted.
@@ -50,7 +40,7 @@ impl ServiceActions {
     fn skipped(reason: &str) -> Self {
         Self {
             schema: "airlock.systemd-actions.v1",
-            status: StepOutcome::Skipped,
+            status: ApplyStatus::Skipped,
             reason: reason.into(),
             actions: Vec::new(),
         }
@@ -158,14 +148,14 @@ fn services(operation: &mut Operation, dom0: &Dom0) -> Result<ServiceActions> {
                         .write_all(&fs::read(&log)?)?;
                 }
                 result?;
-                receipt.status = StepOutcome::Passed;
+                receipt.status = ApplyStatus::Passed;
                 receipt.reason = "systemd live actions applied".into();
             }
         }
         Ok(())
     })();
     if let Err(error) = &result {
-        receipt.status = StepOutcome::Failed;
+        receipt.status = ApplyStatus::Failed;
         receipt.reason = format!("{error:#}");
     }
     io::save(
@@ -186,7 +176,11 @@ pub(super) fn pending(system_path: &Path, started: bool) -> Result<()> {
 /// Clear previous evidence using the same decoded plan that the activation will consume.
 fn publish_pending(operation: &Operation, plan: &SystemPlan, started: bool) -> Result<()> {
     io::save(&operation.file("config-apply-system-plan.json"), plan)?;
-    let status = if started { "unknown" } else { "skipped" };
+    let status = if started {
+        ApplyStatus::Unknown
+    } else {
+        ApplyStatus::Skipped
+    };
     let reason = if started {
         "host activation has not reported an outcome"
     } else {
@@ -194,7 +188,14 @@ fn publish_pending(operation: &Operation, plan: &SystemPlan, started: bool) -> R
     };
     io::save(
         &operation.file("config-system-apply.json"),
-        &json!({"schema":"airlock.system-apply.v1","status":status,"reason":reason}),
+        &ApplyReceipt {
+            schema: ApplySchema::V1,
+            status,
+            reason: Some(reason.into()),
+            activation: Default::default(),
+            reboot: Default::default(),
+            details: BTreeMap::new(),
+        },
     )?;
     io::save(
         &operation.file("config-system-systemd-actions.json"),
@@ -246,13 +247,60 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
     let host_source = host
         .and_then(|host| host.artifact.source.as_deref())
         .unwrap_or("");
-    let action = host
-        .and_then(|host| host.switch_action)
-        .unwrap_or_default()
-        .as_str();
+    let switch_action = host.and_then(|host| host.switch_action).unwrap_or_default();
+    let action = switch_action.as_str();
     let activation_log = operation.file("config-system-profile-activation.log");
     let host_log = operation.file("config-system-host-activation.log");
-    let mut receipt = json!({"schema":"airlock.system-apply.v1", "status":"passed", "reason":"system plan applied", "profile_status":"skipped", "host_system_status":"skipped", "systemd_status":"skipped", "profile_source":source, "profile_source_physical":if source.is_empty() {PathBuf::new()} else {physical(Path::new(source))}, "profile":profile_path, "host_system_source":host_source, "host_system_source_physical":"", "host_system_profile":host_profile, "host_current_system_link":current_link, "host_current_system":"", "host_system_switch_action":action, "state_dir":state, "etc_dir":etc, "system":system_path, "plan":operation.file("config-apply-system-plan.json"), "build_log":operation.file("config-apply-system-builds.log"), "activation_log":activation_log, "host_system_activation_log":host_log, "systemd_actions":operation.file("config-system-systemd-actions.json"), "systemd_actions_log":operation.file("config-system-systemd-actions.log"), "reboot_actions":plan.reboot_actions, "reboot_required":plan.reboot_required, "reboot_reasons":plan.reboot_reasons});
+    let mut receipt = ApplyReceipt {
+        schema: ApplySchema::V1,
+        status: ApplyStatus::Passed,
+        reason: Some("system plan applied".into()),
+        activation: ActivationEvidence {
+            profile_status: Some(ApplyStatus::Skipped),
+            host_system_status: Some(ApplyStatus::Skipped),
+            systemd_status: Some(ApplyStatus::Skipped),
+            host_system_source: Some(host_source.into()),
+            host_system_source_physical: Some(PathBuf::new()),
+            host_system_switch_action: Some(switch_action),
+        },
+        reboot: plan.into(),
+        details: BTreeMap::from([
+            ("profile_source".into(), json!(source)),
+            (
+                "profile_source_physical".into(),
+                json!(if source.is_empty() {
+                    PathBuf::new()
+                } else {
+                    physical(Path::new(source))
+                }),
+            ),
+            ("profile".into(), json!(profile_path)),
+            ("host_system_profile".into(), json!(host_profile)),
+            ("host_current_system_link".into(), json!(current_link)),
+            ("host_current_system".into(), json!("")),
+            ("state_dir".into(), json!(state)),
+            ("etc_dir".into(), json!(etc)),
+            ("system".into(), json!(system_path)),
+            (
+                "plan".into(),
+                json!(operation.file("config-apply-system-plan.json")),
+            ),
+            (
+                "build_log".into(),
+                json!(operation.file("config-apply-system-builds.log")),
+            ),
+            ("activation_log".into(), json!(activation_log)),
+            ("host_system_activation_log".into(), json!(host_log)),
+            (
+                "systemd_actions".into(),
+                json!(operation.file("config-system-systemd-actions.json")),
+            ),
+            (
+                "systemd_actions_log".into(),
+                json!(operation.file("config-system-systemd-actions.log")),
+            ),
+        ]),
+    };
     // Both skipped and failed activations retain an initialized service-action receipt.
     io::save(
         &operation.file("config-system-systemd-actions.json"),
@@ -309,7 +357,7 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
             } else {
                 fs::write(&activation_log, "profile activation not requested\n")?;
             }
-            receipt["profile_status"] = json!("passed");
+            receipt.activation.profile_status = Some(ApplyStatus::Passed);
         } else {
             fs::write(&activation_log, "no dom0 profile source declared\n")?;
         }
@@ -324,7 +372,7 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
                 source_path.is_dir() && executable(&switch),
                 "dom0 NixOS switch-to-configuration is missing or not executable"
             );
-            receipt["host_system_source_physical"] = json!(source_path);
+            receipt.activation.host_system_source_physical = Some(source_path);
             profile(&mut operation, host_source, &host_profile, Some(&state))
                 .context("installing dom0 NixOS system profile failed")?;
             operation
@@ -335,8 +383,10 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
                     &[],
                 )
                 .with_context(|| format!("dom0 NixOS switch-to-configuration {action} failed"))?;
-            receipt["host_current_system"] =
-                json!(fs::read_link(&current_link).unwrap_or_default());
+            receipt.details.insert(
+                "host_current_system".into(),
+                json!(fs::read_link(&current_link).unwrap_or_default()),
+            );
             for (name, value) in [
                 ("current-host-system", host_source.to_owned()),
                 (
@@ -347,27 +397,29 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
             ] {
                 fs::write(state.join(name), format!("{value}\n"))?;
             }
-            receipt["host_system_status"] = json!("passed");
+            receipt.activation.host_system_status = Some(ApplyStatus::Passed);
         } else {
             fs::write(&host_log, "dom0 NixOS system generation is not enabled\n")?;
         }
         match services(&mut operation, &system.dom0) {
             Ok(actions) => {
-                receipt["systemd_status"] = json!(actions.status);
+                receipt.activation.systemd_status = Some(actions.status);
             }
             Err(error) => {
-                receipt["systemd_status"] = json!("failed");
+                receipt.activation.systemd_status = Some(ApplyStatus::Failed);
                 return Err(error.context("systemd live actions failed"));
             }
         }
         Ok(())
     })();
     if let Err(error) = &result {
-        receipt["status"] = json!("failed");
-        receipt["reason"] = json!(error.to_string());
+        receipt.status = ApplyStatus::Failed;
+        receipt.reason = Some(error.to_string());
     }
-    receipt["systemd_actions_result"] =
-        io::optional(&operation.file("config-system-systemd-actions.json"));
+    receipt.details.insert(
+        "systemd_actions_result".into(),
+        io::optional(&operation.file("config-system-systemd-actions.json")),
+    );
     io::save(&operation.file("config-system-apply.json"), &receipt)?;
     io::save(&state.join("last-apply.json"), &receipt)?;
     io::save(&etc.join("system.json"), &document)?;
@@ -385,7 +437,7 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
     }
     fs::write(
         operation.file("config-system-apply.log"),
-        format!("{receipt}\n"),
+        format!("{receipt}\n", receipt = serde_json::to_string(&receipt)?),
     )?;
     result
 }

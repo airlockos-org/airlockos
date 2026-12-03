@@ -8,6 +8,7 @@ use airlock_nix_core::{
     configuration::{
         CandidateDocuments, CandidateFiles, SubmittedConfiguration, ValidatedConfiguration,
         ValidationRecord, file_hash,
+        system::{ApplyReceipt, ApplyStatus},
         vault::{
             CandidateArchiveReceipt, CandidateArchiveSchema, CandidateArchiveStatus,
             DeploymentArchiveReceipt, DeploymentArchiveSchema, DeploymentAttempt,
@@ -449,18 +450,22 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
     }
     // A failed attempt is diagnostic evidence, never a new current baseline. Keep unknown outcomes
     // distinct from success while allowing failures before a helper could publish its receipt.
-    for file in ["setup.json", "system-apply.json"] {
-        let outcome = io::read(&temporary.path().join(file))?;
-        let outcome = outcome["status"]
-            .as_str()
-            .context("missing deployment artifact status")?;
-        ensure!(
-            outcome == "passed"
-                || (status == CheckStatus::Failed
-                    && matches!(outcome, "failed" | "unknown" | "skipped")),
-            "inconsistent deployment artifact outcome: {file}"
-        );
-    }
+    let host: ApplyReceipt = airlock_nix_core::state::read_json(
+        &temporary.path().join("system-apply.json"),
+        16 * 1024 * 1024,
+    )?;
+    ensure!(
+        host.status == ApplyStatus::Passed || status == CheckStatus::Failed,
+        "host activation outcome differs from deployment"
+    );
+    let setup = io::read(&temporary.path().join("setup.json"))?;
+    let outcome = setup["status"].as_str().context("missing setup outcome")?;
+    ensure!(
+        outcome == "passed"
+            || (status == CheckStatus::Failed
+                && matches!(outcome, "failed" | "unknown" | "skipped")),
+        "setup outcome differs from deployment"
+    );
     ensure!(
         io::read(&temporary.path().join("validation.json"))?["commit"] == revision.as_str(),
         "validation commit differs from deployment"

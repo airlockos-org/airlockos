@@ -164,6 +164,107 @@ pub struct PlanAction {
     pub details: BTreeMap<String, Value>,
 }
 
+impl PlanAction {
+    /// Identify reboot work discharged by booting the new NixOS generation.
+    pub fn is_host_boot(&self) -> bool {
+        self.kind.as_deref() == Some("dom0-nixos-system")
+            && self.switch_action.map_or_else(
+                || self.action.as_deref() == Some(SwitchAction::Boot.as_str()),
+                |action| action == SwitchAction::Boot,
+            )
+    }
+}
+
+/// Reboot fields retained in informational receipts, including older partial records.
+#[derive(Default, Deserialize, Serialize)]
+pub struct RebootEvidence {
+    /// Pending entries retained in the receipt. Absence allows using the other observed record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reboot_actions: Option<Vec<PlanAction>>,
+    /// Explanation of the reboot requirements when recorded independently of actions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reboot_reasons: Option<Vec<String>>,
+    /// Explicit reported requirement, which is distinct from a missing flag.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reboot_required: Option<bool>,
+}
+
+impl From<&SystemPlan> for RebootEvidence {
+    fn from(plan: &SystemPlan) -> Self {
+        Self {
+            reboot_actions: Some(plan.reboot_actions.clone()),
+            reboot_reasons: Some(plan.reboot_reasons.clone()),
+            reboot_required: Some(plan.reboot_required),
+        }
+    }
+}
+
+/// Host activation receipt written by dom0 and read by status and archival consumers.
+#[derive(Deserialize, Serialize)]
+pub struct ApplyReceipt {
+    /// Wire version of the activation evidence.
+    pub schema: ApplySchema,
+    /// Observed outcome of the complete activation attempt.
+    pub status: ApplyStatus,
+    /// Operator-facing summary, absent on some older records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Host and step observations, absent before any activation work starts.
+    #[serde(flatten)]
+    pub activation: ActivationEvidence,
+    /// Reboot information copied from the plan on activation.
+    #[serde(flatten)]
+    pub reboot: RebootEvidence,
+    /// Artifact paths, nested diagnostics and compatibility fields.
+    #[serde(flatten)]
+    pub details: BTreeMap<String, Value>,
+}
+
+/// Optional step status and exact host generation coordinates recorded during activation.
+#[derive(Default, Deserialize, Serialize)]
+pub struct ActivationEvidence {
+    /// Outcome of the Airlock management profile step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_status: Option<ApplyStatus>,
+    /// Outcome of the NixOS system step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_system_status: Option<ApplyStatus>,
+    /// Outcome of the live systemd step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub systemd_status: Option<ApplyStatus>,
+    /// Intended NixOS generation, with an empty string used for no selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_system_source: Option<PathBuf>,
+    /// Resolved path reached by dom0's activation adapter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_system_source_physical: Option<PathBuf>,
+    /// Mode requested from the NixOS activation program.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_system_switch_action: Option<SwitchAction>,
+}
+
+/// Supported host activation receipt protocol.
+#[derive(Deserialize, Serialize)]
+pub enum ApplySchema {
+    /// Compatibility configuration apply evidence.
+    #[serde(rename = "airlock.system-apply.v1")]
+    V1,
+}
+
+/// Recorded outcome of activation or one of its phases.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyStatus {
+    /// The operation completed successfully.
+    Passed,
+    /// The operation returned an error.
+    Failed,
+    /// No operation was requested or none was attempted.
+    Skipped,
+    /// An attempt started and has yet to publish its result.
+    Unknown,
+}
+
 /// Filesystem source alternatives used by evaluated host and VM declarations.
 #[derive(Deserialize)]
 pub struct SourceDescriptor {

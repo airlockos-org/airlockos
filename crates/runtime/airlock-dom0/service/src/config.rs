@@ -100,7 +100,7 @@ pub(crate) fn execute(request: Request) -> Result<()> {
             managed_file,
         } => policy_paths::execute(static_dir, runtime_dir, managed_file),
         Action::Status => {
-            println!("{status}", status = status::observe()?);
+            println!("{status}", status = status::observe()?.document);
             Ok(())
         }
         Action::BootVerify => status::boot_verify(),
