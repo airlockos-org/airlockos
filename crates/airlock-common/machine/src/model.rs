@@ -347,6 +347,16 @@ pub struct Domain {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Read the resolved bundle source from a kernel catalog declaration.
+pub fn kernel_bundle_source(declaration: &Value) -> anyhow::Result<String> {
+    use airlock_nix_core::configuration::system::SourceDescriptor;
+    use anyhow::Context;
+
+    SourceDescriptor::deserialize(declaration)?
+        .source
+        .context("declared kernel requires a source")
+}
+
 /// Intended machine-wide Qubes configuration, including guests and RPC policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Topology {
