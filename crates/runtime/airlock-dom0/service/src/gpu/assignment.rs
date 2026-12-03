@@ -2,6 +2,7 @@
 //! A successful check never attaches devices or overrides Xen's isolation decisions.
 
 use super::{Bdf, Phase, attribute, driver, hex, pci_root};
+use crate::setup_config::devices::PciAssignment;
 pub(super) use airlock_machine_core::gpu::FirmwareVm as Vm;
 use airlock_machine_core::gpu::Inventory;
 use anyhow::{Context, Result, ensure};
@@ -106,6 +107,52 @@ fn enabled() -> bool {
     true
 }
 
+/// Only the declared GUI settings are relevant to this physical assignment check.
+#[derive(Deserialize)]
+struct GuiTopology {
+    // Select the GUI VM without interpreting unrelated guests' topology.
+    domains: GuiDomainSelection,
+}
+
+#[derive(Deserialize)]
+struct GuiDomainSelection {
+    // The only guest authorized to hold the selected GPU.
+    #[serde(rename = "sys-gui")]
+    gui: GuiDomain,
+}
+
+#[derive(Deserialize)]
+struct GuiDomain {
+    // Explicit PCI declarations shared with setup reconciliation.
+    devices: GuiDevices,
+    // Qubes properties that determine boot mode and startup timing.
+    prefs: GuiPreferences,
+    // Effective display-model intent before the VM starts.
+    features: GuiFeatures,
+}
+
+#[derive(Deserialize)]
+struct GuiDevices {
+    // The hardware gate requires exactly one declared device.
+    pci: Vec<PciAssignment>,
+}
+
+#[derive(Deserialize)]
+struct GuiPreferences {
+    // The upstream default is false when the property is omitted.
+    #[serde(default)]
+    autostart: bool,
+    // VM virtualization mode required by the physical GPU profile.
+    virt_mode: String,
+}
+
+#[derive(Deserialize)]
+struct GuiFeatures {
+    // Upstream emulated display setting. A passthrough profile uses none.
+    #[serde(rename = "video-model")]
+    video_model: String,
+}
+
 pub(super) fn check(
     selection: &Selection,
     topology: &Value,
@@ -155,17 +202,15 @@ pub(super) fn check(
         "Qubes port dom0:{port} does not resolve to selected GPU {bdf}"
     );
 
-    let domain = &topology["domains"]["sys-gui"];
-    let expected =
-        json!([{"backend":"dom0","id":port,"mode":"required","match":"port","options":{}}]);
+    let domain = GuiTopology::deserialize(topology)?.domains.gui;
     ensure!(
-        domain["devices"]["pci"] == expected,
+        matches!(domain.devices.pci.as_slice(), [assignment] if assignment.is_required_dom0_port(port)),
         "sys-gui topology does not contain exactly the selected required GPU assignment"
     );
     ensure!(
-        domain["prefs"].get("autostart").is_none_or(|v| v == false)
-            && domain["prefs"]["virt_mode"] == "hvm"
-            && domain["features"]["video-model"] == "none",
+        !domain.prefs.autostart
+            && domain.prefs.virt_mode == "hvm"
+            && domain.features.video_model == "none",
         "sys-gui topology must use HVM, video-model=none and autostart=false"
     );
 
@@ -187,9 +232,9 @@ pub(super) fn check(
         }
         running = vm.running;
         ensure!(
-            vm.attached
-                .iter()
-                .all(|i| i.backend == "dom0" && i.port == *port && i.options == json!({})),
+            vm.attached.iter().all(|i| i.backend == "dom0"
+                && i.port == *port
+                && i.options.as_object().is_some_and(serde_json::Map::is_empty)),
             "sys-gui has conflicting attached PCI devices/options"
         );
         ensure!(
@@ -197,7 +242,7 @@ pub(super) fn check(
                 && i.port == *port
                 && i.mode.as_deref() == Some("required")
                 && i.device_id.as_deref() == Some("*")
-                && i.options == json!({})),
+                && i.options.as_object().is_some_and(serde_json::Map::is_empty)),
             "sys-gui has a conflicting PCI assignment; refusing to replace it automatically"
         );
         ensure!(

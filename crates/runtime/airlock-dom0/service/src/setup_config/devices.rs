@@ -92,7 +92,7 @@ struct DeviceFeatures {
 
 /// Exact PCI declaration consumed by both manual and reviewed reconciliation.
 #[derive(Deserialize)]
-struct PciAssignment {
+pub(crate) struct PciAssignment {
     /// Qubes backend naming the PCI bus.
     backend: VmName,
     /// Qubes PCI port and optional device identity.
@@ -104,6 +104,9 @@ struct PciAssignment {
     matching: MatchRule,
     /// Upstream options, retaining their original JSON scalar or structured value.
     options: Option<BTreeMap<String, Value>>,
+    /// Extensions retained so strict authorizations can distinguish an exact declaration.
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -203,6 +206,16 @@ impl DeviceDomain {
 }
 
 impl PciAssignment {
+    /// Require the exact explicit wildcard assignment accepted for the physical GUI GPU.
+    pub(crate) fn is_required_dom0_port(&self, port: &str) -> bool {
+        self.backend.as_str() == "dom0"
+            && self.id == port
+            && matches!(self.mode, AttachMode::Required)
+            && matches!(self.matching, MatchRule::Port)
+            && self.options.as_ref().is_some_and(BTreeMap::is_empty)
+            && self.extensions.is_empty()
+    }
+
     fn options(&self) -> impl Iterator<Item = (&str, String)> {
         self.options.iter().flatten().map(|(key, value)| {
             let value = match value {
@@ -367,6 +380,7 @@ pub(super) fn reconcile(session: &mut Session, domain: &str) -> Result<()> {
                     mode: AttachMode::Required,
                     matching: MatchRule::Port,
                     options: None,
+                    extensions: BTreeMap::new(),
                 },
             )?;
         }
