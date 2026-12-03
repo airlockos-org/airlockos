@@ -2,7 +2,12 @@
 //! Only temporary admission pins are released here. Existing generation tracing, explicit
 //! retention, running references and stopped-VM predecessor handoff still govern collection.
 
-use super::{builder, fs::*, generations, records};
+use super::{
+    builder,
+    fs::*,
+    generations,
+    records::{self, manifest::GenerationManifest},
+};
 use airlock_deployment_core::retention::{
     Candidate, Generation, Pin, ProtectedGenerations, Protection,
 };
@@ -27,29 +32,24 @@ pub(crate) fn release(protections: Vec<Protection>) -> Result<Value> {
         if !path.try_exists()? {
             continue;
         }
-        let manifest: Value = read(&path)?;
-        if !records::committed(root, &manifest)? {
+        let manifest: GenerationManifest = read(&path)?;
+        if !records::checked_commit(root, &manifest)? {
             continue;
         }
-        let generation = number(&manifest, "generation")?;
+        let generation = manifest.generation.get();
         ensure!(
-            manifest["domain"] == domain
-                && path == records::manifest_path(root, &domain, generation)?,
+            manifest.domain == domain && path == records::manifest_path(root, &domain, generation)?,
             "build admission generation differs"
         );
-        let pin = Pin::classify(
-            manifest["retention"]["retain"]
-                .as_bool()
-                .context("missing build retention")?,
-            manifest["retention"].get("updated_at").is_some(),
-        );
+        let retention = manifest.retention.context("missing build retention")?;
+        let pin = Pin::classify(retention.retain, retention.updated_at.is_some());
         if let Some(request) = protected.release(
             Candidate {
                 generation: Generation {
                     domain: domain.clone(),
                     number: generation,
                 },
-                system: text(&manifest, "system")?,
+                system: manifest.system.to_string(),
             },
             pin,
         ) {

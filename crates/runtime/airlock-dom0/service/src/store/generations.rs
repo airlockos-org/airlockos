@@ -1,7 +1,10 @@
 //! Admission commits a verified software view before making it selectable.
 //! Retention and retirement are separate from selection so rollback and running guests stay safe.
 
-use super::records::transaction::PoolTransaction;
+use super::records::{
+    manifest::{GenerationManifest, Retention, Status},
+    transaction::PoolTransaction,
+};
 use super::{
     GenerationMatch, GenerationMatchOutcome, GenerationMatchSchema, fs::*, records, root, segments,
     views,
@@ -285,22 +288,23 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
     store["object_count"] = json!(paths.len());
     store["segment_target_bytes"] = json!(args.segment_target);
 
-    let mut manifest = json!({
-        "schema": GENERATION_SCHEMA,
-        "status": "prepared",
-        "domain": args.domain,
-        "generation": generation,
+    let details = json!({
         "previous_generation": previous,
         "created_at": now(),
-        "transaction": transaction,
         "approval": {"approved_by":args.approved_by,"source":args.approval_source},
-        "system": args.system,
         "root": {"source":args.root_source,"artifact":artifact},
         "kernel": {"name":args.kernel},
-        "store": store,
         "verification": verified,
-        "retention": {"retain":args.retain},
     });
+    let mut manifest = GenerationManifest::prepared(
+        args.domain,
+        generation,
+        &transaction,
+        args.system.parse()?,
+        serde_json::from_value(store.clone())?,
+        Retention::new(args.retain),
+        serde_json::from_value(details)?,
+    )?;
     failpoint("generation-before-manifest")?;
     write(&manifest_path, &manifest, 0o644)?;
     failpoint("generation-after-manifest")?;
@@ -308,7 +312,7 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
     write(&tx_path, &journal, 0o644)?;
     failpoint("generation-after-tx-commit")?;
 
-    manifest["status"] = json!("committed");
+    manifest.status = Status::Committed;
     write(&manifest_path, &manifest, 0o644)?;
     failpoint("generation-after-manifest-commit")?;
     if args.activate {
@@ -464,11 +468,9 @@ pub(super) fn release_automatic(
     references: Vec<airlock_deployment_core::retention::Protection>,
 ) -> Result<Value> {
     use airlock_deployment_core::retention::{Candidate, Generation, Pin, ProtectedGenerations};
-    let manifest = records::generation(root, domain, generation)?;
-    let retain = manifest["retention"]["retain"]
-        .as_bool()
-        .context("invalid retention pin")?;
-    let pin = Pin::classify(retain, manifest["retention"].get("updated_at").is_some());
+    let manifest = records::load_generation(root, domain, generation)?;
+    let saved_pin = manifest.retention.context("invalid retention pin")?;
+    let pin = Pin::classify(saved_pin.retain, saved_pin.updated_at.is_some());
     let protection = ProtectedGenerations::new(references).context("invalid protection set")?;
     let request = protection.release(
         Candidate {
@@ -476,7 +478,7 @@ pub(super) fn release_automatic(
                 domain: domain.to_owned(),
                 number: generation,
             },
-            system: text(&manifest, "system")?,
+            system: manifest.system.to_string(),
         },
         pin,
     );
@@ -488,10 +490,13 @@ pub(super) fn release_automatic(
 
 pub(super) fn retention(root: &Path, domain: &str, generation: u64, retain: bool) -> Result<Value> {
     let path = records::manifest_path(root, domain, generation)?;
-    let mut manifest = records::generation(root, domain, generation)?;
-    let previous = manifest["retention"]["retain"] == true;
-    manifest["retention"]["retain"] = json!(retain);
-    manifest["retention"]["updated_at"] = json!(now());
+    let mut manifest = records::load_generation(root, domain, generation)?;
+    let retention = manifest
+        .retention
+        .get_or_insert_with(|| Retention::new(false));
+    let previous = retention.retain;
+    retention.retain = retain;
+    retention.updated_at = Some(now());
     write(&path, &manifest, 0o644)?;
     Ok(json!({
         "schema": "airlock.closure-store.retention.v1",
@@ -531,19 +536,22 @@ pub(super) fn retire(root: &Path, domain: &str, generation: u64) -> Result<Value
         write(&receipt, &prior, 0o644)?;
         return Ok(prior);
     }
-    let mut manifest = records::generation(root, domain, generation)?;
+    let mut manifest = records::load_generation(root, domain, generation)?;
     ensure!(
         current == Some(generation)
             || (current.is_none()
-                && (manifest["retention"]["retain"] != true
+                && (!manifest.retention.as_ref().is_some_and(|pin| pin.retain)
                     || prior.as_ref().is_some_and(|v| v["status"] == "retiring"))),
         "generation is not current"
     );
     let mut result = json!({"schema":"airlock.closure-store.generation-retirement.v1","status":"retiring","pool_root":root,"domain":domain,"generation":generation,"manifest":path});
     write(&receipt, &result, 0o644)?;
-    manifest["retention"]["retain"] = json!(false);
-    manifest["retention"]["updated_at"] = json!(now());
-    manifest["retention"]["retired_at"] = json!(now());
+    let retention = manifest
+        .retention
+        .get_or_insert_with(|| Retention::new(false));
+    retention.retain = false;
+    retention.updated_at = Some(now());
+    retention.retired_at = Some(now());
     write(&path, &manifest, 0o644)?;
     if current == Some(generation) {
         let link = root.join("domains").join(domain).join("current");

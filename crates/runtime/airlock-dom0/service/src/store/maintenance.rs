@@ -1,7 +1,10 @@
 //! Storage reclamation traces logical generations and physical pins before deleting bytes.
 //! Relocation publishes verified replacement extents before refreshing unpinned views.
 
-use super::records::transaction::{PoolTransaction, Status as TransactionStatus};
+use super::records::{
+    manifest::{GenerationManifest, Status as ManifestStatus},
+    transaction::{PoolTransaction, Status as TransactionStatus},
+};
 use super::{
     fs::*, logical_retirement, physical, records, relocation, runtime, segment_retirement,
     segments, tracing,
@@ -15,6 +18,7 @@ use airlock_deployment_core::retention::{
     tracing::{Sources, Trace},
 };
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -83,14 +87,14 @@ fn liveness(root: &Path, keep: usize) -> Result<(Liveness, ProtectionInventory)>
     let mut by_domain: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for path in records::manifests(root)? {
         let value: Value = read(&path)?;
-        let domain = text(&value, "domain")?;
-        component(&domain)?;
-        let generation = number(&value, "generation")?;
+        let manifest = GenerationManifest::deserialize(&value)?;
+        let domain = manifest.domain.clone();
+        let generation = manifest.generation.get();
         ensure!(
             path == records::manifest_path(root, &domain, generation)?,
             "generation record path identity mismatch"
         );
-        if records::committed(root, &value)? {
+        if records::checked_commit(root, &manifest)? {
             by_domain
                 .entry(domain.clone())
                 .or_default()
@@ -100,9 +104,10 @@ fn liveness(root: &Path, keep: usize) -> Result<(Liveness, ProtectionInventory)>
                     domain: domain.clone(),
                     number: generation,
                 },
-                retained: value["retention"]["retain"]
-                    .as_bool()
-                    .context("invalid generation retention pin")?,
+                retained: manifest
+                    .retention
+                    .context("invalid generation retention pin")?
+                    .retain,
             });
             ensure!(
                 live.manifests
@@ -110,7 +115,8 @@ fn liveness(root: &Path, keep: usize) -> Result<(Liveness, ProtectionInventory)>
                     .is_none(),
                 "duplicate committed generation identity"
             );
-        } else if let Some(id) = value["transaction"].as_str() {
+        } else {
+            let id = manifest.transaction.as_str();
             let tx_path = root
                 .join("transactions")
                 .join(format!("{}.json", component(id)?));
@@ -702,18 +708,19 @@ pub(super) fn recover(root: &Path) -> Result<Value> {
             if let Some(path) = tx.manifest.as_deref() {
                 pool_path(root, path)?;
                 if path.try_exists()? {
-                    let mut manifest: Value = read(path)?;
-                    if manifest["schema"] == GENERATION_SCHEMA && manifest["status"] == "prepared" {
+                    let mut manifest: GenerationManifest = read(path)?;
+                    tx.check_generation(
+                        &manifest.transaction,
+                        &manifest.domain,
+                        manifest.generation.get(),
+                    )?;
+                    if manifest.status == ManifestStatus::Prepared {
+                        manifest.status = ManifestStatus::Committed;
                         ensure!(
-                            manifest["transaction"] == tx.id.as_str(),
-                            "recovery transaction identity mismatch"
-                        );
-                        manifest["status"] = json!("committed");
-                        ensure!(
-                            records::committed(root, &manifest)?,
+                            records::checked_commit(root, &manifest)?,
                             "recovery transaction is not committed"
                         );
-                        manifest["recovered_at"] = json!(now());
+                        manifest.recovered_at = Some(now());
                         write(path, &manifest, 0o644)?;
                         finalized.push(path.to_path_buf());
                     }
@@ -781,19 +788,16 @@ pub(super) fn recover(root: &Path) -> Result<Value> {
         for path in children(&domain.join("generations"))? {
             pool_path(root, &path)?;
             let manifest_path = path.join("manifest.json");
-            let manifest: Option<Value> = if manifest_path.try_exists()? {
+            let manifest: Option<GenerationManifest> = if manifest_path.try_exists()? {
                 Some(read(&manifest_path)?)
             } else {
                 None
             };
-            if manifest
+            if !manifest
                 .as_ref()
-                .is_none_or(|manifest| manifest["schema"] != GENERATION_SCHEMA)
-                || !manifest
-                    .as_ref()
-                    .map(|manifest| records::committed(root, manifest))
-                    .transpose()?
-                    .unwrap_or(false)
+                .map(|manifest| records::checked_commit(root, manifest))
+                .transpose()?
+                .unwrap_or(false)
             {
                 let name = domain
                     .file_name()
@@ -810,13 +814,10 @@ pub(super) fn recover(root: &Path) -> Result<Value> {
                 );
                 if let Some(manifest) = &manifest {
                     ensure!(
-                        manifest["schema"] == GENERATION_SCHEMA
-                            && manifest["status"] == "prepared"
-                            && manifest["domain"] == name
-                            && manifest["generation"] == generation
-                            && manifest["transaction"]
-                                .as_str()
-                                .is_some_and(|id| aborted_ids.contains(id)),
+                        manifest.status == ManifestStatus::Prepared
+                            && manifest.domain == name
+                            && manifest.generation.get() == generation
+                            && aborted_ids.contains(&manifest.transaction),
                         "damaged generation is not an unfinished admission"
                     );
                 }

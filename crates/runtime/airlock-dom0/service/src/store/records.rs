@@ -10,11 +10,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) mod manifest;
+
 pub(super) mod running;
 
 pub(super) mod transaction;
 
+use manifest::{GenerationManifest, Status};
 use running::RunningRef;
+use serde::Deserialize;
 
 pub(super) fn manifest_path(root: &Path, domain: &str, generation: u64) -> Result<PathBuf> {
     ensure!(generation > 0, "generation must be positive");
@@ -27,22 +31,25 @@ pub(super) fn manifest_path(root: &Path, domain: &str, generation: u64) -> Resul
 }
 
 pub(super) fn committed(root: &Path, manifest: &Value) -> Result<bool> {
-    if manifest["schema"] != GENERATION_SCHEMA || manifest["status"] != "committed" {
+    checked_commit(root, &GenerationManifest::deserialize(manifest)?)
+}
+
+/// Match the typed manifest to the exact committed transaction that owns it.
+pub(super) fn checked_commit(root: &Path, manifest: &GenerationManifest) -> Result<bool> {
+    if manifest.status != Status::Committed {
         return Ok(false);
     }
-    let id = text(manifest, "transaction")?;
-    let path = root
-        .join("transactions")
-        .join(format!("{}.json", component(&id)?));
+    let id = component(&manifest.transaction)?;
+    let path = root.join("transactions").join(format!("{id}.json"));
     pool_path(root, &path)?;
     if !path.try_exists()? {
         return Ok(false);
     }
     let tx = transaction::PoolTransaction::read(root, &path)?;
-    let domain = text(manifest, "domain")?;
-    let generation = number(manifest, "generation")?;
-    tx.check_generation(&id, &domain, generation)?;
-    let expected = manifest_path(root, &domain, generation)?;
+    let domain = &manifest.domain;
+    let generation = manifest.generation.get();
+    tx.check_generation(id, domain, generation)?;
+    let expected = manifest_path(root, domain, generation)?;
     if tx.status != transaction::Status::Committed {
         return Ok(false);
     }
@@ -59,7 +66,9 @@ pub(super) fn committed(root: &Path, manifest: &Value) -> Result<bool> {
                 .components()
                 .any(|c| c == std::path::Component::ParentDir)
             && declared == logical.join(expected.strip_prefix(root)?)
-            && Path::new(&text(&manifest["store"], "canonical_blob_map")?)
+            && manifest
+                .store
+                .canonical_blob_map
                 .starts_with(logical.join("views/by-closure")),
         "transaction names another generation manifest"
     );
@@ -70,13 +79,41 @@ pub(super) fn generation(root: &Path, domain: &str, generation: u64) -> Result<V
     let path = manifest_path(root, domain, generation)?;
     pool_path(root, &path)?;
     let manifest: Value = read(&path)?;
+    validate_generation(
+        root,
+        domain,
+        generation,
+        &GenerationManifest::deserialize(&manifest)?,
+    )?;
+    Ok(manifest)
+}
+
+/// Read a committed manifest for a caller using the typed storage record.
+pub(super) fn load_generation(
+    root: &Path,
+    domain: &str,
+    generation: u64,
+) -> Result<GenerationManifest> {
+    let path = manifest_path(root, domain, generation)?;
+    pool_path(root, &path)?;
+    let manifest = read(&path)?;
+    validate_generation(root, domain, generation, &manifest)?;
+    Ok(manifest)
+}
+
+fn validate_generation(
+    root: &Path,
+    domain: &str,
+    generation: u64,
+    manifest: &GenerationManifest,
+) -> Result<()> {
     ensure!(
-        committed(root, &manifest)?
-            && manifest["domain"] == domain
-            && manifest["generation"] == generation,
+        manifest.domain == domain
+            && manifest.generation.get() == generation
+            && checked_commit(root, manifest)?,
         "generation identity is not committed"
     );
-    Ok(manifest)
+    Ok(())
 }
 
 pub(super) fn current(root: &Path, domain: &str) -> Result<Option<u64>> {

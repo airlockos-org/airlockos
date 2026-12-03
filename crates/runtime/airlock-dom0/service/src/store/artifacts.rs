@@ -1,6 +1,7 @@
 //! Receive artifacts over a policy-controlled channel and publish inactive retained generations.
 //! Negotiation pins reused extents until the validated manifest and its transaction commit.
 
+use super::records::manifest::{GenerationManifest, Retention, Status as ManifestStatus};
 use super::{
     builder,
     fs::*,
@@ -689,23 +690,24 @@ fn admit(
         {
             store[key] = value.clone();
         }
-        let mut generation_manifest = json!({
-            "schema": GENERATION_SCHEMA,
-            "status": "prepared",
-            "domain": namespace,
-            "generation": generation,
+        let details = json!({
             "previous_generation": previous,
             "created_at": now(),
-            "transaction": tx,
             "approval": {"approved_by":approved_by,"source":manifest["closure_source"],"transport":"qrexec"},
             "provenance": {"source_revision":manifest["source_revision"],"lock_hash":manifest["lock_hash"],"artifact_schema":manifest["schema"]},
-            "system": system,
             "root": {"source":manifest["root_source"],"artifact":descriptor},
             "kernel": {"name":manifest["kernel_name"]},
-            "store": store,
             "verification": {"mode":"transferred-artifact","status":"passed","verified_objects":paths.len()},
-            "retention": {"retain":true},
         });
+        let mut generation_manifest = GenerationManifest::prepared(
+            &namespace,
+            generation,
+            &tx,
+            system.parse()?,
+            serde_json::from_value(store)?,
+            Retention::new(true),
+            serde_json::from_value(details)?,
+        )?;
         if let Some(registration) = manifest.get("build_registration").and_then(Value::as_str) {
             atomic(
                 &directory.join("registration"),
@@ -717,7 +719,7 @@ fn admit(
         write(&path, &generation_manifest, 0o644)?;
         journal.commit_generation(&path, false)?;
         write(&tx_path, &journal, 0o644)?;
-        generation_manifest["status"] = json!("committed");
+        generation_manifest.status = ManifestStatus::Committed;
         write(&path, &generation_manifest, 0o644)?;
         let package_fragments: Vec<_> = fragments
             .iter()
