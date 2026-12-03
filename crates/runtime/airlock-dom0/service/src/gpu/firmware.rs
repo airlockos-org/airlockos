@@ -43,8 +43,9 @@ pub(super) struct Args {
     out_dir: Option<PathBuf>,
 }
 
+/// Firmware measurement and filtering evidence emitted by either preparation path.
 #[derive(Serialize, Deserialize)]
-pub(super) struct Manifest {
+pub struct Manifest {
     /// Version of the firmware evidence format.
     schema: u8,
     /// Provenance hash of the original host ACPI table, not a firmware signature.
@@ -73,8 +74,9 @@ pub(super) struct Manifest {
     guest_vfct_checksum_valid: bool,
 }
 
+/// Prepared VFCT artifact bound to one VM startup and checked again before use.
 #[derive(Serialize, Deserialize)]
-pub(super) struct Prepared {
+pub struct Prepared {
     /// Firmware validation evidence for this exact startup attempt.
     #[serde(flatten)]
     pub firmware: Manifest,

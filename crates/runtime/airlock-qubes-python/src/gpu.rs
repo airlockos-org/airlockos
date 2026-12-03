@@ -1,16 +1,17 @@
 //! Preserve Qubes lifecycle ordering while calling native GPU validation and firmware code.
 
 use crate::argument;
+use airlock_dom0_service::gpu as firmware;
+use airlock_nix_core::identity::GuestName;
 use airlock_qubes::{descriptor, gpu, values};
 use pyo3::{
     prelude::*,
     types::{PyDict, PyTuple},
 };
-use serde_json::{Value, json};
 
 /// Execute a native GPU operation with Qubes-compatible errors and no subprocess protocol.
-fn call(py: Python<'_>, request: Value) -> PyResult<Value> {
-    py.detach(|| airlock_dom0_service::gpu_request(request))
+fn call<T: Send>(py: Python<'_>, run: impl FnOnce() -> anyhow::Result<T> + Send) -> PyResult<T> {
+    py.detach(run)
         .map_err(|error| crate::exception(py, "QubesException", format!("AMD VFCT: {error:#}")))
 }
 
@@ -20,11 +21,15 @@ fn snapshot(vm: &Bound<'_, PyAny>) -> PyResult<gpu::FirmwareVm> {
 }
 
 /// Read Rust-validated settings for this VM; ordinary VMs have no GPU override.
-fn settings(vm: &Bound<'_, PyAny>) -> PyResult<Value> {
-    call(
-        vm.py(),
-        json!({"operation":"settings", "name":vm.getattr("name")?.extract::<String>()?}),
-    )
+fn settings(vm: &Bound<'_, PyAny>) -> PyResult<Option<firmware::FirmwareSettings>> {
+    let name = guest_name(vm)?;
+    call(vm.py(), || firmware::firmware_settings(&name))
+}
+
+/// Read the same guest identity used by the storage and firmware authority checks.
+fn guest_name(vm: &Bound<'_, PyAny>) -> PyResult<GuestName> {
+    let name: String = vm.getattr("name")?.extract()?;
+    call(vm.py(), || Ok(name.parse()?))
 }
 
 /// Dispatch methods bound to Qubes' own Extension base class.
@@ -36,27 +41,26 @@ fn invoke(
     let py = args.py();
     let extension = argument(args, 0)?;
     if name == "render" {
-        let xml = argument(args, 1)?;
+        let xml: String = argument(args, 1)?.extract()?;
         let vm = argument(args, 2)?;
-        let settings = settings(&vm)?;
-        let xml = if settings.is_null() {
-            xml.extract::<String>()?
-        } else {
-            let report = values::plain(&values::optional(&vm, "_airlock_amd_vbios")?)
+        let xml = if let Some(settings) = settings(&vm)? {
+            let observed = values::plain(&values::optional(&vm, "_airlock_amd_vbios")?)
                 .map_err(|error| crate::exception(py, "QubesException", error))?;
-            let rendered = call(
-                py,
-                json!({
-                    "operation":"render", "vm":snapshot(&vm)?, "slot":settings["guestSlot"],
-                    "report":report, "xml":xml.extract::<String>()?,
-                }),
-            )?;
-            rendered
-                .as_str()
-                .ok_or_else(|| {
-                    pyo3::exceptions::PyTypeError::new_err("native renderer returned non-text XML")
-                })?
-                .to_owned()
+            let report: Option<firmware::PreparedFirmware> =
+                call(py, || Ok(serde_json::from_value(observed)?))?;
+            let report = report.ok_or_else(|| {
+                crate::exception(
+                    py,
+                    "QubesException",
+                    "AMD VFCT is not prepared; start the VM through Qubes",
+                )
+            })?;
+            let vm = snapshot(&vm)?;
+            call(py, || {
+                firmware::render_firmware(&vm, settings.slot(), &report, &xml)
+            })?
+        } else {
+            xml
         };
         return Ok(py
             .import("markupsafe")?
@@ -67,7 +71,11 @@ fn invoke(
 
     let vm = argument(args, 1)?;
     match name {
-        "settings" => return Ok(values::python(py, &settings(&vm)?)?.unbind()),
+        "settings" => {
+            let settings = settings(&vm)?;
+            let value = call(py, || Ok(serde_json::to_value(settings)?))?;
+            return Ok(values::python(py, &value)?.unbind());
+        }
         "on_load" => {
             vm.getattr("app")?
                 .getattr("env")?
@@ -84,25 +92,24 @@ fn invoke(
         }
         "on_pre_start" => {
             vm.setattr("_airlock_amd_vbios", py.None())?;
-            let settings = settings(&vm)?;
-            if !settings.is_null() {
-                call(
-                    py,
-                    json!({"operation":"validate", "vm":snapshot(&vm)?, "slot":settings["guestSlot"]}),
-                )?;
+            if let Some(settings) = settings(&vm)? {
+                let observed = snapshot(&vm)?;
+                call(py, || {
+                    firmware::validate_startup(&observed, settings.slot())
+                })?;
             }
         }
         "on_pre_spawn" => {
-            let settings = settings(&vm)?;
-            if settings.is_null() {
+            let Some(settings) = settings(&vm)? else {
                 return Ok(py.None());
-            }
+            };
             let prepare = || -> PyResult<()> {
-                let report = call(
-                    py,
-                    json!({"operation":"prepare", "vm":snapshot(&vm)?, "slot":settings["guestSlot"]}),
-                )?;
-                vm.setattr("_airlock_amd_vbios", values::python(py, &report)?)?;
+                let observed = snapshot(&vm)?;
+                let report = call(py, || {
+                    firmware::prepare_firmware(&observed, settings.slot())
+                })?;
+                let serialized = call(py, || Ok(serde_json::to_value(&report)?))?;
+                vm.setattr("_airlock_amd_vbios", values::python(py, &serialized)?)?;
                 let xml = vm.call_method0("create_config_file")?;
                 let native = vm
                     .getattr("app")?
@@ -110,16 +117,13 @@ fn invoke(
                     .getattr("libvirt_conn")?
                     .call_method1("domainXMLToNative", ("xen-xl", xml, 0))?
                     .extract::<String>()?;
-                call(
-                    py,
-                    json!({
-                        "operation":"verify", "vm":snapshot(&vm)?, "slot":settings["guestSlot"],
-                        "report":report, "native":native,
-                    }),
-                )?;
+                let current = snapshot(&vm)?;
+                call(py, || {
+                    firmware::verify_firmware(&current, settings.slot(), &report, &native)
+                })?;
                 vm.getattr("log")?.call_method1(
                     "info",
-                    ("airlock-amd-vbios prepared %s", report.to_string()),
+                    ("airlock-amd-vbios prepared %s", serialized.to_string()),
                 )?;
                 Ok(())
             };
@@ -134,13 +138,9 @@ fn invoke(
         }
         "on_stop" => vm.setattr("_airlock_amd_vbios", py.None())?,
         "on_hotplug" => {
-            call(
-                py,
-                json!({
-                    "operation":"hotplug", "name":vm.getattr("name")?.extract::<String>()?,
-                    "running":vm.call_method0("is_running")?.is_truthy()?,
-                }),
-            )?;
+            let guest = guest_name(&vm)?;
+            let running = vm.call_method0("is_running")?.is_truthy()?;
+            call(py, || firmware::check_hotplug(&guest, running))?;
         }
         _ => return Err(pyo3::exceptions::PyAttributeError::new_err(name.to_owned())),
     }

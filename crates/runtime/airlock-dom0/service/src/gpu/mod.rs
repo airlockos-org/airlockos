@@ -11,13 +11,16 @@ mod xml;
 
 mod preflight;
 
-use airlock_machine_core::gpu::{Inventory, PciAddress as Bdf};
+pub use firmware::{Manifest as FirmwareEvidence, Prepared as PreparedFirmware};
+
+use airlock_machine_core::gpu::{FirmwareVm, Inventory, PciAddress as Bdf};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -162,20 +165,18 @@ enum Hook {
 }
 
 pub(crate) fn qubes_request(request: Value) -> Result<Value> {
-    let request: Hook = serde_json::from_value(request)?;
+    execute_hook(Hook::deserialize(request)?)
+}
+
+fn execute_hook(request: Hook) -> Result<Value> {
     match request {
-        Hook::Settings { name } => Ok(serde_json::to_value(settings(&name)?)?),
+        Hook::Settings { name } => Ok(serde_json::to_value(firmware_settings(&name)?)?),
         Hook::Hotplug { name, running } => {
-            ensure!(
-                !running || settings(&name)?.is_none(),
-                "AMD VFCT GPU hotplug is unsupported; firmware is prepared at VM startup"
-            );
+            check_hotplug(&name, running)?;
             Ok(Value::Null)
         }
         Hook::Validate { vm, slot } => Ok(serde_json::to_value(assignment::selected(&vm, slot)?)?),
-        Hook::Prepare { vm, slot } => {
-            Ok(serde_json::to_value(firmware::prepare_start(&vm, slot)?)?)
-        }
+        Hook::Prepare { vm, slot } => Ok(serde_json::to_value(prepare_firmware(&vm, slot)?)?),
         Hook::Render {
             vm,
             slot,
@@ -183,8 +184,7 @@ pub(crate) fn qubes_request(request: Value) -> Result<Value> {
             xml,
         } => {
             let report = report.context("AMD VFCT is not prepared; start the VM through Qubes")?;
-            report.current(&vm, slot)?;
-            Ok(json!(xml::inject(&xml, &report)?))
+            Ok(json!(render_firmware(&vm, slot, &report, &xml)?))
         }
         Hook::Verify {
             vm,
@@ -192,8 +192,7 @@ pub(crate) fn qubes_request(request: Value) -> Result<Value> {
             report,
             native,
         } => {
-            report.current(&vm, slot)?;
-            xml::verify(&native, &report)?;
+            verify_firmware(&vm, slot, &report, &native)?;
             Ok(Value::Null)
         }
         Hook::Check {
@@ -205,38 +204,93 @@ pub(crate) fn qubes_request(request: Value) -> Result<Value> {
     }
 }
 
-/// Reviewed firmware slot for one Qubes VM; no extension reads configuration files.
+/// Firmware slot selected by the installed configuration for one Qubes VM.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Settings {
+pub struct FirmwareSettings {
     // Bus-zero slot shared by the filtered firmware and libvirt XML.
-    #[serde(rename = "guestSlot")]
+    #[serde(rename = "guestSlot", deserialize_with = "firmware_slot")]
     slot: u8,
 }
 
+impl FirmwareSettings {
+    /// Borrow the configured slot number already checked by the settings reader.
+    pub fn slot(&self) -> u8 {
+        self.slot
+    }
+}
+
+fn firmware_slot<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> std::result::Result<u8, D::Error> {
+    let slot = u8::deserialize(decoder)?;
+    if (8..=31).contains(&slot) {
+        Ok(slot)
+    } else {
+        Err(serde::de::Error::custom(
+            "AMD VFCT VM slot must be between 8 and 31",
+        ))
+    }
+}
+
 /// Resolve optional firmware configuration and reject malformed configured slots.
-fn settings(name: &GuestName) -> Result<Option<Settings>> {
+pub fn firmware_settings(name: &GuestName) -> Result<Option<FirmwareSettings>> {
     let path = path("AIRLOCK_AMD_VBIOS_CONFIG", "/etc/airlock/amd-vbios.json");
     if !path.try_exists()? {
         return Ok(None);
     }
 
     let bytes = bounded(&path, 1024 * 1024)?;
-    let config: Value = airlock_nix_core::state::parse_json(&bytes, &path)?;
-    let domains = config["domains"]
-        .as_object()
-        .context("missing AMD VFCT domains")?;
-    domains
-        .get(name.as_str())
-        .map(|value| {
-            let settings: Settings = serde_json::from_value(value.clone())?;
-            ensure!(
-                (8..=31).contains(&settings.slot),
-                "AMD VFCT VM slot must be between 8 and 31"
-            );
-            Ok(settings)
-        })
-        .transpose()
+    #[derive(Deserialize)]
+    struct Configuration {
+        // Per-VM configured slots emitted by NixOS hardware configuration.
+        domains: BTreeMap<GuestName, FirmwareSettings>,
+    }
+
+    let mut config: Configuration = airlock_nix_core::state::parse_json(&bytes, &path)?;
+    Ok(config.domains.remove(name))
+}
+
+/// Refuse live changes to firmware-bound GPU assignments.
+pub fn check_hotplug(name: &GuestName, running: bool) -> Result<()> {
+    ensure!(
+        !running || firmware_settings(name)?.is_none(),
+        "AMD VFCT GPU hotplug is unsupported; firmware is prepared at VM startup"
+    );
+    Ok(())
+}
+
+/// Check startup eligibility using the current template-aware Qubes observation.
+pub fn validate_startup(vm: &FirmwareVm, slot: u8) -> Result<()> {
+    assignment::selected(vm, slot)?;
+    Ok(())
+}
+
+/// Prepare the firmware wrapper for this assignment and startup slot.
+pub fn prepare_firmware(vm: &FirmwareVm, slot: u8) -> Result<PreparedFirmware> {
+    firmware::prepare_start(vm, slot)
+}
+
+/// Revalidate the prepared artifact and write its reference into upstream XML.
+pub fn render_firmware(
+    vm: &FirmwareVm,
+    slot: u8,
+    report: &PreparedFirmware,
+    xml: &str,
+) -> Result<String> {
+    report.current(vm, slot)?;
+    self::xml::inject(xml, report)
+}
+
+/// Check that the native launch configuration preserves the verified firmware binding.
+pub fn verify_firmware(
+    vm: &FirmwareVm,
+    slot: u8,
+    report: &PreparedFirmware,
+    native: &str,
+) -> Result<()> {
+    report.current(vm, slot)?;
+    xml::verify(native, report)
 }
 
 pub(crate) fn execute(request: Request) -> Result<()> {
@@ -245,13 +299,13 @@ pub(crate) fn execute(request: Request) -> Result<()> {
             let report = preflight::inspect()?;
             println!("{}", serde_json::to_string(&report)?);
             ensure!(
-                report["assignment_gate_passed"] == true,
+                report.assignment_gate_passed,
                 "GPU preflight refused assignment"
             );
             return Ok(());
         }
         Action::Firmware(args) => firmware::execute(args)?,
-        Action::Qubes => qubes_request(crate::input_json("-")?)?,
+        Action::Qubes => execute_hook(crate::input_json("-")?)?,
         #[cfg(feature = "qubes")]
         Action::Check {
             config,

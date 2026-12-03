@@ -16,7 +16,7 @@ mod coordinator;
 
 mod config;
 
-mod gpu;
+pub mod gpu;
 
 mod input;
 
