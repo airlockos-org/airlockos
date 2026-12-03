@@ -6,7 +6,6 @@ use crate::{model::BootId, process::Runner, state};
 use airlock_nix_core::state::{OperationKind, OperationOwner, StateStore};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{
     fs::{self, File},
     io::Write,
@@ -223,13 +222,44 @@ impl Guard {
     }
 }
 
-fn cursor(records: &[Value]) -> Result<Option<String>> {
+#[derive(Deserialize)]
+struct JournalRecord {
+    // Opaque continuation token assigned by journald.
+    #[serde(rename = "__CURSOR")]
+    cursor: Option<JournalField>,
+    // Kernel message, when represented as text.
+    #[serde(rename = "MESSAGE")]
+    message: Option<JournalField>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JournalField {
+    Text(
+        // Text as emitted in the journal JSON stream.
+        String,
+    ),
+    // Ignore binary, repeated, and unavailable fields.
+    Other(serde::de::IgnoredAny),
+}
+
+impl JournalField {
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(value) => Some(value),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+fn cursor(records: &[JournalRecord]) -> Result<Option<String>> {
     records
         .last()
         .map(|record| {
             let cursor = record
-                .get("__CURSOR")
-                .and_then(Value::as_str)
+                .cursor
+                .as_ref()
+                .and_then(JournalField::text)
                 .context("kernel record has no cursor")?;
             ensure!(
                 !cursor.is_empty() && cursor.len() <= 8192 && !cursor.chars().any(char::is_control),
@@ -253,16 +283,16 @@ fn failure(message: &str) -> bool {
         .all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn failures(records: &[Value]) -> Vec<String> {
+fn failures(records: &[JournalRecord]) -> Vec<String> {
     records
         .iter()
-        .filter_map(|r| r.get("MESSAGE").and_then(Value::as_str))
+        .filter_map(|r| r.message.as_ref().and_then(JournalField::text))
         .filter(|s| failure(s))
         .map(str::to_owned)
         .collect()
 }
 
-fn journal(cursor: Option<&str>) -> Result<Vec<Value>> {
+fn journal(cursor: Option<&str>) -> Result<Vec<JournalRecord>> {
     let executable = tool("AIRLOCK_INPUT_JOURNALCTL", "journalctl");
     let runner = Runner::default();
     runner.run(
@@ -285,15 +315,10 @@ fn journal(cursor: Option<&str>) -> Result<Vec<Value>> {
         .lines()
         .filter(|l| !l.is_empty())
         .map(|line| {
-            let value = airlock_nix_core::state::parse_json(
+            Ok(airlock_nix_core::state::parse_json(
                 line.as_bytes(),
                 Path::new("<kernel input journal>"),
-            )?;
-            ensure!(
-                matches!(value, Value::Object(_)),
-                "invalid kernel journal record"
-            );
-            Ok(value)
+            )?)
         })
         .collect()
 }
