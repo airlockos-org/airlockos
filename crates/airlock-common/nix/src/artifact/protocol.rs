@@ -230,3 +230,55 @@ pub struct Failure {
     /// Bounded operator-facing error issued by the receiver.
     pub error: String,
 }
+
+/// Receiver response decoded before the sender advances the transfer stage.
+pub(super) enum ReceiverReply<T> {
+    /// No retained generation matched the offered probe.
+    ProbeMiss(ProbeMiss),
+    /// Missing objects requested for the current inventory.
+    Missing(MissingObjects),
+    /// Final admission or build publication receipt.
+    Receipt(T),
+    /// Explained failure allowed in every transfer stage.
+    Failure(Failure),
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ReceiverReply<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(decoder)?;
+        let reply = match Header::deserialize(&value)
+            .map_err(serde::de::Error::custom)?
+            .schema
+        {
+            Schema::Probe => ProbeMiss::deserialize(value).map(Self::ProbeMiss),
+            Schema::Request => MissingObjects::deserialize(value).map(Self::Missing),
+            Schema::Error => Failure::deserialize(value).map(Self::Failure),
+            _ => T::deserialize(value).map(Self::Receipt),
+        };
+        reply.map_err(serde::de::Error::custom)
+    }
+}
+
+/// Initial message allowed when the receiver is negotiating missing objects.
+pub enum SenderOffer {
+    /// Reuse request before a guest inventory.
+    Probe(Box<Probe<'static>>),
+    /// Offered package and root inventory.
+    Inventory(Box<Manifest<'static>>),
+}
+
+impl<'de> Deserialize<'de> for SenderOffer {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(decoder)?;
+        let offer = if Header::deserialize(&value)
+            .map_err(serde::de::Error::custom)?
+            .schema
+            == Schema::Probe
+        {
+            Probe::deserialize(value).map(|probe| Self::Probe(Box::new(probe)))
+        } else {
+            Manifest::deserialize(value).map(|manifest| Self::Inventory(Box::new(manifest)))
+        };
+        offer.map_err(serde::de::Error::custom)
+    }
+}

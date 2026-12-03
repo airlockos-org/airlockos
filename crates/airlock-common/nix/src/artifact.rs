@@ -29,8 +29,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use protocol::{
-    Failure, Header, Manifest, ManifestIdentity, MissingObjects, Object, ObjectIdentity,
-    OfferedSource, Probe, ProbeMiss, Schema,
+    Manifest, ManifestIdentity, MissingObjects, Object, ObjectIdentity, OfferedSource, Probe,
+    ReceiverReply, Schema,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -145,17 +145,18 @@ fn append<W: Write>(archive: &mut tar::Builder<W>, name: &str, path: &Path) -> R
     Ok(())
 }
 
-fn receiver_message(input: &mut dyn BufRead) -> Result<Value> {
-    let value: Value = read_message(input)?;
-    if Header::deserialize(&value)?.schema == Schema::Error {
-        let error = Failure::deserialize(value)?.error;
-        ensure!(
-            !error.is_empty() && error.len() <= 4096,
-            "invalid pool receiver error"
-        );
-        anyhow::bail!("pool receiver rejected admission: {error}");
+fn receiver_message<T: DeserializeOwned>(input: &mut dyn BufRead) -> Result<ReceiverReply<T>> {
+    match read_message(input)? {
+        ReceiverReply::Failure(failure) => {
+            let error = failure.error;
+            ensure!(
+                !error.is_empty() && error.len() <= 4096,
+                "invalid pool receiver error"
+            );
+            anyhow::bail!("pool receiver rejected admission: {error}");
+        }
+        message => Ok(message),
     }
-    Ok(value)
 }
 
 impl Source {
@@ -499,17 +500,20 @@ impl Source {
             }
         ) {
             write_message(output, &Probe::new(self.offer()?))?;
-            let probe = receiver_message(input)?;
-            if Header::deserialize(&probe)?.schema != Schema::Probe {
-                let receipt: T = self.validate_receipt(probe)?;
-                ensure!(
-                    receipt.borrow().generation_reused == Some(true),
-                    "invalid generation reuse response"
-                );
-                return Ok(receipt);
+            match receiver_message::<T>(input)? {
+                ReceiverReply::Receipt(reply) => {
+                    let receipt = self.validate_receipt(reply)?;
+                    ensure!(
+                        receipt.borrow().generation_reused == Some(true),
+                        "invalid generation reuse response"
+                    );
+                    return Ok(receipt);
+                }
+                ReceiverReply::ProbeMiss(miss) => {
+                    ensure!(!miss.reuse, "invalid generation reuse response");
+                }
+                _ => anyhow::bail!("invalid generation reuse response"),
             }
-            let miss = ProbeMiss::deserialize(probe)?;
-            ensure!(!miss.reuse, "invalid generation reuse response");
         }
         let (registration, build_paths) = match transfer {
             Transfer::Guest { .. } => (None, None),
@@ -523,12 +527,18 @@ impl Source {
         inventory.identity.build_registration = registration.map(str::to_owned);
         write_message(output, &inventory)?;
         let request = progress::phase("negotiating_objects", || -> Result<MissingObjects> {
-            Ok(MissingObjects::deserialize(receiver_message(input)?)?)
+            match receiver_message::<T>(input)? {
+                ReceiverReply::Missing(request) => Ok(request),
+                _ => anyhow::bail!("invalid missing-object response"),
+            }
         })?;
         let manifest = self.payload(output, inventory, Some(request))?;
         output.flush()?;
         let receipt: T = progress::phase("awaiting_dom0_admission", || {
-            self.validate_receipt(receiver_message(input)?)
+            match receiver_message::<T>(input)? {
+                ReceiverReply::Receipt(reply) => self.validate_receipt(reply),
+                _ => anyhow::bail!("invalid pool admission receipt"),
+            }
         })?;
         ensure!(
             manifest.identity.root_artifact == receipt.borrow().root_artifact,
@@ -537,11 +547,10 @@ impl Source {
         Ok(receipt)
     }
 
-    fn validate_receipt<T>(&self, value: Value) -> Result<T>
+    fn validate_receipt<T>(&self, reply: T) -> Result<T>
     where
-        T: serde::de::DeserializeOwned + std::borrow::Borrow<AdmissionReceipt>,
+        T: std::borrow::Borrow<AdmissionReceipt>,
     {
-        let reply: T = serde_json::from_value(value).context("invalid pool admission receipt")?;
         let receipt = reply.borrow();
         let expected = SourceIdentity {
             revision: self.source_revision.parse()?,

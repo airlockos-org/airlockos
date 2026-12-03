@@ -16,7 +16,7 @@ use airlock_machine_core::model::{GenerationApproval, GenerationProvenance, Veri
 use airlock_nix_core::artifact::{
     self, MAX_MESSAGE,
     protocol::{
-        Failure, Header, Manifest, MissingObjects, Object, OfferedSource, Probe, ProbeMiss, Schema,
+        Failure, Manifest, MissingObjects, Object, OfferedSource, ProbeMiss, Schema, SenderOffer,
     },
     read_message, write_message,
 };
@@ -31,8 +31,7 @@ use airlock_nix_core::{
     store_path::StorePath,
 };
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -859,47 +858,39 @@ pub(super) fn receive(
     component(domain)?;
     ensure_pool(pool)?;
     let _lock = PoolLock::acquire(&pool.join("admission.lock"))?;
-    let mut message: Option<Value> = if incremental {
-        Some(read_message(input)?)
-    } else {
-        None
-    };
     ensure!(
-        build.is_none() || message.is_some(),
+        build.is_none() || incremental,
         "build publication requires negotiation"
     );
-    if message
-        .as_ref()
-        .map(Header::deserialize)
-        .transpose()?
-        .is_some_and(|header| header.schema == Schema::Probe)
-    {
-        ensure!(
-            build.is_none(),
-            "build publication cannot probe guest generations"
-        );
-        let wire = message.take().context("missing probe")?;
-        let probe = Probe::deserialize(wire)?;
-        check_probe(&probe.source, identity, domain)?;
-        if let Some((receipt, _)) = reuse(pool, &probe.source, domain, approved_by)? {
-            if let Some(identity) = identity {
-                ensure!(
-                    receipt.root_artifact.as_ref() == Some(&identity.root_artifact),
-                    "reused root differs from candidate"
-                );
+    let offer: Option<SenderOffer> = incremental.then(|| read_message(input)).transpose()?;
+    let inventory = match offer {
+        Some(SenderOffer::Probe(probe)) => {
+            ensure!(
+                build.is_none(),
+                "build publication cannot probe guest generations"
+            );
+            check_probe(&probe.source, identity, domain)?;
+            if let Some((receipt, _)) = reuse(pool, &probe.source, domain, approved_by)? {
+                if let Some(identity) = identity {
+                    ensure!(
+                        receipt.root_artifact.as_ref() == Some(&identity.root_artifact),
+                        "reused root differs from candidate"
+                    );
+                }
+                return Ok(receipt);
             }
-            return Ok(receipt);
+            write_message(
+                output,
+                &ProbeMiss {
+                    schema: Schema::Probe,
+                    reuse: false,
+                },
+            )?;
+            Some(read_message(input)?)
         }
-        write_message(
-            output,
-            &ProbeMiss {
-                schema: Schema::Probe,
-                reuse: false,
-            },
-        )?;
-        message = Some(read_message(input)?);
-    }
-    let inventory = message.map(Manifest::deserialize).transpose()?;
+        Some(SenderOffer::Inventory(inventory)) => Some(*inventory),
+        None => None,
+    };
     let mut reused = BTreeMap::new();
     let mut allowed = None;
     let mut root_reused = false;
