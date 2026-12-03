@@ -135,8 +135,8 @@ impl Coordinator {
                         && domain
                             .backend
                             .state()
-                            .get("persistent")
-                            .is_some_and(|v| !v.is_null() && v != &json!(false)),
+                            .and_then(PrivateState::private_volume)
+                            .is_some_and(PrivateVolumeSetting::is_enabled),
                     "{name}: unsupported private copy backend"
                 );
             }

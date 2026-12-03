@@ -731,7 +731,7 @@ pub struct TrashStorage {
     /// Registered-stopped, active or purged state of the VM's data.
     pub disposition: String,
     /// Persistent-state declaration captured from the topology.
-    pub private: Value,
+    pub private: Option<super::PrivateVolumeSetting>,
     /// Pool generation's immutable manifest path.
     pub pool_manifest: String,
     /// Per-volume ownership snapshot used to detect aliases and foreign snapshots.

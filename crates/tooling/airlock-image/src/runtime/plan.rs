@@ -254,9 +254,9 @@ pub(super) fn plan(name: &str, domain: &Domain, pool: &Path) -> Result<VmPlan> {
         root_image: Some(root_image),
         private_size: backend
             .state
-            .get("persistent_size")
-            .and_then(Value::as_u64)
-            .filter(|v| *v > 0),
+            .as_ref()
+            .and_then(|state| state.minimum_size())
+            .filter(|size| *size > 0),
         volumes,
         netvm: domain.netvm.clone(),
         guivm: domain.prefs.get("guivm").cloned(),

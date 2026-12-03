@@ -1,7 +1,7 @@
 //! Decode the native boot identity and resolve its explicit or staged generation.
 
 use super::{Session, boot};
-use crate::model::{GenerationId, Source, StoreMode};
+use crate::model::{GenerationId, PrivateState, Source, StoreMode};
 use airlock_deployment_core::storage as verified;
 use airlock_nix_core::{
     identity::GuestName,
@@ -73,12 +73,6 @@ struct KernelSelection {
     name: Option<String>,
     /// Optional immutable bundle from which to install the kernel.
     source: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct PrivateState {
-    /// Requested minimum private capacity in bytes.
-    persistent_size: Option<u64>,
 }
 
 /// Read-only configuration shared by the ordered reconciliation phases; it grants no authority.
@@ -169,7 +163,7 @@ impl<'a> NativeConfig<'a> {
             private_size: declaration
                 .state
                 .as_ref()
-                .and_then(|state| state.persistent_size),
+                .and_then(PrivateState::minimum_size),
         })
     }
 

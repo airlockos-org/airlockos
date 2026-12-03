@@ -226,7 +226,11 @@ impl Coordinator {
             purged_before_expiry: None,
             storage: TrashStorage {
                 disposition: "registered-stopped".into(),
-                private: domain.backend.state()["persistent"].clone(),
+                private: domain
+                    .backend
+                    .state()
+                    .and_then(PrivateState::private_volume)
+                    .cloned(),
                 pool_manifest: info
                     .manifest
                     .to_str()

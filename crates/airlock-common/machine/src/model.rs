@@ -155,10 +155,64 @@ pub struct NixosBackend {
     pub store: Store,
     /// Persistent state compared during migration planning.
     #[serde(default)]
-    pub state: Value,
+    pub state: Option<PrivateState>,
     /// Extension metadata preserved for existing Linux topology comparisons.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// Declared private-volume identity and capacity for a Linux guest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateState {
+    /// Named private volume or explicit legacy boolean. Null and omission both select no name.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    persistent: Option<Option<PrivateVolumeSetting>>,
+    /// Optional minimum capacity in bytes. Preserve the evaluator's explicit null.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    persistent_size: Option<Option<u64>>,
+    /// Other state settings retained for exact comparison of complete declarations.
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+impl PrivateState {
+    /// Borrow the explicit persistent volume selection, when present.
+    pub fn private_volume(&self) -> Option<&PrivateVolumeSetting> {
+        self.persistent.as_ref()?.as_ref()
+    }
+
+    /// Return the requested minimum capacity in bytes, if the topology supplies it.
+    pub fn minimum_size(&self) -> Option<u64> {
+        self.persistent_size.flatten()
+    }
+}
+
+/// Persistent volume configuration accepted by current and historical topology readers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PrivateVolumeSetting {
+    /// Private backing identifier declared by the topology authoring code.
+    Named(String),
+    /// Older explicit enablement used before the topology supplied a volume name.
+    Enabled(bool),
+}
+
+impl PrivateVolumeSetting {
+    /// Whether the declaration selects persistent private storage.
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            Self::Named(_) => true,
+            Self::Enabled(enabled) => *enabled,
+        }
+    }
 }
 
 impl Backend {
@@ -194,10 +248,10 @@ impl Backend {
     }
 
     /// Describe persistent state; Hermit services have none.
-    pub fn state(&self) -> &Value {
+    pub fn state(&self) -> Option<&PrivateState> {
         match &self.guest {
-            GuestBackend::Nixos(backend) => &backend.state,
-            GuestBackend::Hermit(_) => &Value::Null,
+            GuestBackend::Nixos(backend) => backend.state.as_ref(),
+            GuestBackend::Hermit(_) => None,
         }
     }
 }
