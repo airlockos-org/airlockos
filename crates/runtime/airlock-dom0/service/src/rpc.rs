@@ -13,7 +13,7 @@ mod build_cache;
 use crate::{model::ReleasePath, process::ProtocolFailed};
 use airlock_nix_core::{
     identity::{GitRevision, LockHash, ReviewId},
-    runtime::process,
+    runtime::{process, protocol::deployment::{DeploymentUnit, PlannedDeployment, StartedDeployment}},
     state::{LockHolder, OperationKind, OperationLock, OperationOwner, StateStore},
 };
 use anyhow::{Context, Result, ensure};
@@ -318,12 +318,12 @@ impl Receiver {
         Ok(())
     }
 
-    fn detach(&self, engine: &Path, args: &[&str]) -> Result<String> {
+    fn detach(&self, engine: &Path, args: &[&str]) -> Result<DeploymentUnit> {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let unit = format!("airlock-machine-deploy-{}-{stamp}", std::process::id());
+        let unit = DeploymentUnit::new(std::process::id(), stamp);
         process::run(
             Command::new("systemd-run")
-                .args(["--collect", "--property=Type=exec", "--unit", &unit, "--"])
+                .args(["--collect", "--property=Type=exec", "--unit", unit.as_str(), "--"])
                 .arg(engine)
                 .arg("--state")
                 .arg(&self.state)
@@ -351,16 +351,17 @@ impl Receiver {
             );
         }
         let receipt = serde_json::to_value(receipt)?;
-        let mut result = self.engine(&self.engine, &["guest-plan", "-"], Some(&receipt))?;
+        let result = self.engine(&self.engine, &["guest-plan", "-"], Some(&receipt))?;
         let candidate: ReleasePath = serde_json::from_value(result["candidate"].clone())?;
         self.candidate_path(&candidate)?;
 
+        let planned: PlannedDeployment = serde_json::from_value(result)?;
         self.bind(approval, &candidate)?;
         if action == GuestAction::Apply {
             let unit = self.detach(&self.engine, &["apply", candidate.as_str()])?;
-            result["unit"] = json!(unit);
+            return Ok(serde_json::to_value(StartedDeployment { planned, unit })?);
         }
-        Ok(result)
+        Ok(serde_json::to_value(planned)?)
     }
 }
 

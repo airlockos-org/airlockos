@@ -13,7 +13,7 @@ use airlock_nix_core::{
     identity::*,
     review::{DeploymentPlan, PreparedPlan},
     root_artifact::RootDescriptor,
-    runtime::progress,
+    runtime::{progress, protocol::deployment::{PlannedDeployment, StartedDeployment}},
     state::{OperationLock, StateStore},
     store_path::{StoreFile, StorePath},
 };
@@ -174,7 +174,48 @@ fn build_release(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Res
     Ok(release)
 }
 
-pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Result<Value> {
+/// Payload accepted for the requested action after validating the reply and its scope.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum Outcome {
+    Built(BuiltRelease),
+    Planned(PlannedDeployment),
+    Started(StartedDeployment),
+}
+
+/// A locally built release with its source identity and build-cache publication result.
+#[derive(serde::Serialize)]
+pub(super) struct BuiltRelease {
+    // Machine release wire version used by this worker.
+    schema: &'static str,
+    // Store object whose manifest the builder checked.
+    release: StorePath,
+    // Exact commit and dependency lock of the approved request.
+    #[serde(flatten)]
+    source: SourceIdentity,
+    // Diagnostic receipt from cache publication.
+    build_publication: Value,
+}
+
+impl Outcome {
+    fn deployment(result: Value, grant: &Grant) -> Result<Self> {
+        match grant.header.action {
+            Action::MachinePlan | Action::GuestPlan => {
+                let planned: PlannedDeployment = serde_json::from_value(result)?;
+                check_plan(planned.plan(), grant)?;
+                Ok(Self::Planned(planned))
+            }
+            Action::MachineApply | Action::GuestApply => {
+                let started: StartedDeployment = serde_json::from_value(result)?;
+                check_plan(started.planned.plan(), grant)?;
+                Ok(Self::Started(started))
+            }
+            Action::MachineBuild => Err(Error::Message("unexpected deployment reply for build".into())),
+        }
+    }
+}
+
+pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Result<Outcome> {
     grant.check(lock)?;
     if grant.header.action.is_machine() {
         if grant.header.action != Action::MachineBuild
@@ -185,9 +226,9 @@ pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -
         let release = progress::phase("building_release", || build_release(store, grant, lock))?;
         if grant.header.action == Action::MachineBuild {
             let publication = cache::publish(store, grant, lock, &release)?;
-            return Ok(
-                json!({"schema":MACHINE_SCHEMA,"release":release,"revision":grant.header.revision,"lock_hash":grant.header.lock_hash,"build_publication":publication}),
-            );
+            return Ok(Outcome::Built(BuiltRelease {
+                schema: MACHINE_SCHEMA, release, source: grant.header.source(), build_publication: publication,
+            }));
         }
         // Release admission still checks the host and guest artifacts selected
         // for activation. Publishing reusable builder inputs is independent.
@@ -226,9 +267,9 @@ pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -
     let result = progress::phase("planning_guest", || {
         process::rpc(service, &request, None)
     })?;
-    check_plan(&result, grant)?;
     let mut result = result;
     result["build_publication"] = publication;
+    let outcome = Outcome::deployment(result, grant)?;
 
     records::save(
         store,
@@ -236,18 +277,15 @@ pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -
             grant,
             &format!("guest-{target}-{}", grant.header.action.as_str()),
         ),
-        &result,
+        &serde_json::to_value(&outcome)?,
     )?;
 
-    Ok(result)
+    Ok(outcome)
 }
 
-fn check_plan(result: &Value, grant: &Grant) -> Result<()> {
-    if let Some(plan) = result.get("plan") {
-        let plan: DeploymentPlan = decode(&serde_json::to_vec(plan)?)?;
-        let prepared = PreparedPlan::new(grant.header.candidate()?, plan)?;
-        grant.approval.scope().check(prepared.plan())?;
-    }
+fn check_plan(plan: &DeploymentPlan, grant: &Grant) -> Result<()> {
+    let prepared = PreparedPlan::new(grant.header.candidate()?, plan.clone())?;
+    grant.approval.scope().check(prepared.plan())?;
     Ok(())
 }
 
@@ -428,7 +466,7 @@ fn send_release(
     grant: &Grant,
     lock: &OperationLock,
     release: &StorePath,
-) -> Result<Value> {
+) -> Result<Outcome> {
     grant.check(lock)?;
     manifest(release, grant)?;
 
@@ -452,15 +490,17 @@ fn send_release(
         {
             let prepared: ReviewId = decode(&serde_json::to_vec(&saved["prepared"])?)?;
             grant.check(lock)?;
-            check_plan(&saved, grant)?;
+            let planned: PlannedDeployment = serde_json::from_value(saved)?;
+            check_plan(planned.plan(), grant)?;
             let mut result = process::rpc(
                 "airlock.Ctrl.MachineApply",
                 &json!({"schema":MACHINE_SCHEMA,"release":transport,"revision":grant.header.revision,"lock_hash":grant.header.lock_hash,"profile":profile()?,"prepared":prepared,"review_authorization":grant.id}),
                 None,
             )?;
             result["build_seconds"] = json!(0);
-            records::save(store, &name(grant, "apply"), &result)?;
-            return Ok(result);
+            let outcome = Outcome::deployment(result, grant)?;
+            records::save(store, &name(grant, "apply"), &serde_json::to_value(&outcome)?)?;
+            return Ok(outcome);
         }
     }
 
@@ -573,7 +613,6 @@ fn send_release(
         &serde_json::to_value(&receipts)?,
     )?;
     planning.complete();
-    check_plan(&result, grant)?;
     for key in ["paths_transferred", "nar_bytes", "compressed_bytes"] {
         let first = result
             .get(key)
@@ -631,9 +670,10 @@ fn send_release(
 
     result["guest_transfer"] = Value::Object(guest_transfer);
     result["root_inventory"] = Value::Object(root_inventory);
-    records::save(store, &name(grant, action), &result)?;
+    let outcome = Outcome::deployment(result, grant)?;
+    records::save(store, &name(grant, action), &serde_json::to_value(&outcome)?)?;
 
-    Ok(result)
+    Ok(outcome)
 }
 
 fn response(bytes: &[u8]) -> Result<Value> {

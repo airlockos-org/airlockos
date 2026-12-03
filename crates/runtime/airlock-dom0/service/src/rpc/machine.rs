@@ -92,7 +92,7 @@ struct Manifest {
 #[serde(deny_unknown_fields)]
 struct Checked {
     // Complete validated effects, compared again immediately before apply.
-    plan: Value,
+    plan: crate::model::Plan,
     // Fingerprint of runtime state and retained artifacts used for that plan.
     state: BaselineFingerprint,
 }
@@ -114,7 +114,7 @@ struct Prepared {
     // Dependency-lock digest of this exact prepared plan.
     lock_hash: LockHash,
     // Effects shown during planning and rechecked before detached activation.
-    plan: Value,
+    plan: crate::model::Plan,
     // Runtime fingerprint required by the detached apply command.
     state: BaselineFingerprint,
 }
@@ -211,12 +211,13 @@ impl Receiver {
                 saved.state.as_str(),
             ],
         )?;
-        Ok(
-            json!({"schema":SCHEMA,"release":saved.candidate,"source_release":saved.release,
-            "plan":saved.plan,"prepared":token,"prepared_reused":true,"unit":unit,
+        let planned = PlannedDeployment::new(saved.plan, json!({
+            "schema":SCHEMA,"release":saved.candidate,"source_release":saved.release,
+            "prepared":token,"prepared_reused":true,
             "paths_transferred":0,"nar_bytes":0,"compressed_bytes":0,
-            "timings":{"prepared_check_seconds":started.elapsed().as_secs_f64()}}),
-        )
+            "timings":{"prepared_check_seconds":started.elapsed().as_secs_f64()}
+        }))?;
+        Ok(serde_json::to_value(StartedDeployment { planned, unit })?)
     }
 
     pub(super) fn machine(
@@ -330,7 +331,7 @@ impl Receiver {
         )?;
         let candidate: ReleasePath = serde_json::from_value(binding["candidate"].clone())?;
         self.candidate_path(&candidate)?;
-        let plan = self.engine(&engine, &["plan", candidate.as_str()], None)?;
+        let plan: crate::model::Plan = serde_json::from_value(self.engine(&engine, &["plan", candidate.as_str()], None)?)?;
         self.bind(header.review_authorization.as_ref(), &candidate)?;
 
         state::directory(&self.state.join("roots"))?;
@@ -354,7 +355,7 @@ impl Receiver {
         .checked("pin transport release")?;
         fs::File::open(self.state.join("roots"))?.sync_all()?;
         let mut result = json!({"schema":SCHEMA,"release":candidate,"source_release":header.release,
-            "plan":plan,"paths_transferred":missing.len(),"nar_bytes":imported.nar_bytes,
+            "paths_transferred":missing.len(),"nar_bytes":imported.nar_bytes,
             "compressed_bytes":imported.compressed_bytes,"timings":{
                 "inventory_validation_seconds":inventory_seconds,"transfer_decompress_import_seconds":import_seconds}});
         if let Some(timings) = binding["timings"].as_object() {
@@ -366,11 +367,11 @@ impl Receiver {
         if action == MachineAction::Plan {
             let (token, checked) = self.save_prepared(&header, candidate, &engine)?;
             result["prepared"] = json!(token);
-            result["plan"] = checked.plan;
-        } else {
-            result["unit"] = json!(self.detach(&engine, &["apply", candidate.as_str()])?);
+            return Ok(serde_json::to_value(PlannedDeployment::new(checked.plan, result)?)?);
         }
-        Ok(result)
+        let planned = PlannedDeployment::new(plan, result)?;
+        let unit = self.detach(&engine, &["apply", candidate.as_str()])?;
+        Ok(serde_json::to_value(StartedDeployment { planned, unit })?)
     }
 
     /// Run the same bind and detached apply checks against a candidate that reuses the baseline.
@@ -387,13 +388,13 @@ impl Receiver {
         let candidate = coordinator.firewall_settings_candidate(&settings)?;
         self.bind(Some(&settings.review_authorization), &candidate)?;
         let checked = self.checked(&self.engine, &candidate)?;
-        let mut result = json!({
-            "schema": SCHEMA, "release": candidate, "plan": checked.plan,
+        let planned = PlannedDeployment::new(checked.plan, json!({
+            "schema": SCHEMA, "release": candidate,
             "paths_transferred": 0, "nar_bytes": 0, "compressed_bytes": 0,
             "build_seconds": 0, "settings_only": true,
-        });
+        }))?;
         if action == MachineAction::Apply {
-            result["unit"] = json!(self.detach(
+            let unit = self.detach(
                 &self.engine,
                 &[
                     "apply",
@@ -401,8 +402,9 @@ impl Receiver {
                     "--expected-state",
                     checked.state.as_str()
                 ],
-            )?);
+            )?;
+            return Ok(serde_json::to_value(StartedDeployment { planned, unit })?);
         }
-        Ok(result)
+        Ok(serde_json::to_value(planned)?)
     }
 }

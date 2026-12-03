@@ -440,7 +440,7 @@ fn run(args: Args) -> Result<Value> {
         Action::PreparedCheck { release } => c.prepared_check(&release)?,
         Action::GuestPlan { receipt } => {
             let path = c.guest_candidate(serde_json::from_value(input_value(&receipt)?)?)?;
-            json!({"candidate":path,"plan":c.inspect(&path)?})
+            serde_json::to_value(airlock_nix_core::runtime::protocol::deployment::PlannedDeployment::new(c.inspect(&path)?, json!({"candidate":path}))?)?
         }
         Action::GuestApply { receipt } => {
             let path = c.guest_candidate(serde_json::from_value(input_value(&receipt)?)?)?;

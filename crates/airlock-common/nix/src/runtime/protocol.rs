@@ -1,5 +1,7 @@
 //! Source-submission envelope and validation shared by sender and receiver.
 
+pub mod deployment;
+
 use super::{Result, process, require};
 use crate::{
     identity::{GuestName, ReviewId, SourceIdentity},

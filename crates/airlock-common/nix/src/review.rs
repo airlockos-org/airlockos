@@ -554,7 +554,7 @@ pub enum RebootRequirement {
 
 /// Complete classified deployment impact, including copy, GUI and PCI endpoints.
 /// Shared by planning, review, activation and the durable deployment journal.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentPlan {
     /// VMs explicitly reconciled by the configuration executor.
@@ -627,7 +627,7 @@ impl Default for DeploymentPlan {
 }
 
 /// When a reviewed firewall parameter selection becomes effective.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FirewallParameterActivation {
     /// The firewall reads the selected settings when it starts.
@@ -635,7 +635,7 @@ pub enum FirewallParameterActivation {
 }
 
 /// Reviewed before and after settings for one firewall VM.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FirewallParameterChange {
     /// Previous explicit settings, if the old declaration supplied them.
@@ -654,7 +654,7 @@ pub struct FirewallParameterChange {
 }
 
 /// PCI ownership transfer, with no implicit or unclassified extra operations.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PciHandoff {
     /// Previous owner of the transferred hardware.
@@ -664,7 +664,7 @@ pub struct PciHandoff {
 }
 
 /// Private-data transfer between VMs, counted at both ends during scope checking.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivateCopy {
     /// Private volume whose contents will seed the target VM.
     source: PrivateCopySource,
@@ -676,7 +676,7 @@ pub struct PrivateCopy {
 }
 
 /// Source VM and additional storage metadata for a private-volume transfer.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivateCopySource {
     /// Source VM whose private-volume contents will be copied.
     domain: VmName,

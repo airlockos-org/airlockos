@@ -744,7 +744,7 @@ fn work(id: JobId) -> Result<u8> {
             None
         }
     };
-    let result = airlock_nix_core::runtime::progress::phase("request", || -> Result<Value> {
+    let result = airlock_nix_core::runtime::progress::phase("request", || -> Result<build::Outcome> {
         require(
             protocol::identity(&repo())? == header.source(),
             "controller source changed before review",
@@ -770,16 +770,14 @@ fn work(id: JobId) -> Result<u8> {
 
     match result {
         Ok(payload) => {
-            let phase = if payload.get("unit").is_some() {
-                ApprovedStatus::DeploymentStarted
-            } else if header.action.is_plan() {
-                ApprovedStatus::Planned
-            } else {
-                ApprovedStatus::Built
+            let phase = match &payload {
+                build::Outcome::Built(_) => ApprovedStatus::Built,
+                build::Outcome::Planned(_) => ApprovedStatus::Planned,
+                build::Outcome::Started(_) => ApprovedStatus::DeploymentStarted,
             };
 
             job.finish(phase)?;
-            job.set_detail("result", payload);
+            job.set_detail("result", serde_json::to_value(payload)?);
             records::save_job(&store, &mut job)?;
             lock.update_phase(phase.as_str().into())?;
             Ok(0)
