@@ -677,7 +677,7 @@ fn send_release(
     Ok(outcome)
 }
 
-fn response(bytes: &[u8]) -> Result<Value> {
+fn response<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     let result: Value = decode(bytes)?;
     require(result.is_object(), "invalid dom0 machine response")?;
     if let Some(error) = result.get("error") {
@@ -688,7 +688,7 @@ fn response(bytes: &[u8]) -> Result<Value> {
         });
     }
 
-    Ok(result)
+    Ok(serde_json::from_value(result)?)
 }
 
 fn send_transport(
@@ -760,17 +760,10 @@ fn send_objects(
         line.len() <= 16 * 1024 * 1024 && line.last() == Some(&b'\n'),
         "invalid or oversized dom0 inventory response",
     )?;
-    let inventory = response(&line)?;
-    require(
-        inventory.get("schema").and_then(Value::as_str) == Some(schema),
-        "unsupported inventory response schema",
-    )?;
-    let missing: Vec<StorePath> = decode(&serde_json::to_vec(&inventory["missing"])?)?;
-    require(
-        missing.iter().cloned().collect::<BTreeSet<_>>().len() == missing.len()
-            && missing.iter().all(|p| paths.contains_key(p)),
-        "invalid dom0 missing-object inventory",
-    )?;
+    let inventory: airlock_nix_core::runtime::protocol::deployment::MissingTransferPaths =
+        response(&line)?;
+    inventory.check(schema, paths)?;
+    let missing = inventory.missing;
 
     let mut gzip = GzEncoder::new(input, Compression::fast());
     if !missing.is_empty() {

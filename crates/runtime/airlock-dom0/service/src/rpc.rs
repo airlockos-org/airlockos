@@ -191,7 +191,7 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
     }
 }
 
-fn emit(value: &Value) -> Result<()> {
+fn emit(value: &impl serde::Serialize) -> Result<()> {
     let mut output = io::stdout().lock();
     serde_json::to_writer(&mut output, value)?;
     output.write_all(b"\n")?;
@@ -469,7 +469,12 @@ impl Receiver {
             required <= budget,
             "insufficient dom0 store space for release import"
         );
-        emit(&json!({"schema":schema,"missing":missing}))?;
+        let request = airlock_nix_core::runtime::protocol::deployment::MissingTransferPaths {
+            schema: schema.into(),
+            missing,
+        };
+        emit(&request)?;
+        let missing = request.missing;
         let inventory_seconds = started.elapsed().as_secs_f64();
 
         let started = Instant::now();

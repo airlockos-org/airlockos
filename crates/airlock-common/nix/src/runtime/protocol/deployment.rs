@@ -12,9 +12,33 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
+
+/// Dom0's request for the missing subset of a frozen release or build inventory.
+#[derive(Deserialize, Serialize)]
+pub struct MissingTransferPaths {
+    /// Version echoed from the operation that opened the transport.
+    pub schema: String,
+    /// Distinct store paths required by the receiver.
+    pub missing: Vec<StorePath>,
+}
+
+impl MissingTransferPaths {
+    /// Check that this reply belongs to the transport and only requests offered objects.
+    pub fn check(&self, schema: &str, offered: &BTreeMap<StorePath, u64>) -> Result<()> {
+        require(
+            self.schema == schema,
+            "unsupported inventory response schema",
+        )?;
+        require(
+            self.missing.iter().collect::<BTreeSet<_>>().len() == self.missing.len()
+                && self.missing.iter().all(|path| offered.contains_key(path)),
+            "invalid dom0 missing-object inventory",
+        )
+    }
+}
 
 string_enum! {
     /// Supported machine release transfer protocol.
