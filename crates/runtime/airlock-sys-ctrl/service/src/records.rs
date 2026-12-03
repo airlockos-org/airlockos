@@ -156,6 +156,6 @@ pub(super) fn record_path(name: &str) -> Result<PathBuf> {
     Ok(root()?.join("records").join(format!("{name}.json")))
 }
 
-pub(super) fn read_file(path: &Path) -> Result<Value> {
+pub(super) fn read_file<T: DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(airlock_nix_core::state::read_json(path, LIMIT)?)
 }

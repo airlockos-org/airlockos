@@ -8,7 +8,9 @@ use super::{
     protocol::{Action, identity},
     records, require,
 };
-use airlock_machine_core::model::TransferredMachineAdmission;
+use airlock_machine_core::model::{
+    GuestBackend, MANIFEST_SCHEMA, Manifest, NixosBackend, Topology, TransferredMachineAdmission,
+};
 use airlock_nix_core::{
     admission::{AdmissionReceipt, ExpectedAdmission, GuestDeploymentRequest, TransferCounts},
     identity::*,
@@ -22,10 +24,10 @@ use airlock_nix_core::{
         },
     },
     state::{OperationLock, StateStore},
-    store_path::{StoreFile, StorePath},
+    store_path::StorePath,
 };
 use flate2::{Compression, write::GzEncoder};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -84,39 +86,45 @@ mod profile_tests {
 
 // The builder's store is mounted separately from this process's own Nix store.
 // This mapping belongs to sys-ctrl, not the shared store-path identity.
-fn physical(path: &StorePath) -> PathBuf {
-    Path::new("/rw/airlock-builder/merged").join(path.as_str().trim_start_matches('/'))
-}
-
-#[derive(Deserialize)]
-struct Manifest {
-    /// Wire format identifier used to reject unsupported record versions.
-    schema: String,
-    /// Machine configuration name selected when building the release.
-    profile: String,
-    /// Git commit identifying the candidate source tree.
-    revision: GitRevision,
-    /// SHA-256 of flake.lock, binding the source to its dependency versions.
-    #[serde(rename = "lockHash")]
-    lock_hash: LockHash,
+fn physical(path: &str) -> PathBuf {
+    Path::new("/rw/airlock-builder/merged").join(path.trim_start_matches('/'))
 }
 
 fn manifest(release: &StorePath, grant: &Grant) -> Result<()> {
-    let raw = records::read_file(&physical(release).join("release.json"))?;
-    let m: Manifest = decode(&serde_json::to_vec(&raw)?)?;
+    let manifest: Manifest = records::read_file(&physical(release.as_str()).join("release.json"))?;
     require(
-        m.schema == "airlock.machine-release.v1"
-            && m.profile == profile()?
-            && m.revision == grant.header.revision
-            && m.lock_hash == grant.header.lock_hash,
+        manifest.schema == MANIFEST_SCHEMA
+            && manifest.profile.as_str() == profile()?
+            && manifest.revision == grant.header.revision
+            && manifest.lock_hash == grant.header.lock_hash,
         "built release provenance differs from submitted source",
-    )?;
-
-    Ok(())
+    )
 }
 
 fn name(grant: &Grant, kind: &str) -> String {
     format!("{kind}-{}", grant.header.revision)
+}
+
+/// Saved identities and observations of one completed controller build.
+#[derive(Deserialize, Serialize)]
+struct MachineBuildRecord {
+    /// Transport version of the release that this build can submit.
+    schema: String,
+    /// Builder implementation used to obtain the release.
+    builder: String,
+    /// Immutable release output still pinned by the controller.
+    release: StorePath,
+    /// Exact reviewed source and lock.
+    #[serde(flatten)]
+    source: SourceIdentity,
+    /// Time taken by this build or its local cache lookup.
+    build_seconds: f64,
+    /// Observed hit on an existing completed build. Omission describes a fresh build.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_reused: Option<bool>,
+    /// Information retained from earlier versions of the controller.
+    #[serde(flatten)]
+    details: BTreeMap<String, Value>,
 }
 
 fn build_release(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Result<StorePath> {
@@ -126,21 +134,21 @@ fn build_release(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Res
     let build_name = name(grant, "build");
     let path = records::record_path(&build_name)?;
     if path.try_exists()? {
-        let mut saved: Value = records::read_owned(&build_name)?;
-        let release: StorePath = decode(&serde_json::to_vec(&saved["release"])?)?;
+        let mut saved: MachineBuildRecord = records::read_owned(&build_name)?;
+        let release = &saved.release;
         let link = records::root()?.join(format!("{build_name}-release"));
-        if saved.get("revision") == Some(&json!(grant.header.revision))
-            && saved.get("lock_hash") == Some(&json!(grant.header.lock_hash))
-            && saved.get("builder") == Some(&json!("components-v1"))
-            && physical(&release).join("release.json").is_file()
+        if saved.schema == MACHINE_SCHEMA
+            && saved.source == grant.header.source()
+            && saved.builder == "components-v1"
+            && physical(release.as_str()).join("release.json").is_file()
             && fs::read_link(&link).ok().as_deref() == Some(Path::new(release.as_str()))
         {
-            manifest(&release, grant)?;
+            manifest(release, grant)?;
             grant.check(lock)?;
-            saved["build_seconds"] = json!(start.elapsed().as_secs_f64());
-            saved["build_reused"] = json!(true);
+            saved.build_seconds = start.elapsed().as_secs_f64();
+            saved.build_reused = Some(true);
             records::save(store, &build_name, &saved)?;
-            return Ok(release);
+            return Ok(saved.release);
         }
     }
 
@@ -175,7 +183,15 @@ fn build_release(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Res
     records::save(
         store,
         &build_name,
-        &json!({"schema":MACHINE_SCHEMA,"builder":"components-v1","release":release,"revision":grant.header.revision,"lock_hash":grant.header.lock_hash,"build_seconds":start.elapsed().as_secs_f64()}),
+        &MachineBuildRecord {
+            schema: MACHINE_SCHEMA.into(),
+            builder: "components-v1".into(),
+            release: release.clone(),
+            source: grant.header.source(),
+            build_seconds: start.elapsed().as_secs_f64(),
+            build_reused: None,
+            details: BTreeMap::new(),
+        },
     )?;
 
     Ok(release)
@@ -301,69 +317,17 @@ fn check_plan(plan: &DeploymentPlan, grant: &Grant) -> Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct Topology {
-    /// Declared guest names and their intended configuration.
-    domains: BTreeMap<GuestName, Domain>,
-}
-
-#[derive(Deserialize)]
-struct Domain {
-    /// Guest boot artifacts and the storage arrangement that supplies them.
-    backend: Backend,
-}
-
-#[derive(Deserialize)]
-struct Backend {
-    /// Supported backend protocol, checked before using its artifacts.
-    #[serde(rename = "type")]
-    kind: String,
-    /// System closure supplying the guest configuration.
-    system: Option<Source>,
-    /// Shared Nix closure and its guest-facing storage settings.
-    store: Option<Source>,
-    /// Root filesystem image from which the guest starts.
-    root: Option<Source<StoreFile>>,
-    /// Kernel configuration paired with the guest root.
-    kernel: Option<Kernel>,
-}
-
-#[derive(Deserialize)]
-struct Source<T = StorePath> {
-    /// Immutable store location supplying the enclosing artifact.
-    source: T,
-}
-
-#[derive(Deserialize)]
-struct Kernel {
-    /// Qubes kernel directory name used for this guest.
-    name: String,
-}
-
-impl Backend {
-    fn sources(&self) -> Result<(&StorePath, &StorePath, &StoreFile, &str)> {
-        let system = self
-            .system
-            .as_ref()
-            .ok_or_else(|| Error::Message("guest system source missing".into()))?;
-        let store = self
-            .store
-            .as_ref()
-            .ok_or_else(|| Error::Message("guest closure source missing".into()))?;
-        let root = self
-            .root
-            .as_ref()
-            .ok_or_else(|| Error::Message("guest root source missing".into()))?;
-        let kernel = self
-            .kernel
-            .as_ref()
-            .ok_or_else(|| Error::Message("guest kernel missing".into()))?;
-        require(
-            !kernel.name.starts_with('-') && !kernel.name.is_empty() && !kernel.name.contains('/'),
-            "invalid guest kernel name",
-        )?;
-        Ok((&system.source, &store.source, &root.source, &kernel.name))
-    }
+/// Select only Linux guests with immutable storage and root artifacts to send.
+fn native_guests(
+    topology: &Topology,
+) -> impl Iterator<Item = (&GuestName, &StorePath, &NixosBackend)> {
+    topology
+        .domains
+        .iter()
+        .filter_map(|(name, domain)| match &domain.backend.guest {
+            GuestBackend::Nixos(backend) => Some((name, &domain.backend.system.source, backend)),
+            GuestBackend::Hermit(_) => None,
+        })
 }
 
 /// Decode either upstream Nix inventory envelope into the requested field projection.
@@ -386,13 +350,13 @@ fn machine_metadata(
     topology: &Topology,
 ) -> Result<BTreeMap<StorePath, airlock_nix_core::path_info::NarMetadata>> {
     let mut paths = BTreeSet::new();
-    for domain in topology
-        .domains
-        .values()
-        .filter(|d| d.backend.kind == "nix-closure")
-    {
-        let (system, closure, _, _) = domain.backend.sources()?;
-        let physical = physical(closure);
+    for (_, system, backend) in native_guests(topology) {
+        let kernel = &backend.kernel.name;
+        require(
+            !kernel.starts_with('-') && !kernel.is_empty() && !kernel.contains('/'),
+            "invalid guest kernel name",
+        )?;
+        let physical = physical(backend.store.source.as_str());
         let file = if physical.is_dir() {
             [
                 physical.join("store-paths"),
@@ -444,17 +408,17 @@ fn machine_metadata(
 fn check_guest_admission(
     receipt: &AdmissionReceipt,
     guest: &GuestName,
-    backend: &Backend,
+    system: &StorePath,
+    backend: &NixosBackend,
     grant: &Grant,
     root: &RootDescriptor,
 ) -> Result<()> {
-    let (system, closure, source, kernel) = backend.sources()?;
     let expected = ExpectedAdmission {
         domain: guest.clone(),
         system: system.clone(),
-        closure_source: closure.as_str().parse()?,
-        root_source: source.clone(),
-        kernel_name: kernel.to_owned(),
+        closure_source: backend.store.source.clone(),
+        root_source: backend.root.source.clone(),
+        kernel_name: backend.kernel.name.clone(),
         source_revision: grant.header.revision.clone(),
         lock_hash: grant.header.lock_hash.clone(),
         root_artifact: root.clone(),
@@ -472,12 +436,13 @@ fn send_release(
     grant.check(lock)?;
     manifest(release, grant)?;
 
-    let physical = physical(release);
-    let topology: Topology = decode(&serde_json::to_vec(&records::read_file(
-        &physical.join("topology.json"),
-    )?)?)?;
+    let physical = physical(release.as_str());
+    let topology: Topology = records::read_file(&physical.join("topology.json"))?;
+    topology
+        .validate()
+        .map_err(|error| Error::Message(error.to_string()))?;
     let roots: BTreeMap<GuestName, RootDescriptor> =
-        serde_json::from_value(records::read_file(&physical.join("root-artifacts.json"))?)?;
+        records::read_file(&physical.join("root-artifacts.json"))?;
     let transport = StorePath::try_from(
         fs::read_link(physical.join("transport"))?
             .to_str()
@@ -535,18 +500,10 @@ fn send_release(
         admission.release.as_str() == transport.as_str()
             && !admission.activated
             && admission.domains.iter().cloned().collect::<BTreeSet<_>>()
-                == topology
-                    .domains
-                    .iter()
-                    .filter(|(_, d)| d.backend.kind == "nix-closure")
-                    .map(|(name, _)| name.clone())
+                == native_guests(&topology)
+                    .map(|(name, _, _)| name.clone())
                     .collect()
-            && admission.domains.len()
-                == topology
-                    .domains
-                    .values()
-                    .filter(|d| d.backend.kind == "nix-closure")
-                    .count(),
+            && admission.domains.len() == native_guests(&topology).count(),
         "invalid candidate admission authorization",
     )?;
     records::save(store, &name(grant, "admission-prepare"), &authorization)?;
@@ -559,13 +516,8 @@ fn send_release(
     metadata_file.flush()?;
 
     let mut receipts = BTreeMap::new();
-    for (name, domain) in &topology.domains {
-        if domain.backend.kind != "nix-closure" {
-            continue;
-        }
-
+    for (name, system, backend) in native_guests(&topology) {
         lock.check_path()?;
-        let (system, closure, root, kernel) = domain.backend.sources()?;
         let receipt: AdmissionReceipt = decode(&process::output(
             "airlock",
             &[
@@ -584,11 +536,11 @@ fn send_release(
                 "--system",
                 system.as_str(),
                 "--closure-source",
-                closure.as_str(),
+                backend.store.source.as_str(),
                 "--root-source",
-                root.as_str(),
+                backend.root.source.as_str(),
                 "--kernel-name",
-                kernel,
+                &backend.kernel.name,
                 "--source-revision",
                 grant.header.revision.as_str(),
                 "--lock-hash",
@@ -598,7 +550,7 @@ fn send_release(
         let root = roots
             .get(name)
             .ok_or_else(|| Error::Message("built release has no guest root".into()))?;
-        check_guest_admission(&receipt, name, &domain.backend, grant, root)?;
+        check_guest_admission(&receipt, name, system, backend, grant, root)?;
         receipts.insert(name.clone(), receipt);
         records::save(store, &super::build::name(grant, "admissions"), &receipts)?;
     }
@@ -662,8 +614,8 @@ fn send_release(
         result["timings"] = json!({});
     }
     result["timings"]["machine_metadata_seconds"] = json!(metadata_seconds);
-    let build: Value = records::read_owned(&name(grant, "build"))?;
-    result["build_seconds"] = build["build_seconds"].clone();
+    let build: MachineBuildRecord = records::read_owned(&name(grant, "build"))?;
+    result["build_seconds"] = json!(build.build_seconds);
 
     result["guest_transfer"] = Value::Object(guest_transfer);
     result["root_inventory"] = Value::Object(root_inventory);
