@@ -107,7 +107,6 @@ pub enum GuestGenerationEntry {
     },
 }
 
-/// Optional recovery links and diagnostics retained alongside an activation journal.
 /// Evidence that a guest retained its boot identity and reconnected to its GUI provider.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GuiReconnectEvidence {
@@ -121,6 +120,7 @@ pub struct GuiReconnectEvidence {
     pub status: String,
 }
 
+/// Optional recovery links and diagnostics retained alongside an activation journal.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct JournalDetails {
     /// Durable authorization-to-execution handoff required at publication.

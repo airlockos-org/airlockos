@@ -159,7 +159,11 @@ impl Receiver {
         Ok(())
     }
 
-    fn checked(&self, engine: &Path, candidate: &ReleasePath) -> Result<crate::coordinator::PreparedCheck> {
+    fn checked(
+        &self,
+        engine: &Path,
+        candidate: &ReleasePath,
+    ) -> Result<crate::coordinator::PreparedCheck> {
         self.candidate_path(candidate)?;
         Ok(serde_json::from_value(self.engine(
             engine,

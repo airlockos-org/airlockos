@@ -100,7 +100,10 @@ impl Coordinator {
         Ok(snapshots)
     }
 
-    pub(super) fn gui_verify(&self, snapshots: &BTreeMap<GuestName, GuiSnapshot>) -> Result<BTreeMap<GuestName, crate::model::GuiReconnectEvidence>> {
+    pub(super) fn gui_verify(
+        &self,
+        snapshots: &BTreeMap<GuestName, GuiSnapshot>,
+    ) -> Result<BTreeMap<GuestName, crate::model::GuiReconnectEvidence>> {
         let mut result = BTreeMap::new();
         for (name, snapshot) in snapshots {
             let row = self.runner.text(
@@ -166,12 +169,15 @@ impl Coordinator {
             }
 
             ensure!(connected, "{name}: GUI reconnection timed out");
-            result.insert(name.clone(), crate::model::GuiReconnectEvidence {
-                provider: snapshot.provider.clone(),
-                boot_id: snapshot.boot_id.clone(),
-                gui_xid: xid.to_owned(),
-                status: format!("connected {xid}"),
-            });
+            result.insert(
+                name.clone(),
+                crate::model::GuiReconnectEvidence {
+                    provider: snapshot.provider.clone(),
+                    boot_id: snapshot.boot_id.clone(),
+                    gui_xid: xid.to_owned(),
+                    status: format!("connected {xid}"),
+                },
+            );
         }
 
         Ok(result)

@@ -9,13 +9,14 @@ use super::*;
 use crate::{model::MachineBinding, store::AdmissionReceipt};
 use airlock_nix_core::{
     admission::{BoundSet, ExpectedAdmission},
-    root_artifact::RootDescriptor,
     identity::BaselineFingerprint,
+    root_artifact::RootDescriptor,
 };
 use receipt::CheckedAdmission;
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
+/// Checked deployment effects and the state fingerprint required for prepared apply.
 pub(crate) struct PreparedCheck {
     // Complete validated effects, compared again immediately before apply.
     pub(crate) plan: crate::model::Plan,
@@ -365,6 +366,9 @@ impl Coordinator {
         r.trust()?;
         let plan = self.plan(&r)?;
         self.supported_apply(&r, &plan)?;
-        Ok(PreparedCheck { plan, state: self.preparation_state()? })
+        Ok(PreparedCheck {
+            plan,
+            state: self.preparation_state()?,
+        })
     }
 }

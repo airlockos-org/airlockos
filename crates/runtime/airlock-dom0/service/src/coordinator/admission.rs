@@ -43,7 +43,10 @@ impl Coordinator {
                 "finish or recover the current deployment and required reboot first"
             );
         }
-        Ok(AdmissionState { selection: self.selection()?, latest })
+        Ok(AdmissionState {
+            selection: self.selection()?,
+            latest,
+        })
     }
 
     /// Prepare a candidate-bound inactive artifact import for the controller caller only.
@@ -168,7 +171,9 @@ impl Coordinator {
             "candidate admission identity mismatch"
         );
         ensure!(
-            record.boot_id == state::boot_id()? && serde_json::to_value(&record.state)? == serde_json::to_value(self.admission_state()?)?,
+            record.boot_id == state::boot_id()?
+                && serde_json::to_value(&record.state)?
+                    == serde_json::to_value(self.admission_state()?)?,
             "candidate admission is stale; prepare the release again"
         );
         self.ensure_no_pruning()?;
