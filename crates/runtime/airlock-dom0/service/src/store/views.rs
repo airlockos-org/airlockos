@@ -38,6 +38,41 @@ pub(super) struct MapExtent {
     pub(super) object_sha256: String,
 }
 
+/// Segment metadata recorded beside the addressable extent rows.
+#[derive(Deserialize, Serialize)]
+pub(super) struct MapSegment {
+    /// Stable pool segment identity.
+    pub(super) id: String,
+    /// Backing file for this segment.
+    pub(super) blob: PathBuf,
+    /// Backing file length at the time of observation.
+    pub(super) size: u64,
+    /// Whether append operations remain possible.
+    pub(super) status: segments::SegmentStatus,
+}
+
+/// Physical placement and metadata published together for an EROFS view.
+#[derive(Deserialize, Serialize)]
+pub(super) struct BlobMap {
+    /// Physical locations in logical tar order.
+    pub(super) extents: Vec<MapExtent>,
+    /// Distinct backing segments at publication, absent in legacy maps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) segments: Option<Vec<MapSegment>>,
+    /// Count of backing segment records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) segment_count: Option<usize>,
+    /// Timestamp of the latest relocation refresh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) refreshed_at: Option<String>,
+    /// Obsolete single-blob layouts are not supported.
+    #[serde(rename = "central_blob", default, deserialize_with = "reject_central_blob", skip_serializing)]
+    _legacy_blob: (),
+    /// Other protocol fields identify the logical view and metadata image.
+    #[serde(flatten)]
+    details: serde_json::Map<String, Value>,
+}
+
 #[derive(Deserialize)]
 struct MapRows {
     /// Addressed physical extents, in logical tar order.
@@ -975,8 +1010,12 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                 segments.entry(extent.segment_id.clone())
             {
                 let segment_meta = segments::SegmentHeader::load(root, &extent.segment_id)?;
-                slot.insert(json!({"id":extent.segment_id,"blob":extent.segment_blob,
-                    "size":fs::metadata(&extent.segment_blob)?.len(),"status":segment_meta.status}));
+                slot.insert(MapSegment {
+                    id: extent.segment_id.clone(),
+                    blob: extent.segment_blob.clone(),
+                    size: fs::metadata(&extent.segment_blob)?.len(),
+                    status: segment_meta.status,
+                });
             }
             items.push(MapExtent {
                 logical_offset: logical,
@@ -998,21 +1037,26 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
 
         mapping.complete();
 
-        let map = json!({
-            "schema": "airlock.closure-store.blob-map.v1",
-            "closure_hash": closure,
-            "filesystem": "erofs",
-            "view_backend": "erofs-objectmap",
-            "external_data_format": "posix-tar-index",
-            "metadata_image": metadata,
-            "segments": segments.values().collect::<Vec<_>>(),
-            "segment_count": segments.len(),
-            "logical_size": logical,
-            "object_count": order.len(),
-            "object_data_bytes": logical - 1024,
-            "objects": order,
-            "extents": items,
-        });
+        let map = BlobMap {
+            extents: items,
+            segment_count: Some(segments.len()),
+            segments: Some(segments.into_values().collect()),
+            refreshed_at: None,
+            _legacy_blob: (),
+            details: serde_json::from_value(json!({
+                "schema": "airlock.closure-store.blob-map.v1",
+                "closure_hash": closure,
+                "filesystem": "erofs",
+                "view_backend": "erofs-objectmap",
+                "external_data_format": "posix-tar-index",
+                "metadata_image": metadata,
+                "logical_size": logical,
+                "object_count": order.len(),
+                "object_data_bytes": logical - 1024,
+                "objects": order,
+            }))?,
+        };
+        let map = serde_json::to_value(map)?;
         let source_map = map.clone();
 
         let temporary_metadata = tempfile::NamedTempFile::new_in(&directory)?;

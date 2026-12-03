@@ -308,12 +308,11 @@ pub(super) fn refresh_maps(root: &Path) -> Result<Vec<PathBuf>> {
         if !path.try_exists()? || pinned.contains(&path) {
             continue;
         }
-        let mut map: Value = read(&path)?;
-        let mut items = views::extents(&map)?;
+        let mut map: views::BlobMap = read(&path)?;
         let mut segments = BTreeMap::new();
         let mut changed = false;
         let mut verified = true;
-        for item in &mut items {
+        for item in &mut map.extents {
             let meta = segments::object_metadata(root, &item.object)?;
             if meta.try_exists()? {
                 let (value, extent) = physical::object(root, &item.object)?;
@@ -349,22 +348,26 @@ pub(super) fn refresh_maps(root: &Path) -> Result<Vec<PathBuf>> {
             let blob = segments::blob(root, &item.segment_id)?;
             ensure!(item.segment_blob == blob, "view blob identity mismatch");
             let meta = segments::SegmentHeader::load(root, &item.segment_id)?;
-            segments.insert(item.segment_id.clone(), json!({"id":item.segment_id,"blob":blob,"size":fs::metadata(&blob)?.len(),"status":meta.status}));
+            segments.insert(item.segment_id.clone(), views::MapSegment {
+                id: item.segment_id.clone(),
+                blob,
+                size: fs::metadata(&item.segment_blob)?.len(),
+                status: meta.status,
+            });
         }
-        let new_segments = json!(segments.values().collect::<Vec<_>>());
-        changed |= map["segments"] != new_segments;
+        let new_segments: Vec<_> = segments.into_values().collect();
+        changed |= serde_json::to_value(&map.segments)? != serde_json::to_value(&new_segments)?;
         if changed {
-            map["segments"] = new_segments;
-            map["segment_count"] = json!(segments.len());
-            map["extents"] = serde_json::to_value(items)?;
-            map["refreshed_at"] = json!(now());
+            map.segment_count = Some(new_segments.len());
+            map.segments = Some(new_segments);
+            map.refreshed_at = Some(now());
             write(&path, &map, 0o444)?;
             refreshed.push(path.clone());
         }
         // Every replacement row above passed the relocation identity gate.
         // Reissue even after an interrupted publication whose map is already current.
         if verified {
-            views::certify_map(&path, &map)?;
+            views::certify_map(&path, &serde_json::to_value(&map)?)?;
         }
     }
     Ok(refreshed)
