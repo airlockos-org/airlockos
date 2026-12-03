@@ -786,7 +786,7 @@ pub enum MachineOperation {
 }
 
 /// Status carried by a failed machine or review-control request.
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MachineFailureKind {
     /// The request failed for a reason described in the response.

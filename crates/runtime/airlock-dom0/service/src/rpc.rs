@@ -78,13 +78,23 @@ enum GuestAction {
     Apply,
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+struct FailureFields {
+    // Coordinator's failure category, when it emitted a structured response.
+    status: Option<crate::model::MachineFailureKind>,
+    // Lock diagnostics supplied by the coordinator.
+    lock: Option<Value>,
+    // Operator-facing detail emitted by the coordinator.
+    error: Option<String>,
+}
+
 /// Failed coordinator reply retained so callers receive busy/lock diagnostics.
 #[derive(Debug)]
 struct RemoteFailure {
     // Human-readable reason, bounded when emitted over the qrexec channel.
     detail: String,
     // Structured reply from the helper, including optional status and lock owner.
-    response: Value,
+    response: FailureFields,
     // Process exit code, absent when the helper was terminated by a signal.
     code: Option<i32>,
 }
@@ -155,10 +165,11 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
             let detail: String = format!("{error:#}").chars().take(4096).collect();
             let mut response = json!({"schema":schema,"status":crate::model::MachineFailureKind::Failed,"error":detail});
             if let Some(remote) = remote {
-                for key in ["status", "lock"] {
-                    if let Some(value) = remote.response.get(key) {
-                        response[key] = value.clone();
-                    }
+                if let Some(status) = remote.response.status {
+                    response["status"] = json!(status);
+                }
+                if let Some(lock) = &remote.response.lock {
+                    response["lock"] = lock.clone();
                 }
             }
             if let Some(airlock_nix_core::Error::Busy { path, holder }) =
@@ -319,12 +330,10 @@ impl Receiver {
             Some(timeout),
         )?;
         if !output.status.success() {
-            let response: Value =
+            let response: FailureFields =
                 airlock_nix_core::state::parse_json(&output.stdout, Path::new("<coordinator>"))
-                    .unwrap_or(Value::Null);
-            let detail = response["error"]
-                .as_str()
-                .map(str::to_owned)
+                    .unwrap_or_default();
+            let detail = response.error.clone()
                 .unwrap_or_else(|| String::from_utf8_lossy(&output.stderr).trim().to_owned());
             return Err(RemoteFailure {
                 detail: if detail.is_empty() {
