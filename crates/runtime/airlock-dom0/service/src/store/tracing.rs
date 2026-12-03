@@ -2,7 +2,7 @@
 //! Wire records and filesystem checks establish the inputs to the verified tracer.
 
 use super::{fs::*, root, views};
-use airlock_deployment_core::retention::tracing::{Extent, Manifest};
+use airlock_deployment_core::retention::tracing::Manifest;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -122,18 +122,4 @@ pub(super) fn manifest(pool: &Path, value: &Value) -> Result<Manifest> {
             .to_owned(),
         root: decoded_root_digest(decoded.root)?,
     })
-}
-
-/// Decode all physical pins with required identities and range coordinates.
-pub(super) fn extents(values: &[Value]) -> Result<Vec<Extent>> {
-    values
-        .iter()
-        .map(|value| {
-            Ok(Extent {
-                segment: text(value, "segment_id")?,
-                offset: number(value, "offset")?,
-                length: number(value, "length")?,
-            })
-        })
-        .collect()
 }

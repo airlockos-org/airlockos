@@ -1,21 +1,76 @@
 //! Kernel observations preserve runtime pins unless a complete query establishes absence.
 //! Callers hold admission exclusion across observing, tracing and releasing references.
 
-use super::{fs::*, tracing};
+use super::{fs::*, records::running::SegmentReference};
 use airlock_deployment_core::retention::runtime::{Observation, Phase, ReleaseRequest};
-use airlock_deployment_core::retention::tracing::Extent;
-use anyhow::{Context, Result, ensure};
-use serde_json::Value;
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::{fs, path::Path, process::Command, time::Duration};
 
 /// Required identity, lifecycle and physical pins from one validated runtime record.
+#[derive(Deserialize, Serialize)]
 pub(super) struct Reference {
+    // Supported persisted runtime record format.
+    #[serde(flatten)]
+    schema: Schema,
     /// Original mapper identity, equal to the record's filename.
+    #[serde(rename = "dm_name")]
     pub(super) name: String,
     /// Known lifecycle; an unknown state refuses maintenance.
+    #[serde(rename = "status", with = "phase")]
     pub(super) phase: Phase,
     /// Physical ranges retained even when logical generations no longer exist.
-    pub(super) pins: Vec<Extent>,
+    #[serde(rename = "physical_references")]
+    pub(super) pins: Vec<SegmentReference>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "schema")]
+enum Schema {
+    /// Runtime mapper state with a complete list of pins.
+    #[serde(rename = "airlock.closure-store.runtime-view-ref.v1")]
+    V1 {},
+}
+
+mod phase {
+    use super::*;
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        phase: &Phase,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(phase.status())
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Phase, D::Error> {
+        let status = String::deserialize(deserializer)?;
+        Phase::decode(&status).ok_or_else(|| serde::de::Error::custom("unknown runtime phase"))
+    }
+}
+
+impl Reference {
+    /// Prepare a complete pin before an operation can expose its mapper to the kernel.
+    pub(super) fn new(name: &str, phase: Phase, pins: Vec<SegmentReference>) -> Result<Self> {
+        let reference = Self {
+            schema: Schema::V1 {},
+            name: name.to_owned(),
+            phase,
+            pins,
+        };
+        reference.check()?;
+        Ok(reference)
+    }
+
+    fn check(&self) -> Result<()> {
+        mapper_name(&self.name)?;
+        ensure!(
+            !self.pins.is_empty(),
+            "runtime reference has no physical pins"
+        );
+        Ok(())
+    }
 }
 
 /// Airlock names use the subset that dmsetup reports without escaping or whitespace loss.
@@ -34,27 +89,14 @@ fn mapper_name(name: &str) -> Result<&str> {
 /// Reject unknown schemas, lifecycles and filename/mapper disagreements before using any pins.
 pub(super) fn load(root: &Path, path: &Path) -> Result<Reference> {
     pool_path(root, path)?;
-    let value: Value = read(path)?;
+    let reference: Reference = read(path)?;
+    reference.check()?;
     ensure!(
-        value["schema"] == "airlock.closure-store.runtime-view-ref.v1",
-        "invalid runtime reference"
-    );
-    let name = text(&value, "dm_name")?;
-    mapper_name(&name)?;
-    ensure!(
-        path.file_name().and_then(|s| s.to_str()) == Some(format!("{name}.json").as_str()),
+        path.file_stem().and_then(|s| s.to_str()) == Some(reference.name.as_str())
+            && path.extension().and_then(|s| s.to_str()) == Some("json"),
         "runtime reference identity mismatch"
     );
-    let phase =
-        Phase::decode(&text(&value, "status")?).context("unknown runtime reference phase")?;
-    let pins = tracing::extents(
-        value["physical_references"]
-            .as_array()
-            .context("runtime reference lacks physical pins")?,
-    )?;
-    ensure!(!pins.is_empty(), "runtime reference has no physical pins");
-
-    Ok(Reference { name, phase, pins })
+    Ok(reference)
 }
 
 /// Decode the complete report, rejecting partial rows, diagnostics and ambiguous identities.

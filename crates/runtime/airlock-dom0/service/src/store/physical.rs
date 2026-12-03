@@ -173,7 +173,7 @@ pub(super) fn resolve<'a>(
             identity: reference.name,
             phase: reference.phase,
             observation,
-            extents: reference.pins,
+            extents: reference.pins.into_iter().map(Into::into).collect(),
         };
         if consumer
             .retains_pins()

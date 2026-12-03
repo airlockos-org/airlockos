@@ -537,23 +537,49 @@ fn runtime_reference(
     map: &Value,
     status: Phase,
 ) -> Result<()> {
+    #[derive(Serialize)]
+    struct WrittenReference<'a> {
+        /// Required lifecycle and pins read by storage maintenance.
+        #[serde(flatten)]
+        reference: runtime::Reference,
+        /// Guest or temporary index build that created the mapping.
+        domain: &'a str,
+        /// Guest generation, or zero for a temporary index build.
+        generation: u64,
+        /// Conventional path to the kernel device node.
+        device: String,
+        /// Source map used to construct the kernel mapping.
+        blob_map: &'a str,
+        /// Labels copied from the map for diagnostics.
+        #[serde(flatten)]
+        labels: MapLabels,
+        /// Time of the latest recorded lifecycle transition.
+        updated_at: String,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    struct MapLabels {
+        /// The source map's closure identity, absent for older temporary maps.
+        closure_hash: Option<String>,
+        /// Segment descriptions from the map, which maintenance never uses as pins.
+        #[serde(default)]
+        segments: Value,
+    }
+
+    let pins = references(map, &format!("runtime:{name}"))?;
     write(
         &root
             .join("runtime")
             .join(format!("{}.json", component(name)?)),
-        &json!({
-            "schema": "airlock.closure-store.runtime-view-ref.v1",
-            "status": status.status(),
-            "domain": domain,
-            "generation": generation,
-            "dm_name": name,
-            "device": format!("/dev/mapper/{name}"),
-            "blob_map": path,
-            "closure_hash": map["closure_hash"],
-            "segments": map["segments"],
-            "physical_references": references(map, &format!("runtime:{name}"))?,
-            "updated_at": now(),
-        }),
+        &WrittenReference {
+            reference: runtime::Reference::new(name, status, pins)?,
+            domain,
+            generation,
+            device: format!("/dev/mapper/{name}"),
+            blob_map: path,
+            labels: MapLabels::deserialize(map)?,
+            updated_at: now(),
+        },
         0o644,
     )
 }
