@@ -8,7 +8,7 @@ use change::TrialChange;
 
 use crate::support::{atomic_json, digest, file_digest, json, output, read};
 use airlock_nix_core::{
-    build_cache::OfflineInputs,
+    configuration::{AttemptStatus, OfflineInputs},
     store_path::{StoreArtifact, StorePath},
 };
 use anyhow::{Context, Result, ensure};
@@ -410,14 +410,14 @@ fn identity(args: &Args, inputs: &Inputs) -> Result<(Value, String)> {
     Ok((value, fingerprint))
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct AcceptanceReceipt {
     // Cache receipt version.
     schema: String,
     // Digest of the exact trial inputs.
     fingerprint: String,
     // Outcome recorded after all trials.
-    status: String,
+    status: AttemptStatus,
     // Exact input identity retained for equality and diagnosis.
     identity: Value,
     // Outcome and timing for each required scenario.
@@ -426,7 +426,7 @@ struct AcceptanceReceipt {
     evidence: BTreeMap<String, TrialEvidence>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct TrialEvidence {
     // Path to the captured scenario output.
@@ -449,24 +449,23 @@ struct AssemblyHashes {
     manifest: String,
 }
 
-pub(crate) fn valid_receipt(path: &Path, fingerprint: &str, identity: &Value) -> Option<Value> {
-    let receipt = json(path).ok()?;
-    let fields = <AcceptanceReceipt as serde::Deserialize>::deserialize(&receipt).ok()?;
-    if fields.schema != RECEIPT_SCHEMA
-        || fields.fingerprint != fingerprint
-        || fields.status != "passed"
-        || fields.identity != *identity
-        || fields.scenarios.len() != SCENARIOS.len()
-        || fields.evidence.len() != SCENARIOS.len()
+fn valid_receipt(path: &Path, fingerprint: &str, identity: &Value) -> Option<AcceptanceReceipt> {
+    let receipt: AcceptanceReceipt = serde_json::from_value(json(path).ok()?).ok()?;
+    if receipt.schema != RECEIPT_SCHEMA
+        || receipt.fingerprint != fingerprint
+        || receipt.status != AttemptStatus::Passed
+        || receipt.identity != *identity
+        || receipt.scenarios.len() != SCENARIOS.len()
+        || receipt.evidence.len() != SCENARIOS.len()
     {
         return None;
     }
     for (name, _) in SCENARIOS {
-        let result = fields.scenarios.get(name)?;
+        let result = receipt.scenarios.get(name)?;
         if !result.elapsed_seconds.is_finite() || result.elapsed_seconds < 0.0 {
             return None;
         }
-        let files = fields.evidence.get(name)?;
+        let files = receipt.evidence.get(name)?;
         if !files.stdout.is_file() || !files.stderr.is_file() {
             return None;
         }
@@ -538,16 +537,13 @@ fn run_gate(args: &Args, report: &mut Value, output: Option<&Path>) -> Result<()
         valid_receipt(&receipt_path, &fingerprint, &identity_value).filter(|_| !args.force)
     {
         report["cache"] = json!("hit");
-        report["scenarios"] = cached["scenarios"].clone();
-
-        report["evidence"] = cached["evidence"].clone();
+        report["scenarios"] = serde_json::to_value(cached.scenarios)?;
+        report["evidence"] = serde_json::to_value(cached.evidence)?;
         println!("offline builder acceptance: cache hit {fingerprint}");
     } else {
-        report["cache"] = json!(if args.force { "forced" } else { "miss" });
-        println!(
-            "offline builder acceptance: {} {fingerprint}",
-            report["cache"].as_str().unwrap_or("miss")
-        );
+        let cache = if args.force { "forced" } else { "miss" };
+        report["cache"] = json!(cache);
+        println!("offline builder acceptance: {cache} {fingerprint}");
         if receipt_path.try_exists()? {
             fs::remove_file(&receipt_path)?;
         }
@@ -562,16 +558,12 @@ fn run_gate(args: &Args, report: &mut Value, output: Option<&Path>) -> Result<()
         let temporary = tempfile::Builder::new()
             .prefix("offline-builder-gate-")
             .tempdir_in(&args.temporary_root)?;
+        let mut scenarios = BTreeMap::new();
         let trials = (|| -> Result<()> {
             for (name, change) in SCENARIOS {
-                report["scenarios"][name] = serde_json::to_value(trial::run(
-                    args,
-                    name,
-                    change,
-                    &inputs,
-                    &logs,
-                    temporary.path(),
-                )?)?;
+                let result = trial::run(args, name, change, &inputs, &logs, temporary.path())?;
+                report["scenarios"][name] = serde_json::to_value(&result)?;
+                scenarios.insert(name.to_owned(), result);
             }
 
             Ok(())
@@ -590,7 +582,17 @@ fn run_gate(args: &Args, report: &mut Value, output: Option<&Path>) -> Result<()
             .context("remove temporary offline build stores")?;
         trials?;
 
-        report["evidence"] = json!(SCENARIOS.iter().map(|(name,_)| Ok((*name,json!({"stdout":fs::canonicalize(logs.join(format!("{name}.stdout")))?,"stderr":fs::canonicalize(logs.join(format!("{name}.stderr")))?})))).collect::<Result<BTreeMap<_,_>>>()?);
+        let evidence = SCENARIOS
+            .iter()
+            .map(|(name, _)| {
+                let files = TrialEvidence {
+                    stdout: fs::canonicalize(logs.join(format!("{name}.stdout")))?,
+                    stderr: fs::canonicalize(logs.join(format!("{name}.stderr")))?,
+                };
+                Ok(((*name).to_owned(), files))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        report["evidence"] = serde_json::to_value(&evidence)?;
 
         source_unchanged(args, &inputs)?;
         ensure!(
@@ -599,14 +601,14 @@ fn run_gate(args: &Args, report: &mut Value, output: Option<&Path>) -> Result<()
         );
         atomic_json(
             &receipt_path,
-            &json!({
-                "schema": RECEIPT_SCHEMA,
-                "status": "passed",
-                "fingerprint": fingerprint,
-                "identity": identity_value,
-                "scenarios": report["scenarios"],
-                "evidence": report["evidence"],
-            }),
+            &AcceptanceReceipt {
+                schema: RECEIPT_SCHEMA.into(),
+                status: AttemptStatus::Passed,
+                fingerprint: fingerprint.clone(),
+                identity: identity_value.clone(),
+                scenarios,
+                evidence,
+            },
         )?;
     }
 
@@ -791,7 +793,8 @@ pub(crate) fn main() -> Result<()> {
         .transpose()?;
 
     let mut report = json!({"schema":REPORT_SCHEMA,"status":"running","scenarios":{}});
-    if let Err(error) = run_gate(&args, &mut report, output.as_deref()) {
+    let outcome = run_gate(&args, &mut report, output.as_deref());
+    if let Err(error) = &outcome {
         report["status"] = json!("failed");
         report["error"] = json!(format!("{error:#}"));
         println!("offline builder acceptance: failure: {error:#}");
@@ -800,7 +803,7 @@ pub(crate) fn main() -> Result<()> {
     atomic_json(&args.log_dir.join("report.json"), &report)?;
     println!("{}", serde_json::to_string(&report)?);
     ensure!(
-        report["status"] == "passed",
+        outcome.is_ok(),
         "offline acceptance failed; see {}",
         args.log_dir.join("report.json").display()
     );

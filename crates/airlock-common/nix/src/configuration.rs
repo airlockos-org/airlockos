@@ -4,7 +4,8 @@
 use crate::{
     Error, Result,
     admission::CheckStatus,
-    identity::{ConfigurationHash, GitRevision},
+    identity::{ConfigurationHash, GitRevision, LockHash},
+    store_path::StoreArtifact,
 };
 use airlock_machine_planning::validation as verified;
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,28 @@ pub mod setup;
 pub mod references;
 
 pub mod topology;
+
+crate::wire::string_enum! {
+    /// Format of the pinned flake input manifest placed in the builder image.
+    pub enum OfflineInputsSchema("offline flake input schema") {
+        /// Machine lock identity paired with immutable input paths.
+        V1 => "airlock.sys-agent-offline-inputs.v1",
+    }
+}
+
+/// Pinned inputs shared by image preparation, admission, and the offline worker.
+#[derive(Deserialize, Serialize)]
+pub struct OfflineInputs {
+    /// Exact input manifest protocol.
+    pub schema: OfflineInputsSchema,
+    /// Originating machine revision. Older inputs identify only the lock file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<GitRevision>,
+    /// Lock bytes against which the worker checks its actual checkout.
+    pub lock_hash: LockHash,
+    /// Flake input or nested input name and its pinned source location.
+    pub inputs: BTreeMap<String, StoreArtifact>,
+}
 
 crate::wire::string_enum! {
     /// Schema identifiers of the resolver's retained build evidence.

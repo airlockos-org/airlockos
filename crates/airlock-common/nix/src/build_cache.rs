@@ -9,7 +9,7 @@ use crate::{
         StoreNamespace,
     },
     runtime::process,
-    store_path::{StoreArtifact, StorePath},
+    store_path::StorePath,
     wire::string_enum,
 };
 use anyhow::{Context, Result, ensure};
@@ -22,6 +22,8 @@ use std::{
     process::Command,
     time::Duration,
 };
+
+pub use crate::configuration::{OfflineInputs, OfflineInputsSchema};
 
 /// Publication protocol, distinct from deployment and guest activation.
 pub const SCHEMA: &str = PublicationSchema::V1.as_str();
@@ -335,28 +337,6 @@ pub struct BuilderViews {
     /// Complete descriptor of the assistant's builder view.
     #[serde(rename = "usr-assistant")]
     pub assistant: BuilderDescriptor,
-}
-
-string_enum! {
-    /// Format of the pinned flake input manifest placed in the builder image.
-    pub enum OfflineInputsSchema("offline flake input schema") {
-        /// Machine lock identity paired with immutable input paths.
-        V1 => "airlock.sys-agent-offline-inputs.v1",
-    }
-}
-
-/// Pinned inputs shared by image preparation, admission, and the offline worker.
-#[derive(Deserialize, Serialize)]
-pub struct OfflineInputs {
-    /// Exact input manifest protocol.
-    pub schema: OfflineInputsSchema,
-    /// Originating machine revision. Older inputs identify only the lock file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<GitRevision>,
-    /// Lock bytes against which the worker checks its actual checkout.
-    pub lock_hash: LockHash,
-    /// Flake input or nested input name and its pinned source location.
-    pub inputs: BTreeMap<String, StoreArtifact>,
 }
 
 string_enum! {
