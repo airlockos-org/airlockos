@@ -11,6 +11,7 @@ pub(super) fn expression() -> NixValue {
             "nixpkgsSource",
             "qubesSource",
             "libvirtSource",
+            "hermitSource",
             "machine",
             "apps",
             "generated",
@@ -345,6 +346,10 @@ fn host_expression_3(
     upstream: NixValue,
 ) -> NixValue {
     {
+        let hermit = hermit::archived_input(
+            arguments_1.clone().select("machine"),
+            arguments_1.clone().select("hermitSource"),
+        );
         let field_outputs = NixValue::builtin("import")
             .call(add(
                 arguments_1.clone().select("machine").clone(),
@@ -376,8 +381,12 @@ fn host_expression_3(
                     ("nixos-qubes", upstream.clone()),
                     (
                         "airlock-apps",
-                        field(["outPath"], arguments_1.clone().select("apps").clone()),
+                        NixValue::record([
+                            ("outPath", arguments_1.clone().select("apps")),
+                            ("rev", arguments_1.clone().select("revision")),
+                        ]),
                     ),
+                    ("hermit-xen", hermit),
                 ])
             });
 
@@ -613,6 +622,7 @@ fn host_expression_3(
                 .call(argument_1)
         };
 
+        // Keep physical-only guests such as the Linux recovery firewall in planner projections.
         let field_physical = bindings_2
             .clone()
             .select("outputs")
@@ -622,7 +632,11 @@ fn host_expression_3(
                 ("includeAlternativeGuiProfiles", NixValue::from(false)),
                 (
                     "machineEntries",
-                    arguments_1.clone().select("entries").clone(),
+                    bindings_2
+                        .clone()
+                        .select("outputs.lib.machineGuestEntries")
+                        .call("x86_64-linux")
+                        .merge_attrs(arguments_1.clone().select("entries")),
                 ),
                 (
                     "extraSpecialArgs",

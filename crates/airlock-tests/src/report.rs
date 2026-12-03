@@ -195,6 +195,7 @@ fn sources(archive: &Path, store: &Path) -> Result<Value> {
         ("nixpkgsSource", "nixpkgs"),
         ("qubesSource", "nixos-qubes"),
         ("libvirtSource", "nixpkgs-libvirt_10_5"),
+        ("hermitSource", "hermit-xen"),
     ] {
         let id = lock["nodes"][root]["inputs"][input]
             .as_str()
@@ -288,15 +289,18 @@ trailer"#;
         let parent = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-machine-source";
         let applications = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-applications";
         let nixpkgs = "/nix/store/cccccccccccccccccccccccccccccccc-nixpkgs";
+        let hermit = "/nix/store/dddddddddddddddddddddddddddddddd-hermit-xen";
         let machine = format!("{parent}/airlock-machine");
         let mut lock = json!({"root":"root","nodes":{
-            "root":{"inputs":{"nixpkgs":"pkgs","nixpkgs-libvirt_10_5":"pkgs","nixos-qubes":"qubes"}},
+            "root":{"inputs":{"nixpkgs":"pkgs","nixpkgs-libvirt_10_5":"pkgs","nixos-qubes":"qubes","hermit-xen":"hermit"}},
             "pkgs":{"locked":{}},
-            "qubes":{"locked":{"dir":"crates/vendor/nixos-qubes"}}
+            "qubes":{"locked":{"dir":"crates/vendor/nixos-qubes"}},
+            "hermit":{"locked":{}}
         }});
         let physical_machine = store.join(machine.trim_start_matches('/'));
         fs::create_dir_all(&physical_machine)?;
         fs::create_dir_all(store.join(nixpkgs.trim_start_matches('/')))?;
+        fs::create_dir_all(store.join(hermit.trim_start_matches('/')))?;
         let qubes = format!("{applications}/crates/vendor/nixos-qubes");
         fs::create_dir_all(store.join(qubes.trim_start_matches('/')))?;
         fs::write(
@@ -305,7 +309,7 @@ trailer"#;
         )?;
         let archived = json!({"path":machine,"inputs":{
             "nixpkgs":{"path":nixpkgs}, "nixpkgs-libvirt_10_5":{"path":nixpkgs},
-            "nixos-qubes":{"path":applications}
+            "nixos-qubes":{"path":applications}, "hermit-xen":{"path":hermit}
         }});
         let path = store.join("archive.json");
         fs::write(&path, serde_json::to_vec(&archived)?)?;
@@ -313,6 +317,10 @@ trailer"#;
         assert_eq!(
             expected["qubesSource"].as_str(),
             store.join(qubes.trim_start_matches('/')).to_str()
+        );
+        assert_eq!(
+            expected["hermitSource"].as_str(),
+            store.join(hermit.trim_start_matches('/')).to_str()
         );
 
         let mut relative_machine = archived;

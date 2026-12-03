@@ -9,6 +9,7 @@ pub(super) fn expression() -> NixValue {
             "nixpkgsSource",
             "qubesSource",
             "libvirtSource",
+            "hermitSource",
             "machine",
             "apps",
             "generated",
@@ -442,6 +443,7 @@ fn machine_expression_6(bindings_2: NixValue, captures: Bindings) -> NixValue {
                     "libvirtSource",
                     arguments_1.clone().select("libvirtSource").clone(),
                 ),
+                ("hermitSource", arguments_1.clone().select("hermitSource")),
                 ("machine", arguments_1.clone().select("machine").clone()),
                 ("generated", arguments_1.clone().select("generated").clone()),
                 ("variant", arguments_1.clone().select("variant").clone()),
@@ -507,6 +509,13 @@ fn machine_expression_6(bindings_2: NixValue, captures: Bindings) -> NixValue {
                                     .clone()
                                     .select_segments(["usr-cmd"])
                                     .call(NixValue::from("x86_64-linux")),
+                            ),
+                            (
+                                "sys-clipboard",
+                                original
+                                    .clone()
+                                    .select("sys-clipboard")
+                                    .call("x86_64-linux"),
                             ),
                         ])),
                 );
@@ -714,14 +723,36 @@ fn machine_expression_8(
                 arguments_1.clone().select("machine").clone(),
             ),
             ("airlockAppsSource", apps_source.clone()),
+            (
+                "hermitXen",
+                hermit::archived_input(
+                    arguments_1.clone().select("machine"),
+                    arguments_1.clone().select("hermitSource"),
+                ),
+            ),
+            (
+                "applicationRevision",
+                arguments_1.clone().select("revision"),
+            ),
         ]))
         .bind(|real| {
-            real.clone().merge_attrs(field(
-                ["mkNixNativeDomain"],
-                NixValue::function(|args| {
-                    machine_expression_7(args, arguments_1.clone(), lib.clone(), real.clone())
-                }),
-            ))
+            real.clone().merge_attrs(NixValue::record([
+                (
+                    "mkNixNativeDomain",
+                    NixValue::function(|args| {
+                        machine_expression_7(args, arguments_1.clone(), lib.clone(), real.clone())
+                    }),
+                ),
+                (
+                    "mkHermitDomain",
+                    NixValue::function(|args| {
+                        hermit::evaluation_entry(
+                            real.clone().select("mkHermitDomain").call(args),
+                            arguments_1.clone().select("revision"),
+                        )
+                    }),
+                ),
+            ]))
         })
 }
 
@@ -751,6 +782,7 @@ fn machine_expression_9(
                 "libvirtSource",
                 arguments_1.clone().select("libvirtSource").clone(),
             ),
+            ("hermitSource", arguments_1.clone().select("hermitSource")),
             ("machine", arguments_1.clone().select("machine").clone()),
             ("generated", arguments_1.clone().select("generated").clone()),
             ("variant", arguments_1.clone().select("variant").clone()),
@@ -776,6 +808,7 @@ fn machine_expression_9(
                     "libvirtSource",
                     arguments_1.clone().select("libvirtSource").clone(),
                 ),
+                ("hermitSource", arguments_1.clone().select("hermitSource")),
                 ("machine", arguments_1.clone().select("machine").clone()),
                 ("generated", arguments_1.clone().select("generated").clone()),
                 ("variant", arguments_1.clone().select("variant").clone()),
@@ -801,6 +834,7 @@ fn machine_expression_9(
                         "libvirtSource",
                         arguments_1.clone().select("libvirtSource").clone(),
                     ),
+                    ("hermitSource", arguments_1.clone().select("hermitSource")),
                     ("machine", arguments_1.clone().select("machine").clone()),
                     ("generated", arguments_1.clone().select("generated").clone()),
                     ("variant", arguments_1.clone().select("variant").clone()),
@@ -826,6 +860,7 @@ fn machine_expression_9(
                             "libvirtSource",
                             arguments_1.clone().select("libvirtSource").clone(),
                         ),
+                        ("hermitSource", arguments_1.clone().select("hermitSource")),
                         ("machine", arguments_1.clone().select("machine").clone()),
                         ("generated", arguments_1.clone().select("generated").clone()),
                         ("variant", arguments_1.clone().select("variant").clone()),
@@ -852,6 +887,7 @@ fn machine_expression_9(
                                     "libvirtSource",
                                     arguments_1.clone().select("libvirtSource").clone(),
                                 ),
+                                ("hermitSource", arguments_1.clone().select("hermitSource")),
                                 ("machine", arguments_1.clone().select("machine").clone()),
                                 ("generated", arguments_1.clone().select("generated").clone()),
                                 ("variant", arguments_1.clone().select("variant").clone()),
@@ -1315,10 +1351,23 @@ fn machine_expression_13(arguments_1: NixValue) -> (Vec<(&'static str, NixValue)
             }))
             .bind(|lib| {
                 NixValue::function(|entry| {
-                    entry
+                    let nixos = entry
                         .clone()
                         .select_segments(["configuration", "config"])
-                        .bind(|cfg| machine_expression_2(cfg, entry.clone()))
+                        .bind(|cfg| machine_expression_2(cfg, entry.clone()));
+                    let executable = entry.clone().select("executable");
+                    let hermit = field(
+                        ["system"],
+                        NixValue::record([
+                            ("drv", executable.clone().select("drvPath")),
+                            ("out", executable.to_text()),
+                        ]),
+                    );
+                    NixValue::if_else(
+                        entry.attr_or("backendType", "").equals("hermit"),
+                        hermit,
+                        nixos,
+                    )
                 })
                 .bind(|inspect| {
                     NixValue::record([

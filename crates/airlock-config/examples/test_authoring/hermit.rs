@@ -3,6 +3,51 @@
 
 use super::*;
 
+/// Resolve the archived Hermit input with the revision from the machine's lock.
+pub(super) fn archived_input(machine: NixValue, source: NixValue) -> NixValue {
+    let lock = NixValue::builtin("fromJSON")
+        .call(NixValue::builtin("readFile").call(add(machine, "/flake.lock".into())));
+    let nodes = lock.clone().select("nodes");
+    let root = NixValue::builtin("getAttr")
+        .call(lock.select("root"))
+        .call(nodes.clone());
+    let pinned = NixValue::builtin("getAttr")
+        .call(root.select("inputs.hermit-xen"))
+        .call(nodes);
+    NixValue::builtin("getFlake")
+        .call(NixValue::concat_text(["path:".into(), source.to_text()]))
+        .merge_attrs(field(["rev"], pinned.select("locked.rev")))
+}
+
+/// Supply metadata for evaluation-only tests that inspect a release without building guest ELFs.
+/// Keep the constructor's actual domain and executable identities for topology and plan comparisons.
+pub(super) fn evaluation_entry(entry: NixValue, revision: NixValue) -> NixValue {
+    let domain = entry.clone().select("domain");
+    let backend = domain.clone().select("backend");
+    let executable = entry.clone().select("executable");
+    let artifact = rusix::nix_record! {
+        "schema": "airlock.hermit-pvh.v1",
+        "executable": rusix::nix_text!("{image}/kernel.elf", image = executable),
+        "bytes": 64_i64, "sha256": "0".repeat(64),
+        "source_revision": revision,
+        "integration_revision": "0".repeat(40), "build_lock": "0".repeat(64),
+        "authority": NixValue::if_else(
+            domain.clone().select("features").has_attr("airlock-clipboard-authority"),
+            "normal", "disconnected",
+        ),
+        "application": NixValue::if_else(
+            domain.clone().select("prefs.provides_network"), "firewall", "clipboard",
+        ),
+    };
+    entry.merge_attrs(field(
+        ["domain"],
+        domain.merge_attrs(field(
+            ["backend"],
+            backend.merge_attrs(field(["artifact"], artifact)),
+        )),
+    ))
+}
+
 /// Generate a flake that exposes both the immutable executable and its machine descriptor.
 pub(super) fn build(settings: &serde_json::Value) -> Result<NixValue, String> {
     let required = |key: &str| {

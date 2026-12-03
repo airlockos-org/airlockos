@@ -5,31 +5,12 @@ use super::*;
 /// Describe the physical evaluation boundary using caller-supplied source trees.
 pub(super) fn expression() -> NixValue {
     NixValue::function_attrs(["lib", "outputs"], |arguments_1| {
+        let standalone = arguments_1.clone().select(
+            "outputs.nixosConfigurations.machine.config.specialisation.usb-gui-lab.configuration",
+        );
         (
             Vec::<(&str, NixValue)>::new(),
-            arguments_1
-                .clone()
-                .select("outputs")
-                .clone()
-                .select_segments(["lib", "machineGuestEntries"])
-                .call(NixValue::from("x86_64-linux"))
-                .bind(|entries| {
-                    arguments_1
-                        .clone()
-                        .select("outputs")
-                        .clone()
-                        .select_segments([
-                            "nixosConfigurations",
-                            "machine",
-                            "config",
-                            "specialisation",
-                            "usb-gui-lab",
-                            "configuration",
-                        ])
-                        .bind(|standalone| {
-                            physical_expression_3(standalone, arguments_1.clone(), entries.clone())
-                        })
-                }),
+            standalone.bind(|standalone| physical_expression_3(standalone, arguments_1.clone())),
         )
     })
 }
@@ -105,9 +86,15 @@ fn physical_expression_body(
                     })
                 }))
                 .call(
-                    normal
+                    arguments_1
                         .clone()
-                        .select_segments(["airlock", "qubes", "domains"]),
+                        .select("lib.filterAttrs")
+                        .call(NixValue::function(|_| {
+                            NixValue::function(|domain| {
+                                domain.select("backend.type").equals("nix-closure")
+                            })
+                        }))
+                        .call(normal.clone().select("airlock.qubes.domains")),
                 );
 
             NixValue::record([
@@ -352,6 +339,7 @@ fn physical_expression_2(
     arguments_1: NixValue,
     standalone: NixValue,
     worker: NixValue,
+    entries: NixValue,
 ) -> NixValue {
     {
         let receiver = arguments_1
@@ -374,13 +362,7 @@ fn physical_expression_2(
                 NixValue::record([
                     ("includeAlternativeGuiProfiles", NixValue::from(false)),
                     ("storeSources", prepared.clone()),
-                    (
-                        "extraGuestSpecialArgs",
-                        field(
-                            ["airlockMachineSeedArchive"],
-                            NixValue::from("/seed.tar.gz"),
-                        ),
-                    ),
+                    ("machineEntries", entries),
                     ("hardwareModules", field_hardware_modules),
                 ])
             });
@@ -415,11 +397,7 @@ fn physical_expression_2(
 }
 
 /// Build the physical expression contribution using the caller supplied deferred values.
-fn physical_expression_3(
-    standalone: NixValue,
-    arguments_1: NixValue,
-    entries: NixValue,
-) -> NixValue {
+fn physical_expression_3(standalone: NixValue, arguments_1: NixValue) -> NixValue {
     arguments_1
         .clone()
         .select("outputs")
@@ -430,8 +408,32 @@ fn physical_expression_3(
             ["airlockMachineSeedArchive"],
             NixValue::from("/seed.tar.gz"),
         ))
-        .select_segments(["sys-ctrl", "configuration", "config"])
-        .bind(|worker| {
+        .bind(|entries| {
+            let worker = entries.clone().select("sys-ctrl.configuration.config");
+            let linux = arguments_1
+                .clone()
+                .select("lib.filterAttrs")
+                .call(NixValue::function(|name| {
+                    NixValue::function(|entry| {
+                        (!entry.attr_or("backendType", "").equals("hermit"))
+                            .and(!name.clone().equals("sys-gui-hybrid"))
+                            .and(!name.equals("sys-gui-standalone"))
+                    })
+                }))
+                .call(entries.clone());
+            let entries = arguments_1
+                .clone()
+                .select("lib.mapAttrs")
+                .call(NixValue::function(|_| {
+                    NixValue::function(|entry| {
+                        NixValue::if_else(
+                            entry.clone().attr_or("backendType", "").equals("hermit"),
+                            hermit::evaluation_entry(entry.clone(), "0".repeat(40).into()),
+                            entry,
+                        )
+                    })
+                }))
+                .call(entries);
             arguments_1
                 .clone()
                 .select("lib")
@@ -445,20 +447,14 @@ fn physical_expression_3(
                         ])
                     })
                 }))
-                .call(
-                    NixValue::builtin("removeAttrs")
-                        .call(entries.clone())
-                        .call(NixValue::list([
-                            NixValue::from("sys-gui-hybrid"),
-                            NixValue::from("sys-gui-standalone"),
-                        ])),
-                )
+                .call(linux)
                 .bind(|prepared| {
                     physical_expression_2(
                         prepared,
                         arguments_1.clone(),
                         standalone.clone(),
                         worker.clone(),
+                        entries.clone(),
                     )
                 })
         })

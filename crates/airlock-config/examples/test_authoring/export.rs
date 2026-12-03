@@ -97,18 +97,22 @@ pub(super) fn expression(inputs: NixValue) -> NixValue {
         };
 
         receiver.bind(|entry| {
-            let field_module_exists = NixValue::builtin("pathExists").call(
-                NixValue::builtin("elemAt")
-                    .call(entry.clone().select_segments(["modules"]))
-                    .call(
-                        NixValue::builtin("sub")
-                            .call(
-                                NixValue::builtin("length")
-                                    .call(entry.clone().select_segments(["modules"])),
-                            )
-                            .call(NixValue::from(1_i64)),
-                    ),
-            );
+            let module_path = NixPath::from_source_text(
+                NixValue::concat_text([
+                    NixValue::from("/"),
+                    inputs.clone().select("output").to_text(),
+                    NixValue::from("/generated/bootstrap/sys-ctrl.nix"),
+                ])
+                .into_expr::<String>(),
+            )
+            .as_expression();
+            let field_module_exists = NixValue::builtin("pathExists")
+                .call(module_path.clone())
+                .and(
+                    NixValue::builtin("elem")
+                        .call(module_path)
+                        .call(entry.clone().select("modules")),
+                );
 
             NixValue::record([
                 (

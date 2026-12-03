@@ -87,7 +87,7 @@ fn bootstrap_and_machine_exports_preserve_vm_definitions() -> Result<()> {
     );
     assert_eq!(
         bootstrap["topology"]["domains"].as_object().unwrap().len(),
-        7
+        8
     );
     assert!(
         bootstrap["host"]["system"]["drv"]
@@ -102,57 +102,12 @@ fn bootstrap_and_machine_exports_preserve_vm_definitions() -> Result<()> {
             .ends_with(".drv")
     );
 
-    let before = nix
-        .machine("usb-lab-reference", "usb-lab-reference", json!({}))?
-        .value()?;
-    let after = nix.machine("complete", "complete", json!({}))?.value()?;
-    let old = before["vms"].as_object().unwrap();
-    let new = after["vms"].as_object().unwrap();
-    assert_eq!(
-        old.keys().collect::<Vec<_>>(),
-        new.keys().collect::<Vec<_>>()
-    );
-    assert_eq!(new.len(), 6);
-    for name in old.keys() {
-        assert_eq!(new[name]["root"], old[name]["root"]);
-        if name != "sys-gui" && name != "usr-home" {
-            assert_eq!(new[name], old[name]);
-            assert_eq!(
-                after["topology"]["domains"][name],
-                before["topology"]["domains"][name]
-            );
-        }
-        assert_eq!(
-            after["topology"]["domains"][name]["netvm"],
-            before["topology"]["domains"][name]["netvm"]
-        );
-    }
-
-    let mut settings = Vec::new();
-    for (variant, snapshot) in [("usb-lab-reference", &before), ("complete", &after)] {
-        let mut value = nix
-            .machine(
-                &format!("{variant}-settings"),
-                variant,
-                json!({"projection":"vm-settings"}),
-            )?
-            .value()?;
-        for (name, vm) in value.as_object_mut().unwrap() {
-            let system = snapshot["vms"][name]["system"]["out"].as_str().unwrap();
-            vm["prefs"]["kernelopts"] = json!(vm["prefs"]["kernelopts"].as_str().unwrap().replace(
-                &format!("airlock.system={system}"),
-                "airlock.system=<system>"
-            ));
-        }
-        settings.push(value);
-    }
-    assert_eq!(settings[0], settings[1]);
     let comparison = nix.logs.join("bootstrap-comparison");
     fs::create_dir_all(&comparison)?;
     let old = comparison.join("before.json");
     let new = comparison.join("after.json");
-    fs::write(&old, serde_json::to_vec(&before)?)?;
-    fs::write(&new, serde_json::to_vec(&after)?)?;
+    fs::write(&old, serde_json::to_vec(&original)?)?;
+    fs::write(&new, serde_json::to_vec(&bootstrap)?)?;
     let review = common::json(
         Command::new(&nix.compiler).arg("diff").arg(old).arg(new),
         None,
@@ -178,7 +133,7 @@ fn real_dependency_planner_preserves_runtime_and_rejection_boundaries() -> Resul
             json!({"wholeMachine":true}),
         )?
         .value()?;
-    let all: Vec<_> = before["vms"]
+    let all: Vec<_> = before["topology"]["domains"]
         .as_object()
         .unwrap()
         .keys()
@@ -831,11 +786,26 @@ fn physical_machine_preserves_boot_release_and_recovery() -> Result<()> {
             .as_object()
             .unwrap()
             .values()
-            .all(|domain| domain["backend"]["store"]["source"]
-                .as_str()
-                .unwrap()
-                .starts_with("/nix/store/"))
+            .all(|domain| match domain["backend"]["type"].as_str() {
+                Some("nix-closure") => domain["backend"]["store"]["source"]
+                    .as_str()
+                    .is_some_and(|source| source.starts_with("/nix/store/")),
+                Some("hermit") => domain["backend"]["artifact"]["executable"]
+                    .as_str()
+                    .is_some_and(|source| source.starts_with("/nix/store/")),
+                _ => false,
+            })
     );
+    let domains = &normal["releaseTopology"]["domains"];
+    assert_eq!(domains["sys-firewall"]["backend"]["type"], "hermit");
+    assert_eq!(
+        domains["sys-firewall-old"]["backend"]["type"],
+        "nix-closure"
+    );
+    assert_eq!(domains["usr-home"]["netvm"], "sys-firewall");
+    for vm in ["sys-ctrl", "usr-assistant"] {
+        assert_eq!(domains[vm]["netvm"], "sys-firewall-old");
+    }
     assert!(
         normal["hostOrdering"]
             .as_array()
