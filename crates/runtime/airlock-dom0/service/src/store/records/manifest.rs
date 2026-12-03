@@ -8,7 +8,7 @@ use airlock_machine_core::model::{
 };
 use airlock_nix_core::{
     artifact::RootDescriptor,
-    build_cache::BuilderDescriptor,
+    build_cache::{BuilderDescriptor, BuilderSeed},
     configuration::CheckOutcome,
     identity::{ClosureHash, GenerationId},
     store_path::StorePath,
@@ -171,6 +171,9 @@ pub(in crate::store) struct GenerationDetails {
     /// Persisted builder base if a publisher augmented this generation for compilation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::store) builder: Option<BuilderDescriptor>,
+    /// Original image seed used to initialize the builder's software view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) build_seed: Option<BuilderSeed>,
     /// Last selected generation before this admission. Older records can omit this field.
     #[serde(
         default,
@@ -280,6 +283,7 @@ impl GenerationManifest {
                 "provenance",
                 "verification",
                 "builder",
+                "build_seed",
                 "previous_generation",
             ]
             .iter()

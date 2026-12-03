@@ -5,7 +5,10 @@ use crate::{
     support::{self, git},
 };
 use airlock_nix_core::{
-    identity::SourceIdentity, runtime::protocol::identity, store_path::StoreFile,
+    build_cache::{OfflineInputs, OfflineInputsSchema},
+    identity::SourceIdentity,
+    runtime::protocol::identity,
+    store_path::StoreArtifact,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
@@ -190,16 +193,6 @@ pub(crate) fn seed(repo: &Path, destination: &Path, reuse: bool) -> Result<Value
     Ok(report(&source, destination))
 }
 
-fn store_path(value: &str) -> Result<()> {
-    if value
-        .parse::<airlock_nix_core::store_path::StorePath>()
-        .is_err()
-    {
-        let _: StoreFile = value.parse()?;
-    }
-    Ok(())
-}
-
 fn relative(parent: &str, relative: &str) -> Result<String> {
     ensure!(
         relative.starts_with("./"),
@@ -236,7 +229,7 @@ fn collect(
     parent: &str,
     node_id: &str,
     prefix: &str,
-    output: &mut BTreeMap<String, String>,
+    output: &mut BTreeMap<String, StoreArtifact>,
     depth: usize,
 ) -> Result<()> {
     ensure!(
@@ -273,7 +266,7 @@ fn collect(
                     .context("archived input lacks a store path")?,
             )?,
         };
-        store_path(&path)?;
+        let _: StoreArtifact = path.parse()?;
         if let Some(directory) = nodes[id]["locked"].get("dir") {
             let directory = directory
                 .as_str()
@@ -290,8 +283,7 @@ fn collect(
                 path.push_str(directory);
             }
         }
-        store_path(&path)?;
-        output.insert(key.clone(), path.clone());
+        output.insert(key.clone(), path.parse()?);
         if let Some(children) = node.get("inputs") {
             collect(nodes, children, &path, id, &key, output, depth + 1)?;
         }
@@ -337,11 +329,14 @@ pub(crate) fn offline_archive(repo: &Path, destination: &Path, bytes: &[u8]) -> 
         "machine source changed while preparing offline inputs"
     );
 
-    support::record(
-        destination,
-        &json!({"schema":"airlock.sys-agent-offline-inputs.v1","revision":source.revision,"lock_hash":source.lock_hash,"inputs":inputs}),
-    )?;
-    Ok(json!({"manifest":destination,"inputs":inputs.len()}))
+    let manifest = OfflineInputs {
+        schema: OfflineInputsSchema::V1,
+        revision: Some(source.revision),
+        lock_hash: source.lock_hash,
+        inputs,
+    };
+    support::record(destination, &manifest)?;
+    Ok(json!({"manifest":destination,"inputs":manifest.inputs.len()}))
 }
 
 pub(crate) fn push(

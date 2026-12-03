@@ -1,7 +1,7 @@
 //! Isolated trial stores expose only the selected, read-only builder inputs.
 
 use super::change::TrialChange;
-use super::{Args, Inputs, MODULE, TrialResult, input_reference, physical, store_root};
+use super::{Args, Inputs, MODULE, TrialResult, input_reference, physical};
 use crate::support::{captured, output};
 use airlock_nix_core::store_path::StorePath;
 use anyhow::{Context, Result, ensure};
@@ -226,8 +226,8 @@ pub(super) fn run(
     let store = trial.join("store");
     let flake_sources = sources
         .values()
-        .map(|s| store_root(s))
-        .collect::<Result<_>>()?;
+        .map(|source| source.object().to_string())
+        .collect();
     prepare_store(
         &store,
         &args.source_store_root,
@@ -349,7 +349,7 @@ pub(super) fn run(
         command
             .arg("--override-input")
             .arg(key)
-            .arg(input_reference(path)?);
+            .arg(input_reference(path.as_str())?);
     }
     command
         .arg(format!(

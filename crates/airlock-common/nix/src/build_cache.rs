@@ -9,7 +9,7 @@ use crate::{
         StoreNamespace,
     },
     runtime::process,
-    store_path::StorePath,
+    store_path::{StoreArtifact, StorePath},
     wire::string_enum,
 };
 use anyhow::{Context, Result, ensure};
@@ -313,6 +313,66 @@ pub struct BuilderViews {
     /// Complete descriptor of the assistant's builder view.
     #[serde(rename = "usr-assistant")]
     pub assistant: BuilderDescriptor,
+}
+
+string_enum! {
+    /// Format of the pinned flake input manifest placed in the builder image.
+    pub enum OfflineInputsSchema("offline flake input schema") {
+        /// Machine lock identity paired with immutable input paths.
+        V1 => "airlock.sys-agent-offline-inputs.v1",
+    }
+}
+
+/// Pinned inputs shared by image preparation, admission, and the offline worker.
+#[derive(Deserialize, Serialize)]
+pub struct OfflineInputs {
+    /// Exact input manifest protocol.
+    pub schema: OfflineInputsSchema,
+    /// Originating machine revision. Older inputs identify only the lock file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<GitRevision>,
+    /// Lock bytes against which the worker checks its actual checkout.
+    pub lock_hash: LockHash,
+    /// Flake input or nested input name and its pinned source location.
+    pub inputs: BTreeMap<String, StoreArtifact>,
+}
+
+string_enum! {
+    /// Format of a build seed produced by the image's closure derivation.
+    pub enum BuilderSeedSchema("builder seed schema") {
+        /// Roots and NAR-size accounting of an original image seed.
+        V1 => "airlock.build-seed.v1",
+    }
+}
+
+/// Inputs retained when assembling the original builder view.
+#[derive(Deserialize, Serialize)]
+pub struct BuilderSeedInputs {
+    /// Exact installed object roots that must be present in the registration.
+    pub roots: Vec<StorePath>,
+    /// Additional build-source diagnostics from the image derivation.
+    #[serde(flatten)]
+    pub details: BTreeMap<String, Value>,
+}
+
+/// Image seed identity and accounting stored with its admitted builder generation.
+#[derive(Deserialize, Serialize)]
+pub struct BuilderSeed {
+    /// Format emitted by the image's seed derivation.
+    pub schema: BuilderSeedSchema,
+    /// Original build inputs, including the checked set of allowed roots.
+    pub inputs: BuilderSeedInputs,
+    /// Digest of the original seed registration, before later additive publications.
+    pub registration_sha256: FileHash,
+    /// Logical NAR bytes in the full builder closure at image construction.
+    pub builder_nar_bytes: u64,
+    /// Logical NAR bytes needed by the VM runtime closure.
+    pub runtime_nar_bytes: u64,
+    /// Logical NAR bytes added for build inputs.
+    pub build_only_nar_bytes: u64,
+    /// Additional image metadata retained for reporting.
+    #[serde(flatten)]
+    pub details: BTreeMap<String, Value>,
 }
 
 /// Completed admission and publication associated with one exact build.

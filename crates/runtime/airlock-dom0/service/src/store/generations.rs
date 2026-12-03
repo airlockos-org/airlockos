@@ -341,6 +341,7 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         provenance: None,
         verification: Some(verified),
         builder: None,
+        build_seed: None,
         previous_generation: Some(previous.map(TryInto::try_into).transpose()?),
         diagnostics: [("created_at".into(), json!(now()))].into(),
     };

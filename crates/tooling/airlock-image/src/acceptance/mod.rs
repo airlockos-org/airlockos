@@ -7,7 +7,10 @@ pub(crate) mod trial;
 use change::TrialChange;
 
 use crate::support::{atomic_json, digest, file_digest, json, output, read};
-use airlock_nix_core::store_path::StorePath;
+use airlock_nix_core::{
+    build_cache::OfflineInputs,
+    store_path::{StoreArtifact, StorePath},
+};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -82,18 +85,6 @@ pub(crate) struct Args {
     image_command: Vec<OsString>,
 }
 
-#[derive(Deserialize)]
-struct Manifest {
-    // Source manifest format produced by the repository preparation command.
-    schema: String,
-    // Machine lock bytes must match before using any prepared source input.
-    lock_hash: String,
-    // Exact committed configuration whose source was archived.
-    revision: airlock_nix_core::identity::GitRevision,
-    // Flake input names mapped to paths inside the pinned store closure.
-    inputs: BTreeMap<String, String>,
-}
-
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct TrialResult {
     // New NixOS system built without preseeded final outputs or substituters.
@@ -114,7 +105,7 @@ struct Inputs {
     // Registered Nix metadata for the admitted closure.
     registration: String,
     // Pinned flake input spellings, preserving subdirectory identities.
-    sources: BTreeMap<String, String>,
+    sources: BTreeMap<String, StoreArtifact>,
     // Manifest bytes parsed above; later hashes must describe that same snapshot.
     manifest_hash: String,
     // Path-list bytes used to create the trial store, including their ordering.
@@ -134,22 +125,7 @@ pub(crate) fn physical(root: &Path, logical: &str) -> Result<PathBuf> {
 }
 
 pub(crate) fn store_root(path: &str) -> Result<String> {
-    let object = path
-        .strip_prefix("/nix/store/")
-        .context("input is outside the Nix store")?
-        .split('/')
-        .next()
-        .context("missing store object")?;
-    let root = format!("/nix/store/{object}");
-    let _: StorePath = root.parse()?;
-    ensure!(
-        !path.split('/').skip(3).any(|part| part.is_empty()
-            || part == "."
-            || part == ".."
-            || part.chars().any(char::is_control)),
-        "invalid store source path"
-    );
-    Ok(root)
+    Ok(path.parse::<StoreArtifact>()?.object().to_string())
 }
 
 /// Select the actual source directory for both flake and raw-source inputs.
@@ -295,26 +271,23 @@ fn inputs(args: &Args) -> Result<Inputs> {
     let revision = git(args, &["rev-parse", "HEAD"])?;
     let lock_hash = file_digest(&args.machine.join("flake.lock"))?;
     let manifest_bytes = read(&args.manifest, 32 * 1024 * 1024)?;
-    let manifest: Manifest = serde_json::from_slice(&manifest_bytes)?;
+    let manifest: OfflineInputs =
+        airlock_nix_core::state::parse_json(&manifest_bytes, &args.manifest)?;
     ensure!(
-        manifest.revision.as_str() == revision,
+        manifest
+            .revision
+            .as_ref()
+            .is_some_and(|source| source.as_str() == revision),
         "offline input manifest differs from machine revision"
     );
     ensure!(
-        manifest.schema == "airlock.sys-agent-offline-inputs.v1",
-        "invalid offline input manifest"
-    );
-    ensure!(
-        manifest.lock_hash == lock_hash,
+        manifest.lock_hash.as_str() == lock_hash,
         "offline input manifest differs from machine lock"
     );
     ensure!(
         !manifest.inputs.is_empty(),
         "offline input manifest has no inputs"
     );
-    for path in manifest.inputs.values() {
-        store_root(path)?;
-    }
 
     let closure = physical(
         &args.source_store_root,
@@ -352,7 +325,7 @@ fn inputs(args: &Args) -> Result<Inputs> {
     }
     for path in manifest.inputs.values() {
         ensure!(
-            paths.contains(&store_root(path)?),
+            paths.contains(path.object().as_str()),
             "flake source is absent from builder input closure"
         );
     }

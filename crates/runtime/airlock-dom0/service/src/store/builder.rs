@@ -4,7 +4,10 @@
 use super::{fs::*, records, records::manifest::GenerationManifest, views};
 use airlock_nix_core::{
     artifact::protocol::Object,
-    build_cache::{BuilderDescriptor, BuilderIdentity, BuilderPredecessor, BuilderSchema},
+    build_cache::{
+        BuilderDescriptor, BuilderIdentity, BuilderPredecessor, BuilderSchema, BuilderSeed,
+        OfflineInputs,
+    },
     store_path::StorePath,
 };
 use anyhow::{Context, Result, ensure};
@@ -247,58 +250,28 @@ pub(super) fn prepare(
         .parent()
         .context("missing builder source directory")?
         .join("build-seed.json");
-    let seed: Option<Value> = crate::state::optional(&seed_path)?;
+    let seed: Option<BuilderSeed> = crate::state::optional(&seed_path)?;
     if let Some(seed) = &seed {
         ensure!(
-            seed["schema"] == "airlock.build-seed.v1",
-            "unsupported builder seed metadata"
-        );
-        let roots: Vec<String> = serde_json::from_value(seed["inputs"]["roots"].clone())?;
-        ensure!(
-            !roots.is_empty() && roots.iter().all(|path| expected.contains(path.as_str())),
+            !seed.inputs.roots.is_empty()
+                && seed
+                    .inputs
+                    .roots
+                    .iter()
+                    .all(|path| expected.contains(path.as_str())),
             "seed inputs are absent from builder registration"
         );
-        let _: airlock_nix_core::identity::LockHash =
-            serde_json::from_value(seed["registration_sha256"].clone())?;
-        number(seed, "builder_nar_bytes")?;
-        number(seed, "runtime_nar_bytes")?;
-        number(seed, "build_only_nar_bytes")?;
     }
     let offline_bytes = match offline.filter(|path| path.exists()) {
         Some(path) => Some(fs::read(path)?),
         None => None,
     };
     if let Some(bytes) = &offline_bytes {
-        let value: Value = serde_json::from_slice(bytes)?;
-        ensure!(
-            value["schema"] == "airlock.sys-agent-offline-inputs.v1",
-            "unsupported offline flake inputs"
-        );
-        let inputs = value["inputs"]
-            .as_object()
-            .context("missing offline inputs")?;
-        ensure!(!inputs.is_empty(), "empty offline inputs");
-        for source in inputs.values() {
-            let path = Path::new(source.as_str().context("invalid offline source path")?);
+        let manifest: OfflineInputs = serde_json::from_slice(bytes)?;
+        ensure!(!manifest.inputs.is_empty(), "empty offline inputs");
+        for source in manifest.inputs.values() {
             ensure!(
-                path.starts_with("/nix/store")
-                    && !path.components().any(|c| matches!(
-                        c,
-                        std::path::Component::ParentDir | std::path::Component::CurDir
-                    )),
-                "invalid offline source"
-            );
-            let name = path
-                .strip_prefix("/nix/store")?
-                .components()
-                .next()
-                .context("missing source root")?;
-            let logical = format!(
-                "/nix/store/{}",
-                name.as_os_str().to_str().context("non-UTF8 offline path")?
-            );
-            ensure!(
-                expected.contains(logical.as_str()),
+                expected.contains(source.object().as_str()),
                 "offline input absent from builder base"
             );
         }
@@ -374,11 +347,8 @@ pub(super) fn prepare(
     if let Some(seed) = &seed {
         write(&metadata.join("build-seed.json"), seed, 0o444)?;
         write(&directory.join("build-seed.json"), seed, 0o444)?;
-        manifest
-            .details
-            .diagnostics
-            .insert("build_seed".into(), seed.clone());
     }
+    manifest.details.build_seed = seed;
     mkdir(temporary.path().join(".links"))?;
     command(
         &tool("mkfs.erofs", "AIRLOCK_MKFS_EROFS"),

@@ -97,18 +97,13 @@ pub(super) fn summary(root: &Path) -> Result<Value> {
                 );
             }
         }
-        let mut seed = manifest
-            .details
-            .diagnostics
-            .get("build_seed")
-            .cloned()
-            .unwrap_or(Value::Null);
-        if let Some(inputs) = seed.get_mut("inputs").and_then(Value::as_object_mut) {
-            let roots = inputs.remove("roots");
-            inputs.insert(
-                "root_count".into(),
-                json!(roots.and_then(|roots| roots.as_array().map(Vec::len))),
-            );
+        let mut seed = serde_json::to_value(&manifest.details.build_seed)?;
+        if let Some(seed_record) = &manifest.details.build_seed {
+            let inputs = seed["inputs"]
+                .as_object_mut()
+                .context("missing seed report inputs")?;
+            inputs.remove("roots");
+            inputs.insert("root_count".into(), json!(seed_record.inputs.roots.len()));
         }
         roles[role] = json!({"generation":generation,"object_count":entries.len(),"nar_bytes":nar_bytes,
             "registration_sha256":descriptor.identity.registration_sha256,"image_seed":seed,

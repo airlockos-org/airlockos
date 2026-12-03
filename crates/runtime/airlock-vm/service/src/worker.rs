@@ -2,6 +2,7 @@
 
 use airlock_nix_core::{
     admission::AdmissionReceipt,
+    build_cache::OfflineInputs,
     identity::{GitRevision, GuestName, LockHash, SourceIdentity},
     root_artifact::RootDescriptor,
     runtime::{process, progress},
@@ -541,30 +542,23 @@ fn preflight(
         offline_ready: false,
     };
     if offline {
-        let manifest = read(&request.offline_inputs)?;
+        let manifest: OfflineInputs =
+            airlock_nix_core::state::read_json(&request.offline_inputs, 16 * 1024 * 1024)?;
         ensure!(
-            manifest["schema"] == "airlock.sys-agent-offline-inputs.v1"
-                && manifest["lock_hash"] == prepared.lock,
+            manifest.lock_hash == original.lock_hash,
             "checkout flake.lock differs from the image offline inputs"
         );
-        for (name, path) in manifest["inputs"]
-            .as_object()
-            .context("offline input map missing")?
-        {
-            let path = path.as_str().context("offline input is not a path")?;
+        for (name, path) in manifest.inputs {
             ensure!(
-                path.starts_with("/nix/store/")
-                    && Path::new(path)
-                        .components()
-                        .all(|part| !matches!(part, std::path::Component::ParentDir))
-                    && request.store.join(path.trim_start_matches('/')).is_dir(),
+                request
+                    .store
+                    .join(path.as_str().trim_start_matches('/'))
+                    .is_dir(),
                 "missing or invalid pinned offline source: {name}"
             );
-            prepared.overrides.extend([
-                "--override-input".into(),
-                name.into(),
-                format!("path:{path}"),
-            ]);
+            prepared
+                .overrides
+                .extend(["--override-input".into(), name, format!("path:{path}")]);
         }
         ensure!(
             !prepared.overrides.is_empty(),
