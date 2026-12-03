@@ -1106,3 +1106,22 @@ impl ApplyInputs {
         self.directory.path().join("system.json")
     }
 }
+
+/// Source-defined GUI border style, optionally bound to a reviewed revision.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuiStyleRequest {
+    /// Version of the border-style protocol.
+    pub schema: String,
+    /// Width of the colored border in pixels.
+    pub color_width: u8,
+    /// Source revision authorizing a runtime change, absent in boot defaults.
+    pub revision: Option<crate::identity::GitRevision>,
+}
+
+impl GuiStyleRequest {
+    /// Check the protocol version and the supported range of border widths.
+    pub fn is_supported(&self) -> bool {
+        self.schema == "airlock.gui-style.v1" && (1..=16).contains(&self.color_width)
+    }
+}

@@ -1,10 +1,10 @@
 //! Persist declarative GUI borders and signal only verified running Qubes GUI daemons.
 
-use airlock_nix_core::identity::GitRevision;
+use airlock_nix_core::{configuration::GuiStyleRequest, identity::GitRevision};
 use airlock_vm_service::support;
 use anyhow::{Context, Result, ensure};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     fs,
     io::{Read, Write},
@@ -12,17 +12,6 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    // Exact version of the narrowly scoped border-style request.
-    schema: String,
-    // Visible border width in pixels, constrained to 1 through 16.
-    color_width: u8,
-    // Source revision authorizing a runtime change; absent for the boot default.
-    revision: Option<GitRevision>,
-}
 
 #[derive(Serialize)]
 struct Record {
@@ -63,10 +52,10 @@ pub(crate) fn execute(boot: bool) -> Result<()> {
     let mut bytes = Vec::new();
     std::io::stdin().lock().take(8193).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 8192, "GUI style request is too large");
-    let request: Request =
+    let request: GuiStyleRequest =
         airlock_nix_core::state::parse_json(&bytes, Path::new("<style request>"))?;
     ensure!(
-        request.schema == "airlock.gui-style.v1" && (1..=16).contains(&request.color_width),
+        request.is_supported(),
         "invalid GUI style schema or color width"
     );
     ensure!(

@@ -484,24 +484,21 @@ pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
 
 pub(crate) fn style(root: &Path, args: Style) -> Result<()> {
     let (machine, revision) = repository::local(root)?;
-    let mut style: Value = serde_json::from_slice(&support::output(
-        Command::new("git")
-            .arg("-C")
-            .arg(machine)
-            .args(["show", "HEAD:assets/sys-gui/gnome/gui-style.json"]),
-    )?)?;
-    let fields = style.as_object().context("GUI style")?;
+    let mut style: airlock_nix_core::configuration::GuiStyleRequest =
+        serde_json::from_slice(&support::output(
+            Command::new("git")
+                .arg("-C")
+                .arg(machine)
+                .args(["show", "HEAD:assets/sys-gui/gnome/gui-style.json"]),
+        )?)?;
     ensure!(
-        fields.len() == 2
-            && style["schema"] == "airlock.gui-style.v1"
-            && style["color_width"]
-                .as_u64()
-                .is_some_and(|n| (1..=16).contains(&n)),
+        style.revision.is_none() && style.is_supported(),
         "invalid committed GUI style"
     );
-    style["revision"] = json!(revision);
+    style.revision = Some(revision.parse()?);
     match args.action {
         StyleAction::Plan => {
+            let mut style = serde_json::to_value(style)?;
             style["action"] = json!("reload-gui-style");
             style["vm_restarts"] = json!([]);
             style["host_reboot_required"] = json!(false);
