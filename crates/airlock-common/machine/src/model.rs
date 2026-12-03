@@ -2,8 +2,8 @@
 //! These records let dom0 compare releases, record activation and verify what runs.
 
 use airlock_nix_core::{
-    artifact::RootDescriptor,
     identity::{ConfigurationHash, GitRevision, GuestName, LockHash, VmName},
+    root_artifact::RootDescriptor,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};

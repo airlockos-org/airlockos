@@ -8,12 +8,12 @@ pub use airlock_nix_core::admission::{
 use super::{GenerationId, ReleasePath, StoreArtifact, StoreFile, StorePath};
 use airlock_nix_core::{
     admission::{TransferCounts, TransferTimings},
-    artifact::RootDescriptor,
     identity::{
         BaselineFingerprint, CandidateAdmissionId, ClosureHash, GitRevision, GuestName, LockHash,
         ReviewFingerprint, ReviewId, StoreNamespace,
     },
     review::{Decision, DeploymentPlan, Scope},
+    root_artifact::RootDescriptor,
 };
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, de::value::StrDeserializer};
