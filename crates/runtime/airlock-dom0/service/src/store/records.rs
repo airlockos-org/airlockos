@@ -325,10 +325,7 @@ pub(super) fn running(
     let manifest = load_generation(root, domain, selected)?;
     let binding = manifest.store.binding;
     let checked_map = views::verified_attachment(root, &binding)?;
-    let references = views::references(
-        &checked_map,
-        &format!("running:{domain}:{selected}:{volume}"),
-    )?;
+    let references = checked_map.references(&format!("running:{domain}:{selected}:{volume}"))?;
     let manifest_path = manifest_path(root, domain, selected)?;
     let mut pin = RunningRef::new(
         domain,

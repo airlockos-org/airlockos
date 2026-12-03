@@ -117,14 +117,20 @@ pub(super) fn references(
     map: &Value,
     source: &str,
 ) -> Result<Vec<super::records::running::SegmentReference>> {
-    extents(map)?
-        .into_iter()
+    references_for_rows(&extents(map)?, source)
+}
+
+fn references_for_rows(
+    rows: &[MapExtent],
+    source: &str,
+) -> Result<Vec<super::records::running::SegmentReference>> {
+    rows.iter()
         .map(|item| {
             segments::segment_id(&item.segment_id)?;
             Ok(super::records::running::SegmentReference {
-                segment_id: item.segment_id,
+                segment_id: item.segment_id.clone(),
                 source: Some(source.into()),
-                entry: Some(item.object),
+                entry: Some(item.object.clone()),
                 offset: item.segment_offset,
                 length: item.length,
                 logical_offset: Some(item.logical_offset),
@@ -242,10 +248,28 @@ fn remember_image_index(key: String, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A committed view whose geometry was decoded and checked against its backing files.
+pub(super) struct VerifiedMap {
+    /// Original document retained for diagnostic extensions.
+    document: Value,
+    /// Checked extent order, coordinates and logical device size.
+    geometry: MapGeometry,
+}
+
+impl VerifiedMap {
+    /// Project physical pins without decoding the checked map a second time.
+    pub(super) fn references(
+        &self,
+        source: &str,
+    ) -> Result<Vec<super::records::running::SegmentReference>> {
+        references_for_rows(&self.geometry.rows.extents, source)
+    }
+}
+
 /// Check a committed view's content binding and current backing without reopening
 /// package admission records or build-only file indexes. Admission and relocation
 /// validate those records before publishing the checksums recorded by the generation.
-fn checked_map(root: &Path, view: &ViewBinding) -> Result<(Value, ViewIntegrity)> {
+fn checked_map(root: &Path, view: &ViewBinding) -> Result<(VerifiedMap, ViewIntegrity)> {
     let metadata = view
         .canonical_metadata_image
         .as_deref()
@@ -262,7 +286,7 @@ fn checked_map(root: &Path, view: &ViewBinding) -> Result<(Value, ViewIntegrity)
     let mut backing = BTreeMap::new();
     let mut logical = 0;
     let geometry = MapGeometry::deserialize(&map)?;
-    for item in geometry.rows.extents {
+    for item in &geometry.rows.extents {
         let (path, size) = match backing.entry(item.segment_id.clone()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -293,23 +317,33 @@ fn checked_map(root: &Path, view: &ViewBinding) -> Result<(Value, ViewIntegrity)
         logical == geometry.logical_size,
         "view logical length mismatch"
     );
-    Ok((map, measured))
+    Ok((
+        VerifiedMap {
+            document: map,
+            geometry,
+        },
+        measured,
+    ))
 }
 
 /// Bind placement independently of the physical pool mountpoint. Unlike the
 /// logical layout hash, this includes segment identities and physical offsets.
 fn placement_hash(map: &Value) -> Result<FileHash> {
+    placement_hash_for_rows(&extents(map)?)
+}
+
+fn placement_hash_for_rows(rows: &[MapExtent]) -> Result<FileHash> {
     use sha2::{Digest, Sha256};
 
-    let rows: Vec<_> = extents(map)?
-        .into_iter()
+    let rows: Vec<_> = rows
+        .iter()
         .map(|item| {
             (
-                item.object,
-                item.object_sha256,
+                &item.object,
+                &item.object_sha256,
                 item.logical_offset,
                 item.length,
-                item.segment_id,
+                &item.segment_id,
                 item.segment_offset,
             )
         })
@@ -362,14 +396,14 @@ pub(super) fn certify_map(path: &Path, map: &Value) -> Result<()> {
 
 /// Reuse admission evidence while checking the selected generation and actual backing.
 /// No package records, package payloads or build indexes are opened at VM startup.
-pub(super) fn verified_attachment(root: &Path, view: &ViewBinding) -> Result<Value> {
+pub(super) fn verified_attachment(root: &Path, view: &ViewBinding) -> Result<VerifiedMap> {
     let (map, measured) = checked_map(root, view)?;
     let path = admission_path(&view.canonical_blob_map);
     pool_path(root, &path)?;
     let admitted: ViewAdmission = read(&path)?;
     ensure!(
         admitted.layout_sha256 == measured.layout_sha256
-            && admitted.placement_sha256 == placement_hash(&map)?,
+            && admitted.placement_sha256 == placement_hash_for_rows(&map.geometry.rows.extents)?,
         "view admission does not match retained placement"
     );
     Ok(map)
@@ -379,7 +413,7 @@ pub(super) fn verified_attachment(root: &Path, view: &ViewBinding) -> Result<Val
 /// Unchanged package payloads are reused; only their small extent records are read.
 pub(super) fn verify(root: &Path, binding: &ViewBinding) -> Result<Vec<MapExtent>> {
     let (map, _) = checked_map(root, binding)?;
-    let extents = extents(&map)?;
+    let extents = map.geometry.rows.extents;
     for item in &extents {
         let meta: Value = read(&segments::object_metadata(root, &item.object)?)?;
         segments::FragmentOwner::decode(&meta, &item.object)?;
@@ -479,11 +513,14 @@ pub(super) struct AttachedMap {
 }
 
 pub(super) fn attach_map(root: &Path, name: &str, map: &Value) -> Result<AttachedMap> {
-    let geometry = MapGeometry::deserialize(map)?;
-    let items = geometry.rows.extents;
+    attach_geometry(root, name, &MapGeometry::deserialize(map)?)
+}
+
+fn attach_geometry(root: &Path, name: &str, geometry: &MapGeometry) -> Result<AttachedMap> {
+    let items = &geometry.rows.extents;
     let mut backings = BTreeMap::new();
     let mut logical = 0;
-    for item in &items {
+    for item in items {
         ensure!(
             item.logical_offset == logical
                 && item.length > 0
@@ -538,7 +575,7 @@ pub(super) fn attach_map(root: &Path, name: &str, map: &Value) -> Result<Attache
     }
 
     let mut table = String::new();
-    for item in &items {
+    for item in items {
         table.push_str(&format!(
             "{logical} {length} linear {device} {offset}\n",
             logical = item.logical_offset / 512,
@@ -573,7 +610,20 @@ fn runtime_reference(
     domain: &str,
     generation: u64,
     path: &Path,
-    map: &Value,
+    map: &VerifiedMap,
+    status: Phase,
+) -> Result<()> {
+    let rows = extents(map)?;
+    runtime_reference_for_rows(root, name, domain, generation, path, (map, &rows), status)
+}
+
+fn runtime_reference_for_rows(
+    root: &Path,
+    name: &str,
+    domain: &str,
+    generation: u64,
+    path: &Path,
+    map: &VerifiedMap,
     status: Phase,
 ) -> Result<()> {
     #[derive(Serialize)]
@@ -605,7 +655,7 @@ fn runtime_reference(
         segments: Value,
     }
 
-    let pins = references(map, &format!("runtime:{name}"))?;
+    let pins = references_for_rows(rows, &format!("runtime:{name}"))?;
     write(
         &root
             .join("runtime")
@@ -616,7 +666,7 @@ fn runtime_reference(
             generation,
             device: format!("/dev/mapper/{name}"),
             blob_map: path,
-            labels: MapLabels::deserialize(map)?,
+            labels: MapLabels::deserialize(document)?,
             updated_at: now(),
         },
         0o644,
@@ -710,24 +760,24 @@ pub(super) fn attach<'a>(
     let map = verified_attachment(root, &store.binding)?;
     let path = store.binding.canonical_blob_map;
 
-    runtime_reference(
+    runtime_reference_for_rows(
         root,
         &mapper.dm_name,
         domain,
         generation,
         &path,
-        &map,
+        (&map.document, &map.geometry.rows.extents),
         Phase::Preparing,
     )?;
-    let view = attach_map(root, &mapper.dm_name, &map)?;
+    let view = attach_geometry(root, &mapper.dm_name, &map.geometry)?;
     mapper.device = PathBuf::from(view.device);
-    runtime_reference(
+    runtime_reference_for_rows(
         root,
         &mapper.dm_name,
         domain,
         generation,
         &path,
-        &map,
+        (&map.document, &map.geometry.rows.extents),
         Phase::Active,
     )?;
     Ok(Attachment {
@@ -1514,7 +1564,7 @@ mod image_index_tests {
             "not parsed at startup",
         )?;
         assert!(verify(root, &binding).is_err());
-        assert_eq!(verified_attachment(root, &binding)?, map);
+        assert_eq!(verified_attachment(root, &binding)?.document, map);
 
         let mut changed = map.clone();
         changed["extents"][0]["segment_offset"] = json!(512);
