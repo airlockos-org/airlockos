@@ -27,7 +27,7 @@ use airlock_nix_core::{
     store_path::StorePath,
 };
 use flate2::{Compression, write::GzEncoder};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -487,13 +487,7 @@ fn send_release(
 
     let start = Instant::now();
     let authorization: TransferredMachineAdmission = progress::phase("preparing_dom0", || {
-        Ok::<_, Error>(serde_json::from_value(send_transport(
-            "prepare",
-            &transport,
-            grant,
-            lock,
-            BTreeMap::new(),
-        )?)?)
+        send_transport("prepare", &transport, grant, lock, BTreeMap::new())
     })?;
     let admission = &authorization.admission;
     require(
@@ -558,28 +552,23 @@ fn send_release(
     let mut guest_transfer = serde_json::Map::new();
     let mut root_inventory = serde_json::Map::new();
     for (name, receipt) in &receipts {
-        let mut metrics = serde_json::Map::new();
-        for key in [
-            "generation_reused",
-            "objects_total",
-            "objects_reused",
-            "objects_transferred",
-            "payload_bytes_transferred",
-            "root_artifact",
-            "root_reused",
-            "root_payload_bytes_transferred",
-            "root_logical_bytes",
-            "root_allocated_bytes",
-            "timings",
-        ] {
-            let value = match key {
-                "generation_reused" => json!(receipt.generation_reused),
-                "root_artifact" => serde_json::to_value(&receipt.root_artifact)?,
-                _ => receipt.diagnostics.get(key).cloned().unwrap_or(Value::Null),
-            };
-            metrics.insert(key.into(), value);
-        }
-        guest_transfer.insert(name.to_string(), Value::Object(metrics));
+        let traffic = &receipt.traffic;
+        guest_transfer.insert(
+            name.to_string(),
+            json!({
+                "generation_reused": receipt.generation_reused,
+                "objects_total": traffic.objects_total,
+                "objects_reused": traffic.objects_reused,
+                "objects_transferred": traffic.objects_transferred,
+                "payload_bytes_transferred": traffic.payload_bytes_transferred,
+                "root_artifact": receipt.root_artifact,
+                "root_reused": traffic.root_reused,
+                "root_payload_bytes_transferred": traffic.root_payload_bytes_transferred,
+                "root_logical_bytes": traffic.root_logical_bytes.flatten(),
+                "root_allocated_bytes": traffic.root_allocated_bytes,
+                "timings": receipt.diagnostics.get("timings"),
+            }),
+        );
         if let Some(root) = &receipt.root_artifact {
             root_inventory.insert(root.sha256.clone(),json!({"logical_bytes":receipt.traffic.root_logical_bytes.flatten(),"allocated_bytes":receipt.traffic.root_allocated_bytes}));
         }
@@ -595,7 +584,7 @@ fn send_release(
     } else {
         "submitting_deployment"
     });
-    let mut result = send_transport(action, &transport, grant, lock, receipts)?;
+    let mut result: Value = send_transport(action, &transport, grant, lock, receipts)?;
     planning.complete();
     let measured = TransferCounts::deserialize(&result)?;
     let totals = measured
@@ -629,7 +618,7 @@ fn send_release(
     Ok(outcome)
 }
 
-fn response<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+fn response<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     let result: Value = decode(bytes)?;
     require(result.is_object(), "invalid dom0 machine response")?;
     if let Some(error) = result.get("error") {
@@ -643,13 +632,13 @@ fn response<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(serde_json::from_value(result)?)
 }
 
-fn send_transport(
+fn send_transport<T: DeserializeOwned>(
     action: &str,
     transport: &StorePath,
     grant: &Grant,
     lock: &OperationLock,
     receipts: BTreeMap<GuestName, AdmissionReceipt>,
-) -> Result<Value> {
+) -> Result<T> {
     grant.check(lock)?;
     let metadata =
         metadata::<airlock_nix_core::path_info::NarSize>(&[transport.as_str().to_owned()], true)?;
@@ -683,12 +672,12 @@ fn send_transport(
 }
 
 /// Send only the receiver-requested members of one already approved, frozen inventory.
-fn send_objects(
+fn send_objects<T: DeserializeOwned>(
     service: &str,
     header: &impl serde::Serialize,
     schema: &str,
     paths: &BTreeMap<StorePath, u64>,
-) -> Result<Value> {
+) -> Result<T> {
     let mut child = OwnedChild(
         Command::new("qrexec-client-vm")
             .args(["dom0", service])

@@ -43,7 +43,7 @@ pub(super) fn publish(
         .fingerprint()
         .map_err(|error| Error::Message(format!("build publication identity: {error:#}")))?;
     grant.check(lock)?;
-    let prepared = progress::phase("preparing_build_publication", || {
+    let prepared: Value = progress::phase("preparing_build_publication", || {
         super::send_objects(
             "airlock.Ctrl.BuildPrepare",
             &request,
