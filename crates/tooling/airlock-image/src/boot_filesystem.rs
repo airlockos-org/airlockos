@@ -86,6 +86,18 @@ fn inventory(root: &Path, directory: &Path, entries: &mut Vec<PathBuf>) -> Resul
 }
 
 /// Write structured metadata only after every preceding artifact operation succeeded.
+#[derive(serde::Deserialize)]
+struct ClosureSettings {
+    // Logical name written to the closure manifest.
+    name: Option<String>,
+    // System roots that must pass boot preflight.
+    root_paths: Option<Vec<PathBuf>>,
+    // Guest device exposing the store.
+    device: Option<String>,
+    // Guest path where the store is mounted.
+    mountpoint: Option<PathBuf>,
+}
+
 fn write_json(path: &Path, value: &Value) -> Result<()> {
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
@@ -227,22 +239,16 @@ store_formats=erofs
             launcher,
             readelf,
         } => {
-            let settings: Value = serde_json::from_slice(&fs::read(settings)?)?;
+            let settings: ClosureSettings = serde_json::from_slice(&fs::read(settings)?)?;
             fs::create_dir_all(&out)?;
             if let Some(launcher) = launcher {
-                ensure!(
-                    settings["root_paths"]
-                        .as_array()
-                        .is_some_and(|roots| !roots.is_empty()),
-                    "boot preflight requires at least one system root"
-                );
+                let roots = settings.root_paths.as_deref()
+                    .filter(|roots| !roots.is_empty())
+                    .context("boot preflight requires at least one system root")?;
                 let mut reports = Vec::new();
-                for system in settings["root_paths"]
-                    .as_array()
-                    .context("closure root paths")?
-                {
+                for system in roots {
                     let report = crate::preflight::check(
-                        Path::new(system.as_str().context("system path")?),
+                        system,
                         &paths,
                         Path::new("/nix/store"),
                         &launcher,
@@ -264,9 +270,9 @@ store_formats=erofs
             write_json(
                 &out.join("manifest.json"),
                 &json!({
-                    "schema": "airlock.store-closure-manifest.v1", "name": settings["name"],
-                    "root_paths": settings["root_paths"], "store_paths_file": "store-paths", "object_count": count,
-                    "mountpoint": settings["mountpoint"], "device": settings["device"], "read_only": true,
+                    "schema": "airlock.store-closure-manifest.v1", "name": settings.name,
+                    "root_paths": settings.root_paths, "store_paths_file": "store-paths", "object_count": count,
+                    "mountpoint": settings.mountpoint, "device": settings.device, "read_only": true,
                 }),
             )
         }
