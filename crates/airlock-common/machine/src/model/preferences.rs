@@ -88,6 +88,28 @@ impl KernelOptions {
     }
 }
 
+/// Declared launch properties for a Hermit guest. The topology checks their application limits.
+#[derive(Deserialize)]
+pub struct HermitBoot<'a> {
+    /// Xen virtualization mode selected for this guest.
+    pub(super) virt_mode: &'a str,
+    /// Qubes Linux kernel selector, empty for the native artifact.
+    pub(super) kernel: &'a str,
+    /// Number of virtual CPUs assigned at boot.
+    pub(super) vcpus: u64,
+    // Startup RAM allocation in MiB.
+    memory: u64,
+    /// Maximum RAM in MiB. Native guests have a fixed allocation.
+    pub(super) maxmem: u64,
+}
+
+impl HermitBoot<'_> {
+    /// Return the declared memory allocation in MiB.
+    pub fn memory_mib(&self) -> u64 {
+        self.memory
+    }
+}
+
 impl GuestPreferences {
     /// Select a declared boolean for planning. A reset supplies no autostart decision.
     pub fn autostart(&self) -> Option<bool> {
@@ -107,6 +129,16 @@ impl GuestPreferences {
             .map(KernelOptions::command_line)
             .transpose()?
             .flatten())
+    }
+
+    /// Decode the Hermit launch properties used to validate the topology and its executable.
+    pub fn hermit_boot(&self) -> Result<HermitBoot<'_>> {
+        let fields = self
+            .other
+            .iter()
+            .map(|(name, value)| (name.as_str(), value));
+        let decoder = serde::de::value::MapDeserializer::<_, serde_json::Error>::new(fields);
+        Ok(HermitBoot::deserialize(decoder)?)
     }
 
     /// Borrow properties passed through to Qubes or interpreted by another adapter.

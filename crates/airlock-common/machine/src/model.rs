@@ -535,22 +535,7 @@ impl Topology {
                         "{name}: clipboard networking is disabled"
                     );
                 }
-                #[derive(Deserialize)]
-                struct HermitBoot {
-                    // Xen virtualization mode selected for this guest.
-                    virt_mode: String,
-                    // Qubes Linux kernel selector, empty for the native artifact.
-                    kernel: String,
-                    // Number of virtual CPUs assigned at boot.
-                    vcpus: u64,
-                    // Startup RAM allocation in MiB.
-                    memory: u64,
-                    // Maximum RAM in MiB; native guests do not balloon.
-                    maxmem: u64,
-                }
-
-                let props: HermitBoot =
-                    serde_json::from_value(serde_json::to_value(d.prefs.other())?)?;
+                let props = d.prefs.hermit_boot()?;
                 ensure!(
                     props.virt_mode == "pvh"
                         && props.kernel.is_empty()
@@ -565,7 +550,7 @@ impl Topology {
                         ),
                     "{name}: incompatible Hermit properties"
                 );
-                let memory = props.memory;
+                let memory = props.memory_mib();
                 ensure!(
                     artifact.application.valid_memory(memory) && props.maxmem == memory,
                     "{name}: invalid Hermit memory"

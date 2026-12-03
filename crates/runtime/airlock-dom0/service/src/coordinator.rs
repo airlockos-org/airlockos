@@ -274,13 +274,7 @@ impl Coordinator {
     fn ensure_available(&self, release: &Release) -> Result<()> {
         for domain in release.topology.domains.values() {
             if let Some(artifact) = domain.backend.hermit() {
-                let memory = domain
-                    .prefs
-                    .other()
-                    .get("memory")
-                    .and_then(Value::as_u64)
-                    .context("missing Hermit memory")?;
-                crate::hermit::verify(artifact, memory)?;
+                crate::hermit::verify(artifact, domain.prefs.hermit_boot()?.memory_mib())?;
             }
         }
         let key = format!(

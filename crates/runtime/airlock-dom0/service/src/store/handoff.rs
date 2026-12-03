@@ -136,15 +136,7 @@ pub(super) fn image(
     for (name, domain) in &inputs.topology().domains {
         let backend = &domain.backend;
         if let Some(artifact) = backend.hermit() {
-            crate::hermit::verify_image(
-                artifact,
-                domain
-                    .prefs
-                    .other()
-                    .get("memory")
-                    .and_then(Value::as_u64)
-                    .context("missing Hermit memory")?,
-            )?;
+            crate::hermit::verify_image(artifact, domain.prefs.hermit_boot()?.memory_mib())?;
             continue;
         }
         let descriptor: prepared::PreparedDescriptor =
