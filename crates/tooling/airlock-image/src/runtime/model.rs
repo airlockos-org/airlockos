@@ -91,8 +91,7 @@ pub(crate) fn custom_color(domain: &Domain) -> Result<Option<String>> {
     let Some(color) = domain.features.get("airlock-label-color") else {
         return Ok(None);
     };
-
-    let text = color.as_str().context("invalid managed custom label")?;
+    let text = String::deserialize(color).context("invalid managed custom label")?;
     ensure!(
         matches!(domain.label.as_str(), "khaki" | "light-gray")
             && text.len() == 8
@@ -100,7 +99,7 @@ pub(crate) fn custom_color(domain: &Domain) -> Result<Option<String>> {
             && text[2..].bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid managed custom label"
     );
-    Ok(Some(text.to_owned()))
+    Ok(Some(text))
 }
 
 pub(crate) fn kernelopts(domain: &Domain) -> Result<String> {

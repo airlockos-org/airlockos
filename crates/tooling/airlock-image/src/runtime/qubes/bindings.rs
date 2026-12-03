@@ -1,6 +1,6 @@
 //! Call Qubes' offline object API directly while retaining its Python-owned references.
 
-use super::{Created, Defaults, Label, VmPlan};
+use super::{Created, Defaults, Label, VmObservation, VmPlan};
 use airlock_qubes::{snapshot, values};
 use anyhow::{Context, Result};
 use pyo3::{prelude::*, types::PyDict};
@@ -268,7 +268,7 @@ impl<'py> Session<'py> {
     }
 
     /// Reopen the saved database offline and observe its real labels, identities and storage.
-    pub(super) fn inspect(&mut self, plans: &[VmPlan]) -> Result<Value> {
+    pub(super) fn inspect(&mut self, plans: &[VmPlan]) -> Result<BTreeMap<String, VmObservation>> {
         anyhow::ensure!(
             self.app.is_none(),
             "close the original Qubes objects before reload"
@@ -282,7 +282,7 @@ impl<'py> Session<'py> {
                 .context("reload offline Qubes database")?,
         );
 
-        let mut observations = serde_json::Map::new();
+        let mut observations = BTreeMap::new();
         for plan in plans {
             let vm = self.vm(&plan.name)?;
             let label = vm.getattr("label")?;
@@ -299,16 +299,16 @@ impl<'py> Session<'py> {
 
             observations.insert(
                 plan.name.clone(),
-                json!({
-                    "label": label.getattr("name")?.extract::<String>()?,
-                    "color": label.getattr("color")?.extract::<String>()?,
-                    "root_source": root_source,
-                    "snapshot": snapshot::read(self.app()?, &vm)?,
-                }),
+                VmObservation {
+                    label: label.getattr("name")?.extract()?,
+                    color: label.getattr("color")?.extract()?,
+                    root_source,
+                    snapshot: snapshot::read(self.app()?, &vm)?,
+                },
             );
         }
 
-        Ok(Value::Object(observations))
+        Ok(observations)
     }
 
     /// Release database handles, including on initialization and assembly errors.

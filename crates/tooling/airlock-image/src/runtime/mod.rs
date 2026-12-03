@@ -112,36 +112,32 @@ pub(crate) fn main() -> Result<()> {
     for vm in &plans {
         let observed = &snapshots[&vm.name];
         ensure!(
-            observed["label"] == vm.label,
+            observed.label == vm.label,
             "label did not survive reload: {}",
             vm.name
         );
         if let Some(color) = &vm.color {
             ensure!(
-                observed["color"]
-                    .as_str()
-                    .is_some_and(|c| c.to_lowercase().replace('#', "0x") == color.to_lowercase()),
+                observed.color.to_lowercase().replace('#', "0x") == color.to_lowercase(),
                 "custom label colour did not survive reload: {}",
                 vm.name
             );
         }
         if vm.class == "HermitVM" {
             ensure!(
-                observed["snapshot"]["volumes"]
-                    .as_array()
-                    .is_some_and(|volumes| volumes.is_empty()),
+                observed.diskless()?,
                 "Hermit acquired Linux storage"
             );
             continue;
         }
         ensure!(
-            observed["root_source"] == vm.features["airlock-root-source"],
+            observed.root_source.as_ref() == Some(&vm.features["airlock-root-source"]),
             "root identity did not survive reload: {}",
             vm.name
         );
         storage::<serde::de::IgnoredAny>(
             &["domain", "verify-snapshot", &vm.name, "--request", "-"],
-            &json!({"snapshot":observed["snapshot"],"volumes":vm.volumes,"source":vm.source}),
+            &json!({"snapshot":observed.snapshot,"volumes":vm.volumes,"source":vm.source}),
         )?;
 
         let selection = args

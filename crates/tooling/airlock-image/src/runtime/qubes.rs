@@ -48,17 +48,48 @@ struct Created {
     volumes: BTreeMap<String, Value>,
 }
 
+/// Label and optional managed color selected by an image VM.
+#[derive(Clone)]
+pub(crate) struct LabelDeclaration {
+    /// Qubes label name used by the image.
+    pub(crate) label: String,
+    /// Override color for a managed custom label.
+    pub(crate) color: Option<String>,
+}
+
+/// Label, root identity and storage state observed after reopening a saved VM.
+pub(super) struct VmObservation {
+    // Label name reloaded by Qubes.
+    pub(super) label: String,
+    // Color spelling reloaded by Qubes.
+    pub(super) color: String,
+    // Root image identity, absent for diskless VMs.
+    pub(super) root_source: Option<String>,
+    // Exact upstream observation passed to the storage verifier.
+    pub(super) snapshot: Value,
+}
+
+impl VmObservation {
+    pub(super) fn diskless(&self) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct VolumeObservation {
+            // Backed volumes reported by upstream, including all storage metadata.
+            volumes: Vec<serde::de::IgnoredAny>,
+        }
+
+        Ok(VolumeObservation::deserialize(&self.snapshot)?.volumes.is_empty())
+    }
+}
+
 /// Plan custom label additions without changing existing indices or colors.
-pub(crate) fn labels(domains: &[Value], existing: &[Label], maximum: u32) -> Result<Vec<Label>> {
+pub(crate) fn labels(domains: &[LabelDeclaration], existing: &[Label], maximum: u32) -> Result<Vec<Label>> {
     let mut known = existing.to_vec();
     let mut additions = Vec::new();
     for domain in domains {
-        let Some(color) = domain["color"].as_str() else {
+        let Some(color) = domain.color.as_deref() else {
             continue;
         };
-        let name = domain["label"]
-            .as_str()
-            .context("missing custom label name")?;
+        let name = domain.label.as_str();
         if let Some(label) = known.iter().find(|label| label.name == name) {
             ensure!(
                 label.color.to_lowercase().replace('#', "0x") == color.to_lowercase(),
@@ -109,7 +140,7 @@ pub(super) fn assemble(
     root: &Path,
     plans: &[VmPlan],
     prefs: &BTreeMap<String, Value>,
-) -> Result<Value> {
+) -> Result<BTreeMap<String, VmObservation>> {
     // Qubes configuration and extension discovery are process-global Python state.
     // Serialize sessions before attaching so another caller cannot wait with the GIL held.
     static SESSION: Mutex<()> = Mutex::new(());
@@ -130,12 +161,12 @@ fn assemble_objects(
     plans: &[VmPlan],
     prefs: &BTreeMap<String, Value>,
     session: &mut Session<'_>,
-) -> Result<Value> {
+) -> Result<BTreeMap<String, VmObservation>> {
     let defaults = session.defaults()?;
 
     let declarations = plans
         .iter()
-        .map(|vm| json!({"label":vm.label,"color":vm.color}))
+        .map(|vm| LabelDeclaration { label: vm.label.clone(), color: vm.color.clone() })
         .collect::<Vec<_>>();
     for label in labels(&declarations, &defaults.labels, defaults.maximum)? {
         session.add_label(&label)?;
