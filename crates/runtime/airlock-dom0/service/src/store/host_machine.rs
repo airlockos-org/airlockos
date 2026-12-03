@@ -56,7 +56,7 @@ fn evidence(
 ) -> Result<(boot::Release, Generations)> {
     let release = state::Release::load(&release_path(machine, logical_machine, selection)?)?;
     let staged: Generations = state::read(&release.path.join("staged.json"))?;
-    let status: Value = state::read(
+    let status: wire::JournalEvidence = state::read(
         &machine
             .join("transactions")
             .join(selection.transaction.as_str())
@@ -72,7 +72,7 @@ fn evidence(
             fingerprint: fingerprint.to_string(),
             declared: wire::guests(&release.manifest.staged_generations)?,
             staged: wire::guests(&staged)?,
-            status: wire::status(&status, fingerprint)?,
+            status: status.checked(fingerprint)?,
         },
         staged,
     ))

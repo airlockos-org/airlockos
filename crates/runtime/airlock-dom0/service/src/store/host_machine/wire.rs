@@ -112,23 +112,42 @@ pub(super) fn guests(map: &Generations) -> Result<boot::Guests> {
     })
 }
 
-/// Check the shared deployment journal and retain its full JSON for restoration.
-pub(super) fn status(document: &Value, fingerprint: &ReleaseFingerprint) -> Result<boot::Status> {
-    let record = Record::deserialize(document)?;
-    ensure!(
-        &record.metadata.origin.release_fingerprint == fingerprint,
-        "boot journal fingerprint differs from the selected release"
-    );
-    Ok(boot::Status {
-        attempt: record.id.as_str().into(),
-        release: record.release.to_string(),
-        previous: record.previous.to_string(),
-        phase: match record.phase {
-            Phase::HostBootSelection => boot::Phase::Selecting,
-            Phase::Complete => boot::Phase::Complete,
-            Phase::RebootRequired => boot::Phase::RebootRequired,
-            _ => boot::Phase::Incomplete,
-        },
-        document: serde_json::to_string(document)?,
-    })
+/// Read the shared journal projection while keeping the complete restoration document.
+pub(super) struct JournalEvidence {
+    // Known deployment identity and phase checked for boot selection.
+    record: Record,
+    // Complete journal JSON in the spelling used by boot restoration.
+    document: String,
+}
+
+impl<'de> Deserialize<'de> for JournalEvidence {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        let document = Value::deserialize(decoder)?;
+        let record = Record::deserialize(&document).map_err(serde::de::Error::custom)?;
+        let document = serde_json::to_string(&document).map_err(serde::de::Error::custom)?;
+        Ok(Self { record, document })
+    }
+}
+
+impl JournalEvidence {
+    /// Check the journal fingerprint before exposing its restoration evidence.
+    pub(super) fn checked(self, fingerprint: &ReleaseFingerprint) -> Result<boot::Status> {
+        let Self { record, document } = self;
+        ensure!(
+            &record.metadata.origin.release_fingerprint == fingerprint,
+            "boot journal fingerprint differs from the selected release"
+        );
+        Ok(boot::Status {
+            attempt: record.id.as_str().into(),
+            release: record.release.to_string(),
+            previous: record.previous.to_string(),
+            phase: match record.phase {
+                Phase::HostBootSelection => boot::Phase::Selecting,
+                Phase::Complete => boot::Phase::Complete,
+                Phase::RebootRequired => boot::Phase::RebootRequired,
+                _ => boot::Phase::Incomplete,
+            },
+            document,
+        })
+    }
 }
