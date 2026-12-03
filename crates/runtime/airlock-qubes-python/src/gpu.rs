@@ -9,6 +9,13 @@ use pyo3::{
     types::{PyDict, PyTuple},
 };
 
+/// Rust-owned preparation kept on the Qubes VM until its startup hook consumes it.
+#[pyclass(frozen, module = "airlock_qubes")]
+struct PreparedFirmwareHandle {
+    /// The same preparation used for rendering and the final native configuration check.
+    report: std::sync::Arc<firmware::PreparedFirmware>,
+}
+
 /// Execute a native GPU operation with Qubes-compatible errors and no subprocess protocol.
 fn call<T: Send>(py: Python<'_>, run: impl FnOnce() -> anyhow::Result<T> + Send) -> PyResult<T> {
     py.detach(run)
@@ -44,17 +51,19 @@ fn invoke(
         let xml: String = argument(args, 1)?.extract()?;
         let vm = argument(args, 2)?;
         let xml = if let Some(settings) = settings(&vm)? {
-            let observed = values::plain(&values::optional(&vm, "_airlock_amd_vbios")?)
-                .map_err(|error| crate::exception(py, "QubesException", error))?;
-            let report: Option<firmware::PreparedFirmware> =
-                call(py, || Ok(serde_json::from_value(observed)?))?;
-            let report = report.ok_or_else(|| {
-                crate::exception(
+            let prepared = values::optional(&vm, "_airlock_amd_vbios")?;
+            if prepared.is_none() {
+                return Err(crate::exception(
                     py,
                     "QubesException",
                     "AMD VFCT is not prepared; start the VM through Qubes",
-                )
-            })?;
+                ));
+            }
+            let report = prepared
+                .extract::<PyRef<'_, PreparedFirmwareHandle>>()
+                .map_err(|error| crate::exception(py, "QubesException", error))?
+                .report
+                .clone();
             let vm = snapshot(&vm)?;
             call(py, || {
                 firmware::render_firmware(&vm, settings.slot(), &report, &xml)
@@ -108,8 +117,14 @@ fn invoke(
                 let report = call(py, || {
                     firmware::prepare_firmware(&observed, settings.slot())
                 })?;
-                let serialized = call(py, || Ok(serde_json::to_value(&report)?))?;
-                vm.setattr("_airlock_amd_vbios", values::python(py, &serialized)?)?;
+                let report = std::sync::Arc::new(report);
+                let handle = Py::new(
+                    py,
+                    PreparedFirmwareHandle {
+                        report: report.clone(),
+                    },
+                )?;
+                vm.setattr("_airlock_amd_vbios", handle)?;
                 let xml = vm.call_method0("create_config_file")?;
                 let native = vm
                     .getattr("app")?
