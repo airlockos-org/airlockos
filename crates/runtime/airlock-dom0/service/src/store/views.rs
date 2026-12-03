@@ -235,12 +235,12 @@ pub(super) fn verify(root: &Path, store: &Value) -> Result<()> {
     for item in extents(&map)? {
         let meta: Value = read(&segments::object_metadata(root, &item.object)?)?;
         ensure!(
-            std::iter::once(&meta)
-                .chain(meta["locations"].as_array().into_iter().flatten())
-                .any(|location| location["segment_id"] == item.segment_id
-                    && location["segment_offset"] == item.segment_offset
-                    && location["size"] == item.length
-                    && location["sha256"] == item.object_sha256),
+            segments::History::decode(&meta)?
+                .extents()
+                .any(|location| location.segment_id == item.segment_id
+                    && location.segment_offset == item.segment_offset
+                    && location.size == item.length
+                    && location.sha256 == item.object_sha256),
             "view extent differs from admitted object"
         );
     }

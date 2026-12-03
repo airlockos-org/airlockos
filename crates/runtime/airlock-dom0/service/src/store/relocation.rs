@@ -146,22 +146,7 @@ fn publish_checked(publication: Publication, mut value: Value) -> Result<()> {
     let replacement = extent(request.target())?;
     let old = extent(&source.location)?;
     let transaction = request.transaction();
-    let mut history = value["locations"]
-        .as_array()
-        .cloned()
-        .unwrap_or_else(|| vec![serde_json::to_value(old).expect("serializable extent")]);
-    for location in &mut history {
-        if location["status"] == "current" || location.get("status").is_none() {
-            location["status"] = json!("retired");
-            location["retired_at"] = json!(now());
-            location["retired_by_transaction"] = json!(transaction);
-        }
-    }
-    let mut new = serde_json::to_value(&replacement)?;
-    new["status"] = json!("current");
-    new["created_at"] = json!(now());
-    new["transaction"] = json!(transaction);
-    history.push(new);
+    let history = segments::History::decode(&value)?.replace(&old, &replacement, transaction);
     for (key, field) in serde_json::to_value(&replacement)?
         .as_object()
         .context("invalid replacement extent")?

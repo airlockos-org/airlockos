@@ -17,6 +17,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod location;
+
+pub(super) use location::History;
+
 /// Claimed physical identity of one immutable fragment inside a pool segment.
 /// Use `check_extent` before relying on the current backing bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,20 +283,8 @@ pub(super) fn append(
 }
 
 pub(super) fn extent(root: &Path, meta: &Value, verify: bool) -> Result<Extent> {
-    let location = meta["locations"]
-        .as_array()
-        .and_then(|items| items.iter().find(|item| item["status"] == "current"))
-        .unwrap_or(meta);
-    let id = text(location, "segment_id")?;
-    // Persisted image records may name a logical installation path. Resolve that
-    // path against this physical pool, as before; native extents carry their real path.
-    let claimed = Extent {
-        segment_blob: blob(root, &id)?,
-        segment_id: id,
-        segment_offset: number(location, "segment_offset")?,
-        size: number(location, "size")?,
-        sha256: text(location, "sha256")?,
-    };
+    let history = History::decode(meta)?;
+    let claimed = history.current().resolve(root)?;
     let checked = check_extent(root, &claimed, verify)?;
     let location = checked.location();
     Ok(Extent {
@@ -558,10 +550,7 @@ fn publish_fragment(
         }
     }
     failpoint("object-after-append")?;
-    let mut location_json = serde_json::to_value(location)?;
-    location_json["status"] = json!("current");
-    location_json["created_at"] = json!(now());
-    location_json["transaction"] = json!(transaction);
+    let location_json = location::Entry::new(location, transaction);
     let mut value = serde_json::to_value(location)?;
     let index_bytes = serde_json::to_vec(index)?;
     for (key, field) in json!({

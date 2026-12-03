@@ -58,19 +58,6 @@ pub(super) fn object(root: &Path, name: &str) -> Result<(Value, segments::Extent
             "object location identity mismatch"
         );
     }
-    if let Some(locations) = value.get("locations") {
-        let locations = locations
-            .as_array()
-            .context("invalid object location history")?;
-        ensure!(
-            locations
-                .iter()
-                .filter(|location| location["status"] == "current")
-                .count()
-                == 1,
-            "ambiguous current object location"
-        );
-    }
     let extent = segments::extent(root, &value, true)?;
     Ok((value, extent))
 }
