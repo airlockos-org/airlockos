@@ -42,6 +42,7 @@ pub struct Header {
 
 /// Query for an already retained generation with exactly these source coordinates.
 #[derive(Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct Probe<'a> {
     /// Closed probe protocol version.
     pub schema: Schema,

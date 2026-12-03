@@ -746,12 +746,8 @@ fn common_ordering_rejects_display_cycles_and_bad_devices() {
     let Fixture { machine, .. } = fixture();
     let mut graph = machine.finish().unwrap().relationships();
     let gui_name = "sys-gui".parse().unwrap();
-    graph
-        .domains
-        .get_mut(&gui_name)
-        .unwrap()
-        .prefs
-        .insert("guivm".into(), "usr-home".into());
+    graph.domains.get_mut(&gui_name).unwrap().prefs.guivm =
+        ReferenceSetting::Named("usr-home".parse().unwrap()).into();
     assert!(
         graph
             .ordered()
@@ -759,12 +755,7 @@ fn common_ordering_rejects_display_cycles_and_bad_devices() {
             .to_string()
             .contains("dependency cycle")
     );
-    graph
-        .domains
-        .get_mut(&gui_name)
-        .unwrap()
-        .prefs
-        .insert("guivm".into(), serde_json::Value::Null);
+    graph.domains.get_mut(&gui_name).unwrap().prefs.guivm = ReferenceSetting::Disabled.into();
     graph.domains.get_mut(&gui_name).unwrap().devices = serde_json::json!({"usb": 4});
     assert!(
         graph
