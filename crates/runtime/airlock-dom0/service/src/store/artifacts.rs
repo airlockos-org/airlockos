@@ -17,7 +17,14 @@ use airlock_nix_core::artifact::{
     read_message, write_message,
 };
 use airlock_nix_core::runtime::progress;
-use airlock_nix_core::{admission::ExpectedAdmission, identity::TreeHash};
+use airlock_nix_core::{
+    admission::{
+        AdmissionReceipt, AdmissionTransport, CheckStatus, ExpectedAdmission,
+        GenerationReceiptSchema,
+    },
+    identity::{GenerationId, GitRevision, TreeHash},
+    store_path::StorePath,
+};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -429,7 +436,7 @@ fn reuse(
     probe: &OfferedSource<'_>,
     domain: &str,
     approved_by: &str,
-) -> Result<Option<Value>> {
+) -> Result<Option<(AdmissionReceipt, Vec<StorePath>)>> {
     let namespace = super::runtime_namespace(domain);
     let mut paths = records::manifests(root)?;
     paths.sort_by_key(|p| {
@@ -457,46 +464,69 @@ fn reuse(
             continue;
         }
         views::attachment_map(root, &manifest["store"])?;
-        let paths: Vec<String> = serde_json::from_value(manifest["store"]["paths"].clone())?;
+        let paths: Vec<StorePath> = serde_json::from_value(manifest["store"]["paths"].clone())?;
         for path in &paths {
             ensure!(
-                segments::reusable(root, path)?.is_some(),
+                segments::reusable(root, path.as_str())?.is_some(),
                 "retained guest object missing"
             );
         }
         let image = records::root_image(root, &manifest)?;
-        let mut result = json!({
-            "schema": "airlock.closure-store.admission.v1",
-            "status": "passed",
-            "transport": "qrexec",
-            "domain": domain,
-            "generation": manifest["generation"],
-            "previous_generation": manifest["previous_generation"],
-            "current_generation": records::current(root,&namespace)?,
-            "activated": false,
-            "retained": true,
-            "manifest": path,
-            "system": manifest["system"],
-            "root_source": probe.root_source,
-            "kernel_name": probe.kernel_name,
-            "closure_hash": manifest["store"]["closure_hash"],
-            "objects_total": paths.len(),
-            "objects_reused": paths.len(),
-            "objects_admitted": 0,
-            "objects_transferred": 0,
-            "payload_bytes_transferred": 0,
-            "root_artifact": manifest["root"]["artifact"],
-            "root_reused": image.is_some(),
-            "root_payload_bytes_transferred": 0,
-            "root_logical_bytes": manifest["root"]["artifact"]["logical_bytes"],
-            "source_revision": manifest["provenance"]["source_revision"],
-            "lock_hash": manifest["provenance"]["lock_hash"],
-            "generation_reused": true,
-        });
+        let generation: GenerationId = number(&manifest, "generation")?.try_into()?;
+        ensure!(
+            path == records::manifest_path(root, &namespace, generation.get())?,
+            "retained manifest names a different generation"
+        );
+        let root_artifact: Option<root::Descriptor> =
+            serde_json::from_value(manifest["root"]["artifact"].clone())?;
+        let mut diagnostics = BTreeMap::from([
+            (
+                "previous_generation".into(),
+                manifest["previous_generation"].clone(),
+            ),
+            ("objects_total".into(), json!(paths.len())),
+            ("objects_reused".into(), json!(paths.len())),
+            ("objects_admitted".into(), json!(0)),
+            ("objects_transferred".into(), json!(0)),
+            ("payload_bytes_transferred".into(), json!(0)),
+            ("root_reused".into(), json!(image.is_some())),
+            ("root_payload_bytes_transferred".into(), json!(0)),
+            (
+                "root_logical_bytes".into(),
+                json!(root_artifact.as_ref().map(root::Descriptor::logical_bytes)),
+            ),
+        ]);
         if let Some(image) = image {
-            result["root_allocated_bytes"] = json!(fs::metadata(image)?.blocks() * 512);
+            diagnostics.insert(
+                "root_allocated_bytes".into(),
+                json!(fs::metadata(image)?.blocks() * 512),
+            );
         }
-        return Ok(Some(result));
+        return Ok(Some((
+            AdmissionReceipt {
+                schema: GenerationReceiptSchema::Admission,
+                status: CheckStatus::Passed,
+                transport: AdmissionTransport::Qrexec,
+                domain: probe.domain.clone(),
+                generation,
+                current_generation: records::current(root, &namespace)?
+                    .map(GenerationId::try_from)
+                    .transpose()?,
+                activated: false,
+                retained: true,
+                manifest: path,
+                system: probe.system.clone(),
+                root_source: probe.root_source.as_ref().into(),
+                root_artifact,
+                kernel_name: probe.kernel_name.to_string(),
+                closure_hash: text(&manifest["store"], "closure_hash")?.try_into()?,
+                source_revision: probe.source_revision.as_ref().parse()?,
+                lock_hash: probe.lock_hash.clone(),
+                generation_reused: Some(true),
+                diagnostics,
+            },
+            paths,
+        )));
     }
     Ok(None)
 }
@@ -509,7 +539,7 @@ fn admit(
     approved_by: &str,
     reused: &BTreeMap<String, TreeHash>,
     root_reused: bool,
-) -> Result<Value> {
+) -> Result<(AdmissionReceipt, Option<f64>)> {
     let validation_start = std::time::Instant::now();
     let objects = progress::phase("validating_manifest", || {
         validate_payload(manifest, fragments, domain, reused, root_reused)
@@ -517,6 +547,8 @@ fn admit(
     let validation_seconds = validation_start.elapsed().as_secs_f64();
     let header = &manifest.identity;
     let source = &header.source;
+    // The receipt requires the Git revision before any root or object is installed.
+    let revision: GitRevision = source.source_revision.as_ref().parse()?;
     let descriptor = &header.root_artifact;
     let root_image = if let Some(descriptor) = descriptor {
         Some(if root_reused {
@@ -534,9 +566,8 @@ fn admit(
     } else {
         None
     };
-    if let Some(mut receipt) = reuse(root, source, domain, approved_by)? {
-        let old: Value = read(Path::new(&text(&receipt, "manifest")?))?;
-        let paths: Vec<_> = objects.keys().cloned().collect();
+    if let Some((mut receipt, old_paths)) = reuse(root, source, domain, approved_by)? {
+        let paths = objects.keys().map(String::as_str);
         let matching_objects = objects.iter().all(|(path, object)| {
             segments::reusable(root, path).is_ok_and(|saved| {
                 saved.is_some_and(|saved| {
@@ -545,42 +576,43 @@ fn admit(
             })
         });
         let matching_registration = header.build_registration.as_deref().is_none_or(|incoming| {
-            Path::new(receipt["manifest"].as_str().unwrap_or(""))
-                .parent()
-                .is_some_and(|directory| {
-                    fs::read_to_string(directory.join("registration"))
-                        .is_ok_and(|saved| saved == incoming)
-                })
+            receipt.manifest.parent().is_some_and(|directory| {
+                fs::read_to_string(directory.join("registration"))
+                    .is_ok_and(|saved| saved == incoming)
+            })
         });
         if matching_registration
-            && receipt["source_revision"] == source.source_revision.as_ref()
-            && receipt["lock_hash"] == source.lock_hash.as_str()
-            && serde_json::from_value::<Option<root::Descriptor>>(receipt["root_artifact"].clone())?
-                == *descriptor
-            && old["store"]["paths"] == json!(paths)
+            && receipt.root_artifact == *descriptor
+            && old_paths.iter().map(StorePath::as_str).eq(paths)
             && matching_objects
         {
-            receipt["objects_transferred"] = json!(
-                fragments
-                    .keys()
-                    .filter(|name| name.as_str() != "root.sparse")
-                    .count()
-            );
-            receipt["payload_bytes_transferred"] = json!(
-                fragments
-                    .iter()
-                    .filter(|(name, _)| name.as_str() != "root.sparse")
-                    .map(|(_, fragment)| fragment.size)
-                    .sum::<u64>()
-            );
-            receipt["root_reused"] = json!(root_reused);
-            receipt["root_payload_bytes_transferred"] = json!(
-                fragments
-                    .get("root.sparse")
-                    .map_or(0, |fragment| fragment.size)
-            );
-            receipt["timings"] = json!({});
-            return Ok(receipt);
+            let package_fragments = fragments
+                .iter()
+                .filter(|(name, _)| name.as_str() != "root.sparse");
+            receipt.diagnostics.extend([
+                (
+                    "objects_transferred".into(),
+                    json!(package_fragments.clone().count()),
+                ),
+                (
+                    "payload_bytes_transferred".into(),
+                    json!(
+                        package_fragments
+                            .map(|(_, fragment)| fragment.size)
+                            .sum::<u64>()
+                    ),
+                ),
+                ("root_reused".into(), json!(root_reused)),
+                (
+                    "root_payload_bytes_transferred".into(),
+                    json!(
+                        fragments
+                            .get("root.sparse")
+                            .map_or(0, |fragment| fragment.size)
+                    ),
+                ),
+            ]);
+            return Ok((receipt, None));
         }
     }
     let namespace = super::runtime_namespace(domain);
@@ -599,7 +631,7 @@ fn admit(
     mkdir(directory)?;
     let mut journal = PoolTransaction::generation_intent(&tx, &namespace, generation, true)?;
     write(&tx_path, &journal, 0o644)?;
-    let publish = (|| -> Result<Value> {
+    let publish = (|| -> Result<(AdmissionReceipt, Option<f64>)> {
         let target = pool_cli::target(None)?;
         // All objects and the final manifest have passed validation. Move each
         // staged segment into the pool once; no package bytes are copied or rehashed.
@@ -713,42 +745,65 @@ fn admit(
         write(&tx_path, &journal, 0o644)?;
         generation_manifest.status = ManifestStatus::Committed;
         write(&path, &generation_manifest, 0o644)?;
-        let package_fragments: Vec<_> = fragments
+        let package_fragments = fragments
             .iter()
-            .filter(|(name, _)| name.as_str() != "root.sparse")
-            .collect();
-        let mut result = json!({
-            "schema": "airlock.closure-store.admission.v1",
-            "status": "passed",
-            "transport": "qrexec",
-            "domain": domain,
-            "generation": generation,
-            "previous_generation": previous,
-            "current_generation": previous,
-            "activated": false,
-            "retained": true,
-            "manifest": path,
-            "system": system,
-            "root_source": source.root_source,
-            "kernel_name": source.kernel_name,
-            "closure_hash": closure,
-            "objects_total": paths.len(),
-            "objects_admitted": admitted,
-            "objects_reused": reused_count,
-            "objects_transferred": package_fragments.len(),
-            "payload_bytes_transferred": package_fragments.iter().map(|(_,f)|f.size).sum::<u64>(),
-            "root_artifact": descriptor,
-            "root_reused": root_reused,
-            "root_payload_bytes_transferred": fragments.get("root.sparse").map_or(0,|f|f.size),
-            "root_logical_bytes": descriptor.as_ref().map(root::Descriptor::logical_bytes),
-            "timings": {"manifest_validation_seconds":validation_seconds},
-            "source_revision": source.source_revision,
-            "lock_hash": source.lock_hash,
-        });
+            .filter(|(name, _)| name.as_str() != "root.sparse");
+        let mut diagnostics = BTreeMap::from([
+            ("previous_generation".into(), json!(previous)),
+            ("objects_total".into(), json!(paths.len())),
+            ("objects_admitted".into(), json!(admitted)),
+            ("objects_reused".into(), json!(reused_count)),
+            (
+                "objects_transferred".into(),
+                json!(package_fragments.clone().count()),
+            ),
+            (
+                "payload_bytes_transferred".into(),
+                json!(package_fragments.map(|(_, f)| f.size).sum::<u64>()),
+            ),
+            ("root_reused".into(), json!(root_reused)),
+            (
+                "root_payload_bytes_transferred".into(),
+                json!(
+                    fragments
+                        .get("root.sparse")
+                        .map_or(0, |fragment| fragment.size)
+                ),
+            ),
+            (
+                "root_logical_bytes".into(),
+                json!(descriptor.as_ref().map(root::Descriptor::logical_bytes)),
+            ),
+        ]);
         if let Some(image) = &root_image {
-            result["root_allocated_bytes"] = json!(fs::metadata(image)?.blocks() * 512);
+            diagnostics.insert(
+                "root_allocated_bytes".into(),
+                json!(fs::metadata(image)?.blocks() * 512),
+            );
         }
-        Ok(result)
+        Ok((
+            AdmissionReceipt {
+                schema: GenerationReceiptSchema::Admission,
+                status: CheckStatus::Passed,
+                transport: AdmissionTransport::Qrexec,
+                domain: source.domain.clone(),
+                generation: generation.try_into()?,
+                current_generation: previous.map(GenerationId::try_from).transpose()?,
+                activated: false,
+                retained: true,
+                manifest: path.clone(),
+                system: source.system.clone(),
+                root_source: source.root_source.as_ref().into(),
+                root_artifact: descriptor.clone(),
+                kernel_name: source.kernel_name.to_string(),
+                closure_hash: closure.try_into()?,
+                source_revision: revision,
+                lock_hash: source.lock_hash.clone(),
+                generation_reused: None,
+                diagnostics,
+            },
+            Some(validation_seconds),
+        ))
     })();
     if publish.is_err() {
         // Committed transactions remain recoverable if only the final manifest write failed.
@@ -785,7 +840,7 @@ pub(super) fn receive(
     approved_by: &str,
     incremental: bool,
     expectation: Expectation<'_>,
-) -> Result<Value> {
+) -> Result<AdmissionReceipt> {
     let (identity, build) = match expectation {
         Expectation::Guest(identity) => (identity, None),
         Expectation::Build(request) => (None, Some(request)),
@@ -819,14 +874,10 @@ pub(super) fn receive(
         );
         let probe = Probe::deserialize(wire)?;
         check_probe(&probe.source, identity, domain)?;
-        if let Some(receipt) = reuse(pool, &probe.source, domain, approved_by)? {
+        if let Some((receipt, _)) = reuse(pool, &probe.source, domain, approved_by)? {
             if let Some(identity) = identity {
                 ensure!(
-                    serde_json::from_value::<Option<root::Descriptor>>(
-                        receipt["root_artifact"].clone()
-                    )?
-                    .as_ref()
-                        == Some(&identity.root_artifact),
+                    receipt.root_artifact.as_ref() == Some(&identity.root_artifact),
                     "reused root differs from candidate"
                 );
             }
@@ -944,7 +995,7 @@ pub(super) fn receive(
         "build registration requires protected build admission"
     );
     let admission_start = std::time::Instant::now();
-    let mut receipt = progress::phase("admitting_artifacts", || {
+    let (mut receipt, validation_seconds) = progress::phase("admitting_artifacts", || {
         admit(
             pool,
             &manifest,
@@ -955,8 +1006,14 @@ pub(super) fn receive(
             root_reused,
         )
     })?;
-    receipt["timings"]["receive_seconds"] = json!(receive_seconds);
-    receipt["timings"]["admission_seconds"] = json!(admission_start.elapsed().as_secs_f64());
+    let mut timings = BTreeMap::from([
+        ("receive_seconds", receive_seconds),
+        ("admission_seconds", admission_start.elapsed().as_secs_f64()),
+    ]);
+    if let Some(seconds) = validation_seconds {
+        timings.insert("manifest_validation_seconds", seconds);
+    }
+    receipt.diagnostics.insert("timings".into(), json!(timings));
     Ok(receipt)
 }
 

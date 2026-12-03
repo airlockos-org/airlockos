@@ -59,7 +59,7 @@ pub(super) fn run(command: Request) -> Result<()> {
                     .transpose()?,
             ),
         };
-        let value = artifacts::receive(
+        let receipt = artifacts::receive(
             &mut std::io::stdin().lock(),
             &mut std::io::stdout().lock(),
             &receiver.pool_root,
@@ -68,7 +68,6 @@ pub(super) fn run(command: Request) -> Result<()> {
             incremental,
             artifacts::Expectation::Guest(identity.as_ref()),
         )?;
-        let receipt: super::AdmissionReceipt = serde_json::from_value(value)?;
         if let Some(root) = &receipt.root_artifact {
             root.validate()?;
         }

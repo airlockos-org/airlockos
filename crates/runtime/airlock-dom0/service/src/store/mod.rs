@@ -127,7 +127,7 @@ pub(crate) fn receive_build_cache(
         gate.executing(attempt, binding),
         "build admission lacks durable authorization"
     );
-    let receipt = artifacts::receive(
+    let admission = artifacts::receive(
         &mut crate::rpc::publication_input()?,
         &mut std::io::stdout().lock(),
         root,
@@ -136,8 +136,7 @@ pub(crate) fn receive_build_cache(
         true,
         artifacts::Expectation::Build(request),
     )?;
-    saved("admission", &receipt)?;
-    let admission: AdmissionReceipt = serde_json::from_value(receipt)?;
+    saved("admission", &serde_json::to_value(&admission)?)?;
     let manifest = &admission.manifest;
     fs::pool_path(root, manifest)?;
     let registration = std::fs::read_to_string(
