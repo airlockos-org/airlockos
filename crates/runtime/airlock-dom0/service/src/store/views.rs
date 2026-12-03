@@ -37,12 +37,34 @@ pub(super) struct MapExtent {
     pub(super) object_sha256: String,
 }
 
+#[derive(Deserialize)]
+struct MapRows {
+    /// Addressed physical extents, in logical tar order.
+    extents: Vec<MapExtent>,
+    /// Deprecated backing form that cannot be used as a segmented view.
+    #[serde(
+        rename = "central_blob",
+        default,
+        deserialize_with = "reject_central_blob"
+    )]
+    _legacy_blob: (),
+}
+
+fn reject_central_blob<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom("unsupported single-blob map"))
+}
+
+#[derive(Deserialize)]
+struct MapGeometry {
+    /// Size the complete ordered extents must cover.
+    logical_size: u64,
+    /// Extent layout shared with reference and relocation readers.
+    #[serde(flatten)]
+    rows: MapRows,
+}
+
 pub(super) fn extents(map: &Value) -> Result<Vec<MapExtent>> {
-    ensure!(
-        map.get("central_blob").is_none(),
-        "unsupported single-blob map"
-    );
-    Ok(serde_json::from_value(map["extents"].clone())?)
+    Ok(MapRows::deserialize(map)?.extents)
 }
 
 /// Project the retained map to the same logical layout used by the build cache.
@@ -197,7 +219,8 @@ fn checked_map(root: &Path, view: &ViewBinding) -> Result<(Value, ViewIntegrity)
     );
     let mut backing = BTreeMap::new();
     let mut logical = 0;
-    for item in extents(&map)? {
+    let geometry = MapGeometry::deserialize(&map)?;
+    for item in geometry.rows.extents {
         let (path, size) = match backing.entry(item.segment_id.clone()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -225,7 +248,7 @@ fn checked_map(root: &Path, view: &ViewBinding) -> Result<(Value, ViewIntegrity)
             .context("logical extent overflow")?;
     }
     ensure!(
-        logical == number(&map, "logical_size")?,
+        logical == geometry.logical_size,
         "view logical length mismatch"
     );
     Ok((map, measured))
@@ -335,12 +358,13 @@ pub(super) fn verify(root: &Path, store: &Value) -> Result<()> {
 }
 
 pub(super) fn reconstruct(root: &Path, map: &Value, target: &Path) -> Result<()> {
+    let geometry = MapGeometry::deserialize(map)?;
     let mut output = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .open(target)?;
-    for item in extents(map)? {
+    for item in geometry.rows.extents {
         let path = segments::blob(root, &item.segment_id)?;
         ensure!(path == item.segment_blob, "backing identity mismatch");
         let mut source = File::open(path)?;
@@ -351,7 +375,7 @@ pub(super) fn reconstruct(root: &Path, map: &Value, target: &Path) -> Result<()>
             "truncated view extent"
         );
     }
-    output.set_len(number(map, "logical_size")?)?;
+    output.set_len(geometry.logical_size)?;
     output.sync_all()?;
     Ok(())
 }
@@ -396,14 +420,47 @@ pub(super) fn detach(name: &str, deferred: bool) -> Result<bool> {
     Ok(true)
 }
 
-pub(super) fn attach_map(root: &Path, name: &str, map: &Value) -> Result<Value> {
-    let items = extents(map)?;
+#[derive(Serialize)]
+struct AttachedSegment {
+    /// Physical segment that supplied the loop backing.
+    id: String,
+    /// Checked backing path inside the selected pool.
+    blob: PathBuf,
+    /// Kernel loop device associated with that backing path.
+    #[serde(rename = "loop")]
+    device: String,
+}
+
+/// Mapped view and its actual loop and device-mapper devices.
+pub(super) struct AttachedMap {
+    /// Segment to loop-device associations, used in attachment diagnostics.
+    segments: Vec<AttachedSegment>,
+    /// Device-mapper node supplied to the EROFS mount.
+    pub device: String,
+}
+
+pub(super) fn attach_map(root: &Path, name: &str, map: &Value) -> Result<AttachedMap> {
+    let geometry = MapGeometry::deserialize(map)?;
+    let items = geometry.rows.extents;
     let mut backings = BTreeMap::new();
+    let mut logical = 0;
     for item in &items {
+        ensure!(
+            item.logical_offset == logical
+                && item.length > 0
+                && [item.logical_offset, item.length, item.segment_offset]
+                    .iter()
+                    .all(|n| n % 512 == 0),
+            "invalid device mapper extent"
+        );
+        logical = logical
+            .checked_add(item.length)
+            .context("logical size overflow")?;
         let path = segments::blob(root, &item.segment_id)?;
         ensure!(path == item.segment_blob, "blob map backing escapes pool");
         backings.insert(item.segment_id.clone(), path);
     }
+    ensure!(logical == geometry.logical_size, "blob map size mismatch");
 
     let mut devices = BTreeMap::new();
     let mut results = Vec::new();
@@ -433,36 +490,24 @@ pub(super) fn attach_map(root: &Path, name: &str, map: &Value) -> Result<Value> 
             .to_owned()
         };
         ensure!(device.starts_with("/dev/loop"), "invalid loop device");
-        results.push(json!({"id":id,"blob":path,"loop":device}));
+        results.push(AttachedSegment {
+            id: id.clone(),
+            blob: path,
+            device: device.clone(),
+        });
         devices.insert(id, device);
     }
 
     let mut table = String::new();
-    let mut logical = 0;
     for item in &items {
-        ensure!(
-            item.logical_offset == logical
-                && item.length > 0
-                && [item.logical_offset, item.length, item.segment_offset]
-                    .iter()
-                    .all(|n| n % 512 == 0),
-            "invalid device mapper extent"
-        );
         table.push_str(&format!(
-            "{} {} linear {} {}\n",
-            logical / 512,
-            item.length / 512,
-            devices.get(&item.segment_id).context("missing device")?,
-            item.segment_offset / 512
+            "{logical} {length} linear {device} {offset}\n",
+            logical = item.logical_offset / 512,
+            length = item.length / 512,
+            device = devices.get(&item.segment_id).context("missing device")?,
+            offset = item.segment_offset / 512,
         ));
-        logical = logical
-            .checked_add(item.length)
-            .context("logical size overflow")?;
     }
-    ensure!(
-        logical == number(map, "logical_size")?,
-        "blob map size mismatch"
-    );
 
     let dmsetup = tool("dmsetup", "AIRLOCK_DMSETUP");
     if dm_presence(name)? == Presence::Absent {
@@ -477,13 +522,10 @@ pub(super) fn attach_map(root: &Path, name: &str, map: &Value) -> Result<Value> 
     }
 
     command(&dmsetup, &["mknodes", name], None)?;
-    Ok(json!({
-        "segments": results,
-        "loops": results.iter().map(|v|v["loop"].clone()).collect::<Vec<_>>(),
-        "backing_paths": results.iter().map(|v|v["blob"].clone()).collect::<Vec<_>>(),
-        "dm_name": name,
-        "device": format!("/dev/mapper/{name}"),
-    }))
+    Ok(AttachedMap {
+        segments: results,
+        device: format!("/dev/mapper/{name}"),
+    })
 }
 
 fn runtime_reference(
@@ -548,9 +590,19 @@ pub(super) fn attach(root: &Path, domain: &str, generation: u64, attaching: bool
         )?;
         let view = attach_map(root, &name, &map)?;
         runtime_reference(root, &name, domain, generation, &path, &map, Phase::Active)?;
-        for key in ["segments", "loops", "backing_paths"] {
-            result[key] = view[key].clone();
-        }
+        result["loops"] = json!(
+            view.segments
+                .iter()
+                .map(|segment| &segment.device)
+                .collect::<Vec<_>>()
+        );
+        result["backing_paths"] = json!(
+            view.segments
+                .iter()
+                .map(|segment| &segment.blob)
+                .collect::<Vec<_>>()
+        );
+        result["segments"] = serde_json::to_value(view.segments)?;
         result["blob_map"] = json!(path);
         result["read_only"] = json!(true);
         result["view_backend"] = json!("erofs-objectmap");
@@ -878,8 +930,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<Value> {
 
             let source = dm_view
                 .as_ref()
-                .and_then(|v| v["device"].as_str())
-                .map(str::to_owned)
+                .map(|view| view.device.clone())
                 .unwrap_or_else(|| temporary.path().to_string_lossy().into_owned());
             let mut args = vec!["--quiet".to_owned(), "--tar=i".to_owned()];
             if let Some(key) = &image_key {

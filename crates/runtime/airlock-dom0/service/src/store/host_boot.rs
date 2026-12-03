@@ -174,7 +174,7 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<Value> {
                 "-t",
                 "erofs",
                 "-o",
-                &format!("ro,loop,device={}", text(&device, "device")?),
+                &format!("ro,loop,device={device}", device = device.device),
                 &physical(&record.metadata_image)?.to_string_lossy(),
                 &target.to_string_lossy(),
             ],
