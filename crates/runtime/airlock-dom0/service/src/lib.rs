@@ -362,12 +362,12 @@ fn run(args: Args) -> Result<Value> {
             args,
             gui,
             background,
-        } => c.boot_setup(setup, args, gui, background)?,
-        Action::BootForeground { topology } => c.boot_foreground(&topology)?,
+        } => serde_json::to_value(c.boot_setup(setup, args, gui, background)?)?,
+        Action::BootForeground { topology } => serde_json::to_value(c.boot_foreground(&topology)?)?,
         Action::BootStart {
             topology,
             require_running,
-        } => c.boot_start(&topology, &require_running)?,
+        } => serde_json::to_value(c.boot_start(&topology, &require_running)?)?,
         Action::ReleaseList => c.release_list()?,
         Action::ReleasePrunePlan { release, overrides } => {
             c.release_prune(&release, None, &overrides)?

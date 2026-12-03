@@ -299,6 +299,42 @@ fn system() -> Result<PathBuf> {
     configured_path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system")
 }
 
+/// Boot setup responses retain the original shape for each execution path.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum BootSetupReply {
+    /// Explicit partial helper or prediction, without finalized setup evidence.
+    Helper(Value),
+    /// Complete unscoped setup result verified against the invocation.
+    Complete(Box<crate::setup_config::report::SetupReport>),
+    /// Scoped boot configuration report.
+    Scoped(crate::setup_config::report::BootConfiguration),
+}
+
+/// Foreground guests started under the checked boot scope.
+#[derive(serde::Serialize)]
+pub(crate) struct ForegroundBoot {
+    // Foreground result wire version.
+    schema: &'static str,
+    // Successful completion of the startup checks.
+    status: CheckStatus,
+    // Guests in the completed startup phase.
+    started: Vec<GuestName>,
+}
+
+/// Verified result of starting declared autostart guests.
+#[derive(serde::Serialize)]
+pub(crate) struct BootStart {
+    // Declared autostart guests and required providers.
+    autostart: Vec<GuestName>,
+    // Guests started during this invocation.
+    started: Vec<GuestName>,
+    // Checked running generation for each required guest.
+    observed: BTreeMap<GuestName, Observation>,
+    // Active retirement records retained for diagnostics.
+    trash_active: Vec<String>,
+}
+
 fn public_save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     state::save(path, value)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
@@ -552,13 +588,13 @@ impl Coordinator {
     }
 
     /// Configure the selected boot generation under one machine lock, optionally in GUI/background scopes.
-    pub fn boot_setup(
+    pub(crate) fn boot_setup(
         &self,
         setup: StoreFile,
         args: Vec<OsString>,
         gui: bool,
         background: bool,
-    ) -> Result<Value> {
+    ) -> Result<BootSetupReply> {
         let _guard = MachineLock::acquire(
             &self.state,
             "Machine startup",
@@ -600,9 +636,11 @@ impl Coordinator {
                 })
             {
                 let complete = expected.complete(&result_path)?;
-                return complete.into_boot_report(&expected)?.helper_result();
+                return Ok(BootSetupReply::Complete(
+                    complete.into_boot_report(&expected)?.helper_result()?,
+                ));
             }
-            return state::read(&result_path);
+            return Ok(BootSetupReply::Helper(state::read(&result_path)?));
         }
         ensure!(
             gui != background && args == [OsString::from("--apply")],
@@ -700,14 +738,26 @@ impl Coordinator {
                 selected.inputs.raw(),
             )?;
         }
-        let report = json!({"schema":"airlock.boot-configuration-result.v1","status":"passed","scope":if gui { "gui" } else { "background" },"reused":reused,"domains":names,"elapsed_seconds":started.elapsed().as_secs_f64()});
+        use crate::setup_config::report::{BootConfiguration, BootScope};
+        let report = BootConfiguration {
+            schema: "airlock.boot-configuration-result.v1",
+            status: CheckStatus::Passed,
+            scope: if gui {
+                BootScope::Gui
+            } else {
+                BootScope::Background
+            },
+            reused,
+            domains: names,
+            elapsed_seconds: started.elapsed().as_secs_f64(),
+        };
         public_save(&log.join("boot-configuration.json"), &report)?;
         if background {
             let gui_result = BootReport::read(&runtime.join("gui-setup-result.json"))?;
             let combined = gui_result.combined(&result, &report)?;
             public_save(&system()?.join("current-setup.json"), &combined)?;
         }
-        Ok(report)
+        Ok(BootSetupReply::Scoped(report))
     }
 
     /// Join an existing readiness job without restarting failures or accepting an unstarted unit.
@@ -821,7 +871,7 @@ impl Coordinator {
     }
 
     /// Start GUI-dependent foreground guests only after the selected configuration and GUI are ready.
-    pub fn boot_foreground(&self, topology: &Path) -> Result<Value> {
+    pub(crate) fn boot_foreground(&self, topology: &Path) -> Result<ForegroundBoot> {
         let _guard = MachineLock::acquire(
             &self.state,
             "Machine startup",
@@ -851,8 +901,11 @@ impl Coordinator {
         let phase = ReadyPhase::deferred(&plan, &self.runner, &selected.identity)?;
         let names = phase.guests();
         self.start_foreground_guests(&selected, phase, assistant.as_ref())?;
-        let report =
-            json!({"schema":"airlock.foreground-boot.v1","status":"passed","started":names});
+        let report = ForegroundBoot {
+            schema: "airlock.foreground-boot.v1",
+            status: CheckStatus::Passed,
+            started: names,
+        };
         public_save(&runtime()?.join("gui-foreground-result.json"), &report)?;
         Ok(report)
     }
@@ -887,7 +940,7 @@ impl Coordinator {
     }
 
     /// Start only declared autostart guests and dependencies, then verify their running generations.
-    pub fn boot_start(&self, topology: &Path, required: &[GuestName]) -> Result<Value> {
+    pub(crate) fn boot_start(&self, topology: &Path, required: &[GuestName]) -> Result<BootStart> {
         let mut guard = MachineLock::acquire(
             &self.state,
             "Machine startup",
@@ -965,8 +1018,16 @@ impl Coordinator {
         if self.selection()?.is_some() {
             self.verify_locked(&mut guard)?;
         }
-        Ok(
-            json!({"autostart":starts,"started":started,"observed":observed,"trash_active":self.trash()?.into_iter().filter(|r| r.status.is_active()).map(|r| r.id).collect::<Vec<_>>()}),
-        )
+        Ok(BootStart {
+            autostart: starts,
+            started,
+            observed,
+            trash_active: self
+                .trash()?
+                .into_iter()
+                .filter(|r| r.status.is_active())
+                .map(|r| r.id)
+                .collect(),
+        })
     }
 }

@@ -46,7 +46,7 @@ mod build_cache;
 
 pub(crate) mod approval;
 
-mod boot;
+pub(crate) mod boot;
 
 mod candidates;
 pub(crate) use candidates::PreparedCheck;

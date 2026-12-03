@@ -11,8 +11,10 @@ use airlock_machine_core::model::GuestFeatures;
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -22,6 +24,25 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+/// Observations from starting all declared network providers.
+#[derive(Serialize)]
+struct NetworkProviderReport<'a> {
+    // Provider startup report wire version.
+    schema: &'static str,
+    // Whether every attempted provider became ready.
+    status: crate::model::CheckStatus,
+    // Topology supplying the declared providers.
+    topology: PathBuf,
+    // Diagnostic transcript of startup commands.
+    command_log: PathBuf,
+    // Providers in dependency order.
+    providers: &'a [GuestName],
+    // Providers whose readiness checks passed.
+    started_or_running: Vec<&'a GuestName>,
+    // Providers whose readiness checks failed.
+    failed: Vec<&'a GuestName>,
+}
 
 /// Start one declared VM and wait for its exact generation and provider services.
 #[derive(Args)]
@@ -535,11 +556,23 @@ pub(crate) fn start_providers() -> Result<()> {
             }
         }
     }
-    let result = json!({"schema":"airlock.start-network-providers.v1", "status":if failed.is_empty() {"passed"} else {"failed"}, "topology":topology, "command_log":command_log, "providers":providers, "started_or_running":started, "failed":failed});
+    let result = NetworkProviderReport {
+        schema: "airlock.start-network-providers.v1",
+        status: if failed.is_empty() {
+            crate::model::CheckStatus::Passed
+        } else {
+            crate::model::CheckStatus::Failed
+        },
+        topology,
+        command_log,
+        providers: &providers,
+        started_or_running: started,
+        failed,
+    };
     crate::setup_config::report::save(&directory.join("start-network-providers.json"), &result)?;
-    println!("{result}");
+    println!("{}", serde_json::to_string(&result)?);
     ensure!(
-        failed.is_empty(),
+        result.failed.is_empty(),
         "one or more network providers failed to start"
     );
     Ok(())

@@ -4,7 +4,7 @@ mod boot;
 pub(crate) mod tasks;
 mod wire;
 
-pub(crate) use boot::BootReport;
+pub(crate) use boot::{BootConfiguration, BootReport, BootScope};
 
 pub(crate) use airlock_nix_core::configuration::setup::SetupSchema as Schema;
 pub(super) use wire::{Action, ActionKind, VmAction};
