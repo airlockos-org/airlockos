@@ -23,7 +23,7 @@ use airlock_nix_core::artifact::{
 use airlock_nix_core::runtime::progress;
 use airlock_nix_core::{
     admission::{
-        AdmissionReceipt, AdmissionTransport, CheckStatus, ExpectedAdmission,
+        AdmissionReceipt, AdmissionTransport, ArtifactTraffic, CheckStatus, ExpectedAdmission,
         GenerationReceiptSchema,
     },
     configuration::CheckOutcome,
@@ -499,29 +499,24 @@ fn reuse(
         }
         let image = records::verified_root_image(root, details.root.as_ref())?;
         let root_artifact = manifest.details.root.and_then(|root| root.artifact);
-        let mut diagnostics = BTreeMap::from([
-            (
-                "previous_generation".into(),
-                json!(manifest.details.previous_generation.flatten()),
-            ),
-            ("objects_total".into(), json!(paths.len())),
-            ("objects_reused".into(), json!(paths.len())),
-            ("objects_admitted".into(), json!(0)),
-            ("objects_transferred".into(), json!(0)),
-            ("payload_bytes_transferred".into(), json!(0)),
-            ("root_reused".into(), json!(image.is_some())),
-            ("root_payload_bytes_transferred".into(), json!(0)),
-            (
-                "root_logical_bytes".into(),
-                json!(root_artifact.as_ref().map(root::Descriptor::logical_bytes)),
-            ),
-        ]);
-        if let Some(image) = image {
-            diagnostics.insert(
-                "root_allocated_bytes".into(),
-                json!(fs::metadata(image)?.blocks() * 512),
-            );
-        }
+        let traffic = ArtifactTraffic {
+            objects_total: Some(paths.len()),
+            objects_reused: Some(paths.len()),
+            objects_admitted: Some(0),
+            objects_transferred: Some(0),
+            payload_bytes_transferred: Some(0),
+            root_reused: Some(image.is_some()),
+            root_payload_bytes_transferred: Some(0),
+            root_logical_bytes: Some(root_artifact.as_ref().map(root::Descriptor::logical_bytes)),
+            root_allocated_bytes: image
+                .map(fs::metadata)
+                .transpose()?
+                .map(|metadata| metadata.blocks() * 512),
+        };
+        let diagnostics = BTreeMap::from([(
+            "previous_generation".into(),
+            json!(manifest.details.previous_generation.flatten()),
+        )]);
         return Ok(Some((
             AdmissionReceipt {
                 schema: GenerationReceiptSchema::Admission,
@@ -546,6 +541,7 @@ fn reuse(
                 source_revision: probe.source_revision.as_ref().parse()?,
                 lock_hash: probe.lock_hash.clone(),
                 generation_reused: Some(true),
+                traffic,
                 diagnostics,
             },
             paths,
@@ -612,29 +608,15 @@ fn admit(
             let package_fragments = fragments
                 .iter()
                 .filter(|(name, _)| name.as_str() != "root.sparse");
-            receipt.diagnostics.extend([
-                (
-                    "objects_transferred".into(),
-                    json!(package_fragments.clone().count()),
-                ),
-                (
-                    "payload_bytes_transferred".into(),
-                    json!(
-                        package_fragments
-                            .map(|(_, fragment)| fragment.size)
-                            .sum::<u64>()
-                    ),
-                ),
-                ("root_reused".into(), json!(root_reused)),
-                (
-                    "root_payload_bytes_transferred".into(),
-                    json!(
-                        fragments
-                            .get("root.sparse")
-                            .map_or(0, |fragment| fragment.size)
-                    ),
-                ),
-            ]);
+            receipt.traffic.objects_transferred = Some(package_fragments.clone().count());
+            receipt.traffic.payload_bytes_transferred =
+                Some(package_fragments.map(|(_, fragment)| fragment.size).sum());
+            receipt.traffic.root_reused = Some(root_reused);
+            receipt.traffic.root_payload_bytes_transferred = Some(
+                fragments
+                    .get("root.sparse")
+                    .map_or(0, |fragment| fragment.size),
+            );
             return Ok((receipt, None));
         }
     }
@@ -797,39 +779,28 @@ fn admit(
         let package_fragments = fragments
             .iter()
             .filter(|(name, _)| name.as_str() != "root.sparse");
-        let mut diagnostics = BTreeMap::from([
-            ("previous_generation".into(), json!(previous)),
-            ("objects_total".into(), json!(paths.len())),
-            ("objects_admitted".into(), json!(admitted)),
-            ("objects_reused".into(), json!(reused_count)),
-            (
-                "objects_transferred".into(),
-                json!(package_fragments.clone().count()),
+        let traffic = ArtifactTraffic {
+            objects_total: Some(paths.len()),
+            objects_admitted: Some(admitted),
+            objects_reused: Some(reused_count),
+            objects_transferred: Some(package_fragments.clone().count()),
+            payload_bytes_transferred: Some(
+                package_fragments.map(|(_, fragment)| fragment.size).sum(),
             ),
-            (
-                "payload_bytes_transferred".into(),
-                json!(package_fragments.map(|(_, f)| f.size).sum::<u64>()),
+            root_reused: Some(root_reused),
+            root_payload_bytes_transferred: Some(
+                fragments
+                    .get("root.sparse")
+                    .map_or(0, |fragment| fragment.size),
             ),
-            ("root_reused".into(), json!(root_reused)),
-            (
-                "root_payload_bytes_transferred".into(),
-                json!(
-                    fragments
-                        .get("root.sparse")
-                        .map_or(0, |fragment| fragment.size)
-                ),
-            ),
-            (
-                "root_logical_bytes".into(),
-                json!(descriptor.as_ref().map(root::Descriptor::logical_bytes)),
-            ),
-        ]);
-        if let Some(image) = &root_image {
-            diagnostics.insert(
-                "root_allocated_bytes".into(),
-                json!(fs::metadata(image)?.blocks() * 512),
-            );
-        }
+            root_logical_bytes: Some(descriptor.as_ref().map(root::Descriptor::logical_bytes)),
+            root_allocated_bytes: root_image
+                .as_ref()
+                .map(fs::metadata)
+                .transpose()?
+                .map(|metadata| metadata.blocks() * 512),
+        };
+        let diagnostics = BTreeMap::from([("previous_generation".into(), json!(previous))]);
         Ok((
             AdmissionReceipt {
                 schema: GenerationReceiptSchema::Admission,
@@ -849,6 +820,7 @@ fn admit(
                 source_revision: revision,
                 lock_hash: source.lock_hash.clone(),
                 generation_reused: None,
+                traffic,
                 diagnostics,
             },
             Some(validation_seconds),

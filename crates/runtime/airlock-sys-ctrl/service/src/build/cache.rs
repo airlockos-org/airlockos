@@ -135,21 +135,9 @@ pub(super) fn publish(
     let mut receipt = serde_json::to_value(completed.build_publication)?;
     let admission = completed.admission;
     grant.check(lock)?;
-    receipt["objects_total"] = admission
-        .diagnostics
-        .get("objects_total")
-        .cloned()
-        .unwrap_or(Value::Null);
-    receipt["objects_transferred"] = admission
-        .diagnostics
-        .get("objects_transferred")
-        .cloned()
-        .unwrap_or(Value::Null);
-    receipt["payload_bytes_transferred"] = admission
-        .diagnostics
-        .get("payload_bytes_transferred")
-        .cloned()
-        .unwrap_or(Value::Null);
+    receipt["objects_total"] = json!(admission.traffic.objects_total);
+    receipt["objects_transferred"] = json!(admission.traffic.objects_transferred);
+    receipt["payload_bytes_transferred"] = json!(admission.traffic.payload_bytes_transferred);
     receipt["metadata_transfer"] = prepared;
     receipt["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
     records::save(store, &name(grant, "build-publication"), &receipt)?;

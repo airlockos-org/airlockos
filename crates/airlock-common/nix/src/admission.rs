@@ -47,6 +47,43 @@ pub struct TransferTimings {
     pub transfer_decompress_import_seconds: f64,
 }
 
+/// Transfer and allocation observations carried by an artifact admission receipt.
+/// Older receipts can omit these counters. They never supply admission authority.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ArtifactTraffic {
+    /// Number of declared store objects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objects_total: Option<usize>,
+    /// Number of newly admitted store objects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objects_admitted: Option<usize>,
+    /// Number of objects whose existing extent was reused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objects_reused: Option<usize>,
+    /// Number of object fragments sent on the wire.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objects_transferred: Option<usize>,
+    /// Total bytes of object fragments received.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_bytes_transferred: Option<u64>,
+    /// Whether an admitted root image reused existing storage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_reused: Option<bool>,
+    /// Root image bytes sent separately from store object fragments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_payload_bytes_transferred: Option<u64>,
+    /// Logical root size. Explicit null records that no root image was supplied.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub root_logical_bytes: Option<Option<u64>>,
+    /// Allocated bytes observed for the admitted root image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_allocated_bytes: Option<u64>,
+}
+
 /// Success or failure reported by a storage helper, independently of deployment status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -137,7 +174,10 @@ pub struct AdmissionReceipt {
         skip_serializing_if = "Option::is_none"
     )]
     pub generation_reused: Option<bool>,
-    /// Transfer counters and physical diagnostics, never interpreted as candidate authority.
+    /// Transfer counters used by the worker and controller for display.
+    #[serde(flatten)]
+    pub traffic: ArtifactTraffic,
+    /// Additional physical diagnostics, never interpreted as candidate authority.
     #[serde(flatten)]
     pub diagnostics: std::collections::BTreeMap<String, serde_json::Value>,
 }

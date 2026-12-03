@@ -581,7 +581,7 @@ fn send_release(
         }
         guest_transfer.insert(name.to_string(), Value::Object(metrics));
         if let Some(root) = &receipt.root_artifact {
-            root_inventory.insert(root.sha256.clone(),json!({"logical_bytes":receipt.diagnostics.get("root_logical_bytes"),"allocated_bytes":receipt.diagnostics.get("root_allocated_bytes")}));
+            root_inventory.insert(root.sha256.clone(),json!({"logical_bytes":receipt.traffic.root_logical_bytes.flatten(),"allocated_bytes":receipt.traffic.root_allocated_bytes}));
         }
     }
 
