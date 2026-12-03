@@ -81,7 +81,7 @@ pub(super) fn job(id: &JobId) -> Result<JobSnapshot> {
 }
 
 pub(super) fn save_job(store: &StateStore, job: &mut JobSnapshot) -> Result<()> {
-    job.set_detail("updated_at", json!(now()));
+    job.record_update(now())?;
     save(store, &job_key(job.request_id()), job)
 }
 

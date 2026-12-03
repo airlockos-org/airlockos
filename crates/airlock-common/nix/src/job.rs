@@ -9,6 +9,8 @@ use crate::{
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 use std::collections::BTreeMap;
 
+pub mod submission;
+
 string_enum! {
     /// Observable controller worker phase; approval is recorded separately.
     pub enum JobStatus ("controller job status") {
@@ -192,8 +194,16 @@ struct JobWire {
     /// Protected source-review identity, when one has been allocated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     authorization_id: Option<ReviewId>,
-    // Request/result extensions remain untrusted observations, not executable
-    // intents or evidence that the supplied source was actually authorized.
+    /// Request saved before handing the job to its worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<submission::Header>,
+    /// Timestamp of original submission, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at: Option<serde_json::Number>,
+    /// Timestamp of the worker's most recent durable update, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated_at: Option<serde_json::Number>,
+    // Diagnostics remain observations and grant no authority to resume a job.
     #[serde(flatten)]
     details: BTreeMap<String, serde_json::Value>,
 }
@@ -236,6 +246,12 @@ pub struct JobSnapshot {
     request_id: JobId,
     /// Validated relationship between worker phase and recorded approval.
     state: JobState,
+    /// Exact saved request; absent on older or observation-only snapshots.
+    request: Option<submission::Header>,
+    /// Original submission time, used as the fallback when looking for an active worker.
+    created_at: Option<serde_json::Number>,
+    /// Last durable update time.
+    updated_at: Option<serde_json::Number>,
     /// Additional record metadata retained without treating it as authority.
     details: BTreeMap<String, serde_json::Value>,
 }
@@ -307,6 +323,9 @@ impl TryFrom<JobWire> for JobSnapshot {
         Ok(Self {
             request_id: value.request_id,
             state,
+            request: value.request,
+            created_at: value.created_at,
+            updated_at: value.updated_at,
             details: value.details,
         })
     }
@@ -338,6 +357,9 @@ impl From<JobSnapshot> for JobWire {
             status,
             decision,
             authorization_id,
+            request: value.request,
+            created_at: value.created_at,
+            updated_at: value.updated_at,
             details: value.details,
         }
     }
@@ -354,6 +376,9 @@ impl JobSnapshot {
             state: JobState::Queued {
                 authorization_id: None,
             },
+            request: None,
+            created_at: None,
+            updated_at: None,
             details: BTreeMap::new(),
         }
     }
@@ -435,6 +460,51 @@ impl JobSnapshot {
         Ok(())
     }
 
+    /// Retain the submission and its creation time before a worker starts.
+    #[cfg(feature = "job-writer")]
+    pub fn record_submission(&mut self, request: submission::Header, now: f64) -> Result<()> {
+        if self.request.is_some() || !matches!(self.state, JobState::Queued { .. }) {
+            return Err(Error::InvalidJob {
+                reason: "job already received a submission",
+            });
+        }
+        let now = serde_json::Number::from_f64(now).ok_or(Error::InvalidJob {
+            reason: "invalid job creation time",
+        })?;
+        self.request = Some(request);
+        self.created_at = Some(now);
+        Ok(())
+    }
+
+    /// Record the time of a durable worker update.
+    #[cfg(feature = "job-writer")]
+    pub fn record_update(&mut self, now: f64) -> Result<()> {
+        let now = serde_json::Number::from_f64(now).ok_or(Error::InvalidJob {
+            reason: "invalid job update time",
+        })?;
+        self.updated_at = Some(now);
+        Ok(())
+    }
+
+    /// Borrow the saved submission, whose approval must still be checked before working.
+    pub fn request(&self) -> Option<&submission::Header> {
+        self.request.as_ref()
+    }
+
+    /// Time at which the controller originally received this job.
+    pub fn created_at(&self) -> Option<f64> {
+        self.created_at
+            .as_ref()
+            .and_then(serde_json::Number::as_f64)
+    }
+
+    /// Time of the job's last durable update.
+    pub fn updated_at(&self) -> Option<f64> {
+        self.updated_at
+            .as_ref()
+            .and_then(serde_json::Number::as_f64)
+    }
+
     /// Borrow untrusted extension metadata without interpreting it as authority.
     #[cfg(feature = "job-writer")]
     pub fn detail(&self, key: &str) -> Option<&serde_json::Value> {
@@ -445,12 +515,18 @@ impl JobSnapshot {
     ///
     /// # Panics
     ///
-    /// Panics for request_id, status, decision or authorization_id keys.
+    /// Panics if the key belongs to a typed job field.
     #[cfg(feature = "job-writer")]
     pub fn set_detail(&mut self, key: &str, value: serde_json::Value) {
         assert!(!matches!(
             key,
-            "request_id" | "status" | "decision" | "authorization_id"
+            "request_id"
+                | "status"
+                | "decision"
+                | "authorization_id"
+                | "request"
+                | "created_at"
+                | "updated_at"
         ));
 
         self.details.insert(key.to_owned(), value);

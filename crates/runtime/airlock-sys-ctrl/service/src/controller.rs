@@ -161,9 +161,8 @@ fn ensure_idle() -> Result<()> {
         if job.status().is_active() {
             let age = now()
                 - job
-                    .detail("updated_at")
-                    .or_else(|| job.detail("created_at"))
-                    .and_then(Value::as_f64)
+                    .updated_at()
+                    .or_else(|| job.created_at())
                     .unwrap_or(now());
             require(
                 age > 10.0 && !worker_alive(&id)?,
@@ -261,8 +260,7 @@ fn start_job(store: &StateStore, header: &Header, retry_of: Option<&JobId>) -> R
     if let Some(previous) = retry_of {
         job.set_detail("retry_of", json!(previous));
     }
-    job.set_detail("request", serde_json::to_value(header)?);
-    job.set_detail("created_at", json!(now()));
+    job.record_submission(header.clone(), now())?;
     records::save_job(store, &mut job)?;
 
     let exe = std::env::current_exe()?;
@@ -319,11 +317,9 @@ fn retry(previous_id: JobId) -> Result<u8> {
         "previous worker is still active",
     )?;
 
-    let header: Header = decode(&serde_json::to_vec(
-        previous
-            .detail("request")
-            .ok_or_else(|| Error::Message("job request missing".into()))?,
-    )?)?;
+    let header = previous
+        .request()
+        .ok_or_else(|| Error::Message("job request missing".into()))?;
     header.candidate()?;
     require(
         protocol::identity(&repo())? == header.source(),
@@ -333,11 +329,11 @@ fn retry(previous_id: JobId) -> Result<u8> {
     let authorization = previous
         .authorization_id()
         .ok_or_else(|| Error::Message("approved job has no authorization".into()))?;
-    let checked = checked_approval(authorization, &header)?;
-    review_observation(&checked, &header)?;
+    let checked = checked_approval(authorization, header)?;
+    review_observation(&checked, header)?;
 
     lock.check_path()?;
-    let id = start_job(&store, &header, Some(&previous_id))?;
+    let id = start_job(&store, header, Some(&previous_id))?;
     drop(lock);
     wait(&id)
 }
@@ -355,12 +351,7 @@ fn wait(id: &JobId) -> Result<u8> {
             value["status_command"] =
                 json!(format!("airlock machine review-status --request-id {id}"));
         } else if job.status().is_active()
-            && now()
-                - job
-                    .detail("updated_at")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(now())
-                > 10.0
+            && now() - job.updated_at().unwrap_or(now()) > 10.0
             && !worker_alive(id)?
         {
             // Do not rewrite the interrupted worker's durable record.
@@ -760,10 +751,10 @@ fn work(id: JobId) -> Result<u8> {
         "controller job has already been started",
     )?;
 
-    let header: Header = decode(&serde_json::to_vec(
-        job.detail("request")
-            .ok_or_else(|| Error::Message("job request missing".into()))?,
-    )?)?;
+    let header = job
+        .request()
+        .cloned()
+        .ok_or_else(|| Error::Message("job request missing".into()))?;
     header.candidate()?;
 
     let progress_directory = records::root()?.join("progress").join(id.as_str());
@@ -893,14 +884,7 @@ fn status(id: &JobId, refresh: bool) -> Result<Value> {
         }
     }
 
-    if job.status().is_active()
-        && now()
-            - job
-                .detail("updated_at")
-                .and_then(Value::as_f64)
-                .unwrap_or(now())
-            > 10.0
-    {
+    if job.status().is_active() && now() - job.updated_at().unwrap_or(now()) > 10.0 {
         match worker_alive(id) {
             Ok(false) => {
                 let current = records::job(id)?;
