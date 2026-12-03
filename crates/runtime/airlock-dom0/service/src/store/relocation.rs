@@ -12,6 +12,7 @@ use airlock_deployment_core::retention::relocation::{
     PublishRequest, RefreshRequest, Snapshot, Transaction,
 };
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -45,33 +46,29 @@ fn location(root: &Path, extent: &segments::Extent) -> Result<Location> {
 
 /// Preserve full logical identity and the complete decoded-record fingerprint in one observation.
 fn snapshot(root: &Path, name: &str, value: &Value, extent: &segments::Extent) -> Result<Snapshot> {
-    component(name)?;
-    let identity = if name == ".tar-eof" {
-        ensure!(
-            value["schema"] == "airlock.closure-store.tar-eof.v1",
-            "invalid terminator snapshot"
-        );
-        Identity {
+    let identity = match segments::FragmentOwner::decode(value, name)? {
+        segments::FragmentOwner::Terminator {} => Identity {
             name: name.to_owned(),
             path: String::new(),
             tree_hash: String::new(),
-        }
-    } else {
-        ensure!(
-            value["entry"] == name,
-            "relocation object identity mismatch"
-        );
-        Identity {
-            name: name.to_owned(),
-            path: text(value, "path")?,
-            tree_hash: text(value, "tree_hash")?,
-        }
+        },
+        segments::FragmentOwner::Package { identity } => identity.into(),
     };
     Ok(Snapshot {
         identity,
         location: location(root, extent)?,
         revision: revision(value)?,
     })
+}
+
+impl From<segments::ObjectIdentity> for Identity {
+    fn from(value: segments::ObjectIdentity) -> Self {
+        Self {
+            name: value.entry,
+            path: value.path,
+            tree_hash: value.tree_hash.into(),
+        }
+    }
 }
 
 /// Capture the original checked record before the coordinator starts copying bytes.
@@ -172,12 +169,14 @@ fn publish_checked(publication: Publication, mut value: Value) -> Result<()> {
 
 /// Decode mirror coordinates without requiring retired backing bytes to still exist.
 fn mirror_snapshot(root: &Path, name: &str, value: &Value) -> Result<Snapshot> {
-    ensure!(
-        value["schema"] == "airlock.closure-store.object.v2",
-        "invalid logical object mirror"
-    );
-    let old: segments::Extent = serde_json::from_value(value["tar_fragment"].clone())?;
-    snapshot(root, name, value, &old)
+    let object = segments::ObjectRecord::deserialize(value)?;
+    object.identity.check_name(name)?;
+    let extent: segments::Extent = serde_json::from_value(object.tar_fragment)?;
+    Ok(Snapshot {
+        identity: object.identity.into(),
+        location: location(root, &extent)?,
+        revision: revision(value)?,
+    })
 }
 
 /// Preflight mirror identity and contents before any canonical publication.

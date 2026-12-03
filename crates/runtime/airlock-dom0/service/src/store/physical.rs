@@ -46,18 +46,7 @@ pub(super) fn locations(root: &Path, trace: &Trace) -> Result<Locations> {
 /// Authenticate one canonical object record and require an unambiguous current location.
 pub(super) fn object(root: &Path, name: &str) -> Result<(Value, segments::Extent)> {
     let value: Value = read(&segments::object_metadata(root, name)?)?;
-    if name == ".tar-eof" {
-        ensure!(
-            value["schema"] == "airlock.closure-store.tar-eof.v1",
-            "invalid terminator location record"
-        );
-    } else {
-        ensure!(
-            value["schema"] == "airlock.closure-store.object-tar-fragment.v1"
-                && value["entry"] == name,
-            "object location identity mismatch"
-        );
-    }
+    segments::FragmentOwner::decode(&value, name)?;
     let extent = segments::extent(root, &value, true)?;
     Ok((value, extent))
 }

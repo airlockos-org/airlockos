@@ -198,19 +198,26 @@ fn liveness(root: &Path, keep: usize) -> Result<(Liveness, ProtectionInventory)>
         add_manifest(root, &mut live, &value)?;
     }
 
+    #[derive(Deserialize)]
+    struct FragmentTransaction<'a> {
+        // Admission transaction claiming this fragment. Only a pending one adds a pin.
+        transaction: &'a str,
+    }
+
     for path in children(&root.join("objects/blob-metadata"))? {
         if path.extension().is_none_or(|s| s != "json") {
             continue;
         }
         let value: Value = read(&path)?;
-        if live.transactions.contains(&text(&value, "transaction")?) {
-            let name = tracing::pending_object(&value)?;
-            component(&name)?;
+        let transaction = FragmentTransaction::deserialize(&value)?;
+        if live.transactions.contains(transaction.transaction) {
+            let owner = segments::FragmentOwner::deserialize(&value)?;
+            let name = owner.name()?;
             ensure!(
-                path.file_stem().and_then(|s| s.to_str()) == Some(name.as_str()),
+                path.file_stem().and_then(|s| s.to_str()) == Some(name),
                 "pending object path identity mismatch"
             );
-            live.sources.pending_objects.push(name);
+            live.sources.pending_objects.push(name.to_owned());
         }
     }
     index_trace(&mut live)?;
@@ -831,13 +838,14 @@ pub(super) fn recover(root: &Path) -> Result<Value> {
             continue;
         }
         let value: Value = read(&path)?;
-        let name = tracing::pending_object(&value)?;
+        let owner = segments::FragmentOwner::deserialize(&value)?;
+        let name = owner.name()?;
         ensure!(
-            path == segments::object_metadata(root, &name)?,
+            path == segments::object_metadata(root, name)?,
             "recovery object filename identity mismatch"
         );
-        if relocation::reconcile(root, &name)? {
-            reconciled.push(name);
+        if relocation::reconcile(root, name)? {
+            reconciled.push(name.to_owned());
         }
     }
 

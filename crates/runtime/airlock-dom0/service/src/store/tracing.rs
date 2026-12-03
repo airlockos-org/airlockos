@@ -124,15 +124,6 @@ pub(super) fn manifest(pool: &Path, value: &Value) -> Result<Manifest> {
     })
 }
 
-/// The shared terminator intentionally has no Nix entry field in its on-disk schema.
-pub(super) fn pending_object(value: &Value) -> Result<String> {
-    match text(value, "schema")?.as_str() {
-        "airlock.closure-store.object-tar-fragment.v1" => text(value, "entry"),
-        "airlock.closure-store.tar-eof.v1" => Ok(".tar-eof".to_owned()),
-        _ => anyhow::bail!("unsupported pending object reference"),
-    }
-}
-
 /// Decode all physical pins with required identities and range coordinates.
 pub(super) fn extents(values: &[Value]) -> Result<Vec<Extent>> {
     values

@@ -774,6 +774,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<Value> {
             } else {
                 read(&segments::object_metadata(root, name)?)?
             };
+            segments::FragmentOwner::decode(&value, name)?;
             let extent = segments::extent(
                 root,
                 &value,
@@ -856,8 +857,8 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<Value> {
                         continue;
                     }
                     let value: Value = read(&segments::object_metadata(root, &item.object)?)?;
-                    reused += usize::from(value.get("index_sha256").is_some());
-                    let entries = segments::index(root, &item.object, &value)?;
+                    let (entries, index_reused) = segments::index(root, &item.object, &value)?;
+                    reused += usize::from(index_reused);
                     airlock_nix_core::artifact::fragment::append_index(
                         &mut archive,
                         &entries,

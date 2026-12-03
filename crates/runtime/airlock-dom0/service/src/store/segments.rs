@@ -6,6 +6,7 @@ use airlock_deployment_core::retention::relocation::{
     Location,
     extent::{Backing, CheckedExtent},
 };
+use airlock_nix_core::{artifact::fragment::IndexEntry, identity::FileHash};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,7 +26,9 @@ mod record;
 
 mod object;
 
-use object::{ObjectAdmission, ObjectIdentity, ObjectRecord};
+use object::ObjectAdmission;
+
+pub(super) use object::{ObjectIdentity, ObjectRecord};
 
 pub(super) use record::{Header as SegmentHeader, Record as SegmentRecord};
 
@@ -423,21 +426,44 @@ pub(super) fn check_extent(root: &Path, extent: &Extent, verify: bool) -> Result
 
 pub(super) use airlock_nix_core::artifact::create_tar_fragment as tar_fragment;
 
+/// Logical owner carried by a physical record, independent of its location history.
 #[derive(Deserialize, Serialize)]
-enum FragmentSchema {
+#[serde(tag = "schema")]
+pub(super) enum FragmentOwner {
     /// Placement and identity of an admitted package fragment.
     #[serde(rename = "airlock.closure-store.object-tar-fragment.v1")]
-    V1,
+    Package {
+        /// Identity that must agree with the object mirror.
+        #[serde(flatten)]
+        identity: ObjectIdentity,
+    },
+    /// Shared zero trailer with no Nix path or package digest.
+    #[serde(rename = "airlock.closure-store.tar-eof.v1")]
+    Terminator {},
 }
 
-#[derive(Deserialize, Serialize)]
-struct FragmentHeader {
-    /// Supported physical record format, excluding the shared tar terminator.
-    #[serde(deserialize_with = "record::wire_string")]
-    schema: FragmentSchema,
-    /// Logical identity that must agree with the object mirror.
-    #[serde(flatten)]
-    object: ObjectIdentity,
+impl FragmentOwner {
+    /// Resolve the recorded basename, reserving the trailer name for its own schema.
+    pub(super) fn name(&self) -> Result<&str> {
+        match self {
+            Self::Package { identity } => {
+                ensure!(
+                    identity.entry != ".tar-eof",
+                    "package claims the tar terminator name"
+                );
+                identity.check_name(&identity.entry)?;
+                Ok(&identity.entry)
+            }
+            Self::Terminator {} => Ok(".tar-eof"),
+        }
+    }
+
+    /// Require the record to own the exact requested filename.
+    pub(super) fn decode(value: &Value, name: &str) -> Result<Self> {
+        let owner = Self::deserialize(value)?;
+        ensure!(owner.name()? == name, "fragment owner identity mismatch");
+        Ok(owner)
+    }
 }
 
 pub(super) fn reusable(root: &Path, path: &str) -> Result<Option<ObjectAdmission>> {
@@ -449,11 +475,10 @@ pub(super) fn reusable(root: &Path, path: &str) -> Result<Option<ObjectAdmission
     }
     let value: ObjectRecord = read(&object)?;
     let fragment: Value = read(&fragment)?;
-    let header = FragmentHeader::deserialize(&fragment)?;
+    let owner = FragmentOwner::decode(&fragment, name)?;
     ensure!(
         value.identity.path == path
-            && value.identity.entry == name
-            && value.identity == header.object,
+            && matches!(owner, FragmentOwner::Package { identity } if identity == value.identity),
         "object admission identity mismatch"
     );
     ensure!(
@@ -572,15 +597,23 @@ fn publish_fragment(
     // A failed earlier admission may have published only one of the paired
     // records. Never let that incomplete state overwrite an established tree
     // identity with a different payload under the same Nix store name.
-    for path in [
-        object_metadata(root, &identity.entry)?,
-        root.join("objects/metadata")
-            .join(format!("{name}.json", name = identity.entry)),
-    ] {
-        if path.try_exists()? {
-            let existing: ObjectIdentity = read(&path)?;
-            ensure!(existing == *identity, "existing object identity mismatch");
-        }
+    let fragment_path = object_metadata(root, &identity.entry)?;
+    if fragment_path.try_exists()? {
+        let existing = FragmentOwner::decode(&read(&fragment_path)?, &identity.entry)?;
+        ensure!(
+            matches!(existing, FragmentOwner::Package { identity: owner } if owner == *identity),
+            "existing fragment identity mismatch"
+        );
+    }
+    let mirror_path = root
+        .join("objects/metadata")
+        .join(format!("{name}.json", name = identity.entry));
+    if mirror_path.try_exists()? {
+        let existing: ObjectRecord = read(&mirror_path)?;
+        ensure!(
+            existing.identity == *identity,
+            "existing object identity mismatch"
+        );
     }
     failpoint("object-after-append")?;
 
@@ -588,7 +621,7 @@ fn publish_fragment(
     struct WrittenFragment<'a> {
         /// Object identity common to the fragment and its mirror.
         #[serde(flatten)]
-        header: FragmentHeader,
+        owner: FragmentOwner,
         /// Current placement duplicated for legacy extent readers.
         #[serde(flatten)]
         location: &'a Extent,
@@ -601,14 +634,13 @@ fn publish_fragment(
         /// Initially selected physical placement.
         locations: [location::Entry; 1],
         /// Binds the cached file headers to the verified fragment.
-        index_sha256: airlock_nix_core::identity::FileHash,
+        index_sha256: FileHash,
     }
 
     let index_bytes = serde_json::to_vec(index)?;
     let value = WrittenFragment {
-        header: FragmentHeader {
-            schema: FragmentSchema::V1,
-            object: identity.clone(),
+        owner: FragmentOwner::Package {
+            identity: identity.clone(),
         },
         location,
         format: "posix-tar-fragment-v1",
@@ -618,26 +650,34 @@ fn publish_fragment(
         index_sha256: hex(&Sha256::digest(&index_bytes)).parse()?,
     };
     write(&file_index(root, &identity.entry)?, &index, 0o444)?;
-    write(&object_metadata(root, &identity.entry)?, &value, 0o644)?;
+    write(&fragment_path, &value, 0o644)?;
     failpoint("object-after-metadata")?;
     Ok(serde_json::to_value(value)?)
 }
 
 /// Return locally cached file metadata, deriving it once for older admitted objects.
-/// A cached index is bound to the admitted fragment metadata and checked for corruption.
-pub(super) fn index(
-    root: &Path,
-    name: &str,
-    value: &Value,
-) -> Result<Vec<airlock_nix_core::artifact::fragment::IndexEntry>> {
-    if value.get("index_sha256").is_some() {
-        let index: Vec<airlock_nix_core::artifact::fragment::IndexEntry> =
-            read(&file_index(root, name)?)?;
+/// Report whether the index was reused after verifying its stored checksum.
+pub(super) fn index(root: &Path, name: &str, value: &Value) -> Result<(Vec<IndexEntry>, bool)> {
+    #[derive(Deserialize)]
+    struct IndexChecksum {
+        // Only an absent field means the legacy record needs an index. Reject explicit null.
+        #[serde(default, deserialize_with = "checksum")]
+        index_sha256: Option<FileHash>,
+    }
+
+    fn checksum<'de, D: serde::Deserializer<'de>>(
+        decoder: D,
+    ) -> std::result::Result<Option<FileHash>, D::Error> {
+        FileHash::deserialize(decoder).map(Some)
+    }
+
+    if let Some(expected) = IndexChecksum::deserialize(value)?.index_sha256 {
+        let index: Vec<IndexEntry> = read(&file_index(root, name)?)?;
         ensure!(
-            value["index_sha256"] == hex(&Sha256::digest(serde_json::to_vec(&index)?)),
+            expected.as_str() == hex(&Sha256::digest(serde_json::to_vec(&index)?)),
             "cached file index checksum mismatch"
         );
-        return Ok(index);
+        return Ok((index, true));
     }
     let extent = extent(root, value, false)?;
     let index = airlock_nix_core::artifact::fragment::index(
@@ -645,11 +685,12 @@ pub(super) fn index(
         extent.segment_offset,
         extent.size,
     )?;
+    let checksum: FileHash = hex(&Sha256::digest(serde_json::to_vec(&index)?)).parse()?;
     let mut value = value.clone();
     write(&file_index(root, name)?, &index, 0o444)?;
-    value["index_sha256"] = json!(hex(&Sha256::digest(serde_json::to_vec(&index)?)));
+    value["index_sha256"] = serde_json::to_value(checksum)?;
     write(&object_metadata(root, name)?, &value, 0o644)?;
-    Ok(index)
+    Ok((index, false))
 }
 
 pub(super) fn admit_fragment(
@@ -676,9 +717,9 @@ pub(super) fn admit_fragment(
         None
     };
     let (value, admitted) = if let Some(value) = existing {
-        let header = FragmentHeader::deserialize(&value)?;
+        let owner = FragmentOwner::decode(&value, name)?;
         ensure!(
-            header.object == identity,
+            matches!(owner, FragmentOwner::Package { identity: owner } if owner == identity),
             "existing object identity mismatch"
         );
         let extent = extent(root, &value, true)?;
@@ -782,23 +823,34 @@ pub(super) fn eof(root: &Path, transaction: &str, target: u64) -> Result<Value> 
     let path = object_metadata(root, ".tar-eof")?;
     if path.try_exists()? {
         let value = read(&path)?;
+        FragmentOwner::decode(&value, ".tar-eof")?;
         extent(root, &value, true)?;
         return Ok(value);
     }
     let mut temporary = tempfile::NamedTempFile::new_in(root.join("tmp"))?;
     temporary.write_all(&[0; 1024])?;
-    let mut value = serde_json::to_value(append(
-        root,
-        temporary.path(),
-        ".tar-eof",
+    #[derive(Serialize)]
+    struct WrittenTerminator<'a> {
+        /// Schema reserved for the shared tar trailer.
+        #[serde(flatten)]
+        owner: FragmentOwner,
+        /// First physical location of the trailer.
+        #[serde(flatten)]
+        location: Extent,
+        /// Time the trailer was admitted.
+        admitted_at: String,
+        /// Transaction that wrote the trailer bytes.
+        transaction: &'a str,
+    }
+
+    let value = WrittenTerminator {
+        owner: FragmentOwner::Terminator {},
+        location: append(root, temporary.path(), ".tar-eof", transaction, target)?,
+        admitted_at: now(),
         transaction,
-        target,
-    )?)?;
-    value["schema"] = json!("airlock.closure-store.tar-eof.v1");
-    value["admitted_at"] = json!(now());
-    value["transaction"] = json!(transaction);
+    };
     write(&path, &value, 0o644)?;
-    Ok(value)
+    Ok(serde_json::to_value(value)?)
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]

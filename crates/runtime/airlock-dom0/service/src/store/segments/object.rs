@@ -2,13 +2,13 @@
 
 use super::{entry, now, record::wire_string};
 use airlock_nix_core::identity::TreeHash;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// Logical identity common to both durable records produced by object admission.
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
-pub(super) struct ObjectIdentity {
+pub(in crate::store) struct ObjectIdentity {
     /// Nix path requested by the receiver or image builder.
     pub path: String,
     /// Exact basename used by the fragment and its metadata file.
@@ -25,6 +25,15 @@ impl ObjectIdentity {
             tree_hash: hash.parse()?,
         })
     }
+
+    /// Verify that the Nix path and its recorded basename identify the same object.
+    pub(in crate::store) fn check_name(&self, name: &str) -> Result<()> {
+        ensure!(
+            self.entry == name && entry(&self.path)? == name,
+            "object entry mismatch"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -35,7 +44,7 @@ pub(super) enum ObjectSchema {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(super) struct ObjectRecord {
+pub(in crate::store) struct ObjectRecord {
     /// Supported version of the durable logical mirror.
     #[serde(deserialize_with = "wire_string")]
     schema: ObjectSchema,

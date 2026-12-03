@@ -56,7 +56,7 @@ impl Fixture {
         let mut value = serde_json::to_value(&source)?;
         for (key, field) in json!({
             "schema":"airlock.closure-store.object-tar-fragment.v1", "entry":"object",
-            "path":"/nix/store/object", "tree_hash":"tree", "transaction":"admission",
+            "path":"/nix/store/object", "tree_hash":"0".repeat(64), "transaction":"admission",
         })
         .as_object()
         .unwrap()
@@ -68,7 +68,7 @@ impl Fixture {
             &root.join("objects/metadata/object.json"),
             &json!({
                 "schema":"airlock.closure-store.object.v2", "entry":"object", "path":"/nix/store/object",
-                "tree_hash":"tree", "tar_fragment":value, "tree_materialized":false,
+                "tree_hash":"0".repeat(64), "tar_fragment":value, "tree_materialized":false,
             }),
             0o600,
         )?;
