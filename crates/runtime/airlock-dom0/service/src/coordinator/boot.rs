@@ -626,7 +626,7 @@ impl Coordinator {
             let path = runtime()?.join("topology.json");
             public_save(&path, selected.inputs.raw())?;
             args.extend(self.boot_setup_arguments(&selected, selected.inputs.raw(), &path)?);
-            use crate::setup_config::report::{self, CompletedSetup, ExpectedSetup, Scope};
+            use crate::setup_config::report::{self, ExpectedSetup, Scope};
             let scope = if args.iter().any(|a| a == "--boot-critical") {
                 Scope::BootCritical
             } else if args.iter().any(|a| a == "--deferred") {
@@ -638,7 +638,7 @@ impl Coordinator {
             env.push(("AIRLOCK_SETUP_RUN_ID".into(), expected.run().into()));
             let result_path =
                 configured_path("AIRLOCK_LOG_DIR", "/var/log/airlock")?.join("setup-config.json");
-            let protocol = self.runner.boot_setup_protocol(selected.setup.as_str())?;
+            self.runner.boot_setup_protocol(selected.setup.as_str())?;
             report::clear_result(&result_path)?;
             self.runner.run(
                 selected.setup.as_str(),
@@ -652,13 +652,7 @@ impl Coordinator {
                     a == "--prepare-only" || a == "--backend-only" || a == "--devices-only"
                 })
             {
-                let complete = if protocol.covered() {
-                    expected.complete(&result_path)?
-                } else if protocol.bound() {
-                    expected.complete_bound(&result_path)?
-                } else {
-                    CompletedSetup::legacy(&result_path)?
-                };
+                let complete = expected.complete(&result_path)?;
                 return complete.into_boot_report(&expected)?.helper_result();
             }
             return state::read(&result_path);
@@ -724,7 +718,7 @@ impl Coordinator {
                     runtime.join("topology.json").into_os_string(),
                 ));
             }
-            let protocol = self.runner.boot_setup_protocol(selected.setup.as_str())?;
+            self.runner.boot_setup_protocol(selected.setup.as_str())?;
             let expected = crate::setup_config::report::ExpectedSetup::fresh(&scoped)?;
             env.push(("AIRLOCK_SETUP_RUN_ID".into(), expected.run().into()));
             let result_path = log.join("setup-config.json");
@@ -735,13 +729,7 @@ impl Coordinator {
                 Duration::from_secs(1800),
                 &env,
             )?;
-            let complete = if protocol.covered() {
-                expected.complete(&result_path)?
-            } else if protocol.bound() {
-                expected.complete_bound(&result_path)?
-            } else {
-                crate::setup_config::report::CompletedSetup::legacy(&result_path)?
-            };
+            let complete = expected.complete(&result_path)?;
             let result = complete.into_boot_report(&expected)?;
             self.boot_record(&selected, &names)?;
             result

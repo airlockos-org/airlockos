@@ -185,7 +185,7 @@ fn missing_publication_wrong_context_and_interruption_block_effects() {
             Err(Denial::Context)
         ));
         assert!(matches!(
-            p.batch(&gate, &c, SetupPhase::Legacy),
+            p.batch(&gate, &c, SetupPhase::Finish),
             Err(Denial::Context)
         ));
     }

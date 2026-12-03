@@ -530,17 +530,15 @@ impl<'a> HelperRequest<'a> {
     }
 }
 
-/// Fixed setup phases retain compatibility with older admitted release helpers.
+/// Fixed entry points of the admitted setup helper.
 #[derive(Clone, Copy)]
 pub enum SetupPhase {
-    /// Read-only capability query; an unsupported old helper can return an error.
+    /// Read-only protocol query.
     Protocol,
     /// Global preparation before VM reconciliation.
     Prepare,
     /// Domain-backed defaults and completion receipts after VM reconciliation.
     Finish,
-    /// Explicit legacy batch adapter; all declared VM reconciliation targets are checked.
-    Legacy,
 }
 
 /// A batch helper request covers the complete checked configuration namespace.
@@ -565,10 +563,10 @@ impl<'a> BatchRequest<'a> {
         ensures program@ == self@.0.setup.program@,
     { self.plan.setup.program.as_str() }
 
-    /// Encode only the fixed protocol/global/legacy entry modes for this topology.
+    /// Encode only the fixed protocol and global setup phases for this topology.
     pub fn arguments(&self) -> (args: Vec<String>)
         ensures self@.1 is Protocol ==> args.len() == 1 && args[0]@ == "--protocol"@,
-            !(self@.1 is Protocol) ==> args.len() == (if self@.1 is Legacy { 3usize } else { 4usize })
+            !(self@.1 is Protocol) ==> args.len() == 4usize
                 && args[0]@ == "--apply"@ && args[1]@ == "--topology"@ && args[2]@ == self@.0.setup.topology@,
             self@.1 is Prepare ==> args[3]@ == "--prepare-only"@,
             self@.1 is Finish ==> args[3]@ == "--finish-only"@,

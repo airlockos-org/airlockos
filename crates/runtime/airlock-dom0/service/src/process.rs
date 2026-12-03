@@ -16,36 +16,6 @@ const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Negotiated setup capabilities; old admitted helpers keep an explicit weaker report contract.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SetupProtocol {
-    /// Bound reports plus independently required, exact per-VM task coverage.
-    Covered,
-    /// Typed reports bound to run, configuration and finalization.
-    Bound,
-    /// Earlier Rust helper supporting split phases without bound reports.
-    UnboundNative,
-    /// Admitted shell-era batch helper with its recognized usage response.
-    Legacy,
-}
-
-impl SetupProtocol {
-    /// Native configuration uses narrow prepare, per-VM and finish stages.
-    pub(crate) fn native(self) -> bool {
-        self != Self::Legacy
-    }
-
-    /// Only v4 promises complete task accounting; v3 retains its original bound reports.
-    pub(crate) fn covered(self) -> bool {
-        self == Self::Covered
-    }
-
-    /// Only the negotiated new protocol can produce typed completion evidence.
-    pub(crate) fn bound(self) -> bool {
-        matches!(self, Self::Bound | Self::Covered)
-    }
-}
-
 /// A duplex helper has already owned the response stream and exited unsuccessfully.
 /// Its protocol error must not be followed by a second coordinator JSON reply.
 #[derive(Debug)]
@@ -540,7 +510,7 @@ impl Runner {
         self.configuration_call(request.program(), request.arguments())
     }
 
-    /// Invoke only the selected admitted global/legacy setup entry mode.
+    /// Invoke the approved global setup phase.
     pub(crate) fn configuration_batch(
         &self,
         request: airlock_deployment_core::configuration::BatchRequest<'_>,
@@ -548,11 +518,11 @@ impl Runner {
         self.configuration_call(request.program(), request.arguments())
     }
 
-    /// Select the Rust protocol or the recognized legacy usage response, refusing uncertainty.
+    /// Require the current setup protocol before invoking a deployment phase.
     pub(crate) fn configuration_protocol(
         &self,
         request: airlock_deployment_core::configuration::BatchRequest<'_>,
-    ) -> Result<SetupProtocol> {
+    ) -> Result<()> {
         let args = request
             .arguments()
             .into_iter()
@@ -567,8 +537,8 @@ impl Runner {
         Self::configuration_version(&captured)
     }
 
-    /// Negotiate an admitted boot helper using the same fail-closed protocol rules as deployment.
-    pub(crate) fn boot_setup_protocol(&self, program: &str) -> Result<SetupProtocol> {
+    /// Require the current protocol for the admitted boot helper.
+    pub(crate) fn boot_setup_protocol(&self, program: &str) -> Result<()> {
         let captured = self.capture_inner(
             OsStr::new(program),
             &["--protocol".into()],
@@ -578,28 +548,15 @@ impl Runner {
         Self::configuration_version(&captured)
     }
 
-    /// Unknown versions and failed/limited queries cannot downgrade to legacy execution.
-    fn configuration_version(captured: &Captured) -> Result<SetupProtocol> {
+    /// Reject anything other than a successful reply identifying the current protocol.
+    fn configuration_version(captured: &Captured) -> Result<()> {
         ensure!(
-            !captured.limited,
-            "setup protocol query exceeded its limits"
+            !captured.limited
+                && captured.status.success()
+                && captured.stdout == b"airlock.setup.v4\n",
+            "setup helper did not report airlock.setup.v4"
         );
-        if captured.status.success() {
-            match captured.stdout.as_slice() {
-                b"airlock.setup.v4\n" => Ok(SetupProtocol::Covered),
-                b"airlock.setup.v3\n" => Ok(SetupProtocol::Bound),
-                b"airlock.setup.v2\n" => Ok(SetupProtocol::UnboundNative),
-                _ => anyhow::bail!("unsupported setup protocol response"),
-            }
-        } else {
-            ensure!(
-                captured.status.code() == Some(1)
-                    && captured.stdout.is_empty()
-                    && captured.stderr.starts_with(b"Usage: airlock-setup-config "),
-                "setup protocol query failed without a recognized legacy response"
-            );
-            Ok(SetupProtocol::Legacy)
-        }
+        Ok(())
     }
 
     /// Fixed transaction-local receipts and staged generations, with no caller-supplied environment.
@@ -1040,45 +997,24 @@ mod tests {
         Ok(())
     }
 
-    /// Only the exact supported protocol or known old-script usage response selects execution.
     #[test]
-    fn setup_protocol_rejects_unknown_and_uncertain_responses() {
+    fn setup_protocol_requires_the_current_reply() {
         let mut output = Captured {
-            stdout: b"airlock.setup.v2\n".to_vec(),
+            stdout: b"airlock.setup.v4\n".to_vec(),
             stderr: vec![],
             status: ExitStatus::from_raw(0),
             limited: false,
         };
-        assert_eq!(
-            Runner::configuration_version(&output).unwrap(),
-            SetupProtocol::UnboundNative
-        );
-        output.stdout = b"airlock.setup.v3\n".to_vec();
-        assert_eq!(
-            Runner::configuration_version(&output).unwrap(),
-            SetupProtocol::Bound
-        );
-        output.stdout = b"airlock.setup.v4\n".to_vec();
-        assert_eq!(
-            Runner::configuration_version(&output).unwrap(),
-            SetupProtocol::Covered
-        );
-        for unexpected in [b"".as_slice(), b"airlock.setup.v5\n".as_slice()] {
+        assert!(Runner::configuration_version(&output).is_ok());
+        for unexpected in [b"".as_slice(), b"airlock.setup.v3\n", b"airlock.setup.v5\n"] {
             output.stdout = unexpected.to_vec();
             assert!(Runner::configuration_version(&output).is_err());
         }
-        output.stdout.clear();
-        output.status = ExitStatus::from_raw(1 << 8);
-        assert!(Runner::configuration_version(&output).is_err());
-        output.stderr = b"Usage: airlock-setup-config (--plan|--apply)\n".to_vec();
-        assert_eq!(
-            Runner::configuration_version(&output).unwrap(),
-            SetupProtocol::Legacy
-        );
+        output.stdout = b"airlock.setup.v4\n".to_vec();
         output.limited = true;
         assert!(Runner::configuration_version(&output).is_err());
         output.limited = false;
-        output.status = ExitStatus::from_raw(2 << 8);
+        output.status = ExitStatus::from_raw(1 << 8);
         assert!(Runner::configuration_version(&output).is_err());
     }
 }

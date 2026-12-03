@@ -497,40 +497,26 @@ impl Coordinator {
         if record.plan.pci_handoff.is_some() {
             self.pci_handoff(durable, record, recovery)?;
         }
-        use crate::setup_config::report::{CompletedSetup, ExpectedSetup};
+        use crate::setup_config::report::ExpectedSetup;
         use airlock_deployment_core::configuration::SetupPhase;
         let expected = ExpectedSetup::new(record.id.clone(), &r.raw_topology)?;
         let result_path = directory.join("setup/setup-config.json");
-        let protocol = self
-            .runner
+        self.runner
             .configuration_protocol(durable.configuration_batch(record, SetupPhase::Protocol)?)?;
         crate::setup_config::report::clear_result(&result_path)?;
-        if protocol.native() {
-            self.runner
-                .configuration_batch(durable.configuration_batch(record, SetupPhase::Prepare)?)?;
-            crate::setup_config::reconcile::apply(
-                &self.runner,
-                durable.configuration_definitions(),
-                Some((durable, record, &staged)),
-                true,
-                None,
-            )?;
-            self.runner
-                .configuration_batch(durable.configuration_batch(record, SetupPhase::Finish)?)?;
-        } else {
-            // Old admitted releases remain recoverable through their explicit,
-            // whole-namespace compatibility adapter, under the same durable gate.
-            self.runner
-                .configuration_batch(durable.configuration_batch(record, SetupPhase::Legacy)?)?;
-        }
+        self.runner
+            .configuration_batch(durable.configuration_batch(record, SetupPhase::Prepare)?)?;
+        crate::setup_config::reconcile::apply(
+            &self.runner,
+            durable.configuration_definitions(),
+            Some((durable, record, &staged)),
+            true,
+            None,
+        )?;
+        self.runner
+            .configuration_batch(durable.configuration_batch(record, SetupPhase::Finish)?)?;
 
-        let completed = if protocol.covered() {
-            expected.complete(&result_path)?
-        } else if protocol.bound() {
-            expected.complete_bound(&result_path)?
-        } else {
-            CompletedSetup::legacy(&result_path)?
-        };
+        let completed = expected.complete(&result_path)?;
         configuring.complete();
         self.finish_activation(
             activation,

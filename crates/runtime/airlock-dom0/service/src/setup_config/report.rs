@@ -33,18 +33,12 @@ pub(crate) struct ExpectedSetup {
     topology_input: Value,
 }
 
-/// Completion is native evidence or an explicitly selected admitted legacy compatibility result.
+/// Checked evidence from the finalized setup report for this invocation.
 pub(crate) struct CompletedSetup {
-    // Legacy records cannot claim the native run/configuration-binding guarantee.
-    outcome: Completion,
-}
-
-/// The legacy branch is never selected by malformed native report contents.
-enum Completion {
-    /// Verus-checked outcome from a native typed report.
-    Native(verified::CompletedSetup, Box<SetupReport>),
-    /// Old admitted helper, checked under its separate compatibility contract.
-    Legacy(boot::LegacyReport),
+    // Verus-checked binding to the run, topology, scope and complete task set.
+    evidence: verified::CompletedSetup,
+    // Report retained after the completion check.
+    report: Box<SetupReport>,
 }
 
 impl ExpectedSetup {
@@ -66,7 +60,7 @@ impl ExpectedSetup {
         Self::new(u128::from_ne_bytes(bytes).to_string().try_into()?, topology)
     }
 
-    /// Retain the requested legacy boot partition without confusing it with the whole topology.
+    /// Retain the requested boot partition without confusing it with the whole topology.
     pub(crate) fn scoped(mut self, scope: Scope) -> Self {
         self.scope = scope;
         self
@@ -79,48 +73,30 @@ impl ExpectedSetup {
 
     /// Decode once and require same-run, same-configuration, applied final completion.
     pub(crate) fn complete(&self, path: &Path) -> Result<CompletedSetup> {
-        self.complete_protocol(path, true)
-    }
-
-    /// An explicitly negotiated v3 helper retains its older bound-report guarantee.
-    pub(crate) fn complete_bound(&self, path: &Path) -> Result<CompletedSetup> {
-        self.complete_protocol(path, false)
-    }
-
-    fn complete_protocol(&self, path: &Path, task_coverage: bool) -> Result<CompletedSetup> {
         let report: SetupReport = crate::state::read(path)?;
         ensure!(
             report.scope == self.scope && report.rust_reconciled.as_ref() == Some(&report.run_id),
             "setup did not finalize the complete requested configuration"
         );
         let pending = report.evidence().pending;
-        let domains = if task_coverage {
-            tasks::domains(&self.topology_input, self.scope)?
-        } else {
-            Vec::new()
-        };
+        let domains = tasks::domains(&self.topology_input, self.scope)?;
         let outcomes = report
             .task_results
             .iter()
             .map(tasks::Outcome::verified)
             .collect::<Vec<_>>();
-        let evidence = if task_coverage {
-            verified::CompletedSetup::check_tasks(
-                self.run.as_str(), self.topology.as_str(), self.scope.as_str(),
-                report.evidence(), &domains, &outcomes,
-            )
-        } else {
-            verified::CompletedSetup::check(
-                self.run.as_str(), self.topology.as_str(), self.scope.as_str(), report.evidence(),
-            )
-        }
+        let evidence = verified::CompletedSetup::check_tasks(
+            self.run.as_str(), self.topology.as_str(), self.scope.as_str(),
+            report.evidence(), &domains, &outcomes,
+        )
         .with_context(|| format!("setup left failed, unsupported, deferred or mismatched work: run={run} expected={expected} topology={topology} expected_topology={expected_topology} scope={scope:?} status={status:?} mode={mode:?} phase={phase:?} pending={pending} unsupported={unsupported} deferred={deferred:?}",
             run = report.run_id.as_str(), expected = self.run.as_str(), topology = report.topology_hash,
             expected_topology = self.topology, scope = report.scope, status = report.status, mode = report.mode,
             phase = report.phase, unsupported = report.counts.unsupported_domains_count,
             deferred = report.restart_actions.iter().map(|event| (&event.kind, &event.field)).collect::<Vec<_>>()))?;
         Ok(CompletedSetup {
-            outcome: Completion::Native(evidence, Box::new(report)),
+            evidence,
+            report: Box::new(report),
         })
     }
 }
@@ -128,42 +104,25 @@ impl ExpectedSetup {
 impl CompletedSetup {
     /// Prevent downstream progress from substituting another attempt or effective configuration.
     pub(crate) fn require(&self, expected: &ExpectedSetup) -> Result<()> {
-        match &self.outcome {
-            Completion::Native(evidence, _) => ensure!(
-                evidence.matches(
-                    expected.run.as_str(),
-                    expected.topology.as_str(),
-                    expected.scope.as_str()
-                ),
-                "setup completion belongs to another attempt or configuration"
+        ensure!(
+            self.evidence.matches(
+                expected.run.as_str(),
+                expected.topology.as_str(),
+                expected.scope.as_str()
             ),
-            Completion::Legacy(_) => {}
-        }
+            "setup completion belongs to another attempt or configuration"
+        );
         Ok(())
     }
 
     /// Hand boot reporting the exact report that established completion for this invocation.
     pub(crate) fn into_boot_report(self, expected: &ExpectedSetup) -> Result<BootReport> {
         self.require(expected)?;
-        Ok(match self.outcome {
-            Completion::Native(_, report) => {
-                ensure!(
-                    !report.diagnostics.contains_key("boot_outcome"),
-                    "reserved boot outcome in helper report"
-                );
-                BootReport::Applied(report)
-            }
-            Completion::Legacy(report) => BootReport::Legacy(report),
-        })
-    }
-
-    /// Validate old admitted helpers without fabricating native run or configuration evidence.
-    pub(crate) fn legacy(path: &Path) -> Result<Self> {
-        let report: boot::LegacyReport = crate::state::read(path)?;
-        report.check()?;
-        Ok(Self {
-            outcome: Completion::Legacy(report),
-        })
+        ensure!(
+            !self.report.diagnostics.contains_key("boot_outcome"),
+            "reserved boot outcome in helper report"
+        );
+        Ok(BootReport::Applied(self.report))
     }
 }
 
@@ -623,8 +582,6 @@ mod tests {
         invalid["task_results"].as_array_mut().unwrap().remove(1);
         save(&path, &invalid)?;
         assert!(expected.complete(&path).is_err());
-        // Negotiation, never report contents, explicitly selects the older guarantee.
-        expected.complete_bound(&path)?;
 
         for field in [
             "task",
@@ -719,36 +676,6 @@ mod tests {
         tasks::publish(&child, &report)?;
         assert!(root.join("task-app-backend.json").exists());
         assert!(!child.join("task-app-backend.json").exists());
-        Ok(())
-    }
-
-    /// Legacy support is explicit and still refuses missing, malformed or unsuccessful outcomes.
-    #[test]
-    fn legacy_completion_never_defaults_missing_evidence() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("setup-config.json");
-        let valid = json!({"schema":"airlock.setup-config.v1", "status":"passed",
-            "unsupported_domains_count":0, "restart_required":false});
-        save(&path, &valid)?;
-        CompletedSetup::legacy(&path)?;
-        for pending in [json!([]), json!(false)] {
-            let mut value = valid.clone();
-            value["restart_required"] = pending;
-            save(&path, &value)?;
-            CompletedSetup::legacy(&path)?;
-        }
-        for field in ["status", "unsupported_domains_count", "restart_required"] {
-            let mut invalid = valid.clone();
-            invalid.as_object_mut().unwrap().remove(field);
-            save(&path, &invalid)?;
-            assert!(CompletedSetup::legacy(&path).is_err());
-        }
-        for pending in [json!(["app"]), json!(true), json!("false")] {
-            let mut invalid = valid.clone();
-            invalid["restart_required"] = pending;
-            save(&path, &invalid)?;
-            assert!(CompletedSetup::legacy(&path).is_err());
-        }
         Ok(())
     }
 }
