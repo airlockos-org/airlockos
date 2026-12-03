@@ -356,12 +356,11 @@ impl Domain {
             guivm: Option<bool>,
         }
 
-        let decoded = serde_json::to_value(&self.services)
-            .and_then(serde_json::from_value::<GuiService>);
+        let decoded =
+            serde_json::to_value(&self.services).and_then(serde_json::from_value::<GuiService>);
         decoded.is_ok_and(|services| services.guivm == Some(true))
     }
 }
-
 
 /// Read the resolved bundle source from a kernel catalog declaration.
 pub fn kernel_bundle_source(declaration: &Value) -> anyhow::Result<String> {
@@ -542,8 +541,7 @@ impl Topology {
                 );
                 let memory = props.memory;
                 ensure!(
-                    artifact.application.valid_memory(memory)
-                        && props.maxmem == memory,
+                    artifact.application.valid_memory(memory) && props.maxmem == memory,
                     "{name}: invalid Hermit memory"
                 );
                 if artifact.authority == airlock_nix_core::hermit_artifact::AuthorityMode::Normal {

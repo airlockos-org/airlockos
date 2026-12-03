@@ -5,8 +5,8 @@ use super::*;
 use airlock_nix_core::{
     identity::SourceIdentity,
     runtime::protocol::{
-        FIREWALL_SETTINGS_FILE, FirewallParameterActivation,
-        FirewallParameterStatus, FirewallSettingsUpdate, MachineFirewallStatus,
+        FIREWALL_SETTINGS_FILE, FirewallParameterActivation, FirewallParameterStatus,
+        FirewallSettingsUpdate, MachineFirewallStatus,
     },
 };
 

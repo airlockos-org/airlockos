@@ -1,9 +1,9 @@
 //! Select the configured private or admitted worker Nix store without shell-owned policy.
 
+use airlock_nix_core::builder_store::Ready;
 use airlock_nix_core::runtime::process;
 use anyhow::{Result, ensure};
 use clap::Args;
-use airlock_nix_core::builder_store::Ready;
 use std::{
     ffi::OsString,
     fs,
@@ -58,7 +58,10 @@ pub(crate) fn pinned_at(root: &Path, runtime: &Path, timeout: Duration) -> Resul
     }
     let ready: Ready =
         airlock_nix_core::state::read_json(&runtime.join("ready.json"), 1024 * 1024)?;
-    ensure!(!ready.uri.is_empty(), "worker readiness record has no store URI");
+    ensure!(
+        !ready.uri.is_empty(),
+        "worker readiness record has no store URI"
+    );
     Ok(ready.uri)
 }
 

@@ -1,8 +1,8 @@
 //! Launch a fixed smoke scenario only in the explicitly selected disposable VM.
 
 use crate::support;
-use anyhow::{Result, ensure};
 use airlock_machine_core::development::PoolAdmissionSmoke;
+use anyhow::{Result, ensure};
 use std::{path::Path, process::Command, time::Duration};
 
 pub(super) fn execute(root: &Path) -> Result<()> {

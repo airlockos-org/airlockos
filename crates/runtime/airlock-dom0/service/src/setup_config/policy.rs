@@ -24,8 +24,8 @@
 use crate::process::Runner;
 use airlock_machine_core::model::qrexec_declarations;
 use airlock_machine_planning::ipc_policy::{
-    CheckedPolicy, Installation, PolicyPaths, PublishedPolicy, RefreshKind,
-    RefreshOutcome, RefreshRequest,
+    CheckedPolicy, Installation, PolicyPaths, PublishedPolicy, RefreshKind, RefreshOutcome,
+    RefreshRequest,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;

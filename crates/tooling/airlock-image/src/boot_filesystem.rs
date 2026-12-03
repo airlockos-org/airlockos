@@ -242,7 +242,9 @@ store_formats=erofs
             let settings: ClosureSettings = serde_json::from_slice(&fs::read(settings)?)?;
             fs::create_dir_all(&out)?;
             if let Some(launcher) = launcher {
-                let roots = settings.root_paths.as_deref()
+                let roots = settings
+                    .root_paths
+                    .as_deref()
                     .filter(|roots| !roots.is_empty())
                     .context("boot preflight requires at least one system root")?;
                 let mut reports = Vec::new();

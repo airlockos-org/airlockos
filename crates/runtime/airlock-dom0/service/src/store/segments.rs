@@ -487,14 +487,21 @@ impl<'de> Deserialize<'de> for FragmentRecord {
         let document = Value::deserialize(decoder)?;
         let owner = FragmentOwner::deserialize(&document).map_err(serde::de::Error::custom)?;
         let history = History::decode(&document).map_err(serde::de::Error::custom)?;
-        Ok(Self { document, owner, history })
+        Ok(Self {
+            document,
+            owner,
+            history,
+        })
     }
 }
 
 impl FragmentRecord {
     /// Validate the owner and open the selected extent against the physical pool.
     pub(super) fn extent(&self, root: &Path, name: &str, verify: bool) -> Result<Extent> {
-        ensure!(self.owner.name()? == name, "fragment owner identity mismatch");
+        ensure!(
+            self.owner.name()? == name,
+            "fragment owner identity mismatch"
+        );
         resolve_extent(root, &self.history, verify)
     }
 }

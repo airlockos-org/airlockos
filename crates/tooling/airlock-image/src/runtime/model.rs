@@ -106,7 +106,10 @@ pub(crate) fn custom_color(domain: &Domain) -> Result<Option<String>> {
 }
 
 pub(crate) fn kernelopts(domain: &Domain) -> Result<String> {
-    let initial = domain.prefs.kernelopts.as_deref()
+    let initial = domain
+        .prefs
+        .kernelopts
+        .as_deref()
         .filter(|text| !text.is_empty())
         .unwrap_or("console=hvc0 init=/sbin/init");
     let mut words: Vec<String> = initial.split_whitespace().map(str::to_owned).collect();

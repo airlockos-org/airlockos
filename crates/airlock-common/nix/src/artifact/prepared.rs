@@ -36,7 +36,8 @@ fn verify(directory: &Path, revision: &GitRevision, count: usize) -> Result<()> 
         receipt.revision.as_ref() == Some(revision) && receipt.dirty == Some(false),
         "prepared source differs from the validated clean commit"
     );
-    let files = receipt.artifact_files
+    let files = receipt
+        .artifact_files
         .as_ref()
         .context("prepared file inventory")?;
     ensure!(
@@ -58,10 +59,7 @@ fn verify(directory: &Path, revision: &GitRevision, count: usize) -> Result<()> 
         hash.update(metadata.permissions().mode().to_le_bytes());
         hash.update(fs::read(&path)?);
         let hash = format!("{value:x}", value = hash.finalize());
-        ensure!(
-            expected == &hash,
-            "prepared source file checksum mismatch"
-        );
+        ensure!(expected == &hash, "prepared source file checksum mismatch");
         inventory.insert(name.to_string_lossy().into_owned(), hash);
     }
     let hash = format!(

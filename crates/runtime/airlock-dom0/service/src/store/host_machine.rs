@@ -70,7 +70,11 @@ fn evidence(
             #[derive(serde::Deserialize)]
             struct StagingDeclaration {
                 // Presence of this field, including an explicit null, requires staging evidence.
-                #[serde(rename = "stagedGenerations", default, deserialize_with = "present_staging")]
+                #[serde(
+                    rename = "stagedGenerations",
+                    default,
+                    deserialize_with = "present_staging"
+                )]
                 staged: bool,
             }
 
@@ -82,8 +86,7 @@ fn evidence(
 
             let manifest: StagingDeclaration = state::read(&release.path.join("release.json"))?;
             ensure!(
-                release.manifest.staged_generations.is_empty()
-                    && !manifest.staged,
+                release.manifest.staged_generations.is_empty() && !manifest.staged,
                 "missing generation map for an explicit staging declaration"
             );
             Generations::new()

@@ -77,12 +77,18 @@ impl VmObservation {
             volumes: Vec<serde::de::IgnoredAny>,
         }
 
-        Ok(VolumeObservation::deserialize(&self.snapshot)?.volumes.is_empty())
+        Ok(VolumeObservation::deserialize(&self.snapshot)?
+            .volumes
+            .is_empty())
     }
 }
 
 /// Plan custom label additions without changing existing indices or colors.
-pub(crate) fn labels(domains: &[LabelDeclaration], existing: &[Label], maximum: u32) -> Result<Vec<Label>> {
+pub(crate) fn labels(
+    domains: &[LabelDeclaration],
+    existing: &[Label],
+    maximum: u32,
+) -> Result<Vec<Label>> {
     let mut known = existing.to_vec();
     let mut additions = Vec::new();
     for domain in domains {
@@ -166,7 +172,10 @@ fn assemble_objects(
 
     let declarations = plans
         .iter()
-        .map(|vm| LabelDeclaration { label: vm.label.clone(), color: vm.color.clone() })
+        .map(|vm| LabelDeclaration {
+            label: vm.label.clone(),
+            color: vm.color.clone(),
+        })
         .collect::<Vec<_>>();
     for label in labels(&declarations, &defaults.labels, defaults.maximum)? {
         session.add_label(&label)?;

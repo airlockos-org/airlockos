@@ -256,7 +256,9 @@ fn staged(args: &Ensure) -> Result<Option<Retained<'_>>> {
                 .get(args.target.domain.as_str())
                 .map(|generation| match generation {
                     StagedGeneration::Number(number) => Ok(*number),
-                    StagedGeneration::Text(text) => text.parse().context("invalid staged generation"),
+                    StagedGeneration::Text(text) => {
+                        text.parse().context("invalid staged generation")
+                    }
                 })
                 .transpose()?
         }

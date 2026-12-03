@@ -1,8 +1,8 @@
 //! Explicitly provision and run the pinned prover; ordinary Cargo never downloads it.
 
 use crate::support;
-use anyhow::{Context, Result, ensure};
 use airlock_nix_core::verification::{VerusPin, VerusVersion};
+use anyhow::{Context, Result, ensure};
 use std::{fs, path::Path, process::Command};
 
 /// Optionally prepare tools, then verify the production crates and their dependencies.

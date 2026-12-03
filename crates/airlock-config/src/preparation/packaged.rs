@@ -90,7 +90,9 @@ pub(super) fn install(source: &Path, destination: &Path, metadata: &Path) -> Res
     }
 
     let metadata: CargoMetadata = serde_json::from_slice(&fs::read(metadata)?)?;
-    let mut reusable = !metadata.packages.iter()
+    let mut reusable = !metadata
+        .packages
+        .iter()
         .flat_map(|package| &package.targets)
         .any(|target| target.kind.iter().any(|kind| kind == "custom-build"));
     let mut inputs = BTreeMap::new();

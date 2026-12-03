@@ -124,10 +124,7 @@ pub(crate) fn main() -> Result<()> {
             );
         }
         if vm.class == "HermitVM" {
-            ensure!(
-                observed.diskless()?,
-                "Hermit acquired Linux storage"
-            );
+            ensure!(observed.diskless()?, "Hermit acquired Linux storage");
             continue;
         }
         ensure!(

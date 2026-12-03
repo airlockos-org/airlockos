@@ -49,13 +49,28 @@ pub struct GuestFeatures {
     )]
     firewall_settings_source: Option<Feature<String>>,
     // GUI VM authorized to use the clipboard service.
-    #[serde(rename = "airlock-clipboard-authority", default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "airlock-clipboard-authority",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     clipboard_authority: Option<ProviderClaim>,
     // Clipboard service VM required by a client.
-    #[serde(rename = "airlock-clipboard-service", default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "airlock-clipboard-service",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     clipboard_service: Option<ProviderClaim>,
     // Opt-in to automatic assignment of network PCI devices.
-    #[serde(rename = "airlock-auto-network-pci", default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "airlock-auto-network-pci",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     auto_network_pci: Option<Feature<String>>,
     // Other feature values belong to Qubes or separate Airlock protocols.
     #[serde(flatten)]
@@ -150,7 +165,9 @@ impl GuestFeatures {
 
     /// Observe both explicit clipboard relationships, retaining malformed claims.
     pub fn clipboard_providers(&self) -> impl Iterator<Item = &ProviderClaim> {
-        self.clipboard_authority.iter().chain(self.clipboard_service.iter())
+        self.clipboard_authority
+            .iter()
+            .chain(self.clipboard_service.iter())
     }
 
     /// Whether this domain explicitly opts into automatic network PCI assignment.

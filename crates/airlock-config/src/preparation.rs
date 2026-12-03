@@ -103,7 +103,9 @@ fn snapshot(source: &Path, destination: &Path) -> Result<BTreeMap<String, String
             airlock_nix_core::configuration::CapturedSource {
                 revision: revision.trim().parse()?,
                 timestamp: Some(timestamp.trim().parse()?),
-                dirty: Some(!git(source, &["status", "--porcelain", "--untracked-files=no"])?.is_empty()),
+                dirty: Some(
+                    !git(source, &["status", "--porcelain", "--untracked-files=no"])?.is_empty(),
+                ),
             },
         )?)?,
     )?;

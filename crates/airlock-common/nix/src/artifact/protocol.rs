@@ -49,7 +49,12 @@ pub struct Probe<'a> {
     #[serde(flatten)]
     pub source: OfferedSource<'a>,
     // Registration is exclusive to protected build inventory messages.
-    #[serde(rename = "build_registration", default, skip_serializing, deserialize_with = "reject_probe_registration")]
+    #[serde(
+        rename = "build_registration",
+        default,
+        skip_serializing,
+        deserialize_with = "reject_probe_registration"
+    )]
     _registration: (),
 }
 
@@ -64,9 +69,7 @@ impl<'a> Probe<'a> {
     }
 }
 
-fn reject_probe_registration<'de, D: serde::Deserializer<'de>>(
-    _: D,
-) -> Result<(), D::Error> {
+fn reject_probe_registration<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
     Err(serde::de::Error::custom(
         "build registration requires protected build admission",
     ))

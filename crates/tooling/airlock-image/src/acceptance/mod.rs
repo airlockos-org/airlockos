@@ -207,8 +207,9 @@ fn git(args: &Args, arguments: &[&str]) -> Result<String> {
 
 /// Bind offline trials to a clean source revision and every byte in its prepared machine tree.
 fn prepared_identity(args: &Args, inputs: &Inputs) -> Result<String> {
-    let source: airlock_nix_core::configuration::CapturedSource =
-        serde_json::from_reader(fs::File::open(args.prepared_machine.join("airlock-source.json"))?)?;
+    let source: airlock_nix_core::configuration::CapturedSource = serde_json::from_reader(
+        fs::File::open(args.prepared_machine.join("airlock-source.json"))?,
+    )?;
     ensure!(
         source.revision.as_str() == inputs.revision && source.dirty == Some(false),
         "prepared machine does not match the committed source"
@@ -682,8 +683,10 @@ fn assemble(
     }
     let captured = <CapturedHashes as serde::Deserialize>::deserialize(identity_value)?;
     let matches = || -> Result<bool> {
-        Ok(file_digest(&snapshot.path().join("seed.tar.gz"))? == captured.hashes.seed_archive
-            && file_digest(&snapshot.path().join("inputs.json"))? == captured.hashes.manifest)
+        Ok(
+            file_digest(&snapshot.path().join("seed.tar.gz"))? == captured.hashes.seed_archive
+                && file_digest(&snapshot.path().join("inputs.json"))? == captured.hashes.manifest,
+        )
     };
     ensure!(matches()?, "image input snapshot changed before assembly");
 

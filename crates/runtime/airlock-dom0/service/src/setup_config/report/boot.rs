@@ -117,7 +117,9 @@ struct HandoffHeader {
     other: Map<String, Value>,
 }
 
-fn boot_outcome<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<BootOutcome>, D::Error> {
+fn boot_outcome<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<BootOutcome>, D::Error> {
     BootOutcome::deserialize(decoder).map(Some)
 }
 

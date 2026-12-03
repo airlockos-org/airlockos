@@ -30,8 +30,12 @@ fn checked_descriptor(payload: NixValue) -> NixValue {
             .call(NixValue::list(fields))
     };
     let common = strings(vec![backend.clone().select("system.source")]);
-    let native = strings(vec![backend.clone().select("artifact.executable")])
-        .and(payload.clone().select("rootMetadata").equals(NixValue::null()));
+    let native = strings(vec![backend.clone().select("artifact.executable")]).and(
+        payload
+            .clone()
+            .select("rootMetadata")
+            .equals(NixValue::null()),
+    );
     let linux = strings(vec![
         backend.clone().select("root.source"),
         backend.select("store.source"),

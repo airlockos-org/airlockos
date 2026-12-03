@@ -66,7 +66,12 @@ pub(super) struct BlobMap {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) refreshed_at: Option<String>,
     /// Obsolete single-blob layouts are not supported.
-    #[serde(rename = "central_blob", default, deserialize_with = "reject_central_blob", skip_serializing)]
+    #[serde(
+        rename = "central_blob",
+        default,
+        deserialize_with = "reject_central_blob",
+        skip_serializing
+    )]
     _legacy_blob: (),
     /// Other protocol fields identify the logical view and metadata image.
     #[serde(flatten)]

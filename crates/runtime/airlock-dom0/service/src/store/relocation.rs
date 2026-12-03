@@ -252,7 +252,10 @@ fn write_mirror(
     let Value::Object(fields) = fields else {
         anyhow::bail!("invalid mirror update");
     };
-    object.as_object_mut().context("invalid object mirror")?.extend(fields);
+    object
+        .as_object_mut()
+        .context("invalid object mirror")?
+        .extend(fields);
     let path = root.join("objects/metadata").join(format!("{name}.json"));
     pool_path(root, &path)?;
     write(&path, &object, 0o644)?;
@@ -365,12 +368,15 @@ pub(super) fn refresh_maps(root: &Path) -> Result<Vec<PathBuf>> {
             let blob = segments::blob(root, &item.segment_id)?;
             ensure!(item.segment_blob == blob, "view blob identity mismatch");
             let meta = segments::SegmentHeader::load(root, &item.segment_id)?;
-            segments.insert(item.segment_id.clone(), views::MapSegment {
-                id: item.segment_id.clone(),
-                blob,
-                size: fs::metadata(&item.segment_blob)?.len(),
-                status: meta.status,
-            });
+            segments.insert(
+                item.segment_id.clone(),
+                views::MapSegment {
+                    id: item.segment_id.clone(),
+                    blob,
+                    size: fs::metadata(&item.segment_blob)?.len(),
+                    status: meta.status,
+                },
+            );
         }
         let new_segments: Vec<_> = segments.into_values().collect();
         changed |= serde_json::to_value(&map.segments)? != serde_json::to_value(&new_segments)?;

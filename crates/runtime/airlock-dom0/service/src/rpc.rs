@@ -333,7 +333,9 @@ impl Receiver {
             let response: FailureFields =
                 airlock_nix_core::state::parse_json(&output.stdout, Path::new("<coordinator>"))
                     .unwrap_or_default();
-            let detail = response.error.clone()
+            let detail = response
+                .error
+                .clone()
                 .unwrap_or_else(|| String::from_utf8_lossy(&output.stderr).trim().to_owned());
             return Err(RemoteFailure {
                 detail: if detail.is_empty() {
