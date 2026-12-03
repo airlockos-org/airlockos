@@ -59,7 +59,7 @@ pub fn plan(
         Err(error) => return Err(error.into()),
     }
 
-    let expected = serde_json::to_value(inspect_files(before, after, running)?)?;
+    let expected = inspect_files(before, after, running)?;
     let baseline = output.join("baseline");
     let candidate = output.join("candidate");
     let host = snapshot(before, &baseline)?;
@@ -94,15 +94,15 @@ pub fn plan(
     if !result.status.success() {
         // The service emits protocol errors as JSON on stdout; CLI/loader errors
         // can instead arrive on stderr. Keep both original streams on disk.
-        let message = serde_json::from_slice::<Value>(&result.stdout)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| String::from_utf8_lossy(&result.stderr).into_owned());
+        let message = serde_json::from_slice::<airlock_nix_core::runtime::process::RpcFailure>(
+            &result.stdout,
+        )
+        .ok()
+        .and_then(|failure| match failure.error {
+            Value::String(message) => Some(message),
+            _ => None,
+        })
+        .unwrap_or_else(|| String::from_utf8_lossy(&result.stderr).into_owned());
         return Err(format!(
             "existing Airlock planner rejected inspection ({status}): {message}",
             status = result.status,
@@ -111,9 +111,9 @@ pub fn plan(
     }
 
     let value: Value = serde_json::from_slice(&result.stdout)?;
-    let _: Inspection = serde::Deserialize::deserialize(&value)?;
-
-    if value != expected {
+    let observed: Inspection = serde::Deserialize::deserialize(&value)?;
+    // Keep the full-document parity check so added or normalized fields cannot disappear.
+    if observed != expected || value != serde_json::to_value(&observed)? {
         return Err("service inspection differs from the shared planning library".into());
     }
 

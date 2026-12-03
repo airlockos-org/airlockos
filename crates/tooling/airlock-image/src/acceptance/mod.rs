@@ -426,7 +426,7 @@ struct AcceptanceReceipt {
     evidence: BTreeMap<String, TrialEvidence>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct TrialEvidence {
     // Path to the captured scenario output.
@@ -519,14 +519,74 @@ fn lock(path: &Path, reason: &str) -> Result<File> {
     Ok(file)
 }
 
-fn run_gate(args: &Args, report: &mut Value, output: Option<&Path>) -> Result<()> {
+#[derive(Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum GateStatus {
+    /// Evidence may be partial while the gate is running.
+    #[default]
+    Running,
+    /// All requested trials and assembly completed.
+    Passed,
+    /// The gate stopped before completing its requested work.
+    Failed,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CacheUse {
+    /// Verified previous trial evidence was reused.
+    Hit,
+    /// No valid evidence was cached.
+    Miss,
+    /// The caller requested a new trial despite any cached result.
+    Forced,
+}
+
+#[derive(Default, Serialize)]
+struct GateReport {
+    /// Wire version of the operator report.
+    schema: &'static str,
+    /// Current gate outcome.
+    status: GateStatus,
+    /// Completed trial results, including partial progress after failure.
+    scenarios: BTreeMap<String, TrialResult>,
+    /// Digest covering the captured inputs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
+    /// Candidate source revision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+    /// Candidate lock digest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lock_hash: Option<String>,
+    /// Count of admitted baseline store paths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    baseline_paths: Option<usize>,
+    /// Whether this invocation reused cached trials.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache: Option<CacheUse>,
+    /// Files captured for each completed scenario.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<BTreeMap<String, TrialEvidence>>,
+    /// Cache receipt selected after verifying every trial.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt: Option<PathBuf>,
+    /// Successful publication of the image link, when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_status: Option<AttemptStatus>,
+    /// Operator diagnostic from the first failing gate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn run_gate(args: &Args, report: &mut GateReport, output: Option<&Path>) -> Result<()> {
     let acceptance = airlock_nix_core::runtime::progress::Span::start("offline-acceptance");
     let inputs = inputs(args)?;
     let (identity_value, fingerprint) = identity(args, &inputs)?;
-    report["fingerprint"] = json!(fingerprint);
-    report["revision"] = json!(inputs.revision);
-    report["lock_hash"] = json!(inputs.lock_hash);
-    report["baseline_paths"] = json!(inputs.paths.len());
+    report.fingerprint = Some(fingerprint.clone());
+    report.revision = Some(inputs.revision.clone());
+    report.lock_hash = Some(inputs.lock_hash.clone());
+    report.baseline_paths = Some(inputs.paths.len());
 
     let receipt_path = args.cache_dir.join(format!("{fingerprint}.json"));
     let _lock = lock(
@@ -536,13 +596,17 @@ fn run_gate(args: &Args, report: &mut Value, output: Option<&Path>) -> Result<()
     if let Some(cached) =
         valid_receipt(&receipt_path, &fingerprint, &identity_value).filter(|_| !args.force)
     {
-        report["cache"] = json!("hit");
-        report["scenarios"] = serde_json::to_value(cached.scenarios)?;
-        report["evidence"] = serde_json::to_value(cached.evidence)?;
+        report.cache = Some(CacheUse::Hit);
+        report.scenarios = cached.scenarios;
+        report.evidence = Some(cached.evidence);
         println!("offline builder acceptance: cache hit {fingerprint}");
     } else {
         let cache = if args.force { "forced" } else { "miss" };
-        report["cache"] = json!(cache);
+        report.cache = Some(if args.force {
+            CacheUse::Forced
+        } else {
+            CacheUse::Miss
+        });
         println!("offline builder acceptance: {cache} {fingerprint}");
         if receipt_path.try_exists()? {
             fs::remove_file(&receipt_path)?;
@@ -558,12 +622,10 @@ fn run_gate(args: &Args, report: &mut Value, output: Option<&Path>) -> Result<()
         let temporary = tempfile::Builder::new()
             .prefix("offline-builder-gate-")
             .tempdir_in(&args.temporary_root)?;
-        let mut scenarios = BTreeMap::new();
         let trials = (|| -> Result<()> {
             for (name, change) in SCENARIOS {
                 let result = trial::run(args, name, change, &inputs, &logs, temporary.path())?;
-                report["scenarios"][name] = serde_json::to_value(&result)?;
-                scenarios.insert(name.to_owned(), result);
+                report.scenarios.insert(name.to_owned(), result);
             }
 
             Ok(())
@@ -592,7 +654,7 @@ fn run_gate(args: &Args, report: &mut Value, output: Option<&Path>) -> Result<()
                 Ok(((*name).to_owned(), files))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
-        report["evidence"] = serde_json::to_value(&evidence)?;
+        report.evidence = Some(evidence.clone());
 
         source_unchanged(args, &inputs)?;
         ensure!(
@@ -606,7 +668,7 @@ fn run_gate(args: &Args, report: &mut Value, output: Option<&Path>) -> Result<()
                 status: AttemptStatus::Passed,
                 fingerprint: fingerprint.clone(),
                 identity: identity_value.clone(),
-                scenarios,
+                scenarios: report.scenarios.clone(),
                 evidence,
             },
         )?;
@@ -617,14 +679,14 @@ fn run_gate(args: &Args, report: &mut Value, output: Option<&Path>) -> Result<()
         identity(args, &inputs)?.1 == fingerprint,
         "builder inputs changed before image assembly"
     );
-    report["receipt"] = json!(receipt_path);
+    report.receipt = Some(receipt_path);
     acceptance.complete();
     if let Some(output) = output {
         airlock_nix_core::runtime::progress::phase("image-assembly", || {
             assemble(args, &inputs, &identity_value, &fingerprint, report, output)
         })?;
     }
-    report["status"] = json!("passed");
+    report.status = GateStatus::Passed;
     Ok(())
 }
 
@@ -669,7 +731,7 @@ fn assemble(
     inputs: &Inputs,
     identity_value: &Value,
     fingerprint: &str,
-    report: &mut Value,
+    report: &mut GateReport,
     final_link: &Path,
 ) -> Result<()> {
     let parent = args.cache_dir.join("snapshots");
@@ -751,7 +813,7 @@ fn assemble(
         "Nix published an unexpected image result"
     );
     File::open(link_parent)?.sync_all()?;
-    report["image_status"] = json!("passed");
+    report.image_status = Some(AttemptStatus::Passed);
     Ok(())
 }
 
@@ -792,11 +854,14 @@ pub(crate) fn main() -> Result<()> {
         })
         .transpose()?;
 
-    let mut report = json!({"schema":REPORT_SCHEMA,"status":"running","scenarios":{}});
+    let mut report = GateReport {
+        schema: REPORT_SCHEMA,
+        ..GateReport::default()
+    };
     let outcome = run_gate(&args, &mut report, output.as_deref());
     if let Err(error) = &outcome {
-        report["status"] = json!("failed");
-        report["error"] = json!(format!("{error:#}"));
+        report.status = GateStatus::Failed;
+        report.error = Some(format!("{error:#}"));
         println!("offline builder acceptance: failure: {error:#}");
     }
 

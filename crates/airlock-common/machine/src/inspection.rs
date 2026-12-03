@@ -46,7 +46,7 @@ impl MachineView<'_> {
 }
 
 /// Authority explicitly limited to a local explanation of supplied configurations.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum InspectionAuthority {
     /// No build completion, runtime admission or activation permission is implied.
     #[serde(rename = "local-inspection-only")]
@@ -54,7 +54,7 @@ pub enum InspectionAuthority {
 }
 
 /// Pure planning result with the same wire shape as the dom0 inspection command.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Inspection {
     /// Explicitly distinguishes inspection from a protected deployment decision.
     pub authority: InspectionAuthority,
