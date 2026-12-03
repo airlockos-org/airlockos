@@ -44,7 +44,7 @@ pub(super) fn optional(path: &Path) -> Value {
 }
 
 /// Publish one complete informational JSON receipt, without claiming filesystem durability.
-pub(super) fn save(path: &Path, value: &Value) -> Result<()> {
+pub(super) fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     crate::setup_config::report::save(path, value)
 }
 

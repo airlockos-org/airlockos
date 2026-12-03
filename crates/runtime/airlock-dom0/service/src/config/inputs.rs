@@ -2,44 +2,18 @@
 
 use super::io::{self, Operation};
 use crate::process::Files;
+use airlock_nix_core::configuration::{
+    ConfigurationInputs, ConfigurationInputsSchema, INPUT_NAMES, InstalledInputs,
+};
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, write::GzEncoder};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
 };
-
-/// Fixed input set already consumed by configuration authoring and validation.
-const INPUTS: &[(&str, &str)] = &[
-    ("nixpkgs", "nixpkgs"),
-    ("nixpkgs-libvirt_10_5", "nixpkgsLibvirt105"),
-    ("nixos-qubes", "nixosQubes"),
-    ("airlock-support", "airlockSupport"),
-    ("airlock-apps", "airlockApps"),
-];
-
-/// Find the root store object without losing a manifest's path into that object.
-fn store_root(source: &str) -> Result<PathBuf> {
-    let suffix = source
-        .strip_prefix("/nix/store/")
-        .context("config input is not a Nix store path")?;
-    let name = suffix
-        .split('/')
-        .next()
-        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
-        .context("config input has no store object identity")?;
-    ensure!(
-        !source.contains("//")
-            && !Path::new(source)
-                .components()
-                .any(|part| matches!(part, std::path::Component::ParentDir)),
-        "unsafe config input path"
-    );
-    Ok(PathBuf::from("/nix/store").join(name))
-}
 
 /// Export the exact manifest roots, rejecting references that would import runtime dependencies.
 pub(super) fn execute() -> Result<()> {
@@ -59,52 +33,45 @@ pub(super) fn execute() -> Result<()> {
     let result: Result<()> = (|| {
         let temporary = tempfile::tempdir()?;
         let manifest = if manifest_path.is_file() {
-            Some(crate::state::configuration::<Value>(&manifest_path)?)
+            Some(ConfigurationInputs::from(crate::state::configuration::<
+                InstalledInputs,
+            >(&manifest_path)?))
         } else {
             None
         };
-        let mut normalized = json!({"schema":"airlock.config-inputs.v1","inputs":{}});
-        for (name, legacy) in INPUTS {
+        let mut normalized = ConfigurationInputs {
+            schema: ConfigurationInputsSchema::V1,
+            inputs: BTreeMap::new(),
+        };
+        for name in INPUT_NAMES {
             ensure!(
                 root.join(name).is_dir(),
                 "missing config input directory: {root}/{name}",
                 root = root.display()
             );
             let source = match &manifest {
-                Some(manifest) => {
-                    let value = if manifest["schema"] == "airlock.config-inputs.v1"
-                        && manifest["inputs"].is_object()
-                    {
-                        &manifest["inputs"][*name]
-                    } else {
-                        &manifest[*legacy]
-                    };
-                    value
-                        .as_str()
-                        .filter(|source| !source.is_empty())
-                        .with_context(|| {
-                            format!("config input manifest is missing path for: {name}")
-                        })?
-                        .to_owned()
-                }
+                Some(manifest) => manifest
+                    .inputs
+                    .get(name)
+                    .with_context(|| format!("config input manifest is missing path for {name}"))?
+                    .clone(),
                 None => fs::canonicalize(root.join(name))?
                     .to_str()
                     .context("non-UTF-8 config input path")?
-                    .into(),
+                    .parse()?,
             };
-            let store = store_root(&source)?;
-            let references = operation.text(
-                "nix-store",
-                &["-q", "--references", store.to_str().unwrap()],
-            )?;
+            let object = source.object();
+            let store = Path::new(object.as_str());
+            let references =
+                operation.text("nix-store", &["-q", "--references", object.as_str()])?;
             ensure!(
                 references
                     .lines()
                     .all(|reference| reference == store.to_string_lossy()),
                 "config input has Nix store references and would pull runtime baggage: {name} -> {references}"
             );
-            roots.insert(store);
-            normalized["inputs"][*name] = json!(source);
+            roots.insert(store.to_owned());
+            normalized.inputs.insert(name.into(), source);
         }
         io::save(&temporary.path().join("manifest.json"), &normalized)?;
         let mut paths = File::create(temporary.path().join("store-paths"))?;

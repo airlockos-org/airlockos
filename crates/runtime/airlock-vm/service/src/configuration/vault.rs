@@ -1,5 +1,7 @@
 //! Archive validated source and deployment evidence without editing staging or evaluating received source.
 
+use airlock_nix_core::configuration::{CandidateManifest, CandidateSchema};
+
 use super::{Config, io, workspace};
 use airlock_nix_core::{
     configuration::{
@@ -216,7 +218,13 @@ pub(super) fn init(config: &Config) -> Result<()> {
     )?;
     io::save(
         &archive.join("manifest.json"),
-        &json!({"schema":"airlock.config-candidate.v1","commit":revision,"branch":"main","source_role":"sys-config-vault","source":"initial-runtime-config"}),
+        &CandidateManifest {
+            schema: CandidateSchema::V1,
+            commit: revision.clone(),
+            branch: Some("main".into()),
+            source_role: Some("sys-config-vault".parse()?),
+            details: [("source".into(), json!("initial-runtime-config"))].into(),
+        },
     )?;
     // Archive committed files only; authoring outputs must not enter the vault snapshot.
     let snapshot = archive.join("snapshot");
@@ -276,10 +284,10 @@ pub(super) fn export(config: &Config) -> Result<()> {
         .context("vault has no current candidate")?
         .parse()?;
     let directory = repo.join("candidates").join(selected.as_str());
-    let manifest = io::read(&directory.join("manifest.json"))?;
+    let manifest: CandidateManifest =
+        airlock_nix_core::state::read_json(&directory.join("manifest.json"), 16 * 1024 * 1024)?;
     ensure!(
-        manifest["schema"] == "airlock.config-candidate.v1"
-            && manifest["commit"] == selected.as_str(),
+        manifest.commit == selected,
         "current config manifest does not match selected candidate"
     );
     io::export(&directory, &["config.bundle", "manifest.json"])
@@ -290,7 +298,7 @@ pub(super) fn candidate(config: &Config) -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let archive = io::receive(temporary.path())?;
     io::unpack(&archive, temporary.path(), CANDIDATE, &CANDIDATE[..5])?;
-    let (revision, _) = io::bundle(temporary.path())?;
+    let revision = io::bundle(temporary.path())?.commit;
     let validation: ValidationRecord = airlock_nix_core::state::read_json(
         &temporary.path().join("validation.json"),
         16 * 1024 * 1024,

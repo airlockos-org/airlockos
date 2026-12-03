@@ -1,5 +1,13 @@
 //! Preserve editable work while importing or exporting the staging role's source artifacts.
 
+use airlock_nix_core::{
+    admission::CheckStatus,
+    configuration::{
+        CandidateManifest, CandidateSchema, StagingImportReceipt, StagingImportSchema,
+        StagingImportStatus,
+    },
+};
+
 use super::{Config, io};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
@@ -18,7 +26,7 @@ pub(super) fn export(config: &Config) -> Result<()> {
         "config staging worktree is dirty; commit changes before export\n{dirty}"
     );
     let temporary = tempfile::tempdir()?;
-    let commit = io::git(&repo, &["rev-parse", "HEAD"])?;
+    let commit = io::git(&repo, &["rev-parse", "HEAD"])?.parse()?;
     let branch = io::git(&repo, &["symbolic-ref", "--short", "HEAD"])?;
     let bundle = temporary.path().join("config.bundle");
     io::git(
@@ -33,7 +41,13 @@ pub(super) fn export(config: &Config) -> Result<()> {
     )?;
     io::save(
         &temporary.path().join("manifest.json"),
-        &json!({"schema":"airlock.config-candidate.v1","commit":commit,"branch":branch,"source_role":"sys-config-staging"}),
+        &CandidateManifest {
+            schema: CandidateSchema::V1,
+            commit,
+            branch: Some(branch),
+            source_role: Some("sys-config-staging".parse()?),
+            details: Default::default(),
+        },
     )?;
     io::export(temporary.path(), &["config.bundle", "manifest.json"])
 }
@@ -49,8 +63,9 @@ pub(super) fn import(config: &Config) -> Result<()> {
         &["config.bundle", "manifest.json"],
         &["config.bundle", "manifest.json"],
     )?;
-    let (commit, manifest) = io::bundle(temporary.path())?;
-    let branch = manifest["branch"].as_str().unwrap_or("main");
+    let manifest = io::bundle(temporary.path())?;
+    let commit = manifest.commit;
+    let branch = manifest.branch.as_deref().unwrap_or("main");
     ensure!(
         !branch.is_empty()
             && branch
@@ -60,19 +75,19 @@ pub(super) fn import(config: &Config) -> Result<()> {
     );
     io::run(Command::new("git").args(["check-ref-format", "--branch", branch]))?;
     let mut dirty = String::new();
-    let mut current = String::new();
-    let mut status = "imported";
+    let mut current = None;
+    let mut status = StagingImportStatus::Imported;
     let mut reason = "staging initialized from sys-config-vault current";
     let replace = if repo.join(".git").is_dir() {
         dirty = io::git(&repo, &["status", "--porcelain"])?;
         match io::git(&repo, &["rev-parse", "HEAD"]) {
             Ok(value) => {
-                current = value;
-                if current == commit.as_str() && dirty.is_empty() {
-                    status = "current";
+                current = Some(value.parse()?);
+                if current.as_ref() == Some(&commit) && dirty.is_empty() {
+                    status = StagingImportStatus::Current;
                     reason = "staging already matches sys-config-vault current";
                 } else {
-                    status = "skipped";
+                    status = StagingImportStatus::Skipped;
                     reason = if dirty.is_empty() {
                         "staging already has a different committed worktree"
                     } else {
@@ -83,13 +98,13 @@ pub(super) fn import(config: &Config) -> Result<()> {
             }
             Err(_) if dirty.is_empty() => true,
             Err(_) => {
-                status = "skipped";
+                status = StagingImportStatus::Skipped;
                 reason = "staging empty Git repo is dirty; refusing to overwrite";
                 false
             }
         }
     } else if repo.exists() && fs::read_dir(&repo)?.next().is_some() {
-        status = "skipped";
+        status = StagingImportStatus::Skipped;
         reason = "staging path exists and is not an empty Git repository";
         false
     } else {
@@ -108,12 +123,19 @@ pub(super) fn import(config: &Config) -> Result<()> {
             fs::remove_dir_all(&repo)?;
         }
         fs::rename(target, &repo)?;
-        current = commit.to_string();
+        current = Some(commit.clone());
     }
-    println!(
-        "{receipt}",
-        receipt = json!({"schema":"airlock.config-staging-import-current.v1","status":"passed","import_status":status,"reason":reason,"repo":repo,"current_commit":current,"candidate_commit":commit,"dirty":dirty})
-    );
+    let receipt = StagingImportReceipt {
+        schema: StagingImportSchema::V1,
+        status: CheckStatus::Passed,
+        import_status: status,
+        reason: reason.into(),
+        repo,
+        current_commit: current,
+        candidate_commit: commit,
+        dirty,
+    };
+    println!("{receipt}", receipt = serde_json::to_string(&receipt)?);
     Ok(())
 }
 

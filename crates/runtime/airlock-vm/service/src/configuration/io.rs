@@ -1,6 +1,6 @@
 //! Inert archive handling and bounded helper execution for VM-local configuration protocols.
 
-use airlock_nix_core::{identity::GitRevision, runtime::process};
+use airlock_nix_core::{configuration::CandidateManifest, identity::GitRevision, runtime::process};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
@@ -28,7 +28,7 @@ pub(super) fn read(path: &Path) -> Result<Value> {
 }
 
 /// Replace an informational receipt atomically within its existing parent directory.
-pub(super) fn save(path: &Path, value: &Value) -> Result<()> {
+pub(super) fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     let mut temporary =
         tempfile::NamedTempFile::new_in(path.parent().context("receipt directory")?)?;
     serde_json::to_writer_pretty(&mut temporary, value)?;
@@ -157,16 +157,9 @@ pub(super) fn export(directory: &Path, members: &[&str]) -> Result<()> {
 }
 
 /// Verify a bundle independently of any staging/vault repository and bind it to the manifest commit.
-pub(super) fn bundle(directory: &Path) -> Result<(GitRevision, Value)> {
-    let manifest = read(&directory.join("manifest.json"))?;
-    ensure!(
-        manifest["schema"] == "airlock.config-candidate.v1",
-        "unsupported candidate manifest schema"
-    );
-    let commit: GitRevision = manifest["commit"]
-        .as_str()
-        .context("candidate manifest has no commit")?
-        .parse()?;
+pub(super) fn bundle(directory: &Path) -> Result<CandidateManifest> {
+    let manifest: CandidateManifest =
+        airlock_nix_core::state::read_json(&directory.join("manifest.json"), 16 * 1024 * 1024)?;
     let repo = directory.join("verify.git");
     run(Command::new("git")
         .args(["init", "--bare", "-b", "main"])
@@ -183,10 +176,10 @@ pub(super) fn bundle(directory: &Path) -> Result<(GitRevision, Value)> {
     fs::write(directory.join("bundle-verify.log"), verification)?;
     let heads = git(&repo, &["bundle", "list-heads", bundle.to_str().unwrap()])?;
     ensure!(
-        heads.split_whitespace().next() == Some(commit.as_str()),
+        heads.split_whitespace().next() == Some(manifest.commit.as_str()),
         "candidate bundle commit does not match manifest commit"
     );
-    Ok((commit, manifest))
+    Ok(manifest)
 }
 
 /// Clone the selected revision and return its exact source tree for observation or archival.

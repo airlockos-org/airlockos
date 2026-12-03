@@ -1,8 +1,12 @@
 //! Initialize staging from the existing vault-current protocol without replacing a staged worktree.
 
 use super::io::{self, Operation};
+use airlock_nix_core::{
+    admission::CheckStatus,
+    configuration::{CandidateManifest, StagingImportReceipt},
+};
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     fs,
     os::unix::fs::FileTypeExt,
@@ -103,15 +107,9 @@ pub(super) fn execute() -> Result<()> {
             &["config.bundle", "manifest.json"],
             &["config.bundle", "manifest.json"],
         )?;
-        let manifest: Value = crate::state::read(&temporary.path().join("manifest.json"))?;
-        ensure!(
-            manifest["schema"] == "airlock.config-candidate.v1",
-            "vault current manifest is invalid"
-        );
-        commit = manifest["commit"]
-            .as_str()
-            .context("vault current manifest has no commit")?
-            .into();
+        let manifest: CandidateManifest =
+            crate::state::read(&temporary.path().join("manifest.json"))?;
+        commit = manifest.commit.to_string();
         io::save(
             &operation.file("config-current-bootstrap-manifest.json"),
             &manifest,
@@ -125,12 +123,12 @@ pub(super) fn execute() -> Result<()> {
             &output,
             &import_errors,
         )?;
-        let reply: Value = crate::state::read(&output)?;
+        let reply: StagingImportReceipt = crate::state::read(&output)?;
         ensure!(
-            reply["schema"] == "airlock.config-staging-import-current.v1"
-                && reply["status"] == "passed",
-            "staging import did not emit a passing result"
+            reply.status == CheckStatus::Passed && reply.candidate_commit == manifest.commit,
+            "staging import did not report success for the vault candidate"
         );
+
         Ok(())
     })();
     let mut receipt = json!({"schema":"airlock.config-current-bootstrap.v1","status":if result.is_ok() {"passed"} else {"failed"},"reason":match &result {Ok(())=>"sys-config-vault current exported and sys-config-staging initialized".into(),Err(error)=>format!("{error:#}")},"vault":vault,"staging":staging,"export_service":export,"import_service":import,"candidate_commit":commit,"archive_bytes":archive.metadata().map(|metadata| metadata.len()).unwrap_or(0),"import":io::optional(&output)});

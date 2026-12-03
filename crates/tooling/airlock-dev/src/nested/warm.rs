@@ -141,37 +141,26 @@ pub(super) fn execute(context: &Context) -> Result<()> {
             domains.push(json!({"domain":domain,"system":system,"root":root,"store":store}));
         }
     }
-    let mut inputs = BTreeMap::new();
     let mut input_sources = BTreeSet::new();
-    if inputs_enabled {
+    let inputs = if inputs_enabled {
+        use airlock_nix_core::configuration::{ConfigurationInputs, EvaluatedInputs};
+
         let evaluated = evaluate(
             context,
             "airlock.configInputs",
             "vm-gui-current-config-inputs.json",
         )?;
-        for (name, key) in [
-            ("nixpkgs", "nixpkgs"),
-            ("nixpkgs-libvirt_10_5", "nixpkgsLibvirt105"),
-            ("nixos-qubes", "nixosQubes"),
-            ("airlock-support", "airlockSupport"),
-        ] {
-            let source = evaluated[key]
-                .as_str()
-                .filter(|value| value.starts_with("/nix/store/"))
-                .context(format!("missing immutable input {key}"))?;
-            inputs.insert(name.to_owned(), source.to_owned());
-        }
-        // Newer source manifests include the Rust authoring seed in addition to the legacy four roots.
-        if let Some(source) = evaluated["airlockApps"].as_str() {
-            ensure!(source.starts_with("/nix/store/"), "invalid authoring input");
-            inputs.insert("airlock-apps".into(), source.into());
-        }
-        roots(&json!(inputs), &mut input_sources);
+        let inputs =
+            ConfigurationInputs::from(serde_json::from_value::<EvaluatedInputs>(evaluated)?);
+        input_sources.extend(inputs.inputs.values().map(|path| path.object().to_string()));
         context.save(
             "vm-gui-current-config-inputs-manifest.json",
-            &json!({"schema":"airlock.config-inputs.v1","inputs":inputs}),
+            &serde_json::to_value(&inputs)?,
         )?;
-    }
+        inputs.inputs
+    } else {
+        BTreeMap::new()
+    };
     let sources = tools
         .values()
         .chain(topology_sources.iter())
@@ -350,7 +339,14 @@ pub(super) fn execute(context: &Context) -> Result<()> {
                     context.remote(&["sudo", "-n", "rm", "-f", &destination])?;
                 }
                 context.remote(&["sudo", "-n", "mkdir", "-p", &destination])?;
-                context.remote(&["sudo", "-n", "mount", "--bind", source, &destination])?;
+                context.remote(&[
+                    "sudo",
+                    "-n",
+                    "mount",
+                    "--bind",
+                    source.as_str(),
+                    &destination,
+                ])?;
             }
         }
     }

@@ -150,6 +150,15 @@ impl StoreArtifact {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Return the whole immutable store object containing this artifact.
+    pub fn object(&self) -> StorePath {
+        const PREFIX: &str = "/nix/store/";
+        let end = self.0[PREFIX.len()..]
+            .find('/')
+            .map_or(self.0.len(), |slash| PREFIX.len() + slash);
+        StorePath(self.0[..end].to_owned())
+    }
 }
 
 impl TryFrom<String> for StoreArtifact {

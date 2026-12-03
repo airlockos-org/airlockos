@@ -284,7 +284,7 @@ pub(super) fn execute(config: &Config) -> Result<()> {
         &["config.bundle", "manifest.json"],
         &["config.bundle", "manifest.json"],
     )?;
-    let (revision, _) = io::bundle(directory)?;
+    let revision = io::bundle(directory)?.commit;
     let mut worktree = directory.join("worktree");
     io::clone(directory, &worktree, &revision)?;
     ensure!(

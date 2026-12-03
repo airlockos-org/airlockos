@@ -274,21 +274,178 @@ impl ValidationRecord {
     }
 }
 
-/// Supported candidate manifest, shared by staging observation and validation consumers.
+/// Canonical input directory names used when exporting to staging and verification VMs.
+pub const INPUT_NAMES: [&str; 5] = [
+    "airlock-apps",
+    "airlock-support",
+    "nixos-qubes",
+    "nixpkgs",
+    "nixpkgs-libvirt_10_5",
+];
+
+/// Version of the input archive shared by dom0 and the receiving VM.
+#[derive(Debug, Deserialize, Serialize)]
+pub enum ConfigurationInputsSchema {
+    /// Checked Nix store artifacts indexed by their canonical names.
+    #[serde(rename = "airlock.config-inputs.v1")]
+    V1,
+}
+
+/// Store artifacts exported as configuration source inputs.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ConfigurationInputs {
+    /// Supported input archive format.
+    pub schema: ConfigurationInputsSchema,
+    /// Exact locations of the transmitted input roots or their child directories.
+    pub inputs: BTreeMap<String, crate::store_path::StoreArtifact>,
+}
+
+/// Named outputs from the legacy Nix expression that produces input sources.
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvaluatedInputs {
+    /// Nixpkgs source selected for the configuration.
+    nixpkgs: crate::store_path::StoreArtifact,
+    /// Legacy Nixpkgs source carrying the supported libvirt version.
+    nixpkgs_libvirt105: crate::store_path::StoreArtifact,
+    /// Upstream NixOS Qubes source.
+    nixos_qubes: crate::store_path::StoreArtifact,
+    /// Shared Airlock support library source.
+    airlock_support: crate::store_path::StoreArtifact,
+    /// Optional Airlock application authoring source in older inputs.
+    airlock_apps: Option<crate::store_path::StoreArtifact>,
+}
+
+impl From<EvaluatedInputs> for ConfigurationInputs {
+    fn from(value: EvaluatedInputs) -> Self {
+        let mut inputs: BTreeMap<_, _> = [
+            ("nixpkgs".into(), value.nixpkgs),
+            ("nixpkgs-libvirt_10_5".into(), value.nixpkgs_libvirt105),
+            ("nixos-qubes".into(), value.nixos_qubes),
+            ("airlock-support".into(), value.airlock_support),
+        ]
+        .into();
+        if let Some(apps) = value.airlock_apps {
+            inputs.insert("airlock-apps".into(), apps);
+        }
+
+        Self {
+            schema: ConfigurationInputsSchema::V1,
+            inputs,
+        }
+    }
+}
+
+/// Installed source manifests support both the original Nix projection and the archive form.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum InstalledInputs {
+    /// An explicit archive-version manifest.
+    Manifest(ConfigurationInputs),
+    /// Original named source outputs written by Nix.
+    Evaluated(EvaluatedInputs),
+}
+
+impl From<InstalledInputs> for ConfigurationInputs {
+    fn from(value: InstalledInputs) -> Self {
+        match value {
+            InstalledInputs::Manifest(inputs) => inputs,
+            InstalledInputs::Evaluated(inputs) => inputs.into(),
+        }
+    }
+}
+
+/// Candidate manifest shared by staging, the vault, the validator, and dom0.
+#[derive(Debug, Deserialize, Serialize)]
 pub struct CandidateManifest {
     /// Closed staged-candidate schema.
     pub schema: CandidateSchema,
     /// Selected source commit.
     pub commit: GitRevision,
+    /// Branch used when staging imports this candidate. Old manifests may omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Origin that produced the inert candidate archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_role: Option<crate::identity::GuestName>,
+    /// Additional provenance retained across candidate handling.
+    #[serde(flatten)]
+    pub details: BTreeMap<String, Value>,
 }
 
 /// Closed staged source protocol.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub enum CandidateSchema {
     /// Existing inert source bundle and manifest.
     #[serde(rename = "airlock.config-candidate.v1")]
     V1,
+}
+
+/// Wire version of the staging reply after receiving the vault's current candidate.
+#[derive(Debug, Deserialize, Serialize)]
+pub enum StagingImportSchema {
+    /// Existing vault-to-staging initialization protocol.
+    #[serde(rename = "airlock.config-staging-import-current.v1")]
+    V1,
+}
+
+/// Work performed by staging in response to a candidate import.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StagingImportStatus {
+    /// The repository was initialized from the candidate.
+    Imported,
+    /// The existing repository already selected this candidate.
+    Current,
+    /// Existing staged work was preserved.
+    Skipped,
+}
+
+/// Completed response for import of a particular vault candidate.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct StagingImportReceipt {
+    /// Exact supported import protocol.
+    pub schema: StagingImportSchema,
+    /// Whether staging completed its import decision.
+    pub status: CheckStatus,
+    /// Outcome of the decision to initialize or preserve the staged worktree.
+    pub import_status: StagingImportStatus,
+    /// Explanation intended for the operator.
+    pub reason: String,
+    /// Repository selected by staging.
+    pub repo: std::path::PathBuf,
+    /// Commit present after import. The legacy wire format uses an empty string if there is none.
+    #[serde(with = "staging_current")]
+    pub current_commit: Option<GitRevision>,
+    /// Candidate that staging received and checked.
+    pub candidate_commit: GitRevision,
+    /// Porcelain status output of the existing worktree.
+    pub dirty: String,
+}
+
+mod staging_current {
+    use crate::identity::GitRevision;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    /// Retain the existing empty string representation when there is no commit.
+    pub(super) fn serialize<S: Serializer>(
+        commit: &Option<GitRevision>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(commit.as_ref().map_or("", GitRevision::as_str))
+    }
+
+    /// Check populated commit identities and accept the explicit legacy empty string.
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        decoder: D,
+    ) -> Result<Option<GitRevision>, D::Error> {
+        let value = String::deserialize(decoder)?;
+        if value.is_empty() {
+            Ok(None)
+        } else {
+            value.try_into().map(Some).map_err(D::Error::custom)
+        }
+    }
 }
 
 /// Existing archival response protocol, extended with mandatory content binding for apply.

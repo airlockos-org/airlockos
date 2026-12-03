@@ -1,6 +1,10 @@
 //! Import the fixed source-input archive as the configured user, then expose its existing public mounts.
 
 use super::{Config, io};
+use airlock_nix_core::{
+    configuration::{ConfigurationInputs, INPUT_NAMES},
+    store_path::StorePath,
+};
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
 use serde_json::json;
@@ -8,43 +12,9 @@ use std::{
     collections::BTreeSet,
     fs::{self, File},
     io::Read,
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
     process::Command,
 };
-
-/// Fixed role-independent input names admitted by the existing configuration transport.
-const NAMES: &[&str] = &[
-    "airlock-apps",
-    "airlock-support",
-    "nixos-qubes",
-    "nixpkgs",
-    "nixpkgs-libvirt_10_5",
-];
-
-/// Validate a logical input path and return its containing Nix store object.
-fn root(source: &str) -> Result<PathBuf> {
-    ensure!(
-        !source.contains("//")
-            && !Path::new(source)
-                .components()
-                .any(|part| matches!(part, Component::ParentDir)),
-        "invalid config input store path"
-    );
-    let object = source
-        .strip_prefix("/nix/store/")
-        .and_then(|suffix| suffix.split('/').next())
-        .context("input is not a Nix store path")?;
-    let (hash, name) = object
-        .split_once('-')
-        .context("invalid config input store object")?;
-    ensure!(
-        !hash.is_empty()
-            && hash.bytes().all(|byte| byte.is_ascii_alphanumeric())
-            && !name.is_empty(),
-        "invalid config input store object"
-    );
-    Ok(PathBuf::from("/nix/store").join(object))
-}
 
 /// Keep path overrides beneath their existing private-volume boundary without traversal.
 fn absolute(path: &Path) -> Result<()> {
@@ -101,37 +71,27 @@ pub(super) fn execute(config: &Config, contract: &Path) -> Result<()> {
         &["manifest.json", "store-paths", "store-export.nar.gz"],
         &["manifest.json", "store-paths", "store-export.nar.gz"],
     )?;
-    let manifest = io::read(&temporary.path().join("manifest.json"))?;
+    let manifest: ConfigurationInputs = airlock_nix_core::state::read_json(
+        &temporary.path().join("manifest.json"),
+        16 * 1024 * 1024,
+    )?;
     ensure!(
-        manifest["schema"] == "airlock.config-inputs.v1",
-        "unsupported config input manifest schema"
-    );
-    let inputs = manifest["inputs"]
-        .as_object()
-        .context("config inputs must be an object")?;
-    ensure!(
-        inputs.keys().map(String::as_str).collect::<Vec<_>>() == NAMES,
+        manifest.inputs.keys().map(String::as_str).eq(INPUT_NAMES),
         "config input manifest has unknown or missing names"
     );
-    let mut roots = BTreeSet::new();
-    for line in fs::read_to_string(temporary.path().join("store-paths"))?.lines() {
-        let path = root(line)?;
-        ensure!(
-            path == Path::new(line),
-            "config input store-paths must contain root objects"
-        );
-        roots.insert(path);
-    }
-    for source in inputs.values() {
-        let source = source
-            .as_str()
-            .context("config input path must be a string")?;
-        ensure!(
-            roots.contains(&root(source)?),
-            "config input manifest root is missing from store-paths"
-        );
-    }
-    for path in &roots {
+    let roots = fs::read_to_string(temporary.path().join("store-paths"))?
+        .lines()
+        .map(str::parse::<StorePath>)
+        .collect::<airlock_nix_core::Result<BTreeSet<_>>>()?;
+    ensure!(
+        manifest
+            .inputs
+            .values()
+            .all(|source| roots.contains(&source.object())),
+        "config input manifest root is missing from store-paths"
+    );
+    for object in &roots {
+        let path = Path::new(object.as_str());
         if io::run(
             user(config)
                 .arg("nix-store")
@@ -179,14 +139,14 @@ pub(super) fn execute(config: &Config, contract: &Path) -> Result<()> {
         &temporary.path().join("import.stdout"),
         &temporary.path().join("import.stderr"),
     )?;
-    for path in &roots {
+    for object in &roots {
         io::run(
             user(config)
                 .arg("nix-store")
                 .arg("--store")
                 .arg(&store)
                 .arg("--check-validity")
-                .arg(path),
+                .arg(object.as_str()),
         )?;
     }
     io::save(&target.join("manifest.json"), &manifest)?;
@@ -196,8 +156,8 @@ pub(super) fn execute(config: &Config, contract: &Path) -> Result<()> {
             .arg(target.join("manifest.json")),
     );
     fs::create_dir_all(&config.public_inputs)?;
-    for (name, source) in inputs {
-        let physical = store.join(source.as_str().unwrap().trim_start_matches('/'));
+    for (name, source) in &manifest.inputs {
+        let physical = store.join(source.as_str().trim_start_matches('/'));
         ensure!(
             physical.is_dir(),
             "imported config input path is missing from private Nix store: {physical}",
