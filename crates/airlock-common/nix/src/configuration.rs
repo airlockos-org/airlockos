@@ -1125,3 +1125,29 @@ impl GuiStyleRequest {
         self.schema == "airlock.gui-style.v1" && (1..=16).contains(&self.color_width)
     }
 }
+
+/// Receipt binding generated files to a prepared source snapshot.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct PreparedSourceReceipt {
+    /// Wire format of the preparation receipt.
+    pub schema: String,
+    /// Digest of the compiler that emitted the artifacts.
+    pub compiler_sha256: Option<String>,
+    /// Git revision of the source snapshot.
+    pub revision: Option<crate::identity::GitRevision>,
+    /// Whether the source includes tracked changes outside the revision.
+    pub dirty: Option<bool>,
+    /// File checksums before emitting generated artifacts.
+    pub source_files: Option<std::collections::BTreeMap<String, String>>,
+    /// Digest of the complete artifact file inventory.
+    pub artifact_sha256: Option<String>,
+    /// File checksums after artifact generation, including executability.
+    pub artifact_files: Option<std::collections::BTreeMap<String, String>>,
+    /// Directory inventory, omitted by older receipts.
+    pub artifact_directories: Option<std::collections::BTreeSet<String>>,
+}
+
+impl PreparedSourceReceipt {
+    /// Version emitted by the preparation command.
+    pub const SCHEMA: &str = "airlock.prepared-source.v1";
+}

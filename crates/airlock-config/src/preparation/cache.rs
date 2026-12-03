@@ -93,10 +93,12 @@ fn managed(tree: &Path) -> Result<bool> {
         return Ok(false);
     }
 
-    let Ok(data) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    use airlock_nix_core::configuration::PreparedSourceReceipt;
+
+    let Ok(data) = serde_json::from_slice::<PreparedSourceReceipt>(&bytes) else {
         return Ok(false);
     };
-    Ok(data["schema"] == "airlock.prepared-source.v1")
+    Ok(data.schema == PreparedSourceReceipt::SCHEMA)
 }
 
 /// Acquire protection for an already published tree, atomically with respect to pruning.

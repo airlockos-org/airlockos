@@ -1,9 +1,8 @@
 //! Receive the validator's generated Nix tree without executing its Rust authoring program.
 
 use super::util;
-use crate::identity::GitRevision;
+use crate::{configuration::PreparedSourceReceipt, identity::GitRevision};
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -27,18 +26,18 @@ fn relative(path: &Path) -> Result<()> {
 
 /// Verify every extracted file against the preparation receipt, including executable permissions.
 fn verify(directory: &Path, revision: &GitRevision, count: usize) -> Result<()> {
-    let receipt: Value =
+    let receipt: PreparedSourceReceipt =
         serde_json::from_slice(&fs::read(directory.join("airlock-prepared.json"))?)?;
     ensure!(
-        receipt["schema"] == "airlock.prepared-source.v1",
+        receipt.schema == PreparedSourceReceipt::SCHEMA,
         "unsupported prepared source receipt"
     );
     ensure!(
-        receipt["revision"] == revision.as_str() && receipt["dirty"] == false,
+        receipt.revision.as_ref() == Some(revision) && receipt.dirty == Some(false),
         "prepared source differs from the validated clean commit"
     );
-    let files = receipt["artifact_files"]
-        .as_object()
+    let files = receipt.artifact_files
+        .as_ref()
         .context("prepared file inventory")?;
     ensure!(
         files.len() + 1 == count,
@@ -60,7 +59,7 @@ fn verify(directory: &Path, revision: &GitRevision, count: usize) -> Result<()> 
         hash.update(fs::read(&path)?);
         let hash = format!("{value:x}", value = hash.finalize());
         ensure!(
-            expected.as_str() == Some(&hash),
+            expected == &hash,
             "prepared source file checksum mismatch"
         );
         inventory.insert(name.to_string_lossy().into_owned(), hash);
@@ -70,7 +69,7 @@ fn verify(directory: &Path, revision: &GitRevision, count: usize) -> Result<()> 
         value = Sha256::digest(serde_json::to_vec(&inventory)?)
     );
     ensure!(
-        receipt["artifact_sha256"] == hash,
+        receipt.artifact_sha256.as_ref() == Some(&hash),
         "prepared source inventory checksum mismatch"
     );
 

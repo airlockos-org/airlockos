@@ -267,15 +267,16 @@ pub fn prepare(
     if source.file_name().and_then(|name| name.to_str()) != Some(identity.as_str()) {
         return Err("captured source receipt differs from its published identity".into());
     }
-    let receipt: Value = serde_json::from_slice(&receipt_bytes)?;
+    let receipt: airlock_nix_core::configuration::PreparedSourceReceipt =
+        serde_json::from_slice(&receipt_bytes)?;
     let mut files = BTreeMap::new();
     let mut directories = BTreeSet::new();
     inventory(&captured, &captured, &mut files, &mut directories)?;
     files.remove("airlock-prepared.json");
-    if serde_json::to_value(&files)? != receipt["artifact_files"] {
+    if receipt.artifact_files.as_ref() != Some(&files) {
         return Err("captured component source differs from the prepared receipt".into());
     }
-    if serde_json::to_value(&directories)? != receipt["artifact_directories"] {
+    if receipt.artifact_directories.as_ref() != Some(&directories) {
         return Err(
             "captured directories differ from the receipt; prepare source with directory inventory"
                 .into(),

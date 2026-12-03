@@ -210,17 +210,19 @@ pub fn prepare_leased(
         "{hash:x}",
         hash = Sha256::digest(serde_json::to_vec(&artifacts)?)
     );
-    let receipt = serde_json::json!({
-        "schema": "airlock.prepared-source.v1",
-        "compiler_sha256": digest(&std::env::current_exe()?)?,
-        "revision": revision,
-        "dirty": dirty,
-        "source_files": files,
-        "artifact_sha256": artifact_hash,
-        "artifact_files": artifacts,
-        "artifact_directories": directories,
-    });
-    let receipt = serde_json::to_vec_pretty(&receipt)?;
+    use airlock_nix_core::configuration::PreparedSourceReceipt;
+
+    let receipt = PreparedSourceReceipt {
+        schema: PreparedSourceReceipt::SCHEMA.into(),
+        compiler_sha256: Some(digest(&std::env::current_exe()?)?),
+        revision: Some(revision.parse()?),
+        dirty: Some(dirty),
+        source_files: Some(files),
+        artifact_sha256: Some(artifact_hash),
+        artifact_files: Some(artifacts.clone()),
+        artifact_directories: Some(directories.clone()),
+    };
+    let receipt = serde_json::to_vec_pretty(&serde_json::to_value(receipt)?)?;
     let identity = format!("{hash:x}", hash = Sha256::digest(&receipt));
     fs::write(staging.path().join("airlock-prepared.json"), &receipt)?;
 
