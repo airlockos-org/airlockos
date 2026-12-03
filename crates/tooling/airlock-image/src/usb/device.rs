@@ -416,24 +416,31 @@ pub(crate) fn release_writer(destination: File) -> Result<File> {
 }
 
 pub(crate) fn check_mount(root: &Path, selected: Option<&Disk>) -> Result<Disk> {
-    let mounts: serde_json::Value = serde_json::from_str(&output(
+    #[derive(Deserialize)]
+    struct Mounts {
+        // Mounts returned for the exact requested mountpoint.
+        filesystems: Vec<Mount>,
+    }
+
+    #[derive(Deserialize)]
+    struct Mount {
+        // Block device providing the filesystem.
+        source: PathBuf,
+        // Filesystem format reported by findmnt.
+        fstype: String,
+    }
+
+    let mounts: Mounts = serde_json::from_str(&output(
         Command::new("findmnt")
             .args(["--json", "--mountpoint"])
             .arg(root)
             .args(["--output", "SOURCE,FSTYPE"]),
     )?)?;
-    let entries = mounts["filesystems"]
-        .as_array()
-        .context("missing root mount")?;
-    ensure!(
-        entries.len() == 1 && entries[0]["fstype"] == "ext4",
-        "Expected the USB ext4 root mount."
-    );
-    let source = fs::canonicalize(
-        entries[0]["source"]
-            .as_str()
-            .context("missing mount source")?,
-    )?;
+    let [mount] = mounts.filesystems.as_slice() else {
+        anyhow::bail!("Expected the USB ext4 root mount.");
+    };
+    ensure!(mount.fstype == "ext4", "Expected the USB ext4 root mount.");
+    let source = fs::canonicalize(&mount.source)?;
     let matches = disks()?
         .into_iter()
         .filter(|d| {

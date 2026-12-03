@@ -216,9 +216,15 @@ impl Drop for Mounted {
 }
 
 fn table(target: &Path) -> Result<Table> {
-    let data: Value =
+    #[derive(serde::Deserialize)]
+    struct Report {
+        // Geometry reported for the selected disk.
+        partitiontable: Table,
+    }
+
+    let report: Report =
         serde_json::from_str(&output(Command::new("sfdisk").arg("--json").arg(target))?)?;
-    Ok(serde_json::from_value(data["partitiontable"].clone())?)
+    Ok(report.partitiontable)
 }
 
 fn blkid(partition: &Path, field: &str) -> Result<String> {
