@@ -13,7 +13,10 @@ mod build_cache;
 use crate::{model::ReleasePath, process::ProtocolFailed};
 use airlock_nix_core::{
     identity::{GitRevision, LockHash, ReviewId},
-    runtime::{process, protocol::deployment::{DeploymentUnit, PlannedDeployment, StartedDeployment}},
+    runtime::{
+        process,
+        protocol::deployment::{DeploymentUnit, PlannedDeployment, StartedDeployment},
+    },
     state::{LockHolder, OperationKind, OperationLock, OperationOwner, StateStore},
 };
 use anyhow::{Context, Result, ensure};
@@ -323,7 +326,13 @@ impl Receiver {
         let unit = DeploymentUnit::new(std::process::id(), stamp);
         process::run(
             Command::new("systemd-run")
-                .args(["--collect", "--property=Type=exec", "--unit", unit.as_str(), "--"])
+                .args([
+                    "--collect",
+                    "--property=Type=exec",
+                    "--unit",
+                    unit.as_str(),
+                    "--",
+                ])
                 .arg(engine)
                 .arg("--state")
                 .arg(&self.state)

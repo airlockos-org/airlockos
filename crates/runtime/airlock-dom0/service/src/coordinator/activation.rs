@@ -637,8 +637,7 @@ impl Coordinator {
         );
 
         let target = PathBuf::from(decision.releases().0.path());
-        let administrative =
-            latest.metadata.details.administrative.unwrap_or(false);
+        let administrative = latest.metadata.details.administrative.unwrap_or(false);
         if administrative {
             ensure!(
                 Path::new("/etc/airlock/dev-mode").is_file(),

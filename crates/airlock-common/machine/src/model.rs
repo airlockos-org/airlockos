@@ -479,7 +479,11 @@ pub struct HostRepair {
     /// Digest of the baseline topology that the repair must preserve.
     pub topology_hash: ConfigurationHash,
     /// Source revision of the repair tooling, when recorded by the producer.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "journal::present")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "journal::present"
+    )]
     pub repair_revision: Option<GitRevision>,
     /// Preserve additional recorded metadata in release fingerprints.
     #[serde(flatten)]
@@ -530,7 +534,11 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_admission: Option<GuestAdmission>,
     /// Existing protected pool record to validate. Only omission selects new publication.
-    #[serde(default, deserialize_with = "journal::present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub host_pool: Option<crate::host_store::HostReceipt>,
     /// Legacy null and omission both denote an ordinary release.
     #[serde(default, skip_serializing_if = "Option::is_none")]

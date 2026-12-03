@@ -211,12 +211,15 @@ impl Receiver {
                 saved.state.as_str(),
             ],
         )?;
-        let planned = PlannedDeployment::new(saved.plan, json!({
-            "schema":SCHEMA,"release":saved.candidate,"source_release":saved.release,
-            "prepared":token,"prepared_reused":true,
-            "paths_transferred":0,"nar_bytes":0,"compressed_bytes":0,
-            "timings":{"prepared_check_seconds":started.elapsed().as_secs_f64()}
-        }))?;
+        let planned = PlannedDeployment::new(
+            saved.plan,
+            json!({
+                "schema":SCHEMA,"release":saved.candidate,"source_release":saved.release,
+                "prepared":token,"prepared_reused":true,
+                "paths_transferred":0,"nar_bytes":0,"compressed_bytes":0,
+                "timings":{"prepared_check_seconds":started.elapsed().as_secs_f64()}
+            }),
+        )?;
         Ok(serde_json::to_value(StartedDeployment { planned, unit })?)
     }
 
@@ -331,7 +334,8 @@ impl Receiver {
         )?;
         let candidate: ReleasePath = serde_json::from_value(binding["candidate"].clone())?;
         self.candidate_path(&candidate)?;
-        let plan: crate::model::Plan = serde_json::from_value(self.engine(&engine, &["plan", candidate.as_str()], None)?)?;
+        let plan: crate::model::Plan =
+            serde_json::from_value(self.engine(&engine, &["plan", candidate.as_str()], None)?)?;
         self.bind(header.review_authorization.as_ref(), &candidate)?;
 
         state::directory(&self.state.join("roots"))?;
@@ -367,7 +371,10 @@ impl Receiver {
         if action == MachineAction::Plan {
             let (token, checked) = self.save_prepared(&header, candidate, &engine)?;
             result["prepared"] = json!(token);
-            return Ok(serde_json::to_value(PlannedDeployment::new(checked.plan, result)?)?);
+            return Ok(serde_json::to_value(PlannedDeployment::new(
+                checked.plan,
+                result,
+            )?)?);
         }
         let planned = PlannedDeployment::new(plan, result)?;
         let unit = self.detach(&engine, &["apply", candidate.as_str()])?;
@@ -388,11 +395,14 @@ impl Receiver {
         let candidate = coordinator.firewall_settings_candidate(&settings)?;
         self.bind(Some(&settings.review_authorization), &candidate)?;
         let checked = self.checked(&self.engine, &candidate)?;
-        let planned = PlannedDeployment::new(checked.plan, json!({
-            "schema": SCHEMA, "release": candidate,
-            "paths_transferred": 0, "nar_bytes": 0, "compressed_bytes": 0,
-            "build_seconds": 0, "settings_only": true,
-        }))?;
+        let planned = PlannedDeployment::new(
+            checked.plan,
+            json!({
+                "schema": SCHEMA, "release": candidate,
+                "paths_transferred": 0, "nar_bytes": 0, "compressed_bytes": 0,
+                "build_seconds": 0, "settings_only": true,
+            }),
+        )?;
         if action == MachineAction::Apply {
             let unit = self.detach(
                 &self.engine,
@@ -400,7 +410,7 @@ impl Receiver {
                     "apply",
                     candidate.as_str(),
                     "--expected-state",
-                    checked.state.as_str()
+                    checked.state.as_str(),
                 ],
             )?;
             return Ok(serde_json::to_value(StartedDeployment { planned, unit })?);

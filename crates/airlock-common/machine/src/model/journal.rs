@@ -180,7 +180,11 @@ pub struct JournalDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Whether this attempt used the administrative path. Recovery checks development mode again.
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub administrative: Option<bool>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]

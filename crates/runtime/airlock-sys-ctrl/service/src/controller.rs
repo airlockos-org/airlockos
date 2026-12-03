@@ -744,29 +744,31 @@ fn work(id: JobId) -> Result<u8> {
             None
         }
     };
-    let result = airlock_nix_core::runtime::progress::phase("request", || -> Result<build::Outcome> {
-        require(
-            protocol::identity(&repo())? == header.source(),
-            "controller source changed before review",
-        )?;
-        let grant = airlock_nix_core::runtime::progress::phase("awaiting_source_approval", || {
-            authorize(&store, &mut job, &header, &mut lock)
-        })?;
-        job.approved(&grant.id)?;
-        records::save_job(&store, &mut job)?;
-        lock.update_phase("building".into())?;
+    let result =
+        airlock_nix_core::runtime::progress::phase("request", || -> Result<build::Outcome> {
+            require(
+                protocol::identity(&repo())? == header.source(),
+                "controller source changed before review",
+            )?;
+            let grant =
+                airlock_nix_core::runtime::progress::phase("awaiting_source_approval", || {
+                    authorize(&store, &mut job, &header, &mut lock)
+                })?;
+            job.approved(&grant.id)?;
+            records::save_job(&store, &mut job)?;
+            lock.update_phase("building".into())?;
 
-        let preparation =
-            airlock_nix_core::runtime::progress::phase("acquiring_preparation", || {
-                Preparation::start(&grant)
-            })?;
-        grant.check(&lock)?;
-        let outcome = build::execute(&store, &grant, &lock);
-        let released = preparation.finish();
-        let payload = outcome?;
-        released?;
-        Ok(payload)
-    });
+            let preparation =
+                airlock_nix_core::runtime::progress::phase("acquiring_preparation", || {
+                    Preparation::start(&grant)
+                })?;
+            grant.check(&lock)?;
+            let outcome = build::execute(&store, &grant, &lock);
+            let released = preparation.finish();
+            let payload = outcome?;
+            released?;
+            Ok(payload)
+        });
 
     match result {
         Ok(payload) => {

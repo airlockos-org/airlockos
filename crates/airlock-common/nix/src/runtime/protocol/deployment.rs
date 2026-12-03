@@ -30,10 +30,12 @@ impl TryFrom<String> for DeploymentUnit {
     type Error = Error;
 
     fn try_from(value: String) -> Result<Self> {
-        let parsed = value.strip_prefix("airlock-machine-deploy-")
+        let parsed = value
+            .strip_prefix("airlock-machine-deploy-")
             .and_then(|s| s.split_once('-'))
             .and_then(|(pid, stamp)| Some(Self::new(pid.parse().ok()?, stamp.parse().ok()?)));
-        parsed.filter(|unit| unit.as_str() == value)
+        parsed
+            .filter(|unit| unit.as_str() == value)
             .ok_or_else(|| Error::Message("invalid detached deployment unit".into()))
     }
 }
@@ -56,8 +58,10 @@ impl TryFrom<PlanFields> for PlannedDeployment {
     type Error = Error;
 
     fn try_from(fields: PlanFields) -> Result<Self> {
-        require(!fields.details.contains_key("unit") && !fields.details.contains_key("plan"),
-            "planning metadata cannot supply a deployment unit or a second plan")?;
+        require(
+            !fields.details.contains_key("unit") && !fields.details.contains_key("plan"),
+            "planning metadata cannot supply a deployment unit or a second plan",
+        )?;
         Ok(Self(fields))
     }
 }
@@ -65,7 +69,11 @@ impl TryFrom<PlanFields> for PlannedDeployment {
 impl PlannedDeployment {
     /// Assemble a planning result using the plan produced by the coordinator.
     pub fn new(plan: DeploymentPlan, metadata: Value) -> Result<Self> {
-        PlanFields { plan, details: serde_json::from_value(metadata)? }.try_into()
+        PlanFields {
+            plan,
+            details: serde_json::from_value(metadata)?,
+        }
+        .try_into()
     }
 
     /// Borrow the effects for source binding and approval scope checks.

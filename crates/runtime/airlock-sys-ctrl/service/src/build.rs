@@ -13,7 +13,10 @@ use airlock_nix_core::{
     identity::*,
     review::{DeploymentPlan, PreparedPlan},
     root_artifact::RootDescriptor,
-    runtime::{progress, protocol::deployment::{PlannedDeployment, StartedDeployment}},
+    runtime::{
+        progress,
+        protocol::deployment::{PlannedDeployment, StartedDeployment},
+    },
     state::{OperationLock, StateStore},
     store_path::{StoreFile, StorePath},
 };
@@ -210,7 +213,9 @@ impl Outcome {
                 check_plan(started.planned.plan(), grant)?;
                 Ok(Self::Started(started))
             }
-            Action::MachineBuild => Err(Error::Message("unexpected deployment reply for build".into())),
+            Action::MachineBuild => Err(Error::Message(
+                "unexpected deployment reply for build".into(),
+            )),
         }
     }
 }
@@ -227,7 +232,10 @@ pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -
         if grant.header.action == Action::MachineBuild {
             let publication = cache::publish(store, grant, lock, &release)?;
             return Ok(Outcome::Built(BuiltRelease {
-                schema: MACHINE_SCHEMA, release, source: grant.header.source(), build_publication: publication,
+                schema: MACHINE_SCHEMA,
+                release,
+                source: grant.header.source(),
+                build_publication: publication,
             }));
         }
         // Release admission still checks the host and guest artifacts selected
@@ -264,11 +272,11 @@ pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -
     } else {
         "airlock.Ctrl.GuestApply"
     };
-    let result = progress::phase("planning_guest", || {
-        process::rpc(service, &request, None)
-    })?;
-    let mut result = result;
-    result["build_publication"] = publication;
+    let mut result = progress::phase("planning_guest", || process::rpc(service, &request, None))?;
+    result
+        .as_object_mut()
+        .ok_or_else(|| Error::Message("invalid guest deployment response".into()))?
+        .insert("build_publication".into(), publication);
     let outcome = Outcome::deployment(result, grant)?;
 
     records::save(
@@ -497,9 +505,16 @@ fn send_release(
                 &json!({"schema":MACHINE_SCHEMA,"release":transport,"revision":grant.header.revision,"lock_hash":grant.header.lock_hash,"profile":profile()?,"prepared":prepared,"review_authorization":grant.id}),
                 None,
             )?;
-            result["build_seconds"] = json!(0);
+            result
+                .as_object_mut()
+                .ok_or_else(|| Error::Message("invalid prepared deployment response".into()))?
+                .insert("build_seconds".into(), json!(0));
             let outcome = Outcome::deployment(result, grant)?;
-            records::save(store, &name(grant, "apply"), &serde_json::to_value(&outcome)?)?;
+            records::save(
+                store,
+                &name(grant, "apply"),
+                &serde_json::to_value(&outcome)?,
+            )?;
             return Ok(outcome);
         }
     }
@@ -671,7 +686,11 @@ fn send_release(
     result["guest_transfer"] = Value::Object(guest_transfer);
     result["root_inventory"] = Value::Object(root_inventory);
     let outcome = Outcome::deployment(result, grant)?;
-    records::save(store, &name(grant, action), &serde_json::to_value(&outcome)?)?;
+    records::save(
+        store,
+        &name(grant, action),
+        &serde_json::to_value(&outcome)?,
+    )?;
 
     Ok(outcome)
 }

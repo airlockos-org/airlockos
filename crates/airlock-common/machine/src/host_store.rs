@@ -67,6 +67,8 @@ pub struct HostReceipt {
 }
 
 /// An explicitly supplied retirement marker must be boolean.
-fn retirement<'de, D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Option<bool>, D::Error> {
+fn retirement<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> std::result::Result<Option<bool>, D::Error> {
     bool::deserialize(decoder).map(Some)
 }

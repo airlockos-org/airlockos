@@ -117,7 +117,11 @@ fn parameter_delta(
 }
 
 /// Submit a typed settings update through the existing machine endpoint when eligible.
-pub(super) fn execute(grant: &Grant, lock: &OperationLock, profile: &str) -> Result<Option<Outcome>> {
+pub(super) fn execute(
+    grant: &Grant,
+    lock: &OperationLock,
+    profile: &str,
+) -> Result<Option<Outcome>> {
     // Both profiles can select the machine-owned document. Older lab releases
     // lack the source declaration and fall through to ordinary planning.
     if !matches!(profile, "usb-lab" | "qemu-lab") {
