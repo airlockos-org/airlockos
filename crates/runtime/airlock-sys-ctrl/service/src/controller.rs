@@ -4,8 +4,8 @@ use super::{
     records, report, require,
 };
 use airlock_machine_core::model::{
-    ApprovalRecord, ApprovalStatus, MachineFailureStatus, PreparationReply, ReviewControl,
-    ReviewFamily, ReviewStatus, ReviewTarget,
+    ApprovalRecord, ApprovalStatus, MachineFailureStatus, Phase, PreparationReply, ReviewControl,
+    ReviewFamily, ReviewProgress, ReviewStatus, ReviewTarget,
 };
 use airlock_nix_core::{
     identity::*,
@@ -14,7 +14,7 @@ use airlock_nix_core::{
         ApprovedChange, CandidateIdentity, Decision, DeploymentTarget, PendingReview,
         ReviewObservation, ReviewOutcome, ReviewRequest, ReviewResponse,
     },
-    state::{OperationKind, OperationLock, StateStore},
+    state::{LockObservation, OperationKind, OperationLock, StateStore},
 };
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -334,26 +334,70 @@ fn retry(previous_id: JobId) -> Result<u8> {
     wait(&id)
 }
 
-fn wait(id: &JobId) -> Result<u8> {
-    #[derive(PartialEq)]
-    enum FeedbackStatus {
-        Approved,
-        Job(JobStatus),
-    }
+#[derive(PartialEq, serde::Serialize)]
+#[serde(untagged)]
+enum FeedbackStatus {
+    Approved(
+        // Historical approval notification, separate from the worker's job phase.
+        ApprovalFeedback,
+    ),
+    Job(
+        // Worker phase emitted when there is no approval notification.
+        JobStatus,
+    ),
+}
 
+#[derive(PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ApprovalFeedback {
+    Approved,
+}
+
+#[derive(Default, serde::Serialize)]
+struct JobFeedback {
+    // Status shown to the submission client when it differs from the saved phase.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<FeedbackStatus>,
+    // Actual phase carried alongside an approval notification.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_status: Option<JobStatus>,
+    // Whether the worker is still active after approval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    continuing: Option<bool>,
+    // Operator command for reconnecting to the job.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_command: Option<String>,
+    // Observed worker interruption.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'static str>,
+}
+
+/// Merge a typed observation into the existing flat job presentation.
+fn job_reply(job: &JobSnapshot, observation: &impl serde::Serialize) -> Result<Value> {
+    let mut value = serde_json::to_value(job)?;
+    let Value::Object(fields) = serde_json::to_value(observation)? else {
+        return Err(Error::Message("invalid job observation".into()));
+    };
+    value
+        .as_object_mut()
+        .ok_or_else(|| Error::Message("invalid job presentation".into()))?
+        .extend(fields);
+    Ok(value)
+}
+
+fn wait(id: &JobId) -> Result<u8> {
     let mut previous = None;
     loop {
         let job = records::job(id)?;
         let feedback = job.submission_feedback();
-        let mut value = serde_json::to_value(&job)?;
+        let mut observation = JobFeedback::default();
         let mut status = FeedbackStatus::Job(job.status());
         if job.decision().is_some() {
-            status = FeedbackStatus::Approved;
-            value["job_status"] = json!(job.status());
-            value["status"] = json!("approved");
-            value["continuing"] = json!(job.status().is_active());
-            value["status_command"] =
-                json!(format!("airlock machine review-status --request-id {id}"));
+            status = FeedbackStatus::Approved(ApprovalFeedback::Approved);
+            observation.job_status = Some(job.status());
+            observation.continuing = Some(job.status().is_active());
+            observation.status_command =
+                Some(format!("airlock machine review-status --request-id {id}"));
         } else if job.status().is_active()
             && now() - job.updated_at().unwrap_or(now()) > 10.0
             && !worker_alive(id)?
@@ -363,14 +407,16 @@ fn wait(id: &JobId) -> Result<u8> {
             if latest != job {
                 continue;
             }
-            value["status"] = json!(if job.status() == JobStatus::AwaitingApproval {
-                "cancelled"
-            } else {
-                "failed"
-            });
-            value["error"] =
-                json!("Controller job was interrupted; reconnecting grants no approval");
-            emit(&value)?;
+            observation.status = Some(FeedbackStatus::Job(
+                if job.status() == JobStatus::AwaitingApproval {
+                    JobStatus::Cancelled
+                } else {
+                    JobStatus::Failed
+                },
+            ));
+            observation.error =
+                Some("Controller job was interrupted; reconnecting grants no approval");
+            emit(&job_reply(&job, &observation)?)?;
             return Ok(if job.status() == JobStatus::AwaitingApproval {
                 21
             } else {
@@ -379,7 +425,10 @@ fn wait(id: &JobId) -> Result<u8> {
         }
 
         if previous.as_ref() != Some(&status) {
-            emit(&value)?;
+            if matches!(&status, FeedbackStatus::Approved(_)) {
+                observation.status = Some(FeedbackStatus::Approved(ApprovalFeedback::Approved));
+            }
+            emit(&job_reply(&job, &observation)?)?;
             previous = Some(status);
         }
         if let Some(code) = feedback.exit_code() {
@@ -837,6 +886,40 @@ fn work(id: JobId) -> Result<u8> {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+struct JobObservation {
+    // Latest progress published by the controller worker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<ReviewProgress>,
+    // Diagnostic from reading local progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress_error: Option<String>,
+    // Current local controller operation lock observation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    controller_lock: Option<LockObservation>,
+    // Remote lock display details, including explicit null when idle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lock: Option<Value>,
+    // Most recent deployment, build or preparation progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deployment_progress: Option<ReviewProgress>,
+    // Phase observed on the coordinator when reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deployment_phase: Option<Phase>,
+    // Complete remote observation retained for clients.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deployment_observation: Option<ReviewStatus>,
+    // Failure to observe the coordinator or worker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observation_error: Option<String>,
+    // Observed interruption status independent of the durable job record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<JobStatus>,
+    // Explanation shown when the worker was interrupted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'static str>,
+}
+
 fn status(id: &JobId, refresh: bool) -> Result<Value> {
     let path = records::record_path(&records::job_key(id))?;
     if !path.try_exists()? {
@@ -844,15 +927,15 @@ fn status(id: &JobId, refresh: bool) -> Result<Value> {
     }
 
     let job = records::job(id)?;
-    let mut value = serde_json::to_value(&job)?;
+    let mut observation = JobObservation::default();
     let store = StateStore::open(&records::root()?)?;
     let directory = records::root()?.join("progress").join(id.as_str());
     match airlock_nix_core::runtime::progress::status(&directory) {
-        Ok(Some(progress)) => value["progress"] = serde_json::to_value(progress)?,
+        Ok(Some(progress)) => observation.progress = Some(progress),
         Ok(None) => (),
-        Err(error) => value["progress_error"] = json!(error.to_string()),
+        Err(error) => observation.progress_error = Some(error.to_string()),
     }
-    value["controller_lock"] = serde_json::to_value(store.operation_status(&operation_key()?)?)?;
+    observation.controller_lock = Some(store.operation_status(&operation_key()?)?);
 
     if refresh
         && matches!(
@@ -873,7 +956,7 @@ fn status(id: &JobId, refresh: bool) -> Result<Value> {
         });
         match observed {
             Ok(latest) => {
-                value["lock"] = latest.lock.clone();
+                observation.lock = Some(latest.lock.clone());
                 if let Some(progress) = [
                     latest.progress.as_ref(),
                     latest.preparation_progress.as_ref(),
@@ -883,15 +966,15 @@ fn status(id: &JobId, refresh: bool) -> Result<Value> {
                 .flatten()
                 .max_by(|left, right| left.last_progress_at.total_cmp(&right.last_progress_at))
                 {
-                    value["deployment_progress"] = serde_json::to_value(progress)?;
+                    observation.deployment_progress = Some(progress.clone());
                 }
                 if let Some(phase) = latest.deployment_phase {
-                    value["deployment_phase"] = serde_json::to_value(phase)?;
+                    observation.deployment_phase = Some(phase);
                 }
-                value["deployment_observation"] = serde_json::to_value(latest)?;
+                observation.deployment_observation = Some(latest);
             }
             Err(error) => {
-                value["observation_error"] = json!(error.to_string());
+                observation.observation_error = Some(error.to_string());
             }
         }
     }
@@ -903,22 +986,22 @@ fn status(id: &JobId, refresh: bool) -> Result<Value> {
                 if current != job {
                     return status(id, false);
                 }
-                value["status"] = json!(if job.decision().is_some() {
-                    "failed"
-                } else if job.status() == JobStatus::AwaitingApproval {
-                    "cancelled"
-                } else {
-                    "failed"
-                });
-                value["error"] =
-                    json!("Controller worker was interrupted; no approval granted by observation");
+                observation.status = Some(
+                    if job.decision().is_none() && job.status() == JobStatus::AwaitingApproval {
+                        JobStatus::Cancelled
+                    } else {
+                        JobStatus::Failed
+                    },
+                );
+                observation.error =
+                    Some("Controller worker was interrupted; no approval granted by observation");
             }
-            Err(error) => value["observation_error"] = json!(error.to_string()),
+            Err(error) => observation.observation_error = Some(error.to_string()),
             Ok(true) => (),
         }
     }
 
-    Ok(value)
+    job_reply(&job, &observation)
 }
 
 fn observe() -> Result<u8> {
