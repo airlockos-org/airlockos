@@ -954,15 +954,33 @@ fn systemctl(action: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RestartIntent {
+    // Systemd unit to restore after interruption.
+    service: String,
+    // Whether recovery must start the unit.
+    restore: bool,
+}
+
+impl RestartIntent {
+    fn qubesd() -> Self {
+        Self {
+            service: "qubesd.service".into(),
+            restore: true,
+        }
+    }
+}
+
 /// Restore a daemon left stopped by an interrupted storage update, even on a no-op retry.
 pub(super) fn restore_daemon(state_root: &Path) -> Result<()> {
     let pending = state_root.join("qubesd-restart.json");
     if !pending.try_exists()? {
         return Ok(());
     }
-    let intent: Value = crate::state::read(&pending)?;
+    let intent: RestartIntent = crate::state::read(&pending)?;
     ensure!(
-        intent == json!({"service":"qubesd.service","restore":true}),
+        intent == RestartIntent::qubesd(),
         "invalid qubesd restart intent"
     );
     systemctl("start")?;
@@ -982,11 +1000,7 @@ fn with_qubesd_stopped<T>(
     }
     // Persist restart intent before stopping the daemon, so a retried operation
     // also restores it after a previous process was interrupted.
-    write(
-        &pending,
-        &json!({"service":"qubesd.service","restore":true}),
-        0o600,
-    )?;
+    write(&pending, &RestartIntent::qubesd(), 0o600)?;
     let stopped = if was_active {
         systemctl("stop")
     } else {
