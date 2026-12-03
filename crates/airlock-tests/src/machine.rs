@@ -308,7 +308,37 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                     "image":"/var/lib/airlock/pool/root.img", "artifact":generation["root_artifact"]})
                 );
             }
-            Some("gc" | "retire-generation" | "set-retention" | "release-automatic") => {
+            Some("gc") => {
+                let root = Path::new(option(arguments, "--pool-root")?);
+                println!(
+                    "{}",
+                    json!({
+                        "schema": "airlock.closure-store.gc.v1",
+                        "status": "passed",
+                        "pool_root": root,
+                        "retained_generations": [],
+                        "stale_running_refs": [],
+                        "stale_runtime_view_refs": [],
+                        "in_progress_generations": [],
+                        "active_transaction_ids": [],
+                        "removed_generations": [],
+                        "removed_object_metadata": [],
+                        "removed_object_blobs": [],
+                        "removed_special_extents": [],
+                        "removed_views": [],
+                        "removed_root_artifacts": [],
+                        "segments_dir": root.join("objects/segments"),
+                        "segment_store_append_only": true,
+                        "segment_compaction": "available",
+                        "removed_segments": [],
+                        "retained_segments": [],
+                        "partially_live_segments": [],
+                        "blocked_segments": [],
+                        "bytes_reclaimed": 0,
+                    })
+                );
+            }
+            Some("retire-generation" | "set-retention" | "release-automatic") => {
                 println!("{}", json!({"status": "passed"}))
             }
             _ => bail!("unexpected pool operation"),
