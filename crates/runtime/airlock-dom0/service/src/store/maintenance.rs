@@ -593,7 +593,7 @@ pub(super) fn refresh_maps(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 #[derive(Serialize)]
-struct CompactionReport<'a, D: Serialize> {
+struct CompactionHeader<'a> {
     /// Version of the compaction result protocol.
     schema: &'static str,
     /// Successful planning or application.
@@ -612,6 +612,13 @@ struct CompactionReport<'a, D: Serialize> {
     candidate_segments: &'a [&'a SegmentSummary],
     /// Implemented compaction strategy.
     segment_compaction: &'static str,
+}
+
+#[derive(Serialize)]
+struct CompactionReport<'a, D: Serialize> {
+    /// Fields shared by estimated and applied compaction reports.
+    #[serde(flatten)]
+    header: CompactionHeader<'a>,
     /// Measurements specific to the planning or execution path.
     #[serde(flatten)]
     details: D,
@@ -717,7 +724,7 @@ pub(super) fn compact(
                 && segment.physical_reference_count == 0
         })
         .collect();
-    let report = CompactionReport {
+    let header = CompactionHeader {
         schema: "airlock.closure-store.compaction.v1",
         status: "passed",
         dry_run,
@@ -727,7 +734,6 @@ pub(super) fn compact(
         segment_target_bytes: target,
         candidate_segments: &candidates,
         segment_compaction: "copy-and-switch",
-        details: (),
     };
     if dry_run {
         return Ok(serde_json::to_value(CompactionReport {
@@ -745,7 +751,7 @@ pub(super) fn compact(
                     .sum(),
                 bytes_reclaimable_now: zero.iter().map(|segment| segment.used_bytes).sum(),
             },
-            ..report
+            header,
         })?);
     }
 
@@ -858,7 +864,7 @@ pub(super) fn compact(
             views_refreshed: refreshed,
             write_amplification: copied as f64 / dead.max(1) as f64,
         },
-        ..report
+        header,
     })?)
 }
 

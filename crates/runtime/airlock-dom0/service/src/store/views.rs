@@ -610,7 +610,7 @@ fn runtime_reference(
     domain: &str,
     generation: u64,
     path: &Path,
-    map: &VerifiedMap,
+    map: &Value,
     status: Phase,
 ) -> Result<()> {
     let rows = extents(map)?;
@@ -623,7 +623,7 @@ fn runtime_reference_for_rows(
     domain: &str,
     generation: u64,
     path: &Path,
-    map: &VerifiedMap,
+    (document, rows): (&Value, &[MapExtent]),
     status: Phase,
 ) -> Result<()> {
     #[derive(Serialize)]

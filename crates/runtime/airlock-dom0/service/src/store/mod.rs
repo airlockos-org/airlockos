@@ -204,7 +204,6 @@ use airlock_deployment_core::retention::{Candidate, Pin};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
