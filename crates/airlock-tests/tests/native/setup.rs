@@ -1073,7 +1073,7 @@ fn namespace_gpu_guard_precedes_topology_mutation() -> Result<()> {
     let args: Vec<_> = isolated.get_args().collect();
     let index = args
         .iter()
-        .position(|arg| *arg == "bash")
+        .position(|arg| *arg == "--")
         .context("setup command in namespace")?;
     let mut command = Command::new(isolated.get_program());
     command

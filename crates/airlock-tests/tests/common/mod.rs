@@ -94,7 +94,7 @@ pub fn namespace_tmpfs(command: &Command, fixture: &Path, mounts: &[&str]) -> Re
     for mount in mounts {
         isolated.args(["--tmpfs", mount]);
     }
-    isolated.arg(translate(command.get_program())?);
+    isolated.arg("--").arg(translate(command.get_program())?);
     for argument in command.get_args() {
         isolated.arg(translate(argument)?);
     }

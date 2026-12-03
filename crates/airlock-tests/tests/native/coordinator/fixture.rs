@@ -380,12 +380,13 @@ impl Machine {
             .arg(common::binary("AIRLOCK_DOM0_BIN", "airlock-dom0-service"))
             .arg("/var/lib/airlock/fixture-dom0");
         if executable.starts_with("/var/lib/airlock") {
-            command.arg(executable);
+            command.arg("--").arg(executable);
         } else {
             command
                 .arg("--ro-bind")
                 .arg(executable)
                 .arg("/var/lib/airlock/fixture-command")
+                .arg("--")
                 .arg("/var/lib/airlock/fixture-command");
         }
         command.args(arguments);

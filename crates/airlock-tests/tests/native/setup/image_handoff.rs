@@ -35,6 +35,10 @@ fn child() -> Result<()> {
     )?;
     fs::write(machine.path("etc/usb-dev"), "airlock-usb-dev-v2\n")?;
     let executable = std::env::current_exe()?;
+    let profile = executable
+        .parent()
+        .and_then(Path::parent)
+        .context("Cargo profile containing the image tools")?;
     let original = machine.program(
         &executable,
         &[
@@ -50,11 +54,16 @@ fn child() -> Result<()> {
         .collect::<Vec<_>>();
     let index = args
         .iter()
-        .position(|arg| arg == executable.as_os_str())
+        .position(|arg| arg == "--")
         .context("namespace test executable")?;
     let mut command = Command::new(original.get_program());
+    // This child invokes several sibling Cargo tools. The fixture mounts its
+    // own /run, which can hide the workstation's entire build directory.
     command
         .args(&args[..index])
+        .arg("--ro-bind")
+        .arg(profile)
+        .arg(profile)
         .arg("--bind")
         .arg(machine.path("descriptor-output"))
         .arg(Path::new(DESCRIPTORS).parent().unwrap())
@@ -66,7 +75,9 @@ fn child() -> Result<()> {
             std::env::split_paths(&std::env::var_os("PATH").context("test tool path")?)
                 .filter_map(|path| fs::canonicalize(path).ok()),
         )?)
-        .args(&args[index..]);
+        .arg("--")
+        .arg(&executable)
+        .args(&args[index + 2..]);
     for (key, value) in original.get_envs() {
         if let Some(value) = value {
             command.env(key, value);
