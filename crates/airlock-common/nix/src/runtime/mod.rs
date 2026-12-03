@@ -92,6 +92,29 @@ pub fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(crate::state::parse_json(bytes, Path::new("<protocol>"))?)
 }
 
+/// Decode the default output of the first result from `nix build --json`.
+/// The caller bounds the command output and checks how the store path will be used.
+pub fn nix_build_output(bytes: &[u8]) -> Result<crate::store_path::StorePath> {
+    #[derive(serde::Deserialize)]
+    struct BuildResult {
+        /// Output paths Nix reported for this installable.
+        outputs: Outputs,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Outputs {
+        /// Default output, absent when the build returned only named outputs.
+        out: Option<crate::store_path::StorePath>,
+    }
+
+    let results: Vec<BuildResult> = decode(bytes)?;
+    results
+        .into_iter()
+        .next()
+        .and_then(|result| result.outputs.out)
+        .ok_or_else(|| Error::Message("Nix build did not return a default output".into()))
+}
+
 /// Write one compact JSON response line to stdout and flush it.
 pub fn emit(value: &impl serde::Serialize) -> Result<()> {
     use io::Write;

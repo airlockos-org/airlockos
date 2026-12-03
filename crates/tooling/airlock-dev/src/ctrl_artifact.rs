@@ -191,9 +191,7 @@ pub(crate) fn execute(root: &Path, action: Action) -> Result<()> {
                                 "--json",
                             ]),
                     )?;
-                    let output: Value = serde_json::from_slice(&output)?;
-                    let logical = output[0]["outputs"]["out"]
-                        .as_str()
+                    let logical = airlock_nix_core::runtime::nix_build_output(&output)
                         .context("GUI package output")?;
                     let physical = if std::env::var("AIRLOCK_USE_HOST_NIX_STORE").as_deref()
                         == Ok("1")
@@ -205,7 +203,7 @@ pub(crate) fn execute(root: &Path, action: Action) -> Result<()> {
                         )
                     };
                     physical
-                        .join(logical.trim_start_matches('/'))
+                        .join(logical.as_str().trim_start_matches('/'))
                         .join("bin/airlock-sys-ctrl-gui")
                 }
             };

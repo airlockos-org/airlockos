@@ -6,7 +6,7 @@ use airlock_nix_core::{
     identity::{GitRevision, GuestName, LockHash, SourceIdentity},
     root_artifact::RootDescriptor,
     runtime::{
-        process, progress,
+        nix_build_output, process, progress,
         source::{MachineSeedManifest, SourceBundleManifest},
     },
     store_path::{StoreArtifact, StoreFile, StorePath},
@@ -706,17 +706,13 @@ fn build(request: &Request, action: &BuildAction) -> Result<()> {
         suffix.to_owned()
     };
     let building = progress::Span::start("building_system");
-    let results: Value = serde_json::from_str(&text(
+    let results = text(
         nix("build", &prepared, offline)
             .arg(format!("{source}{suffix}", source = prepared.source))
             .args(["--no-link", "--json"]),
-    )?)?;
+    )?;
+    let output = nix_build_output(results.as_bytes()).context("worker system build output")?;
     building.complete();
-    let output: StorePath = results[0]["outputs"]["out"]
-        .as_str()
-        .context("build did not return an output")?
-        .parse()
-        .context("build returned an invalid store output")?;
     let Some(target) = target else {
         println!("{output}");
         return Ok(());

@@ -3,7 +3,7 @@
 use super::change::TrialChange;
 use super::{Args, Inputs, MODULE, TrialResult, input_reference, physical};
 use crate::support::{captured, output};
-use airlock_nix_core::store_path::StorePath;
+use airlock_nix_core::runtime::nix_build_output;
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeSet,
@@ -371,11 +371,8 @@ pub(super) fn run(
         &stderr,
         Duration::from_secs(args.timeout),
     )?;
-    let result = crate::support::json(&stdout)?;
-    let system: StorePath = result[0]["outputs"]["out"]
-        .as_str()
-        .context("offline trial returned no system path")?
-        .parse()?;
+    let result = crate::support::read(&stdout, 32 * 1024 * 1024)?;
+    let system = nix_build_output(&result).context("offline trial system output")?;
     ensure!(
         !paths.contains(system.as_str()),
         "{name} reused a preseeded final system: {system}"
