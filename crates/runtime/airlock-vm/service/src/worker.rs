@@ -5,12 +5,16 @@ use airlock_nix_core::{
     build_cache::OfflineInputs,
     identity::{GitRevision, GuestName, LockHash, SourceIdentity},
     root_artifact::RootDescriptor,
-    runtime::{process, progress},
+    runtime::{
+        process, progress,
+        source::{MachineSeedManifest, SourceBundleManifest},
+    },
     store_path::{StoreArtifact, StoreFile, StorePath},
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use flate2::read::GzDecoder;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -96,10 +100,10 @@ enum Source {
     Import {
         /// Expected full source commit supplied by the source transfer contract.
         #[arg(long)]
-        revision: String,
+        revision: GitRevision,
         /// Expected SHA-256 of the checkout's locked flake inputs.
         #[arg(long)]
-        lock_hash: String,
+        lock_hash: LockHash,
     },
 }
 
@@ -179,7 +183,7 @@ fn hash(path: &Path) -> Result<String> {
 }
 
 /// Read duplicate-key-free structured protocol input under the existing record limit.
-fn read(path: &Path) -> Result<Value> {
+fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(airlock_nix_core::state::read_json(path, 16 * 1024 * 1024)?)
 }
 
@@ -221,21 +225,7 @@ fn clean(repo: &Path) -> Result<()> {
 }
 
 /// Bind archive metadata and bundle contents before touching the existing checkout.
-fn import(request: &Request, revision: &str, lock: &str) -> Result<Value> {
-    ensure!(
-        (40..=64).contains(&revision.len())
-            && revision
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "invalid source revision"
-    );
-    ensure!(
-        lock.len() == 64
-            && lock
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "invalid lock hash"
-    );
+fn import(request: &Request, revision: &GitRevision, lock: &LockHash) -> Result<Value> {
     private(&request.cache)?;
     private(&request.state)?;
     fs::create_dir_all(request.repo.parent().context("checkout parent")?)?;
@@ -283,25 +273,16 @@ fn import(request: &Request, revision: &str, lock: &str) -> Result<Value> {
         fs::create_dir_all(target.parent().unwrap())?;
         std::io::copy(&mut entry, &mut File::create(target)?)?;
     }
-    let manifest = read(&temporary.path().join("manifest.json"))?;
+    let manifest: SourceBundleManifest = read(&temporary.path().join("manifest.json"))?;
     ensure!(
-        manifest["schema"] == "airlock.sys-agent-machine-source.v1"
-            && manifest["revision"] == revision
-            && manifest["lock_hash"] == lock,
+        &manifest.revision == revision && &manifest.lock_hash == lock,
         "archive identity differs from requested source"
     );
-    ensure!(
-        manifest["submodules"].as_array().is_none_or(Vec::is_empty),
-        "source submodules are not supported by this image"
-    );
+    let revision = revision.as_str();
+    let lock = lock.as_str();
     let staged = temporary.path().join("repo");
     let bundle = temporary.path().join("repo.bundle");
-    let shallow: Vec<GitRevision> = manifest
-        .get("shallow")
-        .map(|value| serde_json::from_value(value.clone()))
-        .transpose()
-        .context("invalid shallow source boundaries")?
-        .unwrap_or_default();
+    let shallow = manifest.shallow;
     ensure!(
         shallow.iter().collect::<BTreeSet<_>>().len() == shallow.len(),
         "duplicate shallow source boundary"
@@ -398,15 +379,10 @@ fn seed(request: &Request, archive: &Path, user: &str, group: &str) -> Result<()
         );
     }
     let repo = temporary.path().join("repo");
-    let manifest = read(&temporary.path().join("manifest.json"))?;
-    ensure!(
-        repo.join(".git").is_dir() && manifest["schema"] == "airlock.sys-agent-machine-seed.v1",
-        "invalid machine seed"
-    );
-    let revision = manifest["revision"]
-        .as_str()
-        .context("seed source revision")?;
-    let lock = manifest["lock_hash"].as_str().context("seed lock hash")?;
+    let manifest: MachineSeedManifest = read(&temporary.path().join("manifest.json"))?;
+    ensure!(repo.join(".git").is_dir(), "invalid machine seed");
+    let revision = manifest.revision.as_str();
+    let lock = manifest.lock_hash.as_str();
     ensure!(
         git(&repo, &["rev-parse", "HEAD"])? == revision
             && git(&repo, &["rev-parse", "--is-shallow-repository"])? == "true"
@@ -745,9 +721,8 @@ fn build(request: &Request, action: &BuildAction) -> Result<()> {
         println!("{output}");
         return Ok(());
     };
-    let artifacts: GuestArtifacts =
-        serde_json::from_value(read(&physical(request, output.as_str()))?)
-            .context("guest build did not provide complete deployment artifacts")?;
+    let artifacts: GuestArtifacts = read(&physical(request, output.as_str()))
+        .context("guest build did not provide complete deployment artifacts")?;
     ensure!(
         artifacts.domain.as_str() == target,
         "built guest differs from admission target"
@@ -756,9 +731,8 @@ fn build(request: &Request, action: &BuildAction) -> Result<()> {
         !artifacts.kernel_name.is_empty(),
         "guest build is missing its Qubes kernel identity"
     );
-    let root: RootDescriptor =
-        serde_json::from_value(read(&physical(request, artifacts.root_metadata.as_str()))?)
-            .context("guest build is missing valid root-image metadata")?;
+    let root: RootDescriptor = read(&physical(request, artifacts.root_metadata.as_str()))
+        .context("guest build is missing valid root-image metadata")?;
     root.validate()?;
     ensure!(
         physical(request, artifacts.root_source.as_str()).is_file(),

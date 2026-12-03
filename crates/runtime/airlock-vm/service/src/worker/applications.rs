@@ -93,7 +93,7 @@ pub(super) fn select(request: &Request, offline: bool) -> Result<Selected> {
         "application revision file exceeds its size limit"
     );
     let requested: GitRevision = revision.trim().parse()?;
-    let lock = read(&request.repo.join("flake.lock"))?;
+    let lock: Value = read(&request.repo.join("flake.lock"))?;
     let root = lock["root"]
         .as_str()
         .context("dependency lock has no root")?;
@@ -116,7 +116,7 @@ pub(super) fn select(request: &Request, offline: bool) -> Result<Selected> {
         // NixOS installs this trusted configuration through /etc symlinks. Resolve
         // those before the regular-file reader, which still rejects final symlinks
         // for mutable protocol records elsewhere in the worker.
-        let binding = read(&fs::canonicalize(&request.applications_binding)?)?;
+        let binding: Value = read(&fs::canonicalize(&request.applications_binding)?)?;
         ensure!(
             binding["schema"] == "airlock.authoring-applications.v1",
             "unsupported installed application-source binding"

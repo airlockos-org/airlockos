@@ -6,13 +6,18 @@ use crate::{
 };
 use airlock_nix_core::{
     build_cache::{OfflineInputs, OfflineInputsSchema},
-    identity::SourceIdentity,
-    runtime::protocol::identity,
+    identity::{FileHash, SourceIdentity},
+    runtime::{
+        protocol::identity,
+        source::{MachineSeedManifest, MachineSeedSchema},
+    },
+    state,
     store_path::StoreArtifact,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use flate2::{Compression, write::GzEncoder};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -21,6 +26,22 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
+
+#[derive(Deserialize, Serialize)]
+enum SeedReceiptSchema {
+    #[serde(rename = "airlock.source-seed-receipt.v1")]
+    V1,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SeedReceipt {
+    /// Recognized version of the local seed reuse record.
+    schema: SeedReceiptSchema,
+    /// Commit and dependency lock bound into the completed seed.
+    source: SourceIdentity,
+    /// Digest of the complete compressed archive, checked before reuse.
+    sha256: FileHash,
+}
 
 #[derive(Args)]
 pub(crate) struct Destination {
@@ -133,9 +154,9 @@ pub(crate) fn seed(repo: &Path, destination: &Path, reuse: bool) -> Result<Value
             .to_string_lossy()
     ));
     if reuse
-        && let Ok(saved) = support::json(&receipt)
-        && saved["source"] == serde_json::to_value(&source)?
-        && support::hash(destination).is_ok_and(|hash| saved["sha256"] == hash)
+        && let Ok(saved) = state::read_json::<SeedReceipt>(&receipt, 32 * 1024 * 1024)
+        && saved.source == source
+        && support::hash(destination).is_ok_and(|hash| saved.sha256.as_str() == hash)
     {
         ensure!(
             identity(repo)? == source,
@@ -157,7 +178,11 @@ pub(crate) fn seed(repo: &Path, destination: &Path, reuse: bool) -> Result<Value
             && git(&checkout, &["rev-parse", "--is-shallow-repository"])? == "true",
         "shallow seed revision differs from source"
     );
-    let manifest = json!({"schema":"airlock.sys-agent-machine-seed.v1","revision":source.revision,"lock_hash":source.lock_hash});
+    let manifest = MachineSeedManifest {
+        schema: MachineSeedSchema::V1,
+        revision: source.revision.clone(),
+        lock_hash: source.lock_hash.clone(),
+    };
 
     let parent = destination
         .parent()
@@ -187,7 +212,11 @@ pub(crate) fn seed(repo: &Path, destination: &Path, reuse: bool) -> Result<Value
     File::open(parent)?.sync_all()?;
     support::record(
         &receipt,
-        &json!({"schema":"airlock.source-seed-receipt.v1","source":source,"sha256":support::hash(destination)?}),
+        &SeedReceipt {
+            schema: SeedReceiptSchema::V1,
+            source: source.clone(),
+            sha256: support::hash(destination)?.parse()?,
+        },
     )?;
 
     Ok(report(&source, destination))

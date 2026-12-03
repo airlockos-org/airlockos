@@ -5,13 +5,61 @@ use super::{
     protocol::{ARCHIVE_LIMIT, identity},
     require,
 };
-use crate::identity::{GitRevision, SourceIdentity};
+use crate::{
+    identity::{GitRevision, LockHash, SourceIdentity},
+    wire::string_enum,
+};
 use flate2::{Compression, write::GzEncoder};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs::{self, File},
     path::Path,
 };
+
+string_enum! {
+    /// Wire version of the manifest accompanying an imported machine source bundle.
+    pub enum SourceBundleSchema ("machine source bundle schema") {
+        /// The manifest carries the requested source identity and reachable shallow boundaries.
+        V1 => "airlock.sys-agent-machine-source.v1",
+    }
+}
+
+/// Claims from a source bundle which the worker checks against the request and Git contents.
+#[derive(Deserialize, Serialize)]
+pub struct SourceBundleManifest {
+    /// Protocol used by the archive's manifest.
+    pub schema: SourceBundleSchema,
+    /// Commit the bundle must supply and the worker must check out.
+    pub revision: GitRevision,
+    /// Expected digest of the selected commit's flake.lock.
+    pub lock_hash: LockHash,
+    /// Submodules are unsupported. Older bundles can omit the empty list.
+    #[serde(default)]
+    pub submodules: [(); 0],
+    /// Reachable boundaries omitted from the Git bundle itself. Older bundles omit this list.
+    #[serde(default)]
+    pub shallow: Vec<GitRevision>,
+}
+
+string_enum! {
+    /// Wire version of the manifest accompanying an image's first-boot machine checkout.
+    pub enum MachineSeedSchema ("machine source seed schema") {
+        /// The manifest identifies a pre-extracted shallow Git checkout.
+        V1 => "airlock.sys-agent-machine-seed.v1",
+    }
+}
+
+/// Identity of the packaged machine checkout which the worker verifies before installing it.
+#[derive(Deserialize, Serialize)]
+pub struct MachineSeedManifest {
+    /// Protocol used by the seed archive's manifest.
+    pub schema: MachineSeedSchema,
+    /// Commit expected at HEAD in the archived checkout.
+    pub revision: GitRevision,
+    /// Digest expected for the archived checkout's flake.lock.
+    pub lock_hash: LockHash,
+}
 
 /// Retain only shallow boundaries reachable from the submitted commit, including linked worktrees.
 fn shallow_commits(repo: &str) -> Result<BTreeSet<GitRevision>> {
@@ -80,13 +128,13 @@ pub fn source_archive(repo: &Path, directory: &Path) -> Result<(SourceIdentity, 
         "checkout changed while creating source bundle",
     )?;
 
-    let manifest = serde_json::to_vec(&serde_json::json!({
-        "schema": "airlock.sys-agent-machine-source.v1",
-        "revision": source.revision,
-        "lock_hash": source.lock_hash,
-        "submodules": [],
-        "shallow": shallow,
-    }))?;
+    let manifest = serde_json::to_vec(&SourceBundleManifest {
+        schema: SourceBundleSchema::V1,
+        revision: source.revision.clone(),
+        lock_hash: source.lock_hash.clone(),
+        submodules: [],
+        shallow: shallow.into_iter().collect(),
+    })?;
     let archive = File::create(directory.join("source.tar.gz"))?;
     let gzip = GzEncoder::new(archive, Compression::fast());
     let mut tar = tar::Builder::new(gzip);
