@@ -498,13 +498,7 @@ impl Source {
                 reuse_generation: true
             }
         ) {
-            write_message(
-                output,
-                &Probe {
-                    schema: Schema::Probe,
-                    source: self.offer()?,
-                },
-            )?;
+            write_message(output, &Probe::new(self.offer()?))?;
             let probe = receiver_message(input)?;
             if Header::deserialize(&probe)?.schema != Schema::Probe {
                 let receipt: T = self.validate_receipt(probe)?;

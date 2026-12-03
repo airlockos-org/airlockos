@@ -879,10 +879,6 @@ pub(super) fn receive(
             "build publication cannot probe guest generations"
         );
         let wire = message.take().context("missing probe")?;
-        ensure!(
-            wire.get("build_registration").is_none(),
-            "build registration requires protected build admission"
-        );
         let probe = Probe::deserialize(wire)?;
         check_probe(&probe.source, identity, domain)?;
         if let Some((receipt, _)) = reuse(pool, &probe.source, domain, approved_by)? {

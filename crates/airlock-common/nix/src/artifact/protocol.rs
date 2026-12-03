@@ -48,6 +48,28 @@ pub struct Probe<'a> {
     /// Exact offered coordinates used for generation reuse.
     #[serde(flatten)]
     pub source: OfferedSource<'a>,
+    // Registration is exclusive to protected build inventory messages.
+    #[serde(rename = "build_registration", default, skip_serializing, deserialize_with = "reject_probe_registration")]
+    _registration: (),
+}
+
+impl<'a> Probe<'a> {
+    /// Create a guest generation probe from its exact offered coordinates.
+    pub fn new(source: OfferedSource<'a>) -> Self {
+        Self {
+            schema: Schema::Probe,
+            source,
+            _registration: (),
+        }
+    }
+}
+
+fn reject_probe_registration<'de, D: serde::Deserializer<'de>>(
+    _: D,
+) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "build registration requires protected build admission",
+    ))
 }
 
 /// Generation coordinates common to reuse probes and artifact manifests.
