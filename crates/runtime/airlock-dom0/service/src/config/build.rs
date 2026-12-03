@@ -6,7 +6,8 @@ use airlock_machine_core::model::StoreMode;
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
-        ResolvedConfiguration, SourceBuildSchema, SourceLocation, ValidatedConfiguration,
+        DomainMaterializations, MaterializedDomain, ResolvedConfiguration, SourceBuildSchema,
+        SourceLocation, ValidatedConfiguration,
         system::{Dom0, Profile, SourceDescriptor, activation_path, direct_path},
         topology::TopologySources,
     },
@@ -469,31 +470,21 @@ fn resolve(
     }
     io::save(&operation.file("config-apply-topology.json"), &topology)?;
     io::save(&operation.file("config-apply-system.json"), &system)?;
-    let mut domains = Vec::new();
-    for name in sources.linux_domains() {
-        let domain = &topology["domains"][name];
-        let mut value = json!({"domain":name});
-        for key in [
-            "class", "label", "netvm", "prefs", "features", "services", "devices",
-        ] {
-            value[key] = if domain[key].is_null()
-                && ["prefs", "features", "services", "devices"].contains(&key)
-            {
-                json!({})
-            } else {
-                domain[key].clone()
-            };
-        }
-        for key in [
-            "system", "kernel", "initrd", "modules", "root", "store", "state",
-        ] {
-            value[key] = domain["backend"][key].clone();
-        }
-        domains.push(value);
-    }
+    let domains = sources
+        .linux_domains()
+        .map(|name| -> Result<_> {
+            Ok(MaterializedDomain::from_domain(
+                name.parse()?,
+                &topology["domains"][name],
+            )?)
+        })
+        .collect::<Result<Vec<_>>>()?;
     io::save(
         &operation.file("config-apply-nix-domain-materializations.json"),
-        &json!({"schema":"airlock.nix-domain-materializations.v1","domains":domains}),
+        &DomainMaterializations {
+            schema: Some("airlock.nix-domain-materializations.v1".into()),
+            domains,
+        },
     )?;
     super::references::validate(
         &operation.file("config-apply-topology.json"),

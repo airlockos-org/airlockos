@@ -4,7 +4,7 @@
 use crate::{
     Error, Result,
     admission::CheckStatus,
-    identity::{ConfigurationHash, GitRevision, LockHash},
+    identity::{ConfigurationHash, GitRevision, GuestName, LockHash},
     store_path::StoreArtifact,
 };
 use airlock_machine_planning::validation as verified;
@@ -778,6 +778,111 @@ fn documents(topology: &[u8], system: &[u8]) -> Result<Documents> {
         topology_shape,
         system_shape,
     })
+}
+
+/// Fixed outcome describing the Linux domains whose sources were materialized.
+#[derive(Deserialize, Serialize)]
+pub struct DomainMaterializations {
+    /// Schema of the materialization report, absent in direct setup observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    /// Exact materialized domain identities and descriptive configuration.
+    pub domains: Vec<MaterializedDomain>,
+}
+
+/// Report fields for one Linux domain, retaining upstream settings and source descriptors.
+#[derive(Deserialize, Serialize)]
+pub struct MaterializedDomain {
+    /// Domain being materialized.
+    pub domain: GuestName,
+    /// Evaluated Qubes class.
+    pub class: Option<String>,
+    /// Requested Qubes label.
+    pub label: Option<String>,
+    /// Evaluated NetVM spelling, including upstream sentinel values.
+    pub netvm: Option<String>,
+    /// Qubes preference settings.
+    #[serde(default, deserialize_with = "null_settings")]
+    pub prefs: BTreeMap<String, Value>,
+    /// Upstream feature extensions.
+    #[serde(default, deserialize_with = "null_settings")]
+    pub features: BTreeMap<String, Value>,
+    /// VM service settings.
+    #[serde(default, deserialize_with = "null_settings")]
+    pub services: BTreeMap<String, Value>,
+    /// Device classes and assignments.
+    #[serde(default, deserialize_with = "null_settings")]
+    pub devices: BTreeMap<String, Value>,
+    /// Source and storage descriptors as originally evaluated.
+    #[serde(flatten)]
+    pub backend: MaterializedBackend,
+}
+
+fn null_settings<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> std::result::Result<BTreeMap<String, Value>, D::Error> {
+    Ok(Option::deserialize(decoder)?.unwrap_or_default())
+}
+
+/// Materialized backend descriptors, including extensions inside each original descriptor.
+#[derive(Deserialize, Serialize)]
+pub struct MaterializedBackend {
+    /// Immutable guest system source.
+    pub system: Option<Value>,
+    /// Kernel selection and its source.
+    pub kernel: Option<Value>,
+    /// Optional initrd declaration.
+    pub initrd: Option<Value>,
+    /// Optional kernel modules declaration.
+    pub modules: Option<Value>,
+    /// Root image declaration.
+    pub root: Option<Value>,
+    /// Immutable store declaration.
+    pub store: Option<Value>,
+    /// Persistent and volatile state declarations.
+    pub state: Option<Value>,
+}
+
+impl MaterializedDomain {
+    /// Project the report from the existing lossless topology after source resolution.
+    pub fn from_domain(domain: GuestName, declaration: &Value) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Settings {
+            /// Evaluated Qubes class.
+            class: Option<String>,
+            /// Requested Qubes label.
+            label: Option<String>,
+            /// Evaluated network provider.
+            netvm: Option<String>,
+            /// Upstream preferences.
+            #[serde(default, deserialize_with = "null_settings")]
+            prefs: BTreeMap<String, Value>,
+            /// Upstream features.
+            #[serde(default, deserialize_with = "null_settings")]
+            features: BTreeMap<String, Value>,
+            /// Upstream services.
+            #[serde(default, deserialize_with = "null_settings")]
+            services: BTreeMap<String, Value>,
+            /// Upstream device assignments.
+            #[serde(default, deserialize_with = "null_settings")]
+            devices: BTreeMap<String, Value>,
+            /// Original backend descriptors.
+            backend: MaterializedBackend,
+        }
+
+        let settings = Settings::deserialize(declaration)?;
+        Ok(Self {
+            domain,
+            class: settings.class,
+            label: settings.label,
+            netvm: settings.netvm,
+            prefs: settings.prefs,
+            features: settings.features,
+            services: settings.services,
+            devices: settings.devices,
+            backend: settings.backend,
+        })
+    }
 }
 
 /// Location supplied by the typed source inventories in topology and system documents.

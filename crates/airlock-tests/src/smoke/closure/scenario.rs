@@ -4,7 +4,9 @@ use super::generations::{apply, contains, declaration, pool, restore, shutdown};
 use super::probes::{Boot, guest, images, libvirt, ready, sharing, visibility};
 use super::{Session, common, text};
 use super::{report, settings::Scenario};
+use airlock_nix_core::configuration::DomainMaterializations;
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{fs, process::Command, thread, time::Duration};
 
@@ -219,11 +221,19 @@ impl Scenario {
         let domain = self.domain.as_str();
         let peer = self.peer.as_str();
 
+        #[derive(Deserialize)]
+        struct MaterializationEvidence {
+            /// Embedded report produced during configuration apply.
+            nix_domain_materializations_result: DomainMaterializations,
+        }
+        let evidence = MaterializationEvidence::deserialize(applied)?;
         for target in [domain, peer] {
             ensure!(
-                applied["nix_domain_materializations_result"]["domains"]
-                    .as_array()
-                    .is_some_and(|entries| entries.iter().any(|entry| entry["domain"] == target)),
+                evidence
+                    .nix_domain_materializations_result
+                    .domains
+                    .iter()
+                    .any(|entry| entry.domain.as_str() == target),
                 "apply omitted materialization for {target}"
             );
             let classes = session.command(
