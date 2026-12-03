@@ -5,7 +5,7 @@
 use super::*;
 use airlock_firewall_parameters::{Limits, MAX_DOCUMENT_BYTES};
 use airlock_nix_core::runtime::protocol::{
-    FIREWALL_SETTINGS_FILE, FirewallSettingsSchema, FirewallSettingsUpdate,
+    FIREWALL_SETTINGS_FILE, FirewallSettingsSchema, FirewallSettingsUpdate, MachineFirewallStatus,
 };
 
 /// Read a bounded regular file from the commit itself, independent of the worktree.
@@ -132,10 +132,15 @@ pub(super) fn execute(
         &json!({"schema":"airlock.machine-control.v1","action":"status"}),
         None,
     )?;
-    let Some(source) = status["firewall_parameters"]["sys-firewall"].get("settings_source") else {
+    let status: MachineFirewallStatus = serde_json::from_value(status)?;
+    let firewall = "sys-firewall".parse()?;
+    let Some(baseline) = status
+        .firewall_parameters
+        .and_then(|mut parameters| parameters.remove(&firewall))
+        .and_then(|status| status.settings_source)
+    else {
         return Ok(None);
     };
-    let baseline: SourceIdentity = serde_json::from_value(source.clone())?;
     let candidate = grant.header.source();
     let Some((before, after)) =
         parameter_delta("/home/user/dev/airlockos-machine", &baseline, &candidate)?

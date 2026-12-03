@@ -195,7 +195,10 @@ impl Coordinator {
         }
 
         match self.firewall_parameters_status() {
-            Ok(parameters) => result["firewall_parameters"] = parameters,
+            Ok(parameters) => {
+                result["firewall_parameters"] =
+                    serde_json::to_value(parameters.firewall_parameters)?;
+            }
             Err(error) => result["firewall_parameters_error"] = json!(error.to_string()),
         }
         Ok(result)

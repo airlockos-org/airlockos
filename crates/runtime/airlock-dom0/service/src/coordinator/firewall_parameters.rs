@@ -2,22 +2,28 @@
 //! Missing or stale evidence remains explicit uncertainty; observation starts no VM.
 
 use super::*;
-use airlock_nix_core::runtime::protocol::{
-    FIREWALL_SETTINGS_FILE, FIREWALL_SETTINGS_SOURCE, FirewallSettingsUpdate,
+use airlock_nix_core::{
+    identity::SourceIdentity,
+    runtime::protocol::{
+        FIREWALL_SETTINGS_FILE, FIREWALL_SETTINGS_SOURCE, FirewallParameterActivation,
+        FirewallParameterStatus, FirewallSettingsUpdate, MachineFirewallStatus,
+    },
 };
 
 impl Coordinator {
     /// Read the selected topology and correlate settings with a stable running Xen identity.
-    pub(super) fn firewall_parameters_status(&self) -> Result<Value> {
+    pub(super) fn firewall_parameters_status(&self) -> Result<MachineFirewallStatus> {
         let release = match self.selection()? {
             Some(selection) => Some(Release::load(selection.release.as_path())?),
             None => self.image_baseline()?.release,
         };
+        let mut result = BTreeMap::new();
         let Some(release) = release else {
-            return Ok(json!({}));
+            return Ok(MachineFirewallStatus {
+                firewall_parameters: Some(result),
+            });
         };
         release.trust()?;
-        let mut result = serde_json::Map::new();
         for (name, domain) in &release.topology.domains {
             let Some(parameters) = domain.firewall_parameters()? else {
                 continue;
@@ -39,28 +45,28 @@ impl Coordinator {
                 );
                 Ok(effective)
             })();
-            let mut entry = json!({"selected": selected, "effective": null,
-                "pending_restart": null, "activation": "next-vm-start"});
-            if settings_source(&release, domain) {
-                entry["settings_source"] = json!({
-                    "revision": release.manifest.revision,
-                    "lock_hash": release.manifest.lock_hash,
-                });
-            }
-            match observation {
-                Ok(effective) => {
-                    entry["effective"] = serde_json::to_value(effective)?;
-                    entry["pending_restart"] = serde_json::to_value(
-                        effective
-                            .zip(selected)
-                            .map(|(effective, selected)| effective != selected),
-                    )?;
-                }
-                Err(error) => entry["observation_error"] = json!(error.to_string()),
-            }
-            result.insert(name.to_string(), entry);
+            let (effective, observation_error) = match observation {
+                Ok(effective) => (effective, None),
+                Err(error) => (None, Some(error.to_string())),
+            };
+            let entry = FirewallParameterStatus {
+                selected,
+                effective,
+                pending_restart: effective
+                    .zip(selected)
+                    .map(|(effective, selected)| effective != selected),
+                activation: FirewallParameterActivation::NextVmStart,
+                settings_source: settings_source(&release, domain).then(|| SourceIdentity {
+                    revision: release.manifest.revision.clone(),
+                    lock_hash: release.manifest.lock_hash.clone(),
+                }),
+                observation_error,
+            };
+            result.insert(name.clone(), entry);
         }
-        Ok(Value::Object(result))
+        Ok(MachineFirewallStatus {
+            firewall_parameters: Some(result),
+        })
     }
 
     /// Prepare a reviewed parameter update with the exact artifacts of the selected release.

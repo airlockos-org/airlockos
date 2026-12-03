@@ -4,16 +4,16 @@ pub mod deployment;
 
 use super::{Result, process, require};
 use crate::{
-    identity::{ReviewId, SourceIdentity},
+    identity::{GuestName, ReviewId, SourceIdentity},
     review::{CandidateIdentity, DeploymentTarget},
-    wire::string_enum,
+    wire::{present, string_enum},
 };
 
 pub use crate::job::submission::{Action, Header, RequestSchema};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 /// Maximum compressed source bundle size accepted by both transport endpoints.
 pub const ARCHIVE_LIMIT: u64 = 512 * 1024 * 1024;
@@ -23,6 +23,45 @@ pub const FIREWALL_SETTINGS_FILE: &str = "firewall-parameters.json";
 
 /// A deployment carries this feature only if its machine compiler consumes the data file.
 pub const FIREWALL_SETTINGS_SOURCE: &str = "airlock-hermit-firewall-settings-source";
+
+string_enum! {
+    /// When a selected firewall parameter document can become effective.
+    pub enum FirewallParameterActivation ("firewall parameter activation") {
+        /// The firewall reads the selected document at its next start.
+        NextVmStart => "next-vm-start",
+    }
+}
+
+/// Selected and observed settings for one firewall. This is observation, not update approval.
+#[derive(Deserialize, Serialize)]
+pub struct FirewallParameterStatus {
+    /// Explicit parameters in the selected release, if it declares them.
+    pub selected: Option<airlock_firewall_parameters::Document>,
+    /// Parameters sampled from the currently running Xen identity, when available.
+    pub effective: Option<airlock_firewall_parameters::Document>,
+    /// Whether observed running parameters differ from the explicit selection.
+    pub pending_restart: Option<bool>,
+    /// Startup point at which a selected document is read.
+    pub activation: FirewallParameterActivation,
+    /// Provenance of the selection when it supports reviewed settings-only updates.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub settings_source: Option<SourceIdentity>,
+    /// Reason observation could not be correlated with the running firewall.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation_error: Option<String>,
+}
+
+/// Firewall observations carried by the machine status reply.
+#[derive(Deserialize, Serialize)]
+pub struct MachineFirewallStatus {
+    /// Selected firewall domains. Older status producers can omit this projection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub firewall_parameters: Option<BTreeMap<GuestName, FirewallParameterStatus>>,
+}
 
 string_enum! {
     /// Schema of the settings-only request on the existing machine deployment service.
