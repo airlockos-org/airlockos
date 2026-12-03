@@ -3,15 +3,31 @@
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
-        CandidateManifest, CandidateSchema, StagingImportReceipt, StagingImportSchema,
-        StagingImportStatus,
+        CandidateManifest, CandidateSchema, CheckKind, StagingImportReceipt, StagingImportSchema,
+        StagingImportStatus, ValidationRecord,
     },
+    identity::GitRevision,
 };
 
 use super::{Config, io};
 use anyhow::{Context, Result, ensure};
+use serde::Serialize;
 use serde_json::json;
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::Command};
+
+/// Local validation display with the original validator evidence and staging paths.
+#[derive(Serialize)]
+struct LocalValidation<'a> {
+    /// Shared validator record, including its unmodified content claims.
+    #[serde(flatten)]
+    evidence: ValidationRecord,
+    /// Staging repository that supplied the candidate.
+    repo: &'a Path,
+    /// Local copy of the returned archive.
+    validated_candidate: &'a Path,
+    /// Diagnostics from the validator process.
+    validator_stderr: &'a Path,
+}
 
 /// Export only a clean committed worktree, with its branch and exact commit manifest.
 pub(super) fn export(config: &Config) -> Result<()> {
@@ -146,7 +162,7 @@ pub(super) fn validate(config: &Config, contract: &std::path::Path) -> Result<()
         repo.join(".git").is_dir(),
         "missing Git repo; run airlock-config-staging-init first"
     );
-    let revision = io::git(&repo, &["rev-parse", "HEAD"])?;
+    let revision: GitRevision = io::git(&repo, &["rev-parse", "HEAD"])?.parse()?;
     let dirty = io::git(&repo, &["status", "--porcelain"])?;
     let directory = io::path("AIRLOCK_CONFIG_VALIDATION_DIR", &config.validation);
     fs::create_dir_all(directory.join("logs"))?;
@@ -199,30 +215,38 @@ pub(super) fn validate(config: &Config, contract: &std::path::Path) -> Result<()
         "prepared-source.tar",
     ];
     io::unpack(&validated, unpack.path(), &members, &members[..5])?;
+    let mut evidence: ValidationRecord = airlock_nix_core::state::read_json(
+        &unpack.path().join("validation.json"),
+        16 * 1024 * 1024,
+    )?;
+    ensure!(
+        evidence.commit == revision,
+        "local staging validation returned another candidate"
+    );
     let topology = directory.join(format!("topology-{revision}.json"));
     let system = directory.join(format!("system-{revision}.json"));
     fs::copy(unpack.path().join("topology.json"), &topology)?;
     fs::copy(unpack.path().join("system.json"), &system)?;
-    let mut record = io::read(&unpack.path().join("validation.json"))?;
-    record["repo"] = json!(repo);
-    record["validated_candidate"] = json!(validated);
-    record["validator_stderr"] = json!(errors);
-    for check in record["checks"]
-        .as_array_mut()
-        .context("validation checks must be an array")?
-    {
-        match check["name"].as_str().unwrap_or("") {
-            "nix-eval-airlock-topology" => check["output"] = json!(topology),
-            "airlock-topology-json" => check["path"] = json!(topology),
-            "nix-eval-airlock-system" => check["output"] = json!(system),
-            "airlock-system-json" => check["path"] = json!(system),
-            _ => {}
-        }
+    for check in &mut evidence.checks {
+        let (field, path) = match check.name {
+            CheckKind::TopologyEval => ("output", &topology),
+            CheckKind::TopologySchema => ("path", &topology),
+            CheckKind::SystemEval => ("output", &system),
+            CheckKind::SystemSchema => ("path", &system),
+            _ => continue,
+        };
+        check.details.insert(field.into(), json!(path));
     }
+    let record = LocalValidation {
+        evidence,
+        repo: &repo,
+        validated_candidate: &validated,
+        validator_stderr: &errors,
+    };
     io::save(&result_path, &record)?;
-    println!("{record}");
+    println!("{record}", record = serde_json::to_string(&record)?);
     ensure!(
-        record["status"] == "passed",
+        record.evidence.status == CheckStatus::Passed,
         "local staging validation did not pass"
     );
     Ok(())
