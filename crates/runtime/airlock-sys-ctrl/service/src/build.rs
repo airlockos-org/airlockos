@@ -15,7 +15,10 @@ use airlock_nix_core::{
     root_artifact::RootDescriptor,
     runtime::{
         progress,
-        protocol::deployment::{PlannedDeployment, StartedDeployment},
+        protocol::deployment::{
+            MachineDeploymentRequest, MachineDeploymentSchema, PlannedDeployment, ReleaseProfile,
+            StartedDeployment,
+        },
     },
     state::{OperationLock, StateStore},
     store_path::{StoreFile, StorePath},
@@ -35,7 +38,7 @@ use std::{
 mod cache;
 mod firewall_settings;
 
-const MACHINE_SCHEMA: &str = "airlock.sys-ctrl-machine-release.v2";
+const MACHINE_SCHEMA: &str = MachineDeploymentSchema::V2.as_str();
 
 /// Installed controller configuration selects a release family; wire requests cannot change it.
 fn profile() -> Result<&'static str> {
@@ -493,16 +496,23 @@ fn send_release(
 
     let plan_name = name(grant, "plan");
     if grant.header.action.is_apply() && records::record_path(&plan_name)?.try_exists()? {
-        let saved: Value = records::read_owned(&plan_name)?;
-        if saved.get("source_release") == Some(&json!(transport)) && saved.get("prepared").is_some()
-        {
-            let prepared: ReviewId = decode(&serde_json::to_vec(&saved["prepared"])?)?;
+        let planned: PlannedDeployment = records::read_owned(&plan_name)?;
+        if let Some(prepared) = planned.prepared_for(&transport) {
             grant.check(lock)?;
-            let planned: PlannedDeployment = serde_json::from_value(saved)?;
             check_plan(planned.plan(), grant)?;
             let mut result = process::rpc(
                 "airlock.Ctrl.MachineApply",
-                &json!({"schema":MACHINE_SCHEMA,"release":transport,"revision":grant.header.revision,"lock_hash":grant.header.lock_hash,"profile":profile()?,"prepared":prepared,"review_authorization":grant.id}),
+                &MachineDeploymentRequest {
+                    schema: MachineDeploymentSchema::V2,
+                    release: transport.clone(),
+                    revision: grant.header.revision.clone(),
+                    lock_hash: grant.header.lock_hash.clone(),
+                    profile: ReleaseProfile::try_from(profile()?.to_owned())?,
+                    paths: None,
+                    receipts: None,
+                    prepared: Some(prepared.clone()),
+                    review_authorization: Some(grant.id.clone()),
+                },
                 None,
             )?;
             result
@@ -521,7 +531,7 @@ fn send_release(
 
     let start = Instant::now();
     let authorization = progress::phase("preparing_dom0", || {
-        send_transport("prepare", &transport, grant, lock, &json!({}))
+        send_transport("prepare", &transport, grant, lock, BTreeMap::new())
     })?;
     #[derive(Deserialize)]
     struct Admission {
@@ -610,52 +620,9 @@ fn send_release(
         records::save(store, &super::build::name(grant, "admissions"), &receipts)?;
     }
 
-    let action = if grant.header.action.is_plan() {
-        "plan"
-    } else {
-        "apply"
-    };
-    let planning = progress::Span::start(if action == "plan" {
-        "planning_machine"
-    } else {
-        "submitting_deployment"
-    });
-    let mut result = send_transport(
-        action,
-        &transport,
-        grant,
-        lock,
-        &serde_json::to_value(&receipts)?,
-    )?;
-    planning.complete();
-    for key in ["paths_transferred", "nar_bytes", "compressed_bytes"] {
-        let first = result
-            .get(key)
-            .and_then(Value::as_u64)
-            .ok_or_else(|| Error::Message(format!("transport metric missing: {key}")))?;
-        let prep = authorization
-            .get(key)
-            .and_then(Value::as_u64)
-            .ok_or_else(|| Error::Message(format!("preparation metric missing: {key}")))?;
-        result[key] = json!(
-            first
-                .checked_add(prep)
-                .ok_or_else(|| Error::Message("transport metric overflow".into()))?
-        );
-    }
-
-    result["candidate_preparation"] = authorization;
-    result["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
-    if !result.get("timings").is_some_and(Value::is_object) {
-        result["timings"] = json!({});
-    }
-    result["timings"]["machine_metadata_seconds"] = json!(metadata_seconds);
-    let build: Value = records::read_owned(&name(grant, "build"))?;
-    result["build_seconds"] = build["build_seconds"].clone();
-
     let mut guest_transfer = serde_json::Map::new();
     let mut root_inventory = serde_json::Map::new();
-    for (name, receipt) in receipts {
+    for (name, receipt) in &receipts {
         let mut metrics = serde_json::Map::new();
         for key in [
             "generation_reused",
@@ -682,6 +649,43 @@ fn send_release(
             root_inventory.insert(root.sha256.clone(),json!({"logical_bytes":receipt.diagnostics.get("root_logical_bytes"),"allocated_bytes":receipt.diagnostics.get("root_allocated_bytes")}));
         }
     }
+
+    let action = if grant.header.action.is_plan() {
+        "plan"
+    } else {
+        "apply"
+    };
+    let planning = progress::Span::start(if action == "plan" {
+        "planning_machine"
+    } else {
+        "submitting_deployment"
+    });
+    let mut result = send_transport(action, &transport, grant, lock, receipts)?;
+    planning.complete();
+    for key in ["paths_transferred", "nar_bytes", "compressed_bytes"] {
+        let first = result
+            .get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| Error::Message(format!("transport metric missing: {key}")))?;
+        let prep = authorization
+            .get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| Error::Message(format!("preparation metric missing: {key}")))?;
+        result[key] = json!(
+            first
+                .checked_add(prep)
+                .ok_or_else(|| Error::Message("transport metric overflow".into()))?
+        );
+    }
+
+    result["candidate_preparation"] = authorization;
+    result["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
+    if !result.get("timings").is_some_and(Value::is_object) {
+        result["timings"] = json!({});
+    }
+    result["timings"]["machine_metadata_seconds"] = json!(metadata_seconds);
+    let build: Value = records::read_owned(&name(grant, "build"))?;
+    result["build_seconds"] = build["build_seconds"].clone();
 
     result["guest_transfer"] = Value::Object(guest_transfer);
     result["root_inventory"] = Value::Object(root_inventory);
@@ -714,7 +718,7 @@ fn send_transport(
     transport: &StorePath,
     grant: &Grant,
     lock: &OperationLock,
-    receipts: &Value,
+    receipts: BTreeMap<GuestName, AdmissionReceipt>,
 ) -> Result<Value> {
     grant.check(lock)?;
     let metadata = metadata(&[transport.as_str().to_owned()], true)?;
@@ -733,14 +737,31 @@ fn send_transport(
         "apply" => "airlock.Ctrl.MachineApply",
         _ => return Err(Error::Message("unsupported transport action".into())),
     };
-    let header = json!({"schema":MACHINE_SCHEMA,"release":transport,"revision":grant.header.revision,
-        "lock_hash":grant.header.lock_hash,"profile":profile()?,"receipts":receipts,
-        "paths":paths,"review_authorization":grant.id});
-    send_objects(service, &header, &paths)
+    let header = MachineDeploymentRequest {
+        schema: MachineDeploymentSchema::V2,
+        release: transport.clone(),
+        revision: grant.header.revision.clone(),
+        lock_hash: grant.header.lock_hash.clone(),
+        profile: ReleaseProfile::try_from(profile()?.to_owned())?,
+        paths: Some(paths),
+        receipts: Some(receipts),
+        prepared: None,
+        review_authorization: Some(grant.id.clone()),
+    };
+    let paths = header
+        .paths
+        .as_ref()
+        .ok_or_else(|| Error::Message("missing release inventory".into()))?;
+    send_objects(service, &header, header.schema.as_str(), paths)
 }
 
 /// Send only the receiver-requested members of one already approved, frozen inventory.
-fn send_objects(service: &str, header: &Value, paths: &BTreeMap<StorePath, u64>) -> Result<Value> {
+fn send_objects(
+    service: &str,
+    header: &impl serde::Serialize,
+    schema: &str,
+    paths: &BTreeMap<StorePath, u64>,
+) -> Result<Value> {
     let mut child = OwnedChild(
         Command::new("qrexec-client-vm")
             .args(["dom0", service])
@@ -766,7 +787,7 @@ fn send_objects(service: &str, header: &Value, paths: &BTreeMap<StorePath, u64>)
     )?;
     let inventory = response(&line)?;
     require(
-        inventory.get("schema") == header.get("schema"),
+        inventory.get("schema").and_then(Value::as_str) == Some(schema),
         "unsupported inventory response schema",
     )?;
     let missing: Vec<StorePath> = decode(&serde_json::to_vec(&inventory["missing"])?)?;

@@ -2,9 +2,68 @@
 //! The caller still checks the source and authorised impact of the returned plan.
 
 use super::super::{Error, Result, require};
-use crate::review::DeploymentPlan;
+use crate::{
+    admission::AdmissionReceipt,
+    identity::{GitRevision, GuestName, LockHash, PreparedPlanId, ReviewId},
+    review::DeploymentPlan,
+    store_path::StorePath,
+    wire::string_enum,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+string_enum! {
+    /// Supported machine release transfer protocol.
+    pub enum MachineDeploymentSchema ("machine deployment schema") {
+        /// Transport release with separate guest storage admissions.
+        V2 => "airlock.sys-ctrl-machine-release.v2",
+    }
+}
+
+string_enum! {
+    /// Runtime family selected by the installed system.
+    pub enum ReleaseProfile ("machine deployment profile") {
+        /// Physical machine booted from the live USB image.
+        UsbLab => "usb-lab",
+        /// Locally virtualized machine used for development.
+        QemuLab => "qemu-lab",
+    }
+}
+
+impl Default for ReleaseProfile {
+    fn default() -> Self {
+        Self::UsbLab
+    }
+}
+
+/// Header shared by sys-ctrl and dom0 for both streamed and prepared deployment requests.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineDeploymentRequest {
+    /// Exact supported transport release protocol.
+    pub schema: MachineDeploymentSchema,
+    /// Immutable Nix transport object that contains the release manifest.
+    pub release: StorePath,
+    /// Exact source commit approved for the operation.
+    pub revision: GitRevision,
+    /// Dependency lock associated with the approved source.
+    pub lock_hash: LockHash,
+    /// Machine family that must match the manifest and local system.
+    pub profile: ReleaseProfile,
+    /// Complete transfer inventory, present for streamed requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paths: Option<BTreeMap<StorePath, u64>>,
+    /// Guest artifact claims that dom0 checks against protected storage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipts: Option<BTreeMap<GuestName, AdmissionReceipt>>,
+    /// Existing checked plan to revalidate before applying without a stream.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepared: Option<PreparedPlanId>,
+    /// Correlation identity of the human approval to verify in dom0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_authorization: Option<ReviewId>,
+}
 
 /// Systemd unit created by dom0 for one detached deployment command.
 #[derive(Debug, Serialize, Deserialize)]
@@ -43,12 +102,25 @@ impl TryFrom<String> for DeploymentUnit {
 /// Effects returned by a completed planning request and its transport-specific metadata.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(try_from = "PlanFields")]
-pub struct PlannedDeployment(PlanFields);
+pub struct PlannedDeployment(
+    /// Required effects and optional transport metadata.
+    PlanFields,
+);
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PlanFields {
     /// Required on every successful plan, including a plan with no changes.
     plan: DeploymentPlan,
+    /// Transport artifact tied to this plan, when the request transferred a release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_release: Option<StorePath>,
+    /// Protected plan token published for a later apply.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "prepared_token"
+    )]
+    prepared: Option<PreparedPlanId>,
     /// Additional fields for the particular guest or machine transport.
     #[serde(flatten)]
     details: Map<String, Value>,
@@ -59,8 +131,14 @@ impl TryFrom<PlanFields> for PlannedDeployment {
 
     fn try_from(fields: PlanFields) -> Result<Self> {
         require(
-            !fields.details.contains_key("unit") && !fields.details.contains_key("plan"),
-            "planning metadata cannot supply a deployment unit or a second plan",
+            ["unit", "plan", "source_release", "prepared"]
+                .iter()
+                .all(|key| !fields.details.contains_key(*key)),
+            "planning metadata contains a reserved field",
+        )?;
+        require(
+            fields.prepared.is_none() || fields.source_release.is_some(),
+            "prepared plan is missing its transport release",
         )?;
         Ok(Self(fields))
     }
@@ -71,15 +149,40 @@ impl PlannedDeployment {
     pub fn new(plan: DeploymentPlan, metadata: Value) -> Result<Self> {
         PlanFields {
             plan,
+            source_release: None,
+            prepared: None,
             details: serde_json::from_value(metadata)?,
         }
         .try_into()
+    }
+
+    /// Bind the result to the transported release and its reusable plan, if one was saved.
+    pub fn for_release(mut self, release: StorePath, prepared: Option<PreparedPlanId>) -> Self {
+        self.0.source_release = Some(release);
+        self.0.prepared = prepared;
+        self
+    }
+
+    /// Return a reusable token only for the matching transport release.
+    pub fn prepared_for(&self, release: &StorePath) -> Option<&PreparedPlanId> {
+        self.0
+            .source_release
+            .as_ref()
+            .filter(|source| *source == release)?;
+        self.0.prepared.as_ref()
     }
 
     /// Borrow the effects for source binding and approval scope checks.
     pub fn plan(&self) -> &DeploymentPlan {
         &self.0.plan
     }
+}
+
+/// Refuse a present null token. Omission selects ordinary planning or activation.
+fn prepared_token<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> std::result::Result<Option<PreparedPlanId>, D::Error> {
+    PreparedPlanId::deserialize(decoder).map(Some)
 }
 
 /// Receipt for a detached activation. The unit identifies the accepted start request.

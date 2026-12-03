@@ -8,53 +8,16 @@ use crate::{
     state,
 };
 use airlock_nix_core::{
-    identity::{BaselineFingerprint, GitRevision, GuestName, LockHash},
-    runtime::protocol::FirewallSettingsUpdate,
+    identity::{BaselineFingerprint, GitRevision, LockHash, PreparedPlanId},
+    runtime::protocol::{
+        FirewallSettingsUpdate,
+        deployment::{MachineDeploymentRequest as Header, MachineDeploymentSchema, ReleaseProfile},
+    },
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, time::Instant};
+use std::time::Instant;
 
-pub(super) const SCHEMA: &str = "airlock.sys-ctrl-machine-release.v2";
-
-#[derive(Deserialize)]
-enum Schema {
-    #[serde(rename = "airlock.sys-ctrl-machine-release.v2")]
-    V2,
-}
-
-#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
-enum Profile {
-    #[default]
-    #[serde(rename = "usb-lab")]
-    UsbLab,
-    #[serde(rename = "qemu-lab")]
-    QemuLab,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Header {
-    // Supported wire format; unknown versions fail before inventory or import.
-    #[serde(rename = "schema")]
-    _schema: Schema,
-    // Immutable object containing the machine transport manifest.
-    release: StorePath,
-    // Exact reviewed source commit expected in the imported manifest.
-    revision: GitRevision,
-    // Dependency-lock digest expected in the imported manifest.
-    lock_hash: LockHash,
-    // Named machine profile supported by this transport.
-    #[serde(rename = "profile")]
-    profile: Profile,
-    // Export inventory; absent only when reusing a prepared candidate.
-    paths: Option<BTreeMap<StorePath, u64>>,
-    // Guest pool receipts authenticated later by the coordinator.
-    receipts: Option<BTreeMap<GuestName, Value>>,
-    // Protected prepared-record identity; apply never imports another stream.
-    prepared: Option<ReviewId>,
-    // Human source authorization checked by the installed coordinator.
-    review_authorization: Option<ReviewId>,
-}
+pub(super) const SCHEMA: &str = MachineDeploymentSchema::V2.as_str();
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -80,7 +43,7 @@ struct Manifest {
     lock_hash: LockHash,
     // Only explicitly supported machine releases are accepted by these qrexec endpoints.
     #[serde(rename = "profile")]
-    profile: Profile,
+    profile: ReleaseProfile,
     // Guest bytes belong to admitted pool generations, outside this Nix stream.
     #[serde(rename = "guestTransport")]
     _transport: GuestTransport,
@@ -102,7 +65,7 @@ struct Checked {
 struct Prepared {
     // Release family bound to this prepared plan; older records describe the physical profile.
     #[serde(default)]
-    profile: Profile,
+    profile: ReleaseProfile,
     // Local candidate assembled from exact admitted artifacts and receipts.
     candidate: ReleasePath,
     // Locally selected executable which validated the saved candidate.
@@ -148,7 +111,7 @@ impl Receiver {
         header: &Header,
         candidate: ReleasePath,
         engine: &Path,
-    ) -> Result<(String, Checked)> {
+    ) -> Result<(PreparedPlanId, Checked)> {
         let checked = self.checked(engine, &candidate)?;
         let saved = Prepared {
             profile: header.profile,
@@ -161,7 +124,7 @@ impl Receiver {
             state: checked.state.clone(),
         };
         let value = serde_json::to_value(saved)?;
-        let token = state::digest(&value)?;
+        let token: PreparedPlanId = state::digest(&value)?.parse()?;
         state::save(
             &self.state.join("prepared").join(format!("{token}.json")),
             &value,
@@ -169,7 +132,7 @@ impl Receiver {
         Ok((token, checked))
     }
 
-    fn apply_prepared(&self, header: &Header, token: &ReviewId) -> Result<Value> {
+    fn apply_prepared(&self, header: &Header, token: &PreparedPlanId) -> Result<Value> {
         let path = self.state.join("prepared").join(format!("{token}.json"));
         state::trusted(&path)?;
         let raw: Value = state::read(&path)?;
@@ -202,6 +165,15 @@ impl Receiver {
             "prepared candidate is stale; run machine-plan again"
         );
         self.bind(header.review_authorization.as_ref(), &saved.candidate)?;
+        let planned = PlannedDeployment::new(
+            saved.plan,
+            json!({
+                "schema":SCHEMA,"release":saved.candidate,"prepared_reused":true,
+                "paths_transferred":0,"nar_bytes":0,"compressed_bytes":0,
+                "timings":{"prepared_check_seconds":started.elapsed().as_secs_f64()}
+            }),
+        )?
+        .for_release(saved.release, Some(token.clone()));
         let unit = self.detach(
             engine,
             &[
@@ -210,15 +182,6 @@ impl Receiver {
                 "--expected-state",
                 saved.state.as_str(),
             ],
-        )?;
-        let planned = PlannedDeployment::new(
-            saved.plan,
-            json!({
-                "schema":SCHEMA,"release":saved.candidate,"source_release":saved.release,
-                "prepared":token,"prepared_reused":true,
-                "paths_transferred":0,"nar_bytes":0,"compressed_bytes":0,
-                "timings":{"prepared_check_seconds":started.elapsed().as_secs_f64()}
-            }),
         )?;
         Ok(serde_json::to_value(StartedDeployment { planned, unit })?)
     }
@@ -321,16 +284,14 @@ impl Receiver {
         } else {
             PathBuf::from(manifest.coordinator.as_str())
         };
-        let receipts = serde_json::to_value(
-            header
-                .receipts
-                .as_ref()
-                .context("missing guest admission receipts")?,
-        )?;
-        let binding = self.engine(
+        let receipts = header
+            .receipts
+            .as_ref()
+            .context("missing guest admission receipts")?;
+        let binding: Value = self.engine_json(
             &engine,
             &["machine-bind", header.release.as_str(), "-"],
-            Some(&receipts),
+            Some(receipts),
         )?;
         let candidate: ReleasePath = serde_json::from_value(binding["candidate"].clone())?;
         self.candidate_path(&candidate)?;
@@ -358,7 +319,7 @@ impl Receiver {
         )?
         .checked("pin transport release")?;
         fs::File::open(self.state.join("roots"))?.sync_all()?;
-        let mut result = json!({"schema":SCHEMA,"release":candidate,"source_release":header.release,
+        let mut result = json!({"schema":SCHEMA,"release":candidate,
             "paths_transferred":missing.len(),"nar_bytes":imported.nar_bytes,
             "compressed_bytes":imported.compressed_bytes,"timings":{
                 "inventory_validation_seconds":inventory_seconds,"transfer_decompress_import_seconds":import_seconds}});
@@ -370,13 +331,11 @@ impl Receiver {
         }
         if action == MachineAction::Plan {
             let (token, checked) = self.save_prepared(&header, candidate, &engine)?;
-            result["prepared"] = json!(token);
-            return Ok(serde_json::to_value(PlannedDeployment::new(
-                checked.plan,
-                result,
-            )?)?);
+            let planned = PlannedDeployment::new(checked.plan, result)?
+                .for_release(header.release, Some(token));
+            return Ok(serde_json::to_value(planned)?);
         }
-        let planned = PlannedDeployment::new(plan, result)?;
+        let planned = PlannedDeployment::new(plan, result)?.for_release(header.release, None);
         let unit = self.detach(&engine, &["apply", candidate.as_str()])?;
         Ok(serde_json::to_value(StartedDeployment { planned, unit })?)
     }

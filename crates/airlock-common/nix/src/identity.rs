@@ -82,6 +82,14 @@ hex_identity!(
 );
 
 hex_identity!(
+    /// SHA-256 of the protected candidate and machine-state snapshot produced by planning.
+    PreparedPlanId,
+    64,
+    "prepared plan ID",
+    "64 lowercase hexadecimal characters (SHA-256)"
+);
+
+hex_identity!(
     /// Full SHA-1 Git commit identity; use it instead of a movable branch name.
     GitRevision,
     40,

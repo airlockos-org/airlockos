@@ -46,7 +46,8 @@ pub(super) fn publish(
     let prepared = progress::phase("preparing_build_publication", || {
         super::send_objects(
             "airlock.Ctrl.BuildPrepare",
-            &serde_json::to_value(&request)?,
+            &request,
+            SCHEMA,
             &request.metadata,
         )
     })?;

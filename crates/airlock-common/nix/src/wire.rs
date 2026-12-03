@@ -17,7 +17,7 @@ macro_rules! string_enum {
 
         impl $name {
             /// Return the exact protocol spelling accepted by string decoding.
-            pub fn as_str(self) -> &'static str {
+            pub const fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $value),+ }
             }
         }
