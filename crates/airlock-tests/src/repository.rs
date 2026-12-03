@@ -40,7 +40,10 @@ impl Repository {
                 &["config", "user.email", "fixture@example.invalid"],
             )?;
             fs::write(checkout.join("README"), "initial\n")?;
-            fs::write(checkout.join("flake.lock"), "{}\n")?;
+            fs::write(
+                checkout.join("flake.lock"),
+                br#"{"version":7,"root":"root","nodes":{"root":{}}}"#,
+            )?;
             fs::write(checkout.join(".gitignore"), "/target/\n")?;
             git(checkout, &["add", "."])?;
             git(checkout, &["commit", "-qm", "Initial"])?;

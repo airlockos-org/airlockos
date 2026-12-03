@@ -21,6 +21,19 @@ fn report(command: &mut Command) -> Result<Value> {
     Ok(serde_json::from_slice(&run(command, None)?.checked()?)?)
 }
 
+/// Record the application pin through the same machine input edge as a real lock.
+fn application_lock(locked: Value) -> Value {
+    json!({
+        "version": 7,
+        "root": "root",
+        "nodes": {
+            "root": {"inputs":{"airlock-machine":"airlock-machine"}},
+            "airlock-machine": {"inputs":{"airlock-apps":"airlock-apps"}},
+            "airlock-apps": {"locked":locked}
+        }
+    })
+}
+
 /// Stream both output pipes before exit, retain non-newline prompts, and never observe stdin.
 #[test]
 fn usb_install_log_streams_and_preserves_failure_and_recent_runs() -> Result<()> {
@@ -222,7 +235,7 @@ fn combined_usb_build_prepares_once_and_provisions_only_its_successful_image() -
         let revision = git(&fixture.root, &["rev-parse", "HEAD"])?;
         fs::write(
             fixture.root.join("flake.lock"),
-            serde_json::to_vec(&json!({"nodes":{"airlock-apps":{"locked":{"rev":revision}}}}))?,
+            serde_json::to_vec(&application_lock(json!({"rev":revision})))?,
         )?;
         git(&fixture.root, &["commit", "-qam", "Application pin"])?;
         let captured_revision = git(&fixture.root, &["rev-parse", "HEAD"])?;
@@ -439,7 +452,7 @@ fn image_build_rejects_stale_application_content_before_prerequisites() -> Resul
     let revision = git(&fixture.root, &["rev-parse", "HEAD"])?;
     fs::write(
         fixture.root.join("flake.lock"),
-        serde_json::to_vec(&json!({"nodes": {"airlock-apps": {"locked": {"rev": revision}}}}))?,
+        serde_json::to_vec(&application_lock(json!({"rev": revision})))?,
     )?;
     git(&fixture.root, &["commit", "-qam", "Pin application source"])?;
     run(&mut fixture.command(&["check-image-source"]), None)?.checked()?;
@@ -1306,9 +1319,9 @@ fn local_application_pin_is_available_to_nix_without_publication() -> Result<()>
     let uri = format!("file://{path}", path = upstream.display());
     fs::write(
         fixture.root.join("flake.lock"),
-        serde_json::to_vec(&json!({"nodes": {"airlock-apps": {"locked": {
+        serde_json::to_vec(&application_lock(json!({
             "type": "git", "dir": "crates", "url": uri, "rev": revision, "ref": "refs/heads/main", "submodules": false
-        }}}}))?,
+        })))?,
     )?;
     git(&fixture.root, &["commit", "-qam", "Pin application source"])?;
     let before = git(&fixture.root, &["show-ref"])?;

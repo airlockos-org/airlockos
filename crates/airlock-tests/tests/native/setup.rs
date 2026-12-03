@@ -169,6 +169,8 @@ impl Setup {
             .env("AIRLOCK_XEN_CAPABILITIES", self.peers.path("capabilities"))
             .env("AIRLOCK_QUBES_XML", self.peers.path("qubes.xml"))
             .env("AIRLOCK_SYSTEM_STATE_DIR", self.peers.path("state"))
+            .env("AIRLOCK_NIX_ROOT", self.peers.path("nix-root"))
+            .env_remove("AIRLOCK_USE_HOST_NIX_STORE")
             .env("AIRLOCK_QUBES_KERNEL_BASE", self.peers.path("vm-kernels"))
             .env("AIRLOCK_DOM0_NETWORK_PCI_DEVICES", "")
             .env("AIRLOCK_DOM0_DEFAULT_ROUTE_PCI_DEVICES", "")
@@ -786,21 +788,30 @@ fn template_and_kernel_planning_has_no_upstream_side_effects() -> Result<()> {
 
 /// Supply valid source descriptors while leaving actual volume mutation to an inert command peer.
 fn native_vm(setup: &Setup, name: &str) -> Result<Value> {
-    for directory in ["system", "root", "closure"] {
-        fs::create_dir_all(setup.peers.path(directory))?;
+    let system = format!("/nix/store/{hash}-system", hash = "a".repeat(32));
+    let root = format!("/nix/store/{hash}-root", hash = "b".repeat(32));
+    let closure = format!("/nix/store/{hash}-closure", hash = "c".repeat(32));
+    let physical = |path: &str| {
+        setup
+            .peers
+            .path("nix-root")
+            .join(path.trim_start_matches('/'))
+    };
+    for directory in [&system, &root, &closure] {
+        fs::create_dir_all(physical(directory))?;
     }
-    fs::write(setup.peers.path("system/init"), "system fixture")?;
+    fs::write(physical(&system).join("init"), "system fixture")?;
     fs::set_permissions(
-        setup.peers.path("system/init"),
+        physical(&system).join("init"),
         fs::Permissions::from_mode(0o755),
     )?;
-    fs::write(setup.peers.path("root/root.img"), "root fixture")?;
+    fs::write(physical(&root).join("root.img"), "root fixture")?;
     fs::write(
-        setup.peers.path("closure/store-paths"),
-        format!("{system}\n", system = setup.peers.path("system").display()),
+        physical(&closure).join("store-paths"),
+        format!("{system}\n"),
     )?;
     fs::write(
-        setup.peers.path("closure/manifest.json"),
+        physical(&closure).join("manifest.json"),
         serde_json::to_vec(&json!({
             "schema":"airlock.store-closure-manifest.v1","name":"fixture-store","read_only":true
         }))?,
@@ -809,11 +820,11 @@ fn native_vm(setup: &Setup, name: &str) -> Result<Value> {
     vm["prefs"] = json!({"autostart":false,"memory":1024,"virt_mode":"pvh"});
     vm["features"] = json!({"airlock-managed":"1","airlock-role":name,"qrexec":"1"});
     vm["backend"] = json!({"type":"nix-closure","template":null,
-        "system":{"source":setup.peers.path("system")},
+        "system":{"source":system},
         "kernel":{"name":"6.12.64-1.fc41","source":null},
         "initrd":{"name":null,"source":null},"modules":{"name":null,"source":null},
-        "root":{"mode":"qubes-root-image","source":setup.peers.path("root"),"read_only":false},
-        "store":{"mode":"shared-closure","source":setup.peers.path("closure"),"read_only":true,
+        "root":{"mode":"qubes-root-image","source":format!("{root}/root.img"),"read_only":false},
+        "store":{"mode":"shared-closure","source":closure,"read_only":true,
             "view_backend":"erofs-objectmap","blob_device":"/dev/xvdf","mountpoint":"/nix/store"},
         "state":{"persistent":format!("{name}-private"),"persistent_size":8589934592_u64,"volatile":null}});
     Ok(vm)
@@ -833,7 +844,7 @@ fn native_vm_setup_coordinates_root_private_and_shared_store() -> Result<()> {
         ]),
     )?;
     let report = json!({"schema":"airlock.nix-domain-storage.v1","domain":"usr-home","volume":"store",
-        "mode":"shared-closure","source":setup.peers.path("closure"),"read_only":true,
+        "mode":"shared-closure","source":setup.topology["domains"]["usr-home"]["backend"]["store"]["source"],"read_only":true,
         "volume_created":true,"volumes_created":["store","store-data"],"view_created":true,
         "metadata_changed":true,"qubesd_restart_required":false,"qubesd_restarted":true,
         "generation":1,"closure_hash":"fixture","filesystem":"erofs","view_backend":"erofs-objectmap",

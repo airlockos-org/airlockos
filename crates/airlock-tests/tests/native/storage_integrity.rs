@@ -193,7 +193,7 @@ fn artifact_manifest_rejection_preserves_existing_generations() -> Result<()> {
 fn artifact_negotiation_rejects_changed_prepared_identity_and_bad_frames() -> Result<()> {
     let store = Store::new()?;
     let identity = store.temporary.path().join("identity.json");
-    let inventory = json!({"schema": "airlock.pool-artifact.v4", "domain": "usr-home", "system": store.system,
+    let mut inventory = json!({"schema": "airlock.pool-artifact.v4", "domain": "usr-home", "system": store.system,
         "closure_source":format!("/nix/store/{hash}-closure",hash="c".repeat(32)),
         "root_source":format!("/nix/store/{hash}-root/root.img",hash="d".repeat(32)), "kernel_name": "",
         "source_revision": "a".repeat(40), "lock_hash": "b".repeat(64),
@@ -203,6 +203,7 @@ fn artifact_negotiation_rejects_changed_prepared_identity_and_bad_frames() -> Re
     expected.as_object_mut().unwrap().remove("schema");
     let mut malformed = expected.clone();
     malformed["root_artifact"] = json!({"changed": true});
+    inventory["objects"] = json!([]);
     let mut substituted = inventory.clone();
     substituted["kernel_name"] = json!("other-kernel");
     let receiver = || {

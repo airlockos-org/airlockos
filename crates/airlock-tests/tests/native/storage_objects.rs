@@ -77,7 +77,7 @@ fn storage_bridge_persists_volume_identity_across_generation_switches() -> Resul
     }
     let specs = peers.path("builder-specs.json");
     fs::write(&specs, serde_json::to_vec(&builder_specs)?)?;
-    common::run(
+    let preparation = common::run(
         store
             .command(&["image", "prepare-pool"])
             .arg(&store.pool)
@@ -85,8 +85,13 @@ fn storage_bridge_persists_volume_identity_across_generation_switches() -> Resul
             .arg(&specs)
             .arg(&store.pool),
         None,
-    )?
-    .checked()?;
+    )?;
+    assert!(
+        preparation.status.success(),
+        "builder preparation failed: {stdout}; {stderr}",
+        stdout = String::from_utf8_lossy(&preparation.stdout),
+        stderr = String::from_utf8_lossy(&preparation.stderr)
+    );
     let descriptor = store.pool.join("builders/usr-assistant.json");
     let manifest = |generation| {
         store.pool.join(format!(
