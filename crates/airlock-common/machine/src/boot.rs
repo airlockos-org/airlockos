@@ -129,13 +129,12 @@ pub fn foreground_guests(topology: &Topology) -> Result<Vec<GuestName>> {
     );
     let mut names = BTreeSet::from([gui]);
     for (name, domain) in &topology.domains {
-        match domain.features.get("airlock-boot-foreground") {
-            None => {}
-            Some(Value::String(value)) if value == "0" => {}
-            Some(Value::String(value)) if value == "1" => {
-                names.insert(name.clone());
-            }
-            Some(_) => anyhow::bail!("{name}: invalid foreground boot preference"),
+        if domain
+            .features
+            .foreground()
+            .with_context(|| format!("{name}: foreground boot"))?
+        {
+            names.insert(name.clone());
         }
     }
     let dependencies = planning::dependencies(topology, false)?;

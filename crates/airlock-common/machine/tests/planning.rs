@@ -9,6 +9,17 @@ use airlock_nix_core::identity::GuestName;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Edit a feature in the fixture's wire document and re-decode the declaration.
+fn set_feature(
+    domain: &mut airlock_machine_core::model::Domain,
+    key: &str,
+    value: serde_json::Value,
+) {
+    let mut features = serde_json::to_value(&domain.features).unwrap();
+    features[key] = value;
+    domain.features = serde_json::from_value(features).unwrap();
+}
+
 /// Parse fixture names without inventing a second name-validation rule.
 fn names(names: &[&str]) -> BTreeSet<GuestName> {
     names.iter().map(|name| name.parse().unwrap()).collect()
@@ -181,11 +192,11 @@ fn configuration_changes_propagate_and_new_dependencies_expand_startup() {
         ]
     );
     let mut new = old.clone();
-    new.domains
-        .get_mut(&"sys-net".parse().unwrap())
-        .unwrap()
-        .features
-        .insert("test-change".into(), json!("1"));
+    set_feature(
+        new.domains.get_mut(&"sys-net".parse().unwrap()).unwrap(),
+        "test-change",
+        json!("1"),
+    );
     let plan = planning::plan(
         &old,
         &new,
@@ -264,14 +275,13 @@ fn gui_preservation_omits_only_eligible_soft_dependencies() {
     let mut old = topology(&["sys-gui", "usr-home"]);
     let home = old.domains.get_mut(&"usr-home".parse().unwrap()).unwrap();
     home.prefs = serde_json::from_value(json!({"guivm":"sys-gui"})).unwrap();
-    home.features
-        .insert("airlock-gui-reconnect".into(), json!("1"));
+    set_feature(home, "airlock-gui-reconnect", json!("1"));
     let mut new = old.clone();
-    new.domains
-        .get_mut(&"sys-gui".parse().unwrap())
-        .unwrap()
-        .features
-        .insert("test-change".into(), json!("1"));
+    set_feature(
+        new.domains.get_mut(&"sys-gui".parse().unwrap()).unwrap(),
+        "test-change",
+        json!("1"),
+    );
     let running = names(&["sys-gui", "usr-home"]);
     let plan = planning::plan(&old, &new, &running, &[], false).unwrap();
     assert_eq!(plan.stop, vec!["sys-gui".parse::<GuestName>().unwrap()]);
@@ -375,11 +385,11 @@ fn changed_added_removed_and_autostart_roots_preserve_distinct_semantics() {
     let mut new = old.clone();
     let removed = new.domains.remove(&"removed".parse().unwrap()).unwrap();
     new.domains.insert("added".parse().unwrap(), removed);
-    new.domains
-        .get_mut(&"changed".parse().unwrap())
-        .unwrap()
-        .features
-        .insert("change".into(), json!("yes"));
+    set_feature(
+        new.domains.get_mut(&"changed".parse().unwrap()).unwrap(),
+        "change",
+        json!("yes"),
+    );
     new.domains
         .get_mut(&"running".parse().unwrap())
         .unwrap()
@@ -449,18 +459,18 @@ fn gui_preservation_respects_opt_in_changes_defaults_and_transitive_hard_depende
         .get_mut(&"usr-home".parse().unwrap())
         .unwrap()
         .prefs = serde_json::from_value(json!({"guivm":"sys-gui"})).unwrap();
-    old.domains
-        .get_mut(&"usr-home".parse().unwrap())
-        .unwrap()
-        .features
-        .insert("airlock-gui-reconnect".into(), json!("1"));
+    set_feature(
+        old.domains.get_mut(&"usr-home".parse().unwrap()).unwrap(),
+        "airlock-gui-reconnect",
+        json!("1"),
+    );
     let running = names(&["sys-gui", "usr-home"]);
     let mut new = old.clone();
-    new.domains
-        .get_mut(&"sys-gui".parse().unwrap())
-        .unwrap()
-        .features
-        .insert("update".into(), json!("yes"));
+    set_feature(
+        new.domains.get_mut(&"sys-gui".parse().unwrap()).unwrap(),
+        "update",
+        json!("yes"),
+    );
     let plan = planning::plan(&old, &new, &running, &[], false).unwrap();
     assert_eq!(
         plan.gui_reconnect[&"sys-gui".parse().unwrap()],
@@ -474,21 +484,21 @@ fn gui_preservation_respects_opt_in_changes_defaults_and_transitive_hard_depende
     );
 
     // A changed client cannot be preserved even when it still opts in.
-    new.domains
-        .get_mut(&"usr-home".parse().unwrap())
-        .unwrap()
-        .features
-        .insert("client-update".into(), json!("yes"));
+    set_feature(
+        new.domains.get_mut(&"usr-home".parse().unwrap()).unwrap(),
+        "client-update",
+        json!("yes"),
+    );
     let plan = planning::plan(&old, &new, &running, &[], false).unwrap();
     assert!(plan.gui_reconnect.is_empty());
     assert!(plan.stop.contains(&"usr-home".parse().unwrap()));
 
     let mut new = old.clone();
-    new.domains
-        .get_mut(&"sys-gui".parse().unwrap())
-        .unwrap()
-        .features
-        .insert("update".into(), json!("yes"));
+    set_feature(
+        new.domains.get_mut(&"sys-gui".parse().unwrap()).unwrap(),
+        "update",
+        json!("yes"),
+    );
     for topology in [&mut old, &mut new] {
         topology
             .domains

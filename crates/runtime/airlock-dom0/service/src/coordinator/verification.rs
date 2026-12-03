@@ -149,9 +149,8 @@ impl Coordinator {
 
     pub(super) fn wait_guest(&self, name: &GuestName, domain: &Domain) -> Result<StorePath> {
         let expected = &domain.backend.system.source;
-        let worker = crate::readiness::worker_probe(
-            domain.features.get("airlock-role").and_then(Value::as_str),
-        );
+        domain.features.check_role(true)?;
+        let worker = crate::readiness::worker_probe(name.as_str(), domain.features.role())?;
         let deadline = Instant::now() + Duration::from_secs(180);
         let mut error = "guest is not running".to_owned();
         while Instant::now() < deadline {

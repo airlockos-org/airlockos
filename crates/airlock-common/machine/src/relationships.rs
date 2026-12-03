@@ -35,7 +35,7 @@ impl From<&Domain> for VmRelationships {
             devices: domain.devices.clone(),
             service_providers: ["airlock-clipboard-authority", "airlock-clipboard-service"]
                 .iter()
-                .filter_map(|key| domain.features.get(*key).cloned())
+                .filter_map(|key| domain.features.other().get(*key).cloned())
                 .collect(),
         }
     }

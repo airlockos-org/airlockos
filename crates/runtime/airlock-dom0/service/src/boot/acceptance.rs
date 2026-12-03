@@ -106,7 +106,7 @@ fn service(
                 Service::Desktop => {
                     "root:/run/current-system/sw/bin/airlock-vm-service boot-health desktop".into()
                 }
-                Service::Worker => crate::readiness::worker_probe(Some(name))
+                Service::Worker => crate::readiness::worker_probe(name, Some(name))?
                     .context("unsupported worker identity")?,
                 Service::Network => crate::readiness::PROVIDER_HEALTH.into(),
                 Service::Input => unreachable!(),
@@ -128,10 +128,7 @@ fn requirement(topology: &Topology, policy: &Policy, name: &GuestName) -> Result
         .domains
         .get(name)
         .context("required readiness guest is undeclared")?;
-    let role = domain
-        .features
-        .get("airlock-role")
-        .and_then(serde_json::Value::as_str);
+    let role = domain.features.role();
     Requirement::new(
         name.to_string(),
         domain.backend.system.source.to_string(),
@@ -157,13 +154,7 @@ pub(crate) fn observe(
     );
     for domain in topology.domains.values() {
         domain.prefs.check_readiness()?;
-        ensure!(
-            domain
-                .features
-                .get("airlock-role")
-                .is_none_or(serde_json::Value::is_string),
-            "invalid boot worker role"
-        );
+        domain.features.check_role(false)?;
     }
 
     let mut names: BTreeSet<_> = if scope == Scope::Complete {

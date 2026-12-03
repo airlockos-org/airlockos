@@ -4,6 +4,14 @@
 use super::*;
 use std::process::Command;
 
+/// Edit a feature in the fixture's wire document and re-decode the declaration.
+fn set_feature(domain: &mut Domain, key: &str, value: Value) -> Result<()> {
+    let mut features = serde_json::to_value(&domain.features)?;
+    features[key] = value;
+    domain.features = serde_json::from_value(features)?;
+    Ok(())
+}
+
 struct Fixture {
     // The creating process owns cleanup; reopened workers borrow its records.
     _directory: Option<tempfile::TempDir>,
@@ -534,26 +542,22 @@ fn reviewed_firewall_change() -> Result<()> {
             "backend": {"type": "hermit", "system": {"source": system}, "artifact": artifact}
         }))?,
     );
-    let set = |topology: &mut Topology, value| -> Result<()> {
-        topology
-            .domains
-            .get_mut(&firewall)
-            .unwrap()
-            .features
-            .insert(
-                airlock_firewall_parameters::FEATURE.into(),
-                json!(
-                    airlock_firewall_parameters::encode(value)
-                        .map_err(|_| anyhow::anyhow!("invalid test settings"))?
-                ),
-            );
-        Ok(())
+    let set = |topology: &mut Topology, value| {
+        set_feature(
+            topology.domains.get_mut(&firewall).unwrap(),
+            airlock_firewall_parameters::FEATURE,
+            json!(
+                airlock_firewall_parameters::encode(value)
+                    .map_err(|_| anyhow::anyhow!("invalid test settings"))?
+            ),
+        )
     };
     set(&mut before, settings)?;
-    before.domains.get_mut(&firewall).unwrap().features.insert(
-        FIREWALL_SETTINGS_SOURCE.into(),
+    set_feature(
+        before.domains.get_mut(&firewall).unwrap(),
+        FIREWALL_SETTINGS_SOURCE,
         json!(FIREWALL_SETTINGS_FILE),
-    );
+    )?;
     let mut after = before.clone();
     set(
         &mut after,
@@ -732,12 +736,11 @@ fn effect_requests() -> Result<()> {
         ["sys-net", "usr-home"]
     );
     let mut changed = topology.clone();
-    changed
-        .domains
-        .get_mut(&"sys-net".parse()?)
-        .unwrap()
-        .features
-        .insert("test-change".into(), json!("1"));
+    set_feature(
+        changed.domains.get_mut(&"sys-net".parse()?).unwrap(),
+        "test-change",
+        json!("1"),
+    )?;
     let dependent_stops = planning::plan(
         &topology,
         &changed,
@@ -786,15 +789,13 @@ fn effect_requests() -> Result<()> {
     let mut prefs = serde_json::to_value(&home.prefs)?;
     prefs["guivm"] = json!("sys-gui");
     home.prefs = serde_json::from_value(prefs)?;
-    home.features
-        .insert("airlock-gui-reconnect".into(), json!("1"));
+    set_feature(home, "airlock-gui-reconnect", json!("1"))?;
     let mut gui_candidate = gui_baseline.clone();
-    gui_candidate
-        .domains
-        .get_mut(&"sys-gui".parse()?)
-        .unwrap()
-        .features
-        .insert("update".into(), json!("1"));
+    set_feature(
+        gui_candidate.domains.get_mut(&"sys-gui".parse()?).unwrap(),
+        "update",
+        json!("1"),
+    )?;
     let gui_plan = planning::plan(
         &gui_baseline,
         &gui_candidate,
@@ -829,12 +830,11 @@ fn effect_requests() -> Result<()> {
         .unwrap()
         .netvm = VmReference::Disabled;
     let mut changed = topology.clone();
-    changed
-        .domains
-        .get_mut(&"usr-home".parse()?)
-        .unwrap()
-        .features
-        .insert("test-change".into(), json!("1"));
+    set_feature(
+        changed.domains.get_mut(&"usr-home".parse()?).unwrap(),
+        "test-change",
+        json!("1"),
+    )?;
     let plan = planning::plan(
         &topology,
         &changed,

@@ -7,6 +7,7 @@ use crate::{
     setup_config::{BackendTag, BootDomain},
 };
 use airlock_machine_core::boot::{GUEST_READY_SECONDS, GUEST_START_SECONDS};
+use airlock_machine_core::model::GuestFeatures;
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
@@ -45,7 +46,7 @@ struct ReadyDomain {
     /// Minimal backend declaration accepted by the compatibility readiness command.
     backend: Option<ReadyBackend>,
     /// Guest features used to select built-in readiness operations.
-    features: Option<ReadyFeatures>,
+    features: Option<GuestFeatures>,
 }
 
 #[derive(Deserialize)]
@@ -63,13 +64,6 @@ struct ReadySystem {
     source: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct ReadyFeatures {
-    /// Configured VM role, accepted only by the built-in worker probe table.
-    #[serde(rename = "airlock-role")]
-    role: Option<String>,
-}
-
 /// Observe a graphical login on the declared GUI generation before publishing desktop readiness.
 #[derive(Args)]
 pub(crate) struct Desktop {
@@ -81,13 +75,19 @@ pub(crate) struct Desktop {
     timeout: u64,
 }
 
-/// Select only installed worker roles; topology values never become arbitrary remote commands.
-pub(crate) fn worker_probe(role: Option<&str>) -> Option<String> {
+/// Select an installed worker probe only for the guest that owns the role.
+pub(crate) fn worker_probe(domain: &str, role: Option<&str>) -> Result<Option<String>> {
     match role {
-        Some(role @ ("sys-ctrl" | "usr-assistant")) => Some(format!(
-            "root:/run/current-system/sw/bin/airlock-vm-service boot-health build-store --domain {role}"
-        )),
-        _ => None,
+        Some(role @ ("sys-ctrl" | "usr-assistant")) => {
+            ensure!(
+                role == domain,
+                "worker role {role} differs from guest {domain}"
+            );
+            Ok(Some(format!(
+                "root:/run/current-system/sw/bin/airlock-vm-service boot-health build-store --domain {role}"
+            )))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -380,6 +380,13 @@ pub(crate) fn start(request: Ready) -> Result<()> {
     let raw: Value = crate::state::configuration(&topology)?;
     let domain = request.domain.as_str();
     let topology = ReadinessTopology::deserialize(&raw)?;
+    for (guest, declaration) in &topology.domains {
+        if let Some(features) = &declaration.features {
+            features
+                .check_role(true)
+                .with_context(|| format!("{guest}: readiness features"))?;
+        }
+    }
     let definition = topology
         .domains
         .get(&request.domain)
@@ -403,11 +410,8 @@ pub(crate) fn start(request: Ready) -> Result<()> {
         .and_then(|system| system.source.as_deref())
         .filter(|source| !source.is_empty())
         .context("missing expected system generation")?;
-    let role = definition
-        .features
-        .as_ref()
-        .and_then(|features| features.role.as_deref());
-    let health = worker_probe(role).or_else(|| {
+    let role = definition.features.as_ref().and_then(GuestFeatures::role);
+    let health = worker_probe(request.domain.as_str(), role)?.or_else(|| {
         definition
             .boot
             .provides_network()

@@ -13,6 +13,8 @@ use std::{
     path::{Component, Path},
 };
 
+mod features;
+
 mod identity;
 
 mod journal;
@@ -25,6 +27,7 @@ mod storage;
 
 mod volume;
 
+pub use features::*;
 pub use identity::*;
 pub use journal::*;
 pub use preferences::*;
@@ -323,7 +326,7 @@ pub struct Domain {
     pub prefs: GuestPreferences,
     /// Qubes feature values advertised by the guest.
     #[serde(default)]
-    pub features: BTreeMap<String, Value>,
+    pub features: GuestFeatures,
     /// Qubes service enablement settings for the guest.
     #[serde(default)]
     pub services: BTreeMap<String, Value>,
@@ -377,7 +380,10 @@ impl Domain {
 
     /// Return the validated startup selection without exposing a mutable document.
     pub fn firewall_limits(&self) -> Result<Option<airlock_firewall_parameters::Limits>> {
-        let supplied = self.features.get(airlock_firewall_parameters::FEATURE);
+        let supplied = self
+            .features
+            .other()
+            .get(airlock_firewall_parameters::FEATURE);
         if !self
             .backend
             .hermit()
@@ -479,6 +485,7 @@ impl Topology {
                     );
                     let gui = d
                         .features
+                        .other()
                         .get("airlock-clipboard-authority")
                         .and_then(Value::as_str)
                         .context("normal clipboard has no GUI authority")?;
@@ -499,8 +506,8 @@ impl Topology {
                     );
                 }
                 ensure!(
-                    d.features.get("qrexec") == Some(&Value::from(""))
-                        && d.features.get("gui") == Some(&Value::from(""))
+                    d.features.other().get("qrexec") == Some(&Value::from(""))
+                        && d.features.other().get("gui") == Some(&Value::from(""))
                         && d.services.is_empty(),
                     "{name}: Hermit has no Linux guest services"
                 );

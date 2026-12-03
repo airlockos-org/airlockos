@@ -153,6 +153,7 @@ fn settings_source(release: &Release, domain: &Domain) -> bool {
         && release.manifest.host_repair.is_none()
         && domain
             .features
+            .other()
             .get(FIREWALL_SETTINGS_SOURCE)
             .and_then(Value::as_str)
             == Some(FIREWALL_SETTINGS_FILE)

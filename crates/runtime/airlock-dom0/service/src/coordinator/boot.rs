@@ -26,7 +26,7 @@ fn parallel_assistant(plan: &ForegroundPlan<'_>) -> Result<Option<GuestName>> {
     };
     if plan.guests().contains(&assistant)
         || domain.prefs.autostart() != Some(true)
-        || domain.features.get("airlock-role") != Some(&json!("usr-assistant"))
+        || domain.features.role() != Some(assistant.as_str())
     {
         return Ok(None);
     }

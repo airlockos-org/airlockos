@@ -595,7 +595,7 @@ impl Supervisor {
                     .or_else(|| topology.prefs.get("default_guivm"));
                 let applications = name.as_str() != "sys-gui"
                     && gui.and_then(Value::as_str) == Some("sys-gui")
-                    && domain.features.get("internal") != Some(&Value::Bool(true));
+                    && !domain.features.internal();
 
                 let phase = if current.is_some_and(|value| {
                     value.status == Status::Complete

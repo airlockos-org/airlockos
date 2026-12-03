@@ -60,6 +60,7 @@ fn pci_owner(t: &Topology) -> Result<Option<GuestName>> {
                 && d.netvm.as_deref().is_none_or(str::is_empty)
                 && (n.as_str() == "sys-net"
                     || d.features
+                        .other()
                         .get("airlock-auto-network-pci")
                         .and_then(Value::as_str)
                         == Some("1"))
@@ -142,18 +143,14 @@ pub fn plan(
                 "{name}: domain class, devices or state changes require migration"
             );
             ensure!(
-                d.prefs.retains(&before.prefs),
+                d.prefs.retains(&before.prefs)
+                    && d.features.retains(&before.features)
+                    && before
+                        .services
+                        .keys()
+                        .all(|key| d.services.contains_key(key)),
                 "{name}: removing properties requires explicit reset values"
             );
-            for (a, b) in [
-                (&before.features, &d.features),
-                (&before.services, &d.services),
-            ] {
-                ensure!(
-                    a.keys().all(|k| b.contains_key(k)),
-                    "{name}: removing properties requires explicit reset values"
-                );
-            }
         }
     }
 
@@ -188,7 +185,7 @@ pub fn plan(
                 reconnect: old
                     .domains
                     .get(name)
-                    .and_then(|d| d.features.get("airlock-gui-reconnect"))
+                    .and_then(|d| d.features.other().get("airlock-gui-reconnect"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
             })
