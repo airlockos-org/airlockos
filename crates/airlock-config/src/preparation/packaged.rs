@@ -67,17 +67,32 @@ pub(super) fn install(source: &Path, destination: &Path, metadata: &Path) -> Res
     let source = fs::canonicalize(source)?;
     let executable = std::env::current_exe()?;
     let dep_info = fs::read_to_string(executable.with_extension("d"))?;
-    let metadata: serde_json::Value = serde_json::from_slice(&fs::read(metadata)?)?;
-    let mut reusable = !metadata["packages"]
-        .as_array()
-        .ok_or("missing Cargo package metadata")?
-        .iter()
-        .flat_map(|package| package["targets"].as_array().into_iter().flatten())
-        .any(|target| {
-            target["kind"]
-                .as_array()
-                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "custom-build"))
-        });
+    #[derive(serde::Deserialize)]
+    struct CargoMetadata {
+        // Packages covered by Cargo's metadata query.
+        packages: Vec<Package>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Package {
+        // Manifest whose contents can invalidate the packaged compiler.
+        manifest_path: PathBuf,
+        // Targets declared by the package.
+        #[serde(default)]
+        targets: Vec<Target>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Target {
+        // Cargo's target categories, including custom build scripts.
+        #[serde(default)]
+        kind: Vec<String>,
+    }
+
+    let metadata: CargoMetadata = serde_json::from_slice(&fs::read(metadata)?)?;
+    let mut reusable = !metadata.packages.iter()
+        .flat_map(|package| &package.targets)
+        .any(|target| target.kind.iter().any(|kind| kind == "custom-build"));
     let mut inputs = BTreeMap::new();
     for dependency in dependencies(&dep_info)? {
         let original = source.join(dependency);
@@ -101,15 +116,8 @@ pub(super) fn install(source: &Path, destination: &Path, metadata: &Path) -> Res
             );
         }
     }
-    for package in metadata["packages"]
-        .as_array()
-        .ok_or("missing Cargo package metadata")?
-    {
-        let path = Path::new(
-            package["manifest_path"]
-                .as_str()
-                .ok_or("missing Cargo manifest path")?,
-        );
+    for package in metadata.packages {
+        let path = &package.manifest_path;
         if let Ok(relative) = path.strip_prefix(&source) {
             inputs.insert(
                 relative
