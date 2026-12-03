@@ -1,7 +1,7 @@
 //! Native requests used by the upstream Qubes pool, volume and database adapters.
 //! Qubes owns its objects; Rust owns view policy, filesystem work and lifecycle decisions.
 
-use super::domain::attachment::WirePool;
+use super::domain::{attachment::WirePool, snapshot::Snapshot};
 use airlock_machine_core::model::ImmutableVolumeDeclaration;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -59,9 +59,9 @@ enum Request {
         // Same complete pair checked before installation.
         volumes: Vec<ImmutableVolumeDeclaration>,
         // Original writable identities and definitions retained before mutation.
-        before: Value,
+        before: Snapshot,
         // Fresh snapshot inspected before database publication.
-        after: Value,
+        after: Snapshot,
     },
     RequireStopped {
         // Upstream VM class checked again before its database is saved.
@@ -247,7 +247,14 @@ fn execute_request(request: Request) -> Result<Value> {
             volumes,
             snapshot,
             expected,
-        } => super::domain::authorize_install(&domain, pool, &volumes, &snapshot, &expected),
+        } => {
+            ensure!(
+                snapshot == expected,
+                "Qubes storage changed since it was inspected"
+            );
+            let snapshot = Snapshot::deserialize(snapshot)?;
+            super::domain::authorize_install(&domain, pool, &volumes, &snapshot)
+        }
         Request::VerifyInstalled {
             domain,
             pool,

@@ -17,7 +17,7 @@ use airlock_machine_core::qubes_snapshot::{Snapshot as Observation, VolumeIdenti
 /// Storage policy methods over a shared Qubes observation.
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(transparent)]
-pub(super) struct Snapshot(pub(super) Observation);
+pub(in crate::store) struct Snapshot(pub(super) Observation);
 
 impl std::ops::Deref for Snapshot {
     type Target = Observation;

@@ -4,7 +4,7 @@
 
 pub(super) mod attachment;
 
-mod snapshot;
+pub(super) mod snapshot;
 
 use self::{attachment::WirePool, snapshot::Snapshot};
 use super::{
@@ -556,16 +556,10 @@ pub(super) fn authorize_install(
     domain: &GuestName,
     pool: WirePool,
     volumes: &[ImmutableVolumeDeclaration],
-    observed: &Value,
-    expected: &Value,
+    observed: &Snapshot,
 ) -> Result<Value> {
-    ensure!(
-        observed == expected,
-        "Qubes storage changed since it was inspected"
-    );
-    let snapshot: Snapshot = serde_json::from_value(observed.clone())?;
     Ok(serde_json::to_value(
-        attachment::Installation::new(domain, &snapshot, pool, volumes)?.wire()?,
+        attachment::Installation::new(domain, observed, pool, volumes)?.wire()?,
     )?)
 }
 
@@ -574,12 +568,10 @@ pub(super) fn verify_installed(
     domain: &GuestName,
     pool: WirePool,
     volumes: &[ImmutableVolumeDeclaration],
-    before: &Value,
-    after: &Value,
+    before: &Snapshot,
+    after: &Snapshot,
 ) -> Result<()> {
-    let before: Snapshot = serde_json::from_value(before.clone())?;
-    let after: Snapshot = serde_json::from_value(after.clone())?;
-    attachment::Installation::new(domain, &before, pool, volumes)?.check_after(&after)
+    attachment::Installation::new(domain, before, pool, volumes)?.check_after(after)
 }
 
 fn install_shared(
