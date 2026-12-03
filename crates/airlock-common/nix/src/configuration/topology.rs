@@ -37,15 +37,31 @@ pub struct EvaluatedTopology {
 impl EvaluatedTopology {
     /// Traverse template and Linux sources for validation before invoking Nix.
     pub fn sources(&self) -> impl Iterator<Item = &SourceDescriptor> {
-        self.templates.values().filter_map(Option::as_ref).chain(
-            self.domains
-                .values()
-                .filter_map(|domain| match domain.backend.as_ref()? {
-                    Backend::Tagged(TaggedBackend::NixClosure(sources)) => Some(sources.as_ref()),
-                    Backend::Tagged(TaggedBackend::Other) | Backend::Legacy { .. } => None,
-                })
-                .flat_map(LinuxSources::sources),
-        )
+        self.template_sources()
+            .map(|(_, source)| source)
+            .chain(self.linux_sources().map(|(_, _, source)| source))
+    }
+
+    /// Identify every template with a source declaration.
+    pub fn template_sources(&self) -> impl Iterator<Item = (&str, &SourceDescriptor)> {
+        self.templates
+            .iter()
+            .filter_map(|(name, source)| Some((name.as_str(), source.as_ref()?)))
+    }
+
+    /// Identify the domain and component for every declared Linux boot source.
+    pub fn linux_sources(&self) -> impl Iterator<Item = (&str, &'static str, &SourceDescriptor)> {
+        self.domains
+            .iter()
+            .flat_map(|(name, domain)| match domain.backend.as_ref() {
+                Some(Backend::Tagged(TaggedBackend::NixClosure(sources))) => Some(
+                    sources
+                        .sources()
+                        .map(move |(component, source)| (name.as_str(), component, source)),
+                ),
+                _ => None,
+            })
+            .flatten()
     }
 }
 
@@ -103,16 +119,16 @@ struct LinuxSources {
 
 impl LinuxSources {
     /// Enumerate optional Linux artifacts in the resolver's established order.
-    fn sources(&self) -> impl Iterator<Item = &SourceDescriptor> {
+    fn sources(&self) -> impl Iterator<Item = (&'static str, &SourceDescriptor)> {
         [
-            &self.system,
-            &self.kernel,
-            &self.initrd,
-            &self.modules,
-            &self.root,
-            &self.store,
+            ("system", &self.system),
+            ("kernel", &self.kernel),
+            ("initrd", &self.initrd),
+            ("modules", &self.modules),
+            ("root", &self.root),
+            ("store", &self.store),
         ]
         .into_iter()
-        .filter_map(Option::as_ref)
+        .filter_map(|(component, source)| Some((component, source.as_ref()?)))
     }
 }

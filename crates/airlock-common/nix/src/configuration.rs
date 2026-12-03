@@ -700,45 +700,69 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8], origin: &str) -> Result<
     crate::state::parse_json(bytes, Path::new(origin))
 }
 
+/// Evaluated declarations and their full JSON, kept for exact extension-preserving comparison.
+struct Documents {
+    /// Complete topology used for sealing and equality checks.
+    topology: Value,
+    /// Complete host declaration used for sealing and equality checks.
+    system: Value,
+    /// Source declarations that can participate in topology resolution.
+    topology_shape: topology::EvaluatedTopology,
+    /// Source declarations that can participate in host resolution.
+    system_shape: system::SystemConfiguration,
+}
+
 /// Check supported document shapes; the content binding covers all their remaining fields.
-fn documents(topology: &[u8], system: &[u8]) -> Result<(Value, Value)> {
+fn documents(topology: &[u8], system: &[u8]) -> Result<Documents> {
     let topology: Value = decode(topology, "topology.json")?;
     let system: Value = decode(system, "system.json")?;
-    topology::EvaluatedTopology::deserialize(&topology).map_err(|source| Error::Json {
-        path: "topology.json".into(),
-        source,
-    })?;
-    system::SystemConfiguration::deserialize(&system).map_err(|source| Error::Json {
-        path: "system.json".into(),
-        source,
-    })?;
-    Ok((topology, system))
+    let topology_shape =
+        topology::EvaluatedTopology::deserialize(&topology).map_err(|source| Error::Json {
+            path: "topology.json".into(),
+            source,
+        })?;
+    let system_shape =
+        system::SystemConfiguration::deserialize(&system).map_err(|source| Error::Json {
+            path: "system.json".into(),
+            source,
+        })?;
+    Ok(Documents {
+        topology,
+        system,
+        topology_shape,
+        system_shape,
+    })
 }
 
 /// Permit only declared source materialization, preserving every policy, VM, host and action field.
-/// This JSON projection is a tested adapter; the executable Verus gate binds its sealed outputs to the input.
-fn resolution_shape(
-    original_topology: &Value,
-    original_system: &Value,
-    topology: &Value,
-    system: &Value,
-) -> Result<()> {
+/// The executable Verus gate binds the sealed output bytes to the validated input.
+fn resolution_shape(original: &Documents, resolved: Documents) -> Result<()> {
     /// Restore only materialized source coordinates, retaining all other descriptor fields for comparison.
-    fn descriptor(original: &Value, resolved: Option<&mut Value>) -> Result<()> {
-        if original["source"].is_null() && original["source_ref"].is_null() {
+    fn descriptor(
+        source: &system::SourceDescriptor,
+        original: &Value,
+        resolved: Option<&mut Value>,
+    ) -> Result<()> {
+        if source.source.is_none() && source.source_ref.is_none() {
             return Ok(());
         }
-        let resolved = resolved
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| invalid("resolved declared source descriptor"))?;
-        if !resolved
-            .get("source")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-            || resolved.get("source_ref") != Some(&Value::Null)
-        {
-            return Err(invalid("concrete source and cleared source reference"));
+        #[derive(Deserialize)]
+        struct Materialized<'a> {
+            /// Concrete path written by the source resolver.
+            source: &'a str,
+            /// Resolution explicitly clears the build reference, even for older direct inputs.
+            #[serde(rename = "source_ref")]
+            _cleared_reference: (),
         }
+
+        let resolved = resolved.ok_or_else(|| invalid("resolved declared source descriptor"))?;
+        Materialized::deserialize(&*resolved)
+            .ok()
+            .filter(|source| !source.source.is_empty())
+            .ok_or_else(|| invalid("concrete source and cleared source reference"))?;
+        let resolved = resolved
+            .as_object_mut()
+            .ok_or_else(|| invalid("resolved declared source descriptor"))?;
         for key in ["source", "source_ref"] {
             if let Some(value) = original.get(key) {
                 resolved.insert(key.into(), value.clone());
@@ -748,59 +772,44 @@ fn resolution_shape(
         }
         Ok(())
     }
-    let mut normalized_topology = topology.clone();
-    let mut normalized_system = system.clone();
-    for (name, original) in original_topology["templates"]
-        .as_object()
-        .ok_or_else(|| invalid("template declarations"))?
-    {
-        if !original["source_ref"].is_null() {
+
+    let Documents {
+        topology: mut normalized_topology,
+        system: mut normalized_system,
+        ..
+    } = resolved;
+    for (name, source) in original.topology_shape.template_sources() {
+        if source.source_ref.is_some() {
             descriptor(
-                original,
+                source,
+                &original.topology["templates"][name],
                 normalized_topology
                     .get_mut("templates")
-                    .and_then(|v| v.get_mut(name)),
+                    .and_then(|value| value.get_mut(name)),
             )?;
         }
     }
-    for (name, original) in original_topology["domains"]
-        .as_object()
-        .ok_or_else(|| invalid("domain declarations"))?
-    {
-        if original["backend"]["type"] == "nix-closure" {
-            for key in ["system", "kernel", "initrd", "modules", "root", "store"] {
-                let before = &original["backend"][key];
-                if !before.is_null() {
-                    descriptor(
-                        before,
-                        normalized_topology
-                            .get_mut("domains")
-                            .and_then(|v| v.get_mut(name))
-                            .and_then(|v| v.get_mut("backend"))
-                            .and_then(|v| v.get_mut(key)),
-                    )?;
-                }
-            }
-        }
+    for (name, component, source) in original.topology_shape.linux_sources() {
+        descriptor(
+            source,
+            &original.topology["domains"][name]["backend"][component],
+            normalized_topology
+                .get_mut("domains")
+                .and_then(|value| value.get_mut(name))
+                .and_then(|value| value.get_mut("backend"))
+                .and_then(|value| value.get_mut(component)),
+        )?;
     }
-    for key in ["profile", "system", "kernel", "xen", "bootloader", "qubes"] {
-        let before = if key == "profile" {
-            &original_system["dom0"][key]
-        } else {
-            &original_system["dom0"]["nixos"][key]
-        };
-        if !before.is_null() {
-            let dom0 = normalized_system.get_mut("dom0");
-            let after = if key == "profile" {
-                dom0.and_then(|v| v.get_mut(key))
-            } else {
-                dom0.and_then(|v| v.get_mut("nixos"))
-                    .and_then(|v| v.get_mut(key))
-            };
-            descriptor(before, after)?;
+    for (location, source) in original.system_shape.dom0.sources() {
+        let mut before = &original.system;
+        let mut after = Some(&mut normalized_system);
+        for key in location.split('.') {
+            before = &before[key];
+            after = after.and_then(|value| value.get_mut(key));
         }
+        descriptor(source, before, after)?;
     }
-    if normalized_topology != *original_topology || normalized_system != *original_system {
+    if normalized_topology != original.topology || normalized_system != original.system {
         return Err(invalid(
             "source resolution must preserve all non-source configuration fields",
         ));
@@ -814,7 +823,7 @@ fn resolution_shape(
 /// use airlock_nix_core::configuration::ValidatedConfiguration;
 /// /// A caller cannot replace the checked topology with independently supplied JSON.
 /// fn substitute(checked: &mut ValidatedConfiguration, topology: serde_json::Value) {
-///     checked.topology = topology;
+///     checked.documents.topology = topology;
 /// }
 /// ```
 pub struct ValidatedConfiguration {
@@ -822,10 +831,8 @@ pub struct ValidatedConfiguration {
     identity: ConfigurationIdentity,
     // Original validator receipt, retained for archival without rebuilding its fields.
     record: ValidationRecord,
-    // Checked topology values supplied to the actual resolver.
-    topology: Value,
-    // Checked host values supplied to that same resolver.
-    system: Value,
+    // Checked host and topology declarations alongside all original extension values.
+    documents: Documents,
     // Exact original document bytes retained for content-verifiable archival evidence.
     raw: CandidateDocuments,
     // Verified correspondence and complete mandatory-check evidence.
@@ -875,12 +882,11 @@ impl ValidatedConfiguration {
         .ok_or_else(|| {
             invalid("complete successful validation of the exact submitted artifacts")
         })?;
-        let (topology, system) = documents(&raw.topology, &raw.system)?;
+        let documents = documents(&raw.topology, &raw.system)?;
         Ok(Self {
             identity,
             record,
-            topology,
-            system,
+            documents,
             raw,
             evidence,
         })
@@ -898,12 +904,12 @@ impl ValidatedConfiguration {
 
     /// Immutable evaluated topology supplied to source resolution.
     pub fn topology(&self) -> &Value {
-        &self.topology
+        &self.documents.topology
     }
 
     /// Immutable evaluated host contract supplied to source resolution.
     pub fn system(&self) -> &Value {
-        &self.system
+        &self.documents.system
     }
 
     /// Exact evaluated topology bytes retained for audit, before any source resolution.
@@ -989,13 +995,8 @@ impl ResolvedConfiguration {
         topology: Vec<u8>,
         system: Vec<u8>,
     ) -> Result<Self> {
-        let (topology_value, system_value) = documents(&topology, &system)?;
-        resolution_shape(
-            validated.topology(),
-            validated.system(),
-            &topology_value,
-            &system_value,
-        )?;
+        let resolved = documents(&topology, &system)?;
+        resolution_shape(&validated.documents, resolved)?;
         let evidence = validated
             .evidence
             .resolve(
