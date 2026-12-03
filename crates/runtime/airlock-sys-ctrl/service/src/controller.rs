@@ -175,12 +175,7 @@ fn ensure_idle() -> Result<()> {
         }
     }
 
-    for (id, value) in records::legacy()? {
-        let phase: JobStatus = value["status"]
-            .as_str()
-            .expect("validated status")
-            .to_owned()
-            .try_into()?;
+    for (id, phase) in records::legacy()? {
         if phase.is_active() {
             require(
                 !worker_alive(&id)?,
