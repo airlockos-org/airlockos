@@ -1,8 +1,8 @@
 //! Seed and refresh editable configuration inputs without overwriting dirty user work.
 
 use super::{Config, io};
+use airlock_nix_core::{configuration::Sources, state};
 use anyhow::{Context, Result, ensure};
-use serde_json::json;
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
@@ -76,10 +76,13 @@ pub(super) fn relocate(config: &Config, repo: &Path, root: &Path) -> Result<()> 
         root.is_absolute(),
         "configuration input root must be absolute"
     );
-    let inputs = io::read(&repo.join("config-inputs.json"))?;
-    let applications = inputs["applications"]
-        .as_str()
-        .context("configuration applications input")?;
+    let input_file = repo.join("config-inputs.json");
+    let inputs: Sources = state::read_json(&input_file, 16 * 1024 * 1024)?;
+    let replacement = Sources::under(
+        root.to_str()
+            .context("configuration input path is not UTF-8")?,
+    );
+    let applications = inputs.applications.as_str();
     let old = applications
         .strip_suffix("/airlock-apps")
         .unwrap_or(applications);
@@ -101,10 +104,7 @@ pub(super) fn relocate(config: &Config, repo: &Path, root: &Path) -> Result<()> 
         );
     }
     fs::write(repo.join(".cargo/config.toml"), cargo)?;
-    io::save(
-        &repo.join("config-inputs.json"),
-        &json!({"nixpkgs":root.join("nixpkgs"),"libvirt":root.join("nixpkgs-libvirt_10_5"),"qubes":root.join("nixos-qubes"),"machine":root.join("airlock-support"),"applications":root.join("airlock-apps")}),
-    )
+    io::save(&input_file, &replacement)
 }
 
 /// Generate a disposable flake and retain only its lock in the editable repository.

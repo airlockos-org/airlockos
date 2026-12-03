@@ -20,6 +20,48 @@ pub mod setup;
 
 pub mod references;
 
+/// Admitted local source trees used to compile an editable configuration candidate.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sources {
+    /// Pinned nixpkgs source used for target package and module evaluation.
+    pub nixpkgs: String,
+    /// Pinned compatibility package source used for Qubes libvirt.
+    pub libvirt: String,
+    /// Upstream Qubes modules and overlays.
+    pub qubes: String,
+    /// Machine integration patches, assets and generated seed artifacts.
+    pub machine: String,
+    /// Native application and authoring workspace.
+    pub applications: String,
+}
+
+impl Sources {
+    /// Use the known source names within an admitted configuration input directory.
+    pub fn under(root: &str) -> Self {
+        let separator = if root.is_empty() || root.ends_with('/') {
+            ""
+        } else {
+            "/"
+        };
+        let path = |input| format!("{root}{separator}{input}");
+        Self {
+            nixpkgs: path("nixpkgs"),
+            libvirt: path("nixpkgs-libvirt_10_5"),
+            qubes: path("nixos-qubes"),
+            machine: path("airlock-support"),
+            applications: path("airlock-apps"),
+        }
+    }
+}
+
+impl Default for Sources {
+    /// Use the read-only input mount supplied to configuration VMs.
+    fn default() -> Self {
+        Self::under("/etc/airlock/config-inputs")
+    }
+}
+
 /// Recorded outcome of an attempted operation or one of its phases.
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

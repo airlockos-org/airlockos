@@ -3,6 +3,7 @@
 mod outputs;
 
 use crate::model::{HostPlatform, MachineSnapshot, VmHandle};
+pub use airlock_nix_core::configuration::Sources;
 use rusix::{nix_record, nixos::NixosModule};
 use std::{collections::BTreeMap, path::Path};
 
@@ -33,37 +34,6 @@ struct ServiceRequest {
     action: ServiceAction,
     /// Human-readable reason for the operation.
     reason: String,
-}
-
-/// Admitted local source trees made available by the configuration-input transport.
-#[derive(serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Sources {
-    /// Pinned nixpkgs source used for target package and module evaluation.
-    pub nixpkgs: String,
-    /// Pinned compatibility package source used for Qubes libvirt.
-    pub libvirt: String,
-    /// Upstream Qubes modules and overlays.
-    pub qubes: String,
-    /// Machine integration patches, assets and generated seed artifacts.
-    pub machine: String,
-    /// Native application and authoring workspace.
-    pub applications: String,
-}
-
-impl Default for Sources {
-    /// Use the read-only input mount supplied to configuration VMs.
-    fn default() -> Self {
-        let root = "/etc/airlock/config-inputs";
-
-        Self {
-            nixpkgs: format!("{root}/nixpkgs"),
-            libvirt: format!("{root}/nixpkgs-libvirt_10_5"),
-            qubes: format!("{root}/nixos-qubes"),
-            machine: format!("{root}/airlock-support"),
-            applications: format!("{root}/airlock-apps"),
-        }
-    }
 }
 
 /// One validated VM snapshot plus the host changes and metadata submitted with it.
@@ -213,8 +183,9 @@ impl Candidate {
             )?;
         }
 
+        let inputs = directory.join("config-inputs.json");
         let sources: Sources =
-            serde_json::from_slice(&std::fs::read(directory.join("config-inputs.json"))?)?;
+            airlock_nix_core::state::parse_json(&std::fs::read(&inputs)?, &inputs)?;
         let generated = crate::compile(self.configuration(&sources))
             .map_err(|diagnostic| diagnostic.render(Path::new(".")))?;
         std::fs::write(directory.join("flake.nix"), generated.source)?;
