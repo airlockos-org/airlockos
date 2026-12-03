@@ -17,7 +17,7 @@ pub(super) mod running;
 
 pub(super) mod transaction;
 
-use manifest::{GenerationManifest, Status};
+use manifest::{GenerationManifest, GenerationRoot, Status};
 use running::RunningRef;
 use serde::{Deserialize, Serialize};
 
@@ -285,15 +285,32 @@ pub(super) fn select(root: &Path, domain: &str, selected: u64) -> Result<()> {
 }
 
 pub(super) fn root_image(root: &Path, manifest: &Value) -> Result<Option<PathBuf>> {
-    if manifest["root"]["source"].as_str().unwrap_or("").is_empty()
-        && manifest["root"]["artifact"].is_null()
-    {
-        return Ok(None);
+    #[derive(Deserialize)]
+    struct RootRecord {
+        /// Separate root disk recorded by this generation, if any.
+        root: Option<GenerationRoot>,
     }
-    let descriptor: root::Descriptor =
-        serde_json::from_value(manifest["root"]["artifact"].clone())?;
+
+    verified_root_image(root, RootRecord::deserialize(manifest)?.root.as_ref())
+}
+
+/// Authenticate the retained disk represented by this generation's root selection.
+pub(super) fn verified_root_image(
+    root: &Path,
+    selection: Option<&GenerationRoot>,
+) -> Result<Option<PathBuf>> {
+    let Some(selection) = selection else {
+        return Ok(None);
+    };
+    let Some(descriptor) = &selection.artifact else {
+        ensure!(
+            selection.source.as_deref().unwrap_or("").is_empty(),
+            "generation root source has no artifact"
+        );
+        return Ok(None);
+    };
     Ok(Some(
-        root::reusable(root, &descriptor)?.context("generation root artifact missing")?,
+        root::reusable(root, descriptor)?.context("generation root artifact missing")?,
     ))
 }
 

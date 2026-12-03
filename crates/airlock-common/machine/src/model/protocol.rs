@@ -462,9 +462,9 @@ pub struct GenerationStore {
 
 /// Storage-integrity outcome attached to an inspected guest generation.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct VerificationReport {
+pub struct VerificationReport<Status = CheckStatus> {
     /// Whether the storage helper reports verification succeeded.
-    pub status: CheckStatus,
+    pub status: Status,
     /// Additional verification diagnostics retained only for wire publication.
     #[serde(flatten)]
     pub diagnostics: BTreeMap<String, Value>,
@@ -541,12 +541,15 @@ pub struct GenerationApproval {
 }
 
 /// Build source identities required when validating newly staged guest output.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct GenerationProvenance {
     /// Git commit from which this guest system was built.
     pub source_revision: GitRevision,
     /// SHA-256 of flake.lock, binding the source to its dependency versions.
     pub lock_hash: LockHash,
+    /// Transport details retained alongside the source coordinates.
+    #[serde(flatten)]
+    pub diagnostics: BTreeMap<String, Value>,
 }
 
 /// Version marker accepted when reading release-pruning history.

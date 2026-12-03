@@ -2,12 +2,16 @@
 
 use super::{Result, ensure};
 use crate::store::views::ViewBinding;
+use airlock_machine_core::model::{GenerationProvenance, VerificationReport};
 use airlock_nix_core::{
+    artifact::RootDescriptor,
+    configuration::CheckOutcome,
     identity::{ClosureHash, GenerationId},
     store_path::StorePath,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 /// Supported persisted generation format.
 #[derive(Deserialize, Serialize)]
@@ -68,9 +72,95 @@ pub(in crate::store) struct StoreView {
     /// Content identity used to select the canonical view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::store) closure_hash: Option<ClosureHash>,
+    /// Source designation used by local or transferred storage admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) source: Option<String>,
+    /// Exact Nix store objects retained in the closure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) paths: Option<Vec<StorePath>>,
     /// Remaining view properties interpreted by the Qubes and image adapters.
     #[serde(flatten)]
     pub(in crate::store) properties: Map<String, Value>,
+}
+
+/// Immutable root source and the corresponding sparse artifact.
+#[derive(Deserialize, Serialize)]
+pub(in crate::store) struct GenerationRoot {
+    /// Configured root source. Host and build views can use an empty string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) source: Option<String>,
+    /// Retained disk when this generation includes a separate boot image.
+    pub(in crate::store) artifact: Option<RootDescriptor>,
+    /// Additional root metadata retained across manifest updates.
+    #[serde(flatten)]
+    pub(in crate::store) diagnostics: BTreeMap<String, Value>,
+}
+
+/// Kernel choice made during admission.
+#[derive(Deserialize, Serialize)]
+pub(in crate::store) struct GenerationKernel {
+    /// Kernel name in the Qubes kernel directory.
+    pub(in crate::store) name: String,
+    /// Additional kernel metadata retained across manifest updates.
+    #[serde(flatten)]
+    pub(in crate::store) diagnostics: BTreeMap<String, Value>,
+}
+
+/// Approval recorded by either local admission or the authenticated guest transfer.
+#[derive(Deserialize, Serialize)]
+pub(in crate::store) struct GenerationApproval {
+    /// Identity recorded by the admission adapter.
+    pub(in crate::store) approved_by: String,
+    /// Source for which the admission adapter recorded approval.
+    pub(in crate::store) source: String,
+    /// Transfer marker when approval came over an authenticated channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) transport: Option<airlock_nix_core::admission::AdmissionTransport>,
+    /// Informational approval fields retained for compatibility.
+    #[serde(flatten)]
+    pub(in crate::store) diagnostics: BTreeMap<String, Value>,
+}
+
+/// Boot and approval fields associated with a generation and its storage view.
+#[derive(Deserialize, Serialize)]
+pub(in crate::store) struct GenerationDetails {
+    /// Separate root image selection, absent for manifests with no root record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) root: Option<GenerationRoot>,
+    /// Kernel selection, absent on older manifests without a kernel record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) kernel: Option<GenerationKernel>,
+    /// Original admission context, absent on manifests without an approval record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) approval: Option<GenerationApproval>,
+    /// Source coordinates supplied by an authenticated transfer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) provenance: Option<GenerationProvenance>,
+    /// Object verification result, including deliberately disabled local verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) verification: Option<VerificationReport<CheckOutcome>>,
+    /// Last selected generation before this admission. Older records can omit this field.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::store) previous_generation: Option<Option<GenerationId>>,
+    /// Remaining generation metadata retained across recovery and retention updates.
+    #[serde(flatten)]
+    pub(in crate::store) diagnostics: BTreeMap<String, Value>,
+}
+
+impl GenerationDetails {
+    /// Borrow the recorded root source without substituting an empty source for a missing record.
+    pub(in crate::store) fn root_source(&self) -> Option<&str> {
+        self.root.as_ref()?.source.as_deref()
+    }
+
+    /// Borrow the recorded kernel name without choosing a fallback.
+    pub(in crate::store) fn kernel_name(&self) -> Option<&str> {
+        self.kernel.as_ref().map(|kernel| kernel.name.as_str())
+    }
 }
 
 /// Protected scope of one generation admission.
@@ -102,7 +192,7 @@ pub(in crate::store) struct GenerationManifest {
     pub(in crate::store) recovered_at: Option<String>,
     /// Additional boot and storage fields retained with the generation.
     #[serde(flatten)]
-    details: Map<String, Value>,
+    pub(in crate::store) details: GenerationDetails,
 }
 
 /// A present field must contain a value of the indicated type.
@@ -121,7 +211,7 @@ impl GenerationManifest {
         system: StorePath,
         store: StoreView,
         retention: Retention,
-        details: Map<String, Value>,
+        details: GenerationDetails,
     ) -> Result<Self> {
         super::component(domain)?;
         super::component(transaction)?;
@@ -134,10 +224,17 @@ impl GenerationManifest {
                 "transaction",
                 "system",
                 "store",
-                "retention"
+                "retention",
+                "recovered_at",
+                "root",
+                "kernel",
+                "approval",
+                "provenance",
+                "verification",
+                "previous_generation",
             ]
             .iter()
-            .all(|key| !details.contains_key(*key)),
+            .all(|key| !details.diagnostics.contains_key(*key)),
             "generation metadata contains reserved fields"
         );
         Ok(Self {

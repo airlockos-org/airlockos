@@ -1,7 +1,10 @@
 //! Receive artifacts over a policy-controlled channel and publish inactive retained generations.
 //! Negotiation pins reused extents until the validated manifest and its transaction commit.
 
-use super::records::manifest::{GenerationManifest, Retention, Status as ManifestStatus};
+use super::records::manifest::{
+    GenerationApproval, GenerationDetails, GenerationKernel, GenerationManifest, GenerationRoot,
+    Retention, Status as ManifestStatus, StoreView,
+};
 use super::{
     builder,
     fs::*,
@@ -9,6 +12,7 @@ use super::{
     records::transaction::{PoolTransaction, Status},
     root, segments, views,
 };
+use airlock_machine_core::model::{GenerationProvenance, VerificationReport};
 use airlock_nix_core::artifact::{
     self, MAX_MESSAGE,
     protocol::{
@@ -22,6 +26,7 @@ use airlock_nix_core::{
         AdmissionReceipt, AdmissionTransport, CheckStatus, ExpectedAdmission,
         GenerationReceiptSchema,
     },
+    configuration::CheckOutcome,
     identity::{GenerationId, GitRevision, TreeHash},
     store_path::StorePath,
 };
@@ -447,42 +452,57 @@ fn reuse(
             .unwrap_or(0)
     });
     for path in paths.into_iter().rev() {
-        let manifest: Value = read(&path)?;
-        if !records::committed(root, &manifest)?
-            || manifest["domain"] != namespace
-            || manifest["system"] != probe.system.as_str()
-            || manifest["store"]["source"] != probe.closure_source.as_ref()
-            || manifest["root"]["source"] != probe.root_source.as_ref()
-            || manifest["kernel"]["name"] != probe.kernel_name.as_ref()
-            || manifest["provenance"]["source_revision"] != probe.source_revision.as_ref()
-            || manifest["provenance"]["lock_hash"] != probe.lock_hash.as_str()
-            || manifest["approval"]
-                != json!({"approved_by":approved_by,"source":probe.closure_source,"transport":"qrexec"})
-            || manifest["verification"]["status"] != "passed"
-            || manifest["retention"]["retain"] != true
+        let manifest: GenerationManifest = read(&path)?;
+        let details = &manifest.details;
+        if !records::checked_commit(root, &manifest)?
+            || manifest.domain != namespace
+            || manifest.system != probe.system
+            || manifest.store.source.as_deref() != Some(probe.closure_source.as_ref())
+            || details.root_source() != Some(probe.root_source.as_ref())
+            || details.kernel_name() != Some(probe.kernel_name.as_ref())
+            || !details.provenance.as_ref().is_some_and(|provenance| {
+                provenance.source_revision.as_str() == probe.source_revision.as_ref()
+                    && provenance.lock_hash == probe.lock_hash
+            })
+            || !details.approval.as_ref().is_some_and(|approval| {
+                approval.approved_by == approved_by
+                    && approval.source == probe.closure_source
+                    && matches!(approval.transport, Some(AdmissionTransport::Qrexec))
+                    && approval.diagnostics.is_empty()
+            })
+            || !details
+                .verification
+                .as_ref()
+                .is_some_and(|result| result.status == CheckOutcome::Passed)
+            || !manifest
+                .retention
+                .as_ref()
+                .is_some_and(|retention| retention.retain)
         {
             continue;
         }
-        views::attachment_map(root, &manifest["store"])?;
-        let paths: Vec<StorePath> = serde_json::from_value(manifest["store"]["paths"].clone())?;
+        let generation = manifest.generation;
+        ensure!(
+            path == records::manifest_path(root, &namespace, generation.get())?,
+            "retained manifest names a different generation"
+        );
+        views::verified_attachment(root, &manifest.store.binding)?;
+        let paths = manifest
+            .store
+            .paths
+            .context("retained closure paths are missing")?;
         for path in &paths {
             ensure!(
                 segments::reusable(root, path.as_str())?.is_some(),
                 "retained guest object missing"
             );
         }
-        let image = records::root_image(root, &manifest)?;
-        let generation: GenerationId = number(&manifest, "generation")?.try_into()?;
-        ensure!(
-            path == records::manifest_path(root, &namespace, generation.get())?,
-            "retained manifest names a different generation"
-        );
-        let root_artifact: Option<root::Descriptor> =
-            serde_json::from_value(manifest["root"]["artifact"].clone())?;
+        let image = records::verified_root_image(root, details.root.as_ref())?;
+        let root_artifact = manifest.details.root.and_then(|root| root.artifact);
         let mut diagnostics = BTreeMap::from([
             (
                 "previous_generation".into(),
-                manifest["previous_generation"].clone(),
+                json!(manifest.details.previous_generation.flatten()),
             ),
             ("objects_total".into(), json!(paths.len())),
             ("objects_reused".into(), json!(paths.len())),
@@ -519,7 +539,10 @@ fn reuse(
                 root_source: probe.root_source.as_ref().into(),
                 root_artifact,
                 kernel_name: probe.kernel_name.to_string(),
-                closure_hash: text(&manifest["store"], "closure_hash")?.try_into()?,
+                closure_hash: manifest
+                    .store
+                    .closure_hash
+                    .context("missing closure hash")?,
                 source_revision: probe.source_revision.as_ref().parse()?,
                 lock_hash: probe.lock_hash.clone(),
                 generation_reused: Some(true),
@@ -700,7 +723,6 @@ fn admit(
         for (key, value) in json!({
             "mode": "shared-closure",
             "closure_hash": closure,
-            "source": source.closure_source,
             "mountpoint": "/nix/store",
             "device": "/dev/xvde",
             "blob_device": "/dev/xvdf",
@@ -714,23 +736,48 @@ fn admit(
         {
             store[key] = value.clone();
         }
-        let details = json!({
-            "previous_generation": previous,
-            "created_at": now(),
-            "approval": {"approved_by":approved_by,"source":source.closure_source,"transport":"qrexec"},
-            "provenance": {"source_revision":source.source_revision,"lock_hash":source.lock_hash,"artifact_schema":header.schema},
-            "root": {"source":source.root_source,"artifact":descriptor},
-            "kernel": {"name":source.kernel_name},
-            "verification": {"mode":"transferred-artifact","status":"passed","verified_objects":paths.len()},
-        });
+        let mut view: StoreView = serde_json::from_value(store)?;
+        view.source = Some(source.closure_source.to_string());
+        let details = GenerationDetails {
+            root: Some(GenerationRoot {
+                source: Some(source.root_source.to_string()),
+                artifact: descriptor.clone(),
+                diagnostics: Default::default(),
+            }),
+            kernel: Some(GenerationKernel {
+                name: source.kernel_name.to_string(),
+                diagnostics: Default::default(),
+            }),
+            approval: Some(GenerationApproval {
+                approved_by: approved_by.to_owned(),
+                source: source.closure_source.to_string(),
+                transport: Some(AdmissionTransport::Qrexec),
+                diagnostics: Default::default(),
+            }),
+            provenance: Some(GenerationProvenance {
+                source_revision: revision.clone(),
+                lock_hash: source.lock_hash.clone(),
+                diagnostics: [("artifact_schema".into(), json!(header.schema))].into(),
+            }),
+            verification: Some(VerificationReport {
+                status: CheckOutcome::Passed,
+                diagnostics: [
+                    ("mode".into(), json!("transferred-artifact")),
+                    ("verified_objects".into(), json!(paths.len())),
+                ]
+                .into(),
+            }),
+            previous_generation: Some(previous.map(GenerationId::try_from).transpose()?),
+            diagnostics: [("created_at".into(), json!(now()))].into(),
+        };
         let mut generation_manifest = GenerationManifest::prepared(
             &namespace,
             generation,
             &tx,
             system.clone(),
-            serde_json::from_value(store)?,
+            view,
             Retention::new(true),
-            serde_json::from_value(details)?,
+            details,
         )?;
         if let Some(registration) = header.build_registration.as_deref() {
             atomic(

@@ -3,13 +3,18 @@
 
 use super::records::{
     RetirementReceipt, RetirementStatus,
-    manifest::{GenerationManifest, Retention, Status},
+    manifest::{
+        GenerationApproval, GenerationDetails, GenerationKernel, GenerationManifest,
+        GenerationRoot, Retention, Status, StoreView,
+    },
     transaction::PoolTransaction,
 };
 use super::{
     GenerationMatch, GenerationMatchOutcome, GenerationMatchSchema, fs::*, records, root, segments,
     views,
 };
+use airlock_machine_core::model::VerificationReport;
+use airlock_nix_core::configuration::CheckOutcome;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Instant};
@@ -96,18 +101,31 @@ pub(super) fn guest_receipt(
     })
 }
 
-fn verification(paths: &[String], mode: &str, recursive: bool) -> Result<Value> {
+fn verification(
+    paths: &[String],
+    mode: &str,
+    recursive: bool,
+) -> Result<VerificationReport<CheckOutcome>> {
+    let summary = |status, reason: &str| VerificationReport {
+        status,
+        diagnostics: [
+            ("mode".into(), json!(mode)),
+            ("reason".into(), json!(reason)),
+        ]
+        .into(),
+    };
     if paths.is_empty() {
-        return Ok(json!({"mode":mode,"status":"passed","reason":"no new objects"}));
+        return Ok(summary(CheckOutcome::Passed, "no new objects"));
     }
     match mode {
         "none" => {
-            return Ok(json!({"mode":mode,"status":"skipped","reason":"verification disabled"}));
+            return Ok(summary(CheckOutcome::Skipped, "verification disabled"));
         }
         "tree" => {
-            return Ok(
-                json!({"mode":mode,"status":"passed","reason":"deterministic tree hashes computed during admission"}),
-            );
+            return Ok(summary(
+                CheckOutcome::Passed,
+                "deterministic tree hashes computed during admission",
+            ));
         }
         "nix-store" | "nix-store-trust" => {}
         _ => anyhow::bail!("unsupported verification mode"),
@@ -128,13 +146,19 @@ fn verification(paths: &[String], mode: &str, recursive: bool) -> Result<Value> 
     args.extend(paths.iter().map(String::as_str));
     let stdout = command("nix", &args, None)?;
     failpoint("verification-after-command")?;
-    Ok(json!({
-        "mode": mode,
-        "status": "passed",
-        "command": std::iter::once("nix").chain(args).collect::<Vec<_>>(),
-        "stdout": stdout,
-        "stderr": "",
-    }))
+    Ok(VerificationReport {
+        status: CheckOutcome::Passed,
+        diagnostics: [
+            ("mode".into(), json!(mode)),
+            (
+                "command".into(),
+                json!(std::iter::once("nix").chain(args).collect::<Vec<_>>()),
+            ),
+            ("stdout".into(), json!(stdout)),
+            ("stderr".into(), json!("")),
+        ]
+        .into(),
+    })
 }
 
 pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
@@ -184,7 +208,7 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         }
     }
 
-    let mut verified = super::progress::phase(
+    let verified = super::progress::phase(
         &format!("{domain}: verifying objects", domain = args.domain),
         || {
             Ok(if args.verification == "incremental" {
@@ -194,9 +218,11 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
                     .cloned()
                     .collect();
                 let mut result = verification(&additions, "nix-store", false)?;
-                result["mode"] = json!("incremental");
-                result["verified_objects"] = json!(additions.len());
-                result["reused_objects"] = json!(cached.len());
+                result.diagnostics.extend([
+                    ("mode".into(), json!("incremental")),
+                    ("verified_objects".into(), json!(additions.len())),
+                    ("reused_objects".into(), json!(cached.len())),
+                ]);
                 result
             } else {
                 verification(&[args.system.to_owned()], args.verification, true)?
@@ -280,7 +306,6 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
     timings["view_preparation_seconds"] = json!(started.elapsed().as_secs_f64());
     store["mode"] = json!("shared-closure");
     store["closure_hash"] = json!(closure);
-    store["source"] = json!(args.source_identity);
     store["mountpoint"] = json!(args.mountpoint);
     store["device"] = json!(args.device);
     store["blob_device"] = json!(args.blob_device);
@@ -289,22 +314,37 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
     store["object_count"] = json!(paths.len());
     store["segment_target_bytes"] = json!(args.segment_target);
 
-    let details = json!({
-        "previous_generation": previous,
-        "created_at": now(),
-        "approval": {"approved_by":args.approved_by,"source":args.approval_source},
-        "root": {"source":args.root_source,"artifact":artifact},
-        "kernel": {"name":args.kernel},
-        "verification": verified,
-    });
+    let mut view: StoreView = serde_json::from_value(store.clone())?;
+    view.source = Some(args.source_identity.into());
+    let details = GenerationDetails {
+        root: Some(GenerationRoot {
+            source: Some(args.root_source.into()),
+            artifact,
+            diagnostics: Default::default(),
+        }),
+        kernel: Some(GenerationKernel {
+            name: args.kernel.into(),
+            diagnostics: Default::default(),
+        }),
+        approval: Some(GenerationApproval {
+            approved_by: args.approved_by.into(),
+            source: args.approval_source.into(),
+            transport: None,
+            diagnostics: Default::default(),
+        }),
+        provenance: None,
+        verification: Some(verified),
+        previous_generation: Some(previous.map(TryInto::try_into).transpose()?),
+        diagnostics: [("created_at".into(), json!(now()))].into(),
+    };
     let mut manifest = GenerationManifest::prepared(
         args.domain,
         generation,
         &transaction,
         args.system.parse()?,
-        serde_json::from_value(store.clone())?,
+        view,
         Retention::new(args.retain),
-        serde_json::from_value(details)?,
+        details,
     )?;
     failpoint("generation-before-manifest")?;
     write(&manifest_path, &manifest, 0o644)?;
@@ -353,7 +393,8 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         "previous_generation": previous,
         "current_generation": records::current(root, args.domain)?,
         "activated": args.activate, "retained": args.retain,
-        "root_artifact": artifact, "verification": verified.take(), "store": store,
+        "root_artifact": manifest.details.root.as_ref().and_then(|root| root.artifact.as_ref()),
+        "verification": manifest.details.verification, "store": manifest.store,
         "objects_total": paths.len(), "objects_admitted": admitted.len(),
         "objects_reused": reused.len(), "admitted": admitted, "reused": reused,
         "canonical_view_image": store["canonical_image"],
@@ -575,16 +616,24 @@ pub(super) fn find(
 ) -> Result<GenerationMatch> {
     let mut matches = Vec::new();
     for path in records::manifests(root)? {
-        let manifest: Value = read(&path)?;
-        if records::committed(root, &manifest)?
-            && manifest["domain"] == domain
-            && manifest["system"] == system
-            && manifest["root"]["source"] == root_source
-            && manifest["kernel"]["name"] == kernel
-            && manifest["store"]["source"] == source
-            && manifest["approval"]["approved_by"] == approved_by
+        let manifest: GenerationManifest = read(&path)?;
+        if records::checked_commit(root, &manifest)?
+            && manifest.domain == domain
+            && manifest.system.as_str() == system
+            && manifest.details.root_source() == Some(root_source)
+            && manifest.details.kernel_name() == Some(kernel)
+            && manifest.store.source.as_deref() == Some(source)
+            && manifest
+                .details
+                .approval
+                .as_ref()
+                .is_some_and(|approval| approval.approved_by == approved_by)
         {
-            matches.push((number(&manifest, "generation")?, path, manifest));
+            ensure!(
+                path == records::manifest_path(root, domain, manifest.generation.get())?,
+                "retained manifest names a different generation"
+            );
+            matches.push((manifest.generation, path, manifest));
         }
     }
     matches.sort_by_key(|(generation, _, _)| *generation);
@@ -596,15 +645,18 @@ pub(super) fn find(
             outcome: GenerationMatchOutcome::Missing,
         });
     };
-    records::root_image(root, &manifest)?;
-    views::attachment_map(root, &manifest["store"])?;
+    records::verified_root_image(root, manifest.details.root.as_ref())?;
+    views::verified_attachment(root, &manifest.store.binding)?;
     Ok(GenerationMatch {
         schema: GenerationMatchSchema::V1,
         domain: namespace,
         outcome: GenerationMatchOutcome::Found {
-            generation: generation.to_string().parse()?,
+            generation,
             manifest: path,
-            closure_hash: text(&manifest["store"], "closure_hash")?.parse()?,
+            closure_hash: manifest
+                .store
+                .closure_hash
+                .context("missing closure hash")?,
         },
     })
 }
@@ -617,27 +669,34 @@ pub(super) fn resolve_root(
 ) -> Result<super::ResolvedRoot> {
     let mut matches = std::collections::BTreeMap::new();
     for path in records::manifests(root)? {
-        let manifest: Value = read(&path)?;
-        if manifest["domain"] != domain
-            || manifest["root"]["source"] != source
-            || generation.is_some_and(|g| manifest["generation"] != g)
-            || !records::committed(root, &manifest)?
+        let manifest: GenerationManifest = read(&path)?;
+        if manifest.domain != domain
+            || manifest.details.root_source() != Some(source)
+            || generation.is_some_and(|g| manifest.generation.get() != g)
+            || !records::checked_commit(root, &manifest)?
         {
             continue;
         }
-        let image = records::root_image(root, &manifest)?.context("generation has no root")?;
-        matches.insert(image, manifest["root"]["artifact"].clone());
+        ensure!(
+            path == records::manifest_path(root, domain, manifest.generation.get())?,
+            "retained manifest names a different generation"
+        );
+        let root_selection = manifest.details.root.context("generation has no root")?;
+        let image = records::verified_root_image(root, Some(&root_selection))?
+            .context("generation has no root")?;
+        matches.insert(
+            image,
+            root_selection.artifact.context("missing root artifact")?,
+        );
     }
     ensure!(
         matches.len() == 1,
         "root source has no unique verified artifact for domain"
     );
-    let (image, descriptor) = matches
+    let (image, artifact) = matches
         .into_iter()
         .next()
         .context("missing root identity")?;
-    let artifact: airlock_nix_core::artifact::RootDescriptor = serde_json::from_value(descriptor)?;
-    artifact.validate()?;
     Ok(super::ResolvedRoot {
         image,
         artifact,
