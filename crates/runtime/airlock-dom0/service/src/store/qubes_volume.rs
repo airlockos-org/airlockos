@@ -21,6 +21,36 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Deserialize)]
+struct QubesVolumeOptions {
+    // Explicit request for write access, absent on some upstream constructors.
+    #[serde(default)]
+    rw: bool,
+    // Explicit request to derive a snapshot when the guest starts.
+    #[serde(default)]
+    snap_on_start: bool,
+    // Upstream volume name used when synthesizing a vid.
+    name: Option<VolumeName>,
+    // Even an explicit null vid is supplied by the caller.
+    #[serde(default, deserialize_with = "supplied_vid")]
+    vid: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum VolumeName {
+    Text(
+        // Named Qubes volume.
+        String,
+    ),
+    // Legacy non-string names use the default identity suffix.
+    Other(serde::de::IgnoredAny),
+}
+
+fn supplied_vid<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(decoder).map(|_| true)
+}
+
 /// Normalize primitive Qubes configuration before constructing an upstream volume.
 pub(super) fn normalize(
     domain: Option<&GuestName>,
@@ -31,31 +61,19 @@ pub(super) fn normalize(
         .as_object()
         .context("invalid Qubes volume configuration")?
         .clone();
-    let flag = |key: &str| -> Result<bool> {
-        match config.get(key) {
-            None => Ok(false),
-            Some(Value::Bool(value)) => Ok(*value),
-            _ => bail!("immutable volume flag must be boolean: {key}"),
-        }
-    };
-    let writable = flag("rw")?;
-    let snapshot = flag("snap_on_start")?;
+    let options = QubesVolumeOptions::deserialize(&Value::Object(config.clone()))
+        .context("invalid immutable volume flags or name")?;
     config.entry("view_kind").or_insert(json!("metadata-image"));
-    if let Some(Value::String(size)) = config.get("blob_logical_size") {
-        let size: std::num::NonZeroU64 = size.parse()?;
-        config.insert("blob_logical_size".into(), json!(size.get()));
-    }
     let metadata: Metadata = serde_json::from_value(Value::Object(config.clone()))?;
     let result = normalize_typed(NormalizationInput {
         domain: domain.cloned(),
-        name: config
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("store")
-            .into(),
-        vid_supplied: config.contains_key("vid"),
-        writable,
-        snapshot,
+        name: match options.name {
+            Some(VolumeName::Text(name)) => name,
+            _ => "store".into(),
+        },
+        vid_supplied: options.vid,
+        writable: options.rw,
+        snapshot: options.snap_on_start,
         has_source,
         metadata,
     })?;

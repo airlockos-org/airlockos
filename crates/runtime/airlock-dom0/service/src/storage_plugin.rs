@@ -22,6 +22,7 @@ pub struct Definition {
     /// Immutable external-data extent map.
     pub blob_map_path: Option<PathBuf>,
     /// Positive external-data address space.
+    #[serde(default, deserialize_with = "optional_number")]
     pub blob_logical_size: Option<NonZeroU64>,
     /// Retained generation manifest when present.
     pub manifest_path: Option<PathBuf>,
