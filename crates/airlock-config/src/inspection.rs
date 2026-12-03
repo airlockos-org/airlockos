@@ -94,15 +94,15 @@ pub fn plan(
     if !result.status.success() {
         // The service emits protocol errors as JSON on stdout; CLI/loader errors
         // can instead arrive on stderr. Keep both original streams on disk.
-        let message = serde_json::from_slice::<airlock_nix_core::runtime::process::RpcFailure>(
-            &result.stdout,
-        )
-        .ok()
-        .and_then(|failure| match failure.error {
-            Value::String(message) => Some(message),
-            _ => None,
-        })
-        .unwrap_or_else(|| String::from_utf8_lossy(&result.stderr).into_owned());
+        let message = serde_json::from_slice(&result.stdout)
+            .ok()
+            .as_ref()
+            .and_then(airlock_nix_core::runtime::process::RpcFailure::from_reply)
+            .and_then(|failure| match failure.error {
+                Value::String(message) => Some(message),
+                _ => None,
+            })
+            .unwrap_or_else(|| String::from_utf8_lossy(&result.stderr).into_owned());
         return Err(format!(
             "existing Airlock planner rejected inspection ({status}): {message}",
             status = result.status,
