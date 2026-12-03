@@ -66,10 +66,22 @@ impl Fixture {
         let selection: Selection =
             serde_json::from_value(json!({"release":logical,"previous":baseline,
             "transaction":"1","profile":"test","selection_extension":"retained"}))?;
+        let operation = json!({"id":"1","authority":{"kind":"review_not_required"}});
+        let fingerprint = state::Release::load(&candidate)?.fingerprint().clone();
         write(
             &machine.join("transactions/1/status.json"),
-            &json!({"id":"1","release":logical,
-            "previous":baseline,"phase":"complete","diagnostic":{"retained":true}}),
+            &json!({
+                "id":"1", "release":logical, "previous":baseline, "phase":"complete",
+                "boot_id":"00000000-0000-0000-0000-000000000001",
+                "revision":"a".repeat(40), "plan":crate::model::Plan::default(),
+                "native_coordinator":"airlock-dom0-service-v3",
+                "release_fingerprint":fingerprint, "previous_fingerprint":"c".repeat(64),
+                "operation":operation, "guest_generations":[{
+                    "operation":operation, "release":logical, "fingerprint":fingerprint,
+                    "entries":[{"kind":"existing","domain":"usr-home"}]
+                }],
+                "diagnostic":{"retained":true}
+            }),
             0o600,
         )?;
         let receipt = json!({"schema":"airlock.host-store.v1","system":SYSTEM,"generation":2,
@@ -360,12 +372,12 @@ fn save_captures_checked_identity_and_refuses_inconsistent_snapshot() -> Result<
     let selection =
         json!({"release":release,"previous":previous,"transaction":"1","profile":"test"});
     write(&machine.join("selection.json"), &selection, 0o644)?;
-    write(
-        &machine.join("transactions/1/status.json"),
-        &json!({"id":"1","release":release,
-        "previous":previous,"phase":"host-boot-selection"}),
-        0o600,
-    )?;
+    let status_path = machine.join("transactions/1/status.json");
+    let mut status: Value = state::read(&status_path)?;
+    status["release"] = json!(release);
+    status["previous"] = json!(previous);
+    status["phase"] = json!("host-boot-selection");
+    write(&status_path, &status, 0o600)?;
     save_receipt(
         &fixture.root.path().join("pool"),
         &fixture.storage(),
@@ -387,8 +399,6 @@ fn save_captures_checked_identity_and_refuses_inconsistent_snapshot() -> Result<
         &machine,
         &fixture.receipt
     )?);
-    let status_path = machine.join("transactions/1/status.json");
-    let mut status: Value = state::read(&status_path)?;
     status["phase"] = json!("failed");
     write(&status_path, &status, 0o600)?;
     assert!(!checkpoint_receipt(

@@ -21,7 +21,7 @@ use std::{
 
 mod wire;
 
-use wire::{BootBinding, Generations, Status};
+use wire::{BootBinding, Generations};
 
 /// A host's positive generation selects its binding, never a field from that binding itself.
 fn binding_path(storage: &Path, receipt: &HostReceipt) -> PathBuf {
@@ -56,22 +56,23 @@ fn evidence(
 ) -> Result<(boot::Release, Generations)> {
     let release = state::Release::load(&release_path(machine, logical_machine, selection)?)?;
     let staged: Generations = state::read(&release.path.join("staged.json"))?;
-    let status: Status = state::read(
+    let status: Value = state::read(
         &machine
             .join("transactions")
             .join(selection.transaction.as_str())
             .join("status.json"),
     )?;
 
+    let fingerprint = release.fingerprint();
     Ok((
         boot::Release {
             path: selection.release.to_string(),
             host: release.manifest.host.to_string(),
             profile: release.manifest.profile.to_string(),
-            fingerprint: release.fingerprint().to_string(),
+            fingerprint: fingerprint.to_string(),
             declared: wire::guests(&release.manifest.staged_generations)?,
             staged: wire::guests(&staged)?,
-            status: status.verified()?,
+            status: wire::status(&status, fingerprint)?,
         },
         staged,
     ))

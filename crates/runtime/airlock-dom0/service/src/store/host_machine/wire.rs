@@ -1,8 +1,6 @@
 //! Decode boot snapshots at the filesystem edge; no untyped field grants restoration.
 
-use crate::model::{
-    GenerationId, Phase, ReleaseFingerprint, ReleasePath, Selection, StorePath, TransactionId,
-};
+use crate::model::{GenerationId, Phase, Record, ReleaseFingerprint, Selection, StorePath};
 use airlock_deployment_core::host::{Observation, boot};
 use airlock_nix_core::identity::{GuestName, LockHash};
 use anyhow::{Context, Result, ensure};
@@ -47,22 +45,6 @@ fn fingerprint<'de, D: serde::Deserializer<'de>>(
     decoder: D,
 ) -> Result<Option<ReleaseFingerprint>, D::Error> {
     Option::deserialize(decoder)
-}
-
-/// Exact journal coordinates needed for boot, retaining the entire original document.
-#[derive(Serialize, Deserialize)]
-pub(super) struct Status {
-    /// Transaction identity checked against selection and the journal filename.
-    pub id: TransactionId,
-    /// Selected release, not an observation of live machine state.
-    pub release: ReleasePath,
-    /// Original rollback baseline.
-    pub previous: ReleasePath,
-    /// Only completed verification permits boot restoration.
-    pub phase: Phase,
-    /// Preserve all other journal data when publishing latest.json.
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
 }
 
 impl BootBinding {
@@ -130,20 +112,23 @@ pub(super) fn guests(map: &Generations) -> Result<boot::Guests> {
     })
 }
 
-impl Status {
-    /// Reduce only known phases; all other progress remains incomplete for boot recovery.
-    pub(super) fn verified(&self) -> Result<boot::Status> {
-        Ok(boot::Status {
-            attempt: self.id.as_str().into(),
-            release: self.release.to_string(),
-            previous: self.previous.to_string(),
-            phase: match self.phase {
-                Phase::HostBootSelection => boot::Phase::Selecting,
-                Phase::Complete => boot::Phase::Complete,
-                Phase::RebootRequired => boot::Phase::RebootRequired,
-                _ => boot::Phase::Incomplete,
-            },
-            document: serde_json::to_string(self)?,
-        })
-    }
+/// Check the shared deployment journal and retain its full JSON for restoration.
+pub(super) fn status(document: &Value, fingerprint: &ReleaseFingerprint) -> Result<boot::Status> {
+    let record = Record::deserialize(document)?;
+    ensure!(
+        &record.metadata.origin.release_fingerprint == fingerprint,
+        "boot journal fingerprint differs from the selected release"
+    );
+    Ok(boot::Status {
+        attempt: record.id.as_str().into(),
+        release: record.release.to_string(),
+        previous: record.previous.to_string(),
+        phase: match record.phase {
+            Phase::HostBootSelection => boot::Phase::Selecting,
+            Phase::Complete => boot::Phase::Complete,
+            Phase::RebootRequired => boot::Phase::RebootRequired,
+            _ => boot::Phase::Incomplete,
+        },
+        document: serde_json::to_string(document)?,
+    })
 }
