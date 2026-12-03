@@ -6,12 +6,14 @@ mod wire;
 
 pub(crate) use boot::BootReport;
 
+pub(super) use wire::{Action, ActionKind, VmAction};
 pub(crate) use wire::{Counts, Mode, Phase, Schema, Scope, SetupReport};
 
 use crate::model::CheckStatus;
 use airlock_deployment_core::setup as verified;
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use std::{
     fs,
     io::Write,
@@ -181,25 +183,27 @@ pub(crate) fn fingerprint(topology: &Value) -> Result<airlock_nix_core::identity
 }
 
 /// Append one informational Rust reconciliation event to the current setup log.
-pub(super) fn append(directory: &Path, file: &str, event: &Value) -> Result<()> {
+pub(super) fn append(directory: &Path, file: &str, event: &impl Serialize) -> Result<()> {
     fs::create_dir_all(directory)?;
     let mut output = fs::OpenOptions::new()
         .append(true)
         .create(true)
         .open(directory.join(file))?;
-    writeln!(output, "{event}")?;
+    let mut line = serde_json::to_vec(event)?;
+    line.push(b'\n');
+    output.write_all(&line)?;
     Ok(())
 }
 
 /// Read complete JSONL events; malformed evidence must not silently become success.
-fn lines(path: &Path) -> Result<Vec<Value>> {
+fn lines<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
     if !path.try_exists()? {
         return Ok(Vec::new());
     }
     fs::read_to_string(path)?
         .lines()
         .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_str(line).map_err(Into::into))
+        .map(|line| airlock_nix_core::state::parse_json(line.as_bytes(), path).map_err(Into::into))
         .collect()
 }
 
@@ -223,8 +227,8 @@ pub(super) fn finalize(path: &Path) -> Result<()> {
         reports.push(prepared);
     }
     let mut seen = std::collections::BTreeSet::new();
-    for helper in lines(&directory.join("rust-setup-helpers.jsonl"))? {
-        let name = helper.as_str().context("invalid helper receipt identity")?;
+    for helper in lines::<String>(&directory.join("rust-setup-helpers.jsonl"))? {
+        let name = helper.as_str();
         ensure!(
             !name.is_empty() && !name.contains('/') && name != "." && name != "..",
             "invalid helper receipt path"
@@ -270,38 +274,18 @@ pub(super) fn finalize(path: &Path) -> Result<()> {
     };
     root.restart_required = evidence.pending;
     root.counts.unsupported_domains_count = evidence.unsupported;
-    for mut action in lines(&directory.join("rust-vm-actions.jsonl"))? {
-        let restart = action
-            .as_object_mut()
-            .context("invalid reconciliation event")?
-            .remove("restart")
-            .unwrap_or(Value::Bool(false));
-        let restart = restart.as_bool().context("invalid restart evidence")?;
-        let action_name = action["action"]
-            .as_str()
-            .context("missing reconciliation action")?;
-        ensure!(
-            matches!(action_name, "create" | "set" | "defer" | "restart"),
-            "unknown reconciliation action"
-        );
-        let count = match action["type"].as_str() {
-            Some("domain") => "domains_changed",
-            Some("domain-pref") => "prefs_changed",
-            Some("domain-feature") => "features_changed",
-            Some("domain-service") => "services_changed",
-            Some("domain-device") => "devices_changed",
-            _ => anyhow::bail!("unknown reconciliation event"),
-        };
-        if action_name != "defer" {
-            let counter = root.counts.counter(count)?;
+    for mut event in lines::<VmAction>(&directory.join("rust-vm-actions.jsonl"))? {
+        if event.action != Action::Defer {
+            let counter = event.kind.counter(&mut root.counts);
             *counter = counter.checked_add(1).context("setup count overflow")?;
         }
-        let pending = restart || matches!(action_name, "defer" | "restart");
-        root.live_actions.push(action.clone());
+        let pending = event.pending();
+        event.restart = None;
+        root.live_actions.push(serde_json::to_value(&event)?);
         evidence = evidence.with_pending(pending);
         if pending {
-            action["action"] = json!("restart");
-            root.restart_actions.push(action);
+            event.action = Action::Restart;
+            root.restart_actions.push(serde_json::to_value(&event)?);
         }
     }
     root.restart_required = evidence.pending;
@@ -383,7 +367,7 @@ pub(crate) fn helper_directory_for(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    append(root, "rust-setup-helpers.jsonl", &json!(name))?;
+    append(root, "rust-setup-helpers.jsonl", &name)?;
     Ok(directory)
 }
 
@@ -400,6 +384,8 @@ pub(crate) fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     /// A minimal receipt keeps each merge boundary and run identity explicit.
@@ -694,7 +680,7 @@ mod tests {
         append(
             root,
             "rust-vm-actions.jsonl",
-            &json!({"domain":"app", "action":"defer", "restart":true}),
+            &json!({"type":"domain-pref", "domain":"app", "action":"defer", "restart":true}),
         )?;
         let typed: SetupReport = serde_json::from_value(report.clone())?;
         tasks::completed(

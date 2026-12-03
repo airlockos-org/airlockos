@@ -2,11 +2,91 @@
 
 use crate::model::{CheckStatus, TransactionId};
 use airlock_deployment_core::setup::Evidence;
-use airlock_nix_core::identity::LockHash;
+use airlock_nix_core::identity::{GuestName, LockHash};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+
+/// Families of events emitted when the common Rust VM reconciler changes a setting.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(in crate::setup_config) enum ActionKind {
+    /// Registration of a Qubes VM.
+    Domain,
+    /// Qubes property or provider change.
+    DomainPref,
+    /// Qubes feature change.
+    DomainFeature,
+    /// Qubes service setting.
+    DomainService,
+    /// PCI or other device assignment.
+    DomainDevice,
+}
+
+impl ActionKind {
+    /// Select the counter corresponding to this observed change.
+    pub(super) fn counter(self, counts: &mut Counts) -> &mut u64 {
+        match self {
+            Self::Domain => &mut counts.domains_changed,
+            Self::DomainPref => &mut counts.prefs_changed,
+            Self::DomainFeature => &mut counts.features_changed,
+            Self::DomainService => &mut counts.services_changed,
+            Self::DomainDevice => &mut counts.devices_changed,
+        }
+    }
+}
+
+/// Changes and deferred work emitted by the common VM reconciler.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(in crate::setup_config) enum Action {
+    /// Register a VM.
+    Create,
+    /// Set the declared value.
+    Set,
+    /// Assign a device.
+    Assign,
+    /// Leave work pending until a prerequisite becomes available.
+    Defer,
+    /// A VM restart is needed to finish the change.
+    Restart,
+}
+
+/// Common reconciliation event used to count changes and check for pending work.
+#[derive(Deserialize, Serialize)]
+pub(in crate::setup_config) struct VmAction {
+    /// Kind of setting affected by the action.
+    #[serde(rename = "type")]
+    pub(in crate::setup_config) kind: ActionKind,
+    /// Change made, planned, or deferred.
+    pub(in crate::setup_config) action: Action,
+    /// Affected declared guest, omitted by some older aggregate events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::setup_config) domain: Option<GuestName>,
+    /// Whether applying the setting requires a subsequent VM restart.
+    #[serde(
+        default,
+        deserialize_with = "restart_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::setup_config) restart: Option<bool>,
+    /// Setting names, displayed values, and operator diagnostics.
+    #[serde(flatten)]
+    pub(in crate::setup_config) details: BTreeMap<String, Value>,
+}
+
+impl VmAction {
+    /// Return whether the observed setting can take effect only after more work.
+    pub(super) fn pending(&self) -> bool {
+        self.restart.unwrap_or(false) || matches!(self.action, Action::Defer | Action::Restart)
+    }
+}
+
+/// Earlier records could omit the restart flag. When present it must be boolean.
+fn restart_flag<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(decoder).map(Some)
+}
 
 /// Setup protocol version, independent of the helper command-line protocol.
 #[derive(Clone, Debug, Serialize, Deserialize)]

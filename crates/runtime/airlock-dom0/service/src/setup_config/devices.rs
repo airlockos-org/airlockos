@@ -1,12 +1,16 @@
 //! Reconcile declared PCI assignments and retain dom0's active recovery network route.
 
-use super::{runtime::Session, wire::TopologyDomains};
+use super::{
+    report::{Action, ActionKind, VmAction},
+    runtime::Session,
+    wire::TopologyDomains,
+};
 use crate::model::VmReference;
 use airlock_deployment_core::devices::{Assignment, Definition, Matching, Mode, OptionValue};
 use airlock_nix_core::identity::{GuestName, VmName};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -470,15 +474,21 @@ pub(crate) fn apply_deployment(
         }
     }
     for request in requests {
-        let owner = request.owner().to_owned();
+        let owner = request.owner().parse()?;
         let (backend, port, identity) = request.resource();
         let target = format!("{backend}:{port}:{identity}");
         crate::qubes::pci::assign(request, &observed.uses)?;
-        super::report::append(
-            log,
-            "rust-vm-actions.jsonl",
-            &json!({"type":"domain-device", "action":"assign", "domain":owner, "field":"pci", "value":target, "restart":false}),
-        )?;
+        let event = VmAction {
+            kind: ActionKind::DomainDevice,
+            action: Action::Assign,
+            domain: Some(owner),
+            restart: Some(false),
+            details: BTreeMap::from([
+                ("field".into(), Value::from("pci")),
+                ("value".into(), Value::from(target)),
+            ]),
+        };
+        super::report::append(log, "rust-vm-actions.jsonl", &event)?;
     }
     Ok(())
 }

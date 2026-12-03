@@ -3,6 +3,7 @@
 //! native Rust; common VM requests retain their existing deployment gates.
 
 use super::{
+    report::{Action, ActionKind, VmAction},
     wire::{BackendMarker, BackendTag, QubesScalar, TopologyDomains},
     *,
 };
@@ -301,8 +302,8 @@ fn apply_inner(
                 runner.create_deployment(request)?;
                 event(
                     &log,
-                    "domain",
-                    "create",
+                    ActionKind::Domain,
+                    Action::Create,
                     definition,
                     "class",
                     &definition.class,
@@ -318,8 +319,8 @@ fn apply_inner(
             )?;
             event(
                 &log,
-                "domain",
-                "create",
+                ActionKind::Domain,
+                Action::Create,
                 definition,
                 "class",
                 &definition.class,
@@ -607,12 +608,23 @@ fn reconcile_setting(
                 !definitions.iter().any(|d| d.name == setting.value),
                 "declared NetVM is missing"
             );
-            super::report::append(
-                log,
-                "rust-vm-actions.jsonl",
-                &serde_json::json!({"type":"domain-pref","action":"defer","domain":definition.name,"field":"netvm","value":setting.value,
-                "reason":"external NetVM does not exist yet; create the stock Qubes domain and rerun setup-config"}),
-            )?;
+            let event = VmAction {
+                kind: ActionKind::DomainPref,
+                action: Action::Defer,
+                domain: Some(definition.name.parse()?),
+                restart: None,
+                details: BTreeMap::from([
+                    ("field".into(), Value::from("netvm")),
+                    ("value".into(), Value::from(setting.value.as_str())),
+                    (
+                        "reason".into(),
+                        Value::from(
+                            "external NetVM does not exist yet; create the stock Qubes domain and rerun setup-config",
+                        ),
+                    ),
+                ]),
+            };
+            super::report::append(log, "rust-vm-actions.jsonl", &event)?;
             return Ok(());
         }
     }
@@ -661,7 +673,7 @@ fn reconcile_setting(
             event(
                 log,
                 event_kind(kind),
-                "set",
+                Action::Set,
                 definition,
                 &setting.name,
                 &setting.value,
@@ -690,7 +702,7 @@ fn reconcile_setting(
         event(
             log,
             event_kind(selection.kind),
-            "set",
+            Action::Set,
             definition,
             &setting.name,
             &setting.value,
@@ -755,30 +767,41 @@ fn manual(runner: &Runner, program: &str, args: &[String], apply: bool) -> Resul
 }
 
 /// Match the existing public setup action families.
-fn event_kind(kind: Kind) -> &'static str {
+fn event_kind(kind: Kind) -> ActionKind {
     match kind {
-        Kind::Property => "domain-pref",
-        Kind::Feature => "domain-feature",
-        Kind::Service => "domain-service",
+        Kind::Property => ActionKind::DomainPref,
+        Kind::Feature => ActionKind::DomainFeature,
+        Kind::Service => ActionKind::DomainService,
     }
 }
 
 /// Record observed/predicted configuration changes separately from durable authority.
 fn event(
     directory: &Path,
-    kind: &str,
-    action: &str,
+    kind: ActionKind,
+    action: Action,
     definition: &Definition,
     field: &str,
     value: &str,
     restart: bool,
 ) -> Result<()> {
-    let mut action = serde_json::json!({"type":kind,"action":action,"domain":definition.name,"field":field,"value":value,"restart":restart});
+    let mut details = BTreeMap::from([
+        ("field".into(), Value::from(field)),
+        ("value".into(), Value::from(value)),
+    ]);
     if restart {
-        action["state"] = serde_json::json!("Running");
-        action["reason"] = serde_json::json!(
-            "domain is running; restart required for this change to fully take effect"
+        details.insert("state".into(), Value::from("Running"));
+        details.insert(
+            "reason".into(),
+            Value::from("domain is running; restart required for this change to fully take effect"),
         );
     }
-    super::report::append(directory, "rust-vm-actions.jsonl", &action)
+    let event = VmAction {
+        kind,
+        action,
+        domain: Some(definition.name.parse()?),
+        restart: Some(restart),
+        details,
+    };
+    super::report::append(directory, "rust-vm-actions.jsonl", &event)
 }

@@ -1,6 +1,6 @@
 //! Required work comes from configuration, not from the list of helpers that ran.
 
-use super::{Mode, Phase, Scope, SetupReport};
+use super::{Mode, Phase, Scope, SetupReport, VmAction};
 use crate::model::{CheckStatus, TransactionId};
 use crate::setup_config::wire::{BackendMarker, BackendTag, TopologyDomains};
 use airlock_deployment_core::setup::{Evidence, tasks as verified};
@@ -302,16 +302,10 @@ pub(in crate::setup_config) fn prepared(directory: &Path, report: &SetupReport) 
 /// Capture deferred common settings in the task result before diagnostic logs can be lost.
 fn configuration_pending(directory: &Path, domain: &GuestName) -> Result<bool> {
     let mut pending = false;
-    for event in super::lines(&directory.join("rust-vm-actions.jsonl"))? {
-        if event["domain"] != domain.as_str() {
-            continue;
+    for event in super::lines::<VmAction>(&directory.join("rust-vm-actions.jsonl"))? {
+        if event.domain.as_ref() == Some(domain) {
+            pending |= event.pending();
         }
-        let restart = event
-            .get("restart")
-            .map(|value| value.as_bool().context("invalid task restart evidence"))
-            .transpose()?;
-        pending |= restart.unwrap_or(false)
-            || matches!(event["action"].as_str(), Some("defer" | "restart"));
     }
     Ok(pending)
 }
