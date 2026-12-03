@@ -64,8 +64,7 @@ struct Checked {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Prepared {
-    // Release family bound to this prepared plan; older records describe the physical profile.
-    #[serde(default)]
+    // Release family bound to this prepared plan.
     profile: ReleaseProfile,
     // Local candidate assembled from exact admitted artifacts and receipts.
     candidate: ReleasePath,

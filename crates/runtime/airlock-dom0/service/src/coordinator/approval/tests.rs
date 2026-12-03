@@ -378,7 +378,7 @@ fn scenarios() -> Result<()> {
     let publication = tempfile::tempdir_in("/var/lib/airlock")?;
     state::test_interrupted_publication(publication.path())?;
     preparation_defers_maintenance()?;
-    legacy_gap()?;
+    started_without_intent()?;
     reviewed_firewall_change()?;
     verified_adapter()?;
     effect_requests()?;
@@ -1483,7 +1483,7 @@ fn recovery_publication() -> Result<()> {
 }
 
 /// Reproduce the old handoff state: direct same-boot retry works, normal checks and a new boot do not.
-fn legacy_gap() -> Result<()> {
+fn started_without_intent() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut approval = fixture.approval()?;
     approval.status = ApprovalStatus::DeploymentStarted;
@@ -1503,21 +1503,13 @@ fn legacy_gap() -> Result<()> {
             )
             .is_err()
     );
-    assert!(fixture.intent(None, "100").is_ok());
-    // The old implementation included boot ID in this digest. Change the digest
-    // to model the same orphaned approval surviving a host restart.
-    approval.baseline_state = "e".repeat(64).parse()?;
-    state::save(
-        &fixture.coordinator.review_path(&fixture.request),
-        &approval,
-    )?;
     assert!(
         fixture
             .intent(None, "100")
             .err()
-            .context("accepted stale legacy approval")?
+            .context("accepted started approval without an operation")?
             .to_string()
-            .contains("stale_review")
+            .contains("approval belongs to another durable operation")
     );
     Ok(())
 }

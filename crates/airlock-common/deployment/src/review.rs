@@ -33,7 +33,7 @@ pub struct Review<'a> {
     pub status: Status,
     /// Previously selected candidate, required for a started approval.
     pub release: Option<&'a str>,
-    /// Stable consumed operation, absent in unconsumed or legacy records.
+    /// Stable consumed operation, required once deployment starts.
     pub operation: Option<&'a str>,
     /// Maximum set of VM effects, independent of order or duplicates.
     pub allowed: Vec<&'a str>,
@@ -168,8 +168,8 @@ pub open spec fn identity_authorized(r: &Review, b: &Binding, c: &Identity) -> b
     &&& (r.guest is Some ==> same_optional(r.guest, c.guest))
     &&& (c.baseline is Some ==> r.baseline@ == c.baseline.unwrap()@)
     &&& (r.status is Started ==> same_optional(r.release, Some(b.release)))
-    &&& (r.operation is Some ==> r.status is Started
-        && same_optional(r.operation, c.previous_operation))
+    &&& (r.operation is Some) == (r.status is Started)
+    &&& (r.operation is Some ==> same_optional(r.operation, c.previous_operation))
 }
 
 /// Complete acceptance predicate: valid identity and no effect beyond approved scope.
@@ -220,8 +220,8 @@ pub fn check(r: &Review, b: &Binding, c: &Candidate) -> (result: Result<(), Deni
     if matches!(r.status, Status::Started) && !optional_eq(r.release, Some(b.release)) {
         return Err(Denial::StartedCandidate);
     }
-    if r.operation.is_some()
-        && (!matches!(r.status, Status::Started) || !optional_eq(r.operation, c.previous_operation)) {
+    if r.operation.is_some() != matches!(r.status, Status::Started)
+        || (r.operation.is_some() && !optional_eq(r.operation, c.previous_operation)) {
         return Err(Denial::Operation);
     }
     let mut i = 0;

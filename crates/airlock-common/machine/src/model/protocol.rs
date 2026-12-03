@@ -327,7 +327,7 @@ pub struct ApprovalRecord {
     /// Unix timestamp at which deployment began, when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<f64>,
-    /// Durable operation that consumed this decision; missing in legacy records.
+    /// Durable operation that consumed this decision, if deployment has started.
     #[serde(
         default,
         deserialize_with = "operation_identity",
@@ -374,7 +374,7 @@ fn review_baseline_revision<'de, D: serde::Deserializer<'de>>(
     GitRevision::deserialize(deserializer).map(Some)
 }
 
-/// Missing denotes a legacy record; explicit null cannot erase a consumed operation binding.
+/// Only omission is valid before a deployment binds the approval to its operation.
 fn operation_identity<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<super::TransactionId>, D::Error> {
