@@ -21,10 +21,13 @@ mod protocol;
 
 mod storage;
 
+mod volume;
+
 pub use identity::*;
 pub use journal::*;
 pub use protocol::*;
 pub use storage::*;
+pub use volume::*;
 
 pub use airlock_nix_core::review::DeploymentPlan as Plan;
 

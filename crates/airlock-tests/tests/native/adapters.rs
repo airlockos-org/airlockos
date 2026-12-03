@@ -612,7 +612,7 @@ fn image_plan_and_reloaded_snapshot_are_checked() -> Result<()> {
         assert_eq!(snapshot["domain"], "usr-home");
         assert_eq!(snapshot["klass"], "StandaloneVM");
         assert_eq!(snapshot["running"], false);
-        assert_eq!(snapshot["volumes"].as_array().unwrap().len(), 3);
+        assert_eq!(snapshot["volumes"].as_array().unwrap().len(), 4);
         assert_eq!(
             snapshot["pools"]["airlock-closure"]["name"],
             "airlock-closure"

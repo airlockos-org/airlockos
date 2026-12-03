@@ -139,7 +139,7 @@ pub(crate) fn main() -> Result<()> {
             "root identity did not survive reload: {}",
             vm.name
         );
-        storage(
+        storage::<serde::de::IgnoredAny>(
             &["domain", "verify-snapshot", &vm.name, "--request", "-"],
             &json!({"snapshot":observed["snapshot"],"volumes":vm.volumes,"source":vm.source}),
         )?;

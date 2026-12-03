@@ -131,10 +131,10 @@ pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 #[cfg(feature = "qubes")]
-pub(crate) fn input_json(
+pub(crate) fn input_json<T: serde::de::DeserializeOwned>(
     command: &mut Command,
     value: &impl Serialize,
-) -> Result<serde_json::Value> {
+) -> Result<T> {
     let result = captured(command, Some(serde_json::to_vec(value)?))?;
     ensure!(
         result.status.success(),

@@ -6,10 +6,7 @@ pub(super) mod attachment;
 
 mod snapshot;
 
-use self::{
-    attachment::{WireDefinition, WirePool},
-    snapshot::Snapshot,
-};
+use self::{attachment::WirePool, snapshot::Snapshot};
 use super::{
     builder,
     domain_cli::{Ensure, Target},
@@ -17,7 +14,9 @@ use super::{
     generations::{self, Admission},
     pool_cli, prepared, records, runtime_namespace,
 };
-use crate::model::{GenerationReceipt, InstallationSchema, InstalledStorageReceipt};
+use crate::model::{
+    GenerationReceipt, ImmutableVolumeDeclaration, InstallationSchema, InstalledStorageReceipt,
+};
 use airlock_nix_core::{
     build_cache::BuilderDescriptor,
     identity::{ClosureHash, GenerationId, GuestName},
@@ -48,7 +47,7 @@ pub(super) enum WorkerRequest<Observation> {
         // Exact immutable pool to authenticate before using it.
         pool: WirePool,
         // Complete proposed volumes, in boot order.
-        volumes: Vec<WireDefinition>,
+        volumes: Vec<ImmutableVolumeDeclaration>,
         // Keep upstream fields verbatim during the worker's compare-and-swap.
         expected: Observation,
     },
@@ -90,7 +89,7 @@ pub(super) struct SnapshotCheck {
     // Observed upstream state independently reloaded from the database.
     snapshot: Snapshot,
     // Expected immutable volumes for this VM.
-    volumes: Vec<WireDefinition>,
+    volumes: Vec<ImmutableVolumeDeclaration>,
     // Source identity expected in VM features.
     source: String,
 }
@@ -165,7 +164,7 @@ pub(super) fn shared_configs(
     target: &Target,
     admission: &GenerationReceipt,
     metadata_size: Option<u64>,
-) -> Result<Vec<WireDefinition>> {
+) -> Result<Vec<ImmutableVolumeDeclaration>> {
     attachment::project(target, admission, metadata_size)
 }
 
@@ -459,7 +458,11 @@ pub(super) fn switch(target: &Target, generation: u64) -> Result<InstalledStorag
     install_shared(target, &admission, &vm, &admission.identity.source)
 }
 
-fn install(target: &Target, before: &Snapshot, configs: &[WireDefinition]) -> Result<Snapshot> {
+fn install(
+    target: &Target,
+    before: &Snapshot,
+    configs: &[ImmutableVolumeDeclaration],
+) -> Result<Snapshot> {
     before.verify_pool(target)?;
     let root = target
         .pool_root
@@ -503,7 +506,7 @@ pub(super) fn objects_from_wire(
             pool: pool.into_pool()?,
             definitions: volumes
                 .into_iter()
-                .map(WireDefinition::into_definition)
+                .map(ImmutableVolumeDeclaration::into_definition)
                 .collect::<Result<_>>()?,
             expected,
         }),
@@ -548,7 +551,7 @@ impl airlock_qubes::storage::Policy for ObjectsPolicy {
 pub(super) fn authorize_install(
     domain: &GuestName,
     pool: WirePool,
-    volumes: &[WireDefinition],
+    volumes: &[ImmutableVolumeDeclaration],
     observed: &Value,
     expected: &Value,
 ) -> Result<Value> {
@@ -566,7 +569,7 @@ pub(super) fn authorize_install(
 pub(super) fn verify_installed(
     domain: &GuestName,
     pool: WirePool,
-    volumes: &[WireDefinition],
+    volumes: &[ImmutableVolumeDeclaration],
     before: &Value,
     after: &Value,
 ) -> Result<()> {
@@ -705,7 +708,9 @@ fn receipt(
     }
 }
 
-fn builder_configs(target: &Target) -> Result<Option<([WireDefinition; 2], BuilderDescriptor)>> {
+fn builder_configs(
+    target: &Target,
+) -> Result<Option<([ImmutableVolumeDeclaration; 2], BuilderDescriptor)>> {
     let _lock = PoolLock::acquire(&target.pool_root.join("admission.lock"))?;
     builder::volume_configs(
         &target.pool_root,
@@ -718,7 +723,7 @@ fn builder_configs(target: &Target) -> Result<Option<([WireDefinition; 2], Build
 fn check_builder(
     target: &Target,
     vm: &Snapshot,
-    configs: &[WireDefinition],
+    configs: &[ImmutableVolumeDeclaration],
     descriptor: &BuilderDescriptor,
 ) -> Result<bool> {
     for volume in &vm.volumes {

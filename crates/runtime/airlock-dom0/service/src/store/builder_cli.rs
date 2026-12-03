@@ -2,6 +2,7 @@
 //! Physical predecessor pins are released only after a stopped-VM handoff confirms the exact successor.
 
 use super::{builder, fs::*};
+use airlock_machine_core::model::BuilderVolumeDeclarations;
 use airlock_nix_core::build_cache::BuilderDescriptor;
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -59,12 +60,13 @@ pub(super) fn run(command: Request) -> Result<Value> {
                 &pool_name,
                 &domain,
             )?;
-            let named: std::collections::BTreeMap<_, _> = definitions
-                .into_iter()
-                .flat_map(|(configs, _)| configs)
-                .map(|config| (config.name.clone(), config))
-                .collect();
-            Ok(serde_json::to_value(named)?)
+            let Some(([metadata, data], _)) = definitions else {
+                return Ok(serde_json::json!({}));
+            };
+            Ok(serde_json::to_value(BuilderVolumeDeclarations {
+                metadata,
+                data,
+            })?)
         }
         Operation::ReleasePredecessors {
             pool_root,

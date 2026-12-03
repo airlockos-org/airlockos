@@ -1,7 +1,8 @@
 //! Native requests used by the upstream Qubes pool, volume and database adapters.
 //! Qubes owns its objects; Rust owns view policy, filesystem work and lifecycle decisions.
 
-use super::domain::attachment::{WireDefinition, WirePool};
+use super::domain::attachment::WirePool;
+use airlock_machine_core::model::ImmutableVolumeDeclaration;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,7 +45,7 @@ enum Request {
         // Exact immutable pool definition requested by the coordinator.
         pool: WirePool,
         // Complete proposed pair, reclassified before any Qubes mutation.
-        volumes: Vec<WireDefinition>,
+        volumes: Vec<ImmutableVolumeDeclaration>,
         // Fresh objects read while the adapter holds Qubes' database lock.
         snapshot: Value,
         // Exact state previously inspected by the Rust storage coordinator.
@@ -56,7 +57,7 @@ enum Request {
         // Same checked immutable pool definition.
         pool: WirePool,
         // Same complete pair checked before installation.
-        volumes: Vec<WireDefinition>,
+        volumes: Vec<ImmutableVolumeDeclaration>,
         // Original writable identities and definitions retained before mutation.
         before: Value,
         // Fresh snapshot inspected before database publication.

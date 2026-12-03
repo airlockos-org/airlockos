@@ -3,8 +3,8 @@
 //! prevent one VM's private state from becoming another VM's backing storage.
 
 use super::super::domain_cli::Target;
-use super::attachment::{ViewFormat, WireDefinition};
 use airlock_deployment_core::{attachment, inventory::PowerState};
+use airlock_machine_core::model::{ImmutableViewFormat, ImmutableVolumeDeclaration};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -250,7 +250,7 @@ impl Snapshot {
         Ok(())
     }
 
-    pub(super) fn matches(&self, desired: &[WireDefinition]) -> bool {
+    pub(super) fn matches(&self, desired: &[ImmutableVolumeDeclaration]) -> bool {
         desired.iter().all(|config| {
             let Some(volume) = self.volume(&config.name) else {
                 return false;
@@ -268,10 +268,10 @@ impl Snapshot {
                 && Some(config.closure_hash.as_str()) == volume.closure_hash.as_deref()
                 && config.size == volume.size
                 && match config.view_kind {
-                    ViewFormat::MetadataImage => {
+                    ImmutableViewFormat::MetadataImage => {
                         config.view_path.as_deref().map(PathBuf::from) == volume.path
                     }
-                    ViewFormat::ErofsBlobMap => {
+                    ImmutableViewFormat::ErofsBlobMap => {
                         config.blob_map_path.as_deref().map(PathBuf::from) == volume.blob_map_path
                     }
                 }

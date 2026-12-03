@@ -195,10 +195,12 @@ fn assemble_objects(
         }
 
         for config in &vm.volumes {
-            let name = config["name"]
-                .as_str()
-                .context("missing image volume name")?;
-            session.volume(&vm.name, name, config, false)?;
+            session.volume(
+                &vm.name,
+                &config.name,
+                &serde_json::to_value(config)?,
+                false,
+            )?;
         }
     }
 

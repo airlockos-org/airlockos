@@ -206,7 +206,26 @@ fn main() -> Result<()> {
                     "blob_map": "/blob.map"
                 })
             } else if args.iter().any(|arg| arg == "image-volumes") {
-                json!([{"name":"store","pool":"airlock-closure"}])
+                let volumes = ["store", "store-data"].map(|name| {
+                    let mut config = json!({
+                        "name":name,"pool":"airlock-closure",
+                        "vid":format!("domains/usr-home-runtime-store/generations/7/{name}"),
+                        "rw":false,"save_on_stop":true,"snap_on_start":false,
+                        "source":null,"revisions_to_keep":0,"domain_name":"usr-home-runtime-store",
+                        "generation":"7","closure_hash":"b".repeat(64),
+                        "manifest_path":"/pool/manifest.json","size":4096,
+                    });
+                    if name == "store" {
+                        config["view_kind"] = json!("metadata-image");
+                        config["view_path"] = json!("/view.img");
+                    } else {
+                        config["view_kind"] = json!("erofs-blob-map");
+                        config["blob_map_path"] = json!("/blob.map");
+                        config["blob_logical_size"] = json!(4096);
+                    }
+                    config
+                });
+                json!(volumes)
             } else if args.iter().any(|arg| arg == "verify-snapshot") {
                 ensure!(
                     std::env::var("AIRLOCK_TEST_IMAGE_DAMAGE").as_deref() != Ok("snapshot"),

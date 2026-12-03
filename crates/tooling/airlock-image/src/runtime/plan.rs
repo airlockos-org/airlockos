@@ -6,9 +6,11 @@ use super::{
     model::{Domain, custom_color, feature, kernelopts},
 };
 use crate::support::{input_json, output};
-use airlock_machine_core::model::VmReference;
-use anyhow::{Context, Result};
-use serde::Serialize;
+use airlock_machine_core::model::{
+    BuilderVolumeDeclarations, ImmutableVolumeDeclaration, VmReference,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use std::{
@@ -42,7 +44,7 @@ pub(super) struct VmPlan {
     // Sparse private-volume capacity; None delegates the default to Qubes.
     pub(super) private_size: Option<u64>,
     // Native storage configurations registered through the upstream driver.
-    pub(super) volumes: Vec<Value>,
+    pub(super) volumes: Vec<ImmutableVolumeDeclaration>,
     // Runtime provider declaration; omission inherits Qubes defaults after temporary isolation.
     pub(super) netvm: VmReference,
     // Explicit GUI override after providers exist; None retains the upstream default.
@@ -72,7 +74,10 @@ fn vm_uuid(name: &str) -> String {
     )
 }
 
-pub(super) fn storage(arguments: &[&str], request: &Value) -> Result<Value> {
+pub(super) fn storage<T: DeserializeOwned>(
+    arguments: &[&str],
+    request: &impl Serialize,
+) -> Result<T> {
     input_json(
         Command::new("airlock-dom0-service")
             .arg("storage")
@@ -122,7 +127,7 @@ pub(super) fn plan(name: &str, domain: &Domain, pool: &Path) -> Result<VmPlan> {
         });
     }
     let backend = domain.backend.nixos()?;
-    let mut admission = storage(
+    let mut admission: Value = storage(
         &["image", "inspect-prepared", "--request", "-"],
         &json!({
             "descriptor": Path::new(backend.store.source.as_str()).join("prepared.json"),
@@ -146,7 +151,7 @@ pub(super) fn plan(name: &str, domain: &Domain, pool: &Path) -> Result<VmPlan> {
             .as_str()
             .context("invalid root image")?,
     );
-    let mut volumes: Vec<Value> = serde_json::from_value(storage(
+    let [metadata, data]: [ImmutableVolumeDeclaration; 2] = storage(
         &[
             "domain",
             "image-volumes",
@@ -159,9 +164,14 @@ pub(super) fn plan(name: &str, domain: &Domain, pool: &Path) -> Result<VmPlan> {
             &size.to_string(),
         ],
         &admission,
-    )?)?;
+    )?;
+    ensure!(
+        metadata.name == "store" && data.name == "store-data",
+        "guest response names the wrong volume slots"
+    );
+    let mut volumes = vec![metadata, data];
     if matches!(name, "usr-assistant" | "sys-ctrl") {
-        let builders: Value = serde_json::from_str(&output(
+        let builders: BuilderVolumeDeclarations = serde_json::from_str(&output(
             Command::new("airlock-dom0-service")
                 .args(["storage", "builder", "volumes", "--pool-root"])
                 .arg(pool)
@@ -174,8 +184,10 @@ pub(super) fn plan(name: &str, domain: &Domain, pool: &Path) -> Result<VmPlan> {
                     name,
                 ]),
         )?)?;
-        volumes.push(builders["builder-store"].clone());
-        volumes.push(builders["builder-data"].clone());
+        volumes.extend(builders.into_pair()?);
+    }
+    for volume in &volumes {
+        volume.clone().into_definition()?;
     }
 
     let mut features = BTreeMap::new();

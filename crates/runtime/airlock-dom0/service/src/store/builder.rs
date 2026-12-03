@@ -1,11 +1,9 @@
 //! Frozen builder bases share package payloads while retaining their own Nix metadata.
 //! A successor must include its predecessor's registrations until stopped-VM handoff completes.
 
-use super::{
-    domain::attachment::WireDefinition, fs::*, records, records::manifest::GenerationManifest,
-    views,
-};
+use super::{fs::*, records, records::manifest::GenerationManifest, views};
 use airlock_deployment_core::attachment::{Definition, Slot};
+use airlock_machine_core::model::ImmutableVolumeDeclaration;
 use airlock_nix_core::{
     artifact::protocol::Object,
     build_cache::{
@@ -396,7 +394,7 @@ pub(super) fn volume_configs(
     logical: &Path,
     pool: &str,
     role: &str,
-) -> Result<Option<([WireDefinition; 2], BuilderDescriptor)>> {
+) -> Result<Option<([ImmutableVolumeDeclaration; 2], BuilderDescriptor)>> {
     ensure!(
         ["sys-ctrl", "usr-assistant"].contains(&role),
         "invalid builder role"
@@ -447,7 +445,7 @@ pub(super) fn configs_for_generation(
     pool: &str,
     domain: &str,
     manifest: &GenerationManifest,
-) -> Result<[WireDefinition; 2]> {
+) -> Result<[ImmutableVolumeDeclaration; 2]> {
     let descriptor = manifest
         .details
         .builder
@@ -488,7 +486,7 @@ pub(super) fn configs_for_generation(
 
     let record_path = records::manifest_path(logical, domain, generation)?;
     let encode = |slot, path: &Path, size| {
-        WireDefinition::encode(&Definition {
+        ImmutableVolumeDeclaration::encode(&Definition {
             slot,
             pool: pool.into(),
             domain: domain.into(),
