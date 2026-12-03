@@ -644,6 +644,15 @@ fn namespace_candidate_binding_checks_pool_identity_and_baseline() -> Result<()>
         true,
     )?;
     let candidate = machine.physical(result["candidate"].as_str().unwrap());
+    let original = airlock_nix_core::configuration::record_digest(&json!({
+        "schema": "airlock.candidate.v2",
+        "release": read(candidate.join("release.json"))?,
+        "topology": read(candidate.join("topology.json"))?,
+    }))?;
+    assert_eq!(
+        candidate.file_name().and_then(|name| name.to_str()),
+        Some(original.as_str())
+    );
     assert_eq!(read(candidate.join("staged.json"))?, json!({"usr-home": 2}));
     assert_eq!(
         read(candidate.join("release.json"))?["guestProvenance"]["usr-home"]["revision"],

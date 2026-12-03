@@ -185,8 +185,19 @@ impl Coordinator {
             pid = std::process::id(),
             time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         );
-        let binding: LockHash =
-            state::digest(&json!({"request":request, "approval":approval}))?.parse()?;
+        #[derive(serde::Serialize)]
+        struct PublicationBinding<'a> {
+            // Exact request held in the publication journal.
+            request: &'a Request,
+            // Complete protected approval checked before receiving.
+            approval: &'a ApprovalRecord,
+        }
+
+        let binding: LockHash = state::digest_record(&PublicationBinding {
+            request,
+            approval: &approval,
+        })?
+        .parse()?;
         let mut gate = Publication::new(attempt.clone(), binding.to_string());
         let active = Attempt {
             attempt: attempt.clone(),

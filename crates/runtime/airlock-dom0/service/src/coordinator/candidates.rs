@@ -84,9 +84,21 @@ impl Coordinator {
     ) -> Result<PathBuf> {
         // Previous candidates included transport receipts with per-attempt observations.
         // Their immutable records and outstanding approvals keep their original names.
-        let id = state::digest(
-            &json!({"schema":"airlock.candidate.v2","release":manifest,"topology":topology}),
-        )?;
+        #[derive(serde::Serialize)]
+        struct CandidateIdentity<'a> {
+            // Version of the content identity.
+            schema: &'static str,
+            // Admitted candidate release manifest.
+            release: &'a Manifest,
+            // Full topology document bound to the candidate.
+            topology: &'a Value,
+        }
+
+        let id = state::digest_record(&CandidateIdentity {
+            schema: "airlock.candidate.v2",
+            release: manifest,
+            topology,
+        })?;
         let parent = self.state.join("candidates");
         state::directory(&parent)?;
         let path = parent.join(&id);
@@ -349,9 +361,28 @@ impl Coordinator {
 
     pub(super) fn preparation_state(&self) -> Result<BaselineFingerprint> {
         let live = self.runner.text("nix-store", &["--gc", "--print-live"])?;
-        Ok(state::digest(
-            &json!({"selection":self.selection()?,"latest":state::optional::<Value>(&self.state.join("latest.json"))?,"running":self.running()?,"host_live_paths":live.lines().collect::<BTreeSet<_>>(),"booted_host":state::host()?}),
-        )?.parse()?)
+        #[derive(serde::Serialize)]
+        struct PreparationState<'a> {
+            // Currently selected release and transaction.
+            selection: Option<Selection>,
+            // Complete transaction wire document, including unknown fields.
+            latest: Option<Value>,
+            // Guests observed running at preparation time.
+            running: BTreeSet<GuestName>,
+            // Sorted live host-store paths.
+            host_live_paths: BTreeSet<&'a str>,
+            // Running host system.
+            booted_host: StorePath,
+        }
+
+        Ok(state::digest_record(&PreparationState {
+            selection: self.selection()?,
+            latest: state::optional(&self.state.join("latest.json"))?,
+            running: self.running()?,
+            host_live_paths: live.lines().collect(),
+            booted_host: state::host()?,
+        })?
+        .parse()?)
     }
 
     /// Revalidate admitted storage and return a mutable-state token for a later apply.

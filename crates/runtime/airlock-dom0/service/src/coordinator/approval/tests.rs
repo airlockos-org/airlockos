@@ -377,6 +377,42 @@ fn crash_worker(path: &Path) -> Result<()> {
 fn scenarios() -> Result<()> {
     let publication = tempfile::tempdir_in("/var/lib/airlock")?;
     state::test_interrupted_publication(publication.path())?;
+    let fixture = Fixture::new()?;
+    let approval = fixture.approval()?;
+    let original = state::digest(&json!({
+        "request_id": approval.request_id,
+        "binding": approval.binding,
+        "review_fingerprint": approval.review_fingerprint,
+        "baseline_state": approval.baseline_state,
+        "scope": approval.scope,
+    }))?;
+    assert_eq!(decision(&approval)?.as_str(), original);
+    let baseline = &fixture.baseline;
+    let original = state::digest(&json!({
+        "selection": fixture.coordinator.selection()?,
+        "boot_id": state::boot_id()?,
+        "host": state::host()?,
+        "revision": baseline.manifest.revision,
+        "lock_hash": baseline.manifest.lock_hash,
+    }))?;
+    assert_eq!(
+        fixture
+            .coordinator
+            .review_baseline_fingerprint(baseline)?
+            .as_str(),
+        original,
+    );
+    let (record, _) = fixture.intent(None, "104")?;
+    let original = state::digest(&json!({
+        "release": record.release.as_path(),
+        "baseline": record.previous.as_path(),
+        "fingerprint": record.metadata.origin.release_fingerprint,
+        "previous_fingerprint": record.metadata.origin.previous_fingerprint,
+        "revision": record.revision,
+        "plan": record.plan,
+    }))?;
+    assert_eq!(record_plan_binding(&record)?, original);
+
     preparation_defers_maintenance()?;
     started_without_intent()?;
     reviewed_firewall_change()?;

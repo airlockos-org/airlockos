@@ -522,13 +522,27 @@ pub(super) fn effect_context(
 
 /// Hash decision inputs only: deployment status and timestamps are derived output.
 fn decision(approval: &ApprovalRecord) -> Result<ApprovalFingerprint> {
-    state::digest(&json!({
-        "request_id": approval.request_id,
-        "binding": approval.binding,
-        "review_fingerprint": approval.review_fingerprint,
-        "baseline_state": approval.baseline_state,
-        "scope": approval.scope,
-    }))?
+    #[derive(serde::Serialize)]
+    struct DecisionBinding<'a> {
+        // Identity of the reviewed submission.
+        request_id: &'a airlock_nix_core::identity::ReviewId,
+        // Exact reviewed source and target.
+        binding: &'a ReviewBinding,
+        // Digest of what the user saw, null until decided.
+        review_fingerprint: &'a Option<airlock_nix_core::identity::ReviewFingerprint>,
+        // Baseline bound to the review.
+        baseline_state: &'a airlock_nix_core::identity::BaselineFingerprint,
+        // Maximum effects authorized by the human decision.
+        scope: &'a airlock_nix_core::review::Scope,
+    }
+
+    state::digest_record(&DecisionBinding {
+        request_id: &approval.request_id,
+        binding: &approval.binding,
+        review_fingerprint: &approval.review_fingerprint,
+        baseline_state: &approval.baseline_state,
+        scope: &approval.scope,
+    })?
     .parse()
 }
 
@@ -541,11 +555,30 @@ fn plan_binding(
     revision: &airlock_nix_core::identity::GitRevision,
     plan: &Plan,
 ) -> Result<String> {
-    state::digest(&json!({
-        "release": release, "baseline": baseline,
-        "fingerprint": fingerprint, "previous_fingerprint": previous_fingerprint,
-        "revision": revision, "plan": plan,
-    }))
+    #[derive(serde::Serialize)]
+    struct PlanInputs<'a> {
+        // Candidate release path.
+        release: &'a Path,
+        // Retained baseline release path.
+        baseline: &'a Path,
+        // Candidate manifest and topology identity.
+        fingerprint: &'a ReleaseFingerprint,
+        // Baseline manifest and topology identity.
+        previous_fingerprint: &'a ReleaseFingerprint,
+        // Exact reviewed source revision.
+        revision: &'a airlock_nix_core::identity::GitRevision,
+        // Complete planned effects, including retained observations.
+        plan: &'a Plan,
+    }
+
+    state::digest_record(&PlanInputs {
+        release,
+        baseline,
+        fingerprint,
+        previous_fingerprint,
+        revision,
+        plan,
+    })
 }
 
 /// Project only immutable execution inputs; phase and outcome observations may change.
@@ -872,14 +905,7 @@ impl Coordinator {
         let approval: ApprovalRecord = state::read(&rp)?;
 
         let fingerprint: Option<BaselineFingerprint> = if previous.is_none() {
-            let fingerprint = state::digest(&json!({
-                "selection": self.selection()?,
-                "boot_id": state::boot_id()?,
-                "host": state::host()?,
-                "revision": baseline.manifest.revision,
-                "lock_hash": baseline.manifest.lock_hash,
-            }))?;
-            Some(fingerprint.parse()?)
+            Some(self.review_baseline_fingerprint(baseline)?)
         } else {
             None
         };

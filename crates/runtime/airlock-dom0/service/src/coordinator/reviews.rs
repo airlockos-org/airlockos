@@ -87,8 +87,37 @@ impl Coordinator {
                 && baseline.manifest.profile == state::profile()?,
             "deployed baseline differs from the running host or profile"
         );
-        let fingerprint = state::digest(&json!({"selection":self.selection()?,"boot_id":state::boot_id()?,"host":state::host()?,"revision":baseline.manifest.revision,"lock_hash":baseline.manifest.lock_hash}))?.parse()?;
+        let fingerprint = self.review_baseline_fingerprint(&baseline)?;
         Ok((baseline, fingerprint))
+    }
+
+    /// Bind review and activation to the same deployed baseline observation.
+    pub(super) fn review_baseline_fingerprint(
+        &self,
+        baseline: &Release,
+    ) -> Result<BaselineFingerprint> {
+        #[derive(serde::Serialize)]
+        struct ReviewBaseline<'a> {
+            // Selected deployment when review starts.
+            selection: Option<Selection>,
+            // Boot instance that owns the approval.
+            boot_id: BootId,
+            // System running on the host.
+            host: StorePath,
+            // Baseline source revision.
+            revision: &'a GitRevision,
+            // Baseline dependency lock.
+            lock_hash: &'a LockHash,
+        }
+
+        Ok(state::digest_record(&ReviewBaseline {
+            selection: self.selection()?,
+            boot_id: state::boot_id()?,
+            host: state::host()?,
+            revision: &baseline.manifest.revision,
+            lock_hash: &baseline.manifest.lock_hash,
+        })?
+        .parse()?)
     }
 
     pub(super) fn approved_review(

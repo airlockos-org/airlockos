@@ -432,6 +432,11 @@ pub fn digest(value: &Value) -> Result<String> {
     Ok(airlock_nix_core::configuration::record_digest(value)?.to_string())
 }
 
+/// Canonical digest of a typed record using the same encoding as a raw wire document.
+pub(super) fn digest_record(record: &impl serde::Serialize) -> Result<String> {
+    digest(&serde_json::to_value(record)?)
+}
+
 /// Hash the host system, setup program and topology to identify a retention-equivalent release.
 pub fn release_key(r: &Release) -> Result<String> {
     digest(&json!({"host":r.manifest.host,"setup":r.manifest.setup,"topology":r.raw_topology}))
