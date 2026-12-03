@@ -1023,7 +1023,7 @@ fn shutdown_requests() -> Result<()> {
     let mut topology = lifecycle_topology(&fixture)?;
     let helpers = Path::new("/var/lib/airlock/helpers");
     let peer = std::env::var_os("AIRLOCK_TEST_PEER_BIN").context("missing Rust command peer")?;
-    for program in ["qvm-shutdown", "qvm-ls", "qvm-prefs"] {
+    for program in ["qvm-shutdown", "qvm-ls", "qvm-prefs", "qrexec-client"] {
         match fs::symlink_metadata(helpers.join(program)) {
             Ok(_) => fs::remove_file(helpers.join(program))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1257,7 +1257,52 @@ fn shutdown_requests() -> Result<()> {
     assert!(recovered.shutdown(&retry, &target, &observed)?.forced());
     recovered.finish(true);
     assert!(recovered.shutdown(&retry, &target, &observed).is_err());
-    for program in ["qvm-shutdown", "qvm-ls", "qvm-prefs"] {
+    let client: GuestName = "usr-home".parse()?;
+    let boot: BootId = "11111111-1111-1111-1111-111111111111".parse()?;
+    let snapshots = BTreeMap::from([(
+        client,
+        GuiSnapshot {
+            provider: target,
+            boot_id: boot.clone(),
+        },
+    )]);
+    let probes = json!({"commands": {
+        "qvm-ls": [{"args": ["--raw-data", "--fields", "NAME,XID", "sys-gui"],
+            "stdout": "sys-gui|007\n"}],
+        "qrexec-client": [
+            {"args": ["-d", "usr-home", "user:cat /proc/sys/kernel/random/boot_id"],
+             "stdout": boot.as_str()},
+            {"args": ["-d", "usr-home", "user:cat /run/qubes/gui-reconnect-status"],
+             "stdout": "connected 007"},
+        ],
+    }});
+    state::save(&helpers.join("replies.json"), &probes)?;
+    let mut details = crate::model::JournalDetails {
+        gui_reconnected: Some(fixture.coordinator.gui_verify(&snapshots)?),
+        ..Default::default()
+    };
+    let journal = serde_json::to_value(&details)?;
+    assert_eq!(
+        journal["gui_reconnected"],
+        json!({"usr-home": {
+            "provider": "sys-gui", "boot_id": boot, "gui_xid": "007", "status": "connected 007"
+        }}),
+    );
+    details = serde_json::from_value(journal.clone())?;
+    assert_eq!(serde_json::to_value(details)?, journal);
+
+    let mut changed = probes;
+    changed["commands"]["qrexec-client"][0]["stdout"] =
+        json!("22222222-2222-2222-2222-222222222222");
+    state::save(&helpers.join("replies.json"), &changed)?;
+    let error = fixture.coordinator.gui_verify(&snapshots).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("guest restarted during GUI update")
+    );
+
+    for program in ["qvm-shutdown", "qvm-ls", "qvm-prefs", "qrexec-client"] {
         fs::remove_file(helpers.join(program))?;
     }
     Ok(())

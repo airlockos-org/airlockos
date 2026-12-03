@@ -729,6 +729,29 @@ fn compaction_preserves_running_segments_until_pin_release() -> Result<()> {
         .iter()
         .map(|entry| entry["id"].as_str().unwrap())
         .collect();
+    let pinned = common::json(compact(&store).args(["--dry-run", "true"]), None)?;
+    let references = pinned["segments"]
+        .as_array()
+        .context("compaction segment reports")?
+        .iter()
+        .flat_map(|segment| segment["references"].as_array().into_iter().flatten())
+        .collect::<Vec<_>>();
+    assert!(references.iter().any(|pin| {
+        pin["source"]
+            .as_str()
+            .is_some_and(|source| source.starts_with("running:"))
+            && pin["segment_id"].is_string()
+            && pin["offset"].is_u64()
+            && pin["length"].as_u64().is_some_and(|bytes| bytes > 0)
+            && pin.get("entry").is_none()
+            && pin.get("logical_offset").is_none()
+    }));
+    assert!(
+        references
+            .iter()
+            .any(|pin| { pin["source"] == "canonical-current" && pin["entry"].is_string() })
+    );
+
     let result = common::json(&mut compact(&store), None)?;
     assert_eq!(fs::read(&running)?, original_running);
     assert!(!result["objects_moved"].as_array().unwrap().is_empty());

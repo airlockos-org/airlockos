@@ -548,14 +548,31 @@ fn namespace_pool_admission_checks_caller_binding_and_final_reply() -> Result<()
         None,
         true,
     )?;
-    let path = machine.physical(&machine.candidate).join("release.json");
-    let mut value = read(&path)?;
-    value["revision"] = json!("1".repeat(40));
-    save(path, &value)?;
     let admission = format!(
         "{identity}.usr-home",
         identity = prepared["admission"].as_str().unwrap()
     );
+    let selection = machine.path("machine/selection.json");
+    assert!(!selection.exists());
+    save(
+        &selection,
+        &json!({"release":machine.candidate, "previous":machine.baseline,
+            "transaction":"100", "profile":"usb-lab"}),
+    )?;
+    error(
+        &machine.run(
+            &["admission-receive", &admission, "--caller", "sys-ctrl"],
+            None,
+            false,
+        )?,
+        "candidate admission is stale",
+    );
+    fs::remove_file(selection)?;
+
+    let path = machine.physical(&machine.candidate).join("release.json");
+    let mut value = read(&path)?;
+    value["revision"] = json!("1".repeat(40));
+    save(path, &value)?;
     let result = machine.run(
         &["admission-receive", &admission, "--caller", "sys-ctrl"],
         None,
