@@ -66,6 +66,18 @@ impl TopologySources {
         })
     }
 
+    /// Traverse typed descriptor locations in the existing template and domain order.
+    pub fn source_locations(
+        &self,
+    ) -> impl Iterator<Item = (super::SourceLocation<'_>, &SourceDescriptor)> {
+        use super::SourceLocation;
+        self.template_sources()
+            .map(|(name, source)| (SourceLocation::Template(name), source))
+            .chain(self.linux_sources().map(|(domain, component, source)| {
+                (SourceLocation::Linux { domain, component }, source)
+            }))
+    }
+
     /// Names of all declared Linux domains, including domains without source changes.
     pub fn linux_domains(&self) -> impl Iterator<Item = &str> {
         self.linux_declarations().map(|(name, _)| name)

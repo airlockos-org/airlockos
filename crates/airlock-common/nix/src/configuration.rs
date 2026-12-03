@@ -780,6 +780,45 @@ fn documents(topology: &[u8], system: &[u8]) -> Result<Documents> {
     })
 }
 
+/// Location supplied by the typed source inventories in topology and system documents.
+pub enum SourceLocation<'a> {
+    /// Template key in the topology.
+    Template(&'a str),
+    /// Linux domain and its declared source-bearing backend component.
+    Linux {
+        /// Evaluated domain identity.
+        domain: &'a str,
+        /// Component named by the Linux source inventory.
+        component: &'static str,
+    },
+    /// Host descriptor path supplied by the dom0 source inventory.
+    Host(&'static str),
+}
+
+impl SourceLocation<'_> {
+    fn path(&self) -> Vec<&str> {
+        match self {
+            Self::Template(name) => vec!["templates", name],
+            Self::Linux { domain, component } => vec!["domains", domain, "backend", component],
+            Self::Host(location) => location.split('.').collect(),
+        }
+    }
+
+    /// Locate the original descriptor without creating missing fields.
+    fn descriptor<'a>(&self, document: &'a Value) -> Option<&'a Value> {
+        self.path()
+            .into_iter()
+            .try_fold(document, |value, key| value.get(key))
+    }
+
+    /// Locate only the source descriptor selected by the declaration inventory.
+    pub fn descriptor_mut<'a>(&self, document: &'a mut Value) -> Option<&'a mut Value> {
+        self.path()
+            .into_iter()
+            .try_fold(document, |value, key| value.get_mut(key))
+    }
+}
+
 /// Permit only declared source materialization, preserving every policy, VM, host and action field.
 /// The executable Verus gate binds the sealed output bytes to the validated input.
 fn resolution_shape(original: &Documents, resolved: Documents) -> Result<()> {
@@ -824,36 +863,28 @@ fn resolution_shape(original: &Documents, resolved: Documents) -> Result<()> {
         system: mut normalized_system,
         ..
     } = resolved;
-    for (name, source) in original.topology_shape.declarations.template_sources() {
-        if source.source_ref.is_some() {
-            descriptor(
-                source,
-                &original.topology["templates"][name],
-                normalized_topology
-                    .get_mut("templates")
-                    .and_then(|value| value.get_mut(name)),
-            )?;
+    let sources = &original.topology_shape.declarations;
+    for (location, source) in sources.source_locations() {
+        if matches!(location, SourceLocation::Template(_)) && source.source_ref.is_none() {
+            continue;
         }
-    }
-    for (name, component, source) in original.topology_shape.declarations.linux_sources() {
         descriptor(
             source,
-            &original.topology["domains"][name]["backend"][component],
-            normalized_topology
-                .get_mut("domains")
-                .and_then(|value| value.get_mut(name))
-                .and_then(|value| value.get_mut("backend"))
-                .and_then(|value| value.get_mut(component)),
+            location
+                .descriptor(&original.topology)
+                .unwrap_or(&Value::Null),
+            location.descriptor_mut(&mut normalized_topology),
         )?;
     }
-    for (location, source) in original.system_shape.dom0.sources() {
-        let mut before = &original.system;
-        let mut after = Some(&mut normalized_system);
-        for key in location.split('.') {
-            before = &before[key];
-            after = after.and_then(|value| value.get_mut(key));
-        }
-        descriptor(source, before, after)?;
+    for (component, source) in original.system_shape.dom0.sources() {
+        let location = SourceLocation::Host(component);
+        descriptor(
+            source,
+            location
+                .descriptor(&original.system)
+                .unwrap_or(&Value::Null),
+            location.descriptor_mut(&mut normalized_system),
+        )?;
     }
     if normalized_topology != original.topology || normalized_system != original.system {
         return Err(invalid(

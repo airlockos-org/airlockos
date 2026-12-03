@@ -6,7 +6,7 @@ use airlock_machine_core::model::StoreMode;
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
-        ResolvedConfiguration, SourceBuildSchema, ValidatedConfiguration,
+        ResolvedConfiguration, SourceBuildSchema, SourceLocation, ValidatedConfiguration,
         system::{Dom0, Profile, SourceDescriptor, activation_path, direct_path},
         topology::TopologySources,
     },
@@ -440,38 +440,24 @@ fn resolve(
         worktree,
         retained: state.join("sources").join(commit.as_str()),
     };
-    for (name, declared) in sources.template_sources() {
-        let template = topology
-            .get_mut("templates")
-            .and_then(|value| value.get_mut(name))
-            .context("missing declared template")?;
-        resolver.resolve(
-            template,
-            declared,
-            "template",
-            name,
-            SourceBuildSchema::Template,
-        )?;
-    }
-    for (name, component, declared) in sources.linux_sources() {
-        let descriptor = topology
-            .get_mut("domains")
-            .and_then(|value| value.get_mut(name))
-            .and_then(|value| value.get_mut("backend"))
-            .and_then(|value| value.get_mut(component))
-            .context("missing declared Linux source")?;
-        resolver.resolve(
-            descriptor,
-            declared,
-            component,
-            name,
-            SourceBuildSchema::LinuxDomain,
-        )?;
+    for (location, declared) in sources.source_locations() {
+        let (component, owner, schema) = match location {
+            SourceLocation::Template(name) => ("template", name, SourceBuildSchema::Template),
+            SourceLocation::Linux { domain, component } => {
+                (component, domain, SourceBuildSchema::LinuxDomain)
+            }
+            SourceLocation::Host(_) => {
+                unreachable!("topology sources describe guests and templates")
+            }
+        };
+        let descriptor = location
+            .descriptor_mut(&mut topology)
+            .context("missing declared topology source")?;
+        resolver.resolve(descriptor, declared, component, owner, schema)?;
     }
     for (component, declared) in host.into_iter().flat_map(Dom0::sources) {
-        let descriptor = component
-            .split('.')
-            .try_fold(&mut system, |value, key| value.get_mut(key))
+        let descriptor = SourceLocation::Host(component)
+            .descriptor_mut(&mut system)
             .context("missing declared host source")?;
         resolver.resolve(
             descriptor,

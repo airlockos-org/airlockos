@@ -1,6 +1,7 @@
 //! Ordinary pool files exercise checked publication without Qubes, mounts or live storage.
 
 use super::*;
+use serde_json::json;
 
 /// One original fragment, identical replacement bytes and an active compaction journal.
 struct Fixture {
