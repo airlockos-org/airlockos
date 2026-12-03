@@ -103,21 +103,6 @@ fn receipt(record: &TrashRecord, kind: verified::Kind) -> Result<verified::Recei
     })
 }
 
-fn retention_days(r: &Release) -> Result<u32> {
-    let days = r
-        .manifest
-        .extra
-        .get("trashRetentionDays")
-        .map(Value::as_u64)
-        .unwrap_or(Some(30))
-        .context("invalid trash retention")?;
-    ensure!(
-        (1..=3650).contains(&days),
-        "trash retention must be 1–3650 days"
-    );
-    Ok(days as u32)
-}
-
 impl Coordinator {
     pub(super) fn trash_path(&self, identity: &str) -> Result<PathBuf> {
         let (transaction, name) = identity
@@ -223,7 +208,7 @@ impl Coordinator {
             info.system == domain.backend.system.source,
             "retirement pool generation differs from release"
         );
-        let retention_days = retention_days(release)?;
+        let retention_days = release.manifest.retirement_retention_days()?;
         let record = TrashRecord {
             _schema: TrashSchema::V1,
             id: format!("{}-{name}", id.as_str()),
@@ -236,6 +221,8 @@ impl Coordinator {
             pool_generation: generation,
             purge_after: state::now() + f64::from(retention_days) * 86400.0,
             retention_days,
+            retired_at: None,
+            purged_before_expiry: None,
             storage: TrashStorage {
                 disposition: "registered-stopped".into(),
                 private: domain.backend.state()["persistent"].clone(),
@@ -305,11 +292,10 @@ impl Coordinator {
         record.status = TrashStatus::Retiring;
         state::save(&path, &record)?;
         self.runner.retirement_deployment(&request)?;
-        if record.extra.get("retired_at").is_none_or(Value::is_null) {
-            record
-                .extra
-                .insert("retired_at".into(), json!(state::now()));
-            record.purge_after = state::now() + f64::from(record.retention_days) * 86400.0;
+        if record.retired_at.is_none() {
+            let retired = state::now();
+            record.retired_at = Some(retired);
+            record.purge_after = retired + f64::from(record.retention_days) * 86400.0;
         }
         record.status = TrashStatus::Trashed;
         state::save(&path, &record)?;
@@ -432,10 +418,10 @@ impl Coordinator {
             "invalid trash expiry"
         );
         let early = state::now() < record.purge_after;
+        let resuming_early_purge =
+            record.status == TrashStatus::Purging && record.purged_before_expiry == Some(true);
         ensure!(
-            !early
-                || before_expiry
-                || record.extra.get("purged_before_expiry") == Some(&json!(true)),
+            !early || before_expiry || resuming_early_purge,
             "trash retention window has not expired"
         );
         let confirmed = airlock_deployment_core::purge::ConfirmedPurge::new(
@@ -532,9 +518,7 @@ impl Coordinator {
                 .context("purge requires original resources and an explicitly halted VM")?;
             record.status = TrashStatus::Purging;
             if early {
-                record
-                    .extra
-                    .insert("purged_before_expiry".into(), json!(true));
+                record.purged_before_expiry = Some(true);
             }
             state::save(&path, &record)?;
             self.runner.purge_remove(intent.published())?

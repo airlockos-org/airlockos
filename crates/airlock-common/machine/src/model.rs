@@ -521,6 +521,13 @@ pub struct Manifest {
     /// Guests intentionally removed by this release.
     #[serde(default)]
     pub retire_domains: Vec<GuestName>,
+    /// Optional override of the default time retired VM data remains recoverable.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub trash_retention_days: Option<u32>,
     /// Destination-to-source mapping for recoverable private-volume migration.
     #[serde(default)]
     pub private_volume_copies: BTreeMap<GuestName, GuestName>,
@@ -589,6 +596,16 @@ impl InstalledMachineSource {
 }
 
 impl Manifest {
+    /// Read the release's checked retention period, defaulting to 30 days for old releases.
+    pub fn retirement_retention_days(&self) -> Result<u32> {
+        let days = self.trash_retention_days.unwrap_or(30);
+        ensure!(
+            (1..=3650).contains(&days),
+            "trash retention must be 1–3650 days"
+        );
+        Ok(days)
+    }
+
     /// Reject unsupported release versions and inconsistent staging, retirement or copy targets.
     pub fn validate(&self, topology: &Topology) -> Result<()> {
         ensure!(self.schema == MANIFEST_SCHEMA, "unsupported release schema");
@@ -600,14 +617,7 @@ impl Manifest {
                 == self.retire_domains.len(),
             "duplicate retired VM"
         );
-        if let Some(value) = self.extra.get("trashRetentionDays") {
-            ensure!(
-                value
-                    .as_u64()
-                    .is_some_and(|days| (1..=3650).contains(&days)),
-                "trash retention must be 1–3650 days"
-            );
-        }
+        self.retirement_retention_days()?;
 
         for name in self.staged_generations.keys() {
             ensure!(

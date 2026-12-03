@@ -708,6 +708,16 @@ pub struct TrashRecord {
     pub purge_after: f64,
     /// Number of days to retain recoverable data after retirement.
     pub retention_days: u32,
+    /// Time of the first completed retirement, which starts the retention period.
+    #[serde(
+        default,
+        deserialize_with = "super::positive_time",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub retired_at: Option<f64>,
+    /// Explicit early-purge authorization recorded with a started purge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purged_before_expiry: Option<bool>,
     /// Persistent volume identities and the retained pool manifest.
     pub storage: TrashStorage,
     /// Additional audit timestamps and restore or purge details.
