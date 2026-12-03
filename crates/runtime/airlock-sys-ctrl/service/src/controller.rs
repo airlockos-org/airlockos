@@ -4,8 +4,8 @@ use super::{
     records, report, require,
 };
 use airlock_machine_core::model::{
-    ApprovalRecord, ApprovalStatus, PreparationReply, ReviewControl, ReviewFamily, ReviewStatus,
-    ReviewTarget,
+    ApprovalRecord, ApprovalStatus, MachineFailureStatus, PreparationReply, ReviewControl,
+    ReviewFamily, ReviewStatus, ReviewTarget,
 };
 use airlock_nix_core::{
     identity::*,
@@ -17,7 +17,7 @@ use airlock_nix_core::{
     state::{OperationKind, OperationLock, StateStore},
 };
 use clap::{Parser, Subcommand};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     fs::File,
@@ -382,7 +382,13 @@ fn wait(id: &JobId) -> Result<u8> {
     }
 }
 
-fn control(request: &ReviewControl) -> Result<Value> {
+fn control<T: DeserializeOwned>(request: &ReviewControl) -> Result<T> {
+    #[derive(Deserialize)]
+    struct RemoteFailure {
+        /// Authenticated dom0 error reply within the process diagnostics.
+        response: Option<MachineFailureStatus>,
+    }
+
     let started = std::time::Instant::now();
     let mut waiting = None;
     loop {
@@ -392,10 +398,11 @@ fn control(request: &ReviewControl) -> Result<Value> {
             Some(Duration::from_secs(10)),
         ) {
             Err(Error::Remote { details, .. })
-                if details["response"]["status"] == "busy"
-                    && details["response"]["lock"]["verified"] == true
-                    && details["response"]["lock"]["operation"] == "maintenance"
-                    && started.elapsed() < Duration::from_secs(900) =>
+                if RemoteFailure::deserialize(details.as_ref()).is_ok_and(|failure| {
+                    failure
+                        .response
+                        .is_some_and(|status| status.maintenance_is_busy())
+                }) && started.elapsed() < Duration::from_secs(900) =>
             {
                 waiting.get_or_insert_with(|| {
                     airlock_nix_core::runtime::progress::Span::start("waiting_for_maintenance")
@@ -406,12 +413,7 @@ fn control(request: &ReviewControl) -> Result<Value> {
                 if let Some(waiting) = waiting {
                     waiting.complete();
                 }
-                let value = result?;
-                require(
-                    value.get("status").and_then(Value::as_str).is_some(),
-                    "ReviewControl response has no status",
-                )?;
-                return Ok(value);
+                return Ok(serde_json::from_value(result?)?);
             }
         }
     }
@@ -493,7 +495,7 @@ impl Preparation {
 
 /// Reuse the protected reply type for each successful review operation.
 fn approval_record(request: &ReviewControl) -> Result<ApprovalRecord> {
-    Ok(serde_json::from_value(control(request)?)?)
+    control(request)
 }
 
 /// Require the protected approval to match the source and request being checked.
@@ -854,8 +856,7 @@ fn status(id: &JobId, refresh: bool) -> Result<Value> {
         let observed = control(&ReviewControl::Status {
             request_id: auth.clone(),
         })
-        .and_then(|reply| Ok(serde_json::from_value::<ReviewStatus>(reply)?))
-        .and_then(|latest| {
+        .and_then(|latest: ReviewStatus| {
             require(
                 latest.approval.request_id == *auth,
                 "review status belongs to a different job",

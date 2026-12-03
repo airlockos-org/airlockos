@@ -552,7 +552,12 @@ pub fn main() -> ExitCode {
         Ok(v) => (v, ExitCode::SUCCESS),
         Err(error) => {
             let busy = error.downcast_ref::<lock::Busy>();
-            let mut v = json!({"schema":if stream { "airlock.pool-artifact-error.v1" } else if review { "airlock.review-control-error.v1" } else { "airlock.machine-error.v1" },"status":if busy.is_some(){"busy"}else{"failed"},"error":format!("{error:#}")});
+            let status = if busy.is_some() {
+                model::MachineFailureKind::Busy
+            } else {
+                model::MachineFailureKind::Failed
+            };
+            let mut v = json!({"schema":if stream { "airlock.pool-artifact-error.v1" } else if review { "airlock.review-control-error.v1" } else { "airlock.machine-error.v1" },"status":status,"error":format!("{error:#}")});
             if let Some(b) = busy {
                 match serde_json::to_value(&b.0) {
                     Ok(owner) => v["lock"] = owner,

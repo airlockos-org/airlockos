@@ -16,7 +16,7 @@ use airlock_nix_core::{
     review::{Decision, DeploymentPlan, Scope},
 };
 use anyhow::{Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::value::StrDeserializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -770,4 +770,58 @@ pub enum MachineOperation {
     Maintenance,
     /// Change the explicit retention selection for a release.
     Retain,
+}
+
+/// Status carried by a failed machine or review-control request.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineFailureKind {
+    /// The request failed for a reason described in the response.
+    Failed,
+    /// The request could not obtain its operation lock.
+    Busy,
+}
+
+/// Failure evidence used by sys-ctrl when deciding whether to wait for existing maintenance.
+#[derive(Deserialize)]
+pub struct MachineFailureStatus {
+    /// Failure category reported by the machine endpoint.
+    #[serde(deserialize_with = "machine_failure_kind")]
+    status: MachineFailureKind,
+    /// Observation of the process holding exclusion, if the endpoint provided one.
+    lock: Option<MachineFailureLock>,
+}
+
+#[derive(Deserialize)]
+struct MachineFailureLock {
+    /// Whether the reported owner was correlated with the live kernel lock.
+    verified: bool,
+    /// Recorded kind of the verified operation.
+    #[serde(default, deserialize_with = "machine_failure_operation")]
+    operation: Option<MachineOperation>,
+}
+
+fn machine_failure_kind<'de, D: Deserializer<'de>>(
+    decoder: D,
+) -> Result<MachineFailureKind, D::Error> {
+    let name = String::deserialize(decoder)?;
+    MachineFailureKind::deserialize(StrDeserializer::new(&name))
+}
+
+fn machine_failure_operation<'de, D: Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<MachineOperation>, D::Error> {
+    Option::<String>::deserialize(decoder)?
+        .map(|name| MachineOperation::deserialize(StrDeserializer::new(&name)))
+        .transpose()
+}
+
+impl MachineFailureStatus {
+    /// Identify the existing maintenance wait condition without granting approval or control.
+    pub fn maintenance_is_busy(&self) -> bool {
+        matches!(self.status, MachineFailureKind::Busy)
+            && self.lock.as_ref().is_some_and(|lock| {
+                lock.verified && matches!(lock.operation, Some(MachineOperation::Maintenance))
+            })
+    }
 }

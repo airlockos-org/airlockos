@@ -153,7 +153,7 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
         Err(error) => {
             let remote = error.downcast_ref::<RemoteFailure>();
             let detail: String = format!("{error:#}").chars().take(4096).collect();
-            let mut response = json!({"schema":schema,"status":"failed","error":detail});
+            let mut response = json!({"schema":schema,"status":crate::model::MachineFailureKind::Failed,"error":detail});
             if let Some(remote) = remote {
                 for key in ["status", "lock"] {
                     if let Some(value) = remote.response.get(key) {
@@ -164,7 +164,7 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
             if let Some(airlock_nix_core::Error::Busy { path, holder }) =
                 error.downcast_ref::<airlock_nix_core::Error>()
             {
-                response["status"] = json!("busy");
+                response["status"] = json!(crate::model::MachineFailureKind::Busy);
                 response["lock"] = match holder {
                     LockHolder::Verified(details) => json!({
                         "held":true,"verified":true,"path":path,"holder":holder,
