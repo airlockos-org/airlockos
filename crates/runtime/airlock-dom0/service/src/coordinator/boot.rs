@@ -555,25 +555,18 @@ impl Coordinator {
         let mut kernels = BTreeSet::new();
         let mut templates = BTreeSet::new();
         for name in names {
-            let d = &selection.inputs.topology().domains[name];
+            let d = &topology.domains[name];
             if let Ok(linux) = d.backend.nixos() {
                 kernels.insert(linux.kernel.name.clone());
             }
-            if let Some(k) = d.prefs.other().get("kernel").and_then(Value::as_str) {
+            if let Some(k) = d.prefs.kernel_name() {
                 kernels.insert(k.into());
             }
             if let Some(t) = d.template.as_deref() {
                 templates.insert(t.to_owned());
             }
         }
-        if let Some(k) = selection
-            .inputs
-            .topology()
-            .prefs
-            .other()
-            .get("default_kernel")
-            .and_then(Value::as_str)
-        {
+        if let Some(k) = topology.prefs.default_kernel_name() {
             kernels.insert(k.into());
         }
         if let Some(catalog) = raw.get_mut("kernels").and_then(Value::as_object_mut) {

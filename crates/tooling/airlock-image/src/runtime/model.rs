@@ -1,7 +1,7 @@
 //! Qubes gives each VM a label, a kernel bundle and storage volumes. Validate
 //! those declarations before its offline API writes the initial machine state.
 
-use airlock_machine_core::model::{KernelOptions, ProviderReference, VmReference};
+use airlock_machine_core::model::{KernelPreference, ProviderReference, VmReference};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -55,7 +55,7 @@ pub(super) struct ImagePreferences {
     pub(super) guivm: ProviderReference,
     // Linux guest command line, when overridden by the image declaration.
     #[serde(default)]
-    kernelopts: Option<KernelOptions>,
+    kernelopts: Option<KernelPreference>,
     // Upstream properties applied directly or interpreted by the kernel adapter.
     #[serde(flatten)]
     pub(super) other: BTreeMap<String, Value>,
@@ -110,7 +110,7 @@ pub(crate) fn kernelopts(domain: &Domain) -> Result<String> {
         .prefs
         .kernelopts
         .as_ref()
-        .map(KernelOptions::command_line)
+        .map(KernelPreference::command_line)
         .transpose()?
         .flatten()
         .filter(|text| !text.is_empty())

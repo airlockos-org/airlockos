@@ -26,13 +26,20 @@ pub struct GuestPreferences {
     /// Qubes provider overrides consumed by authoring and dependency planning.
     #[serde(flatten)]
     pub references: GuestReferences,
+    /// Named Qubes kernel override. An explicit null clears the override.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    kernel: Option<KernelPreference>,
     /// Linux command line. A present null resets the Qubes override.
     #[serde(
         default,
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    kernelopts: Option<KernelOptions>,
+    kernelopts: Option<KernelPreference>,
     /// Other Qubes properties forwarded to their owning adapters without losing values.
     #[serde(flatten)]
     other: BTreeMap<String, Value>,
@@ -59,13 +66,13 @@ impl BootFlag {
     }
 }
 
-/// Linux command-line override shared by image assembly and guest release preparation.
+/// Text or reset of a Qubes kernel selection or command-line override.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
-pub enum KernelOptions {
-    /// Explicit kernel command line, including an empty override.
+pub enum KernelPreference {
+    /// Explicit selection or command line, including an empty override.
     Text(
-        /// Command line as stored by Qubes.
+        /// Preference text as stored by Qubes.
         String,
     ),
     /// Explicit reset to the Qubes default.
@@ -77,7 +84,14 @@ pub enum KernelOptions {
     ),
 }
 
-impl KernelOptions {
+impl KernelPreference {
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Reset | Self::Invalid(_) => None,
+        }
+    }
+
     /// Return the explicit command line or report an unsupported override.
     pub fn command_line(&self) -> Result<Option<&str>> {
         match self {
@@ -93,8 +107,6 @@ impl KernelOptions {
 pub struct HermitBoot<'a> {
     /// Xen virtualization mode selected for this guest.
     pub(super) virt_mode: &'a str,
-    /// Qubes Linux kernel selector, empty for the native artifact.
-    pub(super) kernel: &'a str,
     /// Number of virtual CPUs assigned at boot.
     pub(super) vcpus: u64,
     // Startup RAM allocation in MiB.
@@ -121,18 +133,27 @@ impl GuestPreferences {
         self.provides_network.as_ref().and_then(BootFlag::boolean) == Some(true)
     }
 
+    /// Return the named Qubes kernel override when the guest supplies text.
+    pub fn kernel_name(&self) -> Option<&str> {
+        self.kernel.as_ref().and_then(KernelPreference::text)
+    }
+
     /// Return a command-line override after checking its shape.
     pub fn kernel_options(&self) -> Result<Option<&str>> {
         Ok(self
             .kernelopts
             .as_ref()
-            .map(KernelOptions::command_line)
+            .map(KernelPreference::command_line)
             .transpose()?
             .flatten())
     }
 
     /// Decode the Hermit launch properties used to validate the topology and its executable.
     pub fn hermit_boot(&self) -> Result<HermitBoot<'_>> {
+        ensure!(
+            self.kernel_name() == Some(""),
+            "Hermit requires an empty Qubes kernel override"
+        );
         let fields = self
             .other
             .iter()
@@ -186,6 +207,7 @@ impl GuestPreferences {
     pub(crate) fn retains(&self, prior: &Self) -> bool {
         (prior.autostart.is_none() || self.autostart.is_some())
             && (prior.provides_network.is_none() || self.provides_network.is_some())
+            && (prior.kernel.is_none() || self.kernel.is_some())
             && (prior.kernelopts.is_none() || self.kernelopts.is_some())
             && self.references.retains(&prior.references)
             && prior.other.keys().all(|key| self.other.contains_key(key))
@@ -322,12 +344,26 @@ pub struct HostPreferences {
     /// Default providers interpreted by the dependency planner.
     #[serde(flatten)]
     pub references: HostReferences,
+    /// Default named Qubes kernel. Explicit null clears the default override.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    default_kernel: Option<KernelPreference>,
     /// Other Qubes defaults passed through to their owning adapters.
     #[serde(flatten)]
     other: BTreeMap<String, Value>,
 }
 
 impl HostPreferences {
+    /// Return the name of the default Qubes kernel when given as text.
+    pub fn default_kernel_name(&self) -> Option<&str> {
+        self.default_kernel
+            .as_ref()
+            .and_then(KernelPreference::text)
+    }
+
     /// Borrow other host properties while keeping provider fields in their shared type.
     pub fn other(&self) -> &BTreeMap<String, Value> {
         &self.other
@@ -339,6 +375,7 @@ impl HostPreferences {
             .into_iter()
             .zip(prior.references.declarations())
             .all(|((_, after), (_, before))| before.is_inherited() || !after.is_inherited())
+            && (prior.default_kernel.is_none() || self.default_kernel.is_some())
             && prior.other.keys().all(|key| self.other.contains_key(key))
     }
 
@@ -348,6 +385,7 @@ impl HostPreferences {
             .declarations()
             .into_iter()
             .filter_map(|(_, value)| value.string_claim().ok().flatten())
+            .chain(self.default_kernel_name())
             .chain(self.other.values().filter_map(Value::as_str))
     }
 }

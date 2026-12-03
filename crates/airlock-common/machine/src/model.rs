@@ -538,7 +538,6 @@ impl Topology {
                 let props = d.prefs.hermit_boot()?;
                 ensure!(
                     props.virt_mode == "pvh"
-                        && props.kernel.is_empty()
                         && props.vcpus == 1
                         && matches!(
                             d.prefs.references.guivm.reference(),
