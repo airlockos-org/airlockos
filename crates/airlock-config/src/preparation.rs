@@ -99,11 +99,13 @@ fn snapshot(source: &Path, destination: &Path) -> Result<BTreeMap<String, String
     let timestamp = String::from_utf8(git(source, &["show", "-s", "--format=%ct", "HEAD"])?)?;
     fs::write(
         destination.join("airlock-source.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "revision": revision.trim(),
-            "timestamp": timestamp.trim().parse::<u64>()?,
-            "dirty": !git(source, &["status", "--porcelain", "--untracked-files=no"])?.is_empty(),
-        }))?,
+        serde_json::to_vec_pretty(&serde_json::to_value(
+            airlock_nix_core::configuration::CapturedSource {
+                revision: revision.trim().parse()?,
+                timestamp: Some(timestamp.trim().parse()?),
+                dirty: Some(!git(source, &["status", "--porcelain", "--untracked-files=no"])?.is_empty()),
+            },
+        )?)?,
     )?;
 
     files.insert(

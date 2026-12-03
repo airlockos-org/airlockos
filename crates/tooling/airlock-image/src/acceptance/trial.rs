@@ -73,9 +73,10 @@ pub(crate) fn checkout(
         !machine.join(".git").exists(),
         "offline trials require a prepared tree"
     );
-    let identity = crate::support::json(&machine.join("airlock-source.json"))?;
+    let identity: airlock_nix_core::configuration::CapturedSource =
+        serde_json::from_reader(fs::File::open(machine.join("airlock-source.json"))?)?;
     ensure!(
-        identity["revision"] == revision,
+        identity.revision.as_str() == revision,
         "prepared trial source revision mismatch"
     );
     let mut archive = tempfile::tempfile()?;

@@ -1151,3 +1151,14 @@ impl PreparedSourceReceipt {
     /// Version emitted by the preparation command.
     pub const SCHEMA: &str = "airlock.prepared-source.v1";
 }
+
+/// Git metadata captured before discarding the source tree's Git directory.
+#[derive(Deserialize, Serialize)]
+pub struct CapturedSource {
+    /// Commit checked out when the snapshot was made.
+    pub revision: GitRevision,
+    /// Commit time in seconds since the Unix epoch, absent in older exports.
+    pub timestamp: Option<u64>,
+    /// Whether tracked files differ from the recorded commit.
+    pub dirty: Option<bool>,
+}

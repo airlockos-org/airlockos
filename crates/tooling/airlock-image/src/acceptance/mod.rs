@@ -207,9 +207,10 @@ fn git(args: &Args, arguments: &[&str]) -> Result<String> {
 
 /// Bind offline trials to a clean source revision and every byte in its prepared machine tree.
 fn prepared_identity(args: &Args, inputs: &Inputs) -> Result<String> {
-    let source = json(&args.prepared_machine.join("airlock-source.json"))?;
+    let source: airlock_nix_core::configuration::CapturedSource =
+        serde_json::from_reader(fs::File::open(args.prepared_machine.join("airlock-source.json"))?)?;
     ensure!(
-        source["revision"] == inputs.revision && source["dirty"] == false,
+        source.revision.as_str() == inputs.revision && source.dirty == Some(false),
         "prepared machine does not match the committed source"
     );
     ensure!(

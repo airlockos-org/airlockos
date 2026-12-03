@@ -456,23 +456,20 @@ fn provenance(
     expected: Option<&SourceIdentity>,
 ) -> Result<SourceIdentity> {
     let source = nix.physical(&root.source);
-    let identity: Value = read_json(&source.join("airlock-source.json"), 4096)?;
-    let revision = identity["revision"]
-        .as_str()
-        .context("captured machine has no revision")?
-        .parse()?;
+    let identity: airlock_nix_core::configuration::CapturedSource =
+        read_json(&source.join("airlock-source.json"), 4096)?;
     let lock_hash = format!(
         "{digest:x}",
         digest = Sha256::digest(fs::read(source.join("flake.lock"))?)
     )
     .parse()?;
     let observed = SourceIdentity {
-        revision,
+        revision: identity.revision,
         lock_hash,
     };
     if let Some(expected) = expected {
         ensure!(
-            &observed == expected && identity["dirty"] == false,
+            &observed == expected && identity.dirty == Some(false),
             "component source differs from the reviewed clean machine"
         );
     }
