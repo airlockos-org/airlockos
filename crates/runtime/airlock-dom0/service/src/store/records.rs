@@ -292,7 +292,7 @@ pub(super) fn verified_root_image(
     let Some(selection) = selection else {
         return Ok(None);
     };
-    let Some(descriptor) = &selection.artifact else {
+    let Some(descriptor) = selection.artifact() else {
         ensure!(
             selection.source.as_deref().unwrap_or("").is_empty(),
             "generation root source has no artifact"

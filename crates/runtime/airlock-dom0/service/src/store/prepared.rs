@@ -288,7 +288,7 @@ pub(super) fn prepare_pool(
             .details
             .root
             .as_ref()
-            .and_then(|root| root.artifact.as_ref())
+            .and_then(|root| root.artifact())
         {
             let digest = &artifact.sha256;
             files.insert(format!("root-artifacts/{digest}/artifact.json"));

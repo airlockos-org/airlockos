@@ -133,11 +133,23 @@ pub(in crate::store) struct GenerationRoot {
     /// Configured root source. Host and build views can use an empty string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::store) source: Option<String>,
-    /// Retained disk when this generation includes a separate boot image.
-    pub(in crate::store) artifact: Option<RootDescriptor>,
+    /// Missing on incomplete metadata. Explicit null declares a store-only generation.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::store) artifact: Option<Option<RootDescriptor>>,
     /// Additional root metadata retained across manifest updates.
     #[serde(flatten)]
     pub(in crate::store) diagnostics: BTreeMap<String, Value>,
+}
+
+impl GenerationRoot {
+    /// Borrow the retained disk descriptor, where this selection records one.
+    pub(in crate::store) fn artifact(&self) -> Option<&RootDescriptor> {
+        self.artifact.as_ref()?.as_ref()
+    }
 }
 
 /// Kernel choice made during admission.

@@ -326,7 +326,11 @@ impl<'a> Store<'a> {
         pool_root: Option<&str>,
     ) -> Result<Vec<PathBuf>> {
         let manifest: records::manifest::GenerationManifest = crate::state::read(manifest)?;
-        let Some(artifact) = manifest.details.root.and_then(|root| root.artifact) else {
+        let Some(artifact) = manifest
+            .details
+            .root
+            .and_then(|root| root.artifact.flatten())
+        else {
             return Ok(Vec::new());
         };
         artifact.validate()?;

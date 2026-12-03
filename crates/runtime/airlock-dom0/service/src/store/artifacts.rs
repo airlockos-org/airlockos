@@ -493,7 +493,10 @@ fn reuse(
             );
         }
         let image = records::verified_root_image(root, details.root.as_ref())?;
-        let root_artifact = manifest.details.root.and_then(|root| root.artifact);
+        let root_artifact = manifest
+            .details
+            .root
+            .and_then(|root| root.artifact.flatten());
         let traffic = ArtifactTraffic {
             objects_total: Some(paths.len()),
             objects_reused: Some(paths.len()),
@@ -716,7 +719,7 @@ fn admit(
         let details = GenerationDetails {
             root: Some(GenerationRoot {
                 source: Some(source.root_source.to_string()),
-                artifact: descriptor.clone(),
+                artifact: Some(descriptor.clone()),
                 diagnostics: Default::default(),
             }),
             kernel: Some(GenerationKernel {

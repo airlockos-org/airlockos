@@ -340,10 +340,12 @@ pub(super) fn attachment_map(root: &Path, store: &Value) -> Result<Value> {
 
 /// Authenticate a newly assembled view against already admitted object identities.
 /// Unchanged package payloads are reused; only their small extent records are read.
-pub(super) fn verify(root: &Path, store: &Value) -> Result<()> {
-    let (map, _) = checked_map(root, &ViewBinding::deserialize(store)?)?;
-    for item in extents(&map)? {
+pub(super) fn verify(root: &Path, binding: &ViewBinding) -> Result<Vec<MapExtent>> {
+    let (map, _) = checked_map(root, binding)?;
+    let extents = extents(&map)?;
+    for item in &extents {
         let meta: Value = read(&segments::object_metadata(root, &item.object)?)?;
+        segments::FragmentOwner::decode(&meta, &item.object)?;
         ensure!(
             segments::History::decode(&meta)?
                 .extents()
@@ -354,7 +356,7 @@ pub(super) fn verify(root: &Path, store: &Value) -> Result<()> {
             "view extent differs from admitted object"
         );
     }
-    Ok(())
+    Ok(extents)
 }
 
 pub(super) fn reconstruct(root: &Path, map: &Value, target: &Path) -> Result<()> {
@@ -1071,7 +1073,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<Value> {
         "preparation": preparation,
     });
     output["integrity"] = integrity(&output)?;
-    verify(root, &output)?;
+    verify(root, &ViewBinding::deserialize(&output)?)?;
     certify_map(&blob_path, &map)?;
     Ok(output)
 }

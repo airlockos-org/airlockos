@@ -325,7 +325,7 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
     let details = GenerationDetails {
         root: Some(GenerationRoot {
             source: Some(args.root_source.into()),
-            artifact,
+            artifact: Some(artifact),
             diagnostics: Default::default(),
         }),
         kernel: Some(GenerationKernel {
@@ -374,7 +374,7 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         "previous_generation": previous,
         "current_generation": records::current(root, args.domain)?,
         "activated": args.activate, "retained": args.retain,
-        "root_artifact": manifest.details.root.as_ref().and_then(|root| root.artifact.as_ref()),
+        "root_artifact": manifest.details.root.as_ref().and_then(GenerationRoot::artifact),
         "verification": manifest.details.verification, "store": manifest.store,
         "objects_total": paths.len(), "objects_admitted": admitted.len(),
         "objects_reused": reused.len(), "admitted": admitted, "reused": reused,
@@ -497,7 +497,7 @@ pub(super) fn describe(root: &Path, domain: &str, generation: u64) -> Result<Val
     let details = manifest.details;
     let (root_source, root_artifact) = details
         .root
-        .map(|root| (root.source, root.artifact))
+        .map(|root| (root.source, root.artifact.flatten()))
         .unwrap_or_default();
 
     Ok(serde_json::to_value(Inspection {
@@ -732,7 +732,10 @@ pub(super) fn resolve_root(
             .context("generation has no root")?;
         matches.insert(
             image,
-            root_selection.artifact.context("missing root artifact")?,
+            root_selection
+                .artifact
+                .flatten()
+                .context("missing root artifact")?,
         );
     }
     ensure!(
@@ -787,12 +790,7 @@ pub(super) fn load(
         ),
         (
             "root_artifact".into(),
-            json!(
-                details
-                    .root
-                    .as_ref()
-                    .and_then(|root| root.artifact.as_ref())
-            ),
+            json!(details.root.as_ref().and_then(GenerationRoot::artifact)),
         ),
         ("root_image".into(), json!(root_image)),
         (

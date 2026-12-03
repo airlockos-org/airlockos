@@ -38,19 +38,21 @@ struct Liveness {
     // Unfinished transactions whose newly appended objects remain protected.
     transactions: BTreeSet<String>,
     // Committed manifests indexed by their domain and generation.
-    manifests: BTreeMap<(String, u64), (PathBuf, Value)>,
+    manifests: BTreeMap<(String, u64), (PathBuf, GenerationManifest)>,
     // Incomplete generation records retained for recovery rather than activation.
     incomplete: Vec<Value>,
     // Running references lacking a committed generation, reported without discarding pins.
     stale_running: Vec<PathBuf>,
 }
 
-/// Extend the logical source collection before rebuilding its checked trace.
-fn add_manifest(root: &Path, live: &mut Liveness, manifest: &Value) -> Result<()> {
-    live.sources
-        .manifests
-        .push(tracing::manifest(root, manifest)?);
-    Ok(())
+/// Authenticate each manifest's namespace and generation before it enters the inventory.
+fn inventory_manifest(root: &Path, path: &Path) -> Result<GenerationManifest> {
+    let manifest: GenerationManifest = read(path)?;
+    ensure!(
+        path == records::manifest_path(root, &manifest.domain, manifest.generation.get())?,
+        "generation record path identity mismatch"
+    );
+    Ok(manifest)
 }
 
 /// Preserve the complete original logical trace without intermediate lookup-set projections.
@@ -86,14 +88,9 @@ fn liveness(root: &Path, keep: usize) -> Result<(Liveness, ProtectionInventory)>
     let mut committed = Vec::new();
     let mut by_domain: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for path in records::manifests(root)? {
-        let value: Value = read(&path)?;
-        let manifest = GenerationManifest::deserialize(&value)?;
+        let manifest = inventory_manifest(root, &path)?;
         let domain = manifest.domain.clone();
         let generation = manifest.generation.get();
-        ensure!(
-            path == records::manifest_path(root, &domain, generation)?,
-            "generation record path identity mismatch"
-        );
         if records::checked_commit(root, &manifest)? {
             by_domain
                 .entry(domain.clone())
@@ -106,12 +103,13 @@ fn liveness(root: &Path, keep: usize) -> Result<(Liveness, ProtectionInventory)>
                 },
                 retained: manifest
                     .retention
+                    .as_ref()
                     .context("invalid generation retention pin")?
                     .retain,
             });
             ensure!(
                 live.manifests
-                    .insert((domain, generation), (path, value))
+                    .insert((domain, generation), (path, manifest))
                     .is_none(),
                 "duplicate committed generation identity"
             );
@@ -127,7 +125,9 @@ fn liveness(root: &Path, keep: usize) -> Result<(Liveness, ProtectionInventory)>
                     continue;
                 }
                 live.transactions.insert(id.to_owned());
-                add_manifest(root, &mut live, &value)?;
+                live.sources
+                    .manifests
+                    .push(tracing::manifest(root, &manifest)?);
                 live.incomplete.push(json!({"domain":domain,"generation":generation,"transaction":id,"manifest":path}));
             }
         }
@@ -189,13 +189,14 @@ fn liveness(root: &Path, keep: usize) -> Result<(Liveness, ProtectionInventory)>
         }
     }
 
-    for key in live.generations.clone() {
-        let (_, value) = live
+    for key in &live.generations {
+        let (_, manifest) = live
             .manifests
-            .get(&key)
+            .get(key)
             .context("current or running generation missing")?;
-        let value = value.clone();
-        add_manifest(root, &mut live, &value)?;
+        live.sources
+            .manifests
+            .push(tracing::manifest(root, manifest)?);
     }
 
     #[derive(Deserialize)]
@@ -412,7 +413,7 @@ pub(super) fn gc(root: &Path, keep: usize, references: Vec<Protection>) -> Resul
                 domain: domain.clone(),
                 number: *number,
             },
-            system: text(manifest, "system")?,
+            system: manifest.system.to_string(),
         };
         if let Some(request) = protected.reclaim(candidate) {
             requests.push(request);
@@ -421,19 +422,14 @@ pub(super) fn gc(root: &Path, keep: usize, references: Vec<Protection>) -> Resul
         }
     }
     // Explicit machine references retain objects and views as well as generation records.
-    for key in live
-        .generations
-        .difference(&previously_traced)
-        .cloned()
-        .collect::<Vec<_>>()
-    {
-        let manifest = live
+    for key in live.generations.difference(&previously_traced) {
+        let (_, manifest) = live
             .manifests
-            .get(&key)
-            .context("protected generation missing")?
-            .1
-            .clone();
-        add_manifest(root, &mut live, &manifest)?;
+            .get(key)
+            .context("protected generation missing")?;
+        live.sources
+            .manifests
+            .push(tracing::manifest(root, manifest)?);
     }
     // Decode every surviving root before any deletion, including inactive manifests
     // retained for recovery. Invalid roots must not be discovered after object removal.
@@ -443,9 +439,9 @@ pub(super) fn gc(root: &Path, keep: usize, references: Vec<Protection>) -> Resul
         .map(|r| (r.domain().to_owned(), r.generation()))
         .collect();
     for path in records::manifests(root)? {
-        let value: Value = read(&path)?;
-        let digest = tracing::root_digest(&value)?;
-        let key = (text(&value, "domain")?, number(&value, "generation")?);
+        let manifest = inventory_manifest(root, &path)?;
+        let digest = tracing::root_digest(&manifest)?;
+        let key = (manifest.domain, manifest.generation.get());
         if !retiring.contains(&key)
             && let Some(digest) = digest
         {
@@ -918,23 +914,32 @@ pub(super) fn status(root: &Path) -> Result<Value> {
     } = physical::resolve(root, &live.trace, &locations)?;
     let inventory = inventory(root, &locations, &references)?;
 
-    let mut domains: BTreeMap<String, Value> = BTreeMap::new();
+    #[derive(Serialize)]
+    struct DomainSummary {
+        // Currently selected generation, if any.
+        current: Option<u64>,
+        // Published generations and their view metadata for display.
+        generations: Vec<Value>,
+    }
+
+    let mut domains = BTreeMap::new();
     for ((domain, generation), (path, manifest)) in &live.manifests {
-        let entry = domains
-            .entry(domain.clone())
-            .or_insert(json!({"current":records::current(root,domain)?,"generations":[]}));
-        entry["generations"]
-            .as_array_mut()
-            .context("invalid domain generations")?
-            .push(json!({
-                "generation": generation,
-                "manifest": path,
-                "system": manifest["system"],
-                "closure_hash": manifest["store"]["closure_hash"],
-                "object_count": manifest["store"]["object_count"],
-                "filesystem": "erofs",
-                "view_backend": "erofs-objectmap",
-            }));
+        let summary = match domains.entry(domain) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(DomainSummary {
+                current: records::current(root, domain)?,
+                generations: Vec::new(),
+            }),
+        };
+        summary.generations.push(json!({
+            "generation": generation,
+            "manifest": path,
+            "system": manifest.system,
+            "closure_hash": manifest.store.closure_hash,
+            "object_count": manifest.store.object_count,
+            "filesystem": "erofs",
+            "view_backend": "erofs-objectmap",
+        }));
     }
 
     let objects = children(&root.join("objects/metadata"))?
