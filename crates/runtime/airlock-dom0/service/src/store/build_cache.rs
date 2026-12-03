@@ -8,10 +8,8 @@ use super::{
     generations,
     records::{self, manifest::GenerationManifest},
 };
-use airlock_deployment_core::retention::{
-    Candidate, Generation, Pin, ProtectedGenerations, Protection,
-};
-use airlock_nix_core::build_cache::{BuildPublicationReceipt, DOMAIN};
+use airlock_deployment_core::retention::{ProtectedGenerations, Protection};
+use airlock_nix_core::build_cache::{BuildPublicationReceipt, BuilderDescriptor, DOMAIN};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -41,18 +39,8 @@ pub(crate) fn release(protections: Vec<Protection>) -> Result<Value> {
             manifest.domain == domain && path == records::manifest_path(root, &domain, generation)?,
             "build admission generation differs"
         );
-        let retention = manifest.retention.context("missing build retention")?;
-        let pin = Pin::classify(retention.retain, retention.updated_at.is_some());
-        if let Some(request) = protected.release(
-            Candidate {
-                generation: Generation {
-                    domain: domain.clone(),
-                    number: generation,
-                },
-                system: manifest.system.to_string(),
-            },
-            pin,
-        ) {
+        let (candidate, pin) = manifest.retention_candidate()?;
+        if let Some(request) = protected.release(candidate, pin) {
             generations::retention(root, request.domain(), request.generation(), false)?;
             released.push(generation);
         } else {
@@ -74,22 +62,23 @@ pub(super) fn summary(root: &Path) -> Result<Value> {
             continue;
         }
         pool_path(root, &path)?;
-        let descriptor: Value = read(&path)?;
-        let domain = format!("{role}-build-store");
-        let generation = number(&descriptor, "generation")?;
-        let manifest = records::generation(root, &domain, generation)?;
+        let descriptor: BuilderDescriptor = read(&path)?;
+        descriptor.identity.check_role(role)?;
+        let domain = descriptor.identity.domain.as_str();
+        let generation = descriptor.identity.generation.get();
+        let manifest = records::load_generation(root, domain, generation)?;
         ensure!(
-            manifest["builder"] == descriptor,
+            manifest.details.builder.as_ref() == Some(&descriptor),
             "builder status descriptor differs"
         );
-        let directory = records::manifest_path(root, &domain, generation)?;
+        let directory = records::manifest_path(root, domain, generation)?;
         let registration = directory
             .parent()
             .context("missing builder directory")?
             .join("registration");
         pool_path(root, &registration)?;
         ensure!(
-            descriptor["registration_sha256"] == hash(&registration)?,
+            descriptor.identity.registration_sha256.as_str() == hash(&registration)?,
             "builder registration changed"
         );
         let entries = builder::registration(&fs::read_to_string(&registration)?)?;
@@ -108,7 +97,12 @@ pub(super) fn summary(root: &Path) -> Result<Value> {
                 );
             }
         }
-        let mut seed = manifest["build_seed"].clone();
+        let mut seed = manifest
+            .details
+            .diagnostics
+            .get("build_seed")
+            .cloned()
+            .unwrap_or(Value::Null);
         if let Some(inputs) = seed.get_mut("inputs").and_then(Value::as_object_mut) {
             let roots = inputs.remove("roots");
             inputs.insert(
@@ -117,7 +111,7 @@ pub(super) fn summary(root: &Path) -> Result<Value> {
             );
         }
         roles[role] = json!({"generation":generation,"object_count":entries.len(),"nar_bytes":nar_bytes,
-            "registration_sha256":descriptor["registration_sha256"],"image_seed":seed,
+            "registration_sha256":descriptor.identity.registration_sha256,"image_seed":seed,
             "retention":"current base and persistent private-overlay dependencies; predecessor views until stopped handoff"});
     }
     let bytes = unique.values().try_fold(0u64, |sum, size| {
@@ -171,9 +165,9 @@ pub(super) fn completed_at(
     if !path.try_exists()? {
         return Ok(false);
     }
-    let manifest = records::generation(root, &namespace, admitted.generation.get())?;
+    let manifest = records::load_generation(root, &namespace, admitted.generation.get())?;
     ensure!(
-        manifest["system"] == json!(request.derivation)
+        manifest.system == request.derivation
             && receipt
                 .build_publication
                 .matches(&request.fingerprint()?, &request.result),
@@ -184,7 +178,7 @@ pub(super) fn completed_at(
             .context("missing publication directory")?
             .join("registration"),
     )?)?;
-    super::views::attachment_map(root, &manifest["store"])?;
+    super::views::verified_attachment(root, &manifest.store.binding)?;
     for (role, published) in [
         ("sys-ctrl", &receipt.build_publication.views.controller),
         ("usr-assistant", &receipt.build_publication.views.assistant),
@@ -193,30 +187,35 @@ pub(super) fn completed_at(
         if !descriptor.try_exists()? {
             return Ok(false);
         }
-        let current: Value = read(&descriptor)?;
-        if current.as_object() != Some(published) {
+        pool_path(root, &descriptor)?;
+        let current: BuilderDescriptor = read(&descriptor)?;
+        current.identity.check_role(role)?;
+        if &current != published {
             return Ok(false);
         }
         // Older descriptors have no immutable image digest; retain their normal
         // publication path rather than claiming a freshly checked cache hit.
-        let Some(digest) = current["metadata_image_sha256"].as_str() else {
+        let Some(digest) = &current.metadata_image_sha256 else {
             return Ok(false);
         };
-        let image = std::path::PathBuf::from(text(&current, "metadata_image")?);
-        pool_path(root, &image)?;
-        ensure!(hash(&image)? == digest, "builder metadata checksum differs");
-        let domain = format!("{role}-build-store");
-        let generation = number(&current, "generation")?;
-        let builder = records::generation(root, &domain, generation)?;
-        let registration = records::manifest_path(root, &domain, generation)?
+        let image = &current.metadata_image;
+        pool_path(root, image)?;
+        ensure!(
+            hash(image)? == digest.as_str(),
+            "builder metadata checksum differs"
+        );
+        let domain = current.identity.domain.as_str();
+        let generation = current.identity.generation.get();
+        let builder = records::load_generation(root, domain, generation)?;
+        let registration = records::manifest_path(root, domain, generation)?
             .parent()
             .context("missing builder directory")?
             .join("registration");
         ensure!(
-            json!(hash(&registration)?) == current["registration_sha256"],
+            hash(&registration)? == current.identity.registration_sha256.as_str(),
             "builder registration checksum differs"
         );
-        super::views::attachment_map(root, &builder["store"])?;
+        super::views::verified_attachment(root, &builder.store.binding)?;
         super::builder::volume_configs(root, root, "airlock", role)?;
     }
     Ok(true)

@@ -8,6 +8,7 @@ use airlock_machine_core::model::{
 };
 use airlock_nix_core::{
     artifact::RootDescriptor,
+    build_cache::BuilderDescriptor,
     configuration::CheckOutcome,
     identity::{ClosureHash, GenerationId},
     store_path::StorePath,
@@ -167,6 +168,9 @@ pub(in crate::store) struct GenerationDetails {
     /// Object verification result, including deliberately disabled local verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::store) verification: Option<VerificationReport<CheckOutcome>>,
+    /// Persisted builder base if a publisher augmented this generation for compilation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) builder: Option<BuilderDescriptor>,
     /// Last selected generation before this admission. Older records can omit this field.
     #[serde(
         default,
@@ -275,6 +279,7 @@ impl GenerationManifest {
                 "approval",
                 "provenance",
                 "verification",
+                "builder",
                 "previous_generation",
             ]
             .iter()

@@ -1,8 +1,12 @@
 //! Frozen builder bases share package payloads while retaining their own Nix metadata.
 //! A successor must include its predecessor's registrations until stopped-VM handoff completes.
 
-use super::{fs::*, records, views};
-use airlock_nix_core::artifact::protocol::Object;
+use super::{fs::*, records, records::manifest::GenerationManifest, views};
+use airlock_nix_core::{
+    artifact::protocol::Object,
+    build_cache::{BuilderDescriptor, BuilderIdentity, BuilderPredecessor, BuilderSchema},
+    store_path::StorePath,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -205,24 +209,38 @@ pub(super) fn prepare(
     path: &Path,
     registration_source: &Path,
     offline: Option<&Path>,
-    predecessor: Option<&Value>,
-) -> Result<Value> {
+    predecessor: Option<&BuilderDescriptor>,
+) -> Result<BuilderDescriptor> {
     pool_path(root, path)?;
-    let mut manifest: Value = read(path)?;
-    let domain = text(&manifest, "domain")?;
-    ensure!(
-        ["usr-assistant-build-store", "sys-ctrl-build-store"].contains(&domain.as_str()),
-        "invalid builder domain"
-    );
+    let mut manifest: GenerationManifest = read(path)?;
+    let domain = manifest.domain.clone();
+    let generation = manifest.generation;
     let role = domain
         .strip_suffix("-build-store")
         .context("invalid builder role")?;
+    let schema = BuilderSchema::for_role(role)?;
+    ensure!(
+        path == records::manifest_path(root, &domain, generation.get())?
+            && records::checked_commit(root, &manifest)?,
+        "builder generation is not committed"
+    );
     let registration_bytes = fs::read(registration_source)?;
     let registration_text = std::str::from_utf8(&registration_bytes)?;
     let registered = registration(registration_text)?;
-    let expected: BTreeSet<String> = serde_json::from_value(manifest["store"]["paths"].clone())?;
+    let expected: BTreeSet<_> = manifest
+        .store
+        .paths
+        .as_ref()
+        .context("missing builder paths")?
+        .iter()
+        .map(StorePath::as_str)
+        .collect();
     ensure!(
-        registered.keys().cloned().collect::<BTreeSet<_>>() == expected,
+        registered
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+            == expected,
         "builder registration differs from frozen view"
     );
     let seed_path = registration_source
@@ -237,7 +255,7 @@ pub(super) fn prepare(
         );
         let roots: Vec<String> = serde_json::from_value(seed["inputs"]["roots"].clone())?;
         ensure!(
-            !roots.is_empty() && roots.iter().all(|path| expected.contains(path)),
+            !roots.is_empty() && roots.iter().all(|path| expected.contains(path.as_str())),
             "seed inputs are absent from builder registration"
         );
         let _: airlock_nix_core::identity::LockHash =
@@ -280,28 +298,20 @@ pub(super) fn prepare(
                 name.as_os_str().to_str().context("non-UTF8 offline path")?
             );
             ensure!(
-                expected.contains(&logical),
+                expected.contains(logical.as_str()),
                 "offline input absent from builder base"
             );
         }
     }
-    let mut identity = json!({
-        "schema": format!("airlock.{role}-build-store.v1"),
-        "domain": domain,
-        "generation": manifest["generation"],
-        "closure_hash": manifest["store"]["closure_hash"],
-        "registration_sha256": hex(&Sha256::digest(&registration_bytes)),
-    });
-    if let Some(bytes) = &offline_bytes {
-        identity["flake_inputs_sha256"] = json!(hex(&Sha256::digest(bytes)));
-    }
-    if let Some(previous) = predecessor {
-        let old = records::generation(root, &domain, number(previous, "generation")?)?;
+    let predecessors = if let Some(previous) = predecessor {
+        previous.identity.check_role(role)?;
+        let old = records::load_generation(root, &domain, previous.identity.generation.get())?;
         ensure!(
-            old["builder"] == *previous,
+            old.details.builder.as_ref() == Some(previous),
             "builder predecessor differs from committed base"
         );
-        let old_path = PathBuf::from(text(previous, "metadata_image")?);
+        let old_path = &previous.metadata_image;
+        pool_path(root, old_path)?;
         let old_registration = fs::read_to_string(
             old_path
                 .parent()
@@ -312,17 +322,43 @@ pub(super) fn prepare(
             merge(&[&old_registration, registration_text])? == merge(&[registration_text])?,
             "builder successor drops previous registrations"
         );
-        let mut history = previous["predecessors"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        history.push(json!({"generation":previous["generation"],"closure_hash":previous["closure_hash"],"registration_sha256":previous["registration_sha256"]}));
-        identity["predecessors"] = json!(history);
-    }
+        let mut history = previous.identity.predecessors().to_vec();
+        history.push(BuilderPredecessor {
+            generation: previous.identity.generation,
+            closure_hash: previous.identity.closure_hash.clone(),
+            registration_sha256: previous.identity.registration_sha256.clone(),
+            extra: BTreeMap::new(),
+        });
+        Some(history)
+    } else {
+        None
+    };
+    let identity = BuilderIdentity {
+        schema,
+        domain: domain.parse()?,
+        generation,
+        closure_hash: manifest
+            .store
+            .closure_hash
+            .clone()
+            .context("missing builder closure hash")?,
+        registration_sha256: hex(&Sha256::digest(&registration_bytes)).parse()?,
+        flake_inputs_sha256: offline_bytes
+            .as_ref()
+            .map(|bytes| hex(&Sha256::digest(bytes)).parse())
+            .transpose()?,
+        predecessors,
+        extra: BTreeMap::new(),
+    };
     let directory = path.parent().context("missing builder directory")?;
     let image = directory.join("builder-store.erofs");
     fs::copy(
-        text(&manifest["store"], "canonical_metadata_image")?,
+        manifest
+            .store
+            .binding
+            .canonical_metadata_image
+            .as_deref()
+            .context("missing canonical metadata image")?,
         &image,
     )?;
     fs::set_permissions(&image, fs::Permissions::from_mode(0o644))?;
@@ -338,7 +374,10 @@ pub(super) fn prepare(
     if let Some(seed) = &seed {
         write(&metadata.join("build-seed.json"), seed, 0o444)?;
         write(&directory.join("build-seed.json"), seed, 0o444)?;
-        manifest["build_seed"] = seed.clone();
+        manifest
+            .details
+            .diagnostics
+            .insert("build_seed".into(), seed.clone());
     }
     mkdir(temporary.path().join(".links"))?;
     command(
@@ -358,27 +397,24 @@ pub(super) fn prepare(
     )?;
     fs::set_permissions(&image, fs::Permissions::from_mode(0o444))?;
     File::open(&image)?.sync_all()?;
-    identity["metadata_image"] = json!(image);
-    identity["metadata_image_sha256"] = json!(hash(&image)?);
-    manifest["builder"] = identity.clone();
+    let descriptor = BuilderDescriptor {
+        identity,
+        metadata_image_sha256: Some(hash(&image)?.parse()?),
+        metadata_image: image,
+    };
+    manifest.details.builder = Some(descriptor.clone());
     atomic(&directory.join("registration"), &registration_bytes, 0o444)?;
     if let Some(bytes) = &offline_bytes {
         atomic(&directory.join("flake-inputs.json"), bytes, 0o444)?;
     }
     write(path, &manifest, 0o644)?;
-    records::running(
-        root,
-        &domain,
-        number(&manifest, "generation")?,
-        "builder-persistent",
-        true,
-    )?;
+    records::running(root, &domain, generation.get(), "builder-persistent", true)?;
     write(
         &root.join("builders").join(format!("{role}.json")),
-        &identity,
+        &descriptor,
         0o644,
     )?;
-    Ok(identity)
+    Ok(descriptor)
 }
 
 pub(super) fn volume_configs(root: &Path, logical: &Path, pool: &str, role: &str) -> Result<Value> {
@@ -390,37 +426,38 @@ pub(super) fn volume_configs(root: &Path, logical: &Path, pool: &str, role: &str
     if !descriptor_path.try_exists()? {
         return Ok(json!({}));
     }
-    let descriptor: Value = read(&descriptor_path)?;
-    let domain = format!("{role}-build-store");
+    pool_path(root, &descriptor_path)?;
+    let descriptor: BuilderDescriptor = read(&descriptor_path)?;
+    descriptor.identity.check_role(role)?;
+    let domain = descriptor.identity.domain.as_str();
+    let generation = descriptor.identity.generation.get();
+    let manifest = records::load_generation(root, domain, generation)?;
     ensure!(
-        descriptor["schema"] == format!("airlock.{role}-build-store.v1")
-            && descriptor["domain"] == domain,
-        "invalid builder descriptor"
-    );
-    let generation = number(&descriptor, "generation")?;
-    let manifest = records::generation(root, &domain, generation)?;
-    ensure!(
-        manifest["builder"] == descriptor,
+        manifest.details.builder.as_ref() == Some(&descriptor),
         "builder descriptor differs from committed generation"
     );
-    let pin_path = records::running_path(root, &domain, generation, "builder-persistent")?;
+    let pin_path = records::running_path(root, domain, generation, "builder-persistent")?;
     let pin = records::running::RunningRef::read(root, &pin_path)?;
-    let relocate_path =
-        |path: &str| -> Result<PathBuf> { Ok(root.join(Path::new(path).strip_prefix(logical)?)) };
-    let map_path = text(&manifest["store"], "canonical_blob_map")?;
-    pool_path(root, &relocate_path(&map_path)?)?;
-    let map: Value = read(&relocate_path(&map_path)?)?;
+    let map_path = root.join(
+        manifest
+            .store
+            .binding
+            .canonical_blob_map
+            .strip_prefix(logical)?,
+    );
+    pool_path(root, &map_path)?;
+    let map: Value = read(&map_path)?;
     let references = views::references(
         &map,
         &format!("running:{domain}:{generation}:builder-persistent"),
     )?;
-    let closure = text(&manifest["store"], "closure_hash")?;
     ensure!(
         pin.physical_references.as_ref() == Some(&references)
-            && pin.closure_hash.as_ref().map(|hash| hash.as_str()) == Some(closure.as_str()),
+            && pin.closure_hash.as_ref() == manifest.store.closure_hash.as_ref()
+            && pin.closure_hash.is_some(),
         "builder persistent pin mismatch"
     );
-    configs_for_generation(root, logical, pool, &domain, &manifest)
+    configs_for_generation(root, logical, pool, domain, &manifest)
 }
 
 /// Describe an authenticated retained builder base, including approved predecessors.
@@ -429,28 +466,33 @@ pub(super) fn configs_for_generation(
     logical: &Path,
     pool: &str,
     domain: &str,
-    manifest: &Value,
+    manifest: &GenerationManifest,
 ) -> Result<Value> {
-    let descriptor = &manifest["builder"];
-    let generation = number(manifest, "generation")?;
+    let descriptor = manifest
+        .details
+        .builder
+        .as_ref()
+        .context("missing builder descriptor")?;
+    let generation = manifest.generation.get();
+    let closure_hash = manifest
+        .store
+        .closure_hash
+        .as_ref()
+        .context("missing builder closure hash")?;
+    let role = domain
+        .strip_suffix("-build-store")
+        .context("invalid builder namespace")?;
+    descriptor.identity.check_role(role)?;
     ensure!(
-        generation > 0
-            && descriptor["schema"]
-                == format!(
-                    "airlock.{role}-build-store.v1",
-                    role = domain
-                        .strip_suffix("-build-store")
-                        .context("invalid builder namespace")?
-                )
-            && descriptor["domain"] == domain
-            && descriptor["generation"] == generation
-            && descriptor["closure_hash"] == manifest["store"]["closure_hash"],
+        descriptor.identity.generation == manifest.generation
+            && descriptor.identity.closure_hash == *closure_hash
+            && manifest.domain == domain,
         "builder manifest identity mismatch"
     );
-    let map_path = text(&manifest["store"], "canonical_blob_map")?;
+    let map_path = &manifest.store.binding.canonical_blob_map;
     let relocate_path =
-        |path: &str| -> Result<PathBuf> { Ok(root.join(Path::new(path).strip_prefix(logical)?)) };
-    pool_path(root, &relocate_path(&map_path)?)?;
+        |path: &Path| -> Result<PathBuf> { Ok(root.join(path.strip_prefix(logical)?)) };
+    pool_path(root, &relocate_path(map_path)?)?;
     let mut result = json!({});
     for name in ["builder-store", "builder-data"] {
         let mut volume = json!({
@@ -462,7 +504,7 @@ pub(super) fn configs_for_generation(
             "revisions_to_keep": 0,
             "domain_name": domain,
             "generation": generation.to_string(),
-            "closure_hash": manifest["store"]["closure_hash"],
+            "closure_hash": closure_hash,
             "manifest_path": records::manifest_path(logical,domain,generation)?,
             "name": name,
             "vid": format!("domains/{domain}/generations/{generation}/{name}"),
@@ -470,11 +512,12 @@ pub(super) fn configs_for_generation(
         if name == "builder-data" {
             volume["view_kind"] = json!("erofs-blob-map");
             volume["blob_map_path"] = json!(map_path);
-            volume["blob_logical_size"] = manifest["store"]["blob_logical_size"].clone();
-            volume["size"] = manifest["store"]["blob_logical_size"].clone();
+            let size = manifest.store.blob_logical_size;
+            volume["blob_logical_size"] = json!(size);
+            volume["size"] = json!(size);
         } else {
-            let path = text(descriptor, "metadata_image")?;
-            let physical = relocate_path(&path)?;
+            let path = &descriptor.metadata_image;
+            let physical = relocate_path(path)?;
             pool_path(root, &physical)?;
             ensure!(
                 fs::metadata(&physical)?.permissions().mode() & 0o222 == 0,
@@ -492,32 +535,21 @@ pub(super) fn configs_for_generation(
 fn predecessors_to_release(
     root: &Path,
     role: &str,
-    descriptor: &Value,
-) -> Result<Vec<(u64, PathBuf, Value)>> {
-    ensure!(
-        ["sys-ctrl", "usr-assistant"].contains(&role),
-        "invalid builder role"
-    );
-    let domain = format!("{role}-build-store");
-    let current = number(descriptor, "generation")?;
+    descriptor: &BuilderDescriptor,
+) -> Result<Vec<(GenerationManifest, PathBuf)>> {
+    descriptor.identity.check_role(role)?;
+    let domain = descriptor.identity.domain.as_str();
+    let current = descriptor.identity.generation;
     let mut seen = BTreeSet::new();
     let mut pending = Vec::new();
-    let history = descriptor
-        .get("predecessors")
-        .map(|value| {
-            value
-                .as_array()
-                .context("invalid builder predecessor history")
-        })
-        .transpose()?;
-    for previous in history.into_iter().flatten() {
-        let generation = number(previous, "generation")?;
+    for previous in descriptor.identity.predecessors() {
+        let generation = previous.generation.get();
         ensure!(
-            generation > 0 && generation < current && seen.insert(generation),
+            previous.generation < current && seen.insert(generation),
             "invalid builder predecessor history"
         );
-        let path = records::manifest_path(root, &domain, generation)?;
-        let pin = records::running_path(root, &domain, generation, "builder-persistent")?;
+        let path = records::manifest_path(root, domain, generation)?;
+        let pin = records::running_path(root, domain, generation, "builder-persistent")?;
         pool_path(root, &path)?;
         pool_path(root, &pin)?;
         if !path.try_exists()? {
@@ -527,43 +559,60 @@ fn predecessors_to_release(
             );
             continue;
         }
-        let manifest = records::generation(root, &domain, generation)?;
+        let manifest = records::load_generation(root, domain, generation)?;
         ensure!(
-            manifest["store"]["closure_hash"] == previous["closure_hash"]
-                && manifest["builder"]["registration_sha256"] == previous["registration_sha256"],
+            manifest.store.closure_hash.as_ref() == Some(&previous.closure_hash)
+                && manifest.details.builder.as_ref().is_some_and(|base| {
+                    base.identity.registration_sha256 == previous.registration_sha256
+                }),
             "builder predecessor identity mismatch"
         );
-        if manifest["retention"]["retain"] != false || pin.try_exists()? {
-            pending.push((generation, path, manifest));
+        let retained = manifest
+            .retention
+            .as_ref()
+            .context("invalid builder retention")?
+            .retain;
+        if retained || pin.try_exists()? {
+            pending.push((manifest, path));
         }
     }
     Ok(pending)
 }
 
-pub(super) fn release_predecessors(root: &Path, role: &str, descriptor: &Value) -> Result<Value> {
-    let pending = predecessors_to_release(root, role, descriptor)?;
+pub(super) fn release_predecessors(
+    root: &Path,
+    role: &str,
+    descriptor: &BuilderDescriptor,
+) -> Result<Value> {
+    descriptor.identity.check_role(role)?;
+    let domain = descriptor.identity.domain.as_str();
+    let current = records::load_generation(root, domain, descriptor.identity.generation.get())?;
+    let descriptor_path = root.join("builders").join(format!("{role}.json"));
+    pool_path(root, &descriptor_path)?;
     ensure!(
-        read::<Value>(&root.join("builders").join(format!("{role}.json")))? == *descriptor,
+        current.details.builder.as_ref() == Some(descriptor)
+            && current.store.closure_hash.as_ref() == Some(&descriptor.identity.closure_hash)
+            && read::<BuilderDescriptor>(&descriptor_path)? == *descriptor,
         "builder descriptor changed during attachment"
     );
+    let pending = predecessors_to_release(root, role, descriptor)?;
     // Validate the whole history before releasing anything. A retry only needs
     // to finish entries whose retention flag or persistent pin still remains.
-    for (generation, path, mut manifest) in pending {
+    for (mut manifest, path) in pending {
         use airlock_deployment_core::retention::Pin;
-        let pin = Pin::classify(
-            manifest["retention"]["retain"]
-                .as_bool()
-                .context("invalid builder retention")?,
-            manifest["retention"].get("updated_at").is_some(),
-        );
+        let retention = manifest
+            .retention
+            .as_mut()
+            .context("invalid builder retention")?;
+        let pin = Pin::classify(retention.retain, retention.updated_at.is_some());
         if matches!(pin, Pin::Automatic) {
-            manifest["retention"]["retain"] = json!(false);
+            retention.retain = false;
             write(&path, &manifest, 0o644)?;
         }
         records::running(
             root,
-            &format!("{role}-build-store"),
-            generation,
+            &manifest.domain,
+            manifest.generation.get(),
             "builder-persistent",
             false,
         )?;

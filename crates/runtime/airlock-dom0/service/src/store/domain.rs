@@ -15,7 +15,10 @@ use super::{
     pool_cli, prepared, records, runtime_namespace,
 };
 use crate::model::{GenerationReceipt, InstallationSchema, InstalledStorageReceipt};
-use airlock_nix_core::identity::GuestName;
+use airlock_nix_core::{
+    build_cache::BuilderDescriptor,
+    identity::{ClosureHash, GenerationId, GuestName},
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -300,18 +303,17 @@ pub(super) fn ensure(args: &Ensure) -> Result<InstalledStorageReceipt> {
         ("store-data", target.blob_device.as_str()),
     ];
     if ["usr-assistant", "sys-ctrl"].contains(&target.domain.as_str()) {
-        let (configs, descriptor) = builder_configs(target)?;
-        if configs.is_empty() {
+        if let Some((configs, descriptor)) = builder_configs(target)? {
+            check_builder(target, &vm, &configs, &descriptor)?;
+            projected.extend(configs);
+            frontends.extend([("builder-store", "xvdg"), ("builder-data", "xvdh")]);
+        } else {
             ensure!(
                 !vm.volumes
                     .iter()
                     .any(|volume| volume.name.starts_with("builder-")),
                 "attached builder volumes have no authenticated descriptor"
             );
-        } else {
-            check_builder(target, &vm, &configs, &descriptor)?;
-            projected.extend(configs);
-            frontends.extend([("builder-store", "xvdg"), ("builder-data", "xvdh")]);
         }
     }
     vm.frontends(&projected, &frontends)?;
@@ -656,7 +658,7 @@ fn receipt(
     }
 }
 
-fn builder_configs(target: &Target) -> Result<(Vec<Value>, Value)> {
+fn builder_configs(target: &Target) -> Result<Option<(Vec<Value>, BuilderDescriptor)>> {
     let _lock = PoolLock::acquire(&target.pool_root.join("admission.lock"))?;
     let configs = builder::volume_configs(
         &target.pool_root,
@@ -669,7 +671,7 @@ fn builder_configs(target: &Target) -> Result<(Vec<Value>, Value)> {
         .context("invalid builder volumes")?
         .is_empty()
     {
-        return Ok((Vec::new(), Value::Null));
+        return Ok(None);
     }
     let descriptor = read(
         &target
@@ -678,20 +680,20 @@ fn builder_configs(target: &Target) -> Result<(Vec<Value>, Value)> {
             .join(format!("{}.json", target.domain)),
     )?;
     // Metadata must precede external data regardless of JSON map key ordering.
-    Ok((
+    Ok(Some((
         ["builder-store", "builder-data"]
             .iter()
             .map(|name| configs[name].clone())
             .collect(),
         descriptor,
-    ))
+    )))
 }
 
 fn check_builder(
     target: &Target,
     vm: &Snapshot,
     configs: &[Value],
-    descriptor: &Value,
+    descriptor: &BuilderDescriptor,
 ) -> Result<bool> {
     for volume in &vm.volumes {
         ensure!(
@@ -719,26 +721,28 @@ fn check_builder(
         .volume("builder-store")
         .context("missing builder metadata")?
         .config;
-    let generation = current["generation"]
+    let generation: GenerationId = current["generation"]
         .as_str()
         .context("invalid builder generation")?
-        .parse::<u64>()?;
-    ensure!(
-        descriptor["predecessors"]
-            .as_array()
-            .is_some_and(|old| old.iter().any(|old| old["generation"] == generation
-                && old["closure_hash"] == current["closure_hash"])),
-        "unapproved persistent builder base transition"
-    );
+        .parse()?;
+    let closure: ClosureHash = text(current, "closure_hash")?.parse()?;
+    let predecessor = descriptor
+        .identity
+        .predecessors()
+        .iter()
+        .find(|old| old.generation == generation && old.closure_hash == closure)
+        .context("unapproved persistent builder base transition")?;
     let _lock = PoolLock::acquire(&target.pool_root.join("admission.lock"))?;
     let domain = format!("{domain}-build-store", domain = target.domain);
-    let manifest = records::generation(&target.pool_root, &domain, generation)?;
+    let manifest = records::load_generation(&target.pool_root, &domain, generation.get())?;
+    let base = manifest
+        .details
+        .builder
+        .as_ref()
+        .context("missing builder predecessor")?;
     ensure!(
-        descriptor["predecessors"]
-            .as_array()
-            .is_some_and(|old| old.iter().any(|old| old["generation"] == generation
-                && old["closure_hash"] == manifest["builder"]["closure_hash"]
-                && old["registration_sha256"] == manifest["builder"]["registration_sha256"])),
+        predecessor.closure_hash == base.identity.closure_hash
+            && predecessor.registration_sha256 == base.identity.registration_sha256,
         "builder predecessor registration binding mismatch"
     );
     let previous = builder::configs_for_generation(
@@ -760,9 +764,9 @@ fn check_builder(
 }
 
 fn ensure_builder(target: &Target) -> Result<Attachment> {
-    let (configs, descriptor) = builder_configs(target)?;
+    let prepared = builder_configs(target)?;
     let vm = snapshot(&target.domain)?;
-    if configs.is_empty() {
+    let Some((configs, descriptor)) = prepared else {
         ensure!(
             !vm.volumes
                 .iter()
@@ -770,7 +774,7 @@ fn ensure_builder(target: &Target) -> Result<Attachment> {
             "attached builder volumes have no authenticated descriptor"
         );
         return Ok(Attachment::default());
-    }
+    };
     let attached = check_builder(target, &vm, &configs, &descriptor)?;
     let frontends = [("builder-store", "xvdg"), ("builder-data", "xvdh")];
     vm.frontends(&configs, &frontends)?;
@@ -823,7 +827,7 @@ fn ensure_builder(target: &Target) -> Result<Attachment> {
             "builder base changed before attachment"
         );
         ensure!(
-            read::<Value>(
+            read::<BuilderDescriptor>(
                 &target
                     .pool_root
                     .join("builders")

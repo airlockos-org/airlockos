@@ -767,6 +767,7 @@ fn admit(
                 ]
                 .into(),
             }),
+            builder: None,
             previous_generation: Some(previous.map(GenerationId::try_from).transpose()?),
             diagnostics: [("created_at".into(), json!(now()))].into(),
         };

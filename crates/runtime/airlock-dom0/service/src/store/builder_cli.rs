@@ -2,6 +2,7 @@
 //! Physical predecessor pins are released only after a stopped-VM handoff confirms the exact successor.
 
 use super::{builder, fs::*};
+use airlock_nix_core::build_cache::BuilderDescriptor;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use serde_json::Value;
@@ -69,7 +70,7 @@ pub(super) fn run(command: Request) -> Result<Value> {
     }
 }
 
-fn request(path: &Path) -> Result<Value> {
+fn request(path: &Path) -> Result<BuilderDescriptor> {
     if path == Path::new("-") {
         Ok(serde_json::from_reader(std::io::stdin().lock())?)
     } else {

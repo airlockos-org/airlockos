@@ -261,7 +261,7 @@ pub(super) fn run(command: Request) -> Result<Value> {
             let id = args.identity;
             let previous = args
                 .previous_generation
-                .map(|generation| records::generation(&root, &id.domain, generation))
+                .map(|generation| records::load_generation(&root, &id.domain, generation))
                 .transpose()?;
             let physical = args.physical_store_root.unwrap_or_else(physical_store);
             let source = if id.closure_source.starts_with("/nix/store/") {
@@ -284,7 +284,7 @@ pub(super) fn run(command: Request) -> Result<Value> {
                 approval_source: &args.approval_source,
                 activate: args.activate,
                 retain: args.retain,
-                previous_index: previous.as_ref().map(|manifest| &manifest["store"]),
+                previous_index: previous.as_ref().map(|manifest| &manifest.store.binding),
                 device: &args.store_device,
                 blob_device: &args.store_blob_device,
                 mountpoint: &args.store_mountpoint,

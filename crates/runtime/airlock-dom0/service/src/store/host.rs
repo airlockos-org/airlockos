@@ -7,8 +7,10 @@ use super::{
     HostReceipt, boot_artifacts, builder, database,
     fs::*,
     generations::{self, Admission},
-    records, views,
+    records::{self, manifest::GenerationManifest},
+    views::{self, ViewBinding},
 };
+use airlock_nix_core::build_cache::{BuilderDescriptor, BuilderSchema};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -179,7 +181,7 @@ fn admit(
     system: &str,
     registration: &str,
     incremental: bool,
-    previous: Option<&Value>,
+    previous: Option<&ViewBinding>,
 ) -> Result<generations::AdmittedGeneration> {
     let registered = builder::registration(registration)?;
     ensure!(
@@ -252,7 +254,11 @@ pub(super) fn publish(
     let previous = if running.try_exists()? {
         let running: Value = read(&running)?;
         let old = validate(root, root, &text(&running, "system")?, false)?;
-        Some(read::<Value>(&old.receipt().manifest)?["store"].clone())
+        Some(
+            read::<GenerationManifest>(&old.receipt().manifest)?
+                .store
+                .binding,
+        )
     } else {
         None
     };
@@ -339,11 +345,8 @@ pub(super) fn refresh_builder(
     incremental: bool,
     seed_role: Option<&str>,
     seed_metadata: Option<&Path>,
-) -> Result<Value> {
-    ensure!(
-        ["sys-ctrl", "usr-assistant"].contains(&role),
-        "invalid builder role"
-    );
+) -> Result<BuilderDescriptor> {
+    BuilderSchema::for_role(role)?;
     let fresh = !root
         .join("builders")
         .join(format!("{role}.json"))
@@ -353,12 +356,19 @@ pub(super) fn refresh_builder(
     } else {
         role
     };
-    let previous: Value = read(&root.join("builders").join(format!("{source}.json")))?;
-    let old_path = records::manifest_path(
-        root,
-        &format!("{source}-build-store"),
-        number(&previous, "generation")?,
-    )?;
+    BuilderSchema::for_role(source)?;
+    let descriptor_path = root.join("builders").join(format!("{source}.json"));
+    pool_path(root, &descriptor_path)?;
+    let previous: BuilderDescriptor = read(&descriptor_path)?;
+    previous.identity.check_role(source)?;
+    let namespace = previous.identity.domain.as_str();
+    let generation = previous.identity.generation.get();
+    let old_path = records::manifest_path(root, namespace, generation)?;
+    let old = records::load_generation(root, namespace, generation)?;
+    ensure!(
+        old.details.builder.as_ref() == Some(&previous),
+        "builder descriptor differs from committed generation"
+    );
     let directory = old_path.parent().context("missing old builder directory")?;
     let registration = builder::merge(&[
         &fs::read_to_string(directory.join("registration"))?,
@@ -377,19 +387,19 @@ pub(super) fn refresh_builder(
         None
     };
     let same_seed = seed_metadata.is_none() || seed_bytes == old_seed_bytes;
-    if !fresh && same_seed && previous["registration_sha256"] == hex(&Sha256::digest(&registration))
+    if !fresh
+        && same_seed
+        && previous.identity.registration_sha256.as_str() == hex(&Sha256::digest(&registration))
     {
         return Ok(previous);
     }
-    let old: Value = read(&old_path)?;
-
     let result = admit(
         root,
         &format!("{role}-build-store"),
-        &text(&old, "system")?,
+        old.system.as_str(),
         &registration,
         incremental,
-        Some(&old["store"]),
+        Some(&old.store.binding),
     )?;
 
     let manifest = &result.manifest;

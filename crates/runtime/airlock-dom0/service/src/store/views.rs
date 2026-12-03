@@ -595,7 +595,7 @@ pub(super) struct ViewRequest<'a> {
     /// Previously admitted objects whose payload bytes need not be reread.
     pub(super) trusted: &'a BTreeSet<String>,
     /// Prior view to authenticate before replacing it; cached file metadata is independent of membership.
-    pub(super) previous: Option<&'a Value>,
+    pub(super) previous: Option<&'a ViewBinding>,
 }
 
 // A temporary kernel mapping also needs a durable pin: process termination can
@@ -689,7 +689,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<Value> {
     {
         let depth = 0;
         if let Some(previous) = previous.filter(|_| !image_build()) {
-            attachment_map(root, previous)?;
+            verified_attachment(root, previous)?;
         }
         let order: Vec<_> = paths
             .iter()

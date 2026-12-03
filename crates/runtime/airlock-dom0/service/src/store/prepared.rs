@@ -319,14 +319,10 @@ pub(super) fn prepare_pool(
                 .context("invalid admission path")?
                 .to_owned(),
         );
-        if let Some(builder) = manifest
-            .details
-            .diagnostics
-            .get("builder")
-            .filter(|value| !value.is_null())
-        {
+        if let Some(builder) = &manifest.details.builder {
             files.insert(
-                Path::new(&text(builder, "metadata_image")?)
+                builder
+                    .metadata_image
                     .strip_prefix(runtime)?
                     .to_str()
                     .context("invalid builder path")?

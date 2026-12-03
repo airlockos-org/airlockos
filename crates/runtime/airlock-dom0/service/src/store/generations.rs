@@ -56,7 +56,7 @@ pub(super) struct Admission<'a> {
     /// Whether maintenance must retain the generation independently of selection.
     pub(super) retain: bool,
     /// Authenticated predecessor index for an additive builder transition.
-    pub(super) previous_index: Option<&'a Value>,
+    pub(super) previous_index: Option<&'a views::ViewBinding>,
     /// Guest-visible metadata block device.
     pub(super) device: &'a str,
     /// Guest-visible external package-data block device.
@@ -340,6 +340,7 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         }),
         provenance: None,
         verification: Some(verified),
+        builder: None,
         previous_generation: Some(previous.map(TryInto::try_into).transpose()?),
         diagnostics: [("created_at".into(), json!(now()))].into(),
     };

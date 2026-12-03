@@ -149,7 +149,7 @@ pub(crate) fn receive_build_cache(
     let views = publish_build_cache(&registration, gate, attempt, binding, |role, view| {
         saved(role, view)
     })?;
-    Ok((admission, serde_json::from_value(views)?))
+    Ok((admission, views))
 }
 
 /// Emit the same bounded duplex error used by ordinary artifact admission.
@@ -165,7 +165,7 @@ pub(crate) fn publish_build_cache(
     attempt: &str,
     binding: &str,
     mut saved: impl FnMut(&str, &serde_json::Value) -> anyhow::Result<()>,
-) -> anyhow::Result<serde_json::Value> {
+) -> anyhow::Result<airlock_nix_core::build_cache::BuilderViews> {
     use anyhow::ensure;
     let root = std::path::Path::new(host::POOL);
     fs::ensure_pool(root)?;
@@ -174,30 +174,23 @@ pub(crate) fn publish_build_cache(
         gate.executing(attempt, binding),
         "build publication lacks its durable execution gate"
     );
-    let mut views = serde_json::json!({});
-    for role in ["sys-ctrl", "usr-assistant"] {
+    let mut publish = |role, seed| {
         ensure!(
             gate.executing(attempt, binding),
             "build publication binding changed"
         );
-        let view = host::refresh_builder(
-            root,
-            role,
-            registration,
-            true,
-            if role == "usr-assistant" {
-                Some("sys-ctrl")
-            } else {
-                None
-            },
-            None,
-        )?;
+        let view = host::refresh_builder(root, role, registration, true, seed, None)?;
         // Each descriptor points only to an already committed, pinned, reference-complete
         // generation. A second-role failure leaves the first valid and retryable.
-        saved(role, &view)?;
-        views[role] = view;
-    }
-    Ok(views)
+        saved(role, &serde_json::to_value(&view)?)?;
+        anyhow::Ok(view)
+    };
+    let controller = publish("sys-ctrl", None)?;
+    let assistant = publish("usr-assistant", Some("sys-ctrl"))?;
+    Ok(airlock_nix_core::build_cache::BuilderViews {
+        controller,
+        assistant,
+    })
 }
 
 use crate::{
