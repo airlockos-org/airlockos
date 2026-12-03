@@ -51,9 +51,29 @@ fn evidence(
     machine: &Path,
     logical_machine: &Path,
     selection: &Selection,
-) -> Result<boot::Release> {
+) -> Result<(boot::Release, Generations)> {
     let release = state::Release::load(&release_path(machine, logical_machine, selection)?)?;
-    let staged: Generations = state::read(&release.path.join("staged.json"))?;
+    let staged_path = release.path.join("staged.json");
+    let staged = if !staged_path.try_exists()? && release.path == machine.join("baseline") {
+        None
+    } else {
+        state::read::<Option<Generations>>(&staged_path)?
+    };
+    let staged = match staged {
+        Some(map) => map,
+        None => {
+            // Early image baselines omitted this file. Candidates copied from them
+            // wrote null for the absent manifest field. A modern declaration must
+            // always have independent, typed staging evidence, even when empty.
+            let manifest: Value = state::read(&release.path.join("release.json"))?;
+            ensure!(
+                release.manifest.staged_generations.is_empty()
+                    && manifest.get("stagedGenerations").is_none(),
+                "missing generation map for an explicit staging declaration"
+            );
+            Generations::new()
+        }
+    };
     let status: Status = state::read(
         &machine
             .join("transactions")
@@ -61,15 +81,18 @@ fn evidence(
             .join("status.json"),
     )?;
 
-    Ok(boot::Release {
-        path: selection.release.to_string(),
-        host: release.manifest.host.to_string(),
-        profile: release.manifest.profile.to_string(),
-        fingerprint: release.fingerprint().to_string(),
-        declared: wire::guests(&release.manifest.staged_generations)?,
-        staged: wire::guests(&staged)?,
-        status: status.verified()?,
-    })
+    Ok((
+        boot::Release {
+            path: selection.release.to_string(),
+            host: release.manifest.host.to_string(),
+            profile: release.manifest.profile.to_string(),
+            fingerprint: release.fingerprint().to_string(),
+            declared: wire::guests(&release.manifest.staged_generations)?,
+            staged: wire::guests(&staged)?,
+            status: status.verified()?,
+        },
+        staged,
+    ))
 }
 
 /// Candidate binding may precede final status; a baseline checkpoint must already be restorable.
@@ -122,12 +145,9 @@ fn publish_snapshot(
 ) -> Result<bool> {
     let boot = receipt.observation()?;
     let selection: Option<Selection> = state::optional(&machine.join("selection.json"))?;
-    let release = selection
-        .as_ref()
-        .map(|s| evidence(machine, machine, s))
-        .transpose()?;
-    let staged: Generations = if let Some(s) = &selection {
-        state::read(&release_path(machine, machine, s)?.join("staged.json"))?
+    let (release, staged) = if let Some(selection) = &selection {
+        let (evidence, staged) = evidence(machine, machine, selection)?;
+        (Some(evidence), staged)
     } else {
         let mut staged = Generations::new();
         for directory in children(&root.join("domains"))? {
@@ -141,7 +161,7 @@ fn publish_snapshot(
                 staged.insert(domain.parse()?, generation.to_string().parse()?);
             }
         }
-        staged
+        (None, staged)
     };
     let fingerprint: Option<ReleaseFingerprint> = release
         .as_ref()
@@ -199,7 +219,7 @@ fn restore_with(
     };
     let release = binding
         .selection()
-        .map(|s| evidence(&machine, Path::new(host::MACHINE), s))
+        .map(|s| evidence(&machine, Path::new(host::MACHINE), s).map(|(release, _)| release))
         .transpose()?;
     let checked = binding.verified()?;
     let mut plan = Restoration::reconcile(&checked, &boot, release.as_ref())

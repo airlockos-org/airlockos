@@ -77,7 +77,7 @@ impl Fixture {
             "registration":"/pool/registration","registration_sha256":"b".repeat(64),
             "metadata_image":"/pool/metadata.erofs","metadata_image_sha256":"c".repeat(64),
             "blob_map":"/pool/map.json","blob_map_sha256":"d".repeat(64)});
-        let loaded = evidence(&machine, Path::new(host::MACHINE), &selection)?;
+        let (loaded, _) = evidence(&machine, Path::new(host::MACHINE), &selection)?;
         let binding = json!({"schema":"airlock.host-machine.v2","system":SYSTEM,"generation":2,
             "host_record":serde_json::from_value::<HostReceipt>(receipt.clone())?.binding()?,
             "selection":selection,"release_fingerprint":loaded.fingerprint,"staged":{"usr-home":7}});
@@ -230,6 +230,32 @@ fn legacy_bindings_cannot_skip_empty_guest_declarations_or_changed_staging() -> 
     Ok(())
 }
 
+/// Only the old writer's absent manifest declaration explains a null staging file.
+#[test]
+fn legacy_null_staging_requires_an_implicit_empty_manifest() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let machine = fixture.machine();
+    let candidate = machine.join("candidates/one");
+    let selection = serde_json::from_value(fixture.binding["selection"].clone())?;
+    write(&candidate.join("staged.json"), &Value::Null, 0o600)?;
+    assert!(evidence(&machine, Path::new(host::MACHINE), &selection).is_err());
+    let path = candidate.join("release.json");
+    let mut manifest: Value = state::read(&path)?;
+    manifest
+        .as_object_mut()
+        .unwrap()
+        .remove("stagedGenerations");
+    write(&path, &manifest, 0o600)?;
+    assert!(
+        evidence(&machine, Path::new(host::MACHINE), &selection)?
+            .1
+            .is_empty()
+    );
+    fs::remove_file(candidate.join("staged.json"))?;
+    assert!(evidence(&machine, Path::new(host::MACHINE), &selection).is_err());
+    Ok(())
+}
+
 /// Decoding rejects missing nullable fields, unsupported formats and malformed guest identities.
 #[test]
 fn boot_binding_protocol_is_typed_and_fail_closed() -> Result<()> {
@@ -267,7 +293,7 @@ fn boot_binding_protocol_is_typed_and_fail_closed() -> Result<()> {
     // The verified core checks mathematical entries as well as document equality.
     let decoded: BootBinding = serde_json::from_value(fixture.binding.clone())?;
     let boot = fixture.receipt.observation()?;
-    let observed = evidence(
+    let (observed, _) = evidence(
         &fixture.machine(),
         Path::new(host::MACHINE),
         decoded.selection().unwrap(),

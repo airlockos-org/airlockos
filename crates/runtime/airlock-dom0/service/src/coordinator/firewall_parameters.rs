@@ -131,10 +131,10 @@ impl Coordinator {
         );
         approval.scope.check(&plan)?;
 
-        let mut manifest: Value = state::read(&baseline.path.join("release.json"))?;
-        manifest["revision"] = json!(request.candidate.revision);
-        manifest["retireDomains"] = json!([]);
-        manifest["privateVolumeCopies"] = json!({});
+        let mut manifest = baseline.manifest.clone();
+        manifest.revision = request.candidate.revision.clone();
+        manifest.retire_domains.clear();
+        manifest.private_volume_copies.clear();
         let path = self.publish_candidate(&manifest, &topology, BTreeMap::new())?;
         ReleasePath::from_path(&path)
     }

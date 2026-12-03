@@ -224,11 +224,12 @@ impl Coordinator {
         let setup = fs::canonicalize("/run/current-system/sw/bin/airlock-setup-config")?;
         let coordinator = fs::canonicalize("/run/current-system/sw/bin/airlock-dom0-service")?;
         let manifest = json!({"schema":"airlock.machine-release.v1","profile":state::profile()?,"host":host,"setup":setup,"coordinator":coordinator,"revision":revision,"lockHash":lock_hash,"retireDomains":[],"trashRetentionDays":30});
-        let _: Manifest = serde_json::from_value(manifest.clone())?;
+        let manifest: Manifest = serde_json::from_value(manifest)?;
         let parent = self.state.join("baseline");
         state::directory(&parent)?;
         self.pin("baseline-host", Path::new(host.as_str()))?;
         state::save(&parent.join("topology.json"), &raw)?;
+        state::save(&parent.join("staged.json"), &manifest.staged_generations)?;
         state::save(&parent.join("release.json"), &manifest)
     }
 

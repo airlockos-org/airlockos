@@ -15,8 +15,7 @@ impl Coordinator {
     pub(super) fn local_candidate(&self, path: &Path) -> Result<PathBuf> {
         let r = Release::load(path)?;
         r.trust()?;
-        let manifest: Value = state::read(&r.path.join("release.json"))?;
-        self.publish_candidate(&manifest, &r.raw_topology, BTreeMap::new())
+        self.publish_candidate(&r.manifest, &r.raw_topology, BTreeMap::new())
     }
 
     pub(super) fn pin(&self, name: &str, path: &Path) -> Result<()> {
@@ -66,7 +65,7 @@ impl Coordinator {
 
     pub(super) fn publish_candidate(
         &self,
-        manifest: &Value,
+        manifest: &Manifest,
         topology: &Value,
         mut files: BTreeMap<&str, Value>,
     ) -> Result<PathBuf> {
@@ -74,9 +73,12 @@ impl Coordinator {
         let parent = self.state.join("candidates");
         state::directory(&parent)?;
         let path = parent.join(&id);
-        files.insert("release.json", manifest.clone());
+        files.insert("release.json", serde_json::to_value(manifest)?);
         files.insert("topology.json", topology.clone());
-        files.insert("staged.json", manifest["stagedGenerations"].clone());
+        files.insert(
+            "staged.json",
+            serde_json::to_value(&manifest.staged_generations)?,
+        );
         if path.try_exists()? {
             state::trusted(&path)?;
             for (name, expected) in &files {
@@ -144,10 +146,13 @@ impl Coordinator {
                 && roots.keys().collect::<BTreeSet<_>>() == linux,
             "admission receipts or root catalog differ from guests"
         );
-        let mut manifest: Value = state::read(&r.path.join("release.json"))?;
-        manifest["guestRootArtifacts"] = serde_json::to_value(&roots)?;
-        manifest["guestProvenance"] = json!({});
-        manifest["stagedGenerations"] = json!({});
+        let mut manifest = r.manifest.clone();
+        manifest.guest_root_artifacts = roots
+            .iter()
+            .map(|(name, root)| Ok((name.clone(), serde_json::to_value(root)?)))
+            .collect::<Result<_>>()?;
+        manifest.guest_provenance.clear();
+        manifest.staged_generations.clear();
         let requirements: BTreeMap<_, _> = r
             .topology
             .domains
@@ -194,12 +199,20 @@ impl Coordinator {
         );
         for bound in admissions.entries() {
             let source = bound.source();
-            manifest["guestProvenance"][bound.guest()] =
-                json!({"revision":source.revision,"lockHash":source.lock_hash});
-            manifest["stagedGenerations"][bound.guest()] = json!(bound.generation());
+            let name: GuestName = bound.guest().parse()?;
+            manifest.guest_provenance.insert(
+                name.clone(),
+                Provenance {
+                    revision: source.revision.parse()?,
+                    lock_hash: source.lock_hash.parse()?,
+                },
+            );
+            manifest
+                .staged_generations
+                .insert(name, bound.generation().try_into()?);
         }
         let mut prepared = Release::load(&r.path)?;
-        prepared.manifest = serde_json::from_value(manifest.clone())?;
+        prepared.manifest = manifest.clone();
         for (name, generation) in &prepared.manifest.staged_generations {
             self.validate_generation(&prepared, name, *generation, false)?;
         }
@@ -218,8 +231,15 @@ impl Coordinator {
             "published host differs from candidate"
         );
         let timings = host.timings.take().unwrap_or(json!({}));
-        manifest["hostPool"] = serde_json::to_value(host)?;
-        manifest["sourceRelease"] = json!(r.path);
+        manifest
+            .extra
+            .insert("hostPool".into(), serde_json::to_value(host)?);
+        manifest.source_release = Some(
+            r.path
+                .to_str()
+                .context("non-UTF-8 source release")?
+                .parse()?,
+        );
         let path = self.publish_candidate(
             &manifest,
             &r.raw_topology,
@@ -283,34 +303,38 @@ impl Coordinator {
             domain["prefs"]["kernelopts"] = json!(tokens.join(" "));
         }
 
-        let mut manifest: Value = state::read(&baseline.path.join("release.json"))?;
-        manifest
-            .as_object_mut()
-            .context("invalid baseline manifest")?
-            .remove("hostRepair");
+        let mut manifest = baseline.manifest.clone();
+        manifest.extra.remove("hostRepair");
         if let Ok(program) = std::env::var("AIRLOCK_DOM0_SERVICE") {
-            let _: StoreFile = program.parse()?;
-            manifest["coordinator"] = json!(program);
+            manifest.coordinator = Some(program.parse()?);
         }
-        manifest["revision"] = json!(revision);
-        manifest["lockHash"] = json!(lock_hash);
-        manifest["baseRelease"] = json!(baseline.path);
-        manifest["retireDomains"] = json!([]);
-        manifest["privateVolumeCopies"] = json!({});
-        for field in ["stagedGenerations", "guestRootArtifacts", "guestProvenance"] {
-            if manifest.get(field).is_none() {
-                manifest[field] = json!({});
-            }
-        }
-        manifest["stagedGenerations"][name.as_str()] = json!(generation);
-        manifest["guestRootArtifacts"][name.as_str()] =
-            serde_json::to_value(&receipt.root_artifact)?;
-        manifest["guestProvenance"][name.as_str()] =
-            json!({"revision":revision,"lockHash":lock_hash});
-        manifest["guestAdmission"] =
-            json!({"domain":name,"generation":generation,"manifest":info.manifest});
+        manifest.revision = revision.clone();
+        manifest.lock_hash = lock_hash.clone();
+        manifest
+            .extra
+            .insert("baseRelease".into(), json!(baseline.path));
+        manifest.retire_domains.clear();
+        manifest.private_volume_copies.clear();
+        manifest.staged_generations.insert(name.clone(), generation);
+        manifest
+            .guest_root_artifacts
+            .insert(name.clone(), serde_json::to_value(&receipt.root_artifact)?);
+        manifest.guest_provenance.insert(
+            name.clone(),
+            Provenance {
+                revision: revision.clone(),
+                lock_hash: lock_hash.clone(),
+            },
+        );
+        manifest.guest_admission = Some(GuestAdmission {
+            domain: name.clone(),
+            extra: BTreeMap::from([
+                ("generation".into(), json!(generation)),
+                ("manifest".into(), json!(info.manifest)),
+            ]),
+        });
         let mut prepared = Release::load(&baseline.path)?;
-        prepared.manifest = serde_json::from_value(manifest.clone())?;
+        prepared.manifest = manifest.clone();
         prepared.topology = serde_json::from_value(topology.clone())?;
         prepared.manifest.validate(&prepared.topology)?;
         self.validate_generation(&prepared, name, generation, false)?;

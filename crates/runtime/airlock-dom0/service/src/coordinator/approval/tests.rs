@@ -631,6 +631,10 @@ fn reviewed_firewall_change() -> Result<()> {
     fs::write("/etc/airlock/machine-profile", "usb-lab\n")?;
     let manifest_path = fixture.baseline.path.join("release.json");
     let mut baseline_manifest: Value = state::read(&manifest_path)?;
+    baseline_manifest
+        .as_object_mut()
+        .unwrap()
+        .remove("stagedGenerations");
     baseline_manifest["profile"] = json!("usb-lab");
     baseline_manifest["revision"] = json!("f".repeat(40));
     state::save(&manifest_path, &baseline_manifest)?;
@@ -660,6 +664,10 @@ fn reviewed_firewall_change() -> Result<()> {
     };
     let path = fixture.coordinator.firewall_settings_candidate(&request)?;
     let candidate = Release::load(path.as_path())?;
+    let staged =
+        state::read::<BTreeMap<GuestName, GenerationId>>(&candidate.path.join("staged.json"))?;
+    assert!(staged.is_empty());
+    assert_eq!(staged, candidate.manifest.staged_generations);
     assert_eq!(candidate.manifest.host, selected.manifest.host);
     assert_eq!(candidate.raw_topology, serde_json::to_value(after)?);
     assert_eq!(
