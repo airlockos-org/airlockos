@@ -13,7 +13,7 @@ use airlock_nix_core::{
         ApplyInputs, ArchivedConfiguration, ResolutionRecord, ResolvedConfiguration,
         setup::{SetupSchema, SetupSummary},
         system::{ApplyReceipt, ApplyStatus},
-        vault::{DeploymentArchiveReceipt, DeploymentAttempt},
+        vault::{AttemptSchema, DeploymentArchiveReceipt, DeploymentAttempt},
     },
     identity::{GitRevision, GuestName},
 };
@@ -225,7 +225,7 @@ impl Apply {
     /// Publish the compatibility apply receipt with both paths and embedded observations.
     fn receipt(&self, status: CheckStatus, reason: &str) -> Result<Value> {
         let commit = self.commit.as_ref().map_or("", GitRevision::as_str);
-        let mut receipt = json!({"schema":"airlock.config-apply.v1", "status":status,"reason":reason,"stage":self.stage,"staging":self.request.staging,"validator":self.request.validator,"vault":self.request.vault,"candidate_commit":commit,"deployment_id":self.deployment,"deployment_archive_service":io::setting("AIRLOCK_CONFIG_DEPLOYMENT_ARCHIVE_SERVICE","airlock.Config.ArchiveDeployment")});
+        let mut receipt = json!({"schema":AttemptSchema::Apply, "status":status,"reason":reason,"stage":self.stage,"staging":self.request.staging,"validator":self.request.validator,"vault":self.request.vault,"candidate_commit":commit,"deployment_id":self.deployment,"deployment_archive_service":io::setting("AIRLOCK_CONFIG_DEPLOYMENT_ARCHIVE_SERVICE","airlock.Config.ArchiveDeployment")});
         for (key, file, _) in ARTIFACTS.iter().chain(LOGS) {
             receipt[*key] = json!(self.operation.file(file));
         }
@@ -464,8 +464,6 @@ impl Apply {
     fn archive(&mut self, status: CheckStatus, reason: &str) -> Result<()> {
         #[derive(Serialize)]
         struct Archive<'a> {
-            /// Artifact schema checked by the vault.
-            schema: &'static str,
             /// Shared identity and outcome of the attempt being archived.
             #[serde(flatten)]
             attempt: DeploymentAttempt,
@@ -506,8 +504,8 @@ impl Apply {
             .collect::<String>();
         self.deployment = format!("{at}-{short}-{attempt}", short = &commit.as_str()[..12]);
         let mut record = Archive {
-            schema: "airlock.config-deployment.v1",
             attempt: DeploymentAttempt {
+                schema: AttemptSchema::Deployment,
                 status,
                 deployment_id: self.deployment.clone(),
                 candidate_commit: commit.clone(),

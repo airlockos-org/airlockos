@@ -12,7 +12,7 @@ use airlock_nix_core::{
         setup::SetupSummary,
         system::{ApplyReceipt, ApplyStatus},
         vault::{
-            CandidateArchiveReceipt, CandidateArchiveSchema, CandidateArchiveStatus,
+            AttemptSchema, CandidateArchiveReceipt, CandidateArchiveSchema, CandidateArchiveStatus,
             DeploymentArchiveReceipt, DeploymentArchiveSchema, DeploymentAttempt,
         },
     },
@@ -40,8 +40,8 @@ const CANDIDATE: &[&str] = &[
 
 /// Required deployment documents already accepted by the vault protocol.
 const DOCUMENTS: &[(&str, Option<&str>)] = &[
-    ("deployment.json", Some("airlock.config-deployment.v1")),
-    ("apply.json", Some("airlock.config-apply.v1")),
+    ("deployment.json", None),
+    ("apply.json", None),
     ("archive.json", None),
     ("setup.json", None),
     ("topology.json", Some("airlock.qubes-topology.v1")),
@@ -168,17 +168,18 @@ pub(super) fn init(config: &Config) -> Result<()> {
     if let Ok(latest) = fs::read_to_string(repo.join("latest-deployment"))
         && let Some(id) = latest.lines().next()
     {
-        let file = repo
-            .join("deployments")
-            .join(identity(id)?)
-            .join("deployment.json");
+        let id = identity(id)?;
+        let file = repo.join("deployments").join(id).join("deployment.json");
         if file.is_file() {
-            let record = io::read(&file)?;
-            let revision: GitRevision = record["candidate_commit"]
-                .as_str()
-                .context("latest deployment has no candidate commit")?
-                .parse()?;
-            current(&repo, &revision)?;
+            let record: DeploymentAttempt =
+                airlock_nix_core::state::read_json(&file, 16 * 1024 * 1024)?;
+            ensure!(
+                record.schema == AttemptSchema::Deployment
+                    && record.deployment_id == id
+                    && record.status == CheckStatus::Passed,
+                "latest deployment pointer has no matching successful deployment"
+            );
+            current(&repo, &record.candidate_commit)?;
             io::commit(
                 &repo,
                 &format!("record current config from deployment {id}"),
@@ -461,6 +462,10 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
         &temporary.path().join("deployment.json"),
         16 * 1024 * 1024,
     )?;
+    ensure!(
+        record.schema == AttemptSchema::Deployment,
+        "unsupported deployment artifact schema: deployment.json"
+    );
     let id = identity(&record.deployment_id)?;
     let status = record.status;
     let revision = record.candidate_commit;
@@ -475,7 +480,10 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
     let apply: DeploymentAttempt =
         airlock_nix_core::state::read_json(&temporary.path().join("apply.json"), 16 * 1024 * 1024)?;
     ensure!(
-        apply.status == status && apply.deployment_id == id && apply.candidate_commit == revision,
+        apply.schema == AttemptSchema::Apply
+            && apply.status == status
+            && apply.deployment_id == id
+            && apply.candidate_commit == revision,
         "apply outcome or identity differs from deployment"
     );
     ensure!(

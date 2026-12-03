@@ -4,9 +4,22 @@ use crate::{admission::CheckStatus, identity::GitRevision};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Documents that repeat a deployment's identity and outcome.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+pub enum AttemptSchema {
+    /// Deployment envelope sent to the vault.
+    #[serde(rename = "airlock.config-deployment.v1")]
+    Deployment,
+    /// Configuration apply report included as deployment evidence.
+    #[serde(rename = "airlock.config-apply.v1")]
+    Apply,
+}
+
 /// Attempt coordinates repeated in the deployment and apply archive documents.
 #[derive(Deserialize, Serialize)]
 pub struct DeploymentAttempt {
+    /// Protocol role of this document within the deployment archive.
+    pub schema: AttemptSchema,
     /// Reported outcome of applying the candidate.
     pub status: CheckStatus,
     /// Identity linking all records of the same attempt.
