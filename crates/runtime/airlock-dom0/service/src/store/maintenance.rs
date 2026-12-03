@@ -3,6 +3,7 @@
 
 use super::records::{
     manifest::{GenerationManifest, Status as ManifestStatus},
+    running::RunningRef,
     transaction::{PoolTransaction, Status as TransactionStatus},
 };
 use super::{
@@ -17,9 +18,13 @@ use airlock_deployment_core::retention::{
     runtime::Context as ReleaseContext,
     tracing::{Sources, Trace},
 };
+use airlock_nix_core::{
+    identity::{ClosureHash, GenerationId},
+    store_path::StorePath,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -40,9 +45,22 @@ struct Liveness {
     // Committed manifests indexed by their domain and generation.
     manifests: BTreeMap<(String, u64), (PathBuf, GenerationManifest)>,
     // Incomplete generation records retained for recovery rather than activation.
-    incomplete: Vec<Value>,
+    incomplete: Vec<IncompleteGeneration>,
     // Running references lacking a committed generation, reported without discarding pins.
     stale_running: Vec<PathBuf>,
+}
+
+/// Manifest coordinates held for recovery while admission is unfinished.
+#[derive(Deserialize, Serialize)]
+struct IncompleteGeneration {
+    /// Pool namespace that owns the generation.
+    domain: String,
+    /// Generation protected by the unfinished transaction.
+    generation: GenerationId,
+    /// Transaction retaining the generation's objects.
+    transaction: String,
+    /// Path to the uncommitted manifest.
+    manifest: PathBuf,
 }
 
 /// Authenticate each manifest's namespace and generation before it enters the inventory.
@@ -128,7 +146,12 @@ fn liveness(root: &Path, keep: usize) -> Result<(Liveness, ProtectionInventory)>
                 live.sources
                     .manifests
                     .push(tracing::manifest(root, &manifest)?);
-                live.incomplete.push(json!({"domain":domain,"generation":generation,"transaction":id,"manifest":path}));
+                live.incomplete.push(IncompleteGeneration {
+                    domain,
+                    generation: manifest.generation,
+                    transaction: id.to_owned(),
+                    manifest: path,
+                });
             }
         }
     }
@@ -415,7 +438,7 @@ pub(crate) struct CollectionReport {
     /// Runtime mappings that supplied stale diagnostic references.
     stale_runtime_view_refs: Vec<PathBuf>,
     /// Incomplete generation evidence protected for recovery.
-    in_progress_generations: Vec<Value>,
+    in_progress_generations: Vec<IncompleteGeneration>,
     /// Transaction identities with unfinished admissions.
     active_transaction_ids: BTreeSet<String>,
     /// Generations removed under verified reclaim requests.
@@ -1087,7 +1110,73 @@ pub(super) fn recover(root: &Path) -> Result<RecoveryReport> {
     })
 }
 
-pub(super) fn status(root: &Path) -> Result<Value> {
+/// Committed generation listed in a pool status report.
+#[derive(Serialize)]
+struct GenerationSummary {
+    /// Generation reported within its domain.
+    generation: u64,
+    /// Path to the committed manifest.
+    manifest: PathBuf,
+    /// Nix system path frozen into the generation.
+    system: StorePath,
+    /// Content identity of the store view, when recorded.
+    closure_hash: Option<ClosureHash>,
+    /// Object count recorded in the manifest, when available.
+    object_count: Option<u64>,
+    /// Filesystem presented by the runtime store.
+    filesystem: &'static str,
+    /// Backend supplying the immutable filesystem extents.
+    view_backend: &'static str,
+}
+
+#[derive(Serialize)]
+struct DomainSummary {
+    /// Currently selected generation, if any.
+    current: Option<u64>,
+    /// Committed generations and their view metadata for display.
+    generations: Vec<GenerationSummary>,
+}
+
+/// Observed state of the pool and its published generations.
+#[derive(Serialize)]
+pub(super) struct PoolStatus {
+    /// Version of the storage status protocol.
+    schema: &'static str,
+    /// Successful pool inspection.
+    status: &'static str,
+    /// Root of the inspected pool.
+    pool_root: PathBuf,
+    /// Count of published object metadata records.
+    object_count: usize,
+    /// Count of individual object fragments excluding the tar end marker.
+    object_blob_count: usize,
+    /// Fragment count under the historical segment-count field for objects.
+    object_segment_count: usize,
+    /// Directory containing physical segments.
+    segments_dir: PathBuf,
+    /// Total observed physical segments.
+    segment_count: usize,
+    /// Segments closed to further appends.
+    sealed_segment_count: usize,
+    /// Segments that can still accept appends.
+    open_segment_count: usize,
+    /// Bytes used across observed segments.
+    segment_bytes_total: u64,
+    /// Per-segment usage and protection evidence.
+    segments: Vec<SegmentSummary>,
+    /// Attached builder accounting and seed evidence.
+    builder_cache: Value,
+    /// Generation state grouped by domain.
+    domains: BTreeMap<String, DomainSummary>,
+    /// Persisted references protecting running generations.
+    running: Vec<RunningRef>,
+    /// Physical view references whose runtime identity could not be confirmed.
+    stale_runtime_view_refs: Vec<PathBuf>,
+    /// Available maintenance capability.
+    segment_compaction: &'static str,
+}
+
+pub(super) fn status(root: &Path) -> Result<PoolStatus> {
     let (live, _inventory) = liveness(root, 2)?;
     let locations = physical::locations(root, &live.trace)?;
     let physical::References {
@@ -1097,32 +1186,27 @@ pub(super) fn status(root: &Path) -> Result<Value> {
     } = physical::resolve(root, &live.trace, &locations)?;
     let inventory = inventory(root, &locations, &references)?;
 
-    #[derive(Serialize)]
-    struct DomainSummary {
-        // Currently selected generation, if any.
-        current: Option<u64>,
-        // Published generations and their view metadata for display.
-        generations: Vec<Value>,
-    }
-
     let mut domains = BTreeMap::new();
-    for ((domain, generation), (path, manifest)) in &live.manifests {
+    for ((domain, generation), (path, manifest)) in live.manifests {
         let summary = match domains.entry(domain) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(DomainSummary {
-                current: records::current(root, domain)?,
-                generations: Vec::new(),
-            }),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let current = records::current(root, entry.key())?;
+                entry.insert(DomainSummary {
+                    current,
+                    generations: Vec::new(),
+                })
+            }
         };
-        summary.generations.push(json!({
-            "generation": generation,
-            "manifest": path,
-            "system": manifest.system,
-            "closure_hash": manifest.store.closure_hash,
-            "object_count": manifest.store.object_count,
-            "filesystem": "erofs",
-            "view_backend": "erofs-objectmap",
-        }));
+        summary.generations.push(GenerationSummary {
+            generation,
+            manifest: path,
+            system: manifest.system,
+            closure_hash: manifest.store.closure_hash,
+            object_count: manifest.store.object_count,
+            filesystem: "erofs",
+            view_backend: "erofs-objectmap",
+        });
     }
 
     let objects = children(&root.join("objects/metadata"))?
@@ -1136,23 +1220,26 @@ pub(super) fn status(root: &Path) -> Result<Value> {
                 && p.file_stem().is_some_and(|s| s != ".tar-eof")
         })
         .count();
-    Ok(json!({
-        "schema": "airlock.closure-store.status.v1",
-        "status": "passed",
-        "pool_root": root,
-        "object_count": objects,
-        "object_blob_count": blobs,
-        "object_segment_count": blobs,
-        "segments_dir": root.join("objects/segments"),
-        "segment_count": inventory.len(),
-        "sealed_segment_count": inventory.iter().filter(|segment| segment.sealed).count(),
-        "open_segment_count": inventory.iter().filter(|segment| !segment.sealed).count(),
-        "segment_bytes_total": inventory.iter().map(|segment| segment.used_bytes).sum::<u64>(),
-        "segments": inventory,
-        "builder_cache": super::build_cache::summary(root)?,
-        "domains": domains,
-        "running": records::running_refs(root)?.iter().map(|(_,v)|v).collect::<Vec<_>>(),
-        "stale_runtime_view_refs": stale,
-        "segment_compaction": "available",
-    }))
+    Ok(PoolStatus {
+        schema: "airlock.closure-store.status.v1",
+        status: "passed",
+        pool_root: root.to_path_buf(),
+        object_count: objects,
+        object_blob_count: blobs,
+        object_segment_count: blobs,
+        segments_dir: root.join("objects/segments"),
+        segment_count: inventory.len(),
+        sealed_segment_count: inventory.iter().filter(|segment| segment.sealed).count(),
+        open_segment_count: inventory.iter().filter(|segment| !segment.sealed).count(),
+        segment_bytes_total: inventory.iter().map(|segment| segment.used_bytes).sum(),
+        segments: inventory,
+        builder_cache: super::build_cache::summary(root)?,
+        domains,
+        running: records::running_refs(root)?
+            .into_iter()
+            .map(|(_, reference)| reference)
+            .collect(),
+        stale_runtime_view_refs: stale,
+        segment_compaction: "available",
+    })
 }

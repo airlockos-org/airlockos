@@ -24,7 +24,11 @@ use airlock_nix_core::{
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{fs, path::Path, time::Instant};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 /// Inputs fixed by the caller before a new immutable generation is admitted.
 pub(super) struct Admission<'a> {
@@ -623,53 +627,149 @@ pub(super) fn describe(root: &Path, domain: &str, generation: u64) -> Result<Val
     })?)
 }
 
+/// Selection result and the complete store evidence exposed by the CLI.
+#[derive(Serialize)]
+struct SelectionReport<'a> {
+    /// Wire schema for switching forward or rolling back.
+    schema: &'static str,
+    /// Successful validation of the requested selection.
+    status: CheckStatus,
+    /// Namespace root holding both generations.
+    pool_root: &'a Path,
+    /// Domain whose current pointer will change.
+    domain: &'a str,
+    /// Previously selected generation, if present.
+    previous_generation: Option<u64>,
+    /// Generation chosen by this command.
+    current_generation: u64,
+    /// Path to the selected committed manifest.
+    manifest: PathBuf,
+    /// Nix system path named in that manifest.
+    system: &'a StorePath,
+    /// Configured source of the generation's root disk, when recorded.
+    root_source: Option<&'a str>,
+    /// Kernel selected for the generation, when recorded.
+    kernel_name: Option<&'a str>,
+    /// Complete view evidence, including store adapter properties.
+    store: &'a serde_json::Map<String, Value>,
+    /// Generation-local view image if recorded.
+    view_image: Option<&'a str>,
+    /// Canonical image shared across views if recorded.
+    canonical_view_image: Option<&'a Path>,
+}
+
 pub(super) fn switch(root: &Path, domain: &str, generation: u64, rollback: bool) -> Result<Value> {
     let manifest = records::load_generation(root, domain, generation)?;
     records::verified_root_image(root, manifest.details.root.as_ref())?;
     let previous = records::current(root, domain)?;
 
-    let store = serde_json::to_value(&manifest.store)?;
-    let mut result = store.clone();
-    for (key, value) in json!({
-        "schema": if rollback { "airlock.closure-store.rollback.v1" } else { "airlock.closure-store.switch.v1" },
-        "status": CheckStatus::Passed,
-        "pool_root": root,
-        "domain": domain,
-        "previous_generation": previous,
-        "current_generation": generation,
-        "manifest": records::manifest_path(root,domain,generation)?,
-        "system": manifest.system,
-        "root_source": manifest.details.root_source(),
-        "kernel_name": manifest.details.kernel_name(),
-        "store": store,
-        "view_image": manifest.store.image,
-        "canonical_view_image": manifest.store.canonical_image,
-    }).as_object().context("invalid switch result")? {
-        result[key] = value.clone();
-    }
+    let mut result = serde_json::to_value(&manifest.store)?;
+    let store = result
+        .as_object_mut()
+        .context("invalid selection store evidence")?;
+    let report = SelectionReport {
+        schema: if rollback {
+            "airlock.closure-store.rollback.v1"
+        } else {
+            "airlock.closure-store.switch.v1"
+        },
+        status: CheckStatus::Passed,
+        pool_root: root,
+        domain,
+        previous_generation: previous,
+        current_generation: generation,
+        manifest: records::manifest_path(root, domain, generation)?,
+        system: &manifest.system,
+        root_source: manifest.details.root_source(),
+        kernel_name: manifest.details.kernel_name(),
+        store,
+        view_image: manifest.store.image.as_deref(),
+        canonical_view_image: manifest.store.canonical_image.as_deref(),
+    };
+    // Validate serialization before switching the pointer. Fixed report fields
+    // take precedence over any same-named fields in the flattened store evidence.
+    let Value::Object(fields) = serde_json::to_value(report)? else {
+        anyhow::bail!("invalid selection report")
+    };
+    store.extend(fields);
     records::select(root, domain, generation)?;
     Ok(result)
 }
 
-/// Recheck manual retention under the pool lock; an uncertain retry never overwrites it.
-pub(super) fn release_automatic(
-    root: &Path,
-    domain: &str,
+/// Outcome when the protected generation already has the required retention.
+#[derive(Serialize)]
+pub(super) struct UnchangedRetention<'a> {
+    /// Indicates that no automatic pin release was authorized.
+    status: &'static str,
+    /// Namespace that owns the generation.
+    domain: &'a str,
+    /// Generation whose protection was checked.
+    generation: u64,
+}
+
+/// Automatic retention can release a pin or leave existing protection in effect.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum AutomaticRetention<'a> {
+    /// An existing pin was changed.
+    Released(RetentionReport<'a>),
+    /// The pin was left as recorded.
+    Unchanged(UnchangedRetention<'a>),
+}
+
+/// Recheck manual retention under the pool lock before releasing an automatic pin.
+pub(super) fn release_automatic<'a>(
+    root: &'a Path,
+    domain: &'a str,
     generation: u64,
     references: Vec<airlock_deployment_core::retention::Protection>,
-) -> Result<Value> {
+) -> Result<AutomaticRetention<'a>> {
     use airlock_deployment_core::retention::ProtectedGenerations;
     let manifest = records::load_generation(root, domain, generation)?;
     let (candidate, pin) = manifest.retention_candidate()?;
     let protection = ProtectedGenerations::new(references).context("invalid protection set")?;
-    let request = protection.release(candidate, pin);
-    match request {
-        Some(request) => retention(root, request.domain(), request.generation(), false),
-        None => Ok(json!({"status":"unchanged", "domain":domain, "generation":generation})),
-    }
+    let Some(request) = protection.release(candidate, pin) else {
+        return Ok(AutomaticRetention::Unchanged(UnchangedRetention {
+            status: "unchanged",
+            domain,
+            generation,
+        }));
+    };
+    Ok(AutomaticRetention::Released(retention(
+        root,
+        request.domain(),
+        request.generation(),
+        false,
+    )?))
 }
 
-pub(super) fn retention(root: &Path, domain: &str, generation: u64, retain: bool) -> Result<Value> {
+/// Receipt for a durable change to a generation's retention pin.
+#[derive(Serialize)]
+pub(super) struct RetentionReport<'a> {
+    /// Version of the retention receipt.
+    schema: &'static str,
+    /// Successful pin publication.
+    status: CheckStatus,
+    /// Pool holding the updated manifest.
+    pool_root: &'a Path,
+    /// Namespace owning the updated generation.
+    domain: String,
+    /// Generation whose retention was set.
+    generation: u64,
+    /// Retention state before the update.
+    previous_retain: bool,
+    /// Retention state written by this call.
+    retain: bool,
+    /// Path to the updated manifest.
+    manifest: PathBuf,
+}
+
+pub(super) fn retention<'a>(
+    root: &'a Path,
+    domain: &str,
+    generation: u64,
+    retain: bool,
+) -> Result<RetentionReport<'a>> {
     let path = records::manifest_path(root, domain, generation)?;
     let mut manifest = records::load_generation(root, domain, generation)?;
     let retention = manifest
@@ -679,16 +779,16 @@ pub(super) fn retention(root: &Path, domain: &str, generation: u64, retain: bool
     retention.retain = retain;
     retention.updated_at = Some(now());
     write(&path, &manifest, 0o644)?;
-    Ok(json!({
-        "schema": "airlock.closure-store.retention.v1",
-        "status": "passed",
-        "pool_root": root,
-        "domain": domain,
-        "generation": generation,
-        "previous_retain": previous,
-        "retain": retain,
-        "manifest": path,
-    }))
+    Ok(RetentionReport {
+        schema: "airlock.closure-store.retention.v1",
+        status: CheckStatus::Passed,
+        pool_root: root,
+        domain: domain.to_owned(),
+        generation,
+        previous_retain: previous,
+        retain,
+        manifest: path,
+    })
 }
 
 pub(super) fn retire(root: &Path, domain: &str, generation: u64) -> Result<Value> {

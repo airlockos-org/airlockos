@@ -322,11 +322,21 @@ pub(super) fn run(command: Request) -> Result<Value> {
         Operation::ReleaseAutomatic {
             generation: g,
             protections,
-        } => generations::release_automatic(&root, &g.domain, g.generation, protections.decode()),
+        } => Ok(serde_json::to_value(generations::release_automatic(
+            &root,
+            &g.domain,
+            g.generation,
+            protections.decode(),
+        )?)?),
         Operation::SetRetention {
             generation: g,
             retain,
-        } => generations::retention(&root, &g.domain, g.generation, retain),
+        } => Ok(serde_json::to_value(generations::retention(
+            &root,
+            &g.domain,
+            g.generation,
+            retain,
+        )?)?),
         Operation::MarkRunning {
             generation: g,
             volume,
@@ -358,7 +368,7 @@ pub(super) fn run(command: Request) -> Result<Value> {
             &root_source,
             generation,
         )?)?),
-        Operation::Status(_) => maintenance::status(&root),
+        Operation::Status(_) => Ok(serde_json::to_value(maintenance::status(&root)?)?),
         Operation::Recover(_) => {
             super::segments::with_verification(|| maintenance::recover(&root))?.into_value()
         }
