@@ -170,13 +170,7 @@ fn supervise(phase: GuestState, domain: &GuestName, detail: &str) -> Result<()> 
                 "boot-supervisor".into(),
                 "guest".into(),
                 domain.as_str().into(),
-                match phase {
-                    GuestState::Waiting => "waiting",
-                    GuestState::Starting => "starting",
-                    GuestState::Ready => "ready",
-                    GuestState::Failed => "failed",
-                }
-                .into(),
+                phase.as_str().into(),
                 detail.into(),
             ],
             Duration::from_secs(60),

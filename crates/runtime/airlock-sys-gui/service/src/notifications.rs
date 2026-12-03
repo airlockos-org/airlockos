@@ -1,6 +1,7 @@
 //! Show background startup progress and recoverable failures through native desktop notifications.
 
 use crate::startup;
+use airlock_machine_core::boot::status::BootStatus;
 use airlock_vm_service::support;
 use anyhow::Result;
 use std::{process::Command, thread, time::Duration};
@@ -39,7 +40,7 @@ pub(crate) fn execute() -> Result<()> {
     loop {
         match startup::read(Duration::from_secs(20)) {
             Ok(state) => {
-                if state.status == "complete" {
+                if state.status == BootStatus::Complete {
                     if !previous.is_empty() {
                         let _ = progress(
                             "Background startup complete",
@@ -50,7 +51,7 @@ pub(crate) fn execute() -> Result<()> {
                     }
                     return Ok(());
                 }
-                if state.desktop_ready && state.status == "working" {
+                if state.desktop_ready && state.status == BootStatus::Working {
                     let detail = state.progress();
                     if detail != previous {
                         notification =
@@ -58,7 +59,7 @@ pub(crate) fn execute() -> Result<()> {
                         previous = detail;
                     }
                 }
-                if state.desktop_ready && state.status == "degraded" {
+                if state.desktop_ready && state.status == BootStatus::Degraded {
                     let mut command = command();
                     if let Some(identifier) = notification {
                         command.arg(format!("--replace-id={identifier}"));

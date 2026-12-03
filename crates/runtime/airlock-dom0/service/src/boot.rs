@@ -9,13 +9,16 @@ mod model;
 
 use crate::{coordinator::Coordinator, process::Runner, state};
 use airlock_deployment_core::boot::acceptance::Scope;
-use airlock_machine_core::boot::BootInputs;
+pub(crate) use airlock_machine_core::boot::status::GuestState;
+use airlock_machine_core::boot::{
+    BootInputs,
+    status::{BootStatus as Status, DesktopGuest, DesktopStatus},
+};
 use airlock_nix_core::identity::GuestName;
 use airlock_nix_core::state::{OperationKind, OperationLock, OperationOwner, StateStore};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
-pub(crate) use model::GuestState;
-use model::{Attempt, AttemptId, Current, Status};
+use model::{Attempt, AttemptId, Current};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -68,7 +71,6 @@ enum Action {
         // Guest selected by the trusted boot coordinator.
         name: GuestName,
         // Readiness observation, never inferred from process existence alone.
-        #[arg(value_enum)]
         phase: GuestState,
         // Human-readable explanation of the observed checkpoint.
         detail: String,
@@ -570,7 +572,7 @@ impl Supervisor {
         Ok(())
     }
 
-    fn desktop_guests(&self, current: Option<&Attempt>) -> Result<Vec<Value>> {
+    fn desktop_guests(&self, current: Option<&Attempt>) -> Result<Vec<DesktopGuest>> {
         let path = std::env::var_os("AIRLOCK_BOOT_TOPOLOGY")
             .map(PathBuf::from)
             .unwrap_or_else(|| "/run/airlock/startup/topology.json".into());
@@ -605,7 +607,11 @@ impl Supervisor {
                         .copied()
                         .unwrap_or_default()
                 };
-                json!({"name":name,"phase":phase,"applications":applications})
+                DesktopGuest {
+                    name,
+                    phase,
+                    applications,
+                }
             })
             .collect())
     }
@@ -641,12 +647,21 @@ pub(crate) fn execute(request: Request, coordinator: &Coordinator) -> Result<Val
         Action::DesktopStatus => {
             let state = s.read(&s.id)?;
             let guests = s.desktop_guests(state.as_ref())?;
-            return Ok(
-                json!({"boot_id":s.id,"guests":guests,"status":state.as_ref().map_or(Status::Working, |v| v.status),
-                    "desktop_ready":state.as_ref().is_some_and(|v| v.desktop_ready),
-                    "stage":state.as_ref().map_or("starting", |v| v.stage.as_str()),
-                    "detail":state.as_ref().map_or("", |v| v.detail.as_str())}),
-            );
+            let mut reply = DesktopStatus {
+                boot_id: s.id.to_string(),
+                guests,
+                status: Status::Working,
+                desktop_ready: false,
+                stage: "starting".into(),
+                detail: String::new(),
+            };
+            if let Some(state) = state {
+                reply.status = state.status;
+                reply.desktop_ready = state.desktop_ready;
+                reply.stage = state.stage;
+                reply.detail = state.detail;
+            }
+            return Ok(serde_json::to_value(reply)?);
         }
         Action::Snapshot { label } => {
             s.snapshot(&s.id, &label, None)?;

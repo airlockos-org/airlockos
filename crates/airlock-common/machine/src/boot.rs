@@ -13,6 +13,8 @@ pub mod artifacts;
 
 pub mod startup;
 
+pub mod status;
+
 /// Image verifier's selected generations for boot. Dom0 rechecks these on the live machine.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct BootHandoff {

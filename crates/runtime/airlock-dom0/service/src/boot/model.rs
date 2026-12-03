@@ -1,10 +1,10 @@
 //! Boot attempts distinguish hardware startup failure from an already usable desktop.
 //! Persisted statuses are observations; only an explicit recovery acknowledgement clears the next-boot gate.
 
+use airlock_machine_core::boot::status::{BootStatus as Status, GuestState};
 use airlock_nix_core::identity::GuestName;
 use airlock_nix_core::state::ResourceKey;
 use anyhow::{Result, ensure};
-use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
@@ -43,34 +43,6 @@ impl fmt::Display for AttemptId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
-}
-
-/// Readiness outcome distinguishing critical startup from optional background work.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(super) enum Status {
-    #[default]
-    Working,
-    Failed,
-    Interrupted,
-    RecoveryRequired,
-    Complete,
-    Degraded,
-}
-
-/// Observed startup checkpoint for one guest, independent of desktop menu publication.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum GuestState {
-    /// Startup has not yet reached this guest.
-    #[default]
-    Waiting,
-    /// Qubes is starting the guest or its required services.
-    Starting,
-    /// The running generation and required services passed readiness checks.
-    Ready,
-    /// The latest attempt to start or verify this guest failed.
-    Failed,
 }
 
 /// Durable observations used to diagnose the attempt and gate unsafe automatic retries.
