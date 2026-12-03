@@ -1,4 +1,4 @@
-//! Journal versions distinguish missing historical evidence from damaged current authority.
+//! The current journal requires complete typed authority and guest selections.
 
 use airlock_machine_core::model::JournalMetadata;
 use serde_json::{Value, json};
@@ -41,17 +41,4 @@ fn current_journal_requires_guest_selections_and_closed_classification() {
             "accepted {change}"
         );
     }
-}
-
-/// Historical v2 stays readable, without claiming that it contains concrete guest selections.
-#[test]
-fn historical_journal_without_guest_snapshot_remains_inspectable() {
-    let mut historical = metadata();
-    historical["native_coordinator"] = json!("airlock-dom0-service-v2");
-    historical
-        .as_object_mut()
-        .unwrap()
-        .remove("guest_generations");
-    let decoded: JournalMetadata = serde_json::from_value(historical).unwrap();
-    assert!(decoded.details.guest_generations.is_none());
 }

@@ -1146,7 +1146,12 @@ fn pool_verification_and_segment_packing_preserve_admission_boundaries() -> Resu
                 .join(name)
                 .with_extension("json"),
         )?;
-        segments.insert(value["segment_id"].clone().as_str().unwrap().to_owned());
+        segments.insert(
+            value["locations"][0]["segment_id"]
+                .as_str()
+                .context("segment ID")?
+                .to_owned(),
+        );
     }
     assert_eq!(segments.len(), 1);
     let status = store.run(&["pool", "status", "--pool-root", store.pool_text()])?;

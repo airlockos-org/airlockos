@@ -466,8 +466,16 @@ fn full_artifact_is_retained_inactive() -> Result<()> {
             )
         })
         .collect::<Result<_>>()?;
-    assert_eq!(fragments[0]["segment_id"], fragments[1]["segment_id"]);
-    assert_ne!(fragments[1]["segment_id"], fragments[2]["segment_id"]);
+    let ids: Vec<_> = fragments
+        .iter()
+        .map(|fragment| {
+            fragment["locations"][0]["segment_id"]
+                .as_str()
+                .context("segment ID")
+        })
+        .collect::<Result<_>>()?;
+    assert_eq!(ids[0], ids[1]);
+    assert_ne!(ids[1], ids[2]);
     assert_eq!(receipt["retained"], true);
     assert_eq!(receipt["activated"], false);
     assert_eq!(receipt["objects_admitted"], 3);
