@@ -7,12 +7,12 @@ use airlock_nix_core::{
         ArtifactHashes, CheckKind, CheckOutcome, PreparedArchive, PreparedSource, ValidationCheck,
         ValidationRecord, ValidationSchema, ValidatorRole, file_hash,
         system::{Dom0, SourceDescriptor, SystemConfiguration, activation_path, direct_path},
+        topology::EvaluatedTopology,
     },
     identity::GitRevision,
     runtime::process,
 };
 use anyhow::{Result, ensure};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -136,7 +136,7 @@ fn nix(
 /// The evaluator emits separate topology and host documents. Host decisions consume the shared schema.
 enum EvaluatedConfiguration {
     /// Evaluated integration fields with source descriptors checked at the reference boundary.
-    Topology(Value),
+    Topology(Box<EvaluatedTopology>),
     /// Checked schema for the emitted host declarations and plan.
     System(Box<SystemConfiguration>),
 }
@@ -148,30 +148,26 @@ impl EvaluatedConfiguration {
             let system = airlock_nix_core::state::read_json(path, 16 * 1024 * 1024)?;
             return Ok(Self::System(Box::new(system)));
         }
-        let value = io::read(path)?;
-        ensure!(
-            value["schema"] == "airlock.qubes-topology.v1"
-                && ["templates", "kernels", "prefs", "domains", "qrexec_policy"]
-                    .iter()
-                    .all(|key| value[*key].is_object())
-                && value["qrexec_policy"]["rules"].is_array(),
-            "invalid evaluated topology schema"
-        );
-        Ok(Self::Topology(value))
+        let topology = airlock_nix_core::state::read_json(path, 16 * 1024 * 1024)?;
+        Ok(Self::Topology(Box::new(topology)))
     }
 
     /// Select only declared source references from the decoded document.
     fn references(&self) -> Result<Vec<String>> {
+        let mut output = Vec::new();
         match self {
-            Self::Topology(topology) => topology_references(topology),
+            Self::Topology(topology) => {
+                for source in topology.sources() {
+                    add_reference(source, &mut output)?;
+                }
+            }
             Self::System(system) => {
-                let mut output = Vec::new();
                 for (_, source) in system.dom0.sources() {
                     add_reference(source, &mut output)?;
                 }
-                Ok(output)
             }
         }
+        Ok(output)
     }
 }
 
@@ -183,33 +179,6 @@ fn add_reference(source: &SourceDescriptor, output: &mut Vec<String>) -> Result<
         output.push(attr.into());
     }
     Ok(())
-}
-
-/// Collect the source references allowed to be evaluated for a candidate topology.
-fn topology_references(value: &Value) -> Result<Vec<String>> {
-    let mut output = Vec::new();
-    let mut add = |descriptor: &Value| -> Result<()> {
-        if !descriptor.is_null() {
-            add_reference(&SourceDescriptor::deserialize(descriptor)?, &mut output)?;
-        }
-        Ok(())
-    };
-    if let Some(templates) = value["templates"].as_object() {
-        for template in templates.values() {
-            add(template)?;
-        }
-    }
-    if let Some(domains) = value["domains"].as_object() {
-        for domain in domains
-            .values()
-            .filter(|domain| domain["backend"]["type"] == "nix-closure")
-        {
-            for name in ["system", "kernel", "initrd", "modules", "root", "store"] {
-                add(&domain["backend"][name])?;
-            }
-        }
-    }
-    Ok(output)
 }
 
 /// Reject unsafe/missing direct host sources without executing their activation programs.

@@ -20,6 +20,8 @@ pub mod setup;
 
 pub mod references;
 
+pub mod topology;
+
 /// Admitted local source trees used to compile an editable configuration candidate.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -702,14 +704,10 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8], origin: &str) -> Result<
 fn documents(topology: &[u8], system: &[u8]) -> Result<(Value, Value)> {
     let topology: Value = decode(topology, "topology.json")?;
     let system: Value = decode(system, "system.json")?;
-    if topology["schema"] != "airlock.qubes-topology.v1"
-        || !["templates", "kernels", "prefs", "domains"]
-            .iter()
-            .all(|k| topology[*k].is_object())
-        || !topology["qrexec_policy"]["rules"].is_array()
-    {
-        return Err(invalid("supported evaluated topology"));
-    }
+    topology::EvaluatedTopology::deserialize(&topology).map_err(|source| Error::Json {
+        path: "topology.json".into(),
+        source,
+    })?;
     system::SystemConfiguration::deserialize(&system).map_err(|source| Error::Json {
         path: "system.json".into(),
         source,
