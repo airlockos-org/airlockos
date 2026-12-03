@@ -1,0 +1,164 @@
+//! Physical segment metadata shared by append, recovery, views, and retirement.
+
+use super::{blob, metadata, read};
+use airlock_deployment_core::retention::segments::{Candidate, State};
+use airlock_nix_core::identity::FileHash;
+use anyhow::{Context, Result, ensure};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, value::StrDeserializer},
+};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+#[derive(Deserialize, Serialize)]
+pub(in crate::store) enum Schema {
+    /// Physical segment backed by a single pool blob.
+    #[serde(rename = "airlock.closure-store.segment.v1")]
+    V1,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::store) enum Status {
+    /// New extents may still be appended.
+    Open,
+    /// The recorded backing file has been sealed.
+    Sealed,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Sealed => "sealed",
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(in crate::store) struct Header {
+    /// Supported physical metadata format.
+    #[serde(deserialize_with = "wire_string")]
+    pub schema: Schema,
+    /// Numeric identity that must match the metadata filename.
+    pub id: String,
+    /// Physical backing file, checked against the selected pool and identity.
+    pub blob: PathBuf,
+    /// Stage reported by the append and seal writers.
+    #[serde(deserialize_with = "wire_string")]
+    pub status: Status,
+    /// Redundant evidence checked against the recorded status before use.
+    pub sealed: bool,
+}
+
+fn wire_string<'de, D: Deserializer<'de>, T: DeserializeOwned>(decoder: D) -> Result<T, D::Error> {
+    let name = String::deserialize(decoder)?;
+    T::deserialize(StrDeserializer::new(&name))
+}
+
+impl Header {
+    /// Read physical identity and lifecycle without allocating the append inventory.
+    pub(in crate::store) fn load(root: &Path, id: &str) -> Result<Self> {
+        let record: Self = read(&metadata(root, id)?)?;
+        record.check(root, id)?;
+        Ok(record)
+    }
+
+    fn check(&self, root: &Path, id: &str) -> Result<()> {
+        ensure!(self.id == id, "segment record identity mismatch");
+        ensure!(
+            self.blob == blob(root, id)?,
+            "segment record names another pool or blob"
+        );
+        self.state()?;
+        Ok(())
+    }
+
+    /// Carry the verified lifecycle and the exact identity into retirement planning.
+    pub(in crate::store) fn candidate(&self) -> Result<Candidate> {
+        Ok(Candidate {
+            id: self.id.clone(),
+            state: self.state()?,
+        })
+    }
+
+    fn state(&self) -> Result<State> {
+        State::decode(self.status.as_str(), self.sealed)
+            .context("unknown or contradictory segment lifecycle")
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(in crate::store) struct Record {
+    /// Physical identity and lifecycle, kept flat in the existing wire format.
+    #[serde(flatten)]
+    pub header: Header,
+    /// Append accounting and informational details.
+    #[serde(flatten)]
+    pub details: Details,
+}
+
+impl Record {
+    /// Read append accounting together with its checked physical identity and lifecycle.
+    pub(in crate::store) fn load(root: &Path, id: &str) -> Result<Self> {
+        let record: Self = read(&metadata(root, id)?)?;
+        record.header.check(root, id)?;
+        Ok(record)
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub(in crate::store) struct Details {
+    /// Time of creation, for recovery diagnostics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    /// Transaction that allocated this segment, used to find abandoned append targets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by_transaction: Option<String>,
+    /// Intended capacity before rolling over to a new segment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_bytes: Option<u64>,
+    /// Last published backing length, including alignment gaps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_bytes: Option<u64>,
+    /// Published extent count, checked before updating append accounting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_count: Option<u64>,
+    /// Descriptions of recorded extents. Deletion uses the independent live reference index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objects: Option<Vec<Member>>,
+    /// Whether the segment is reserved for a large object or a received artifact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oversized: Option<bool>,
+    /// Last append update, for display.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    /// Published time of sealing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sealed_at: Option<String>,
+    /// Transaction that changed this segment to sealed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sealed_by_transaction: Option<String>,
+    /// Reason the seal was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seal_reason: Option<String>,
+    /// Descriptive flags and other diagnostic extensions preserved on rewrite.
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(in crate::store) struct Member {
+    /// Object entry associated with these physical bytes.
+    pub entry: String,
+    /// Byte offset in the segment.
+    pub offset: u64,
+    /// Length of the recorded fragment.
+    pub size: u64,
+    /// Digest of exactly this range.
+    pub sha256: FileHash,
+}

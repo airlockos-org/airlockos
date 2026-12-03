@@ -21,6 +21,10 @@ mod location;
 
 pub(super) use location::History;
 
+mod record;
+
+pub(super) use record::{Header as SegmentHeader, Record as SegmentRecord};
+
 /// Claimed physical identity of one immutable fragment inside a pool segment.
 /// Use `check_extent` before relying on the current backing bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,15 +103,11 @@ pub(super) fn ids(root: &Path) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-fn write_meta(root: &Path, id: &str, value: &Value) -> Result<()> {
+fn write_meta(root: &Path, value: &SegmentRecord) -> Result<()> {
     write(
-        &metadata(root, id)?,
+        &metadata(root, &value.header.id)?,
         value,
-        if value["sealed"] == true {
-            0o444
-        } else {
-            0o600
-        },
+        if value.header.sealed { 0o444 } else { 0o600 },
     )
 }
 
@@ -132,23 +132,30 @@ fn create(root: &Path, target: u64, transaction: &str, oversized: bool) -> Resul
     sync_dir(path.parent().context("missing segment parent")?)?;
     write_meta(
         root,
-        &id,
-        &json!({
-            "schema": "airlock.closure-store.segment.v1",
-            "id": id,
-            "blob": path,
-            "status": "open",
-            "sealed": false,
-            "created_at": now(),
-            "created_by_transaction": transaction,
-            "target_bytes": target,
-            "used_bytes": 0,
-            "object_count": 0,
-            "objects": [],
-            "oversized": oversized,
-            "append_only_while_open": true,
-            "immutable_after_seal": true,
-        }),
+        &SegmentRecord {
+            header: SegmentHeader {
+                schema: record::Schema::V1,
+                id: id.clone(),
+                blob: path,
+                status: record::Status::Open,
+                sealed: false,
+            },
+            details: record::Details {
+                created_at: Some(now()),
+                created_by_transaction: Some(transaction.into()),
+                target_bytes: Some(target),
+                used_bytes: Some(0),
+                object_count: Some(0),
+                objects: Some(Vec::new()),
+                oversized: Some(oversized),
+                extensions: [
+                    ("append_only_while_open".into(), true.into()),
+                    ("immutable_after_seal".into(), true.into()),
+                ]
+                .into(),
+                ..record::Details::default()
+            },
+        },
     )?;
     failpoint("segment-after-create")?;
     if !oversized {
@@ -162,20 +169,19 @@ fn create(root: &Path, target: u64, transaction: &str, oversized: bool) -> Resul
 }
 
 pub(super) fn seal(root: &Path, id: &str, transaction: &str, reason: &str) -> Result<()> {
-    let mut value: Value = read(&metadata(root, id)?)?;
-    if value["sealed"] == true {
+    let mut value = SegmentRecord::load(root, id)?;
+    if value.header.sealed {
         return Ok(());
     }
     failpoint("segment-before-seal")?;
-    let path = blob(root, id)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
-    value["status"] = json!("sealed");
-    value["sealed"] = json!(true);
-    value["sealed_at"] = json!(now());
-    value["sealed_by_transaction"] = json!(transaction);
-    value["seal_reason"] = json!(reason);
-    value["used_bytes"] = json!(fs::metadata(&path)?.len());
-    write_meta(root, id, &value)?;
+    fs::set_permissions(&value.header.blob, fs::Permissions::from_mode(0o400))?;
+    value.header.status = record::Status::Sealed;
+    value.header.sealed = true;
+    value.details.sealed_at = Some(now());
+    value.details.sealed_by_transaction = Some(transaction.into());
+    value.details.seal_reason = Some(reason.into());
+    value.details.used_bytes = Some(fs::metadata(&value.header.blob)?.len());
+    write_meta(root, &value)?;
     let current = root.join("objects/current-segment");
     if current.try_exists()? && fs::read_to_string(&current)?.trim() == id {
         remove(&current)?;
@@ -191,8 +197,8 @@ fn current(root: &Path) -> Result<Option<String>> {
     }
     let id = fs::read_to_string(&reference)?.trim().to_owned();
     if !id.is_empty() && metadata(root, &id)?.try_exists()? && blob(root, &id)?.try_exists()? {
-        let value: Value = read(&metadata(root, &id)?)?;
-        if value["status"] == "open" && value["sealed"] != true && value["oversized"] != true {
+        let value = SegmentRecord::load(root, &id)?;
+        if !value.header.sealed && value.details.oversized != Some(true) {
             return Ok(Some(id));
         }
     }
@@ -217,18 +223,33 @@ pub(super) fn append(
     } else {
         current(root)?.map_or_else(|| create(root, target, transaction, false), Ok)?
     };
-    let mut value: Value = read(&metadata(root, &id)?)?;
+    let mut value = SegmentRecord::load(root, &id)?;
     let end = fs::metadata(blob(root, &id)?)?.len();
     if !oversized
-        && number(&value, "object_count")? > 0
+        && value
+            .details
+            .object_count
+            .context("invalid segment object count")?
+            > 0
         && end.div_ceil(ALIGNMENT) * ALIGNMENT + size > target
     {
         seal(root, &id, transaction, "target-size-rollover")?;
         id = create(root, target, transaction, false)?;
-        value = read(&metadata(root, &id)?)?;
+        value = SegmentRecord::load(root, &id)?;
     }
 
-    let path = blob(root, &id)?;
+    let count = value
+        .details
+        .object_count
+        .context("invalid segment object count")?
+        .checked_add(1)
+        .context("segment object count overflow")?;
+    let objects = value
+        .details
+        .objects
+        .as_mut()
+        .context("invalid segment objects")?;
+    let path = value.header.blob.clone();
     let mut backing = OpenOptions::new().read(true).write(true).open(&path)?;
     let end = backing.seek(SeekFrom::End(0))?;
     let offset = end.div_ceil(ALIGNMENT) * ALIGNMENT;
@@ -249,18 +270,16 @@ pub(super) fn append(
     ensure!(copied == size, "fragment changed during append");
     backing.sync_all()?;
     let sha256 = hex(&digest.finalize());
-    value["updated_at"] = json!(now());
-    value["used_bytes"] = json!(offset + size);
-    value["object_count"] = json!(
-        number(&value, "object_count")?
-            .checked_add(1)
-            .context("segment object count overflow")?
-    );
-    value["objects"]
-        .as_array_mut()
-        .context("invalid segment objects")?
-        .push(json!({"entry":entry,"offset":offset,"size":size,"sha256":sha256}));
-    write_meta(root, &id, &value)?;
+    objects.push(record::Member {
+        entry: entry.into(),
+        offset,
+        size,
+        sha256: sha256.parse()?,
+    });
+    value.details.updated_at = Some(now());
+    value.details.used_bytes = Some(offset + size);
+    value.details.object_count = Some(count);
+    write_meta(root, &value)?;
     if oversized || offset + size >= target {
         seal(
             root,
@@ -454,8 +473,9 @@ pub(super) fn publish_received(
     ordered.sort_by_key(|fragment| fragment.offset);
     let size = fs::metadata(incoming)?.len();
     let mut end = 0;
+    let mut objects = Vec::with_capacity(ordered.len());
     for fragment in &ordered {
-        entry(fragment.logical)?;
+        let object = entry(fragment.logical)?;
         ensure!(
             fragment.offset >= end
                 && fragment.offset % ALIGNMENT == 0
@@ -468,6 +488,12 @@ pub(super) fn publish_received(
             .checked_add(fragment.size)
             .context("received extent overflow")?;
         ensure!(end <= size, "received extent is truncated");
+        objects.push(record::Member {
+            entry: object.into(),
+            offset: fragment.offset,
+            size: fragment.size,
+            sha256: fragment.identity.sha256.parse()?,
+        });
     }
     let _lock = PoolLock::acquire(&root.join("objects/segments.lock"))?;
     // Do not select this segment for ordinary append: its extents are already fixed.
@@ -479,15 +505,12 @@ pub(super) fn publish_received(
     fs::rename(incoming, &backing)?;
     sync_dir(backing.parent().context("missing segment parent")?)?;
     sync_dir(incoming.parent().context("missing staging parent")?)?;
-    let mut metadata: Value = read(&metadata(root, &id)?)?;
-    metadata["used_bytes"] = json!(size);
-    metadata["object_count"] = json!(fragments.len());
-    metadata["oversized"] = json!(size > target);
-    metadata["objects"] = json!(ordered.iter().map(|fragment| json!({
-        "entry": entry(fragment.logical).expect("validated entry"), "offset": fragment.offset,
-        "size": fragment.size, "sha256": fragment.identity.sha256,
-    })).collect::<Vec<_>>());
-    write_meta(root, &id, &metadata)?;
+    let mut metadata = SegmentRecord::load(root, &id)?;
+    metadata.details.used_bytes = Some(size);
+    metadata.details.object_count = Some(objects.len() as u64);
+    metadata.details.oversized = Some(size > target);
+    metadata.details.objects = Some(objects);
+    write_meta(root, &metadata)?;
     seal(root, &id, transaction, "received-artifact")?;
     failpoint("artifact-after-segment-publish")?;
 

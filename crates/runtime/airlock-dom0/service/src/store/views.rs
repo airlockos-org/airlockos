@@ -726,9 +726,9 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<Value> {
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 segments.entry(extent.segment_id.clone())
             {
-                let segment_meta: Value = read(&segments::metadata(root, &extent.segment_id)?)?;
+                let segment_meta = segments::SegmentHeader::load(root, &extent.segment_id)?;
                 slot.insert(json!({"id":extent.segment_id,"blob":extent.segment_blob,
-                    "size":fs::metadata(&extent.segment_blob)?.len(),"status":segment_meta["status"]}));
+                    "size":fs::metadata(&extent.segment_blob)?.len(),"status":segment_meta.status}));
             }
             items.push(MapExtent {
                 logical_offset: logical,

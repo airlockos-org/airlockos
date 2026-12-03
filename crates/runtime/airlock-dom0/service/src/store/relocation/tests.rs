@@ -47,7 +47,8 @@ impl Fixture {
             write(
                 &segments::metadata(root, &extent.segment_id)?,
                 &json!({
-                    "id":extent.segment_id, "blob":extent.segment_blob, "status":"sealed",
+                    "schema":"airlock.closure-store.segment.v1", "id":extent.segment_id,
+                    "blob":extent.segment_blob, "status":"sealed", "sealed":true,
                 }),
                 0o600,
             )?;

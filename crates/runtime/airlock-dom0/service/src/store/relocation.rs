@@ -349,8 +349,8 @@ pub(super) fn refresh_maps(root: &Path) -> Result<Vec<PathBuf>> {
             // Unresolved entries keep their original placement and remain in the segment summary.
             let blob = segments::blob(root, &item.segment_id)?;
             ensure!(item.segment_blob == blob, "view blob identity mismatch");
-            let meta: Value = read(&segments::metadata(root, &item.segment_id)?)?;
-            segments.insert(item.segment_id.clone(), json!({"id":item.segment_id,"blob":blob,"size":fs::metadata(&blob)?.len(),"status":meta["status"]}));
+            let meta = segments::SegmentHeader::load(root, &item.segment_id)?;
+            segments.insert(item.segment_id.clone(), json!({"id":item.segment_id,"blob":blob,"size":fs::metadata(&blob)?.len(),"status":meta.status}));
         }
         let new_segments = json!(segments.values().collect::<Vec<_>>());
         changed |= map["segments"] != new_segments;

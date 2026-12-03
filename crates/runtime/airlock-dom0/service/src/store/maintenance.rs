@@ -226,9 +226,7 @@ fn inventory(
     for id in segments::ids(root)? {
         let path = segments::blob(root, &id)?;
         let metadata = segments::metadata(root, &id)?;
-        let value: Value = read(&metadata)?;
-        // Validate physical identity and lifecycle before GC can begin any deletion.
-        segment_retirement::observe(root, &id)?;
+        let value = segments::SegmentRecord::load(root, &id)?;
         let used = segment_retirement::bytes(root, &id)?;
         let current: Vec<_> = locations
             .iter()
@@ -240,12 +238,12 @@ fn inventory(
             "id": id,
             "blob": path,
             "metadata": metadata,
-            "status": value["status"],
-            "sealed": value["sealed"],
-            "oversized": value["oversized"],
-            "target_bytes": value["target_bytes"],
+            "status": value.header.status,
+            "sealed": value.header.sealed,
+            "oversized": value.details.oversized,
+            "target_bytes": value.details.target_bytes,
             "used_bytes": used,
-            "object_count": value["object_count"],
+            "object_count": value.details.object_count,
             "current_live_bytes": live,
             "current_live_entries": current.iter().map(|(name,_)|name).collect::<Vec<_>>(),
             "dead_bytes": used.saturating_sub(live),
@@ -757,17 +755,16 @@ pub(super) fn recover(root: &Path) -> Result<Value> {
 
     let mut sealed = Vec::new();
     for id in segments::ids(root)? {
-        let value: Value = read(&segments::metadata(root, &id)?)?;
-        if value["sealed"] != true
-            && value["created_by_transaction"]
-                .as_str()
-                .is_some_and(|tx| aborted_ids.contains(tx))
+        let value = segments::SegmentRecord::load(root, &id)?;
+        if !value.header.sealed
+            && let Some(transaction) = value.details.created_by_transaction
+            && aborted_ids.contains(&transaction)
         {
             let _lock = PoolLock::acquire(&root.join("objects/segments.lock"))?;
             segments::seal(
                 root,
                 &id,
-                &text(&value, "created_by_transaction")?,
+                &transaction,
                 "recovery-after-aborted-transaction",
             )?;
             sealed.push(id);

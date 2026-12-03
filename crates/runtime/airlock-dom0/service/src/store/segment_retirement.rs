@@ -2,29 +2,9 @@
 //! The caller holds admission exclusion; the segment lock also excludes append/seal operations.
 
 use super::{fs::*, segments};
-use airlock_deployment_core::retention::segments::{Candidate, SegmentDeleteRequest, State};
-use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
-use std::{
-    fs,
-    io::ErrorKind,
-    path::{Path, PathBuf},
-};
-
-/// Required fields of a physical segment, not the maintenance report describing it.
-#[derive(Deserialize)]
-struct StoredSegment {
-    // Exact supported on-disk segment record format.
-    schema: String,
-    // Filename identity, checked before any deletion request is constructed.
-    id: String,
-    // Recorded pool-owned file, which must agree with the filename identity.
-    blob: PathBuf,
-    // Lifecycle spelling published by creation or sealing.
-    status: String,
-    // Redundant lifecycle evidence; disagreement with status refuses cleanup.
-    sealed: bool,
-}
+use airlock_deployment_core::retention::segments::{Candidate, SegmentDeleteRequest};
+use anyhow::{Result, ensure};
+use std::{fs, io::ErrorKind, path::Path};
 
 /// Read selection without treating an empty, malformed or redirected pointer as absence.
 pub(super) fn current(root: &Path) -> Result<Option<String>> {
@@ -41,20 +21,7 @@ pub(super) fn current(root: &Path) -> Result<Option<String>> {
 
 /// Resolve the same pool and exact segment coordinate represented by the physical record.
 pub(super) fn observe(root: &Path, id: &str) -> Result<Candidate> {
-    let record: StoredSegment = read(&segments::metadata(root, id)?)?;
-    ensure!(
-        record.schema == "airlock.closure-store.segment.v1" && record.id == id,
-        "segment record identity mismatch"
-    );
-    ensure!(
-        record.blob == segments::blob(root, id)?,
-        "segment record names another pool or blob"
-    );
-    Ok(Candidate {
-        id: record.id,
-        state: State::decode(&record.status, record.sealed)
-            .context("unknown or contradictory segment lifecycle")?,
-    })
+    segments::SegmentHeader::load(root, id)?.candidate()
 }
 
 /// A missing unpinned blob can be the interrupted first half of a previous deletion.
