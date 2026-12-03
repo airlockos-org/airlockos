@@ -1,14 +1,15 @@
 //! Remove obsolete recovery choices only after checking every live reference.
 //! Durable journals retain exact root and profile targets across interrupted pruning.
 
-use super::*;
+use super::{build_cache::CacheMaintenance, *};
 use airlock_deployment_core::retention::inventory::{
     EffectiveSystem, GuestPin, JournalSource, ProtectionInventory, ReleaseSource, ReleaseState,
 };
+use airlock_nix_core::identity::ConfigurationHash;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
-struct Pruning {
+struct PrunePreview {
     // Pruning journal format, checked before resuming any deletion.
     schema: String,
     // Canonical local release whose retention roots are being removed.
@@ -25,6 +26,13 @@ struct Pruning {
     blockers: Vec<String>,
     // Explicitly waived trash expiry blockers; other references remain protected.
     waived_blockers: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Pruning {
+    // Exact preview captured before deletion started, in the existing flat wire format.
+    #[serde(flatten)]
+    preview: PrunePreview,
     // Durable deletion state, distinct from deployment verification.
     status: PruneState,
     // First deletion attempt, for operator diagnostics.
@@ -53,11 +61,19 @@ struct GenerationPlan {
     // Exact release targets eligible after all independent blocker checks.
     prune: BTreeSet<ReleasePath>,
     // Releases with current independent blockers.
-    protected: Vec<Value>,
+    protected: Vec<ProtectedRelease>,
     // Recorded releases lacking successful verification evidence.
     unverified: Vec<ReleasePath>,
     // Exact guest coordinates from eligible release manifests.
     storage_candidates: BTreeSet<(GuestName, GenerationId)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProtectedRelease {
+    // Exact release withheld from this pruning plan.
+    release: ReleasePath,
+    // Independent protection reasons observed at planning time.
+    blockers: Vec<String>,
 }
 
 /// Only successful collection suppresses retrying the saved plan.
@@ -73,18 +89,48 @@ enum MaintenanceStatus {
     Failed,
 }
 
-/// Typed security-relevant fields of an existing maintenance journal.
-#[derive(Default, Deserialize)]
-struct SavedMaintenance {
+/// Verified release identity requested for cleanup, also retained after completion.
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct MaintenanceRequest {
+    /// Canonical digest of the host, setup program and topology.
+    pub(super) key: ConfigurationHash,
+    /// Wall-clock time at which cleanup was requested, omitted by older writers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) requested_at: Option<f64>,
+}
+
+/// Durable maintenance intent and progress used when resuming interrupted collection.
+#[derive(Default, Deserialize, Serialize)]
+struct MaintenanceJournal {
     // Required in a persisted record; default applies only when no record exists.
     status: MaintenanceStatus,
     // An interrupted single release whose deletion must recheck fresh blockers.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pruning: Option<ReleasePath>,
     // Previous proposal, never sufficient authority to delete by itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
     plan: Option<GenerationPlan>,
     // Previously published guest candidates retained across interruptions.
     #[serde(default)]
     storage_candidates: BTreeSet<(GuestName, GenerationId)>,
+    // Requested verified generation when this pass began.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request: Option<MaintenanceRequest>,
+    // First durable stage of this attempt, for display and diagnosis.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_at: Option<f64>,
+    // Time at which all operations completed successfully.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finished_at: Option<f64>,
+    // Result of ending scratch build ownership, retained for diagnostics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_cache: Option<CacheMaintenance>,
+    // Pool collector's diagnostic report. Recovery never uses its fields to authorize effects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gc: Option<Value>,
+    // Informational failure from the most recent attempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 fn entries(path: &Path) -> Result<Vec<PathBuf>> {
@@ -229,16 +275,17 @@ impl Coordinator {
 
     fn pruning_record(&self, path: &Path) -> Result<Pruning> {
         let r: Pruning = state::read(path)?;
+        let preview = &r.preview;
         ensure!(
-            r.schema == "airlock.machine-release-prune.v1"
-                && self.prune_path(r.release.as_str())? == path
-                && r.host == r.manifest.host
-                && r.profile_generations.iter().all(|n| *n > 0)
+            preview.schema == "airlock.machine-release-prune.v1"
+                && self.prune_path(preview.release.as_str())? == path
+                && preview.host == preview.manifest.host
+                && preview.profile_generations.iter().all(|n| *n > 0)
                 && r.started_at.is_finite()
                 && r.started_at > 0.0,
             "invalid release pruning journal"
         );
-        for (name, target) in &r.roots {
+        for (name, target) in &preview.roots {
             ensure!(
                 !name.is_empty()
                     && name
@@ -366,7 +413,7 @@ impl Coordinator {
         release: &str,
         saved: Option<&Pruning>,
         overrides: &[String],
-    ) -> Result<Value> {
+    ) -> Result<PrunePreview> {
         absolute(release)?;
         let inventory = self.release_inventory()?;
         ensure!(
@@ -379,7 +426,7 @@ impl Coordinator {
             None
         };
         let manifest = saved
-            .map(|r| &r.manifest)
+            .map(|r| &r.preview.manifest)
             .or(loaded.as_ref().map(|r| &r.manifest))
             .context("missing prune manifest")?;
         let mut blockers = BTreeSet::new();
@@ -506,9 +553,16 @@ impl Coordinator {
                 resolved(&self.state.join("roots/baseline-host"))?,
             );
         }
-        Ok(
-            json!({"schema":"airlock.machine-release-prune.v1","release":release,"host":manifest.host,"manifest":manifest,"roots":roots,"profile_generations":generations,"blockers":blockers,"waived_blockers":waived}),
-        )
+        Ok(PrunePreview {
+            schema: "airlock.machine-release-prune.v1".into(),
+            release: release.parse()?,
+            host: manifest.host.clone(),
+            manifest: manifest.clone(),
+            roots,
+            profile_generations: generations,
+            blockers: blockers.into_iter().collect(),
+            waived_blockers: waived.into_iter().collect(),
+        })
     }
 
     /// Inspect all retained release choices and their current deletion blockers.
@@ -525,7 +579,11 @@ impl Coordinator {
             if p.try_exists()? {
                 releases.push(json!(self.pruning_record(&p)?));
             } else {
-                releases.push(self.prune_preview(release, None, &[])?);
+                releases.push(serde_json::to_value(self.prune_preview(
+                    release,
+                    None,
+                    &[],
+                )?)?);
             }
         }
         Ok(json!({"schema":"airlock.machine-release-inventory.v1","releases":releases}))
@@ -591,7 +649,7 @@ impl Coordinator {
         }
         let preview = self.prune_preview(&release, saved.as_ref(), overrides)?;
         if confirmation.is_none() {
-            return Ok(preview);
+            return Ok(serde_json::to_value(preview)?);
         }
         ensure!(
             confirmation == Some(release.as_str()),
@@ -614,22 +672,24 @@ impl Coordinator {
         }
         let preview = self.prune_preview(release, saved.as_ref(), overrides)?;
         ensure!(
-            preview["blockers"].as_array().is_some_and(Vec::is_empty),
-            "cannot prune release: {}",
-            preview["blockers"]
+            preview.blockers.is_empty(),
+            "cannot prune release: {blockers}",
+            blockers = json!(preview.blockers)
         );
         let mut record = if let Some(saved) = saved {
             saved
         } else {
             self.ensure_no_pruning()?;
-            let mut value = preview;
-            value["status"] = json!("pruning");
-            value["started_at"] = json!(state::now());
-            let record: Pruning = serde_json::from_value(value)?;
+            let record = Pruning {
+                preview,
+                status: PruneState::Pruning,
+                started_at: state::now(),
+                finished_at: None,
+            };
             state::save(&path, &record)?;
             record
         };
-        for (name, target) in &record.roots {
+        for (name, target) in &record.preview.roots {
             let root = self.state.join("roots").join(name);
             match fs::symlink_metadata(&root) {
                 Ok(m) => ensure!(
@@ -641,11 +701,11 @@ impl Coordinator {
             }
         }
         let mut generations = Vec::new();
-        for number in &record.profile_generations {
+        for number in &record.preview.profile_generations {
             let link = Path::new("/nix/var/nix/profiles").join(format!("system-{number}-link"));
             if fs::symlink_metadata(&link).is_ok() {
                 ensure!(
-                    link.is_symlink() && resolved(&link)? == record.host.as_str(),
+                    link.is_symlink() && resolved(&link)? == record.preview.host.as_str(),
                     "Nix profile generation changed during pruning"
                 );
                 generations.push(number.to_string());
@@ -661,14 +721,14 @@ impl Coordinator {
             self.runner
                 .run("nix-env", &args, Duration::from_secs(600), &[])?;
         }
-        if !record.profile_generations.is_empty()
+        if !record.preview.profile_generations.is_empty()
             && let Some(selected) = self.selection()?
         {
             let host = Release::load(selected.release.as_path())?.manifest.host;
             self.store().install_host_boot(&host)?;
             self.store().seal_host_boot(false)?;
         }
-        for name in record.roots.keys() {
+        for name in record.preview.roots.keys() {
             state::unlink(&self.state.join("roots").join(name))?;
         }
         let mut shared = false;
@@ -678,13 +738,13 @@ impl Coordinator {
             .filter(|p| p.as_str() != release)
         {
             if !self.prune_path(other)?.try_exists()?
-                && Release::load(Path::new(other))?.manifest.host == record.host
+                && Release::load(Path::new(other))?.manifest.host == record.preview.host
             {
                 shared = true;
             }
         }
         if !shared {
-            self.store().retire_host(&record.host)?;
+            self.store().retire_host(&record.preview.host)?;
         }
         record.status = PruneState::Pruned;
         record.finished_at = Some(state::now());
@@ -731,13 +791,11 @@ impl Coordinator {
                 continue;
             }
             let preview = self.prune_preview(release, None, &[])?;
-            if keep.contains(&key)
-                || !preview["blockers"]
-                    .as_array()
-                    .context("invalid blockers")?
-                    .is_empty()
-            {
-                protected.push(json!({"release":release,"blockers":preview["blockers"]}));
+            if keep.contains(&key) || !preview.blockers.is_empty() {
+                protected.push(ProtectedRelease {
+                    release: preview.release,
+                    blockers: preview.blockers,
+                });
             } else {
                 prune.push(release.parse()?);
                 storage.extend(r.manifest.staged_generations);
@@ -773,13 +831,13 @@ impl Coordinator {
         );
         let directory = self.state.join("maintenance");
         let pending = directory.join("pending.json");
-        let Some(request) = state::optional::<Value>(&pending)? else {
+        let Some(request): Option<MaintenanceRequest> = state::optional(&pending)? else {
             let cache = self.maintain_build_cache()?;
-            if cache["status"] == "idle" {
+            let CacheMaintenance::Passed { collect, .. } = &cache else {
                 return Ok(json!({"status":"idle"}));
-            }
+            };
             let mut result = json!({"status":"passed","build_cache":cache});
-            if result["build_cache"]["collect"] == true {
+            if *collect {
                 result["gc"] = self
                     .store()
                     .collect_protected(&self.protected_generations()?)?;
@@ -795,14 +853,18 @@ impl Coordinator {
             status.phase == Phase::Complete
                 && status.release == selected.release
                 && state::host()? == r.manifest.host
-                && request["key"] == state::release_key(&r)?,
+                && request.key.as_str() == state::release_key(&r)?,
             "cleanup must wait for selected generation verification"
         );
         self.check_recorded_release(&r, &status)?;
         guard.update(Phase::Preflight, Some(&selected.transaction))?;
         let journal = directory.join("latest.json");
-        let previous: SavedMaintenance = state::optional(&journal)?.unwrap_or_default();
-        let mut result = json!({"status":"running","started_at":state::now(),"request":request});
+        let previous: MaintenanceJournal = state::optional(&journal)?.unwrap_or_default();
+        let mut result = MaintenanceJournal {
+            started_at: Some(state::now()),
+            request: Some(request.clone()),
+            ..MaintenanceJournal::default()
+        };
         let outcome = (|| -> Result<()> {
             // Validate authority and original snapshots before resuming even a partial pruning journal.
             self.protected_generations()?;
@@ -814,9 +876,10 @@ impl Coordinator {
             if previous.status != MaintenanceStatus::Passed {
                 for target in previous.plan.as_ref().into_iter().flat_map(|p| &p.prune) {
                     if !self.prune_path(target.as_str())?.try_exists()?
-                        && self.prune_preview(target.as_str(), None, &[])?["blockers"]
-                            .as_array()
-                            .is_some_and(Vec::is_empty)
+                        && self
+                            .prune_preview(target.as_str(), None, &[])?
+                            .blockers
+                            .is_empty()
                     {
                         prune.insert(target.clone());
                     }
@@ -825,20 +888,17 @@ impl Coordinator {
             let mut storage = plan.storage_candidates.clone();
             storage.extend(previous.storage_candidates.clone());
             plan.prune = prune.clone();
-            result["plan"] = serde_json::to_value(plan)?;
-            result["storage_candidates"] = json!(storage);
+            result.plan = Some(plan);
+            result.storage_candidates = storage.clone();
             state::save(&journal, &result)?;
             for target in prune {
-                result["pruning"] = json!(target);
+                result.pruning = Some(target.clone());
                 state::save(&journal, &result)?;
                 self.prune_locked(target.as_str(), &[])?;
-                result
-                    .as_object_mut()
-                    .context("invalid maintenance journal")?
-                    .remove("pruning");
+                result.pruning = None;
                 state::save(&journal, &result)?;
             }
-            result["build_cache"] = self.maintain_build_cache()?;
+            result.build_cache = Some(self.maintain_build_cache()?);
             let protected = self.protected_generations()?;
             for (name, generation) in storage {
                 let Some((candidate, pin)) = self.store().retention_candidate(&name, generation)?
@@ -850,30 +910,26 @@ impl Coordinator {
                 }
             }
             self.ensure_no_pruning()?;
-            result["gc"] = self.store().collect_protected(&protected)?;
-            result["status"] = json!("passed");
-            result["finished_at"] = json!(state::now());
+            result.gc = Some(self.store().collect_protected(&protected)?);
+            result.status = MaintenanceStatus::Passed;
+            result.finished_at = Some(state::now());
             state::save(&journal, &result)?;
             state::save(&directory.join("last-cleaned-generation.json"), &request)?;
             state::unlink(&pending)?;
             Ok(())
         })();
         if let Err(error) = outcome {
-            result["status"] = json!("failed");
-            result["error"] = json!(format!("{error:#}"));
-            if result.get("plan").is_none() {
+            result.status = MaintenanceStatus::Failed;
+            result.error = Some(format!("{error:#}"));
+            if result.plan.is_none() {
                 // An early validation failure must not lose the prior cleanup backlog.
-                if let Some(plan) = &previous.plan {
-                    result["plan"] = serde_json::to_value(plan)?;
-                }
-                result["storage_candidates"] = json!(previous.storage_candidates);
-                if let Some(target) = &previous.pruning {
-                    result["pruning"] = json!(target);
-                }
+                result.plan = previous.plan;
+                result.storage_candidates = previous.storage_candidates;
+                result.pruning = previous.pruning;
             }
             state::save(&journal, &result)?;
             return Err(error);
         }
-        Ok(result)
+        Ok(serde_json::to_value(result)?)
     }
 }

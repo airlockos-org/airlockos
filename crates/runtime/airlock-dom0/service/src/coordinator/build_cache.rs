@@ -18,6 +18,8 @@ mod journal;
 
 mod retention;
 
+pub(super) use retention::CacheMaintenance;
+
 use journal::{Attempt, Journal, Stage};
 
 /// Temporary Nix roots are owned by protected preparation records, never by the guest.

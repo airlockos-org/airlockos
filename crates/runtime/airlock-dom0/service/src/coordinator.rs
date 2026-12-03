@@ -531,12 +531,16 @@ impl Coordinator {
                 });
                 state::save(&path, &history)?;
 
-                let cleaned: Option<Value> =
+                let cleaned: Option<maintenance::MaintenanceRequest> =
                     state::optional(&self.state.join("maintenance/last-cleaned-generation.json"))?;
-                if cleaned.as_ref().and_then(|v| v.get("key")) != Some(&json!(key)) {
+                let key = key.parse()?;
+                if cleaned.is_none_or(|request| request.key != key) {
                     state::save(
                         &self.state.join("maintenance/pending.json"),
-                        &json!({"key":key,"requested_at":state::now()}),
+                        &maintenance::MaintenanceRequest {
+                            key,
+                            requested_at: Some(state::now()),
+                        },
                     )?;
                 }
             }

@@ -7,6 +7,26 @@ use super::*;
 use airlock_deployment_core::attachment::runtime_namespace;
 use airlock_deployment_core::retention::Protection;
 use airlock_machine_planning::build_publication::{self as policy, Retirement};
+use serde::{Deserialize, Serialize};
+
+/// Completed cache maintenance, or an idle pass with no cache to maintain.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(in crate::coordinator) enum CacheMaintenance {
+    Idle {
+        /// Compatibility field. An idle pass never requests collection.
+        collect: bool,
+    },
+    Passed {
+        /// Whether a scratch pool or newly retired preparation warrants collection.
+        collect: bool,
+        /// Generation pins checked by the store after retirement.
+        #[serde(flatten)]
+        admissions: crate::store::ReleasedBuildCache,
+        /// Preparation identities whose ownership records and roots were removed.
+        retired_preparations: Vec<String>,
+    },
+}
 
 /// Complete bounded source inventory, retaining decoded maps only for the current record.
 struct Inventory {
@@ -151,13 +171,13 @@ impl Coordinator {
 
     /// End acknowledged ownership, then release only automatic scratch-admission pins.
     /// Current builder generations, explicit rollback retention and physical pins remain intact.
-    pub(in crate::coordinator) fn maintain_build_cache(&self) -> Result<Value> {
+    pub(in crate::coordinator) fn maintain_build_cache(&self) -> Result<CacheMaintenance> {
         let directory = self.state.join("build-publications");
         let roots = Path::new(METADATA_ROOTS);
         let pool = Path::new("/var/lib/airlock/closure-store/domains")
             .join(runtime_namespace(airlock_nix_core::build_cache::DOMAIN));
         if !directory.try_exists()? && !roots.try_exists()? && !pool.try_exists()? {
-            return Ok(json!({"status":"idle","collect":false}));
+            return Ok(CacheMaintenance::Idle { collect: false });
         }
         self.review_baseline()?;
         let inventory = self.build_cache_inventory(policy::MAX_RETIREMENTS)?;
@@ -196,7 +216,7 @@ impl Coordinator {
                 File::open(roots)?.sync_all()?;
             }
         }
-        let mut report = crate::store::release_build_cache(inventory.protections)?;
+        let admissions = crate::store::release_build_cache(inventory.protections)?;
         let identities: Vec<_> = inventory
             .retire
             .iter()
@@ -205,9 +225,11 @@ impl Coordinator {
         for identity in &identities {
             state::unlink(&directory.join(format!("{identity}.json")))?;
         }
-        report["retired_preparations"] = json!(identities);
-        report["status"] = json!("passed");
-        report["collect"] = json!(pool.try_exists()? || !inventory.retire.is_empty());
+        let report = CacheMaintenance::Passed {
+            collect: pool.try_exists()? || !inventory.retire.is_empty(),
+            admissions,
+            retired_preparations: identities,
+        };
         state::save(&self.state.join("maintenance/build-cache.json"), &report)?;
         Ok(report)
     }

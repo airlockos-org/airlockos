@@ -14,9 +14,18 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path};
 
+/// Counts and coordinates from the scratch-admission retention pass.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct ReleasedBuildCache {
+    /// Automatically pinned generations released for later collection.
+    released_admission_generations: Vec<airlock_nix_core::identity::GenerationId>,
+    /// Generations whose existing protections kept their pins.
+    kept_admission_generations: usize,
+}
+
 /// Release original scratch-admission pins only after the coordinator ends their ownership.
 /// The caller holds the machine lock; pool exclusion covers observation and pin changes.
-pub(crate) fn release(protections: Vec<Protection>) -> Result<Value> {
+pub(crate) fn release(protections: Vec<Protection>) -> Result<ReleasedBuildCache> {
     let root = Path::new(super::host::POOL);
     ensure_pool(root)?;
     let _lock = PoolLock::acquire(&root.join("admission.lock"))?;
@@ -42,12 +51,15 @@ pub(crate) fn release(protections: Vec<Protection>) -> Result<Value> {
         let (candidate, pin) = manifest.retention_candidate()?;
         if let Some(request) = protected.release(candidate, pin) {
             generations::retention(root, request.domain(), request.generation(), false)?;
-            released.push(generation);
+            released.push(manifest.generation);
         } else {
             kept += 1;
         }
     }
-    Ok(json!({"released_admission_generations":released,"kept_admission_generations":kept}))
+    Ok(ReleasedBuildCache {
+        released_admission_generations: released,
+        kept_admission_generations: kept,
+    })
 }
 
 /// Report logical NAR footprint separately from the pool's physical segment accounting.
