@@ -553,23 +553,69 @@ impl Tools<'_> {
                 "--no-pretty",
             ];
             args.extend(chunk.iter().map(StorePath::as_str));
-            let raw: Value = serde_json::from_slice(&self.run(self.nix, &args)?)?;
-            let graph = if let Some(version) = raw.get("version") {
-                ensure!(version == 4, "unsupported Nix derivation JSON version");
-                &raw["derivations"]
-            } else {
-                &raw
+            #[derive(Deserialize)]
+            #[serde(untagged)]
+            enum Derivations {
+                Versioned {
+                    // Nix serialization format version.
+                    version: u64,
+                    // Responses indexed by derivation store path.
+                    derivations: BTreeMap<String, Recipe>,
+                },
+                Legacy(
+                    // Earlier Nix versions return the path map directly.
+                    BTreeMap<String, Recipe>,
+                ),
+            }
+
+            #[derive(Deserialize)]
+            struct Recipe {
+                // Environment of a traditional derivation.
+                env: Option<RecipeMarker>,
+                // Attributes of a structured derivation.
+                #[serde(rename = "structuredAttrs")]
+                structured_attrs: Option<RecipeMarker>,
+            }
+
+            #[derive(Deserialize)]
+            struct RecipeMarker {
+                // Marker emitted only by Airlock's reusable application recipes.
+                #[serde(rename = "AIRLOCK_BUILD_ARTIFACT")]
+                selected: Option<MarkerValue>,
+            }
+
+            #[derive(Deserialize)]
+            #[serde(untagged)]
+            enum MarkerValue {
+                Text(
+                    // The exact string "1" opts in to publication.
+                    String,
+                ),
+                // Other JSON forms do not opt in.
+                Other(serde::de::IgnoredAny),
+            }
+
+            let raw: Derivations = serde_json::from_slice(&self.run(self.nix, &args)?)?;
+            let graph = match raw {
+                Derivations::Versioned {
+                    version,
+                    derivations,
+                } => {
+                    ensure!(version == 4, "unsupported Nix derivation JSON version");
+                    derivations
+                }
+                Derivations::Legacy(derivations) => derivations,
             };
             let mut received = BTreeSet::new();
-            for (name, entry) in graph.as_object().context("invalid Nix derivation JSON")? {
-                let path = store_path(name)?;
+            for (name, entry) in graph {
+                let path = store_path(&name)?;
                 ensure!(
                     chunk.contains(&path) && received.insert(path.clone()),
                     "unexpected Nix derivation response"
                 );
-                if entry["env"]["AIRLOCK_BUILD_ARTIFACT"] == "1"
-                    || entry["structuredAttrs"]["AIRLOCK_BUILD_ARTIFACT"] == "1"
-                {
+                if [entry.env, entry.structured_attrs].into_iter().flatten().any(
+                    |marker| matches!(marker.selected, Some(MarkerValue::Text(value)) if value == "1"),
+                ) {
                     selected.push(path.clone());
                 }
             }
