@@ -5,7 +5,6 @@ use super::records::{
     RetirementReceipt, RetirementStatus,
     manifest::{
         GenerationDetails, GenerationKernel, GenerationManifest, GenerationRoot, Retention, Status,
-        StoreView,
     },
     transaction::PoolTransaction,
 };
@@ -282,7 +281,11 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
     let closure = closure_hash(&paths, args.system, args.root_source, args.kernel);
 
     let started = Instant::now();
-    let mut store = super::progress::phase(
+    let views::MaterializedView {
+        store: view,
+        created: view_created,
+        preparation,
+    } = super::progress::phase(
         &format!("{domain}: preparing storage index", domain = args.domain),
         || {
             views::materialize(views::ViewRequest {
@@ -294,34 +297,52 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
                 target: args.segment_target,
                 trusted: &cached.keys().cloned().collect(),
                 previous: args.previous_index,
+                source: args.source_identity,
+                device: args.device,
+                blob_device: args.blob_device,
+                mountpoint: args.mountpoint,
             })
         },
     )?;
-    let mut timings = store["preparation"].clone();
-    let view_created = store["image_created"].clone();
-    store
-        .as_object_mut()
-        .context("invalid view record")?
-        .remove("preparation");
-    store
-        .as_object_mut()
-        .context("invalid view record")?
-        .remove("image_created");
-    timings["object_verification_seconds"] = json!(verification_seconds);
-    timings["object_admission_seconds"] = json!(admission_seconds);
-    timings["view_preparation_seconds"] = json!(started.elapsed().as_secs_f64());
-    store["mode"] = json!("shared-closure");
-    store["closure_hash"] = json!(closure);
-    store["mountpoint"] = json!(args.mountpoint);
-    store["device"] = json!(args.device);
-    store["blob_device"] = json!(args.blob_device);
-    store["read_only"] = json!(true);
-    store["paths"] = json!(paths);
-    store["object_count"] = json!(paths.len());
-    store["segment_target_bytes"] = json!(args.segment_target);
 
-    let mut view: StoreView = serde_json::from_value(store.clone())?;
-    view.source = Some(args.source_identity.into());
+    #[derive(Serialize)]
+    struct Timings {
+        // How much of the index could be reused before generation publication.
+        #[serde(flatten)]
+        preparation: views::IndexPreparation,
+        // Time spent checking source object identities.
+        object_verification_seconds: f64,
+        // Time spent admitting verified objects to physical storage.
+        object_admission_seconds: f64,
+        // Total time spent preparing this generation's view.
+        view_preparation_seconds: f64,
+    }
+
+    let timings = Timings {
+        preparation,
+        object_verification_seconds: verification_seconds,
+        object_admission_seconds: admission_seconds,
+        view_preparation_seconds: started.elapsed().as_secs_f64(),
+    };
+    let mut diagnostics = storage_diagnostics(serde_json::to_value(&view)?)?;
+    let canonical_view_image = view
+        .canonical_image
+        .clone()
+        .context("missing canonical image")?;
+    let view_size = fs::metadata(&canonical_view_image)?.len();
+    let view_backend = view
+        .view_backend
+        .clone()
+        .context("missing storage backend")?;
+    let metadata_image = view
+        .metadata_image
+        .clone()
+        .context("missing metadata image")?;
+    let blob_map = view.blob_map.clone().context("missing blob map")?;
+    let blob_logical_size = view.blob_logical_size.context("missing blob size")?;
+    let image = view.image.clone().context("missing generation image")?;
+    let blob_volume = view.blob_volume.clone();
+
     let details = GenerationDetails {
         root: Some(GenerationRoot {
             source: Some(args.root_source.into()),
@@ -368,7 +389,6 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         records::select(root, args.domain, generation)?;
     }
 
-    let mut diagnostics = storage_diagnostics(store.clone())?;
     for (key, value) in json!({
         "status": "passed", "timings": timings, "pool_root": root,
         "previous_generation": previous,
@@ -378,8 +398,8 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         "verification": manifest.details.verification, "store": manifest.store,
         "objects_total": paths.len(), "objects_admitted": admitted.len(),
         "objects_reused": reused.len(), "admitted": admitted, "reused": reused,
-        "canonical_view_image": store["canonical_image"],
-        "view_size": fs::metadata(Path::new(&text(&store, "canonical_image")?))?.len(),
+        "canonical_view_image": canonical_view_image,
+        "view_size": view_size,
     })
     .as_object()
     .context("invalid admission diagnostics")?
@@ -400,20 +420,18 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
             device: args.device.into(),
             blob_device: args.blob_device.into(),
             mountpoint: args.mountpoint.into(),
-            view_backend: text(&store, "view_backend")?,
+            view_backend,
         },
         manifest: manifest_path,
-        metadata_image: text(&store, "metadata_image")?.into(),
-        blob_map: text(&store, "blob_map")?.into(),
-        blob_logical_size: number(&store, "blob_logical_size")?,
+        metadata_image,
+        blob_map,
+        blob_logical_size,
         closure_hash: closure,
         approval_source: None,
-        view_image: Some(text(&store, "image")?),
-        image: store["image"].as_str().map(str::to_owned),
-        blob_volume: store["blob_volume"].as_str().map(str::to_owned),
-        view_created: view_created
-            .as_bool()
-            .context("invalid view-created result")?,
+        view_image: Some(image.clone()),
+        image: Some(image),
+        blob_volume,
+        view_created,
         diagnostics: diagnostics.into_iter().collect(),
     })
 }

@@ -3,7 +3,7 @@
 
 use super::records::manifest::{
     GenerationDetails, GenerationKernel, GenerationManifest, GenerationRoot, Retention,
-    Status as ManifestStatus, StoreView,
+    Status as ManifestStatus,
 };
 use super::{
     builder,
@@ -686,7 +686,11 @@ fn admit(
             &source.root_source,
             &source.kernel_name,
         );
-        let mut store = progress::phase("indexing_closure", || {
+        let views::MaterializedView {
+            store: mut view,
+            created,
+            preparation,
+        } = progress::phase("indexing_closure", || {
             views::materialize(views::ViewRequest {
                 root,
                 generation_dir: directory,
@@ -696,26 +700,16 @@ fn admit(
                 target,
                 trusted: &paths.iter().cloned().collect(),
                 previous: None,
+                source: source.closure_source.as_ref(),
+                device: "/dev/xvde",
+                blob_device: "/dev/xvdf",
+                mountpoint: "/nix/store",
             })
         })?;
-        for (key, value) in json!({
-            "mode": "shared-closure",
-            "closure_hash": closure,
-            "mountpoint": "/nix/store",
-            "device": "/dev/xvde",
-            "blob_device": "/dev/xvdf",
-            "read_only": true,
-            "paths": paths,
-            "object_count": paths.len(),
-            "segment_target_bytes": target,
-        })
-        .as_object()
-        .context("invalid storage identity")?
-        {
-            store[key] = value.clone();
-        }
-        let mut view: StoreView = serde_json::from_value(store)?;
-        view.source = Some(source.closure_source.to_string());
+        view.properties
+            .insert("image_created".into(), json!(created));
+        view.properties
+            .insert("preparation".into(), serde_json::to_value(preparation)?);
         let details = GenerationDetails {
             root: Some(GenerationRoot {
                 source: Some(source.root_source.to_string()),

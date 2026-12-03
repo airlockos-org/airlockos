@@ -1,8 +1,9 @@
 //! EROFS indexes describe a logical tar stream backed by immutable pool extents.
 //! Device-mapper exposes that stream without copying package bytes into each VM.
 
-use super::{fs::*, records, runtime, segments};
+use super::{fs::*, records, records::manifest::StoreView, runtime, segments};
 use airlock_deployment_core::retention::runtime::{Context as ReleaseContext, Phase, Presence};
+use airlock_machine_core::model::StoreMode;
 use airlock_nix_core::{
     artifact::cache::{self, LogicalLayout},
     identity::{ClosureHash, FileHash},
@@ -126,6 +127,7 @@ impl ViewIntegrity {
     }
 }
 
+#[cfg(test)]
 fn integrity(store: &Value) -> Result<Value> {
     let view = ViewBinding::deserialize(store)?;
     let metadata = view
@@ -766,6 +768,73 @@ pub(super) struct ViewRequest<'a> {
     pub(super) trusted: &'a BTreeSet<String>,
     /// Prior view to authenticate before replacing it; cached file metadata is independent of membership.
     pub(super) previous: Option<&'a ViewBinding>,
+    /// Source identity recorded by release admission and loaded by guest configuration.
+    pub(super) source: &'a str,
+    /// Guest's metadata frontend device.
+    pub(super) device: &'a str,
+    /// Guest's package-data frontend device.
+    pub(super) blob_device: &'a str,
+    /// Guest's immutable store mountpoint.
+    pub(super) mountpoint: &'a str,
+}
+
+/// Preparation measurements shared by local admission and artifact transfer reports.
+#[derive(Default, Serialize)]
+pub(super) struct IndexPreparation {
+    // Object headers reused from checked cached indexes.
+    index_reused_objects: usize,
+    // Object headers assembled for the first time.
+    index_new_objects: usize,
+    // Wall time spent assembling an index when the view did not already exist.
+    index_build_seconds: f64,
+}
+
+/// Canonical storage view and the accounting for this materialization request.
+pub(super) struct MaterializedView {
+    /// Store record used directly by the generation writer and loader.
+    pub(super) store: StoreView,
+    /// Whether this request assembled any new view files.
+    pub(super) created: bool,
+    /// Index construction measurements for diagnostic reports.
+    pub(super) preparation: IndexPreparation,
+}
+
+#[derive(Deserialize, Serialize)]
+enum ViewSchema {
+    /// Immutable EROFS metadata with extents into an external tar stream.
+    #[serde(rename = "airlock.closure-store.view-erofs-objectmap.v1")]
+    V1,
+}
+
+/// Manifest kept beside the canonical files and shared by their publisher and reuse path.
+#[derive(Deserialize, Serialize)]
+struct CanonicalView {
+    // Published view format.
+    schema: ViewSchema,
+    // Complete closure whose objects the view exposes.
+    closure_hash: ClosureHash,
+    // Filesystem read by the guest kernel.
+    filesystem: String,
+    // Adapter used to read metadata and external file data.
+    view_backend: String,
+    // Layout of the backing byte stream.
+    external_data_format: String,
+    // Canonical EROFS metadata file shared by equivalent generations.
+    metadata_image: PathBuf,
+    // Canonical address map providing external package bytes.
+    blob_map: PathBuf,
+    // Complete list of retained object names.
+    object_refs: PathBuf,
+    // Number of indexed objects, excluding the tar trailer.
+    object_count: usize,
+    // Total size of indexed object bytes, excluding the tar trailer.
+    object_data_bytes: u64,
+    // Whether the view is immutable.
+    read_only: bool,
+    // Whether the metadata image embeds every package rather than referencing the data map.
+    image_contains_materialized_store_copy: bool,
+    // Number of predecessor index layers needed to reconstruct the view.
+    index_depth: u64,
 }
 
 // A temporary kernel mapping also needs a durable pin: process termination can
@@ -831,7 +900,7 @@ impl Drop for IndexMapping<'_> {
     }
 }
 
-pub(super) fn materialize(request: ViewRequest<'_>) -> Result<Value> {
+pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> {
     let ViewRequest {
         root,
         generation_dir,
@@ -841,8 +910,17 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<Value> {
         target,
         trusted,
         previous,
+        source,
+        device,
+        blob_device,
+        mountpoint,
     } = request;
-    let directory = root.join("views/by-closure").join(component(closure)?);
+    let identity: ClosureHash = closure.parse()?;
+    let store_paths = paths
+        .iter()
+        .map(|path| path.parse())
+        .collect::<Result<Vec<_>, _>>()?;
+    let directory = root.join("views/by-closure").join(identity.as_str());
     mkdir_all(&directory)?;
     let metadata = directory.join("store.erofs");
     let blob_path = directory.join("store.blob-map.json");
@@ -850,8 +928,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<Value> {
     let view_manifest = directory.join("manifest.json");
 
     let mut created = false;
-    let mut preparation =
-        json!({"index_reused_objects":0,"index_new_objects":0,"index_build_seconds":0.0});
+    let mut preparation = IndexPreparation::default();
     if !metadata.is_file()
         || !blob_path.is_file()
         || !object_refs.is_file()
@@ -1077,7 +1154,11 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<Value> {
 
         let reused = if shared { paths.len() } else { reused };
 
-        preparation = json!({"index_reused_objects":reused,"index_new_objects":paths.len() - reused,"index_build_seconds":started.elapsed().as_secs_f64()});
+        preparation = IndexPreparation {
+            index_reused_objects: reused,
+            index_new_objects: paths.len() - reused,
+            index_build_seconds: started.elapsed().as_secs_f64(),
+        };
         failpoint("view-after-metadata-build")?;
         temporary_metadata.as_file().sync_all()?;
         fs::set_permissions(temporary_metadata.path(), fs::Permissions::from_mode(0o444))?;
@@ -1093,21 +1174,21 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<Value> {
         failpoint("view-after-metadata-publish")?;
         write(
             &view_manifest,
-            &json!({
-                "schema": "airlock.closure-store.view-erofs-objectmap.v1",
-                "closure_hash": closure,
-                "filesystem": "erofs",
-                "view_backend": "erofs-objectmap",
-                "external_data_format": "posix-tar-index",
-                "metadata_image": metadata,
-                "blob_map": blob_path,
-                "object_refs": object_refs,
-                "object_count": order.len(),
-                "object_data_bytes": logical - 1024,
-                "read_only": true,
-                "image_contains_materialized_store_copy": false,
-                "index_depth": depth,
-            }),
+            &CanonicalView {
+                schema: ViewSchema::V1,
+                closure_hash: identity.clone(),
+                filesystem: "erofs".into(),
+                view_backend: "erofs-objectmap".into(),
+                external_data_format: "posix-tar-index".into(),
+                metadata_image: metadata.clone(),
+                blob_map: blob_path.clone(),
+                object_refs: object_refs.clone(),
+                object_count: order.len(),
+                object_data_bytes: logical - 1024,
+                read_only: true,
+                image_contains_materialized_store_copy: false,
+                index_depth: depth,
+            },
             0o644,
         )?;
         sync_dir(&directory)?;
@@ -1118,7 +1199,48 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<Value> {
     }
 
     let map: Value = read(&blob_path)?;
-    let view: Value = read(&view_manifest)?;
+    let view: CanonicalView = read(&view_manifest)?;
+    ensure!(
+        view.closure_hash == identity
+            && view.metadata_image == metadata
+            && view.blob_map == blob_path
+            && view.object_refs == object_refs
+            && view.object_count == paths.len()
+            && view.read_only
+            && !view.image_contains_materialized_store_copy
+            && view.filesystem == "erofs"
+            && view.view_backend == "erofs-objectmap"
+            && view.external_data_format == "posix-tar-index",
+        "canonical view manifest does not describe the assembled view"
+    );
+
+    #[derive(Deserialize)]
+    struct MapMeasurements {
+        // Complete mapped length, including any tar trailer.
+        logical_size: u64,
+        // Number of physical segments reported by the map publisher.
+        segment_count: Option<usize>,
+        // Length of installed object data declared by the map, when recorded.
+        object_data_bytes: Option<u64>,
+        // Segment descriptions retained for diagnostics across legacy map layouts.
+        #[serde(default)]
+        segments: Value,
+    }
+
+    let measurements = MapMeasurements::deserialize(&map)?;
+    ensure!(
+        measurements
+            .object_data_bytes
+            .is_none_or(|size| size == view.object_data_bytes),
+        "view and map object lengths differ"
+    );
+    let binding = ViewBinding {
+        canonical_blob_map: blob_path.clone(),
+        canonical_metadata_image: Some(metadata.clone()),
+        integrity: Some(ViewIntegrity::measure(&metadata, &map)?),
+    };
+    let extent_count = verify(root, &binding)?.len();
+    certify_map(&blob_path, &map)?;
     mkdir_all(generation_dir)?;
     for (name, source) in [
         ("store.erofs", &metadata),
@@ -1130,34 +1252,66 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<Value> {
         symlink(relative_path(source, generation_dir)?, target)?;
     }
     sync_dir(generation_dir)?;
-    let mut output = json!({
-        "view_backend": "erofs-objectmap",
-        "filesystem": "erofs",
-        "view_dir": directory,
-        "image": generation_dir.join("store.erofs"),
-        "canonical_image": metadata,
-        "metadata_image": generation_dir.join("store.erofs"),
-        "canonical_metadata_image": metadata,
-        "blob_map": generation_dir.join("store.blob-map.json"),
-        "canonical_blob_map": blob_path,
-        "object_refs": generation_dir.join("object-refs"),
-        "canonical_object_refs": object_refs,
-        "blob_device": "/dev/xvdf",
-        "blob_volume": "store-data",
-        "blob_logical_size": map["logical_size"],
-        "object_data_bytes": map["object_data_bytes"],
-        "object_extent_count": extents(&map)?.len(),
-        "segment_count": map["segment_count"],
-        "segments": map["segments"],
-        "image_created": created,
-        "image_contains_materialized_store_copy": false,
-        "index_depth": number(&view,"index_depth")?,
-        "preparation": preparation,
-    });
-    output["integrity"] = integrity(&output)?;
-    verify(root, &ViewBinding::deserialize(&output)?)?;
-    certify_map(&blob_path, &map)?;
-    Ok(output)
+    let image = generation_dir.join("store.erofs");
+    let properties = [
+        ("filesystem".into(), json!(view.filesystem)),
+        ("view_dir".into(), json!(directory)),
+        (
+            "object_refs".into(),
+            json!(generation_dir.join("object-refs")),
+        ),
+        (
+            "object_data_bytes".into(),
+            json!(measurements.object_data_bytes),
+        ),
+        ("object_extent_count".into(), json!(extent_count)),
+        ("segment_count".into(), json!(measurements.segment_count)),
+        ("segments".into(), measurements.segments),
+        (
+            "image_contains_materialized_store_copy".into(),
+            json!(view.image_contains_materialized_store_copy),
+        ),
+        ("index_depth".into(), json!(view.index_depth)),
+        ("read_only".into(), json!(view.read_only)),
+        ("segment_target_bytes".into(), json!(target)),
+    ]
+    .into_iter()
+    .collect();
+
+    Ok(MaterializedView {
+        store: StoreView {
+            binding,
+            closure_hash: Some(identity),
+            source: Some(source.into()),
+            paths: Some(store_paths),
+            mode: Some(StoreMode::SharedClosure),
+            mountpoint: Some(mountpoint.into()),
+            device: Some(device.into()),
+            blob_device: Some(blob_device.into()),
+            view_backend: Some(view.view_backend),
+            metadata_image: Some(image.clone()),
+            image: Some(
+                image
+                    .to_str()
+                    .context("non-UTF-8 generation image path")?
+                    .into(),
+            ),
+            canonical_image: Some(
+                metadata
+                    .to_str()
+                    .context("non-UTF-8 canonical image path")?
+                    .into(),
+            ),
+            canonical_object_refs: Some(object_refs),
+            blob_map: Some(generation_dir.join("store.blob-map.json")),
+            blob_logical_size: Some(measurements.logical_size),
+            blob_volume: Some("store-data".into()),
+            object_count: Some(u64::try_from(view.object_count)?),
+            properties,
+        },
+        created,
+        preparation,
+    })
 }
 
 #[cfg(test)]

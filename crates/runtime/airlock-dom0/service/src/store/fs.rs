@@ -106,12 +106,6 @@ pub(super) fn text(value: &Value, key: &str) -> Result<String> {
         .to_owned())
 }
 
-pub(super) fn number(value: &Value, key: &str) -> Result<u64> {
-    value[key]
-        .as_u64()
-        .with_context(|| format!("invalid unsigned field {key}"))
-}
-
 pub(super) fn component(value: &str) -> Result<&str> {
     ensure!(
         !value.is_empty() && value != "." && value != ".." && !value.contains(['/', '\0']),
