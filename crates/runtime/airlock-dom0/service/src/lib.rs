@@ -431,11 +431,11 @@ fn run(args: Args) -> Result<Value> {
                 serde_json::to_value(c.inspect(&r.path)?)?
             }
         }
-        Action::ReviewControl => c.review_control()?,
+        Action::ReviewControl => serde_json::to_value(c.review_control()?)?,
         Action::ReviewBind {
             request_id,
             release,
-        } => c.review_bind(&request_id, &release)?,
+        } => serde_json::to_value(c.review_bind(&request_id, &release)?)?,
         Action::MachineBind { release, receipts } => {
             serde_json::to_value(c.machine_bind(&release, input_json(&receipts)?)?)?
         }

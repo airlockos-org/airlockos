@@ -110,7 +110,7 @@ impl Receiver {
             Err(error) => return Err(error.into()),
         };
         if synchronous {
-            self.engine(&engine, &args, None)
+            self.engine_json(&engine, &args, None::<&Value>)
         } else {
             Ok(json!({"schema":SCHEMA,"unit":self.detach(&engine, &args)?,"action":action}))
         }

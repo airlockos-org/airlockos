@@ -319,10 +319,6 @@ impl Receiver {
         Ok(checked)
     }
 
-    fn engine(&self, program: &Path, args: &[&str], input: Option<&Value>) -> Result<Value> {
-        self.engine_json(program, args, input)
-    }
-
     /// Decode the installed coordinator's success response directly into its wire type.
     fn engine_json<T: DeserializeOwned>(
         &self,
@@ -380,10 +376,10 @@ impl Receiver {
     fn bind(&self, approval: Option<&ReviewId>, candidate: &ReleasePath) -> Result<()> {
         if self.review_required {
             let id = approval.context("source approval is required")?;
-            self.engine(
+            let _: serde::de::IgnoredAny = self.engine_json(
                 &self.engine,
                 &["review-bind", id.as_str(), candidate.as_str()],
-                None,
+                None::<&Value>,
             )?;
         }
         Ok(())

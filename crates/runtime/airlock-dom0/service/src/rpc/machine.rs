@@ -165,11 +165,11 @@ impl Receiver {
         candidate: &ReleasePath,
     ) -> Result<crate::coordinator::PreparedCheck> {
         self.candidate_path(candidate)?;
-        Ok(serde_json::from_value(self.engine(
+        self.engine_json(
             engine,
             &["prepared-check", candidate.as_str()],
-            None,
-        )?)?)
+            None::<&Value>,
+        )
     }
 
     fn save_prepared(

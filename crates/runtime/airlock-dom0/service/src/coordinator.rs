@@ -51,7 +51,7 @@ mod boot;
 mod candidates;
 pub(crate) use candidates::PreparedCheck;
 
-mod reviews;
+pub(crate) mod reviews;
 
 mod retirement;
 

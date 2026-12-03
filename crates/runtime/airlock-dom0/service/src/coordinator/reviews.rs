@@ -8,6 +8,29 @@ use airlock_nix_core::{
 };
 use std::io::{BufRead, Read};
 
+/// Wire response selected by the review control operation.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum ReviewReply {
+    /// Approved, rejected, or outstanding source review.
+    Approval(Box<ApprovalRecord>),
+    /// Review record with observational status and progress.
+    Status(Box<ReviewStatus>),
+    /// Preparation lifetime notification.
+    Preparation(PreparationReply),
+}
+
+/// Result of binding approved source to an admitted release.
+#[derive(serde::Serialize)]
+pub(crate) struct ReviewBindReply {
+    // Identity of the approved request.
+    request_id: ReviewId,
+    // Decision verified before publishing the binding.
+    status: ApprovalStatus,
+    // Effects checked against the approved scope.
+    plan: Plan,
+}
+
 /// Read one bounded, newline-terminated JSON control request.
 pub(crate) fn input<T: serde::de::DeserializeOwned>(limit: u64) -> Result<T> {
     let mut line = Vec::new();
@@ -95,7 +118,7 @@ impl Coordinator {
     }
 
     /// Handle a bounded protected review request; only status avoids mutation exclusion.
-    pub fn review_control(&self) -> Result<Value> {
+    pub(crate) fn review_control(&self) -> Result<ReviewReply> {
         let request: ReviewControl = input(65536)?;
         if let ReviewControl::Status { request_id } = request {
             let path = self.review_path(&request_id);
@@ -138,7 +161,7 @@ impl Coordinator {
                 )),
                 &mut result.progress_error,
             );
-            return Ok(serde_json::to_value(result)?);
+            return Ok(ReviewReply::Status(Box::new(result)));
         }
 
         if let ReviewControl::Preparation {
@@ -170,9 +193,9 @@ impl Coordinator {
                 std::io::stdin().lock().read(&mut extra)? == 0,
                 "unexpected preparation channel payload"
             );
-            return Ok(serde_json::to_value(PreparationReply::Released {
+            return Ok(ReviewReply::Preparation(PreparationReply::Released {
                 request_id: request_id.clone(),
-            })?);
+            }));
         }
 
         let _guard = MachineLock::acquire(
@@ -222,7 +245,7 @@ impl Coordinator {
                             &binding,
                             &fingerprint,
                         ) {
-                            return Ok(serde_json::to_value(saved)?);
+                            return Ok(ReviewReply::Approval(Box::new(saved)));
                         }
                     }
                 }
@@ -256,7 +279,7 @@ impl Coordinator {
                     extra: BTreeMap::from([("created_at".into(), json!(state::now()))]),
                 };
                 state::save(&self.review_path(&record.request_id), &record)?;
-                Ok(serde_json::to_value(record)?)
+                Ok(ReviewReply::Approval(Box::new(record)))
             }
             ReviewControl::Decide {
                 request_id,
@@ -289,23 +312,23 @@ impl Coordinator {
                     .extra
                     .insert("decided_at".into(), json!(state::now()));
                 state::save(&path, &record)?;
-                Ok(serde_json::to_value(record)?)
+                Ok(ReviewReply::Approval(Box::new(record)))
             }
             ReviewControl::Check {
                 request_id,
                 revision,
                 lock_hash,
-            } => Ok(serde_json::to_value(self.approved_review(
+            } => Ok(ReviewReply::Approval(Box::new(self.approved_review(
                 &request_id,
                 &revision,
                 &lock_hash,
-            )?)?),
+            )?))),
             ReviewControl::Status { .. } | ReviewControl::Preparation { .. } => unreachable!(),
         }
     }
 
     /// Bind admitted artifacts to an approved source and enforce the actual deployment scope.
-    pub fn review_bind(&self, id: &ReviewId, path: &Path) -> Result<Value> {
+    pub(crate) fn review_bind(&self, id: &ReviewId, path: &Path) -> Result<ReviewBindReply> {
         let _guard = MachineLock::acquire(
             &self.state,
             "Source approval",
@@ -346,6 +369,10 @@ impl Coordinator {
                 .join(format!("{key}.json")),
             &binding,
         )?;
-        Ok(json!({"request_id":id,"status":"approved","plan":plan}))
+        Ok(ReviewBindReply {
+            request_id: id.clone(),
+            status: ApprovalStatus::Approved,
+            plan,
+        })
     }
 }
