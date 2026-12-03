@@ -55,43 +55,7 @@ fn evidence(
     selection: &Selection,
 ) -> Result<(boot::Release, Generations)> {
     let release = state::Release::load(&release_path(machine, logical_machine, selection)?)?;
-    let staged_path = release.path.join("staged.json");
-    let staged = if !staged_path.try_exists()? && release.path == machine.join("baseline") {
-        None
-    } else {
-        state::read::<Option<Generations>>(&staged_path)?
-    };
-    let staged = match staged {
-        Some(map) => map,
-        None => {
-            // Early image baselines omitted this file. Candidates copied from them
-            // wrote null for the absent manifest field. A modern declaration must
-            // always have independent, typed staging evidence, even when empty.
-            #[derive(serde::Deserialize)]
-            struct StagingDeclaration {
-                // Presence of this field, including an explicit null, requires staging evidence.
-                #[serde(
-                    rename = "stagedGenerations",
-                    default,
-                    deserialize_with = "present_staging"
-                )]
-                staged: bool,
-            }
-
-            fn present_staging<'de, D: serde::Deserializer<'de>>(
-                decoder: D,
-            ) -> std::result::Result<bool, D::Error> {
-                <serde::de::IgnoredAny as serde::Deserialize>::deserialize(decoder).map(|_| true)
-            }
-
-            let manifest: StagingDeclaration = state::read(&release.path.join("release.json"))?;
-            ensure!(
-                release.manifest.staged_generations.is_empty() && !manifest.staged,
-                "missing generation map for an explicit staging declaration"
-            );
-            Generations::new()
-        }
-    };
+    let staged: Generations = state::read(&release.path.join("staged.json"))?;
     let status: Status = state::read(
         &machine
             .join("transactions")

@@ -21,7 +21,7 @@ pub(super) fn release(r: &Release) -> Result<recovery::Release> {
 
 /// Decode evidence without granting it execution authority; legacy journals fail closed.
 pub(super) fn journal(record: &Record) -> Result<recovery::Journal> {
-    let native = record.metadata.origin.require_native()?;
+    let native = &record.metadata.origin;
     Ok(recovery::Journal {
         attempt: record.id.as_str().to_owned(),
         operation: record

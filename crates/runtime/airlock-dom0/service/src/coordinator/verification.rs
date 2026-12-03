@@ -10,14 +10,12 @@ impl Coordinator {
             record.release.as_path() == r.path && record.revision == r.manifest.revision,
             "release source differs from journal"
         );
-        if let JournalOrigin::Native(native) = &record.metadata.origin {
-            ensure!(
-                &native.release_fingerprint == r.fingerprint()
-                    && (!record.phase.verified()
-                        || record.host_selected.as_ref() == Some(&r.manifest.host)),
-                "selected release changed since activation"
-            );
-        }
+        ensure!(
+            &record.metadata.origin.release_fingerprint == r.fingerprint()
+                && (!record.phase.verified()
+                    || record.host_selected.as_ref() == Some(&r.manifest.host)),
+            "selected release changed since activation"
+        );
         Ok(())
     }
 

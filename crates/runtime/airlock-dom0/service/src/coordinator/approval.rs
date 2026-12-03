@@ -15,14 +15,8 @@
 //! the Qubes/storage observation and reconciliation paths; completion
 //! is recorded only after their verification. There is no exactly-once claim.
 //!
-//! Recovery from a native journal without an operation identity uses that
-//! journal's attempt ID after fingerprint and approval checks. A legacy started
-//! approval without a journal can retry only against its original reviewed
-//! baseline and candidate. After a boot change it fails stale; recovery must not
-//! invent its missing intent.
-//! This coordinator writes native v2 journals, whose version marker makes
-//! unsupported coordinators reject the record. Recovery requires a v2-capable
-//! coordinator to interpret the operation binding.
+//! Native v3 journals persist a stable operation identity and the complete
+//! guest generation snapshot needed for recovery.
 //!
 //! `airlock-deployment-core` contains the Verus-checked executable review predicate,
 //! complete classified effect projection and scope checks, recovery evidence/endpoint
@@ -556,7 +550,7 @@ fn plan_binding(
 
 /// Project only immutable execution inputs; phase and outcome observations may change.
 pub(super) fn record_plan_binding(record: &Record) -> Result<String> {
-    let native = record.metadata.origin.require_native()?;
+    let native = &record.metadata.origin;
     plan_binding(
         record.release.as_path(),
         record.previous.as_path(),
@@ -929,19 +923,7 @@ impl Coordinator {
         authorization: AuthorizedDeployment,
         save: &mut impl FnMut(&Path, &Value) -> Result<()>,
     ) -> Result<DurableAuthorization> {
-        ensure!(
-            matches!(
-                record.metadata.origin.require_native()?.native_coordinator,
-                NativeVersion::V2 | NativeVersion::V3
-            ),
-            "durable intent requires journal v2 or v3"
-        );
-        if matches!(
-            record.metadata.origin.require_native()?.native_coordinator,
-            NativeVersion::V3
-        ) {
-            super::staging::current_snapshot(record)?;
-        }
+        super::staging::current_snapshot(record)?;
         let operation = record
             .metadata
             .details

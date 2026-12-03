@@ -201,14 +201,11 @@ fn conflicting_boot_evidence_refuses_before_any_publication() -> Result<()> {
     Ok(())
 }
 
-/// An empty manifest map is an exact constraint, even for pre-existing v1 snapshots.
+/// An empty manifest map is an exact constraint and independent staging must agree.
 #[test]
-fn legacy_bindings_cannot_skip_empty_guest_declarations_or_changed_staging() -> Result<()> {
+fn boot_restore_requires_matching_declared_and_staged_guests() -> Result<()> {
     for empty_manifest in [false, true] {
         let fixture = Fixture::new()?;
-        let legacy = json!({"schema":"airlock.host-machine.v1","system":SYSTEM,
-            "selection":fixture.binding["selection"],"staged":{"usr-home":7}});
-        fixture.save_binding(&legacy)?;
         if empty_manifest {
             let path = fixture.machine().join("candidates/one/release.json");
             let mut manifest: Value = state::read(&path)?;
@@ -223,34 +220,18 @@ fn legacy_bindings_cannot_skip_empty_guest_declarations_or_changed_staging() -> 
         }
         fixture.refuses()?;
     }
-    let fixture = Fixture::new()?;
-    fixture.save_binding(&json!({"schema":"airlock.host-machine.v1","system":SYSTEM,
-        "selection":fixture.binding["selection"],"staged":{"usr-home":7}}))?;
-    restore_receipt(fixture.root.path(), &fixture.receipt)?;
     Ok(())
 }
 
-/// Only the old writer's absent manifest declaration explains a null staging file.
+/// The current release requires an explicit staging map, including an empty map.
 #[test]
-fn legacy_null_staging_requires_an_implicit_empty_manifest() -> Result<()> {
+fn boot_release_requires_a_staging_map() -> Result<()> {
     let fixture = Fixture::new()?;
     let machine = fixture.machine();
     let candidate = machine.join("candidates/one");
     let selection = serde_json::from_value(fixture.binding["selection"].clone())?;
     write(&candidate.join("staged.json"), &Value::Null, 0o600)?;
     assert!(evidence(&machine, Path::new(host::MACHINE), &selection).is_err());
-    let path = candidate.join("release.json");
-    let mut manifest: Value = state::read(&path)?;
-    manifest
-        .as_object_mut()
-        .unwrap()
-        .remove("stagedGenerations");
-    write(&path, &manifest, 0o600)?;
-    assert!(
-        evidence(&machine, Path::new(host::MACHINE), &selection)?
-            .1
-            .is_empty()
-    );
     fs::remove_file(candidate.join("staged.json"))?;
     assert!(evidence(&machine, Path::new(host::MACHINE), &selection).is_err());
     Ok(())

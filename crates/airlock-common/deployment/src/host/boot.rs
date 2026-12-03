@@ -24,20 +24,6 @@ pub struct Guests {
     pub document: String,
 }
 
-/// Old bindings lack a full receipt; new bindings fix all host generation metadata.
-pub enum Host {
-    /// Compatibility requires the booted system to match, without a receipt theorem.
-    Legacy {
-        /// Immutable system recorded by the original protocol.
-        system: String,
-    },
-    /// Full publication identity used by current producers.
-    Checked(
-        /// Original complete publication observation.
-        Observation,
-    ),
-}
-
 /// Selected release and the immutable content captured when its boot binding was saved.
 pub struct Selection {
     /// Protected release directory.
@@ -50,14 +36,14 @@ pub struct Selection {
     pub profile: String,
     /// Exact selection document, with extensions retained.
     pub document: String,
-    /// Complete manifest/topology digest; absent only in the legacy protocol.
-    pub fingerprint: Option<String>,
+    /// Digest of the complete manifest and topology.
+    pub fingerprint: String,
 }
 
 /// Saved machine state belonging to a single host boot.
 pub struct Binding {
     /// Host identity authenticated against the boot storage record.
-    pub host: Host,
+    pub host: Observation,
     /// A selected deployment, or the initial image's guest snapshot.
     pub selection: Option<Selection>,
     /// Exact guest generations belonging to this boot.
@@ -171,10 +157,8 @@ fn guests_equal(a: &Guests, b: &Guests) -> (yes: bool)
 /// Records must agree on host, complete guest maps, release contents and transaction endpoints.
 pub open spec fn compatible(binding: Binding, boot: Observation, release: Option<Release>) -> bool {
     boot.system@.len() > 0 && boot.generation@.len() > 0 && boot.generation@ != "0"@ && boot.record@.len() > 0
-        && (match binding.host { Host::Legacy { system } => system@ == boot.system@,
-            Host::Checked(saved) => super::receipt::same(saved, boot) })
+        && super::receipt::same(binding.host, boot)
         && valid(binding.guests)
-        && (binding.host is Checked && binding.selection.is_some() ==> binding.selection.unwrap().fingerprint.is_some())
         && match binding.selection {
             None => release.is_none(),
             Some(s) => release.is_some() && {
@@ -182,7 +166,7 @@ pub open spec fn compatible(binding: Binding, boot: Observation, release: Option
                 s.release@.len() > 0 && s.previous@.len() > 0 && s.attempt@.len() > 0 && s.profile@.len() > 0
                     && s.document@.len() > 0 && r.fingerprint@.len() > 0 && r.status.document@.len() > 0
                     && s.release@ == r.path@ && r.host@ == boot.system@ && s.profile@ == r.profile@
-                    && (s.fingerprint.is_some() ==> s.fingerprint.unwrap()@ == r.fingerprint@)
+                    && s.fingerprint@ == r.fingerprint@
                     && s.attempt@ == r.status.attempt@ && s.release@ == r.status.release@ && s.previous@ == r.status.previous@
                     && same(binding.guests, r.declared) && same(binding.guests, r.staged)
             },
@@ -201,19 +185,7 @@ pub fn snapshot(binding: &Binding, boot: &Observation, release: Option<&Release>
 {
     if boot.system.is_empty() || boot.generation.is_empty() || boot.generation.as_str() == "0" || boot.record.is_empty() { return false; }
 
-    let host_matches = match &binding.host {
-        Host::Legacy { system } => system.as_str() == boot.system.as_str(),
-        Host::Checked(saved) => super::receipt::equal(saved, boot),
-    };
-    assert(host_matches == match binding.host { Host::Legacy { system } => system@ == boot.system@,
-        Host::Checked(saved) => super::receipt::same(saved, *boot) });
-    if !host_matches || !guests_valid(&binding.guests) { return false; }
-
-    let content_bound = match (&binding.host, &binding.selection) {
-        (Host::Checked(_), Some(s)) => s.fingerprint.is_some(),
-        _ => true,
-    };
-    if !content_bound { return false; }
+    if !super::receipt::equal(&binding.host, boot) || !guests_valid(&binding.guests) { return false; }
 
     match (&binding.selection, release) {
         (None, None) => true,
@@ -224,8 +196,7 @@ pub fn snapshot(binding: &Binding, boot: &Observation, release: Option<&Release>
                 || s.attempt != r.status.attempt || s.release != r.status.release || s.previous != r.status.previous
                 || matches!(r.status.phase, Phase::Incomplete) { return false; }
 
-            let unchanged = match &s.fingerprint { Some(saved) => saved.as_str() == r.fingerprint.as_str(), None => true };
-            if !unchanged { return false; }
+            if s.fingerprint != r.fingerprint { return false; }
 
             guests_equal(&binding.guests, &r.declared) && guests_equal(&binding.guests, &r.staged)
         },

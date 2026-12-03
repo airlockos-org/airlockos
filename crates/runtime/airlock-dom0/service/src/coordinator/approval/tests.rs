@@ -132,6 +132,28 @@ impl Fixture {
             authorization.operation(&id)?
         };
         let operation = authorization.record()?;
+        let snapshot = GuestGenerationSnapshot {
+            operation: operation.clone(),
+            release: ReleasePath::from_path(&self.release.path)?,
+            fingerprint: self.release.fingerprint().clone(),
+            entries: self
+                .release
+                .topology
+                .domains
+                .iter()
+                .map(|(domain, declaration)| {
+                    if declaration.backend.hermit().is_some() {
+                        GuestGenerationEntry::NonNative {
+                            domain: domain.clone(),
+                        }
+                    } else {
+                        GuestGenerationEntry::Existing {
+                            domain: domain.clone(),
+                        }
+                    }
+                })
+                .collect(),
+        };
         let record = Record {
             id,
             boot_id: state::boot_id()?,
@@ -146,13 +168,14 @@ impl Fixture {
             verified_at: None,
             generation_verified_at: None,
             metadata: JournalMetadata {
-                origin: JournalOrigin::Native(NativeJournal {
-                    native_coordinator: NativeVersion::V2,
+                origin: NativeJournal {
+                    native_coordinator: NativeVersion::V3,
                     release_fingerprint: self.release.fingerprint().clone(),
                     previous_fingerprint: self.baseline.fingerprint().clone(),
-                }),
+                },
                 details: JournalDetails {
                     operation: Some(operation),
+                    guest_generations: Some(vec![snapshot]),
                     recovery_of: previous.map(|r| r.id.clone()),
                     ..JournalDetails::default()
                 },
@@ -298,9 +321,6 @@ fn pin_intent(
     previous: Option<&Record>,
     authorization: &AuthorizedDeployment,
 ) -> Result<airlock_deployment_core::storage::staging::persistence::PinnedGenerations> {
-    if let JournalOrigin::Native(native) = &mut record.metadata.origin {
-        native.native_coordinator = NativeVersion::V3;
-    }
     fixture.coordinator.pin_images(
         &fixture.release,
         record,
@@ -454,7 +474,6 @@ fn scenarios() -> Result<()> {
     }
     invalid_authority()?;
     damaged_records()?;
-    recovery_compatibility()?;
     recovery_publication()?;
     Ok(())
 }
@@ -1460,91 +1479,6 @@ fn recovery_publication() -> Result<()> {
                 .is_err()
         );
     }
-    Ok(())
-}
-
-/// Legacy native recovery binds an identity, and interrupted rollback keeps the original review.
-fn recovery_compatibility() -> Result<()> {
-    let fixture = Fixture::new()?;
-    let (mut legacy, _) = fixture.intent(None, "100")?;
-    legacy.metadata.details.operation = None;
-    if let JournalOrigin::Native(native) = &mut legacy.metadata.origin {
-        native.native_coordinator = NativeVersion::V1;
-    }
-    fixture.coordinator.persist(&legacy)?;
-    let mut approval = fixture.approval()?;
-    approval.status = ApprovalStatus::DeploymentStarted;
-    approval.release = Some(legacy.release.clone());
-    state::save(
-        &fixture.coordinator.review_path(&fixture.request),
-        &approval,
-    )?;
-
-    let (mut rollback, _) = fixture.intent(Some(&legacy), "101")?;
-    assert_eq!(
-        rollback.metadata.details.operation.as_ref().unwrap().id,
-        legacy.id
-    );
-    rollback.release = legacy.previous.clone();
-    rollback.previous = legacy.release.clone();
-    rollback.metadata.origin = JournalOrigin::Native(NativeJournal {
-        native_coordinator: NativeVersion::V2,
-        release_fingerprint: fixture.baseline.fingerprint().clone(),
-        previous_fingerprint: fixture.release.fingerprint().clone(),
-    });
-    let checked = fixture
-        .coordinator
-        .authorize(
-            &fixture.baseline,
-            &fixture.release,
-            &rollback.plan,
-            Some(&legacy),
-            false,
-        )?
-        .recover(
-            &rollback.id,
-            fixture
-                .coordinator
-                .recovery_decision(&legacy, ApplyMode::Rollback)?,
-        )?;
-    fixture.coordinator.publish_intent(&rollback, checked)?;
-
-    // A restarted rollback has the baseline as its target, but must still read
-    // the original candidate's binding, not look for approval of the baseline.
-    let checked = fixture.coordinator.authorize(
-        &fixture.baseline,
-        &fixture.release,
-        &Plan::default(),
-        Some(&rollback),
-        false,
-    )?;
-    let next = TransactionId::try_from("102".to_owned())?;
-    assert_eq!(
-        checked
-            .recover(
-                &next,
-                fixture
-                    .coordinator
-                    .recovery_decision(&rollback, ApplyMode::Resume)?,
-            )?
-            .record()?,
-        rollback.metadata.details.operation.clone().unwrap()
-    );
-
-    // Changing the current boot does not invalidate published recovery intent.
-    rollback.boot_id = "11111111-1111-1111-1111-111111111111".parse()?;
-    assert!(
-        fixture
-            .coordinator
-            .authorize(
-                &fixture.baseline,
-                &fixture.baseline,
-                &Plan::default(),
-                Some(&rollback),
-                false,
-            )
-            .is_ok()
-    );
     Ok(())
 }
 

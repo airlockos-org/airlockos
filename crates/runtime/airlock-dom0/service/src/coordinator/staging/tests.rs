@@ -28,9 +28,7 @@ fn both_endpoints_survive_direction_changes() -> Result<()> {
         target(&r.release, &"a".repeat(64).parse()?)?
     );
     std::mem::swap(&mut r.release, &mut r.previous);
-    let JournalOrigin::Native(native) = &mut r.metadata.origin else {
-        unreachable!()
-    };
+    let native = &mut r.metadata.origin;
     std::mem::swap(
         &mut native.release_fingerprint,
         &mut native.previous_fingerprint,

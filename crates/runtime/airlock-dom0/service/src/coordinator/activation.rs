@@ -306,11 +306,11 @@ impl Coordinator {
             verified_at: None,
             generation_verified_at: None,
             metadata: JournalMetadata {
-                origin: JournalOrigin::Native(NativeJournal {
+                origin: NativeJournal {
                     native_coordinator: NativeVersion::V3,
                     release_fingerprint: fingerprint.clone(),
                     previous_fingerprint: baseline.fingerprint().clone(),
-                }),
+                },
                 details: JournalDetails {
                     administrative: administrative.then_some(true),
                     operation: Some(operation),

@@ -51,13 +51,10 @@ impl BootHandoff {
     }
 }
 
-/// Image boot receipt with explicit handling for the original descriptor-based format.
+/// Image boot receipt containing the verifier’s generation mapping.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "schema")]
 pub enum PreparedRuntime {
-    /// Older images select generations from the per-domain prepared descriptors.
-    #[serde(rename = "airlock.prepared-runtime.v1")]
-    Legacy,
     /// Runtime image can carry the verifier's full generation mapping.
     #[serde(rename = "airlock.prepared-runtime.v2")]
     Checked {

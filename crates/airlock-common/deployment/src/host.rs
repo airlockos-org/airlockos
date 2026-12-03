@@ -42,8 +42,7 @@
 //! atomicity, durable receipt publication or exactly-once effects.
 //!
 //! [`boot`] checks the complete saved host/machine/guest binding before stage-one restoration.
-//! Current bindings retain the full host receipt and manifest/topology fingerprint. Legacy
-//! bindings retain their narrower system-only identity guarantee. Both require exact guest
+//! Bindings retain the full host receipt and manifest/topology fingerprint and require exact guest
 //! maps (including empty declarations), transaction/release/baseline/profile correspondence
 //! and a completed or reboot-required journal. Snapshot publication alone also permits the
 //! final host-selection phase; an interrupted transaction cannot restore automatically.

@@ -5,7 +5,7 @@ use crate::model::{
 };
 use airlock_deployment_core::host::{Observation, boot};
 use airlock_nix_core::identity::{GuestName, LockHash};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -13,21 +13,10 @@ use std::collections::BTreeMap;
 /// Canonical guest namespace; names exclude dom0 and generations exclude zero.
 pub(super) type Generations = BTreeMap<GuestName, GenerationId>;
 
-/// Versioned storage protocol, with legacy compatibility distinct from current guarantees.
+/// Versioned boot snapshot containing the complete host and release identities.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "schema", deny_unknown_fields)]
 pub(super) enum BootBinding {
-    /// Legacy bindings authenticate a system but did not capture the full host/release identity.
-    #[serde(rename = "airlock.host-machine.v1")]
-    Legacy {
-        /// Immutable host system recorded by the legacy producer.
-        system: StorePath,
-        /// Nullable but mandatory original machine selection.
-        #[serde(deserialize_with = "selection")]
-        selection: Option<Selection>,
-        /// Exact guest snapshot, including an explicitly empty object.
-        staged: Generations,
-    },
     /// Current bindings retain full host receipt and release content identity.
     #[serde(rename = "airlock.host-machine.v2")]
     Current {
@@ -79,49 +68,28 @@ pub(super) struct Status {
 impl BootBinding {
     /// Borrow the original selection for loading independent release and journal evidence.
     pub(super) fn selection(&self) -> Option<&Selection> {
-        match self {
-            Self::Legacy { selection, .. } | Self::Current { selection, .. } => selection.as_ref(),
-        }
+        let Self::Current { selection, .. } = self;
+        selection.as_ref()
     }
 
     /// Retain host identity and canonical documents in the executable verified representation.
     pub(super) fn verified(&self) -> Result<boot::Binding> {
-        let (host, selection, staged, fingerprint) = match self {
-            Self::Legacy {
-                system,
-                selection,
-                staged,
-            } => (
-                boot::Host::Legacy {
-                    system: system.to_string(),
-                },
-                selection,
-                staged,
-                None,
-            ),
-            Self::Current {
-                system,
-                generation,
-                host_record,
-                selection,
-                release_fingerprint,
-                staged,
-            } => {
-                ensure!(
-                    selection.is_some() == release_fingerprint.is_some(),
-                    "incomplete boot release binding"
-                );
-                (
-                    boot::Host::Checked(Observation {
-                        system: system.to_string(),
-                        generation: generation.to_string(),
-                        record: host_record.to_string(),
-                    }),
-                    selection,
-                    staged,
-                    release_fingerprint.as_ref(),
-                )
-            }
+        let Self::Current {
+            system,
+            generation,
+            host_record,
+            selection,
+            release_fingerprint,
+            staged,
+        } = self;
+        ensure!(
+            selection.is_some() == release_fingerprint.is_some(),
+            "incomplete boot release binding"
+        );
+        let host = Observation {
+            system: system.to_string(),
+            generation: generation.to_string(),
+            record: host_record.to_string(),
         };
         let selection = selection
             .as_ref()
@@ -132,7 +100,10 @@ impl BootBinding {
                     attempt: s.transaction.as_str().into(),
                     profile: s.profile.to_string(),
                     document: serde_json::to_string(s)?,
-                    fingerprint: fingerprint.map(ToString::to_string),
+                    fingerprint: release_fingerprint
+                        .as_ref()
+                        .context("missing boot release fingerprint")?
+                        .to_string(),
                 })
             })
             .transpose()?;

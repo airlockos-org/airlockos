@@ -69,12 +69,6 @@ impl Coordinator {
                             RecordedResolution::Retained(s) => s.generation.to_string().parse()?,
                             _ => bail!("retained staging classification differs"),
                         }
-                    } else if previous
-                        .is_some_and(|p| p.metadata.details.guest_generations.is_none())
-                        && pin.is_none()
-                    {
-                        // An old journal cannot establish which unpinned generation may already have run.
-                        bail!("legacy recovery has no durable guest generation selection")
                     } else if let Some(pin) = pin {
                         pin.to_string().parse()?
                     } else {
@@ -170,10 +164,13 @@ pub(super) fn target(release: &ReleasePath, fingerprint: &ReleaseFingerprint) ->
 
 /// Retain both endpoint snapshots across rollback/resume, never an unrelated target or authority.
 pub(super) fn retained_snapshots(previous: &Record) -> Result<Vec<GuestGenerationSnapshot>> {
-    let Some(snapshots) = &previous.metadata.details.guest_generations else {
-        return Ok(Vec::new());
-    };
-    let native = previous.metadata.origin.require_native()?;
+    let snapshots = previous
+        .metadata
+        .details
+        .guest_generations
+        .as_ref()
+        .context("missing guest generation snapshots")?;
+    let native = &previous.metadata.origin;
     let operation = previous
         .metadata
         .details

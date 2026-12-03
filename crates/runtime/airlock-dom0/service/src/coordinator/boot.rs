@@ -364,33 +364,15 @@ impl Coordinator {
                 "AIRLOCK_PREPARED_RUNTIME",
                 "/var/lib/airlock/prepared-runtime.json",
             )?;
-            use airlock_machine_core::boot::{PreparedIdentity, PreparedRuntime};
+            use airlock_machine_core::boot::PreparedRuntime;
             let receipt = state::optional::<PreparedRuntime>(&receipt_path)?;
             ensure!(
                 receipt.is_some() || !Path::new("/etc/airlock/usb-dev").exists(),
                 "prepared USB runtime receipt is missing; use recovery"
             );
-            if let Some(receipt) = receipt {
+            if let Some(PreparedRuntime::Checked { boot_handoff, .. }) = receipt {
                 // All selected generations still require independent inspection.
-                let prepared = match receipt {
-                    PreparedRuntime::Checked { boot_handoff, .. } => boot_handoff.generations,
-                    PreparedRuntime::Legacy => topology
-                        .domains
-                        .iter()
-                        .filter(|(_, domain)| domain.backend.hermit().is_none())
-                        .map(|(name, domain)| {
-                            let descriptor: PreparedIdentity = state::read(
-                                &Path::new(domain.backend.nixos()?.store.source.as_str())
-                                    .join("prepared.json"),
-                            )?;
-                            ensure!(
-                                descriptor.domain == crate::store::runtime_namespace(name.as_str()),
-                                "invalid legacy image descriptor: {name}"
-                            );
-                            Ok((name.clone(), descriptor.generation))
-                        })
-                        .collect::<Result<_>>()?,
-                };
+                let prepared = boot_handoff.generations;
                 if let Some(mapping) = &generations {
                     ensure!(
                         prepared == *mapping,

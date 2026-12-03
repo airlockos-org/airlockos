@@ -144,36 +144,15 @@ fn namespace_unapproved_or_stale_candidates_cannot_disrupt_vms() -> Result<()> {
 #[test]
 #[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]
 fn namespace_failed_setup_has_durable_resume_and_rollback() -> Result<()> {
-    for (recovery, native_v1) in [("resume", false), ("rollback", false), ("resume", true)] {
+    for recovery in ["resume", "rollback"] {
         let mut machine = Machine::new()?;
         let request = machine.approve(None)?;
         machine.data["fail"] = json!("airlock-setup-config");
         machine.persist()?;
         machine.run(&["apply", &machine.candidate], None, false)?;
-        let mut failed = read(machine.path("machine/latest.json"))?;
+        let failed = read(machine.path("machine/latest.json"))?;
         assert_eq!(failed["phase"], "failed");
         assert_eq!(failed["failed_phase"], "configuring");
-        if native_v1 {
-            // Historical V1 journals and approvals predate the stable operation field.
-            failed.as_object_mut().unwrap().remove("operation");
-            failed.as_object_mut().unwrap().remove("guest_generations");
-            failed["native_coordinator"] = json!("airlock-dom0-service-v1");
-            save(machine.path("machine/latest.json"), &failed)?;
-            save(
-                machine.path(&format!(
-                    "machine/transactions/{id}/status.json",
-                    id = failed["id"].as_str().unwrap()
-                )),
-                &failed,
-            )?;
-            let path = machine.path(&format!("machine/reviews/requests/{request}.json"));
-            let mut approval = read(&path)?;
-            approval
-                .as_object_mut()
-                .unwrap()
-                .remove("deployment_operation");
-            save(path, &approval)?;
-        }
         error(
             &machine.run(&["boot-setup", SETUP, "--apply"], None, false)?,
             "interrupted",
@@ -204,9 +183,7 @@ fn namespace_failed_setup_has_durable_resume_and_rollback() -> Result<()> {
         let result = machine.run(&[recovery], None, true)?;
         assert_eq!(result["phase"], "complete");
         assert_eq!(result["recovery_of"], failed["id"]);
-        if native_v1 {
-            assert_eq!(result["operation"]["id"], failed["id"]);
-        }
+        assert_eq!(result["operation"]["id"], failed["id"]);
         let record = read(machine.path(&format!(
             "machine/transactions/{id}/status.json",
             id = failed["id"].as_str().unwrap()
@@ -1811,7 +1788,7 @@ fn namespace_native_backend_reconciles_lost_root_and_store_replies() -> Result<(
         "journal identities disagree",
     );
     save(&history, &interrupted)?;
-    // A historical record cannot invent an original unpinned selection during adoption.
+    // A prior journal schema cannot supply recovery authority.
     let mut historical = interrupted.clone();
     historical["native_coordinator"] = json!("airlock-dom0-service-v2");
     historical
@@ -1822,7 +1799,7 @@ fn namespace_native_backend_reconciles_lost_root_and_store_replies() -> Result<(
     save(&history, &historical)?;
     error(
         &machine.run(&["resume"], None, false)?,
-        "legacy recovery has no durable guest generation selection",
+        "airlock-dom0-service-v2",
     );
     save(machine.path("machine/latest.json"), &interrupted)?;
     save(&history, &interrupted)?;

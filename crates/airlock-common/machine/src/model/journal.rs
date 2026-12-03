@@ -3,27 +3,21 @@
 
 use super::{ApprovalFingerprint, BootId, Phase, ReleaseFingerprint, ReleasePath, TransactionId};
 use airlock_nix_core::identity::{GuestName, ReviewId};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Supported native journal format controlling recovery compatibility.
+/// Journal format binding exact guest selections to the durable operation.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum NativeVersion {
-    #[serde(rename = "airlock-dom0-service-v1")]
-    /// Version one of this enclosing wire record.
-    V1,
-    #[serde(rename = "airlock-dom0-service-v2")]
-    /// Current intent is authoritative and carries a durable operation binding.
-    V2,
     #[serde(rename = "airlock-dom0-service-v3")]
     /// Authoritative intent also retains exact target-specific guest selections.
     V3,
 }
 
 /// Complete native version and candidate/baseline fingerprints required for recovery.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NativeJournal {
     /// Native journal version identifying supported recovery semantics.
     pub native_coordinator: NativeVersion,
@@ -31,37 +25,6 @@ pub struct NativeJournal {
     pub release_fingerprint: ReleaseFingerprint,
     /// Content digest binding the rollback baseline to this transaction.
     pub previous_fingerprint: ReleaseFingerprint,
-}
-
-/// Journal origin distinguishing fingerprint-bound native recovery from legacy inspection.
-#[derive(Clone, Debug, Serialize)]
-#[serde(untagged)]
-pub enum JournalOrigin {
-    /// Retain the metadata recorded by the native coordinator.
-    Native(
-        /// Complete native journal metadata required for native recovery.
-        NativeJournal,
-    ),
-    /// Accept a historical record without native coordinator metadata.
-    Legacy {},
-}
-
-impl Default for JournalOrigin {
-    fn default() -> Self {
-        Self::Legacy {}
-    }
-}
-
-impl JournalOrigin {
-    /// Return complete native fingerprints or reject legacy recovery for this coordinator.
-    pub fn require_native(&self) -> Result<&NativeJournal> {
-        match self {
-            Self::Native(native) => Ok(native),
-            Self::Legacy {} => {
-                bail!("recovery requires a fingerprint-bound native transaction")
-            }
-        }
-    }
 }
 
 /// GUI provider and guest boot identity captured before a display-provider restart.
@@ -101,7 +64,7 @@ pub enum OperationAuthority {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentOperation {
-    /// Identity fixed at first publication or legacy adoption, preserved across recovery.
+    /// Identity fixed at first publication, preserved across recovery.
     pub id: TransactionId,
     /// Authority must remain identical throughout this operation's recovery chain.
     pub authority: OperationAuthority,
@@ -147,7 +110,7 @@ pub enum GuestGenerationEntry {
 /// Optional recovery links and diagnostics retained alongside an activation journal.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct JournalDetails {
-    /// Durable authorization-to-execution handoff; absent only in older journals.
+    /// Durable authorization-to-execution handoff required at publication.
     #[serde(
         default,
         deserialize_with = "present",
@@ -191,20 +154,19 @@ pub struct JournalDetails {
     pub extra: BTreeMap<String, Value>,
 }
 
-/// Journal origin and recovery details, preserving legacy inspection compatibility.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// Native journal identity and recovery evidence.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(try_from = "JournalWire")]
 pub struct JournalMetadata {
-    /// Native or legacy journal origin controlling supported recovery.
+    /// Candidate and rollback baseline fingerprints.
     #[serde(flatten)]
-    pub origin: JournalOrigin,
+    pub origin: NativeJournal,
     /// Recovery links, verification evidence and diagnostic metadata.
     #[serde(flatten)]
     pub details: JournalDetails,
 }
 
-// Missing native fields describe a legacy record. Present-but-null and partial
-// groups are errors, rather than a way to fall back to legacy verification.
+// Optional override fields can be omitted, but a present value must decode as its type.
 pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> std::result::Result<Option<T>, D::Error> {
@@ -213,15 +175,9 @@ pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 
 #[derive(Deserialize)]
 struct JournalWire {
-    /// Native journal version identifying supported recovery semantics.
-    #[serde(default, deserialize_with = "present")]
-    native_coordinator: Option<NativeVersion>,
-    /// Content digest binding the candidate release to this transaction.
-    #[serde(default, deserialize_with = "present")]
-    release_fingerprint: Option<ReleaseFingerprint>,
-    /// Content digest binding the rollback baseline to this transaction.
-    #[serde(default, deserialize_with = "present")]
-    previous_fingerprint: Option<ReleaseFingerprint>,
+    /// Current journal protocol and immutable endpoints.
+    #[serde(flatten)]
+    origin: NativeJournal,
     /// Recovery links, verification evidence and diagnostic metadata.
     #[serde(flatten)]
     details: JournalDetails,
@@ -231,43 +187,22 @@ impl TryFrom<JournalWire> for JournalMetadata {
     type Error = anyhow::Error;
 
     fn try_from(w: JournalWire) -> Result<Self> {
-        let origin = match (
-            w.native_coordinator,
-            w.release_fingerprint,
-            w.previous_fingerprint,
-        ) {
-            (None, None, None) => JournalOrigin::Legacy {},
-            (Some(native_coordinator), Some(release_fingerprint), Some(previous_fingerprint)) => {
-                JournalOrigin::Native(NativeJournal {
-                    native_coordinator,
-                    release_fingerprint,
-                    previous_fingerprint,
-                })
-            }
-            _ => bail!("incomplete native transaction identity"),
-        };
-        let durable = matches!(&origin, JournalOrigin::Native(native) if matches!(native.native_coordinator, NativeVersion::V2 | NativeVersion::V3));
+        let operation = w
+            .details
+            .operation
+            .as_ref()
+            .context("missing durable operation")?;
         ensure!(
-            durable == w.details.operation.is_some(),
-            "journal version and durable operation binding disagree"
+            w.details.administrative.unwrap_or(false)
+                == matches!(operation.authority, OperationAuthority::Administrative),
+            "administrative marker differs from the recorded operation authority"
         );
-
-        if let Some(operation) = &w.details.operation {
-            ensure!(
-                w.details.administrative.unwrap_or(false)
-                    == matches!(operation.authority, OperationAuthority::Administrative),
-                "administrative marker differs from the recorded operation authority"
-            );
-        }
-
-        let pinned = matches!(&origin, JournalOrigin::Native(native) if matches!(native.native_coordinator, NativeVersion::V3));
         ensure!(
-            pinned == w.details.guest_generations.is_some(),
-            "journal version and guest generation snapshots disagree"
+            w.details.guest_generations.is_some(),
+            "missing guest generation snapshots"
         );
-
         Ok(Self {
-            origin,
+            origin: w.origin,
             details: w.details,
         })
     }
