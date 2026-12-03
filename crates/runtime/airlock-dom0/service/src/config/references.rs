@@ -24,7 +24,7 @@ struct Topology {
     /// Only the names of declared templates participate in reference resolution.
     templates: Option<BTreeMap<GuestName, IgnoredAny>>,
     /// Host preferences that may name a guest.
-    prefs: Option<GlobalPreferences>,
+    prefs: Option<HostReferences>,
     /// Rule endpoints that may name a guest.
     qrexec_policy: Option<Policy>,
 }
@@ -71,19 +71,6 @@ struct Devices {
 struct PciAssignment {
     /// VM that owns this assigned device.
     backend: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct GlobalPreferences {
-    /// VM from which dom0 reads the clock.
-    clockvm: Option<String>,
-    /// Provider default declarations shared with runtime planning.
-    #[serde(flatten)]
-    providers: HostReferences,
-    /// Disposable VM used by management operations.
-    management_dispvm: Option<String>,
-    /// VM used for the host's update path.
-    updatevm: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -161,28 +148,8 @@ fn collect(topology: &Topology) -> Result<Vec<DomainReference>> {
         }
     }
     if let Some(prefs) = &topology.prefs {
-        for (field, value) in [
-            ("clockvm", prefs.clockvm.as_deref()),
-            (
-                "default_dispvm",
-                prefs.providers.default_dispvm.string_claim()?,
-            ),
-            (
-                "default_guivm",
-                prefs.providers.default_guivm.string_claim()?,
-            ),
-            (
-                "default_netvm",
-                prefs.providers.default_netvm.string_claim()?,
-            ),
-            (
-                "default_template",
-                prefs.providers.default_template.string_claim()?,
-            ),
-            ("management_dispvm", prefs.management_dispvm.as_deref()),
-            ("updatevm", prefs.updatevm.as_deref()),
-        ] {
-            record(GlobalPref, None, field, value);
+        for (field, reference) in prefs.declarations() {
+            record(GlobalPref, None, field, reference.string_claim()?);
         }
     }
     if let Some(rules) = topology

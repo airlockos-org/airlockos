@@ -274,6 +274,9 @@ impl GuestReferences {
 /// The host providers inherited by guests without local overrides.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct HostReferences {
+    /// VM from which dom0 reads the clock.
+    #[serde(default, skip_serializing_if = "ProviderReference::is_inherited")]
+    pub clockvm: ProviderReference,
     /// Default network provider.
     #[serde(default, skip_serializing_if = "ProviderReference::is_inherited")]
     pub default_netvm: ProviderReference,
@@ -289,16 +292,26 @@ pub struct HostReferences {
     /// Default disposable provider inherited by either guest disposable setting.
     #[serde(default, skip_serializing_if = "ProviderReference::is_inherited")]
     pub default_dispvm: ProviderReference,
+    /// Disposable VM used for management operations.
+    #[serde(default, skip_serializing_if = "ProviderReference::is_inherited")]
+    pub management_dispvm: ProviderReference,
+    /// VM responsible for the host update path.
+    #[serde(default, skip_serializing_if = "ProviderReference::is_inherited")]
+    pub updatevm: ProviderReference,
 }
 
 impl HostReferences {
-    fn all(&self) -> [&ProviderReference; 5] {
+    /// Enumerate named Qubes references shared by validation and scoped boot.
+    pub fn declarations(&self) -> [(&'static str, &ProviderReference); 8] {
         [
-            &self.default_netvm,
-            &self.default_template,
-            &self.default_guivm,
-            &self.default_audiovm,
-            &self.default_dispvm,
+            ("clockvm", &self.clockvm),
+            ("default_audiovm", &self.default_audiovm),
+            ("default_dispvm", &self.default_dispvm),
+            ("default_guivm", &self.default_guivm),
+            ("default_netvm", &self.default_netvm),
+            ("default_template", &self.default_template),
+            ("management_dispvm", &self.management_dispvm),
+            ("updatevm", &self.updatevm),
         ]
     }
 }
@@ -322,19 +335,19 @@ impl HostPreferences {
 
     pub(crate) fn retains(&self, prior: &Self) -> bool {
         self.references
-            .all()
+            .declarations()
             .into_iter()
-            .zip(prior.references.all())
-            .all(|(after, before)| before.is_inherited() || !after.is_inherited())
+            .zip(prior.references.declarations())
+            .all(|((_, after), (_, before))| before.is_inherited() || !after.is_inherited())
             && prior.other.keys().all(|key| self.other.contains_key(key))
     }
 
     // Keep the conservative retirement check for other, schema-flexible Qubes defaults.
     pub(crate) fn string_claims(&self) -> impl Iterator<Item = &str> {
         self.references
-            .all()
+            .declarations()
             .into_iter()
-            .filter_map(|value| value.string_claim().ok().flatten())
+            .filter_map(|(_, value)| value.string_claim().ok().flatten())
             .chain(self.other.values().filter_map(Value::as_str))
     }
 }

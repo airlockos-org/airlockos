@@ -541,29 +541,16 @@ impl Coordinator {
             .as_object_mut()
             .context("invalid topology domains")?
             .retain(|n, _| names.iter().any(|v| v.as_str() == n));
+        let topology = selection.inputs.topology();
         if let Some(prefs) = raw.get_mut("prefs").and_then(Value::as_object_mut) {
-            prefs.retain(|key, value| {
-                ![
-                    "clockvm",
-                    "default_dispvm",
-                    "default_netvm",
-                    "default_guivm",
-                    "default_audiovm",
-                    "default_template",
-                    "management_dispvm",
-                    "updatevm",
-                ]
-                .contains(&key.as_str())
-                    || value.as_str().is_none_or(|v| {
-                        !selection
-                            .inputs
-                            .topology()
-                            .domains
-                            .keys()
-                            .any(|n| n.as_str() == v)
-                            || names.iter().any(|n| n.as_str() == v)
-                    })
-            });
+            for (field, reference) in topology.prefs.references.declarations() {
+                if let Ok(Some(target)) = reference.string_claim()
+                    && topology.domains.keys().any(|name| name.as_str() == target)
+                    && !names.iter().any(|name| name.as_str() == target)
+                {
+                    prefs.remove(field);
+                }
+            }
         }
         let mut kernels = BTreeSet::new();
         let mut templates = BTreeSet::new();
