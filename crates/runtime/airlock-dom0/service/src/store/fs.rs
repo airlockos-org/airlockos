@@ -387,28 +387,70 @@ pub(super) fn ensure_pool(root: &Path) -> Result<()> {
         !root.join("objects/data.blob").try_exists()?,
         "unsupported single-blob closure pool"
     );
+    #[derive(Deserialize, Serialize)]
+    struct PoolManifest {
+        // Pool manifest wire version.
+        schema: String,
+        // Timestamp written when the pool was created.
+        created_at: Option<String>,
+        // Identity used to look up pool objects.
+        object_key: String,
+        // Layout of the objects directory.
+        object_store: ObjectStore,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    struct ObjectStore {
+        // Object directory layout version.
+        schema: String,
+        // Directory holding tar segments, relative to the pool.
+        segments: String,
+        // Directory holding fragment records, relative to the pool.
+        metadata: String,
+        // Identity used to look up object metadata.
+        object_key: String,
+        // Encoding of stored tar fragments.
+        format: String,
+        // Desired segment rotation size in bytes.
+        segment_target_bytes: Option<u64>,
+        // Extension keys, including any obsolete single-blob data declaration.
+        #[serde(flatten, skip_serializing)]
+        extensions: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+    }
+
+    let expected = PoolManifest {
+        schema: "airlock.closure-store.v1".into(),
+        created_at: Some(now()),
+        object_key: "nix-store-basename".into(),
+        object_store: ObjectStore {
+            schema: "airlock.closure-store.object-store.v1".into(),
+            segments: "objects/segments".into(),
+            metadata: "objects/blob-metadata".into(),
+            object_key: "nix-store-basename".into(),
+            format: "posix-tar-fragment-v1".into(),
+            segment_target_bytes: Some(SEGMENT_TARGET),
+            extensions: Default::default(),
+        },
+    };
     let manifest = root.join("MANIFEST.json");
     if manifest.try_exists()? {
-        let value: Value = read(&manifest)?;
+        let actual: PoolManifest = read(&manifest)?;
         ensure!(
-            value["schema"] == "airlock.closure-store.v1"
-                && value["object_key"] == "nix-store-basename",
+            actual.schema == expected.schema && actual.object_key == expected.object_key,
             "unsupported closure pool"
         );
-        for (key, expected) in [
-            ("schema", "airlock.closure-store.object-store.v1"),
-            ("segments", "objects/segments"),
-            ("metadata", "objects/blob-metadata"),
-            ("object_key", "nix-store-basename"),
-            ("format", "posix-tar-fragment-v1"),
-        ] {
-            ensure!(
-                value["object_store"][key] == expected,
-                "unsupported pool object store"
-            );
-        }
+        let store = actual.object_store;
+        let layout = &expected.object_store;
         ensure!(
-            value["object_store"].get("data").is_none(),
+            store.schema == layout.schema
+                && store.segments == layout.segments
+                && store.metadata == layout.metadata
+                && store.object_key == layout.object_key
+                && store.format == layout.format,
+            "unsupported pool object store"
+        );
+        ensure!(
+            !store.extensions.contains_key("data"),
             "unsupported pool data layout"
         );
     }
@@ -427,16 +469,7 @@ pub(super) fn ensure_pool(root: &Path) -> Result<()> {
         mkdir_all(root.join(part))?;
     }
     if !manifest.try_exists()? {
-        write(
-            &manifest,
-            &json!({
-                "schema": "airlock.closure-store.v1",
-                "created_at": now(),
-                "object_key": "nix-store-basename",
-                "object_store": {"schema":"airlock.closure-store.object-store.v1","segments":"objects/segments","metadata":"objects/blob-metadata","object_key":"nix-store-basename","format":"posix-tar-fragment-v1","segment_target_bytes":SEGMENT_TARGET},
-            }),
-            0o644,
-        )?;
+        write(&manifest, &expected, 0o644)?;
     }
     Ok(())
 }
