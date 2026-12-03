@@ -53,6 +53,9 @@ pub(super) struct ImagePreferences {
     // GUI override applied after the provider VMs have been created.
     #[serde(default)]
     pub(super) guivm: ProviderReference,
+    // Linux guest command line, when overridden by the image declaration.
+    #[serde(default)]
+    kernelopts: Option<String>,
     // Upstream properties applied directly or interpreted by the kernel adapter.
     #[serde(flatten)]
     pub(super) other: BTreeMap<String, Value>,
@@ -103,12 +106,9 @@ pub(crate) fn custom_color(domain: &Domain) -> Result<Option<String>> {
 }
 
 pub(crate) fn kernelopts(domain: &Domain) -> Result<String> {
-    let initial = match domain.prefs.other.get("kernelopts") {
-        None | Some(Value::Null) => "console=hvc0 init=/sbin/init",
-        Some(Value::String(text)) if text.is_empty() => "console=hvc0 init=/sbin/init",
-        Some(Value::String(text)) => text,
-        _ => anyhow::bail!("kernelopts must be a string or null"),
-    };
+    let initial = domain.prefs.kernelopts.as_deref()
+        .filter(|text| !text.is_empty())
+        .unwrap_or("console=hvc0 init=/sbin/init");
     let mut words: Vec<String> = initial.split_whitespace().map(str::to_owned).collect();
 
     for (key, value) in [

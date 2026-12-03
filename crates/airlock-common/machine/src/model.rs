@@ -494,11 +494,26 @@ impl Topology {
                         "{name}: clipboard networking is disabled"
                     );
                 }
-                let props = d.prefs.other();
+                #[derive(Deserialize)]
+                struct HermitBoot {
+                    // Xen virtualization mode selected for this guest.
+                    virt_mode: String,
+                    // Qubes Linux kernel selector, empty for the native artifact.
+                    kernel: String,
+                    // Number of virtual CPUs assigned at boot.
+                    vcpus: u64,
+                    // Startup RAM allocation in MiB.
+                    memory: u64,
+                    // Maximum RAM in MiB; native guests do not balloon.
+                    maxmem: u64,
+                }
+
+                let props: HermitBoot =
+                    serde_json::from_value(serde_json::to_value(d.prefs.other())?)?;
                 ensure!(
-                    props.get("virt_mode") == Some(&Value::from("pvh"))
-                        && props.get("kernel") == Some(&Value::from(""))
-                        && props.get("vcpus") == Some(&Value::from(1))
+                    props.virt_mode == "pvh"
+                        && props.kernel.is_empty()
+                        && props.vcpus == 1
                         && matches!(
                             d.prefs.references.guivm.reference(),
                             Ok(VmReference::Disabled)
@@ -509,10 +524,10 @@ impl Topology {
                         ),
                     "{name}: incompatible Hermit properties"
                 );
-                let memory = props.get("memory").and_then(Value::as_u64).unwrap_or(0);
+                let memory = props.memory;
                 ensure!(
                     artifact.application.valid_memory(memory)
-                        && props.get("maxmem").and_then(Value::as_u64) == Some(memory),
+                        && props.maxmem == memory,
                     "{name}: invalid Hermit memory"
                 );
                 if artifact.authority == airlock_nix_core::hermit_artifact::AuthorityMode::Normal {
