@@ -5,6 +5,7 @@ use crate::{
     transport::{self, Session},
 };
 use airlock_nix_core::{
+    admission::AdmissionReceipt,
     path_info::{NarSize, PathInfo},
     runtime::process::OwnedChild,
     state::parse_json,
@@ -166,10 +167,10 @@ pub(super) fn receipt(target: &str, path: &str) -> Result<Value> {
     let bytes =
         support::output(Command::new("ssh").args(["--", target, &join(&["cat", "--", path])]))?;
     let value: Value = airlock_nix_core::runtime::decode(&bytes)?;
-    ensure!(
-        value.is_object(),
-        "usr-assistant admission receipt is not a JSON object"
-    );
+    // Check the shared wire shape before uploading. Keep the original fields
+    // for transport so optional and extension fields reach dom0 as sent.
+    let _: AdmissionReceipt = serde::Deserialize::deserialize(&value)
+        .context("invalid usr-assistant admission receipt")?;
     Ok(value)
 }
 
