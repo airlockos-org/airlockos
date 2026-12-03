@@ -251,19 +251,7 @@ pub enum ApplySchema {
     V1,
 }
 
-/// Recorded outcome of activation or one of its phases.
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApplyStatus {
-    /// The operation completed successfully.
-    Passed,
-    /// The operation returned an error.
-    Failed,
-    /// No operation was requested or none was attempted.
-    Skipped,
-    /// An attempt started and has yet to publish its result.
-    Unknown,
-}
+pub use super::AttemptStatus as ApplyStatus;
 
 /// Filesystem source alternatives used by evaluated host and VM declarations.
 #[derive(Deserialize)]

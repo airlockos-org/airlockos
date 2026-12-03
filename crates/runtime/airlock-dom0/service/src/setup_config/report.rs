@@ -6,8 +6,9 @@ mod wire;
 
 pub(crate) use boot::BootReport;
 
+pub(crate) use airlock_nix_core::configuration::setup::SetupSchema as Schema;
 pub(super) use wire::{Action, ActionKind, VmAction};
-pub(crate) use wire::{Counts, Mode, Phase, Schema, Scope, SetupReport};
+pub(crate) use wire::{Counts, Mode, Phase, Scope, SetupReport};
 
 use crate::model::CheckStatus;
 use airlock_deployment_core::setup as verified;

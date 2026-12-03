@@ -16,6 +16,22 @@ pub mod system;
 
 pub mod vault;
 
+pub mod setup;
+
+/// Recorded outcome of an attempted operation or one of its phases.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptStatus {
+    /// The operation completed successfully.
+    Passed,
+    /// The operation returned an error.
+    Failed,
+    /// No operation was requested or attempted.
+    Skipped,
+    /// An attempt started and has yet to publish its result.
+    Unknown,
+}
+
 /// Mandatory successful checks, in the order used by the independent completeness specification.
 pub const REQUIRED_CHECKS: [CheckKind; 11] = [
     CheckKind::Manifest,

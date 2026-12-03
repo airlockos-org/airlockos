@@ -8,6 +8,7 @@ use airlock_nix_core::{
     configuration::{
         CandidateDocuments, CandidateFiles, SubmittedConfiguration, ValidatedConfiguration,
         ValidationRecord, file_hash,
+        setup::SetupSummary,
         system::{ApplyReceipt, ApplyStatus},
         vault::{
             CandidateArchiveReceipt, CandidateArchiveSchema, CandidateArchiveStatus,
@@ -40,7 +41,7 @@ const DOCUMENTS: &[(&str, Option<&str>)] = &[
     ("deployment.json", Some("airlock.config-deployment.v1")),
     ("apply.json", Some("airlock.config-apply.v1")),
     ("archive.json", Some("airlock.config-archive.v1")),
-    ("setup.json", Some("airlock.setup-config.v1")),
+    ("setup.json", None),
     ("topology.json", Some("airlock.qubes-topology.v1")),
     ("validated-topology.json", Some("airlock.qubes-topology.v1")),
     ("template-builds.json", Some("airlock.template-builds.v1")),
@@ -63,7 +64,7 @@ const DOCUMENTS: &[(&str, Option<&str>)] = &[
     ("system.json", Some("airlock.system.v1")),
     ("resolved-system.json", Some("airlock.system.v1")),
     ("system-plan.json", None),
-    ("system-apply.json", Some("airlock.system-apply.v1")),
+    ("system-apply.json", None),
     ("system-builds.json", Some("airlock.system-builds.v1")),
     ("systemd-actions.json", Some("airlock.systemd-actions.v1")),
     ("validation.json", None),
@@ -458,12 +459,10 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
         host.status == ApplyStatus::Passed || status == CheckStatus::Failed,
         "host activation outcome differs from deployment"
     );
-    let setup = io::read(&temporary.path().join("setup.json"))?;
-    let outcome = setup["status"].as_str().context("missing setup outcome")?;
+    let setup: SetupSummary =
+        airlock_nix_core::state::read_json(&temporary.path().join("setup.json"), 16 * 1024 * 1024)?;
     ensure!(
-        outcome == "passed"
-            || (status == CheckStatus::Failed
-                && matches!(outcome, "failed" | "unknown" | "skipped")),
+        setup.status == ApplyStatus::Passed || status == CheckStatus::Failed,
         "setup outcome differs from deployment"
     );
     ensure!(

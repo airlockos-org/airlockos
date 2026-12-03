@@ -88,14 +88,6 @@ fn restart_flag<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<b
     bool::deserialize(decoder).map(Some)
 }
 
-/// Setup protocol version, independent of the helper command-line protocol.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) enum Schema {
-    /// Native and legacy setup result envelope.
-    #[serde(rename = "airlock.setup-config.v1")]
-    V1,
-}
-
 /// A prediction is never evidence of applied configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -269,7 +261,7 @@ impl Counts {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SetupReport {
     /// Closed envelope version.
-    pub schema: Schema,
+    pub schema: super::Schema,
     /// Observable helper outcome.
     pub status: CheckStatus,
     /// Applied work versus a prediction.

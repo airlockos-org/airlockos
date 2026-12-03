@@ -11,6 +11,7 @@ use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
         ApplyInputs, ArchivedConfiguration, ResolutionRecord, ResolvedConfiguration,
+        setup::{SetupSchema, SetupSummary},
         system::{ApplyReceipt, ApplyStatus},
         vault::{DeploymentArchiveReceipt, DeploymentAttempt},
     },
@@ -358,7 +359,11 @@ impl Apply {
         host::pending(&inputs.system(), false)?;
         io::save(
             &self.operation.file("setup-config.json"),
-            &json!({"schema":"airlock.setup-config.v1","status":"unknown","reason":"setup has not reported an outcome"}),
+            &SetupSummary {
+                schema: SetupSchema::V1,
+                status: ApplyStatus::Unknown,
+                reason: Some("setup has not reported an outcome".into()),
+            },
         )?;
         let result = self.operation.transfer(
             &program,
@@ -375,9 +380,9 @@ impl Apply {
             },
             &[],
         );
-        let receipt: Value = crate::state::read(&self.operation.file("setup-config.json"))?;
+        let receipt: SetupSummary = crate::state::read(&self.operation.file("setup-config.json"))?;
         ensure!(
-            result.is_ok() && receipt["status"] == "passed",
+            result.is_ok() && receipt.status == ApplyStatus::Passed,
             "setup-config failed"
         );
         let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
@@ -682,9 +687,9 @@ pub(super) fn execute(request: Request) -> Result<()> {
         if apply.stage == "system" {
             return Ok(());
         }
-        let setup: Value = crate::state::read(&apply.operation.file("setup-config.json"))?;
+        let setup: SetupSummary = crate::state::read(&apply.operation.file("setup-config.json"))?;
         ensure!(
-            setup["status"] == "passed",
+            setup.status == ApplyStatus::Passed,
             "setup-config.json status is not passed"
         );
         let host: ApplyReceipt =
