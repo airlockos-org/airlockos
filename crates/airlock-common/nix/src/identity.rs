@@ -5,6 +5,58 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
+/// UUID of a host boot, Qubes registration, or VM lifecycle observation.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct BootId(
+    /// Original UUID spelling retained for comparison with an independent observation.
+    String,
+);
+
+impl BootId {
+    /// Return the validated UUID text without changing its case or spelling.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for BootId {
+    type Error = Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        if value.len() == 36
+            && value.bytes().enumerate().all(|(index, byte)| {
+                if [8, 13, 18, 23].contains(&index) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            })
+        {
+            Ok(Self(value))
+        } else {
+            Err(Error::InvalidField {
+                field: "boot ID",
+                expected: "UUID text",
+            })
+        }
+    }
+}
+
+impl FromStr for BootId {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+impl fmt::Display for BootId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 // Private strings and fallible serde conversions make validation apply to both
 // Rust callers and JSON input. Equal-looking identities remain different types.
 macro_rules! hex_identity {

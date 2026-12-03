@@ -140,9 +140,10 @@ impl Coordinator {
     }
 
     pub(super) fn vm_uuid(&self, name: &GuestName) -> Result<BootId> {
-        self.runner
+        Ok(self
+            .runner
             .text("qvm-prefs", &[name.as_str(), "uuid"])?
-            .parse()
+            .parse()?)
     }
 
     pub(super) fn prepare_retirement(

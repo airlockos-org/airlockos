@@ -3,16 +3,10 @@
 
 use super::*;
 use crate::qubes::{self, PrivateIdentity};
-use airlock_nix_core::review::PciHandoff;
+use airlock_nix_core::review::{
+    PciHandoff, PrivateCopy as ReviewedCopy, PrivateCopyStatus as CopyStatus,
+};
 use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum CopyStatus {
-    Planned,
-    Copying,
-    Complete,
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct PrivateCopy {
@@ -29,13 +23,37 @@ pub(super) struct PrivateCopy {
     status: CopyStatus,
 }
 
+impl PrivateCopy {
+    /// Carry the complete journal intent into a reviewer-readable plan record.
+    pub(super) fn reviewed(&self) -> Result<ReviewedCopy> {
+        Ok(ReviewedCopy::with_evidence(
+            self.source.clone(),
+            self.target_name.clone(),
+            serde_json::to_value(&self.target_config)?,
+            self.target.clone(),
+            self.status,
+        ))
+    }
+}
+
 /// Decode protected preflight identities without replacing their checked pair ordering.
 pub(super) fn copy_definitions(
     plan: &Plan,
 ) -> Result<Vec<airlock_deployment_core::copy::Definition>> {
-    let copies: Vec<PrivateCopy> =
-        serde_json::from_value(serde_json::to_value(&plan.private_copies)?)?;
-    copies.iter().map(copy_definition).collect()
+    plan.private_copies()
+        .iter()
+        .map(|copy| {
+            let evidence = copy.evidence()?;
+            let copy = PrivateCopy {
+                source: evidence.source,
+                target_name: evidence.target_name,
+                target_config: Domain::deserialize(evidence.target_config)?,
+                target: evidence.target,
+                status: evidence.status,
+            };
+            copy_definition(&copy)
+        })
+        .collect()
 }
 
 /// Decode one protected copy intent without omitting progress or either resource identity.
@@ -182,22 +200,25 @@ impl Coordinator {
         authority: &super::approval::DurableAuthorization,
         record: &Record,
     ) -> Result<()> {
-        use airlock_deployment_core::copy::{Observation, Receipt, Status};
+        use airlock_deployment_core::copy::{Observation, Receipt};
         for (index, copy) in copies.iter().enumerate() {
             let path = self.copy_path(&copy.target_name);
             let mut saved: PrivateCopy = state::read(&path)?;
             let (source, source_size) = self.private_identity(&saved.source.domain)?;
             let (target, target_size) = self.private_identity(&saved.target_name)?;
+            let airlock_deployment_core::copy::Definition {
+                source: planned_source,
+                target: planned_target,
+                configuration,
+                pinned,
+                status,
+            } = copy_definition(&saved)?;
             let receipt = Receipt {
-                source: copy_volume(&saved.source),
-                target: saved.target_name.as_str().into(),
-                configuration: state::digest(&serde_json::to_value(&saved.target_config)?)?,
-                pinned: saved.target.as_ref().map(copy_volume),
-                status: match saved.status {
-                    CopyStatus::Planned => Status::Planned,
-                    CopyStatus::Copying => Status::Copying,
-                    CopyStatus::Complete => Status::Complete,
-                },
+                source: planned_source,
+                target: planned_target,
+                configuration,
+                pinned,
+                status,
             };
             let observed = Observation {
                 source: copy_volume(&source),

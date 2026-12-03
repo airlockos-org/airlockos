@@ -47,17 +47,7 @@ macro_rules! identity {
     };
 }
 
-identity! {
-    /// Host or guest boot UUID used to reject observations from a different boot.
-    BootId, "boot ID", |s: &str| s.len() == 36
-        && s.bytes().enumerate().all(|(i, b)| {
-            if [8, 13, 18, 23].contains(&i) {
-                b == b'-'
-            } else {
-                b.is_ascii_hexdigit()
-            }
-        })
-}
+pub use airlock_nix_core::identity::BootId;
 
 identity! {
     /// Absolute release location without parent traversal or control characters.

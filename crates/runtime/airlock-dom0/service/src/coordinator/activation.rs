@@ -237,7 +237,10 @@ impl Coordinator {
             &r,
             latest.as_ref().filter(|_| mode.is_recovery()),
         )?;
-        plan.private_copies = serde_json::from_value(serde_json::to_value(&copies)?)?;
+        plan.private_copies = copies
+            .iter()
+            .map(super::migration::PrivateCopy::reviewed)
+            .collect::<Result<_>>()?;
         let trash = self.active_trash()?;
         plan.restore = r
             .topology

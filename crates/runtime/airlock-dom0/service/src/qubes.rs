@@ -3,10 +3,8 @@
 
 pub(crate) mod pci;
 
-use crate::model::BootId;
 use airlock_nix_core::identity::{GuestName, VmName};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -17,18 +15,7 @@ use std::{
 
 pub use airlock_machine_core::model::Volume;
 
-/// VM and volume identity retained before overwriting a replacement's private disk.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrivateIdentity {
-    /// Registered Qubes VM whose private data is involved.
-    pub domain: GuestName,
-    /// Qubes registration UUID, detecting VM replacement under the same name.
-    pub uuid: BootId,
-    /// Pool holding the independent private disk.
-    pub pool: String,
-    /// Private-volume identifier within that pool.
-    pub vid: String,
-}
+pub use airlock_nix_core::review::PrivateVolumeIdentity as PrivateIdentity;
 
 fn call(domain: &VmName, method: &'static str, argument: &str, payload: &[u8]) -> Result<Vec<u8>> {
     ensure!(

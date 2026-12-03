@@ -685,6 +685,27 @@ pub struct PrivateCopy {
     source: PrivateCopySource,
     /// Destination VM receiving the private-volume contents.
     target_name: VmName,
+    /// Protected target configuration, interpreted by the machine layer that owns its schema.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    target_config: Option<serde_json::Value>,
+    /// Destination backing pinned during the copy. Explicit null keeps older wire forms readable.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    target: Option<Option<PrivateCopySource>>,
+    /// Last journal phase included by the planner. Legacy display plans can omit it.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    status: Option<PrivateCopyStatus>,
     /// Additional record metadata retained without treating it as authority.
     #[serde(flatten)]
     details: BTreeMap<String, serde_json::Value>,
@@ -695,12 +716,116 @@ pub struct PrivateCopy {
 pub struct PrivateCopySource {
     /// Source VM whose private-volume contents will be copied.
     domain: VmName,
+    /// Registered Qubes UUID when the plan includes the source backing.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    uuid: Option<BootId>,
+    /// Pool owning the volume when reported by the planner.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pool: Option<String>,
+    /// Volume identity within the pool when reported by the planner.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    vid: Option<String>,
     /// Additional record metadata retained without treating it as authority.
     #[serde(flatten)]
     details: BTreeMap<String, serde_json::Value>,
 }
 
+/// Complete identity of one guest's private volume, used by observation and copy journaling.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateVolumeIdentity {
+    /// Guest whose registered private volume was observed.
+    pub domain: GuestName,
+    /// Qubes UUID detecting replacement under the same name.
+    pub uuid: BootId,
+    /// Pool containing the independent private volume.
+    pub pool: String,
+    /// Backing identifier unique within that pool.
+    pub vid: String,
+}
+
+string_enum! {
+    /// Durable private-copy phase shared between the planner and activation journal.
+    pub enum PrivateCopyStatus("private copy status") {
+        /// Work has been planned and no destination has been overwritten.
+        Planned => "planned",
+        /// The destination was recorded before dispatching the copy.
+        Copying => "copying",
+        /// The copy completed, so further recovery must preserve the destination data.
+        Complete => "complete",
+    }
+}
+
+/// Complete evidence decoded from a plan before constructing an authorized copy operation.
+pub struct PrivateCopyEvidence<'a> {
+    /// Observed private source backing.
+    pub source: PrivateVolumeIdentity,
+    /// Intended receiving guest.
+    pub target_name: GuestName,
+    /// Full target configuration, still requiring the machine layer's validation.
+    pub target_config: &'a serde_json::Value,
+    /// Destination backing pinned by the original copy, when already chosen.
+    pub target: Option<PrivateVolumeIdentity>,
+    /// Durable progress observed by planning.
+    pub status: PrivateCopyStatus,
+}
+
+fn missing_copy_evidence() -> Error {
+    Error::InvalidField {
+        field: "private copy",
+        expected: "complete backing identities, target configuration and phase",
+    }
+}
+
 impl PrivateCopy {
+    /// Package the complete plan written by the coordinator after local preflight.
+    pub fn with_evidence(
+        source: PrivateVolumeIdentity,
+        target_name: GuestName,
+        target_config: serde_json::Value,
+        target: Option<PrivateVolumeIdentity>,
+        status: PrivateCopyStatus,
+    ) -> Self {
+        Self {
+            source: source.into(),
+            target_name: target_name.into(),
+            target_config: Some(target_config),
+            target: target.map(|identity| Some(identity.into())),
+            status: Some(status),
+            details: BTreeMap::new(),
+        }
+    }
+
+    /// Require all storage fields before passing a plan to the activation checker.
+    pub fn evidence(&self) -> Result<PrivateCopyEvidence<'_>> {
+        Ok(PrivateCopyEvidence {
+            source: self.source.identity()?,
+            target_name: self.target_name.clone().try_into()?,
+            target_config: self
+                .target_config
+                .as_ref()
+                .ok_or_else(missing_copy_evidence)?,
+            target: self
+                .target
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map(PrivateCopySource::identity)
+                .transpose()?,
+            status: self.status.ok_or_else(missing_copy_evidence)?,
+        })
+    }
+
     /// Borrow the source private-volume description.
     pub fn source(&self) -> &PrivateCopySource {
         &self.source
@@ -718,6 +843,15 @@ impl PrivateCopy {
 }
 
 impl PrivateCopySource {
+    fn identity(&self) -> Result<PrivateVolumeIdentity> {
+        Ok(PrivateVolumeIdentity {
+            domain: self.domain.clone().try_into()?,
+            uuid: self.uuid.clone().ok_or_else(missing_copy_evidence)?,
+            pool: self.pool.clone().ok_or_else(missing_copy_evidence)?,
+            vid: self.vid.clone().ok_or_else(missing_copy_evidence)?,
+        })
+    }
+
     /// Return the VM whose private data supplies the copy.
     pub fn domain(&self) -> &VmName {
         &self.domain
@@ -726,6 +860,18 @@ impl PrivateCopySource {
     /// Borrow unmodeled plan metadata without interpreting it as authority.
     pub fn details(&self) -> &BTreeMap<String, serde_json::Value> {
         &self.details
+    }
+}
+
+impl From<PrivateVolumeIdentity> for PrivateCopySource {
+    fn from(identity: PrivateVolumeIdentity) -> Self {
+        Self {
+            domain: identity.domain.into(),
+            uuid: Some(identity.uuid),
+            pool: Some(identity.pool),
+            vid: Some(identity.vid),
+            details: BTreeMap::new(),
+        }
     }
 }
 
@@ -811,25 +957,21 @@ impl DeploymentPlan {
         for PrivateCopy {
             source,
             target_name: _,
+            target_config: _,
+            target: _,
+            status: _,
             details,
         } in private_copies
         {
             let PrivateCopySource {
                 domain: _,
+                uuid: _,
+                pool: _,
+                vid: _,
                 details: source_details,
             } = source;
-            unknown.extend(
-                details
-                    .keys()
-                    .filter(|key| !matches!(key.as_str(), "target_config" | "target" | "status"))
-                    .map(String::as_str),
-            );
-            unknown.extend(
-                source_details
-                    .keys()
-                    .filter(|key| !matches!(key.as_str(), "uuid" | "pool" | "vid"))
-                    .map(String::as_str),
-            );
+            unknown.extend(details.keys().map(String::as_str));
+            unknown.extend(source_details.keys().map(String::as_str));
         }
 
         PlanEffects {

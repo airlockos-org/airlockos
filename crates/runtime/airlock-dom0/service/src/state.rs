@@ -407,9 +407,9 @@ pub fn now() -> f64 {
 
 /// Read and validate the current host boot UUID from procfs.
 pub fn boot_id() -> Result<BootId> {
-    fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+    Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?
         .trim()
-        .parse()
+        .parse()?)
 }
 
 /// Resolve the currently running dom0 system to its Nix store object.
