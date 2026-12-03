@@ -2,6 +2,7 @@
 //! A successor must include its predecessor's registrations until stopped-VM handoff completes.
 
 use super::{fs::*, records, views};
+use airlock_nix_core::artifact::protocol::Object;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -106,7 +107,7 @@ pub(super) fn registration(source: &str) -> Result<BTreeMap<String, Registration
 
 /// Cross-check the unchanged Nix dump/load bytes against the negotiated object inventory.
 /// Nix owns hash-format conversion; this does not implement another Nix hash codec.
-pub(super) fn verify_registration(source: &str, objects: &BTreeMap<String, Value>) -> Result<()> {
+pub(super) fn verify_registration(source: &str, objects: &BTreeMap<String, &Object>) -> Result<()> {
     let records = registration(source)?;
     ensure!(
         records.keys().eq(objects.keys()),
@@ -126,7 +127,7 @@ pub(super) fn verify_registration(source: &str, objects: &BTreeMap<String, Value
             "--",
         ];
         for (_, object) in chunk {
-            let hash = object["nar_hash"].as_str().context("missing NAR hash")?;
+            let hash = &object.identity.nar_hash;
             ensure!(hash.len() <= 128, "oversized NAR hash");
             args.push(hash);
         }
@@ -138,12 +139,20 @@ pub(super) fn verify_registration(source: &str, objects: &BTreeMap<String, Value
         );
         for ((path, object), hash) in chunk.iter().zip(hashes) {
             let registered = records.get(*path).context("missing registration path")?;
-            let references: BTreeSet<String> =
-                serde_json::from_value(object["references"].clone())?;
+            let references: BTreeSet<_> = object
+                .identity
+                .references
+                .iter()
+                .map(|path| path.as_str())
+                .collect();
             ensure!(
                 registered.digest == hash
-                    && registered.size == number(object, "nar_size")?
-                    && registered.references == references,
+                    && registered.size == object.identity.nar_size
+                    && registered
+                        .references
+                        .iter()
+                        .map(String::as_str)
+                        .eq(references),
                 "build registration differs from Nix object metadata"
             );
         }

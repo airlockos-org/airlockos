@@ -2,9 +2,11 @@
 
 use crate::{
     identity::{GuestName, LockHash, TreeHash},
+    root_artifact::RootDescriptor,
     store_path::StorePath,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Supported schema identifiers on the artifact transport.
@@ -48,7 +50,7 @@ pub struct Probe<'a> {
 }
 
 /// Generation coordinates common to reuse probes and artifact manifests.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
 pub struct OfferedSource<'a> {
     /// Guest namespace targeted by the existing authorized operation.
     pub domain: GuestName,
@@ -64,6 +66,117 @@ pub struct OfferedSource<'a> {
     pub source_revision: std::borrow::Cow<'a, str>,
     /// Lock digest paired with the submitted revision.
     pub lock_hash: LockHash,
+}
+
+/// Both the initial inventory and the final archive use these exact manifest fields.
+#[derive(Deserialize, Serialize)]
+pub struct Manifest<'a> {
+    /// Shared header whose identity must be preserved across negotiation.
+    #[serde(flatten)]
+    pub identity: ManifestIdentity<'a>,
+    /// Objects included in the offered closure, in the sender's original order.
+    pub objects: Vec<Object>,
+}
+
+/// Source and root coordinates declared before the receiver asks for missing objects.
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
+pub struct ManifestIdentity<'a> {
+    /// Full or incremental transport format.
+    pub schema: Schema,
+    /// Source to which the inventory and payload belong.
+    #[serde(flatten)]
+    pub source: OfferedSource<'a>,
+    /// Expected canonical sparse payload, if the source contains a guest root image.
+    pub root_artifact: Option<RootDescriptor>,
+    /// Declared object count, checked against the actual unique objects.
+    pub object_count: u64,
+    /// Nix registration included only in protected build publication.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub build_registration: Option<String>,
+    /// Additional attributes retained when checking that the offered header stays unchanged.
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, Value>,
+}
+
+/// Software object in both an inventory and the final manifest.
+#[derive(Deserialize, Serialize)]
+pub struct Object {
+    /// Object declared before negotiation.
+    #[serde(flatten)]
+    pub identity: ObjectIdentity,
+    /// Tree digest shared with the retained pool after verifying or receiving the object.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tree_hash: Option<TreeHash>,
+    /// Exact length of a transferred fragment.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fragment_size: Option<u64>,
+    /// SHA-256 of the received tar fragment, provided only when sending package bytes.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fragment_sha256: Option<String>,
+}
+
+/// Store path, references and Nix registration data that identify one offered object.
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
+pub struct ObjectIdentity {
+    /// Validated logical store path.
+    pub path: StorePath,
+    /// Store basename used by the fragment's inner tar header.
+    pub entry: String,
+    /// Exact archive member supplying the object's fragment.
+    pub fragment: String,
+    /// Nix store objects required by this object.
+    pub references: Vec<StorePath>,
+    /// NAR digest reported by Nix, including the digest's encoding.
+    pub nar_hash: String,
+    /// Canonical NAR size used to verify the registration.
+    pub nar_size: u64,
+    /// Additional attributes that must be identical in both manifests.
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, Value>,
+}
+
+impl Manifest<'_> {
+    /// Check that only transfer evidence was added to the ordered offer.
+    pub fn matches_inventory(&self, inventory: &Manifest<'_>) -> bool {
+        self.identity == inventory.identity
+            && self.objects.len() == inventory.objects.len()
+            && self
+                .objects
+                .iter()
+                .zip(&inventory.objects)
+                .all(|(object, offered)| {
+                    object.identity == offered.identity
+                        && offered.fragment_size.is_none()
+                        && offered.fragment_sha256.is_none()
+                        && offered
+                            .tree_hash
+                            .as_ref()
+                            .is_none_or(|hash| object.tree_hash.as_ref() == Some(hash))
+                })
+    }
+}
+
+/// A missing field may be supplied by a later protocol phase. A present field requires a value.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    decoder: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(decoder).map(Some)
 }
 
 /// Negative result of the lightweight reuse probe. A hit sends the normal admission receipt.

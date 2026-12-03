@@ -10,16 +10,14 @@ use super::{
     root, segments, views,
 };
 use airlock_nix_core::artifact::{
-    self, FULL_SCHEMA, INCREMENTAL_SCHEMA, MAX_MESSAGE,
-    protocol::{Failure, Header, MissingObjects, OfferedSource, Probe, ProbeMiss, Schema},
+    self, MAX_MESSAGE,
+    protocol::{
+        Failure, Header, Manifest, MissingObjects, Object, OfferedSource, Probe, ProbeMiss, Schema,
+    },
     read_message, write_message,
 };
 use airlock_nix_core::runtime::progress;
-use airlock_nix_core::{
-    admission::ExpectedAdmission,
-    identity::{GitRevision, GuestName, LockHash},
-    store_path::{StoreArtifact, StoreFile, StorePath},
-};
+use airlock_nix_core::{admission::ExpectedAdmission, identity::TreeHash};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -46,84 +44,62 @@ struct Fragment {
     identity: Option<artifact::fragment::Identity>,
 }
 
-fn array<'a>(value: &'a Value, key: &str) -> Result<&'a Vec<Value>> {
-    value[key]
-        .as_array()
-        .with_context(|| format!("missing array {key}"))
-}
-
-fn objects(manifest: &Value, domain: &str, inventory: bool) -> Result<BTreeMap<String, Value>> {
+/// Check scope, path derivations and closure completeness before using any offered object.
+fn objects<'a>(
+    manifest: &'a Manifest<'_>,
+    domain: &str,
+    inventory: bool,
+) -> Result<BTreeMap<String, &'a Object>> {
+    let identity = &manifest.identity;
+    let source = &identity.source;
     ensure!(
-        manifest["schema"] == FULL_SCHEMA || manifest["schema"] == INCREMENTAL_SCHEMA,
+        matches!(identity.schema, Schema::Full | Schema::Incremental),
         "unsupported artifact schema"
     );
-    ensure!(manifest["domain"] == domain, "artifact target mismatch");
-    component(domain)?;
-    artifact::validate_store_path(&text(manifest, "system")?)?;
-    artifact::validate_provenance(
-        &text(manifest, "source_revision")?,
-        &text(manifest, "lock_hash")?,
-    )?;
-    let descriptor: Option<root::Descriptor> =
-        serde_json::from_value(manifest["root_artifact"].clone())?;
-    if let Some(descriptor) = &descriptor {
+    ensure!(source.domain.as_str() == domain, "artifact target mismatch");
+    artifact::validate_provenance(&source.source_revision, source.lock_hash.as_str())?;
+    if let Some(descriptor) = &identity.root_artifact {
         descriptor.validate()?;
-        ensure!(
-            !text(manifest, "root_source")?.is_empty(),
-            "root artifact has no source"
-        );
-    } else {
-        ensure!(
-            text(manifest, "root_source")?.is_empty(),
-            "root source lacks artifact descriptor"
-        );
     }
-    let raw = array(manifest, "objects")?;
     ensure!(
-        number(manifest, "object_count")? == raw.len() as u64,
+        identity.root_artifact.is_some() != source.root_source.is_empty(),
+        "artifact root source and descriptor disagree"
+    );
+    ensure!(
+        identity.object_count == manifest.objects.len() as u64,
         "artifact object count mismatch"
     );
     let mut objects = BTreeMap::new();
-    for object in raw {
-        let path = text(object, "path")?;
-        artifact::validate_store_path(&path)?;
-        let name = entry(&path)?;
+    for object in &manifest.objects {
+        let identity = &object.identity;
+        let path = identity.path.as_str();
+        let name = entry(path)?;
         ensure!(
-            object["entry"] == name && object["fragment"] == format!("objects/{name}.tar"),
+            identity.entry == name && identity.fragment == format!("objects/{name}.tar"),
             "artifact object identity mismatch"
         );
-        if !(inventory
-            && manifest["schema"] == INCREMENTAL_SCHEMA
-            && object.get("tree_hash").is_none())
-        {
-            let hash = text(object, "tree_hash")?;
-            ensure!(
-                hash.len() == 64
-                    && hash
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-                "invalid object tree hash"
-            );
-        }
-        ensure!(!text(object, "nar_hash")?.is_empty(), "missing NAR hash");
-        number(object, "nar_size")?;
-        for reference in array(object, "references")? {
-            artifact::validate_store_path(reference.as_str().context("invalid reference")?)?;
-        }
         ensure!(
-            objects.insert(path, object.clone()).is_none(),
+            object.tree_hash.is_some()
+                || (inventory && manifest.identity.schema == Schema::Incremental),
+            "missing object tree hash"
+        );
+        ensure!(!identity.nar_hash.is_empty(), "missing NAR hash");
+        ensure!(
+            objects.insert(path.to_owned(), object).is_none(),
             "duplicate artifact object"
         );
     }
     ensure!(
-        objects.contains_key(&text(manifest, "system")?),
+        objects.contains_key(source.system.as_str()),
         "artifact lacks its system"
     );
     for object in objects.values() {
         ensure!(
-            array(object, "references")?
+            object
+                .identity
+                .references
                 .iter()
-                .all(|r| r.as_str().is_some_and(|r| objects.contains_key(r))),
+                .all(|reference| objects.contains_key(reference.as_str())),
             "artifact closure is incomplete"
         );
     }
@@ -134,9 +110,9 @@ fn receive_members(
     input: &mut dyn BufRead,
     staging: &Path,
     allowed: Option<&BTreeSet<String>>,
-    descriptor: Option<&Value>,
+    descriptor: Option<&root::Descriptor>,
     payload_limit: Option<u64>,
-) -> Result<(Value, BTreeMap<String, Fragment>)> {
+) -> Result<(Manifest<'static>, BTreeMap<String, Fragment>)> {
     // A pipe read can return just one byte. Preserve the signature while sniffing
     // compression instead of assuming fill_buf supplies a complete magic number.
     let mut signature = [0; 2];
@@ -177,14 +153,16 @@ fn receive_members(
             );
             let mut bytes = Vec::new();
             member.read_to_end(&mut bytes)?;
-            manifest = Some(serde_json::from_slice(&bytes)?);
+            manifest = Some(airlock_nix_core::state::parse_json(
+                &bytes,
+                Path::new("artifact manifest"),
+            )?);
             continue;
         }
         let basename = if name == "root.sparse" {
             ensure!(
                 size <= descriptor
-                    .map(|v| number(v, "payload_bytes"))
-                    .transpose()?
+                    .map(root::Descriptor::payload_bytes)
                     .unwrap_or(64 * 1024u64.pow(3)),
                 "root exceeds negotiated payload size"
             );
@@ -302,137 +280,101 @@ fn receive_members(
     Ok((manifest.context("artifact lacks manifest.json")?, fragments))
 }
 
-fn validate_payload(
-    manifest: &Value,
+/// Verify that received bytes and pinned objects together supply exactly the final manifest.
+fn validate_payload<'a>(
+    manifest: &'a Manifest<'_>,
     fragments: &BTreeMap<String, Fragment>,
     domain: &str,
-    reused: &BTreeMap<String, Value>,
+    reused: &BTreeMap<String, TreeHash>,
     root_reused: bool,
-) -> Result<BTreeMap<String, Value>> {
+) -> Result<BTreeMap<String, &'a Object>> {
     let objects = objects(manifest, domain, false)?;
     let mut expected = BTreeSet::new();
     for (path, object) in &objects {
         if let Some(old) = reused.get(path) {
             ensure!(
-                old["tree_hash"] == object["tree_hash"],
+                object.tree_hash.as_ref() == Some(old),
                 "existing object hash mismatch"
             );
             continue;
         }
-        let member = text(object, "fragment")?;
-        expected.insert(member.clone());
-        let fragment = fragments
-            .get(&member)
-            .context("artifact fragment missing")?;
+        let member = &object.identity.fragment;
+        expected.insert(member.as_str());
+        let fragment = fragments.get(member).context("artifact fragment missing")?;
         ensure!(
-            object["fragment_size"] == fragment.size
-                && object["fragment_sha256"] == fragment.sha256,
+            object.fragment_size == Some(fragment.size)
+                && object.fragment_sha256.as_deref() == Some(fragment.sha256.as_str()),
             "artifact fragment checksum mismatch"
         );
+        let received = fragment
+            .identity
+            .as_ref()
+            .context("missing validated tree")?;
         ensure!(
-            fragment
-                .identity
-                .as_ref()
-                .context("missing validated tree")?
-                .tree_hash
-                == text(object, "tree_hash")?,
+            object.tree_hash.as_ref().map(TreeHash::as_str) == Some(received.tree_hash.as_str()),
             "artifact tree checksum mismatch"
         );
     }
-    if !manifest["root_artifact"].is_null() && !root_reused {
-        expected.insert("root.sparse".into());
+    if let Some(descriptor) = manifest
+        .identity
+        .root_artifact
+        .as_ref()
+        .filter(|_| !root_reused)
+    {
+        expected.insert("root.sparse");
         let fragment = fragments
             .get("root.sparse")
             .context("missing root payload")?;
         ensure!(
-            manifest["root_artifact"]["payload_bytes"] == fragment.size
-                && manifest["root_artifact"]["sha256"] == fragment.sha256,
+            descriptor.payload_bytes() == fragment.size && descriptor.sha256 == fragment.sha256,
             "root payload checksum mismatch"
         );
     }
     ensure!(
-        expected == fragments.keys().cloned().collect(),
+        expected == fragments.keys().map(String::as_str).collect(),
         "artifact has unlisted fragments"
     );
     Ok(objects)
 }
 
-/// Required candidate coordinates from a probe or full inventory; transfer metrics remain separate.
-#[derive(Deserialize)]
-struct CandidateOffer {
-    // Exact consuming guest from the incoming protocol message.
-    domain: GuestName,
-    // Exact built guest system.
-    system: StorePath,
-    // Original closure descriptor, including valid prepared child paths.
-    closure_source: StoreArtifact,
-    // Original root image source.
-    root_source: StoreFile,
-    // Paired boot kernel.
-    kernel_name: String,
-    // Submitted current source revision, independent of retained-generation provenance.
-    source_revision: GitRevision,
-    // Submitted dependency identity.
-    lock_hash: LockHash,
-    // A probe omits the root descriptor; full inventory must match it.
-    #[serde(default)]
-    root_artifact: Option<root::Descriptor>,
-}
-
-fn candidate(inventory: &Value, identity: Option<&ExpectedAdmission>) -> Result<()> {
-    if let Some(expected) = identity {
-        let offer: CandidateOffer = serde_json::from_value(inventory.clone())?;
-        expected.root_artifact.validate()?;
-        ensure!(
-            offer.domain == expected.domain
-                && offer.system == expected.system
-                && offer.closure_source == expected.closure_source
-                && offer.root_source == expected.root_source
-                && offer.kernel_name == expected.kernel_name
-                && offer.source_revision == expected.source_revision
-                && offer.lock_hash == expected.lock_hash
-                && offer.root_artifact.as_ref() == Some(&expected.root_artifact),
-            "artifact differs from prepared candidate"
-        );
-    }
-    Ok(())
-}
-
 /// Bind the ordinary missing-object protocol to one protected build preparation.
 fn build_candidate(
-    inventory: &Value,
+    inventory: &Manifest<'_>,
     expected: &airlock_nix_core::build_cache::Request,
+    objects: &BTreeMap<String, &Object>,
 ) -> Result<()> {
     use airlock_nix_core::build_cache::DOMAIN;
+    let header = &inventory.identity;
+    let offer = &header.source;
     ensure!(
-        inventory["schema"] == INCREMENTAL_SCHEMA
-            && inventory["domain"] == DOMAIN
-            && inventory["system"] == expected.derivation.as_str()
-            && inventory["closure_source"] == expected.derivation.as_str()
-            && inventory["root_source"] == ""
-            && inventory["root_artifact"].is_null()
-            && inventory["kernel_name"] == ""
-            && inventory["source_revision"] == expected.revision.as_str()
-            && inventory["lock_hash"] == expected.lock_hash.as_str(),
+        header.schema == Schema::Incremental
+            && offer.domain.as_str() == DOMAIN
+            && offer.system == expected.derivation
+            && offer.closure_source.as_ref() == expected.derivation.as_str()
+            && offer.root_source.is_empty()
+            && header.root_artifact.is_none()
+            && offer.kernel_name.is_empty()
+            && offer.source_revision.as_ref() == expected.revision.as_str()
+            && offer.lock_hash == expected.lock_hash,
         "artifact differs from prepared build publication"
     );
-    let objects = objects(inventory, DOMAIN, true)?;
     ensure!(
         objects.len() == expected.paths.len(),
         "build object inventory changed"
     );
-    for (path, object) in &objects {
-        let path: StorePath = path.parse()?;
+    for object in objects.values() {
+        let identity = &object.identity;
         ensure!(
-            expected.paths.get(&path) == Some(&number(object, "nar_size")?),
+            expected.paths.get(&identity.path) == Some(&identity.nar_size),
             "build object metadata changed"
         );
     }
-    let registration = inventory["build_registration"]
-        .as_str()
+    let registration = header
+        .build_registration
+        .as_deref()
         .context("missing build registration")?;
     expected.check_registration(registration)?;
-    builder::verify_registration(registration, &objects)?;
+    builder::verify_registration(registration, objects)?;
     Ok(())
 }
 
@@ -458,6 +400,28 @@ fn check_probe(
         );
     }
     Ok(())
+}
+
+/// Require the final offer to bind the root descriptor as well as the source coordinates.
+fn check_offer(
+    manifest: &Manifest<'_>,
+    expected: Option<&ExpectedAdmission>,
+    domain: &str,
+) -> Result<()> {
+    let identity = &manifest.identity;
+    check_probe(&identity.source, expected, domain)?;
+    if let Some(expected) = expected {
+        ensure!(
+            identity.root_artifact.as_ref() == Some(&expected.root_artifact),
+            "artifact root differs from prepared candidate"
+        );
+    }
+    Ok(())
+}
+
+/// Decode the tree identity returned by the retained-object storage adapter.
+fn saved_tree(record: &Value) -> Result<TreeHash> {
+    Ok(text(record, "tree_hash")?.try_into()?)
 }
 
 fn reuse(
@@ -539,11 +503,11 @@ fn reuse(
 
 fn admit(
     root: &Path,
-    manifest: &Value,
+    manifest: &Manifest<'_>,
     fragments: &BTreeMap<String, Fragment>,
     domain: &str,
     approved_by: &str,
-    reused: &BTreeMap<String, Value>,
+    reused: &BTreeMap<String, TreeHash>,
     root_reused: bool,
 ) -> Result<Value> {
     let validation_start = std::time::Instant::now();
@@ -551,9 +515,10 @@ fn admit(
         validate_payload(manifest, fragments, domain, reused, root_reused)
     })?;
     let validation_seconds = validation_start.elapsed().as_secs_f64();
-    let descriptor: Option<root::Descriptor> =
-        serde_json::from_value(manifest["root_artifact"].clone())?;
-    let root_image = if let Some(descriptor) = &descriptor {
+    let header = &manifest.identity;
+    let source = &header.source;
+    let descriptor = &header.root_artifact;
+    let root_image = if let Some(descriptor) = descriptor {
         Some(if root_reused {
             root::reusable(root, descriptor)?.context("negotiated root missing")?
         } else {
@@ -569,30 +534,29 @@ fn admit(
     } else {
         None
     };
-    let source = OfferedSource::deserialize(manifest)?;
-    if let Some(mut receipt) = reuse(root, &source, domain, approved_by)? {
+    if let Some(mut receipt) = reuse(root, source, domain, approved_by)? {
         let old: Value = read(Path::new(&text(&receipt, "manifest")?))?;
         let paths: Vec<_> = objects.keys().cloned().collect();
         let matching_objects = objects.iter().all(|(path, object)| {
             segments::reusable(root, path).is_ok_and(|saved| {
-                saved.is_some_and(|saved| saved["tree_hash"] == object["tree_hash"])
+                saved.is_some_and(|saved| {
+                    saved_tree(&saved).is_ok_and(|hash| object.tree_hash.as_ref() == Some(&hash))
+                })
             })
         });
-        let matching_registration = manifest
-            .get("build_registration")
-            .and_then(Value::as_str)
-            .is_none_or(|incoming| {
-                Path::new(receipt["manifest"].as_str().unwrap_or(""))
-                    .parent()
-                    .is_some_and(|directory| {
-                        fs::read_to_string(directory.join("registration"))
-                            .is_ok_and(|saved| saved == incoming)
-                    })
-            });
+        let matching_registration = header.build_registration.as_deref().is_none_or(|incoming| {
+            Path::new(receipt["manifest"].as_str().unwrap_or(""))
+                .parent()
+                .is_some_and(|directory| {
+                    fs::read_to_string(directory.join("registration"))
+                        .is_ok_and(|saved| saved == incoming)
+                })
+        });
         if matching_registration
-            && receipt["source_revision"] == manifest["source_revision"]
-            && receipt["lock_hash"] == manifest["lock_hash"]
-            && receipt["root_artifact"] == manifest["root_artifact"]
+            && receipt["source_revision"] == source.source_revision.as_ref()
+            && receipt["lock_hash"] == source.lock_hash.as_str()
+            && serde_json::from_value::<Option<root::Descriptor>>(receipt["root_artifact"].clone())?
+                == *descriptor
             && old["store"]["paths"] == json!(paths)
             && matching_objects
         {
@@ -622,7 +586,7 @@ fn admit(
     let namespace = super::runtime_namespace(domain);
     let generation = records::next(root, &namespace)?;
     let previous = records::current(root, &namespace)?;
-    let system = text(manifest, "system")?;
+    let system = &source.system;
     let tx = transaction(&format!("artifact:{domain}:{generation}:{system}"))?;
     let tx_path = root.join("transactions").join(format!("{tx}.json"));
     let path = records::manifest_path(root, &namespace, generation)?;
@@ -646,7 +610,7 @@ fn admit(
                 continue;
             }
             let fragment = fragments
-                .get(&text(object, "fragment")?)
+                .get(&object.identity.fragment)
                 .context("missing requested object")?;
             groups
                 .entry(&fragment.path)
@@ -675,7 +639,7 @@ fn admit(
                 let existing = segments::reusable(root, path)?
                     .context("validated object was not published")?;
                 ensure!(
-                    existing["tree_hash"] == object["tree_hash"],
+                    object.tree_hash.as_ref() == Some(&saved_tree(&existing)?),
                     "existing object hash mismatch"
                 );
                 reused_count += 1;
@@ -685,9 +649,9 @@ fn admit(
         let paths: Vec<_> = objects.keys().cloned().collect();
         let closure = closure_hash(
             &paths,
-            &system,
-            &text(manifest, "root_source")?,
-            &text(manifest, "kernel_name")?,
+            system.as_str(),
+            &source.root_source,
+            &source.kernel_name,
         );
         let mut store = progress::phase("indexing_closure", || {
             views::materialize(views::ViewRequest {
@@ -704,7 +668,7 @@ fn admit(
         for (key, value) in json!({
             "mode": "shared-closure",
             "closure_hash": closure,
-            "source": manifest["closure_source"],
+            "source": source.closure_source,
             "mountpoint": "/nix/store",
             "device": "/dev/xvde",
             "blob_device": "/dev/xvdf",
@@ -721,22 +685,22 @@ fn admit(
         let details = json!({
             "previous_generation": previous,
             "created_at": now(),
-            "approval": {"approved_by":approved_by,"source":manifest["closure_source"],"transport":"qrexec"},
-            "provenance": {"source_revision":manifest["source_revision"],"lock_hash":manifest["lock_hash"],"artifact_schema":manifest["schema"]},
-            "root": {"source":manifest["root_source"],"artifact":descriptor},
-            "kernel": {"name":manifest["kernel_name"]},
+            "approval": {"approved_by":approved_by,"source":source.closure_source,"transport":"qrexec"},
+            "provenance": {"source_revision":source.source_revision,"lock_hash":source.lock_hash,"artifact_schema":header.schema},
+            "root": {"source":source.root_source,"artifact":descriptor},
+            "kernel": {"name":source.kernel_name},
             "verification": {"mode":"transferred-artifact","status":"passed","verified_objects":paths.len()},
         });
         let mut generation_manifest = GenerationManifest::prepared(
             &namespace,
             generation,
             &tx,
-            system.parse()?,
+            system.clone(),
             serde_json::from_value(store)?,
             Retention::new(true),
             serde_json::from_value(details)?,
         )?;
-        if let Some(registration) = manifest.get("build_registration").and_then(Value::as_str) {
+        if let Some(registration) = header.build_registration.as_deref() {
             atomic(
                 &directory.join("registration"),
                 registration.as_bytes(),
@@ -765,8 +729,8 @@ fn admit(
             "retained": true,
             "manifest": path,
             "system": system,
-            "root_source": manifest["root_source"],
-            "kernel_name": manifest["kernel_name"],
+            "root_source": source.root_source,
+            "kernel_name": source.kernel_name,
             "closure_hash": closure,
             "objects_total": paths.len(),
             "objects_admitted": admitted,
@@ -776,10 +740,10 @@ fn admit(
             "root_artifact": descriptor,
             "root_reused": root_reused,
             "root_payload_bytes_transferred": fragments.get("root.sparse").map_or(0,|f|f.size),
-            "root_logical_bytes": manifest["root_artifact"]["logical_bytes"],
+            "root_logical_bytes": descriptor.as_ref().map(root::Descriptor::logical_bytes),
             "timings": {"manifest_validation_seconds":validation_seconds},
-            "source_revision": manifest["source_revision"],
-            "lock_hash": manifest["lock_hash"],
+            "source_revision": source.source_revision,
+            "lock_hash": source.lock_hash,
         });
         if let Some(image) = &root_image {
             result["root_allocated_bytes"] = json!(fs::metadata(image)?.blocks() * 512);
@@ -829,33 +793,31 @@ pub(super) fn receive(
     component(domain)?;
     ensure_pool(pool)?;
     let _lock = PoolLock::acquire(&pool.join("admission.lock"))?;
-    let mut inventory: Option<Value> = if incremental {
+    let mut message: Option<Value> = if incremental {
         Some(read_message(input)?)
     } else {
         None
     };
-    if let Some(expected) = build {
-        build_candidate(
-            inventory
-                .as_ref()
-                .context("build publication requires negotiation")?,
-            expected,
-        )?;
-    } else {
-        ensure!(
-            inventory
-                .as_ref()
-                .is_none_or(|value| value.get("build_registration").is_none()),
-            "build registration requires protected build admission"
-        );
-    }
-    if inventory
+    ensure!(
+        build.is_none() || message.is_some(),
+        "build publication requires negotiation"
+    );
+    if message
         .as_ref()
         .map(Header::deserialize)
         .transpose()?
         .is_some_and(|header| header.schema == Schema::Probe)
     {
-        let probe = Probe::deserialize(inventory.take().context("missing probe")?)?;
+        ensure!(
+            build.is_none(),
+            "build publication cannot probe guest generations"
+        );
+        let wire = message.take().context("missing probe")?;
+        ensure!(
+            wire.get("build_registration").is_none(),
+            "build registration requires protected build admission"
+        );
+        let probe = Probe::deserialize(wire)?;
         check_probe(&probe.source, identity, domain)?;
         if let Some(receipt) = reuse(pool, &probe.source, domain, approved_by)? {
             if let Some(identity) = identity {
@@ -877,67 +839,74 @@ pub(super) fn receive(
                 reuse: false,
             },
         )?;
-        inventory = Some(read_message(input)?);
+        message = Some(read_message(input)?);
     }
+    let inventory = message.map(Manifest::deserialize).transpose()?;
     let mut reused = BTreeMap::new();
     let mut allowed = None;
     let mut root_reused = false;
     if let Some(inventory) = &inventory {
+        let header = &inventory.identity;
         ensure!(
-            inventory["schema"] == INCREMENTAL_SCHEMA,
+            header.schema == Schema::Incremental,
             "unsupported incremental inventory"
         );
-        candidate(inventory, identity)?;
+        ensure!(
+            build.is_some() || header.build_registration.is_none(),
+            "build registration requires protected build admission"
+        );
+        check_offer(inventory, identity, domain)?;
         let objects = objects(inventory, domain, true)?;
-        for (path, object) in &objects {
-            if let Some(existing) = segments::reusable(pool, path)? {
-                if let Some(hash) = object.get("tree_hash") {
-                    ensure!(
-                        existing["tree_hash"] == *hash,
-                        "existing object hash mismatch"
-                    );
-                }
-                reused.insert(path.clone(), existing);
+        if let Some(expected) = build {
+            build_candidate(inventory, expected, &objects)?;
+        }
+
+        let mut requested = BTreeSet::new();
+        let mut missing = Vec::new();
+        let mut reused_tree_hashes = BTreeMap::new();
+        for (path, object) in objects {
+            ensure!(
+                object.fragment_size.is_none() && object.fragment_sha256.is_none(),
+                "inventory contains transfer evidence"
+            );
+            if let Some(existing) = segments::reusable(pool, &path)? {
+                let hash = saved_tree(&existing)?;
+                ensure!(
+                    object
+                        .tree_hash
+                        .as_ref()
+                        .is_none_or(|offered| offered == &hash),
+                    "existing object hash mismatch"
+                );
+                reused.insert(path, hash.clone());
+                reused_tree_hashes.insert(object.identity.path.clone(), hash);
+            } else {
+                requested.insert(object.identity.fragment.clone());
+                missing.push(object.identity.path.clone());
             }
         }
-        let descriptor: Option<root::Descriptor> =
-            serde_json::from_value(inventory["root_artifact"].clone())?;
-        if let Some(descriptor) = &descriptor {
+        if let Some(descriptor) = &header.root_artifact {
             root_reused = root::reusable(pool, descriptor)?.is_some();
+            if !root_reused {
+                let available = rustix::fs::statvfs(pool)?;
+                let needed = descriptor
+                    .payload_bytes()
+                    .checked_mul(2)
+                    .and_then(|bytes| bytes.checked_add(64 * 1024 * 1024))
+                    .context("root admission space overflow")?;
+                ensure!(
+                    available.f_bavail.saturating_mul(available.f_frsize) >= needed,
+                    "insufficient pool space for root artifact admission"
+                );
+                requested.insert("root.sparse".into());
+            }
         }
-        let mut requested: BTreeSet<String> = objects
-            .iter()
-            .filter(|(path, _)| !reused.contains_key(*path))
-            .map(|(_, object)| text(object, "fragment"))
-            .collect::<Result<_>>()?;
-        if descriptor.is_some() && !root_reused {
-            let bytes = number(&inventory["root_artifact"], "payload_bytes")?;
-            let available = rustix::fs::statvfs(pool)?;
-            let needed = bytes
-                .checked_mul(2)
-                .and_then(|bytes| bytes.checked_add(64 * 1024 * 1024))
-                .context("root admission space overflow")?;
-            ensure!(
-                available.f_bavail.saturating_mul(available.f_frsize) >= needed,
-                "insufficient pool space for root artifact admission"
-            );
-            requested.insert("root.sparse".into());
-        }
-        let missing = objects
-            .keys()
-            .filter(|path| !reused.contains_key(*path))
-            .map(|path| Ok(path.parse()?))
-            .collect::<Result<_>>()?;
-        let reused_tree_hashes = reused
-            .iter()
-            .map(|(path, value)| Ok((path.parse()?, text(value, "tree_hash")?.parse()?)))
-            .collect::<Result<_>>()?;
         write_message(
             output,
             &MissingObjects {
                 schema: Schema::Request,
                 missing,
-                missing_root: descriptor.is_some() && !root_reused,
+                missing_root: header.root_artifact.is_some() && !root_reused,
                 reused_tree_hashes,
             },
         )?;
@@ -946,8 +915,7 @@ pub(super) fn receive(
     let temporary = tempfile::tempdir_in(pool.join("tmp"))?;
     let descriptor = inventory
         .as_ref()
-        .map(|i| &i["root_artifact"])
-        .filter(|v| !v.is_null());
+        .and_then(|inventory| inventory.identity.root_artifact.as_ref());
     let receive_start = std::time::Instant::now();
     let (manifest, fragments) = progress::phase("receiving_payload", || {
         receive_members(
@@ -960,37 +928,19 @@ pub(super) fn receive(
     })?;
     let receive_seconds = receive_start.elapsed().as_secs_f64();
     if let Some(inventory) = &inventory {
-        let mut comparable = manifest.clone();
-        let old = objects(inventory, domain, true)?;
-        for object in comparable["objects"]
-            .as_array_mut()
-            .context("missing objects")?
-        {
-            let path = text(object, "path")?;
-            let fields = object.as_object_mut().context("invalid object")?;
-            fields.remove("fragment_size");
-            fields.remove("fragment_sha256");
-            if old
-                .get(&path)
-                .is_none_or(|value| value.get("tree_hash").is_none())
-            {
-                fields.remove("tree_hash");
-            }
-        }
         ensure!(
-            comparable == *inventory,
+            manifest.matches_inventory(inventory),
             "artifact differs from negotiated inventory"
         );
     } else {
         ensure!(
-            manifest["schema"] == FULL_SCHEMA,
+            manifest.identity.schema == Schema::Full,
             "incremental artifacts require negotiation"
         );
+        check_offer(&manifest, identity, domain)?;
     }
-    // The exact negotiated inventory (including registration) was checked above;
-    // only validated fragment hashes/sizes may be added to the final manifest.
     ensure!(
-        build.is_some() || manifest.get("build_registration").is_none(),
+        build.is_some() || manifest.identity.build_registration.is_none(),
         "build registration requires protected build admission"
     );
     let admission_start = std::time::Instant::now();

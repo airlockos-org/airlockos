@@ -21,9 +21,12 @@ pub use root::{RootDescriptor, decode as decode_root, encode as encode_root};
 pub use airlock_store_packer::{create_tar_fragment, tree_hash, validate_store_path};
 
 use crate::runtime::{process::OwnedChild, progress};
-use crate::{admission::AdmissionReceipt, identity::SourceIdentity};
+use crate::{admission::AdmissionReceipt, identity::SourceIdentity, store_path::StorePath};
 use anyhow::{Context, Result, ensure};
-use protocol::{Failure, Header, MissingObjects, OfferedSource, Probe, ProbeMiss, Schema};
+use protocol::{
+    Failure, Header, Manifest, ManifestIdentity, MissingObjects, Object, ObjectIdentity,
+    OfferedSource, Probe, ProbeMiss, Schema,
+};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -78,6 +81,30 @@ pub struct Source {
     pub nix_store: Option<String>,
     /// Optional cached metadata; may contain a union of several machine closures.
     pub path_info: Option<Value>,
+}
+
+/// Both JSON response formats emitted by supported Nix versions of `path-info`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NixPathInfo {
+    /// Older output carries the path on each record.
+    Records(Vec<NixObject>),
+    /// Newer output uses the logical path as the key.
+    ByPath(BTreeMap<StorePath, NixObject>),
+}
+
+/// Nix metadata that becomes part of a frozen artifact offer.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NixObject {
+    /// Explicit store path when present in the upstream record.
+    path: Option<StorePath>,
+    /// Full list of this object's declared dependencies.
+    references: Vec<StorePath>,
+    /// Content identity reported by Nix, including its hash encoding.
+    nar_hash: String,
+    /// Canonical archive size reported by Nix.
+    nar_size: u64,
 }
 
 /// Reject uncommitted or malformed source provenance before requesting package bytes.
@@ -205,25 +232,37 @@ impl Source {
         Ok(Some(path))
     }
 
-    fn inventory(&self, incremental: bool) -> Result<Value> {
-        self.inventory_paths(incremental, None)
+    /// Decode the artifact coordinates once for probe, manifest and reuse checks.
+    fn offer(&self) -> Result<OfferedSource<'_>> {
+        validate_provenance(&self.source_revision, &self.lock_hash)?;
+        Ok(OfferedSource {
+            domain: self.domain.parse()?,
+            system: self.system.parse()?,
+            closure_source: self.closure_source.as_str().into(),
+            root_source: self.root_source.as_str().into(),
+            kernel_name: self.kernel_name.as_str().into(),
+            source_revision: self.source_revision.as_str().into(),
+            lock_hash: self.lock_hash.parse()?,
+        })
     }
 
     /// Use caller-frozen build roots only on the protected build-publication channel.
     fn inventory_paths(
         &self,
         incremental: bool,
-        build_paths: Option<&BTreeMap<crate::store_path::StorePath, u64>>,
-    ) -> Result<Value> {
-        component(&self.domain)?;
-        validate_store_path(&self.system)?;
-        validate_provenance(&self.source_revision, &self.lock_hash)?;
+        build_paths: Option<&BTreeMap<StorePath, u64>>,
+    ) -> Result<Manifest<'_>> {
+        let source = self.offer()?;
         let paths = match build_paths {
-            Some(paths) => paths.keys().map(|p| p.as_str().to_owned()).collect(),
-            None => self.paths()?,
+            Some(paths) => paths.keys().cloned().collect::<Vec<_>>(),
+            None => self
+                .paths()?
+                .into_iter()
+                .map(|p| p.parse())
+                .collect::<crate::Result<_>>()?,
         };
         let batches = if let Some(value) = &self.path_info {
-            vec![value.clone()]
+            vec![NixPathInfo::deserialize(value)?]
         } else {
             let mut batches = Vec::new();
             for chunk in paths.chunks(128) {
@@ -232,7 +271,9 @@ impl Source {
                     command.args(["--store", store]);
                 }
                 let output = crate::runtime::process::run(
-                    command.args(["path-info", "--json"]).args(chunk),
+                    command
+                        .args(["path-info", "--json"])
+                        .args(chunk.iter().map(StorePath::as_str)),
                     None,
                     Some(std::time::Duration::from_secs(120)),
                 )?
@@ -241,23 +282,23 @@ impl Source {
             }
             batches
         };
-        let mut info = serde_json::Map::new();
+        let mut info = BTreeMap::new();
         for batch in batches {
             let records = match batch {
-                Value::Array(items) => items
+                NixPathInfo::Records(items) => items
                     .into_iter()
-                    .map(|value| {
-                        let path = value["path"]
-                            .as_str()
-                            .context("path-info record has no path")?
-                            .to_owned();
-                        Ok((path, value))
+                    .map(|mut object| {
+                        let path = object.path.take().context("path-info record has no path")?;
+                        Ok((path, object))
                     })
                     .collect::<Result<Vec<_>>>()?,
-                Value::Object(items) => items.into_iter().collect(),
-                _ => anyhow::bail!("invalid path-info response"),
+                NixPathInfo::ByPath(items) => items.into_iter().collect(),
             };
             for (path, value) in records {
+                ensure!(
+                    value.path.as_ref().is_none_or(|declared| declared == &path),
+                    "conflicting path-info record identity"
+                );
                 ensure!(
                     info.insert(path, value).is_none(),
                     "duplicate path-info record"
@@ -267,31 +308,33 @@ impl Source {
         let mut objects = Vec::new();
         for path in paths {
             let info = info
-                .get(&path)
+                .remove(&path)
                 .context("closure path missing from path-info")?;
-            let references = info["references"]
-                .as_array()
-                .context("missing Nix references")?;
-            for reference in references {
-                validate_store_path(reference.as_str().context("invalid Nix reference")?)?;
-            }
-            let hash = info["narHash"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .context("missing NAR hash")?;
-            let size = info["narSize"].as_u64().context("invalid NAR size")?;
-            let name = entry(&path)?;
-            let object = json!({"path":path,"entry":name,"references":references,"nar_hash":hash,"nar_size":size,"fragment":format!("objects/{name}.tar")});
-            objects.push(object);
+            ensure!(!info.nar_hash.is_empty(), "missing NAR hash");
+            let name = entry(path.as_str())?.to_owned();
+            objects.push(Object {
+                identity: ObjectIdentity {
+                    path,
+                    fragment: format!("objects/{name}.tar"),
+                    entry: name,
+                    references: info.references,
+                    nar_hash: info.nar_hash,
+                    nar_size: info.nar_size,
+                    extensions: BTreeMap::new(),
+                },
+                tree_hash: None,
+                fragment_size: None,
+                fragment_sha256: None,
+            });
         }
-        let paths: BTreeSet<_> = objects.iter().filter_map(|o| o["path"].as_str()).collect();
+        let paths: BTreeSet<_> = objects.iter().map(|object| &object.identity.path).collect();
         for object in &objects {
             ensure!(
-                object["references"]
-                    .as_array()
-                    .context("missing references")?
+                object
+                    .identity
+                    .references
                     .iter()
-                    .all(|r| r.as_str().is_some_and(|r| paths.contains(r))),
+                    .all(|reference| paths.contains(reference)),
                 "artifact closure is not reference complete"
             );
         }
@@ -299,35 +342,35 @@ impl Source {
             .root_path()?
             .map(|path| encode_root(&path, None))
             .transpose()?;
-        Ok(json!({
-            "schema": if incremental{INCREMENTAL_SCHEMA}else{FULL_SCHEMA},
-            "domain": self.domain,
-            "system": self.system,
-            "closure_source": self.closure_source,
-            "root_source": self.root_source,
-            "root_artifact": root,
-            "kernel_name": self.kernel_name,
-            "source_revision": self.source_revision,
-            "lock_hash": self.lock_hash,
-            "object_count": objects.len(),
-            "objects": objects,
-        }))
+        Ok(Manifest {
+            identity: ManifestIdentity {
+                schema: if incremental {
+                    Schema::Incremental
+                } else {
+                    Schema::Full
+                },
+                source,
+                root_artifact: root,
+                object_count: objects.len() as u64,
+                build_registration: None,
+                extensions: BTreeMap::new(),
+            },
+            objects,
+        })
     }
 
-    fn payload(
+    fn payload<'a>(
         &self,
         output: &mut dyn Write,
-        mut inventory: Value,
+        mut inventory: Manifest<'a>,
         request: Option<MissingObjects>,
-    ) -> Result<Value> {
-        let paths: BTreeSet<crate::store_path::StorePath> = inventory["objects"]
-            .as_array()
-            .context("missing objects")?
+    ) -> Result<Manifest<'a>> {
+        let paths: BTreeSet<_> = inventory
+            .objects
             .iter()
-            .map(|o| Ok(o["path"].as_str().context("missing object path")?.parse()?))
-            .collect::<Result<_>>()?;
-        let root_descriptor: Option<RootDescriptor> =
-            serde_json::from_value(inventory["root_artifact"].clone())?;
+            .map(|object| object.identity.path.clone())
+            .collect();
+        let root_descriptor = &inventory.identity.root_artifact;
         let (missing, missing_root, reused) = if let Some(request) = request {
             ensure!(
                 request.schema == Schema::Request,
@@ -354,10 +397,10 @@ impl Source {
         } else {
             (paths, root_descriptor.is_some(), BTreeMap::new())
         };
-        let verify_reused = inventory.get("build_registration").is_some();
+        let verify_reused = inventory.identity.build_registration.is_some();
         let mut payload_progress = progress::Span::start("sending_payload");
         let total = missing.len();
-        let object_count = inventory["object_count"].clone();
+        let object_count = inventory.identity.object_count;
         let mut completed = 0;
         payload_progress.update(json!({"objects_total":object_count, "objects_to_transfer":total, "objects_reused":reused.len(), "objects_completed":completed}));
         let temporary = tempfile::tempdir()?;
@@ -369,22 +412,18 @@ impl Source {
                 Some(encode_root(
                     &self.root_path()?.context("missing root source")?,
                     Some(&mut output)
-                )?) == root_descriptor,
+                )?)
+                .as_ref()
+                    == root_descriptor.as_ref(),
                 "root image changed during transfer"
             );
             output.flush()?;
             append(&mut archive, "root.sparse", &path)?;
             fs::remove_file(path)?;
         }
-        for object in inventory["objects"]
-            .as_array_mut()
-            .context("missing objects")?
-        {
-            let path: crate::store_path::StorePath = object["path"]
-                .as_str()
-                .context("missing object path")?
-                .parse()?;
-            if !missing.contains(&path) {
+        for object in &mut inventory.objects {
+            let path = &object.identity.path;
+            if !missing.contains(path) {
                 // Registration must describe the canonical bytes, even when an
                 // input-addressed derivation produced different output on retry.
                 // Reuse the existing tree identity; no reused payload is sent.
@@ -392,50 +431,44 @@ impl Source {
                     ensure!(
                         progress::phase("checking_reused_build_object", || tree_hash(
                             &self.physical(path.as_str())?
-                        ))? == reused[&path].as_str(),
+                        ))? == reused[path].as_str(),
                         "pool object differs from the frozen build: {path}"
                     );
                 }
-                object["tree_hash"] = json!(reused[&path]);
+                object.tree_hash = Some(reused[path].clone());
                 continue;
             }
             let physical = self.physical(path.as_str())?;
             let fragment = temporary
                 .path()
-                .join(format!("{name}.tar", name = entry(path.as_str())?));
+                .join(format!("{name}.tar", name = object.identity.entry));
             progress::phase("packing_object", || {
                 create_tar_fragment(&physical, &fragment)
             })?;
-            object["fragment_size"] = json!(fs::metadata(&fragment)?.len());
             // Emit the outer header first, then validate and forward the inner
             // fragment in one pass. Fragment sizes are always block aligned, so
             // no padding is required after the directly written payload.
             let mut header = tar::Header::new_gnu();
             let length = fs::metadata(&fragment)?.len();
+            object.fragment_size = Some(length);
             header.set_size(length);
             header.set_mode(0o400);
             header.set_mtime(1);
             header.set_uid(0);
             header.set_gid(0);
             header.set_cksum();
-            archive.append_data(
-                &mut header,
-                object["fragment"]
-                    .as_str()
-                    .context("missing fragment name")?,
-                std::io::empty(),
-            )?;
+            archive.append_data(&mut header, &object.identity.fragment, std::io::empty())?;
             let mut sending = progress::Span::start("sending_object");
             sending.update(json!({"object":path}));
             let identity = fragment::inspect(
                 File::open(&fragment)?,
                 progress::CountingWriter::new(archive.get_mut(), &mut sending, length),
                 length,
-                entry(path.as_str())?,
+                &object.identity.entry,
             )?;
             sending.complete();
-            object["tree_hash"] = json!(identity.tree_hash);
-            object["fragment_sha256"] = json!(identity.sha256);
+            object.tree_hash = Some(identity.tree_hash.try_into()?);
+            object.fragment_sha256 = Some(identity.sha256);
             fs::remove_file(fragment)?;
             completed += 1;
             payload_progress.update(json!({"objects_total":object_count, "objects_to_transfer":total, "objects_reused":reused.len(), "objects_completed":completed}));
@@ -457,7 +490,11 @@ impl Source {
 
     /// Write a complete streaming artifact without contacting dom0 or modifying a pool.
     pub fn write(&self, output: &mut dyn Write) -> Result<Value> {
-        self.payload(output, self.inventory(false)?, None)
+        Ok(serde_json::to_value(self.payload(
+            output,
+            self.inventory_paths(false, None)?,
+            None,
+        )?)?)
     }
 
     /// Negotiate and transfer missing objects over an existing duplex admission channel.
@@ -495,15 +532,7 @@ impl Source {
                 output,
                 &Probe {
                     schema: Schema::Probe,
-                    source: OfferedSource {
-                        domain: self.domain.parse()?,
-                        system: self.system.parse()?,
-                        closure_source: self.closure_source.as_str().into(),
-                        root_source: self.root_source.as_str().into(),
-                        kernel_name: self.kernel_name.as_str().into(),
-                        source_revision: self.source_revision.as_str().into(),
-                        lock_hash: self.lock_hash.parse()?,
-                    },
+                    source: self.offer()?,
                 },
             )?;
             let probe = receiver_message(input)?;
@@ -527,9 +556,7 @@ impl Source {
         };
         let mut inventory =
             progress::phase("inventory", || self.inventory_paths(true, build_paths))?;
-        if let Some(registration) = registration {
-            inventory["build_registration"] = json!(registration);
-        }
+        inventory.identity.build_registration = registration.map(str::to_owned);
         write_message(output, &inventory)?;
         let request = progress::phase("negotiating_objects", || -> Result<MissingObjects> {
             Ok(MissingObjects::deserialize(receiver_message(input)?)?)
@@ -539,10 +566,8 @@ impl Source {
         let receipt: T = progress::phase("awaiting_dom0_admission", || {
             self.validate_receipt(receiver_message(input)?)
         })?;
-        let root: Option<RootDescriptor> =
-            serde_json::from_value(manifest["root_artifact"].clone())?;
         ensure!(
-            root == receipt.borrow().root_artifact,
+            manifest.identity.root_artifact == receipt.borrow().root_artifact,
             "admission root identity differs from transferred artifact"
         );
         Ok(receipt)
