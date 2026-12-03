@@ -1,7 +1,7 @@
 //! Admission and compaction reject damaged data before publishing or reclaiming retained storage.
 
 use crate::common::{self, store::Store};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
