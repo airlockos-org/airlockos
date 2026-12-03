@@ -109,6 +109,40 @@ pub struct AdmissionReceipt {
     pub diagnostics: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
+/// Admission presented for guest planning or activation. The receipt describes
+/// storage. Dom0 checks the separate review reference against protected state.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GuestDeploymentRequest {
+    /// Absent for installations that do not require review. A supplied ID must be valid.
+    #[serde(default, deserialize_with = "review_reference", skip_serializing_if = "Option::is_none")]
+    review_authorization: Option<crate::identity::ReviewId>,
+    /// Existing flat receipt format shared with the storage worker.
+    #[serde(flatten)]
+    receipt: AdmissionReceipt,
+}
+
+fn review_reference<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Option<crate::identity::ReviewId>, D::Error> {
+    crate::identity::ReviewId::deserialize(input).map(Some)
+}
+
+impl GuestDeploymentRequest {
+    /// Separate the storage claim and review reference for independent validation in dom0.
+    pub fn into_parts(self) -> (AdmissionReceipt, Option<crate::identity::ReviewId>) {
+        (self.receipt, self.review_authorization)
+    }
+
+    /// Attach the controller's checked review reference. Storage extensions cannot supply it.
+    pub fn reviewed(receipt: AdmissionReceipt, review: crate::identity::ReviewId) -> Result<Self> {
+        if receipt.diagnostics.contains_key("review_authorization") {
+            return Err(Error::InvalidField {
+                field: "admission diagnostics",
+                expected: "storage receipt without a review authorization",
+            });
+        }
+        Ok(Self { receipt, review_authorization: Some(review) })
+    }
+}
+
 /// Exact built artifacts expected for one guest in the protected candidate admission intent.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

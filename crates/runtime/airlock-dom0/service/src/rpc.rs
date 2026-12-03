@@ -12,7 +12,7 @@ mod build_cache;
 
 use crate::{model::ReleasePath, process::ProtocolFailed};
 use airlock_nix_core::{
-    identity::{GitRevision, GuestName, LockHash, ReviewId},
+    identity::{GitRevision, LockHash, ReviewId},
     runtime::process,
     state::{LockHolder, OperationKind, OperationLock, OperationOwner, StateStore},
 };
@@ -336,33 +336,26 @@ impl Receiver {
     }
 
     fn guest(&self, action: GuestAction, input: &mut impl BufRead) -> Result<Value> {
-        let mut receipt: Value = message(input, 65536)?;
-        let object = receipt
-            .as_object_mut()
-            .context("invalid guest admission receipt")?;
-        let approval: Option<ReviewId> = object
-            .remove("review_authorization")
-            .map(serde_json::from_value)
-            .transpose()?;
+        let request: airlock_nix_core::admission::GuestDeploymentRequest = message(input, 65536)?;
+        let (receipt, review) = request.into_parts();
+        let approval = review.as_ref();
         if self.review_required {
-            let revision: GitRevision = serde_json::from_value(receipt["source_revision"].clone())?;
-            let lock_hash: LockHash = serde_json::from_value(receipt["lock_hash"].clone())?;
-            let domain: GuestName = serde_json::from_value(receipt["domain"].clone())?;
             let checked = self
-                .approval(approval.as_ref(), &revision, &lock_hash)?
+                .approval(approval, &receipt.source_revision, &receipt.lock_hash)?
                 .context("source approval is required")?;
             ensure!(
                 checked["binding"]["family"] == "machine"
                     || (checked["binding"]["family"] == "guest"
-                        && checked["binding"]["target"] == domain.as_str()),
+                        && checked["binding"]["target"] == receipt.domain.as_str()),
                 "source approval targets a different guest"
             );
         }
+        let receipt = serde_json::to_value(receipt)?;
         let mut result = self.engine(&self.engine, &["guest-plan", "-"], Some(&receipt))?;
         let candidate: ReleasePath = serde_json::from_value(result["candidate"].clone())?;
         self.candidate_path(&candidate)?;
 
-        self.bind(approval.as_ref(), &candidate)?;
+        self.bind(approval, &candidate)?;
         if action == GuestAction::Apply {
             let unit = self.detach(&self.engine, &["apply", candidate.as_str()])?;
             result["unit"] = json!(unit);

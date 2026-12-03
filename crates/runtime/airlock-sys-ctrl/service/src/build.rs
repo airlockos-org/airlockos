@@ -9,7 +9,7 @@ use super::{
     records, require,
 };
 use airlock_nix_core::{
-    admission::{AdmissionReceipt, ExpectedAdmission},
+    admission::{AdmissionReceipt, ExpectedAdmission, GuestDeploymentRequest},
     identity::*,
     review::{DeploymentPlan, PreparedPlan},
     root_artifact::RootDescriptor,
@@ -206,7 +206,7 @@ pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -
     } else {
         format!("airlock-domain-{target}")
     };
-    let mut receipt: AdmissionReceipt = decode(&process::output(
+    let receipt: AdmissionReceipt = decode(&process::output(
         "airlock-usr-assistant-machine-build",
         &[
             "admit",
@@ -217,16 +217,14 @@ pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -
     receipt.check_transfer(target, &grant.header.source())?;
     let publication = cache::publish(store, grant, lock, &receipt.system)?;
     grant.check(lock)?;
-    receipt
-        .diagnostics
-        .insert("review_authorization".into(), json!(grant.id));
+    let request = GuestDeploymentRequest::reviewed(receipt, grant.id.clone())?;
     let service = if grant.header.action.is_plan() {
         "airlock.Ctrl.GuestPlan"
     } else {
         "airlock.Ctrl.GuestApply"
     };
     let result = progress::phase("planning_guest", || {
-        process::rpc(service, &serde_json::to_value(&receipt)?, None)
+        process::rpc(service, &request, None)
     })?;
     check_plan(&result, grant)?;
     let mut result = result;
