@@ -748,15 +748,17 @@ impl Runner {
         }
         if !captured.status.success() {
             // Storage subcommands send their bounded protocol error on stdout.
-            let report = airlock_nix_core::state::parse_json::<serde_json::Value>(
+            use airlock_nix_core::artifact::protocol::{Failure, Schema};
+
+            let report = airlock_nix_core::state::parse_json::<Failure>(
                 stdout.as_bytes(),
                 std::path::Path::new("<storage-error>"),
             )
             .ok()
-            .filter(|report| report["schema"] == "airlock.pool-artifact-error.v1");
+            .filter(|report| report.schema == Schema::Error);
             let detail = report
                 .as_ref()
-                .and_then(|report| report["error"].as_str())
+                .map(|report| report.error.as_str())
                 .map(|detail| detail.chars().take(4096).collect::<String>())
                 .unwrap_or_else(|| stderr.trim().to_owned());
             anyhow::bail!(
