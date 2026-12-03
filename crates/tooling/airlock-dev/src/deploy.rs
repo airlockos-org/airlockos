@@ -12,15 +12,12 @@ use crate::{
 use airlock_machine_core::development::{DevelopmentSnapshot, ReleaseLaunch, RepairSnapshot};
 use airlock_nix_core::{
     identity::{GitRevision, GuestName},
-    runtime::protocol::deployment::PlannedDeployment,
-    store_path::StorePath,
+    runtime::{nix_single_build_output, protocol::deployment::PlannedDeployment},
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args as ClapArgs, ValueEnum};
-use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::Path,
@@ -133,36 +130,20 @@ fn clean(root: &Path) -> Result<(String, String)> {
     Ok((git(root, &["rev-parse", "HEAD"])?, machine))
 }
 
-/// Outputs reported by one result from `nix build --json`.
-#[derive(Deserialize)]
-struct NixBuildResult {
-    /// Named store paths produced by this derivation.
-    outputs: BTreeMap<String, StorePath>,
+/// Build one installable using the selected workstation repository and return its default output.
+fn nix_build(root: &Path, args: &[&str]) -> Result<String> {
+    Ok(nix_single_build_output(&nix_output(root, args)?)?.to_string())
 }
 
-fn nix<T: DeserializeOwned>(root: &Path, args: &[&str]) -> Result<T> {
+fn nix_output(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let (mut command, _source) = repository::command(root, args)?;
     command.current_dir(root);
-    Ok(airlock_nix_core::state::parse_json(
-        &support::output(&mut command)?,
-        Path::new("workstation Nix output"),
-    )?)
-}
-
-fn built_path(results: &[NixBuildResult]) -> Result<String> {
-    let [result] = results else {
-        anyhow::bail!("expected exactly one build output");
-    };
-    Ok(result
-        .outputs
-        .get("out")
-        .context("missing build output")?
-        .to_string())
+    support::output(&mut command)
 }
 
 fn build(root: &Path, profile: Profile) -> Result<(String, String, String)> {
     let (dev, machine) = clean(root)?;
-    let release = built_path(&nix::<Vec<NixBuildResult>>(
+    let release = nix_build(
         root,
         &[
             "build",
@@ -174,7 +155,7 @@ fn build(root: &Path, profile: Profile) -> Result<(String, String, String)> {
             "--json",
             "--no-link",
         ],
-    )?)?;
+    )?;
     ensure!(
         clean(root)? == (dev.clone(), machine.clone()),
         "repository changed during build; retry from a clean commit"
@@ -277,12 +258,12 @@ fn repair(
     command
         .current_dir(root)
         .env("AIRLOCK_HOST_REPAIR_SNAPSHOT", &path);
-    let output: Vec<NixBuildResult> = serde_json::from_slice(&support::output(&mut command)?)?;
+    let output = support::output(&mut command)?;
     ensure!(
         clean(root)? == starting,
         "repository changed during the host repair build"
     );
-    let release = built_path(&output)?;
+    let release = nix_single_build_output(&output)?.to_string();
     support::record(
         &logs.join("build.json"),
         &json!({"release":release,"snapshot":snapshot}),
@@ -386,7 +367,7 @@ pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
         let starting = clean(root)?;
         let logs = airlock_dev_paths::path("AIRLOCK_LOG_DIR", "logs")?;
         fs::create_dir_all(&logs)?;
-        let package = built_path(&nix::<Vec<NixBuildResult>>(
+        let package = nix_build(
             root,
             &[
                 "build",
@@ -397,7 +378,7 @@ pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
                     .to_str()
                     .context("coordinator link")?,
             ],
-        )?)?;
+        )?;
         ensure!(
             clean(root)? == starting,
             "repository changed during coordinator build"

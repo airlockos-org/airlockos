@@ -7,6 +7,7 @@ use crate::{
 use airlock_nix_core::{
     path_info::{NarSize, PathInfo},
     runtime::process::OwnedChild,
+    state::parse_json,
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -27,8 +28,8 @@ pub(super) fn send(
     release: &str,
     session: &mut Session,
 ) -> Result<()> {
-    let value: PathInfo<NarSize> =
-        super::nix(root, &["path-info", "--recursive", "--json", release])?;
+    let output = super::nix_output(root, &["path-info", "--recursive", "--json", release])?;
+    let value: PathInfo<NarSize> = parse_json(&output, Path::new("workstation Nix output"))?;
     let paths = value.into_paths()?;
     let inventory = session.run(
         "nix --extra-experimental-features nix-command path-info --all",
