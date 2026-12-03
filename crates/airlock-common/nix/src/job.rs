@@ -513,6 +513,19 @@ impl JobSnapshot {
             .and_then(serde_json::Number::as_f64)
     }
 
+    /// Finish a job and encode its outcome for the durable job record.
+    #[cfg(feature = "job-writer")]
+    pub fn finish_with_result(
+        &mut self,
+        status: ApprovedStatus,
+        result: &impl Serialize,
+    ) -> Result<()> {
+        let encoded = serde_json::to_value(result)?;
+        self.finish(status)?;
+        self.details.insert("result".into(), encoded);
+        Ok(())
+    }
+
     /// Borrow untrusted extension metadata without interpreting it as authority.
     #[cfg(feature = "job-writer")]
     pub fn detail(&self, key: &str) -> Option<&serde_json::Value> {

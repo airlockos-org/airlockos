@@ -358,17 +358,33 @@ struct JobFeedback {
     error: Option<&'static str>,
 }
 
-/// Merge a typed observation into the existing flat job presentation.
-fn job_reply(job: &JobSnapshot, observation: &impl serde::Serialize) -> Result<Value> {
-    let mut value = serde_json::to_value(job)?;
-    let Value::Object(fields) = serde_json::to_value(observation)? else {
-        return Err(Error::Message("invalid job observation".into()));
-    };
-    value
-        .as_object_mut()
-        .ok_or_else(|| Error::Message("invalid job presentation".into()))?
-        .extend(fields);
-    Ok(value)
+/// Project the durable job and independent observation into the flat reply at serialization.
+struct JobReply<J, O> {
+    /// Recorded job whose durable state stays unchanged by presentation.
+    job: J,
+    /// Current observation, with present fields taking precedence on the wire.
+    observation: O,
+}
+
+impl<J: serde::Serialize, O: serde::Serialize> serde::Serialize for JobReply<J, O> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+        let Value::Object(mut fields) =
+            serde_json::to_value(&self.job).map_err(S::Error::custom)?
+        else {
+            return Err(S::Error::custom("invalid job presentation"));
+        };
+        let Value::Object(observed) =
+            serde_json::to_value(&self.observation).map_err(S::Error::custom)?
+        else {
+            return Err(S::Error::custom("invalid job observation"));
+        };
+        fields.extend(observed);
+        fields.serialize(serializer)
+    }
 }
 
 fn wait(id: &JobId) -> Result<u8> {
@@ -402,7 +418,10 @@ fn wait(id: &JobId) -> Result<u8> {
             ));
             observation.error =
                 Some("Controller job was interrupted; reconnecting grants no approval");
-            emit(&job_reply(&job, &observation)?)?;
+            emit(&JobReply {
+                job: &job,
+                observation: &observation,
+            })?;
             return Ok(if job.status() == JobStatus::AwaitingApproval {
                 21
             } else {
@@ -414,7 +433,10 @@ fn wait(id: &JobId) -> Result<u8> {
             if matches!(&status, FeedbackStatus::Approved(_)) {
                 observation.status = Some(FeedbackStatus::Approved(ApprovalFeedback::Approved));
             }
-            emit(&job_reply(&job, &observation)?)?;
+            emit(&JobReply {
+                job: &job,
+                observation: &observation,
+            })?;
             previous = Some(status);
         }
         if let Some(code) = feedback.exit_code() {
@@ -839,8 +861,7 @@ fn work(id: JobId) -> Result<u8> {
                 build::Outcome::Started(_) => ApprovedStatus::DeploymentStarted,
             };
 
-            job.finish(phase)?;
-            job.set_detail("result", serde_json::to_value(payload)?);
+            job.finish_with_result(phase, &payload)?;
             records::save_job(&store, &mut job)?;
             lock.update_phase(phase.as_str().into())?;
             Ok(0)
@@ -906,7 +927,7 @@ struct JobObservation {
     error: Option<&'static str>,
 }
 
-fn status(id: &JobId, refresh: bool) -> Result<Value> {
+fn status(id: &JobId, refresh: bool) -> Result<JobReply<JobSnapshot, JobObservation>> {
     let job = records::job(id)?;
     let mut observation = JobObservation::default();
     let store = StateStore::open(&records::root()?)?;
@@ -982,7 +1003,7 @@ fn status(id: &JobId, refresh: bool) -> Result<Value> {
         }
     }
 
-    job_reply(&job, &observation)
+    Ok(JobReply { job, observation })
 }
 
 fn observe() -> Result<u8> {
