@@ -232,11 +232,11 @@ fn execute(command: Request) -> Result<Value> {
             topology,
             pool,
             runtime_root,
-        } => super::handoff::image(
+        } => Ok(serde_json::to_value(super::handoff::image(
             crate::state::configuration(&topology)?,
             &pool,
             &runtime_root,
-        ),
+        )?)?),
         Operation::VerifyTopology { topology } => {
             let inputs = airlock_machine_core::boot::BootInputs::new(crate::state::configuration(
                 &topology,

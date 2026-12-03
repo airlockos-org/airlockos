@@ -356,52 +356,33 @@ impl Coordinator {
                 "AIRLOCK_PREPARED_RUNTIME",
                 "/var/lib/airlock/prepared-runtime.json",
             )?;
-            let receipt = state::optional::<Value>(&receipt_path)?;
+            use airlock_machine_core::boot::{PreparedIdentity, PreparedRuntime};
+            let receipt = state::optional::<PreparedRuntime>(&receipt_path)?;
             ensure!(
                 receipt.is_some() || !Path::new("/etc/airlock/usb-dev").exists(),
                 "prepared USB runtime receipt is missing; use recovery"
             );
             if let Some(receipt) = receipt {
-                ensure!(
-                    matches!(
-                        receipt["schema"].as_str(),
-                        Some("airlock.prepared-runtime.v1" | "airlock.prepared-runtime.v2")
-                    ),
-                    "unsupported prepared runtime receipt"
-                );
-                // The image receipt is a selection hint, never a successful-validation token.
-                // Initial images need not have a host-machine binding yet. All selected
-                // generations are independently inspected and compared below.
-                let prepared: BTreeMap<GuestName, GenerationId> =
-                    if receipt["schema"] == "airlock.prepared-runtime.v2" {
-                        ensure!(
-                            receipt["boot_handoff"]["schema"] == "airlock.boot-handoff.v1"
-                                && receipt["boot_handoff"]["status"] == "passed",
-                            "invalid prepared boot handoff record"
-                        );
-                        serde_json::from_value(receipt["boot_handoff"]["generations"].clone())?
-                    } else {
-                        topology
-                            .domains
-                            .iter()
-                            .filter(|(_, domain)| domain.backend.hermit().is_none())
-                            .map(|(name, domain)| {
-                                let descriptor: Value = state::read(
-                                    &Path::new(domain.backend.nixos()?.store.source.as_str())
-                                        .join("prepared.json"),
-                                )?;
-                                ensure!(
-                                    descriptor["schema"] == "airlock.closure-store.prepared.v1"
-                                        && descriptor["domain"]
-                                            == crate::store::runtime_namespace(name.as_str()),
-                                    "invalid legacy image descriptor: {name}"
-                                );
-                                let generation: GenerationId =
-                                    serde_json::from_value(descriptor["generation"].clone())?;
-                                Ok((name.clone(), generation))
-                            })
-                            .collect::<Result<_>>()?
-                    };
+                // All selected generations still require independent inspection.
+                let prepared = match receipt {
+                    PreparedRuntime::Checked { boot_handoff, .. } => boot_handoff.generations,
+                    PreparedRuntime::Legacy => topology
+                        .domains
+                        .iter()
+                        .filter(|(_, domain)| domain.backend.hermit().is_none())
+                        .map(|(name, domain)| {
+                            let descriptor: PreparedIdentity = state::read(
+                                &Path::new(domain.backend.nixos()?.store.source.as_str())
+                                    .join("prepared.json"),
+                            )?;
+                            ensure!(
+                                descriptor.domain == crate::store::runtime_namespace(name.as_str()),
+                                "invalid legacy image descriptor: {name}"
+                            );
+                            Ok((name.clone(), descriptor.generation))
+                        })
+                        .collect::<Result<_>>()?,
+                };
                 if let Some(mapping) = &generations {
                     ensure!(
                         prepared == *mapping,

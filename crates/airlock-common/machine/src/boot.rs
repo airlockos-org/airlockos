@@ -3,14 +3,91 @@
 //! and dependency semantics. Neither representation grants deployment approval.
 
 use crate::{model::Topology, planning};
-use airlock_nix_core::identity::GuestName;
+use airlock_nix_core::identity::{GenerationId, GuestName};
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub mod artifacts;
 
 pub mod startup;
+
+/// Image verifier's selected generations for boot. Dom0 rechecks these on the live machine.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct BootHandoff {
+    /// Recognized verifier reply.
+    schema: HandoffSchema,
+    /// Successful completion of the image-time check.
+    status: HandoffStatus,
+    /// Exact store generation selected for each software-backed guest.
+    pub generations: BTreeMap<GuestName, GenerationId>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+enum HandoffSchema {
+    /// Original checked boot handoff format.
+    #[serde(rename = "airlock.boot-handoff.v1")]
+    V1,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HandoffStatus {
+    /// Completed verification at image preparation.
+    Passed,
+}
+
+impl BootHandoff {
+    /// Report the complete mapping accepted during image-time verification.
+    pub fn passed(generations: BTreeMap<GuestName, GenerationId>) -> Self {
+        Self {
+            schema: HandoffSchema::V1,
+            status: HandoffStatus::Passed,
+            generations,
+        }
+    }
+}
+
+/// Image boot receipt with explicit handling for the original descriptor-based format.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "schema")]
+pub enum PreparedRuntime {
+    /// Older images select generations from the per-domain prepared descriptors.
+    #[serde(rename = "airlock.prepared-runtime.v1")]
+    Legacy,
+    /// Runtime image can carry the verifier's full generation mapping.
+    #[serde(rename = "airlock.prepared-runtime.v2")]
+    Checked {
+        /// All declared guests, including guests without a volume-backed generation.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        domains: Vec<GuestName>,
+        /// Generation mapping checked in the immutable image pool.
+        boot_handoff: BootHandoff,
+        /// The image defers per-machine hardware assignment to boot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hardware_assignments: Option<String>,
+    },
+}
+
+/// Generation identity read from the per-VM descriptor on a legacy image.
+#[derive(Debug, Deserialize)]
+pub struct PreparedIdentity {
+    /// Recognized descriptor protocol.
+    #[serde(rename = "schema")]
+    _schema: PreparedSchema,
+    /// Exact domain namespace within the closure pool.
+    pub domain: String,
+    /// Immutable generation to independently inspect on boot.
+    pub generation: GenerationId,
+}
+
+#[derive(Debug, Deserialize)]
+enum PreparedSchema {
+    /// Prepared descriptor written by the image storage adapter.
+    #[serde(rename = "airlock.closure-store.prepared.v1")]
+    V1,
+}
 
 /// Default budget for Qubes to start one guest, before readiness polling begins.
 pub const GUEST_START_SECONDS: u64 = 240;

@@ -11,6 +11,7 @@ pub(crate) mod xml;
 use model::{Topology, validate};
 
 use crate::support::{atomic_json, json, read, run};
+use airlock_machine_core::boot::{BootHandoff, PreparedRuntime};
 use anyhow::{Result, ensure};
 use clap::Parser;
 use plan::{plan, storage};
@@ -46,17 +47,12 @@ pub(crate) fn main() -> Result<()> {
         "runtime output must not already exist"
     );
 
-    let handoff: serde_json::Value = serde_json::from_str(&crate::support::output(
+    let handoff: BootHandoff = serde_json::from_str(&crate::support::output(
         Command::new("airlock-dom0-service")
             .args(["storage", "image", "verify-handoff"])
             .arg(&args.topology)
             .arg(&args.pool),
     )?)?;
-    ensure!(
-        handoff["schema"] == "airlock.boot-handoff.v1" && handoff["status"] == "passed",
-        "invalid prepared boot handoff"
-    );
-
     let plans = topology
         .domains
         .iter()
@@ -65,8 +61,9 @@ pub(crate) fn main() -> Result<()> {
 
     for plan in &plans {
         ensure!(
-            handoff["generations"][&plan.name]
-                .as_u64()
+            handoff
+                .generations
+                .get(&plan.name.parse::<airlock_nix_core::identity::GuestName>()?)
                 .map(|generation| generation.to_string())
                 .as_deref()
                 == plan
@@ -164,6 +161,14 @@ pub(crate) fn main() -> Result<()> {
 
     atomic_json(
         &args.output.join("receipt.json"),
-        &json!({"schema":"airlock.prepared-runtime.v2","domains":topology.domains.keys().collect::<Vec<_>>(),"boot_handoff":handoff,"hardware_assignments":"deferred-to-boot"}),
+        &PreparedRuntime::Checked {
+            domains: topology
+                .domains
+                .keys()
+                .map(|name| name.parse())
+                .collect::<airlock_nix_core::Result<_>>()?,
+            boot_handoff: handoff,
+            hardware_assignments: Some("deferred-to-boot".into()),
+        },
     )
 }
