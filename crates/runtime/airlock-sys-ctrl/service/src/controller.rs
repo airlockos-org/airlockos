@@ -4,7 +4,8 @@ use super::{
     records, report, require,
 };
 use airlock_machine_core::model::{
-    ApprovalRecord, ApprovalStatus, PreparationReply, ReviewControl, ReviewFamily, ReviewTarget,
+    ApprovalRecord, ApprovalStatus, PreparationReply, ReviewControl, ReviewFamily, ReviewStatus,
+    ReviewTarget,
 };
 use airlock_nix_core::{
     identity::*,
@@ -856,27 +857,35 @@ fn status(id: &JobId, refresh: bool) -> Result<Value> {
         )
         && let Some(auth) = job.authorization_id()
     {
-        match control(&ReviewControl::Status {
+        let observed = control(&ReviewControl::Status {
             request_id: auth.clone(),
-        }) {
+        })
+        .and_then(|reply| Ok(serde_json::from_value::<ReviewStatus>(reply)?))
+        .and_then(|latest| {
+            require(
+                latest.approval.request_id == *auth,
+                "review status belongs to a different job",
+            )?;
+            Ok(latest)
+        });
+        match observed {
             Ok(latest) => {
-                value["lock"] = latest.get("lock").cloned().unwrap_or(Value::Null);
-                if let Some(progress) = ["progress", "preparation_progress", "build_progress"]
-                    .iter()
-                    .filter_map(|field| latest.get(*field))
-                    .max_by(|left, right| {
-                        left["last_progress_at"]
-                            .as_f64()
-                            .unwrap_or_default()
-                            .total_cmp(&right["last_progress_at"].as_f64().unwrap_or_default())
-                    })
+                value["lock"] = latest.lock.clone();
+                if let Some(progress) = [
+                    latest.progress.as_ref(),
+                    latest.preparation_progress.as_ref(),
+                    latest.build_progress.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .max_by(|left, right| left.last_progress_at.total_cmp(&right.last_progress_at))
                 {
-                    value["deployment_progress"] = progress.clone();
+                    value["deployment_progress"] = serde_json::to_value(progress)?;
                 }
-                if let Some(phase) = latest.get("deployment_phase") {
-                    value["deployment_phase"] = phase.clone();
+                if let Some(phase) = latest.deployment_phase {
+                    value["deployment_phase"] = serde_json::to_value(phase)?;
                 }
-                value["deployment_observation"] = latest;
+                value["deployment_observation"] = serde_json::to_value(latest)?;
             }
             Err(error) => {
                 value["observation_error"] = json!(error.to_string());

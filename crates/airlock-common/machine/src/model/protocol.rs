@@ -328,6 +328,41 @@ pub struct ApprovalRecord {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Progress observation used for choosing which status to display.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ReviewProgress {
+    /// Time at which this stage last made observable progress.
+    pub last_progress_at: f64,
+    /// Display details forwarded from the progress collector.
+    #[serde(flatten)]
+    pub details: BTreeMap<String, Value>,
+}
+
+/// Protected approval with current deployment and progress observations attached.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ReviewStatus {
+    /// Approval whose job is being observed.
+    #[serde(flatten)]
+    pub approval: ApprovalRecord,
+    /// Phase of the current deployment when it consumed this approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_phase: Option<super::Phase>,
+    /// Latest deployment progress, if the deployment has recorded any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ReviewProgress>,
+    /// Latest reusable compilation input publication progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_progress: Option<ReviewProgress>,
+    /// Latest preparation progress for the reviewed source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation_progress: Option<ReviewProgress>,
+    /// Last failure to read observational progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_error: Option<String>,
+    /// Lock owner information for display, or null when the machine is idle.
+    pub lock: Value,
+}
+
 /// A baseline revision, when recorded, must identify a Git commit.
 fn review_baseline_revision<'de, D: serde::Deserializer<'de>>(
     deserializer: D,

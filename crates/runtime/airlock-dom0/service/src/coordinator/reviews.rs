@@ -25,6 +25,25 @@ pub(crate) fn input<T: serde::de::DeserializeOwned>(limit: u64) -> Result<T> {
     )?)
 }
 
+/// Read observational progress while preserving any decoding failure in the status report.
+fn review_progress(directory: &Path, error: &mut Option<String>) -> Option<ReviewProgress> {
+    let progress = airlock_nix_core::runtime::progress::status(directory)
+        .map_err(anyhow::Error::from)
+        .and_then(|value| {
+            value
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(Into::into)
+        });
+    match progress {
+        Ok(progress) => progress,
+        Err(failure) => {
+            *error = Some(failure.to_string());
+            None
+        }
+    }
+}
+
 impl Coordinator {
     pub(super) fn review_path(&self, id: &ReviewId) -> PathBuf {
         self.state
@@ -91,45 +110,43 @@ impl Coordinator {
             state::trusted(&path)?;
             let record: ApprovalRecord = state::read(&path)?;
             ensure!(record.request_id == request_id, "review identity differs");
-            let mut result = serde_json::to_value(&record)?;
+            let mut result = ReviewStatus {
+                approval: record,
+                deployment_phase: None,
+                progress: None,
+                build_progress: None,
+                preparation_progress: None,
+                progress_error: None,
+                lock: serde_json::to_value(lock::status(&self.state.join("lock"))?)?,
+            };
+            let progress_dir = self.state.join("progress");
             match self.current() {
                 Ok(Some(current)) => {
                     let matches = current.metadata.details.operation.as_ref().is_some_and(|operation|
-                    matches!(&operation.authority, OperationAuthority::Reviewed { request_id, .. } if *request_id == record.request_id));
+                        matches!(&operation.authority, OperationAuthority::Reviewed { request_id, .. } if *request_id == result.approval.request_id));
                     if matches {
-                        result["deployment_phase"] = serde_json::to_value(current.phase)?;
-                        match airlock_nix_core::runtime::progress::status(
-                            &self.state.join("progress").join(current.id.as_str()),
-                        ) {
-                            Ok(Some(progress)) => result["progress"] = progress,
-                            Ok(None) => (),
-                            Err(error) => result["progress_error"] = json!(error.to_string()),
-                        }
+                        result.deployment_phase = Some(current.phase);
+                        result.progress = review_progress(
+                            &progress_dir.join(current.id.as_str()),
+                            &mut result.progress_error,
+                        );
                     }
                 }
                 Ok(None) => (),
-                Err(error) => result["progress_error"] = json!(error.to_string()),
+                Err(error) => result.progress_error = Some(error.to_string()),
             }
-            for (field, name) in [
-                (
-                    "build_progress",
-                    format!("build-{request_id}", request_id = record.request_id),
-                ),
-                (
-                    "preparation_progress",
-                    format!("preparation-{revision}", revision = record.binding.revision),
-                ),
-            ] {
-                match airlock_nix_core::runtime::progress::status(
-                    &self.state.join("progress").join(name),
-                ) {
-                    Ok(Some(progress)) => result[field] = progress,
-                    Ok(None) => (),
-                    Err(error) => result["progress_error"] = json!(error.to_string()),
-                }
-            }
-            result["lock"] = serde_json::to_value(lock::status(&self.state.join("lock"))?)?;
-            return Ok(result);
+            result.build_progress = review_progress(
+                &progress_dir.join(format!("build-{request_id}")),
+                &mut result.progress_error,
+            );
+            result.preparation_progress = review_progress(
+                &progress_dir.join(format!(
+                    "preparation-{revision}",
+                    revision = result.approval.binding.revision
+                )),
+                &mut result.progress_error,
+            );
+            return Ok(serde_json::to_value(result)?);
         }
 
         if let ReviewControl::Preparation {
