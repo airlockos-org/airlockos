@@ -1,7 +1,7 @@
 //! Compare intended VM configurations and observed running state without activation.
 
 use crate::model::*;
-use crate::relationships::{Relationships, guests, strings};
+use crate::relationships::{Relationships, guests, has_pci_assignments, strings};
 use airlock_machine_planning::deployment::{Change, Configuration, SeedPlan};
 use airlock_nix_core::{
     identity::GuestName,
@@ -9,7 +9,6 @@ use airlock_nix_core::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// VM identities appearing in a dependency or observed-running set.
@@ -58,16 +57,8 @@ fn pci_owner(t: &Topology) -> Result<Option<GuestName>> {
             ["usr-assistant", "sys-net"].contains(&n.as_str())
                 && d.prefs.provides_network()
                 && d.netvm.as_deref().is_none_or(str::is_empty)
-                && (n.as_str() == "sys-net"
-                    || d.features
-                        .other()
-                        .get("airlock-auto-network-pci")
-                        .and_then(Value::as_str)
-                        == Some("1"))
-                && d.devices
-                    .get("pci")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty)
+                && (n.as_str() == "sys-net" || d.features.auto_network_pci())
+                && !has_pci_assignments(&d.devices)
         })
         .map(|(n, _)| n.clone())
         .collect();
@@ -119,9 +110,9 @@ pub fn plan(
 
     for rule in qrexec_declarations(Some(&new.qrexec_policy))? {
         ensure!(
-            !removed.iter().any(|name| {
-                name.as_str() == rule.source || name.as_str() == rule.target
-            }),
+            !removed
+                .iter()
+                .any(|name| { name.as_str() == rule.source || name.as_str() == rule.target }),
             "policy references a removed VM"
         );
     }

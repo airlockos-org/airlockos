@@ -2,13 +2,15 @@
 //! This projection needs VM references and defaults, without invented artifact paths.
 
 use crate::model::{
-    Domain, GuestReferences, HostReferences, ProviderClaim, ProviderReference, Topology, VmReference,
+    Domain, GuestReferences, HostReferences, ProviderClaim, ProviderReference, Topology,
+    VmReference,
 };
 use airlock_machine_planning::topology::{
     Declaration, Defaults, InvalidTopology, NamedGraph, Reference,
 };
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -106,12 +108,48 @@ impl Relationships {
 type Names = BTreeSet<GuestName>;
 
 /// Decode JSON shape without interpreting inheritance, names or relationships.
-fn raw_reference(value: Option<&Value>) -> Reference {
-    match value {
-        None => Reference::Omitted,
-        Some(Value::Null) => Reference::Disabled,
-        Some(Value::String(name)) => Reference::Named(name.clone()),
-        Some(_) => Reference::Invalid,
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DeviceClass {
+    Assignments(
+        // Devices assigned to this VM under one Qubes bus class.
+        Vec<DeviceAssignment>,
+    ),
+    // An explicit non-array class is malformed.
+    Invalid(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DeviceAssignment {
+    Device {
+        // VM hosting the device, if explicitly declared.
+        #[serde(default, deserialize_with = "present_backend")]
+        backend: Option<ProviderClaim>,
+    },
+    // A legacy row without an assignment object contributes no provider.
+    Other(serde::de::IgnoredAny),
+}
+
+fn present_backend<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> std::result::Result<Option<ProviderClaim>, D::Error> {
+    ProviderClaim::deserialize(decoder).map(Some)
+}
+
+fn device_classes(value: &Value) -> BTreeMap<String, DeviceClass> {
+    BTreeMap::deserialize(value).unwrap_or_default()
+}
+
+pub(crate) fn has_pci_assignments(value: &Value) -> bool {
+    matches!(device_classes(value).remove("pci"), Some(DeviceClass::Assignments(rows)) if !rows.is_empty())
+}
+
+fn provider_claim(claim: &ProviderClaim) -> Reference {
+    match claim {
+        ProviderClaim::Named(name) => Reference::Named(name.clone()),
+        ProviderClaim::Disabled => Reference::Disabled,
+        ProviderClaim::Invalid(_) => Reference::Invalid,
     }
 }
 
@@ -151,30 +189,23 @@ impl Relationships {
                 let mut devices = Vec::new();
                 // Preserve the existing wire semantics: non-object containers and absent
                 // backend fields contribute nothing; a non-array assignment list is invalid.
-                if let Some(classes) = d.devices.as_object() {
-                    for assignments in classes.values() {
-                        match assignments.as_array() {
-                            Some(assignments) => devices.extend(
-                                assignments
-                                    .iter()
-                                    .map(|device| raw_reference(device.get("backend"))),
-                            ),
-                            None => devices.push(Reference::InvalidAssignments),
+                for assignments in device_classes(&d.devices).into_values() {
+                    match assignments {
+                        DeviceClass::Assignments(rows) => {
+                            devices.extend(rows.iter().map(|row| match row {
+                                DeviceAssignment::Device {
+                                    backend: Some(backend),
+                                } => provider_claim(backend),
+                                _ => Reference::Omitted,
+                            }))
                         }
+                        DeviceClass::Invalid(_) => devices.push(Reference::InvalidAssignments),
                     }
                 }
 
                 // The verified reference interpreter handles explicit providers without
                 // inheritance. These service edges are not Qubes device assignments.
-                devices.extend(
-                    d.service_providers
-                        .iter()
-                        .map(|claim| match claim {
-                            ProviderClaim::Named(name) => Reference::Named(name.clone()),
-                            ProviderClaim::Disabled => Reference::Disabled,
-                            ProviderClaim::Invalid(_) => Reference::Invalid,
-                        }),
-                );
+                devices.extend(d.service_providers.iter().map(provider_claim));
                 Declaration {
                     name: name.to_string(),
                     netvm: typed_reference(&d.netvm),
