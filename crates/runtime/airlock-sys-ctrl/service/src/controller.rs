@@ -335,12 +335,20 @@ fn retry(previous_id: JobId) -> Result<u8> {
 }
 
 fn wait(id: &JobId) -> Result<u8> {
+    #[derive(PartialEq)]
+    enum FeedbackStatus {
+        Approved,
+        Job(JobStatus),
+    }
+
     let mut previous = None;
     loop {
         let job = records::job(id)?;
         let feedback = job.submission_feedback();
         let mut value = serde_json::to_value(&job)?;
+        let mut status = FeedbackStatus::Job(job.status());
         if job.decision().is_some() {
+            status = FeedbackStatus::Approved;
             value["job_status"] = json!(job.status());
             value["status"] = json!("approved");
             value["continuing"] = json!(job.status().is_active());
@@ -370,9 +378,9 @@ fn wait(id: &JobId) -> Result<u8> {
             });
         }
 
-        if previous.as_ref() != value.get("status") {
+        if previous.as_ref() != Some(&status) {
             emit(&value)?;
-            previous = value.get("status").cloned();
+            previous = Some(status);
         }
         if let Some(code) = feedback.exit_code() {
             return Ok(code);
