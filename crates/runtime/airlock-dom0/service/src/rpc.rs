@@ -120,13 +120,11 @@ struct Receiver {
 }
 
 #[derive(Serialize)]
-struct RpcFailure<'a> {
+struct FailureMetadata {
     // Failure schema for the selected qrexec endpoint.
     schema: &'static str,
     // Outcome interpreted by the controller's failure reader.
     status: MachineFailureKind,
-    // Bounded operator-facing error description.
-    error: &'a str,
     // Diagnostic lock observation in its original helper format.
     #[serde(skip_serializing_if = "Option::is_none")]
     lock: Option<Value>,
@@ -189,12 +187,11 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
         Err(error) => {
             let remote = error.downcast_ref::<RemoteFailure>();
             let detail: String = format!("{error:#}").chars().take(4096).collect();
-            let mut response = RpcFailure {
+            let mut response = FailureMetadata {
                 schema,
                 status: remote
                     .and_then(|remote| remote.response.status)
                     .unwrap_or(MachineFailureKind::Failed),
-                error: &detail,
                 lock: remote.and_then(|remote| remote.response.lock.clone()),
                 guest: action.map(|operation| GuestFailure {
                     operation,
@@ -219,7 +216,10 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
                 response.lock.get_or_insert(Value::Null);
             }
             eprintln!("airlock-dom0-service RPC: {detail}");
-            let _ = emit(&response);
+            let _ = emit(&airlock_nix_core::runtime::process::RpcFailure {
+                error: &detail,
+                metadata: response,
+            });
             Err(ProtocolFailed.into())
         }
     }

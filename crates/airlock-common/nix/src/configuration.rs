@@ -870,7 +870,10 @@ impl MaterializedDomain {
             backend: MaterializedBackend,
         }
 
-        let settings = Settings::deserialize(declaration)?;
+        let settings = Settings::deserialize(declaration).map_err(|source| Error::Json {
+            path: "<materialized domain>".into(),
+            source,
+        })?;
         Ok(Self {
             domain,
             class: settings.class,

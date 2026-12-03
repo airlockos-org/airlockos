@@ -287,11 +287,24 @@ pub fn text(program: &str, args: &[&str]) -> Result<String> {
         .to_owned())
 }
 
-/// Recognize a remote failure by the presence of its error field, including explicit null.
-#[derive(serde::Deserialize)]
-pub struct RpcFailure {
-    /// Original error payload used to report the remote failure.
-    pub error: serde_json::Value,
+/// Shared error envelope emitted by dom0 and read by controller transports.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct RpcFailure<T = serde_json::Value, M = serde_json::Map<String, serde_json::Value>> {
+    /// Remote error detail. An explicitly null field still marks a failure.
+    pub error: T,
+    /// Fixed route metadata or the uninterpreted fields accompanying a failure.
+    #[serde(flatten)]
+    pub metadata: M,
+}
+
+impl RpcFailure {
+    /// Recognize the error envelope only on an object response.
+    pub fn from_reply(value: &serde_json::Value) -> Option<Self> {
+        if !value.is_object() {
+            return None;
+        }
+        <Self as serde::Deserialize>::deserialize(value).ok()
+    }
 }
 
 /// Send a JSON line through the existing dom0 qrexec policy and decode its reply.
@@ -320,10 +333,7 @@ pub fn rpc_decoded<T: serde::de::DeserializeOwned>(
         timeout,
     )?;
     let parsed = super::decode::<serde_json::Value>(&result.stdout);
-    let failure = parsed
-        .as_ref()
-        .ok()
-        .and_then(|reply| <RpcFailure as serde::Deserialize>::deserialize(reply).ok());
+    let failure = parsed.as_ref().ok().and_then(RpcFailure::from_reply);
     if !result.status.success() || parsed.is_err() || failure.is_some() {
         let diagnostic = parsed.as_ref().err().map(ToString::to_string);
         return Err(Error::Remote {

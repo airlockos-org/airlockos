@@ -520,7 +520,10 @@ impl JobSnapshot {
         status: ApprovedStatus,
         result: &impl Serialize,
     ) -> Result<()> {
-        let encoded = serde_json::to_value(result)?;
+        let encoded = serde_json::to_value(result).map_err(|source| Error::Serialization {
+            path: "<job outcome>".into(),
+            source,
+        })?;
         self.finish(status)?;
         self.details.insert("result".into(), encoded);
         Ok(())
