@@ -23,6 +23,10 @@ pub(super) use location::History;
 
 mod record;
 
+mod object;
+
+use object::{ObjectAdmission, ObjectIdentity, ObjectRecord};
+
 pub(super) use record::{Header as SegmentHeader, Record as SegmentRecord};
 
 /// Claimed physical identity of one immutable fragment inside a pool segment.
@@ -419,31 +423,44 @@ pub(super) fn check_extent(root: &Path, extent: &Extent, verify: bool) -> Result
 
 pub(super) use airlock_nix_core::artifact::create_tar_fragment as tar_fragment;
 
-pub(super) fn reusable(root: &Path, path: &str) -> Result<Option<Value>> {
+#[derive(Deserialize, Serialize)]
+enum FragmentSchema {
+    /// Placement and identity of an admitted package fragment.
+    #[serde(rename = "airlock.closure-store.object-tar-fragment.v1")]
+    V1,
+}
+
+#[derive(Deserialize, Serialize)]
+struct FragmentHeader {
+    /// Supported physical record format, excluding the shared tar terminator.
+    #[serde(deserialize_with = "record::wire_string")]
+    schema: FragmentSchema,
+    /// Logical identity that must agree with the object mirror.
+    #[serde(flatten)]
+    object: ObjectIdentity,
+}
+
+pub(super) fn reusable(root: &Path, path: &str) -> Result<Option<ObjectAdmission>> {
     let name = entry(path)?;
     let object = root.join("objects/metadata").join(format!("{name}.json"));
     let fragment = object_metadata(root, name)?;
     if !object.try_exists()? || !fragment.try_exists()? {
         return Ok(None);
     }
-    let mut value: Value = read(&object)?;
+    let value: ObjectRecord = read(&object)?;
     let fragment: Value = read(&fragment)?;
+    let header = FragmentHeader::deserialize(&fragment)?;
     ensure!(
-        value["schema"] == "airlock.closure-store.object.v2"
-            && value["path"] == path
-            && fragment["path"] == path
-            && value["entry"] == name
-            && fragment["entry"] == name
-            && value["tree_hash"].is_string()
-            && value["tree_hash"] == fragment["tree_hash"],
+        value.identity.path == path
+            && value.identity.entry == name
+            && value.identity == header.object,
         "object admission identity mismatch"
     );
     ensure!(
-        extent(root, &value["tar_fragment"], false)? == extent(root, &fragment, false)?,
+        extent(root, &value.tar_fragment, false)? == extent(root, &fragment, false)?,
         "object extent identity mismatch"
     );
-    value["admitted"] = json!(false);
-    Ok(Some(value))
+    Ok(Some(ObjectAdmission::new(value, false)))
 }
 
 /// One validated object inside a disposable incoming segment.
@@ -467,7 +484,7 @@ pub(super) fn publish_received(
     fragments: &[ReceivedFragment<'_>],
     transaction: &str,
     target: u64,
-) -> Result<std::collections::BTreeMap<String, Value>> {
+) -> Result<std::collections::BTreeSet<String>> {
     ensure!(!fragments.is_empty(), "empty received segment");
     let mut ordered: Vec<_> = fragments.iter().collect();
     ordered.sort_by_key(|fragment| fragment.offset);
@@ -514,7 +531,7 @@ pub(super) fn publish_received(
     seal(root, &id, transaction, "received-artifact")?;
     failpoint("artifact-after-segment-publish")?;
 
-    let mut result = std::collections::BTreeMap::new();
+    let mut result = std::collections::BTreeSet::new();
     for fragment in fragments {
         let extent = Extent {
             segment_id: id.clone(),
@@ -523,26 +540,23 @@ pub(super) fn publish_received(
             size: fragment.size,
             sha256: fragment.identity.sha256.clone(),
         };
-        let value = publish_fragment(
+        let identity = ObjectIdentity::new(fragment.logical, &fragment.identity.tree_hash)?;
+        let fragment_record = publish_fragment(
             root,
-            fragment.logical,
-            &fragment.identity.tree_hash,
+            &identity,
             &extent,
             transaction,
             &fragment.identity.index,
         )?;
-        let location = value;
-        let object = json!({"schema":"airlock.closure-store.object.v2", "path":fragment.logical,
-            "entry":entry(fragment.logical)?, "tree_hash":fragment.identity.tree_hash,
-            "tar_fragment":location, "tree_materialized":false, "admitted_at":now()});
+        let object = ObjectRecord::new(identity, fragment_record, None);
         write(
             &root
                 .join("objects/metadata")
-                .join(format!("{name}.json", name = entry(fragment.logical)?)),
+                .join(format!("{name}.json", name = object.identity.entry)),
             &object,
             0o644,
         )?;
-        result.insert(fragment.logical.to_owned(), object);
+        result.insert(fragment.logical.to_owned());
     }
     Ok(result)
 }
@@ -550,8 +564,7 @@ pub(super) fn publish_received(
 /// Bind a durable extent to locally derived file metadata before any generation can reference it.
 fn publish_fragment(
     root: &Path,
-    logical: &str,
-    tree_hash: &str,
+    identity: &ObjectIdentity,
     location: &Extent,
     transaction: &str,
     index: &[airlock_nix_core::artifact::fragment::IndexEntry],
@@ -560,37 +573,54 @@ fn publish_fragment(
     // records. Never let that incomplete state overwrite an established tree
     // identity with a different payload under the same Nix store name.
     for path in [
-        object_metadata(root, entry(logical)?)?,
+        object_metadata(root, &identity.entry)?,
         root.join("objects/metadata")
-            .join(format!("{name}.json", name = entry(logical)?)),
+            .join(format!("{name}.json", name = identity.entry)),
     ] {
         if path.try_exists()? {
-            let existing: Value = read(&path)?;
-            ensure!(
-                existing["tree_hash"] == tree_hash,
-                "existing object hash mismatch"
-            );
+            let existing: ObjectIdentity = read(&path)?;
+            ensure!(existing == *identity, "existing object identity mismatch");
         }
     }
     failpoint("object-after-append")?;
-    let location_json = location::Entry::new(location, transaction);
-    let mut value = serde_json::to_value(location)?;
-    let index_bytes = serde_json::to_vec(index)?;
-    for (key, field) in json!({
-        "schema":"airlock.closure-store.object-tar-fragment.v1", "path":logical,
-        "entry":entry(logical)?, "tree_hash":tree_hash, "format":"posix-tar-fragment-v1",
-        "admitted_at":now(), "transaction":transaction, "locations":[location_json],
-        "index_sha256":hex(&Sha256::digest(&index_bytes)),
-    })
-    .as_object()
-    .context("invalid fragment fields")?
-    {
-        value[key] = field.clone();
+
+    #[derive(Serialize)]
+    struct WrittenFragment<'a> {
+        /// Object identity common to the fragment and its mirror.
+        #[serde(flatten)]
+        header: FragmentHeader,
+        /// Current placement duplicated for legacy extent readers.
+        #[serde(flatten)]
+        location: &'a Extent,
+        /// Format of the admitted raw tar data.
+        format: &'static str,
+        /// Time the fragment was admitted.
+        admitted_at: String,
+        /// Transaction that wrote the physical bytes.
+        transaction: &'a str,
+        /// Initially selected physical placement.
+        locations: [location::Entry; 1],
+        /// Binds the cached file headers to the verified fragment.
+        index_sha256: airlock_nix_core::identity::FileHash,
     }
-    write(&file_index(root, entry(logical)?)?, &index, 0o444)?;
-    write(&object_metadata(root, entry(logical)?)?, &value, 0o644)?;
+
+    let index_bytes = serde_json::to_vec(index)?;
+    let value = WrittenFragment {
+        header: FragmentHeader {
+            schema: FragmentSchema::V1,
+            object: identity.clone(),
+        },
+        location,
+        format: "posix-tar-fragment-v1",
+        admitted_at: now(),
+        transaction,
+        locations: [location::Entry::new(location, transaction)],
+        index_sha256: hex(&Sha256::digest(&index_bytes)).parse()?,
+    };
+    write(&file_index(root, &identity.entry)?, &index, 0o444)?;
+    write(&object_metadata(root, &identity.entry)?, &value, 0o644)?;
     failpoint("object-after-metadata")?;
-    Ok(value)
+    Ok(serde_json::to_value(value)?)
 }
 
 /// Return locally cached file metadata, deriving it once for older admitted objects.
@@ -629,8 +659,9 @@ pub(super) fn admit_fragment(
     tree_hash: &str,
     transaction: &str,
     target: u64,
-) -> Result<Value> {
-    let name = entry(logical)?;
+) -> Result<ObjectAdmission> {
+    let identity = ObjectIdentity::new(logical, tree_hash)?;
+    let name = &identity.entry;
     let cached = super::image_cache::fragment(logical)?;
     if let Some(cached) = &cached {
         ensure!(
@@ -644,10 +675,11 @@ pub(super) fn admit_fragment(
     } else {
         None
     };
-    let (mut value, admitted) = if let Some(value) = existing {
+    let (value, admitted) = if let Some(value) = existing {
+        let header = FragmentHeader::deserialize(&value)?;
         ensure!(
-            value["tree_hash"] == tree_hash,
-            "existing object hash mismatch"
+            header.object == identity,
+            "existing object identity mismatch"
         );
         let extent = extent(root, &value, true)?;
         if let Some(cached) = &cached {
@@ -667,35 +699,26 @@ pub(super) fn admit_fragment(
         }
         let index =
             airlock_nix_core::artifact::fragment::index(File::open(fragment)?, 0, location.size)?;
-        let value = publish_fragment(root, logical, tree_hash, &location, transaction, &index)?;
+        let value = publish_fragment(root, &identity, &location, transaction, &index)?;
         (value, true)
     };
 
     let object_path = root.join("objects/metadata").join(format!("{name}.json"));
-    let old = if object_path.try_exists()? {
-        read::<Value>(&object_path)?
+    let old: Option<ObjectRecord> = if object_path.try_exists()? {
+        Some(read(&object_path)?)
     } else {
-        Value::Null
+        None
     };
     ensure!(
-        old.is_null() || old["tree_hash"] == tree_hash,
+        old.as_ref()
+            .is_none_or(|record| record.identity == identity),
         "object tree identity mismatch"
     );
 
-    let location = value.clone();
-    let object = json!({
-        "schema": "airlock.closure-store.object.v2",
-        "path": logical,
-        "entry": name,
-        "tree_hash": tree_hash,
-        "tar_fragment": location,
-        "tree_materialized": false,
-        "admitted_at": old.get("admitted_at").cloned().unwrap_or_else(|| json!(now())),
-    });
+    let admitted = admitted || old.is_none();
+    let object = ObjectRecord::new(identity, value, old.and_then(|record| record.admitted_at));
     write(&object_path, &object, 0o644)?;
-    value = object;
-    value["admitted"] = json!(admitted || old.is_null());
-    Ok(value)
+    Ok(ObjectAdmission::new(object, admitted))
 }
 
 pub(super) fn admit(
@@ -704,14 +727,14 @@ pub(super) fn admit(
     physical: &Path,
     transaction: &str,
     target: u64,
-) -> Result<Value> {
+) -> Result<ObjectAdmission> {
     if let Some(cached) = super::image_cache::fragment(logical)? {
         // These descriptors are explicit Nix build inputs, not a sender-supplied runtime cache.
         // Verify bytes while appending; unchanged packages need no source rehash or tar rebuild.
         if let Some(value) = reusable(root, logical)? {
-            let extent = extent(root, &value["tar_fragment"], true)?;
+            let extent = extent(root, &value.object.tar_fragment, true)?;
             ensure!(
-                value["tree_hash"] == cached.identity.tree_hash
+                value.tree_hash().as_str() == cached.identity.tree_hash
                     && extent.sha256 == cached.identity.sha256
                     && extent.size == cached.identity.size,
                 "cached object identity mismatch"
@@ -736,10 +759,10 @@ pub(super) fn admit(
         // Image preparation visits the same immutable packages for several views.
         // Recheck the source tree and backing bytes, without serializing another tar.
         ensure!(
-            value["tree_hash"] == digest,
+            value.tree_hash().as_str() == digest,
             "existing object hash mismatch"
         );
-        extent(root, &value["tar_fragment"], true)?;
+        extent(root, &value.object.tar_fragment, true)?;
         return Ok(value);
     }
 
@@ -939,15 +962,15 @@ mod tests {
                 .join(format!("{name}.json", name = entry(&logical)?));
             let inode = fs::metadata(&object)?.ino();
             let second = admit(&root, &logical, &physical, "second", SEGMENT_TARGET)?;
-            assert_eq!(second["admitted"], false);
+            assert!(!second.admitted);
             assert_eq!(fs::metadata(&object)?.ino(), inode);
-            assert_eq!(first["tar_fragment"], second["tar_fragment"]);
+            assert_eq!(first.object.tar_fragment, second.object.tar_fragment);
 
             fs::write(source.join("payload"), b"changed package")?;
             assert!(admit(&root, &logical, &physical, "changed", SEGMENT_TARGET).is_err());
             fs::write(source.join("payload"), b"immutable package")?;
 
-            let extent = extent(&root, &second["tar_fragment"], false)?;
+            let extent = extent(&root, &second.object.tar_fragment, false)?;
             let mut backing = OpenOptions::new().write(true).open(extent.segment_blob)?;
             backing.seek(SeekFrom::Start(extent.segment_offset))?;
             backing.write_all(&[0xff])?;

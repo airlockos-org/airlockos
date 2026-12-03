@@ -261,7 +261,7 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
                         args.segment_target,
                     )?,
                 };
-                if value["admitted"] == true {
+                if value.admitted {
                     admitted.push(value);
                 } else {
                     reused.push(value);

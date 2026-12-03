@@ -431,11 +431,6 @@ fn check_offer(
     Ok(())
 }
 
-/// Decode the tree identity returned by the retained-object storage adapter.
-fn saved_tree(record: &Value) -> Result<TreeHash> {
-    Ok(text(record, "tree_hash")?.try_into()?)
-}
-
 fn reuse(
     root: &Path,
     probe: &OfferedSource<'_>,
@@ -589,9 +584,7 @@ fn admit(
         let paths = objects.keys().map(String::as_str);
         let matching_objects = objects.iter().all(|(path, object)| {
             segments::reusable(root, path).is_ok_and(|saved| {
-                saved.is_some_and(|saved| {
-                    saved_tree(&saved).is_ok_and(|hash| object.tree_hash.as_ref() == Some(&hash))
-                })
+                saved.is_some_and(|saved| object.tree_hash.as_ref() == Some(saved.tree_hash()))
             })
         });
         let matching_registration = header.build_registration.as_deref().is_none_or(|incoming| {
@@ -640,7 +633,7 @@ fn admit(
         let target = pool_cli::target(None)?;
         // All objects and the final manifest have passed validation. Move each
         // staged segment into the pool once; no package bytes are copied or rehashed.
-        let mut received = BTreeMap::new();
+        let mut received = BTreeSet::new();
         let mut groups: BTreeMap<&Path, Vec<segments::ReceivedFragment<'_>>> = BTreeMap::new();
         for (path, object) in &objects {
             if reused.contains_key(path) || segments::reusable(root, path)?.is_some() {
@@ -670,13 +663,13 @@ fn admit(
         let mut admitted = 0;
         let mut reused_count = 0;
         for (path, object) in &objects {
-            if received.contains_key(path) {
+            if received.contains(path) {
                 admitted += 1;
             } else {
                 let existing = segments::reusable(root, path)?
                     .context("validated object was not published")?;
                 ensure!(
-                    object.tree_hash.as_ref() == Some(&saved_tree(&existing)?),
+                    object.tree_hash.as_ref() == Some(existing.tree_hash()),
                     "existing object hash mismatch"
                 );
                 reused_count += 1;
@@ -942,7 +935,7 @@ pub(super) fn receive(
                 "inventory contains transfer evidence"
             );
             if let Some(existing) = segments::reusable(pool, &path)? {
-                let hash = saved_tree(&existing)?;
+                let hash = existing.tree_hash().clone();
                 ensure!(
                     object
                         .tree_hash

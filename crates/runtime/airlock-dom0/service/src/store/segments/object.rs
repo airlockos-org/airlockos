@@ -1,0 +1,95 @@
+//! Shared identity of the retained object record and its physical tar fragment.
+
+use super::{entry, now, record::wire_string};
+use airlock_nix_core::identity::TreeHash;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// Logical identity common to both durable records produced by object admission.
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+pub(super) struct ObjectIdentity {
+    /// Nix path requested by the receiver or image builder.
+    pub path: String,
+    /// Exact basename used by the fragment and its metadata file.
+    pub entry: String,
+    /// Digest of the admitted file tree.
+    pub tree_hash: TreeHash,
+}
+
+impl ObjectIdentity {
+    pub(super) fn new(logical: &str, hash: &str) -> Result<Self> {
+        Ok(Self {
+            path: logical.into(),
+            entry: entry(logical)?.into(),
+            tree_hash: hash.parse()?,
+        })
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) enum ObjectSchema {
+    /// Canonical logical object and its placement mirror.
+    #[serde(rename = "airlock.closure-store.object.v2")]
+    V2,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct ObjectRecord {
+    /// Supported version of the durable logical mirror.
+    #[serde(deserialize_with = "wire_string")]
+    schema: ObjectSchema,
+    /// Identity checked against the independent fragment metadata before reuse.
+    #[serde(flatten)]
+    pub identity: ObjectIdentity,
+    /// Placement mirror read by the shared extent and history decoder.
+    pub tar_fragment: Value,
+    /// Whether an older writer materialized a standalone tree outside the segment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tree_materialized: Option<bool>,
+    /// First publication time preserved across repeat admissions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admitted_at: Option<String>,
+    /// Informational extensions retained on reuse.
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+impl ObjectRecord {
+    pub(super) fn new(
+        identity: ObjectIdentity,
+        tar_fragment: Value,
+        admitted_at: Option<String>,
+    ) -> Self {
+        Self {
+            schema: ObjectSchema::V2,
+            identity,
+            tar_fragment,
+            tree_materialized: Some(false),
+            admitted_at: Some(admitted_at.unwrap_or_else(now)),
+            extra: Map::new(),
+        }
+    }
+}
+
+/// Object result returned to a generation builder after publishing or verifying its records.
+#[derive(Clone, Serialize)]
+pub(in crate::store) struct ObjectAdmission {
+    /// Durable identity and placement presented in the generation diagnostics.
+    #[serde(flatten)]
+    pub(super) object: ObjectRecord,
+    /// Whether the operation added an object rather than reusing its durable record.
+    pub admitted: bool,
+}
+
+impl ObjectAdmission {
+    pub(super) fn new(mut object: ObjectRecord, admitted: bool) -> Self {
+        object.extra.remove("admitted");
+        Self { object, admitted }
+    }
+
+    /// Digest independently verified during admission or reuse.
+    pub(in crate::store) fn tree_hash(&self) -> &TreeHash {
+        &self.object.identity.tree_hash
+    }
+}

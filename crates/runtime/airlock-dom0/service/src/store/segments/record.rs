@@ -55,7 +55,9 @@ pub(in crate::store) struct Header {
     pub sealed: bool,
 }
 
-fn wire_string<'de, D: Deserializer<'de>, T: DeserializeOwned>(decoder: D) -> Result<T, D::Error> {
+pub(super) fn wire_string<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    decoder: D,
+) -> Result<T, D::Error> {
     let name = String::deserialize(decoder)?;
     T::deserialize(StrDeserializer::new(&name))
 }
