@@ -98,6 +98,14 @@ hex_identity!(
 );
 
 hex_identity!(
+    /// SHA-256 tree identity of the admitted bytes in a store object.
+    TreeHash,
+    64,
+    "store object tree hash",
+    "64 lowercase hexadecimal characters (SHA-256)"
+);
+
+hex_identity!(
     /// Full SHA-1 Git commit identity; use it instead of a movable branch name.
     GitRevision,
     40,

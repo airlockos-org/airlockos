@@ -10,7 +10,8 @@ use super::{
     root, segments, views,
 };
 use airlock_nix_core::artifact::{
-    self, ERROR_SCHEMA, FULL_SCHEMA, INCREMENTAL_SCHEMA, MAX_MESSAGE, PROBE_SCHEMA, REQUEST_SCHEMA,
+    self, FULL_SCHEMA, INCREMENTAL_SCHEMA, MAX_MESSAGE,
+    protocol::{Failure, Header, MissingObjects, OfferedSource, Probe, ProbeMiss, Schema},
     read_message, write_message,
 };
 use airlock_nix_core::runtime::progress;
@@ -378,7 +379,7 @@ struct CandidateOffer {
     root_artifact: Option<root::Descriptor>,
 }
 
-fn candidate(inventory: &Value, identity: Option<&ExpectedAdmission>, probe: bool) -> Result<()> {
+fn candidate(inventory: &Value, identity: Option<&ExpectedAdmission>) -> Result<()> {
     if let Some(expected) = identity {
         let offer: CandidateOffer = serde_json::from_value(inventory.clone())?;
         expected.root_artifact.validate()?;
@@ -390,7 +391,7 @@ fn candidate(inventory: &Value, identity: Option<&ExpectedAdmission>, probe: boo
                 && offer.kernel_name == expected.kernel_name
                 && offer.source_revision == expected.source_revision
                 && offer.lock_hash == expected.lock_hash
-                && (probe || offer.root_artifact.as_ref() == Some(&expected.root_artifact)),
+                && offer.root_artifact.as_ref() == Some(&expected.root_artifact),
             "artifact differs from prepared candidate"
         );
     }
@@ -435,10 +436,36 @@ fn build_candidate(
     Ok(())
 }
 
-fn reuse(root: &Path, probe: &Value, domain: &str, approved_by: &str) -> Result<Option<Value>> {
-    ensure!(probe["domain"] == domain, "artifact target mismatch");
-    artifact::validate_store_path(&text(probe, "system")?)?;
-    artifact::validate_provenance(&text(probe, "source_revision")?, &text(probe, "lock_hash")?)?;
+/// Match the typed probe to protected candidate coordinates before consulting retained generations.
+fn check_probe(
+    probe: &OfferedSource<'_>,
+    expected: Option<&ExpectedAdmission>,
+    domain: &str,
+) -> Result<()> {
+    ensure!(probe.domain.as_str() == domain, "artifact target mismatch");
+    artifact::validate_provenance(&probe.source_revision, probe.lock_hash.as_str())?;
+    if let Some(expected) = expected {
+        expected.root_artifact.validate()?;
+        ensure!(
+            probe.domain == expected.domain
+                && probe.system == expected.system
+                && probe.closure_source == expected.closure_source.as_str()
+                && probe.root_source == expected.root_source.as_str()
+                && probe.kernel_name == expected.kernel_name
+                && probe.source_revision == expected.source_revision.as_str()
+                && probe.lock_hash == expected.lock_hash,
+            "artifact probe differs from prepared candidate"
+        );
+    }
+    Ok(())
+}
+
+fn reuse(
+    root: &Path,
+    probe: &OfferedSource<'_>,
+    domain: &str,
+    approved_by: &str,
+) -> Result<Option<Value>> {
     let namespace = super::runtime_namespace(domain);
     let mut paths = records::manifests(root)?;
     paths.sort_by_key(|p| {
@@ -452,14 +479,14 @@ fn reuse(root: &Path, probe: &Value, domain: &str, approved_by: &str) -> Result<
         let manifest: Value = read(&path)?;
         if !records::committed(root, &manifest)?
             || manifest["domain"] != namespace
-            || manifest["system"] != probe["system"]
-            || manifest["store"]["source"] != probe["closure_source"]
-            || manifest["root"]["source"] != probe["root_source"]
-            || manifest["kernel"]["name"] != probe["kernel_name"]
-            || manifest["provenance"]["source_revision"] != probe["source_revision"]
-            || manifest["provenance"]["lock_hash"] != probe["lock_hash"]
+            || manifest["system"] != probe.system.as_str()
+            || manifest["store"]["source"] != probe.closure_source.as_ref()
+            || manifest["root"]["source"] != probe.root_source.as_ref()
+            || manifest["kernel"]["name"] != probe.kernel_name.as_ref()
+            || manifest["provenance"]["source_revision"] != probe.source_revision.as_ref()
+            || manifest["provenance"]["lock_hash"] != probe.lock_hash.as_str()
             || manifest["approval"]
-                != json!({"approved_by":approved_by,"source":probe["closure_source"],"transport":"qrexec"})
+                != json!({"approved_by":approved_by,"source":probe.closure_source,"transport":"qrexec"})
             || manifest["verification"]["status"] != "passed"
             || manifest["retention"]["retain"] != true
         {
@@ -486,8 +513,8 @@ fn reuse(root: &Path, probe: &Value, domain: &str, approved_by: &str) -> Result<
             "retained": true,
             "manifest": path,
             "system": manifest["system"],
-            "root_source": probe["root_source"],
-            "kernel_name": probe["kernel_name"],
+            "root_source": probe.root_source,
+            "kernel_name": probe.kernel_name,
             "closure_hash": manifest["store"]["closure_hash"],
             "objects_total": paths.len(),
             "objects_reused": paths.len(),
@@ -542,7 +569,8 @@ fn admit(
     } else {
         None
     };
-    if let Some(mut receipt) = reuse(root, manifest, domain, approved_by)? {
+    let source = OfferedSource::deserialize(manifest)?;
+    if let Some(mut receipt) = reuse(root, &source, domain, approved_by)? {
         let old: Value = read(Path::new(&text(&receipt, "manifest")?))?;
         let paths: Vec<_> = objects.keys().cloned().collect();
         let matching_objects = objects.iter().all(|(path, object)| {
@@ -801,7 +829,7 @@ pub(super) fn receive(
     component(domain)?;
     ensure_pool(pool)?;
     let _lock = PoolLock::acquire(&pool.join("admission.lock"))?;
-    let mut inventory = if incremental {
+    let mut inventory: Option<Value> = if incremental {
         Some(read_message(input)?)
     } else {
         None
@@ -823,11 +851,13 @@ pub(super) fn receive(
     }
     if inventory
         .as_ref()
-        .is_some_and(|value| value["schema"] == PROBE_SCHEMA)
+        .map(Header::deserialize)
+        .transpose()?
+        .is_some_and(|header| header.schema == Schema::Probe)
     {
-        let probe = inventory.as_ref().context("missing probe")?;
-        candidate(probe, identity, true)?;
-        if let Some(receipt) = reuse(pool, probe, domain, approved_by)? {
+        let probe = Probe::deserialize(inventory.take().context("missing probe")?)?;
+        check_probe(&probe.source, identity, domain)?;
+        if let Some(receipt) = reuse(pool, &probe.source, domain, approved_by)? {
             if let Some(identity) = identity {
                 ensure!(
                     serde_json::from_value::<Option<root::Descriptor>>(
@@ -840,7 +870,13 @@ pub(super) fn receive(
             }
             return Ok(receipt);
         }
-        write_message(output, &json!({"schema":PROBE_SCHEMA,"reuse":false}))?;
+        write_message(
+            output,
+            &ProbeMiss {
+                schema: Schema::Probe,
+                reuse: false,
+            },
+        )?;
         inventory = Some(read_message(input)?);
     }
     let mut reused = BTreeMap::new();
@@ -851,7 +887,7 @@ pub(super) fn receive(
             inventory["schema"] == INCREMENTAL_SCHEMA,
             "unsupported incremental inventory"
         );
-        candidate(inventory, identity, false)?;
+        candidate(inventory, identity)?;
         let objects = objects(inventory, domain, true)?;
         for (path, object) in &objects {
             if let Some(existing) = segments::reusable(pool, path)? {
@@ -887,15 +923,23 @@ pub(super) fn receive(
             );
             requested.insert("root.sparse".into());
         }
+        let missing = objects
+            .keys()
+            .filter(|path| !reused.contains_key(*path))
+            .map(|path| Ok(path.parse()?))
+            .collect::<Result<_>>()?;
+        let reused_tree_hashes = reused
+            .iter()
+            .map(|(path, value)| Ok((path.parse()?, text(value, "tree_hash")?.parse()?)))
+            .collect::<Result<_>>()?;
         write_message(
             output,
-            &json!({
-                "schema": REQUEST_SCHEMA,
-                "missing": objects.keys().filter(|path|!reused.contains_key(*path)).collect::<Vec<_>>(),
-                "missing_root": descriptor.is_some()&&!root_reused,
-                "reused_tree_hashes": reused.iter().map(|(path,value)|(path.clone(),value["tree_hash"].clone())).collect::<BTreeMap<_,
-                _>>(),
-            }),
+            &MissingObjects {
+                schema: Schema::Request,
+                missing,
+                missing_root: descriptor.is_some() && !root_reused,
+                reused_tree_hashes,
+            },
         )?;
         allowed = Some(requested);
     }
@@ -979,5 +1023,11 @@ pub(super) fn report_error(output: &mut dyn Write, error: &anyhow::Error) {
     } else {
         &message[..end]
     };
-    let _ = write_message(output, &json!({"schema":ERROR_SCHEMA,"error":error}));
+    let _ = write_message(
+        output,
+        &Failure {
+            schema: Schema::Error,
+            error: error.into(),
+        },
+    );
 }

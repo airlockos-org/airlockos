@@ -12,6 +12,8 @@ pub mod cache;
 /// Transport generated candidate source across the existing validation boundary.
 pub mod prepared;
 
+pub mod protocol;
+
 mod util;
 
 pub use root::{RootDescriptor, decode as decode_root, encode as encode_root};
@@ -21,6 +23,8 @@ pub use airlock_store_packer::{create_tar_fragment, tree_hash, validate_store_pa
 use crate::runtime::{process::OwnedChild, progress};
 use crate::{admission::AdmissionReceipt, identity::SourceIdentity};
 use anyhow::{Context, Result, ensure};
+use protocol::{Failure, Header, MissingObjects, OfferedSource, Probe, ProbeMiss, Schema};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -96,7 +100,7 @@ pub fn validate_provenance(revision: &str, lock: &str) -> Result<()> {
 }
 
 /// Read one bounded newline-delimited protocol message without consuming following payload bytes.
-pub fn read_message(input: &mut dyn BufRead) -> Result<Value> {
+pub fn read_message<T: DeserializeOwned>(input: &mut dyn BufRead) -> Result<T> {
     let mut data = Vec::new();
     let size = input
         .take(MAX_MESSAGE as u64 + 1)
@@ -105,7 +109,10 @@ pub fn read_message(input: &mut dyn BufRead) -> Result<Value> {
         size <= MAX_MESSAGE && data.last() == Some(&b'\n'),
         "missing, truncated or oversized pool message"
     );
-    Ok(serde_json::from_slice(&data)?)
+    Ok(crate::state::parse_json(
+        &data,
+        Path::new("pool protocol message"),
+    )?)
 }
 
 /// Flush one bounded protocol message so a waiting peer can advance its state machine.
@@ -131,12 +138,13 @@ fn append<W: Write>(archive: &mut tar::Builder<W>, name: &str, path: &Path) -> R
 }
 
 fn receiver_message(input: &mut dyn BufRead) -> Result<Value> {
-    let value = read_message(input)?;
-    if value["schema"] == ERROR_SCHEMA {
-        let error = value["error"]
-            .as_str()
-            .filter(|e| !e.is_empty() && e.len() <= 4096)
-            .context("invalid pool receiver error")?;
+    let value: Value = read_message(input)?;
+    if Header::deserialize(&value)?.schema == Schema::Error {
+        let error = Failure::deserialize(value)?.error;
+        ensure!(
+            !error.is_empty() && error.len() <= 4096,
+            "invalid pool receiver error"
+        );
         anyhow::bail!("pool receiver rejected admission: {error}");
     }
     Ok(value)
@@ -310,55 +318,38 @@ impl Source {
         &self,
         output: &mut dyn Write,
         mut inventory: Value,
-        request: Option<&Value>,
+        request: Option<MissingObjects>,
     ) -> Result<Value> {
-        let paths: BTreeSet<String> = inventory["objects"]
+        let paths: BTreeSet<crate::store_path::StorePath> = inventory["objects"]
             .as_array()
             .context("missing objects")?
             .iter()
-            .map(|o| {
-                o["path"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .context("missing object path")
-            })
+            .map(|o| Ok(o["path"].as_str().context("missing object path")?.parse()?))
             .collect::<Result<_>>()?;
         let root_descriptor: Option<RootDescriptor> =
             serde_json::from_value(inventory["root_artifact"].clone())?;
         let (missing, missing_root, reused) = if let Some(request) = request {
             ensure!(
-                request["schema"] == REQUEST_SCHEMA,
+                request.schema == Schema::Request,
                 "invalid missing-object request schema"
             );
-            let raw: Vec<String> = serde_json::from_value(request["missing"].clone())?;
-            let missing: BTreeSet<_> = raw.iter().cloned().collect();
+            let requested_count = request.missing.len();
+            let missing: BTreeSet<_> = request.missing.into_iter().collect();
             ensure!(
-                missing.len() == raw.len() && missing.is_subset(&paths),
+                missing.len() == requested_count && missing.is_subset(&paths),
                 "invalid missing-object request"
             );
-            let missing_root = request["missing_root"]
-                .as_bool()
-                .context("missing root request flag")?;
+            let missing_root = request.missing_root;
             ensure!(
                 !missing_root || root_descriptor.is_some(),
                 "unexpected root request"
             );
-            let reused: BTreeMap<String, String> =
-                serde_json::from_value(request["reused_tree_hashes"].clone())?;
+            let reused = request.reused_tree_hashes;
             ensure!(
                 reused.keys().cloned().collect::<BTreeSet<_>>()
                     == paths.difference(&missing).cloned().collect(),
                 "invalid reused-object identities"
             );
-            for digest in reused.values() {
-                ensure!(
-                    digest.len() == 64
-                        && digest
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-                    "invalid reused object hash"
-                );
-            }
             (missing, missing_root, reused)
         } else {
             (paths, root_descriptor.is_some(), BTreeMap::new())
@@ -389,10 +380,10 @@ impl Source {
             .as_array_mut()
             .context("missing objects")?
         {
-            let path = object["path"]
+            let path: crate::store_path::StorePath = object["path"]
                 .as_str()
                 .context("missing object path")?
-                .to_owned();
+                .parse()?;
             if !missing.contains(&path) {
                 // Registration must describe the canonical bytes, even when an
                 // input-addressed derivation produced different output on retry.
@@ -400,16 +391,18 @@ impl Source {
                 if verify_reused {
                     ensure!(
                         progress::phase("checking_reused_build_object", || tree_hash(
-                            &self.physical(&path)?
-                        ))? == reused[&path],
+                            &self.physical(path.as_str())?
+                        ))? == reused[&path].as_str(),
                         "pool object differs from the frozen build: {path}"
                     );
                 }
                 object["tree_hash"] = json!(reused[&path]);
                 continue;
             }
-            let physical = self.physical(&path)?;
-            let fragment = temporary.path().join(format!("{}.tar", entry(&path)?));
+            let physical = self.physical(path.as_str())?;
+            let fragment = temporary
+                .path()
+                .join(format!("{name}.tar", name = entry(path.as_str())?));
             progress::phase("packing_object", || {
                 create_tar_fragment(&physical, &fragment)
             })?;
@@ -438,7 +431,7 @@ impl Source {
                 File::open(&fragment)?,
                 progress::CountingWriter::new(archive.get_mut(), &mut sending, length),
                 length,
-                entry(&path)?,
+                entry(path.as_str())?,
             )?;
             sending.complete();
             object["tree_hash"] = json!(identity.tree_hash);
@@ -500,19 +493,21 @@ impl Source {
         ) {
             write_message(
                 output,
-                &json!({
-                    "schema": PROBE_SCHEMA,
-                    "domain": self.domain,
-                    "system": self.system,
-                    "closure_source": self.closure_source,
-                    "root_source": self.root_source,
-                    "kernel_name": self.kernel_name,
-                    "source_revision": self.source_revision,
-                    "lock_hash": self.lock_hash,
-                }),
+                &Probe {
+                    schema: Schema::Probe,
+                    source: OfferedSource {
+                        domain: self.domain.parse()?,
+                        system: self.system.parse()?,
+                        closure_source: self.closure_source.as_str().into(),
+                        root_source: self.root_source.as_str().into(),
+                        kernel_name: self.kernel_name.as_str().into(),
+                        source_revision: self.source_revision.as_str().into(),
+                        lock_hash: self.lock_hash.parse()?,
+                    },
+                },
             )?;
             let probe = receiver_message(input)?;
-            if probe["schema"] != PROBE_SCHEMA {
+            if Header::deserialize(&probe)?.schema != Schema::Probe {
                 let receipt: T = self.validate_receipt(probe)?;
                 ensure!(
                     receipt.borrow().generation_reused == Some(true),
@@ -520,7 +515,8 @@ impl Source {
                 );
                 return Ok(receipt);
             }
-            ensure!(probe["reuse"] == false, "invalid generation reuse response");
+            let miss = ProbeMiss::deserialize(probe)?;
+            ensure!(!miss.reuse, "invalid generation reuse response");
         }
         let (registration, build_paths) = match transfer {
             Transfer::Guest { .. } => (None, None),
@@ -535,8 +531,10 @@ impl Source {
             inventory["build_registration"] = json!(registration);
         }
         write_message(output, &inventory)?;
-        let request = progress::phase("negotiating_objects", || receiver_message(input))?;
-        let manifest = self.payload(output, inventory, Some(&request))?;
+        let request = progress::phase("negotiating_objects", || -> Result<MissingObjects> {
+            Ok(MissingObjects::deserialize(receiver_message(input)?)?)
+        })?;
+        let manifest = self.payload(output, inventory, Some(request))?;
         output.flush()?;
         let receipt: T = progress::phase("awaiting_dom0_admission", || {
             self.validate_receipt(receiver_message(input)?)

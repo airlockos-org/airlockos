@@ -464,9 +464,8 @@ impl Preparation {
                 .take()
                 .ok_or_else(|| Error::Message("preparation stdout unavailable".into()))?,
         );
-        let reply = airlock_nix_core::artifact::read_message(&mut output)
+        let ready: PreparationReply = airlock_nix_core::artifact::read_message(&mut output)
             .map_err(|error| Error::Message(error.to_string()))?;
-        let ready: PreparationReply = serde_json::from_value(reply)?;
         require(
             matches!(ready, PreparationReply::Preparing { request_id } if request_id == grant.id),
             "preparation lifetime was not authenticated",
