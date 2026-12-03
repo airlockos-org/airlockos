@@ -2,9 +2,10 @@
 //! Index identities describe the concatenated fragments, so changing physical segments cannot invalidate them.
 
 use super::util::*;
+use crate::identity::FileHash;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -67,11 +68,33 @@ fn canonical_json(value: &Value) -> Result<String> {
     })
 }
 
-/// Hash only logical tar layout, excluding physical pool paths, segment IDs and VM identities.
-/// The input uses the pool blob-map's `logical_size` and `extents` fields.
-pub fn layout_hash(map: &Value) -> Result<String> {
-    let layout = json!({"logical_size":map["logical_size"],"extents":map["extents"].as_array().context("missing layout extents")?.iter().map(|item| json!({"object":item["object"],"object_sha256":item["object_sha256"],"logical_offset":item["logical_offset"],"length":item["length"]})).collect::<Vec<_>>()});
-    Ok(hex(&Sha256::digest(canonical_json(&layout)?)))
+/// Mount-independent fields committed by a view's cache identity.
+#[derive(Deserialize, Serialize)]
+pub struct LogicalLayout {
+    /// Size of the complete logical tar stream.
+    pub logical_size: u64,
+    /// Ordered byte ranges with their object identities and digests.
+    pub extents: Vec<LogicalExtent>,
+}
+
+/// Identity and virtual range of a tar fragment, independent of its backing segment.
+#[derive(Deserialize, Serialize)]
+pub struct LogicalExtent {
+    /// Store object name or the shared tar terminator.
+    pub object: String,
+    /// Checksum of the fragment that occupies this range.
+    pub object_sha256: FileHash,
+    /// Starting byte address in the concatenated logical stream.
+    pub logical_offset: u64,
+    /// Length of the tar fragment, including its headers and padding.
+    pub length: u64,
+}
+
+/// Hash logical tar layout using the original sorted JSON encoding.
+pub fn layout_hash(layout: &LogicalLayout) -> Result<String> {
+    Ok(hex(&Sha256::digest(canonical_json(
+        &serde_json::to_value(layout)?,
+    )?)))
 }
 
 /// Read the identity of a separately cached index; consumers must also check its file checksum.
@@ -123,7 +146,12 @@ pub fn build_index(manifest: &Path, output: &Path, mkfs: &OsStr) -> Result<Index
             count == value.size && hex(&actual.finalize()) == value.sha256,
             "cached fragment checksum mismatch"
         );
-        extents.push(json!({"object":entry(&logical)?,"object_sha256":value.sha256,"logical_offset":offset,"length":value.size}));
+        extents.push(LogicalExtent {
+            object: entry(&logical)?.into(),
+            object_sha256: value.sha256.parse()?,
+            logical_offset: offset,
+            length: value.size,
+        });
         offset = offset
             .checked_add(value.size)
             .context("cached layout overflow")?;
@@ -131,10 +159,16 @@ pub fn build_index(manifest: &Path, output: &Path, mkfs: &OsStr) -> Result<Index
 
     source.write_all(&[0; 1024])?;
     source.flush()?;
-    extents.push(json!({"object":".tar-eof","object_sha256":hex(&Sha256::digest([0; 1024])),"logical_offset":offset,"length":1024}));
-    let key = layout_hash(
-        &json!({"logical_size":offset.checked_add(1024).context("cached layout overflow")?,"extents":extents}),
-    )?;
+    extents.push(LogicalExtent {
+        object: ".tar-eof".into(),
+        object_sha256: hex(&Sha256::digest([0; 1024])).parse()?,
+        logical_offset: offset,
+        length: 1024,
+    });
+    let key = layout_hash(&LogicalLayout {
+        logical_size: offset.checked_add(1024).context("cached layout overflow")?,
+        extents,
+    })?;
     let uuid = format!(
         "{a}-{b}-{c}-{d}-{e}",
         a = &key[..8],

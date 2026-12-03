@@ -3,7 +3,10 @@
 
 use super::{fs::*, records, runtime, segments};
 use airlock_deployment_core::retention::runtime::{Context as ReleaseContext, Phase, Presence};
-use airlock_nix_core::{artifact::cache::layout_hash, identity::FileHash};
+use airlock_nix_core::{
+    artifact::cache::{self, LogicalLayout},
+    identity::FileHash,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,6 +43,11 @@ pub(super) fn extents(map: &Value) -> Result<Vec<MapExtent>> {
         "unsupported single-blob map"
     );
     Ok(serde_json::from_value(map["extents"].clone())?)
+}
+
+/// Project the retained map to the same logical layout used by the build cache.
+fn layout_hash(map: &Value) -> Result<String> {
+    cache::layout_hash(&LogicalLayout::deserialize(map)?)
 }
 
 pub(super) fn references(
@@ -231,14 +239,14 @@ fn placement_hash(map: &Value) -> Result<FileHash> {
     let rows: Vec<_> = extents(map)?
         .into_iter()
         .map(|item| {
-            json!([
+            (
                 item.object,
                 item.object_sha256,
                 item.logical_offset,
                 item.length,
                 item.segment_id,
-                item.segment_offset
-            ])
+                item.segment_offset,
+            )
         })
         .collect();
     Ok(hex(&Sha256::digest(serde_json::to_vec(&rows)?)).parse()?)
