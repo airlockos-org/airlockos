@@ -18,7 +18,6 @@ use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
@@ -26,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use assignment::{CheckReport, Selection, check as check_assignment};
+pub use assignment::{CheckReport, GuiTopology, Selection, check as check_assignment};
 
 /// Stage at which the physical GPU assignment is checked.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
@@ -161,7 +160,7 @@ enum Hook {
         // Declarative hardware identity; it does not authorize changing ownership.
         selection: assignment::Selection,
         // Topology containing the sole required sys-gui GPU assignment.
-        topology: Value,
+        topology: Option<GuiTopology>,
         // Read-only Qubes inventory from the adapter.
         inventory: Inventory,
         // Required persistence differs before and after initial setup.
@@ -169,19 +168,33 @@ enum Hook {
     },
 }
 
-pub(crate) fn qubes_request(request: Value) -> Result<Value> {
-    execute_hook(Hook::deserialize(request)?)
+/// Results of typed Qubes GPU lifecycle requests.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum HookReply {
+    /// Current optional firmware configuration.
+    Settings(Option<FirmwareSettings>),
+    /// Selected hardware has been checked.
+    Selected(assignment::Selected),
+    /// Firmware files prepared for one start.
+    Prepared(PreparedFirmware),
+    /// Native XML with its firmware reference.
+    Rendered(String),
+    /// Result of checking physical assignment.
+    Checked(CheckReport),
+    /// A request that succeeds without returning a payload.
+    Done,
 }
 
-fn execute_hook(request: Hook) -> Result<Value> {
+fn execute_hook(request: Hook) -> Result<HookReply> {
     match request {
-        Hook::Settings { name } => Ok(serde_json::to_value(firmware_settings(&name)?)?),
+        Hook::Settings { name } => Ok(HookReply::Settings(firmware_settings(&name)?)),
         Hook::Hotplug { name, running } => {
             check_hotplug(&name, running)?;
-            Ok(Value::Null)
+            Ok(HookReply::Done)
         }
-        Hook::Validate { vm, slot } => Ok(serde_json::to_value(assignment::selected(&vm, slot)?)?),
-        Hook::Prepare { vm, slot } => Ok(serde_json::to_value(prepare_firmware(&vm, slot)?)?),
+        Hook::Validate { vm, slot } => Ok(HookReply::Selected(assignment::selected(&vm, slot)?)),
+        Hook::Prepare { vm, slot } => Ok(HookReply::Prepared(prepare_firmware(&vm, slot)?)),
         Hook::Render {
             vm,
             slot,
@@ -189,9 +202,7 @@ fn execute_hook(request: Hook) -> Result<Value> {
             xml,
         } => {
             let report = report.context("AMD VFCT is not prepared; start the VM through Qubes")?;
-            Ok(serde_json::to_value(render_firmware(
-                &vm, slot, &report, &xml,
-            )?)?)
+            Ok(HookReply::Rendered(render_firmware(&vm, slot, &report, &xml)?))
         }
         Hook::Verify {
             vm,
@@ -200,16 +211,16 @@ fn execute_hook(request: Hook) -> Result<Value> {
             native,
         } => {
             verify_firmware(&vm, slot, &report, &native)?;
-            Ok(Value::Null)
+            Ok(HookReply::Done)
         }
         Hook::Check {
             selection,
             topology,
             inventory,
             phase,
-        } => Ok(serde_json::to_value(check_assignment(
-            &selection, &topology, &inventory, phase,
-        )?)?),
+        } => Ok(HookReply::Checked(check_assignment(
+            &selection, topology.as_ref(), &inventory, phase,
+        )?)),
     }
 }
 
@@ -303,7 +314,7 @@ pub fn verify_firmware(
 }
 
 pub(crate) fn execute(request: Request) -> Result<()> {
-    let value = match request.action {
+    let reply = match request.action {
         Action::Preflight => {
             let report = preflight::inspect()?;
             println!("{}", serde_json::to_string(&report)?);
@@ -313,8 +324,8 @@ pub(crate) fn execute(request: Request) -> Result<()> {
             );
             return Ok(());
         }
-        Action::Firmware(args) => firmware::execute(args)?,
-        Action::Qubes => execute_hook(crate::input_json("-")?)?,
+        Action::Firmware(args) => serde_json::to_string(&firmware::execute(args)?)?,
+        Action::Qubes => serde_json::to_string(&execute_hook(crate::input_json("-")?)?)?,
         #[cfg(feature = "qubes")]
         Action::Check {
             config,
@@ -323,22 +334,27 @@ pub(crate) fn execute(request: Request) -> Result<()> {
         } => {
             let result = (|| -> Result<CheckReport> {
                 let selection: assignment::Selection = crate::state::configuration(&config)?;
-                let topology: Value = crate::state::configuration(&topology)?;
+                let topology = if selection.enable {
+                    Some(crate::state::configuration(&topology)?)
+                } else {
+                    let _: serde::de::IgnoredAny = crate::state::configuration(&topology)?;
+                    None
+                };
                 let port = selection
                     .port
                     .as_deref()
                     .filter(|_| selection.enable)
                     .unwrap_or("");
                 let inventory = airlock_qubes::gpu::inventory(port)?;
-                check_assignment(&selection, &topology, &inventory, phase)
+                check_assignment(&selection, topology.as_ref(), &inventory, phase)
             })();
             if let Err(error) = &result {
                 println!(
                     "{}",
-                    serde_json::to_value(CheckReport::failed(phase, format!("{error:#}")))?
+                    serde_json::to_string(&CheckReport::failed(phase, format!("{error:#}")))?
                 );
             }
-            serde_json::to_value(result?)?
+            serde_json::to_string(&result?)?
         }
         Action::Framebuffer { gpu, report } => {
             let lock_root = path("AIRLOCK_GPU_RUNTIME", "/run/airlock/gpu");
@@ -380,7 +396,7 @@ pub(crate) fn execute(request: Request) -> Result<()> {
             return Ok(());
         }
     };
-    println!("{}", serde_json::to_string(&value)?);
+    println!("{reply}");
     Ok(())
 }
 

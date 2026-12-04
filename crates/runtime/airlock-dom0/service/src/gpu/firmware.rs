@@ -349,7 +349,7 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn execute(args: Args) -> Result<serde_json::Value> {
+pub(super) fn execute(args: Args) -> Result<Manifest> {
     let data = bounded(&args.input, MAX)?;
     let (table, rom, report) = prepare(
         &data,
@@ -369,7 +369,7 @@ pub(super) fn execute(args: Args) -> Result<serde_json::Value> {
         )?;
         fs::File::open(&output)?.sync_all()?;
     }
-    Ok(serde_json::to_value(report)?)
+    Ok(report)
 }
 
 pub(super) fn prepare_start(vm: &assignment::Vm, slot: u8) -> Result<Prepared> {

@@ -9,7 +9,6 @@ use airlock_machine_core::model::{BootFlag, GuestPreferences};
 use airlock_nix_core::admission::CheckStatus;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 #[derive(Serialize)]
 pub(super) struct Selected {
@@ -112,7 +111,7 @@ fn enabled() -> bool {
 
 /// Only the declared GUI settings are relevant to this physical assignment check.
 #[derive(Deserialize)]
-struct GuiTopology {
+pub struct GuiTopology {
     // Select the GUI VM without interpreting unrelated guests' topology.
     domains: GuiDomainSelection,
 }
@@ -218,7 +217,7 @@ impl CheckReport {
 /// Check whether the observed physical assignment satisfies the requested lifecycle phase.
 pub fn check(
     selection: &Selection,
-    topology: &Value,
+    topology: Option<&GuiTopology>,
     inventory: &Inventory,
     phase: Phase,
 ) -> Result<CheckReport> {
@@ -266,7 +265,7 @@ pub fn check(
         "Qubes port dom0:{port} does not resolve to selected GPU {bdf}"
     );
 
-    let domain = GuiTopology::deserialize(topology)?.domains.gui;
+    let domain = &topology.context("missing sys-gui topology")?.domains.gui;
     ensure!(
         matches!(domain.devices.pci.as_slice(), [assignment] if assignment.is_required_dom0_port(port)),
         "sys-gui topology does not contain exactly the selected required GPU assignment"
