@@ -103,7 +103,7 @@ struct PersistedMetadata<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     closure_hash: Option<&'a str>,
     /// Upstream spelling for the normalized view kind.
-    view_kind: &'static str,
+    view_kind: &'a str,
     /// Path of the permanent view, when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     view_path: Option<&'a Path>,
