@@ -19,7 +19,7 @@ use airlock_nix_core::{
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, de::value::StrDeserializer};
 use serde_json::Value;
-use std::{collections::BTreeMap, str::FromStr};
+use std::{collections::BTreeMap, path::PathBuf, str::FromStr};
 
 /// Guest backend protocol supported by this coordinator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -786,9 +786,45 @@ pub struct TrashRecord {
     pub purged_before_expiry: Option<bool>,
     /// Persistent volume identities and the retained pool manifest.
     pub storage: TrashStorage,
+    /// Typed observations recorded when restoration or purge completes.
+    #[serde(flatten)]
+    pub outcome: TrashOutcome,
     /// Additional audit timestamps and restore or purge details.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// Audit details from a completed restoration or purge.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TrashOutcome {
+    /// Unix timestamp of completed restoration.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub restored_at: Option<Option<f64>>,
+    /// Release that restored the retained guest.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub restored_by_release: Option<Option<PathBuf>>,
+    /// Deployment that restored the retained guest.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub restored_by_transaction: Option<Option<super::TransactionId>>,
+    /// Unix timestamp of completed purge.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub purged_at: Option<Option<f64>>,
 }
 
 /// Storage that must match before a retired VM can be permanently deleted.

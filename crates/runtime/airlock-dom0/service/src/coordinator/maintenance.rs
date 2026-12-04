@@ -8,6 +8,35 @@ use airlock_deployment_core::retention::inventory::{
 use airlock_nix_core::identity::ConfigurationHash;
 use serde::{Deserialize, Serialize};
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ReleaseInventoryEntry {
+    Preview(Box<PrunePreview>),
+    Recorded(Box<Pruning>),
+}
+
+#[derive(Serialize)]
+struct ReleaseInventory {
+    /// Machine release inventory protocol.
+    schema: &'static str,
+    /// Available release choices and durable prune observations.
+    releases: Vec<ReleaseInventoryEntry>,
+}
+
+#[derive(Serialize)]
+struct RetentionSelection {
+    /// Release whose explicit retention was updated.
+    release: ReleasePath,
+    /// Whether this release is now retained by explicit selection.
+    retain: bool,
+}
+
+#[derive(Serialize)]
+struct IdleMaintenance {
+    /// Current state when maintenance had no work to perform.
+    status: &'static str,
+}
+
 #[derive(Serialize, Deserialize)]
 struct PrunePreview {
     // Pruning journal format, checked before resuming any deletion.
@@ -577,16 +606,19 @@ impl Coordinator {
         for release in self.release_inventory()?.keys() {
             let p = self.prune_path(release)?;
             if p.try_exists()? {
-                releases.push(json!(self.pruning_record(&p)?));
+                releases.push(ReleaseInventoryEntry::Recorded(Box::new(
+                    self.pruning_record(&p)?,
+                )));
             } else {
-                releases.push(serde_json::to_value(self.prune_preview(
-                    release,
-                    None,
-                    &[],
-                )?)?);
+                releases.push(ReleaseInventoryEntry::Preview(Box::new(
+                    self.prune_preview(release, None, &[])?,
+                )));
             }
         }
-        Ok(json!({"schema":"airlock.machine-release-inventory.v1","releases":releases}))
+        Ok(serde_json::to_value(ReleaseInventory {
+            schema: "airlock.machine-release-inventory.v1",
+            releases,
+        })?)
     }
 
     /// Set an explicit retained rollback choice under machine exclusion.
@@ -613,7 +645,10 @@ impl Coordinator {
             kept.remove(&release);
         }
         state::save(&path, &kept)?;
-        Ok(json!({"release":release,"retain":retain}))
+        Ok(serde_json::to_value(RetentionSelection {
+            release,
+            retain,
+        })?)
     }
 
     /// Report or resume deletion of a confirmed release after rechecking every blocker.
@@ -645,7 +680,7 @@ impl Coordinator {
                     "release pruning confirmation must match full path"
                 );
             }
-            return Ok(json!(record));
+            return Ok(serde_json::to_value(record)?);
         }
         let preview = self.prune_preview(&release, saved.as_ref(), overrides)?;
         if confirmation.is_none() {
@@ -668,13 +703,13 @@ impl Coordinator {
         if let Some(r) = &saved
             && r.status == PruneState::Pruned
         {
-            return Ok(json!(r));
+            return Ok(serde_json::to_value(r)?);
         }
         let preview = self.prune_preview(release, saved.as_ref(), overrides)?;
         ensure!(
             preview.blockers.is_empty(),
             "cannot prune release: {blockers}",
-            blockers = json!(preview.blockers)
+            blockers = serde_json::to_string(&preview.blockers)?
         );
         let mut record = if let Some(saved) = saved {
             saved
@@ -749,7 +784,7 @@ impl Coordinator {
         record.status = PruneState::Pruned;
         record.finished_at = Some(state::now());
         state::save(&path, &record)?;
-        Ok(json!(record))
+        Ok(serde_json::to_value(record)?)
     }
 
     /// Compute policy-eligible releases while preserving all independent pruning blockers.
@@ -834,7 +869,7 @@ impl Coordinator {
         let Some(request): Option<MaintenanceRequest> = state::optional(&pending)? else {
             let cache = self.maintain_build_cache()?;
             let CacheMaintenance::Passed { collect, .. } = &cache else {
-                return Ok(json!({"status":"idle"}));
+                return Ok(serde_json::to_value(IdleMaintenance { status: "idle" })?);
             };
             #[derive(Serialize)]
             struct IdleCollection {

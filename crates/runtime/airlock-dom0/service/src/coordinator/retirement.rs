@@ -17,12 +17,24 @@ pub(super) struct Execution<'a> {
 
 /// Preserve existing restoration semantics while binding complete retirement configuration.
 fn configuration(domain: &Domain, kind: verified::Kind) -> Result<String> {
-    state::digest(&match kind {
-        verified::Kind::Retire => serde_json::to_value(domain)?,
-        verified::Kind::Restore => {
-            json!({"class":domain.class_name,"template":domain.template,"private":domain.backend.state()})
-        }
-    })
+    #[derive(serde::Serialize)]
+    struct RestoreConfiguration<'a> {
+        /// Qubes VM class admitted for restored storage.
+        class: &'a str,
+        /// Template association retained in the approval fingerprint.
+        template: &'a VmReference,
+        /// Private storage layout expected by the restored domain.
+        private: Option<&'a PrivateState>,
+    }
+
+    match kind {
+        verified::Kind::Retire => state::digest_record(domain),
+        verified::Kind::Restore => state::digest_record(&RestoreConfiguration {
+            class: &domain.class_name,
+            template: &domain.template,
+            private: domain.backend.state(),
+        }),
+    }
 }
 
 /// Decode immutable baseline/candidate definitions in the checked effect-field order.
@@ -238,6 +250,7 @@ impl Coordinator {
                     .into(),
                 volumes: qubes::volumes(name)?,
             },
+            outcome: TrashOutcome::default(),
             extra: BTreeMap::new(),
         };
         state::save(&proposal, &record)?;
@@ -339,11 +352,9 @@ impl Coordinator {
         self.runner.retirement_deployment(&request)?;
         record.status = TrashStatus::Restored;
         record.storage.disposition = "active".into();
-        record.extra.extend(BTreeMap::from([
-            ("restored_at".into(), json!(state::now())),
-            ("restored_by_release".into(), json!(release.path)),
-            ("restored_by_transaction".into(), json!(id)),
-        ]));
+        record.outcome.restored_at = Some(Some(state::now()));
+        record.outcome.restored_by_release = Some(Some(release.path.clone()));
+        record.outcome.restored_by_transaction = Some(Some(id.clone()));
         state::save(&self.trash_path(request.trash_id())?, &record)?;
         state::unlink(
             &self
@@ -412,7 +423,7 @@ impl Coordinator {
         let mut record: TrashRecord = state::read(&path)?;
         ensure!(record.id == id, "trash record identity differs");
         if record.status == TrashStatus::Purged {
-            return Ok(json!(record));
+            return Ok(serde_json::to_value(record)?);
         }
         ensure!(
             matches!(record.status, TrashStatus::Trashed | TrashStatus::Purging),
@@ -548,8 +559,8 @@ impl Coordinator {
         )?;
         record.status = TrashStatus::Purged;
         record.storage.disposition = "purged".into();
-        record.extra.insert("purged_at".into(), json!(state::now()));
+        record.outcome.purged_at = Some(Some(state::now()));
         state::save(&path, &record)?;
-        Ok(json!(record))
+        Ok(serde_json::to_value(record)?)
     }
 }
