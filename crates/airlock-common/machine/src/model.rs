@@ -21,7 +21,6 @@ mod identity;
 
 mod journal;
 
-#[cfg(feature = "controller-job")]
 pub(crate) use journal::present;
 
 mod preferences;

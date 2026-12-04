@@ -114,7 +114,10 @@ pub fn capture(app: &Bound<'_, PyAny>, vm: &Bound<'_, PyAny>) -> Result<Snapshot
         .cast_into::<PyDict>()
         .map_err(PyErr::from)?
         .iter()
-        .map(|(name, pool)| Ok((name.extract::<String>()?, plain(&pool.getattr("config")?)?)))
+        .map(|(name, pool)| {
+            let config = serde_json::from_value(plain(&pool.getattr("config")?)?)?;
+            Ok((name.extract::<String>()?, config))
+        })
         .collect::<Result<_>>()?;
     let features = vm
         .py()

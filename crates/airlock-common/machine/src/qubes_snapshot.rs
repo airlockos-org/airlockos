@@ -129,6 +129,36 @@ pub struct Reference {
     pub source: Option<VolumeIdentity>,
 }
 
+/// Persisted upstream pool settings with typed access to storage identity.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PoolConfig {
+    /// Qubes driver selected for the pool.
+    #[serde(
+        default,
+        deserialize_with = "crate::model::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    driver: Option<Option<String>>,
+    /// Root directory when the driver uses one.
+    #[serde(
+        default,
+        deserialize_with = "crate::model::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    root_dir: Option<Option<String>>,
+    /// Other upstream driver settings needed for exact snapshot comparison.
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+impl PoolConfig {
+    /// Compare the exact persisted driver and root spellings to the proposed pool.
+    pub fn identity_matches(&self, driver: &str, root: &str) -> bool {
+        self.driver.as_ref().and_then(Option::as_deref) == Some(driver)
+            && self.root_dir.as_ref().and_then(Option::as_deref) == Some(root)
+    }
+}
+
 /// One observed Qubes state used for policy validation and compare-and-swap updates.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Snapshot {
@@ -146,7 +176,7 @@ pub struct Snapshot {
     /// Current boot-volume order, including standard and additional volumes.
     pub volumes: Vec<Volume>,
     /// Persisted pool definitions, including their driver and installed root.
-    pub pools: BTreeMap<String, Value>,
+    pub pools: BTreeMap<String, PoolConfig>,
     /// Backing identities of other VMs needed to detect shared writable storage.
     pub references: Vec<Reference>,
 }

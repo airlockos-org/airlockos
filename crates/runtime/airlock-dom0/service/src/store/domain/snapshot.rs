@@ -114,18 +114,9 @@ impl Snapshot {
 
     /// Compare only the upstream fields that identify an existing immutable pool.
     pub(super) fn verify_pool_identity(&self, name: &str, root: &str) -> Result<()> {
-        #[derive(Deserialize)]
-        struct PoolIdentity<'a> {
-            // Driver used by the actual upstream pool.
-            driver: &'a str,
-            // Root spelling persisted by that driver.
-            root_dir: &'a str,
-        }
-
         if let Some(pool) = self.pools.get(name) {
-            let identity = PoolIdentity::deserialize(pool)?;
             ensure!(
-                identity.driver == "airlock-closure" && identity.root_dir == root,
+                pool.identity_matches("airlock-closure", root),
                 "existing Qubes pool differs from the requested driver or root"
             );
         }

@@ -614,6 +614,13 @@ pub struct GenerationInfo {
     pub store: GenerationStore,
     /// Storage-integrity result returned by the generation helper.
     pub verification: VerificationReport,
+    /// Active generation observed by the same command, including explicit absence.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub current_generation: Option<Option<u64>>,
     /// Whether this generation is currently selected; omission cannot mean inactive.
     pub selected: bool,
     /// Optional protection from automatic generation removal.
