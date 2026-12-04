@@ -105,6 +105,29 @@ struct ProtectedRelease {
     blockers: Vec<String>,
 }
 
+#[derive(Serialize)]
+struct IdleCollection {
+    /// Collection completed successfully.
+    status: &'static str,
+    /// Build-cache maintenance that triggered this pass.
+    build_cache: CacheMaintenance,
+    /// Collection report when build-cache maintenance requested GC.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gc: Option<crate::store::CollectionReport>,
+}
+
+/// Result of a scheduled maintenance pass.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum MaintenanceReply {
+    /// No generation or build cache required maintenance.
+    Idle(IdleMaintenance),
+    /// Maintenance was limited to the build cache and pool.
+    Collection(IdleCollection),
+    /// Generation pruning ran and wrote a durable journal.
+    Generation(Box<MaintenanceJournal>),
+}
+
 /// Only successful collection suppresses retrying the saved plan.
 #[derive(Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -595,7 +618,7 @@ impl Coordinator {
     }
 
     /// Inspect all retained release choices and their current deletion blockers.
-    pub fn release_list(&self) -> Result<Value> {
+    pub fn release_list(&self) -> Result<impl Serialize> {
         let _guard = MachineLock::acquire(
             &self.state,
             "Release inventory",
@@ -615,14 +638,14 @@ impl Coordinator {
                 )));
             }
         }
-        Ok(serde_json::to_value(ReleaseInventory {
+        Ok(ReleaseInventory {
             schema: "airlock.machine-release-inventory.v1",
             releases,
-        })?)
+        })
     }
 
     /// Set an explicit retained rollback choice under machine exclusion.
-    pub fn release_retain(&self, path: &Path, retain: bool) -> Result<Value> {
+    pub fn release_retain(&self, path: &Path, retain: bool) -> Result<impl Serialize> {
         let _guard = MachineLock::acquire(
             &self.state,
             "Release retention",
@@ -645,10 +668,7 @@ impl Coordinator {
             kept.remove(&release);
         }
         state::save(&path, &kept)?;
-        Ok(serde_json::to_value(RetentionSelection {
-            release,
-            retain,
-        })?)
+        Ok(RetentionSelection { release, retain })
     }
 
     /// Report or resume deletion of a confirmed release after rechecking every blocker.
@@ -657,7 +677,7 @@ impl Coordinator {
         path: &Path,
         confirmation: Option<&str>,
         overrides: &[String],
-    ) -> Result<Value> {
+    ) -> Result<impl Serialize> {
         let _guard = MachineLock::acquire(
             &self.state,
             "Release pruning",
@@ -671,40 +691,42 @@ impl Coordinator {
         } else {
             None
         };
-        if let Some(record) = &saved
-            && record.status == PruneState::Pruned
-        {
-            if let Some(c) = confirmation {
-                ensure!(
-                    c == release,
-                    "release pruning confirmation must match full path"
-                );
+        let saved = match saved {
+            Some(record) if record.status == PruneState::Pruned => {
+                if let Some(confirmation) = confirmation {
+                    ensure!(
+                        confirmation == release,
+                        "release pruning confirmation must match full path"
+                    );
+                }
+                return Ok(ReleaseInventoryEntry::Recorded(Box::new(record)));
             }
-            return Ok(serde_json::to_value(record)?);
-        }
+            pending => pending,
+        };
         let preview = self.prune_preview(&release, saved.as_ref(), overrides)?;
         if confirmation.is_none() {
-            return Ok(serde_json::to_value(preview)?);
+            return Ok(ReleaseInventoryEntry::Preview(Box::new(preview)));
         }
         ensure!(
             confirmation == Some(release.as_str()),
             "release pruning confirmation must match full path"
         );
-        self.prune_locked(&release, overrides)
+        Ok(ReleaseInventoryEntry::Recorded(Box::new(
+            self.prune_locked(&release, overrides)?,
+        )))
     }
 
-    fn prune_locked(&self, release: &str, overrides: &[String]) -> Result<Value> {
+    fn prune_locked(&self, release: &str, overrides: &[String]) -> Result<Pruning> {
         let path = self.prune_path(release)?;
         let saved = if path.try_exists()? {
             Some(self.pruning_record(&path)?)
         } else {
             None
         };
-        if let Some(r) = &saved
-            && r.status == PruneState::Pruned
-        {
-            return Ok(serde_json::to_value(r)?);
-        }
+        let saved = match saved {
+            Some(record) if record.status == PruneState::Pruned => return Ok(record),
+            pending => pending,
+        };
         let preview = self.prune_preview(release, saved.as_ref(), overrides)?;
         ensure!(
             preview.blockers.is_empty(),
@@ -784,18 +806,18 @@ impl Coordinator {
         record.status = PruneState::Pruned;
         record.finished_at = Some(state::now());
         state::save(&path, &record)?;
-        Ok(serde_json::to_value(record)?)
+        Ok(record)
     }
 
     /// Compute policy-eligible releases while preserving all independent pruning blockers.
-    pub fn generation_plan(&self) -> Result<Value> {
+    pub fn generation_plan(&self) -> Result<impl Serialize> {
         let _guard = MachineLock::acquire(
             &self.state,
             "Retention planning",
             "Inspect generation retention policy",
             MachineOperation::Maintenance,
         )?;
-        Ok(serde_json::to_value(self.generation_plan_locked()?)?)
+        self.generation_plan_locked()
     }
 
     fn generation_plan_locked(&self) -> Result<GenerationPlan> {
@@ -848,7 +870,7 @@ impl Coordinator {
     }
 
     /// Resume journalled background pruning and pool GC only for the verified selected generation.
-    pub fn generation_maintenance(&self) -> Result<Value> {
+    pub fn generation_maintenance(&self) -> Result<impl Serialize> {
         // Wait outside machine exclusion so a reviewed build can finish all phases.
         let _preparation = crate::lock::PreparationLock::acquire(&self.state, true)?;
         let mut guard = MachineLock::acquire(
@@ -869,18 +891,8 @@ impl Coordinator {
         let Some(request): Option<MaintenanceRequest> = state::optional(&pending)? else {
             let cache = self.maintain_build_cache()?;
             let CacheMaintenance::Passed { collect, .. } = &cache else {
-                return Ok(serde_json::to_value(IdleMaintenance { status: "idle" })?);
+                return Ok(MaintenanceReply::Idle(IdleMaintenance { status: "idle" }));
             };
-            #[derive(Serialize)]
-            struct IdleCollection {
-                /// Collection completed successfully.
-                status: &'static str,
-                /// Build-cache maintenance that triggered this pass.
-                build_cache: CacheMaintenance,
-                /// Collection report when build-cache maintenance requested GC.
-                #[serde(skip_serializing_if = "Option::is_none")]
-                gc: Option<crate::store::CollectionReport>,
-            }
             let gc = if *collect {
                 Some(
                     self.store()
@@ -889,11 +901,11 @@ impl Coordinator {
             } else {
                 None
             };
-            return Ok(serde_json::to_value(IdleCollection {
+            return Ok(MaintenanceReply::Collection(IdleCollection {
                 status: "passed",
                 build_cache: cache,
                 gc,
-            })?);
+            }));
         };
         let selected = self
             .selection()?
@@ -981,6 +993,6 @@ impl Coordinator {
             state::save(&journal, &result)?;
             return Err(error);
         }
-        Ok(serde_json::to_value(result)?)
+        Ok(MaintenanceReply::Generation(Box::new(result)))
     }
 }

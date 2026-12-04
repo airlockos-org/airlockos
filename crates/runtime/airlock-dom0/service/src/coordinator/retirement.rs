@@ -401,7 +401,7 @@ impl Coordinator {
     }
 
     /// Permanently remove one confirmed, expired and unreferenced retired VM; retries resume its journal.
-    pub fn trash_purge(&self, id: &str, confirmation: &str, before_expiry: bool) -> Result<Value> {
+    pub fn trash_purge(&self, id: &str, confirmation: &str, before_expiry: bool) -> Result<TrashRecord> {
         ensure!(
             id == confirmation,
             "trash purge confirmation does not match record ID"
@@ -423,7 +423,7 @@ impl Coordinator {
         let mut record: TrashRecord = state::read(&path)?;
         ensure!(record.id == id, "trash record identity differs");
         if record.status == TrashStatus::Purged {
-            return Ok(serde_json::to_value(record)?);
+            return Ok(record);
         }
         ensure!(
             matches!(record.status, TrashStatus::Trashed | TrashStatus::Purging),
@@ -561,6 +561,6 @@ impl Coordinator {
         record.storage.disposition = "purged".into();
         record.outcome.purged_at = Some(Some(state::now()));
         state::save(&path, &record)?;
-        Ok(serde_json::to_value(record)?)
+        Ok(record)
     }
 }

@@ -368,23 +368,23 @@ fn run(args: Args) -> Result<Value> {
             topology,
             require_running,
         } => serde_json::to_value(c.boot_start(&topology, &require_running)?)?,
-        Action::ReleaseList => c.release_list()?,
+        Action::ReleaseList => serde_json::to_value(c.release_list()?)?,
         Action::ReleasePrunePlan { release, overrides } => {
-            c.release_prune(&release, None, &overrides)?
+            serde_json::to_value(c.release_prune(&release, None, &overrides)?)?
         }
         Action::ReleasePrune {
             release,
             confirm,
             overrides,
-        } => c.release_prune(&release, Some(&confirm), &overrides)?,
-        Action::ReleaseRetain { release, retain } => c.release_retain(&release, retain)?,
+        } => serde_json::to_value(c.release_prune(&release, Some(&confirm), &overrides)?)?,
+        Action::ReleaseRetain { release, retain } => serde_json::to_value(c.release_retain(&release, retain)?)?,
         Action::TrashList => serde_json::to_value(c.trash_list()?)?,
         Action::TrashPurge {
             identity,
             confirm,
             before_expiry,
-        } => c.trash_purge(&identity, &confirm, before_expiry)?,
-        Action::GenerationMaintenance => c.generation_maintenance()?,
+        } => serde_json::to_value(c.trash_purge(&identity, &confirm, before_expiry)?)?,
+        Action::GenerationMaintenance => serde_json::to_value(c.generation_maintenance()?)?,
         Action::AdmissionPrepare { release, caller } => {
             serde_json::to_value(c.admission_prepare(&release, &caller)?)?
         }
@@ -467,7 +467,7 @@ fn run(args: Args) -> Result<Value> {
         Action::Verify => serde_json::to_value(c.verify()?)?,
         Action::Resume => serde_json::to_value(c.recover(ApplyMode::Resume)?)?,
         Action::Rollback => serde_json::to_value(c.recover(ApplyMode::Rollback)?)?,
-        Action::GenerationRetentionPlan => c.generation_plan()?,
+        Action::GenerationRetentionPlan => serde_json::to_value(c.generation_plan()?)?,
         Action::InspectRelease { release } => {
             let r = state::Release::load(&release)?;
             #[derive(serde::Serialize)]
