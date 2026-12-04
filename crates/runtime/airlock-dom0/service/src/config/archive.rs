@@ -9,7 +9,7 @@ use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
         ArchiveRunEvidence, ArchiveSchema, ArchiveSuccessEvidence, ArchiveSummary,
-        ArchivedConfiguration, SubmittedConfiguration,
+        ArchivedConfiguration, SubmittedConfiguration, ValidationRecord,
         vault::CandidateArchiveReceipt,
     },
     identity::ConfigurationHash,
@@ -17,9 +17,7 @@ use airlock_nix_core::{
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{
-    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -58,7 +56,7 @@ pub(crate) struct Request {
 
 /// Informational failure receipt, which may be written before any candidate is available.
 #[derive(Deserialize, Serialize)]
-pub(super) struct ArchiveFailure<Details = BTreeMap<String, Value>> {
+pub(super) struct ArchiveFailure {
     // Version of the archive command's existing receipt.
     schema: ArchiveSchema,
     // Terminal outcome of this command.
@@ -74,10 +72,10 @@ pub(super) struct ArchiveFailure<Details = BTreeMap<String, Value>> {
     validated_candidate_sha256: Option<ConfigurationHash>,
     // Partial validator feedback is for display only after a failed archive.
     #[serde(default)]
-    validation: Value,
+    validation: Option<ValidationRecord>,
     // Other diagnostic paths and observations.
     #[serde(flatten)]
-    details: Details,
+    details: ArchiveRunEvidence,
 }
 
 /// Recover the command's failure explanation without treating it as candidate evidence.
@@ -241,7 +239,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
                 candidate_commit: commit.clone(),
                 submitted,
                 validated_candidate_sha256,
-                validation: io::optional(&operation.file("config-candidate-validation.json")),
+                validation: crate::state::read(&operation.file("config-candidate-validation.json")).ok(),
                 details,
             };
             io::save(&path, &receipt)?;

@@ -7,7 +7,6 @@ use airlock_nix_core::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use serde_json::Value;
 use std::{
     fs,
     os::unix::fs::FileTypeExt,
@@ -83,7 +82,7 @@ struct BootstrapReceipt {
     /// Exported archive size when the file was available.
     archive_bytes: u64,
     /// Original staging response retained even on a failed import.
-    import: Value,
+    import: Option<StagingImportReceipt>,
     /// Path to the extracted vault manifest.
     manifest: PathBuf,
     /// Path to the exported current archive.
@@ -169,7 +168,7 @@ pub(super) fn execute() -> Result<()> {
 
         Ok(())
     })();
-    let receipt = serde_json::to_value(BootstrapReceipt {
+    let receipt = BootstrapReceipt {
         schema: "airlock.config-current-bootstrap.v1",
         status: if result.is_ok() {
             CheckStatus::Passed
@@ -189,14 +188,14 @@ pub(super) fn execute() -> Result<()> {
             .metadata()
             .map(|metadata| metadata.len())
             .unwrap_or(0),
-        import: io::optional(&output),
+        import: crate::state::read(&output).ok(),
         manifest: operation.file("config-current-bootstrap-manifest.json"),
         current_archive: archive,
         command_log: operation.file("config-current-bootstrap.commands.log"),
         export_stderr: operation.file("config-current-bootstrap-export.stderr.log"),
         import_stdout: output,
         import_stderr: operation.file("config-current-bootstrap-import.stderr.log"),
-    })?;
+    };
     io::save(&operation.file("config-current-bootstrap.json"), &receipt)?;
     if result.is_ok() {
         println!("{receipt}");
