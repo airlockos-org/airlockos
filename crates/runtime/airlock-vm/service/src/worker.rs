@@ -14,8 +14,7 @@ use airlock_nix_core::{
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use flate2::read::GzDecoder;
-use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -194,16 +193,69 @@ fn private(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Report imported source identity without treating a missing checkout as an error.
-fn status(repo: &Path) -> Result<Value> {
-    if !repo.join(".git").is_dir() {
-        return Ok(
-            json!({"schema":"airlock.sys-agent-machine-source-status.v1","present":false,"repo":repo}),
-        );
+/// Observed checkout identity, including diagnostics from the local Git configuration.
+#[derive(Serialize)]
+struct SourceCheckout {
+    /// Current Git commit and digest of the checked-out flake lock.
+    #[serde(flatten)]
+    identity: SourceIdentity,
+    /// Seed commit recorded in Git configuration, or empty when unset.
+    seed_revision: String,
+    /// Seed lock digest recorded in Git configuration, or empty when unset.
+    seed_lock_hash: String,
+    /// Number of porcelain status rows reported for the checkout.
+    dirty_paths: usize,
+}
+
+impl SourceCheckout {
+    fn read(repo: &Path) -> Result<Self> {
+        Ok(Self {
+            identity: SourceIdentity {
+                revision: git(repo, &["rev-parse", "HEAD"])?.parse()?,
+                lock_hash: hash(&repo.join("flake.lock"))?.parse()?,
+            },
+            seed_revision: git(repo, &["config", "--get", "airlock.seedRevision"])
+                .unwrap_or_default(),
+            seed_lock_hash: git(repo, &["config", "--get", "airlock.seedLockHash"])
+                .unwrap_or_default(),
+            dirty_paths: git(repo, &["status", "--porcelain"])?.lines().count(),
+        })
     }
-    Ok(
-        json!({"schema":"airlock.sys-agent-machine-source-status.v1","present":true,"repo":repo,"revision":git(repo,&["rev-parse","HEAD"])?,"lock_hash":hash(&repo.join("flake.lock"))?,"seed_revision":git(repo,&["config","--get","airlock.seedRevision"]).unwrap_or_default(),"seed_lock_hash":git(repo,&["config","--get","airlock.seedLockHash"]).unwrap_or_default(),"dirty_paths":git(repo,&["status","--porcelain"])?.lines().count()}),
-    )
+}
+
+/// Flat worker source reply. Checkout fields are omitted when the source is absent.
+#[derive(Serialize)]
+struct SourceStatus<'a> {
+    /// Version of the machine source reply.
+    schema: &'static str,
+    /// Whether the checkout exists and could be inspected.
+    present: bool,
+    /// Configured checkout location.
+    repo: &'a Path,
+    /// Git identity and diagnostics for a present checkout.
+    #[serde(flatten)]
+    checkout: Option<SourceCheckout>,
+}
+
+impl<'a> SourceStatus<'a> {
+    fn new(repo: &'a Path, checkout: Option<SourceCheckout>) -> Self {
+        Self {
+            schema: "airlock.sys-agent-machine-source-status.v1",
+            present: checkout.is_some(),
+            repo,
+            checkout,
+        }
+    }
+}
+
+/// Report imported source identity without treating a missing checkout as an error.
+fn status(repo: &Path) -> Result<SourceStatus<'_>> {
+    let checkout = repo
+        .join(".git")
+        .is_dir()
+        .then(|| SourceCheckout::read(repo))
+        .transpose()?;
+    Ok(SourceStatus::new(repo, checkout))
 }
 
 /// Require the exact repository root and a clean checkout before replacing source or building.
@@ -225,7 +277,7 @@ fn clean(repo: &Path) -> Result<()> {
 }
 
 /// Bind archive metadata and bundle contents before touching the existing checkout.
-fn import(request: &Request, revision: &GitRevision, lock: &LockHash) -> Result<Value> {
+fn import(request: &Request, revision: &GitRevision, lock: &LockHash) -> Result<SourceCheckout> {
     private(&request.cache)?;
     private(&request.state)?;
     fs::create_dir_all(request.repo.parent().context("checkout parent")?)?;
@@ -342,7 +394,7 @@ fn import(request: &Request, revision: &GitRevision, lock: &LockHash) -> Result<
     }
     git(&request.repo, &["config", "airlock.seedRevision", revision])?;
     git(&request.repo, &["config", "airlock.seedLockHash", lock])?;
-    status(&request.repo)
+    SourceCheckout::read(&request.repo)
 }
 
 /// Seed only an absent checkout; the admitted archive remains a trusted immutable source artifact.
@@ -410,10 +462,8 @@ struct Prepared {
     installed_compiler: bool,
     /// Optional offline override argv validated against the checkout lock hash.
     overrides: Vec<String>,
-    /// Effective immutable source identity included in admission receipts.
-    revision: String,
-    /// Locked source-input identity included in admission receipts.
-    lock: String,
+    /// Reviewed checkout identity carried through build and admission.
+    identity: SourceIdentity,
     /// Free bytes in the selected writable worker filesystem.
     available: u64,
     /// Whether the pinned inputs were evaluable without network access.
@@ -512,8 +562,7 @@ fn preflight(
         source,
         installed_compiler,
         overrides: Vec::new(),
-        revision: original.revision.to_string(),
-        lock: original.lock_hash.to_string(),
+        identity: original,
         available,
         offline_ready: false,
     };
@@ -521,7 +570,7 @@ fn preflight(
         let manifest: OfflineInputs =
             airlock_nix_core::state::read_json(&request.offline_inputs, 16 * 1024 * 1024)?;
         ensure!(
-            manifest.lock_hash == original.lock_hash,
+            manifest.lock_hash == prepared.identity.lock_hash,
             "checkout flake.lock differs from the image offline inputs"
         );
         for (name, path) in manifest.inputs {
@@ -616,8 +665,8 @@ fn build_machine(request: &Request, profile: &str, expected: &SourceIdentity) ->
             .arg(profile)
             .arg(&nix)
             .arg(&request.store)
-            .arg(&prepared.revision)
-            .arg(&prepared.lock);
+            .arg(prepared.identity.revision.as_str())
+            .arg(prepared.identity.lock_hash.as_str());
         command
     } else {
         let mut command = prepared.applications.command("make");
@@ -628,8 +677,14 @@ fn build_machine(request: &Request, profile: &str, expected: &SourceIdentity) ->
             .env("AIRLOCK_COMPONENT_PROFILE", profile)
             .env("AIRLOCK_COMPONENT_NIX", &nix)
             .env("AIRLOCK_COMPONENT_STORE", &request.store)
-            .env("AIRLOCK_COMPONENT_REVISION", &prepared.revision)
-            .env("AIRLOCK_COMPONENT_LOCK", &prepared.lock);
+            .env(
+                "AIRLOCK_COMPONENT_REVISION",
+                prepared.identity.revision.as_str(),
+            )
+            .env(
+                "AIRLOCK_COMPONENT_LOCK",
+                prepared.identity.lock_hash.as_str(),
+            );
         command
     };
     let release: StorePath = text(command.current_dir(&request.repo))?.parse()?;
@@ -641,6 +696,40 @@ fn build_machine(request: &Request, profile: &str, expected: &SourceIdentity) ->
     );
     println!("{release}");
     Ok(())
+}
+
+/// Build prerequisites observed by the worker before starting a build.
+#[derive(Serialize)]
+struct PreflightReport<'a> {
+    /// Version of the build preflight reply.
+    schema: &'static str,
+    /// Checkout inspected on the worker.
+    repo: &'a Path,
+    /// Exact prepared checkout identity.
+    #[serde(flatten)]
+    identity: &'a SourceIdentity,
+    /// Private writable Nix store root used for capacity checks.
+    store_root: &'a Path,
+    /// Free bytes in the private store filesystem.
+    available_bytes: u64,
+    /// Whether the pinned inputs could be evaluated offline.
+    offline_inputs_ready: bool,
+    /// Application commit selected for the machine build.
+    application_revision: &'a GitRevision,
+    /// Absolute source tree selected for the machine build.
+    application_source: &'a Path,
+    /// Whether the image supplied the selected application source.
+    application_source_from_image: bool,
+}
+
+/// Worker publication of an authenticated admission receipt and its local copy.
+#[derive(Serialize)]
+struct RecordedAdmission<'a> {
+    /// The checked admission response, including its external diagnostics.
+    #[serde(flatten)]
+    receipt: AdmissionReceipt,
+    /// Local path where the worker saved the receipt.
+    receipt_path: &'a Path,
 }
 
 /// Build a local prepared-source installable and optionally admit its complete closure.
@@ -682,11 +771,18 @@ fn build(request: &Request, action: &BuildAction) -> Result<()> {
     }
     let prepared = preflight(request, offline, None)?;
     if matches!(action, BuildAction::Preflight { .. }) {
-        println!(
-            "{record}",
-            record = json!({"schema":"airlock.sys-agent-machine-build-preflight.v1","repo":request.repo,"revision":prepared.revision,"lock_hash":prepared.lock,"store_root":request.store,"available_bytes":prepared.available,"offline_inputs_ready":prepared.offline_ready,
-                "application_revision":prepared.applications.revision,"application_source":prepared.applications.path,"application_source_from_image":prepared.applications.image})
-        );
+        let record = serde_json::to_value(PreflightReport {
+            schema: "airlock.sys-agent-machine-build-preflight.v1",
+            repo: &request.repo,
+            identity: &prepared.identity,
+            store_root: &request.store,
+            available_bytes: prepared.available,
+            offline_inputs_ready: prepared.offline_ready,
+            application_revision: &prepared.applications.revision,
+            application_source: &prepared.applications.path,
+            application_source_from_image: prepared.applications.image,
+        })?;
+        println!("{record}");
         return Ok(());
     }
     let installable = installable
@@ -767,18 +863,14 @@ fn build(request: &Request, action: &BuildAction) -> Result<()> {
                 "--kernel-name",
                 &artifacts.kernel_name,
                 "--source-revision",
-                &prepared.revision,
+                prepared.identity.revision.as_str(),
                 "--lock-hash",
-                &prepared.lock,
+                prepared.identity.lock_hash.as_str(),
             ]),
     )?)?;
     transferring.complete();
     let domain: GuestName = target.parse()?;
-    let expected = SourceIdentity {
-        revision: prepared.revision.parse()?,
-        lock_hash: prepared.lock.parse()?,
-    };
-    receipt.check_transfer(&domain, &expected)?;
+    receipt.check_transfer(&domain, &prepared.identity)?;
     ensure!(
         receipt.system == artifacts.system
             && receipt.root_source == Path::new(artifacts.root_source.as_str())
@@ -792,9 +884,11 @@ fn build(request: &Request, action: &BuildAction) -> Result<()> {
         .tempfile_in(&admissions)?;
     let (_, path) = file.keep()?;
     let mut receipt = receipt;
-    receipt
-        .diagnostics
-        .insert("receipt_path".into(), json!(path));
+    receipt.diagnostics.remove("receipt_path");
+    let receipt = RecordedAdmission {
+        receipt,
+        receipt_path: &path,
+    };
     fs::write(&path, serde_json::to_vec_pretty(&receipt)?)?;
     println!("{receipt}", receipt = serde_json::to_string(&receipt)?);
     Ok(())
@@ -818,9 +912,9 @@ pub(crate) fn execute(mut request: Request) -> Result<()> {
                 Source::Import {
                     revision,
                     lock_hash,
-                } => import(&request, revision, lock_hash)?,
+                } => SourceStatus::new(&request.repo, Some(import(&request, revision, lock_hash)?)),
             };
-            println!("{record}");
+            println!("{record}", record = serde_json::to_value(record)?);
         }
         Action::Seed {
             archive,

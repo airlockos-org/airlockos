@@ -35,7 +35,7 @@ fn command(fixture: &Repository, operation: &str, output: &Path) -> Command {
 }
 
 /// Run the shipped importer against an isolated receiver without evaluating or building source.
-fn importer(fixture: &Repository, repo: &Path, revision: &str, hash: &str) -> Command {
+fn worker_source(fixture: &Repository, repo: &Path) -> Command {
     let mut command = Command::new(crate::common::binary(
         "AIRLOCK_VM_SERVICE_BIN",
         "airlock-vm-service",
@@ -50,14 +50,14 @@ fn importer(fixture: &Repository, repo: &Path, revision: &str, hash: &str) -> Co
         .arg(fixture.path("state"))
         .arg("--store")
         .arg(fixture.path("store"))
-        .args([
-            "source",
-            "import",
-            "--revision",
-            revision,
-            "--lock-hash",
-            hash,
-        ]);
+        .arg("source");
+    command
+}
+
+/// Import a bundle with the same source binding passed to the real worker.
+fn importer(fixture: &Repository, repo: &Path, revision: &str, hash: &str) -> Command {
+    let mut command = worker_source(fixture, repo);
+    command.args(["import", "--revision", revision, "--lock-hash", hash]);
     command
 }
 
@@ -386,6 +386,11 @@ fn native_machine_source_import_binds_archive_and_preserves_local_edits() -> Res
     let revision = record["revision"].as_str().unwrap();
     let hash = record["lock_hash"].as_str().unwrap();
     let repo = fixture.path("imported");
+    let read_status = || crate::common::json(worker_source(&fixture, &repo).arg("status"), None);
+    assert_eq!(
+        read_status()?,
+        json!({"schema": "airlock.sys-agent-machine-source-status.v1", "present": false, "repo": repo})
+    );
     let execute = |hash: &str| -> Result<airlock_vm_service::support::Output> {
         run(
             &mut importer(&fixture, &repo, revision, hash),
@@ -393,8 +398,10 @@ fn native_machine_source_import_binds_archive_and_preserves_local_edits() -> Res
         )
     };
     let imported: Value = serde_json::from_slice(&execute(hash)?.checked()?)?;
+    assert_eq!(imported["present"], true);
     assert_eq!(imported["revision"], revision);
     assert_eq!(imported["lock_hash"], hash);
+    assert_eq!(read_status()?, imported);
     execute(hash)?.checked()?;
     let legacy = edited_manifest(&archive, |manifest| {
         manifest.as_object_mut().unwrap().remove("shallow");
