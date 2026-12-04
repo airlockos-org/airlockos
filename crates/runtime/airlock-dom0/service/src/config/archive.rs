@@ -16,7 +16,7 @@ use airlock_nix_core::{
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
@@ -57,7 +57,7 @@ pub(crate) struct Request {
 
 /// Informational failure receipt, which may be written before any candidate is available.
 #[derive(Deserialize, Serialize)]
-struct ArchiveFailure {
+struct ArchiveFailure<Details = BTreeMap<String, Value>> {
     // Version of the archive command's existing receipt.
     schema: ArchiveSchema,
     // Terminal outcome of this command.
@@ -76,7 +76,62 @@ struct ArchiveFailure {
     validation: Value,
     // Other diagnostic paths and observations.
     #[serde(flatten)]
-    details: BTreeMap<String, Value>,
+    details: Details,
+}
+
+#[derive(Serialize)]
+struct ArchiveRunEvidence<'a> {
+    /// Staging VM supplying the submitted bundle.
+    staging: &'a str,
+    /// VM validating the evaluated candidate.
+    validator: &'a str,
+    /// VM retaining the candidate archive.
+    vault: &'a str,
+    /// Service used to export the candidate.
+    candidate_export_service: String,
+    /// Service used to validate candidate evaluation.
+    candidate_validate_service: String,
+    /// Service used to archive validated data.
+    archive_service: String,
+    /// Candidate commit reported by validation, or an empty string.
+    validation_commit: &'a str,
+    /// Vault commit reported by archival, or an empty string.
+    vault_commit: String,
+    /// Bundle exported from staging.
+    staged_candidate_tar: PathBuf,
+    /// Bundle returned by validation.
+    validated_candidate_tar: PathBuf,
+    /// Evaluated topology in the validated archive.
+    topology: PathBuf,
+    /// Evaluated system declaration in the archive.
+    system: PathBuf,
+    /// Report of domain references retained by validation.
+    domain_references: PathBuf,
+    /// Log of commands issued during archive processing.
+    command_log: PathBuf,
+    /// Diagnostics produced during export.
+    export_stderr: PathBuf,
+    /// Diagnostics produced by validation.
+    validate_stderr: PathBuf,
+    /// Log of bundle verification.
+    bundle_verify_log: PathBuf,
+    /// Vault response log.
+    vault_archive_log: PathBuf,
+    /// Diagnostics from vault archival.
+    vault_archive_stderr: PathBuf,
+    /// Original domain-reference evidence, if available.
+    domain_references_result: Value,
+    /// Original vault response, if available.
+    vault_archive: Value,
+}
+
+#[derive(Serialize)]
+struct ArchiveSuccessEvidence<'a> {
+    /// Paths and source observations shared across archive outcomes.
+    #[serde(flatten)]
+    run: ArchiveRunEvidence<'a>,
+    /// Explanation supplied by successful validation.
+    reason: &'static str,
 }
 
 /// Recover the command's failure explanation without treating it as candidate evidence.
@@ -183,51 +238,35 @@ pub(super) fn execute(request: Request) -> Result<()> {
         }
         Ok(candidate)
     })();
-    let mut details = BTreeMap::from([
-        ("staging".into(), json!(staging)),
-        ("validator".into(), json!(validator)),
-        ("vault".into(), json!(vault)),
-        ("candidate_export_service".into(), json!(export)),
-        ("candidate_validate_service".into(), json!(validate)),
-        ("archive_service".into(), json!(archive)),
-        ("validation_commit".into(), json!(commit)),
-        ("vault_commit".into(), json!(vault_commit)),
-    ]);
-    for (key, file) in [
-        ("staged_candidate_tar", "config-candidate-staged.tar"),
-        ("validated_candidate_tar", "config-candidate-validated.tar"),
-        ("topology", "config-candidate-topology.json"),
-        ("system", "config-candidate-system.json"),
-        (
-            "domain_references",
-            "config-candidate-domain-references.json",
+    let details = ArchiveRunEvidence {
+        staging,
+        validator,
+        vault,
+        candidate_export_service: export,
+        candidate_validate_service: validate,
+        archive_service: archive,
+        validation_commit: &commit,
+        vault_commit,
+        staged_candidate_tar: operation.file("config-candidate-staged.tar"),
+        validated_candidate_tar: operation.file("config-candidate-validated.tar"),
+        topology: operation.file("config-candidate-topology.json"),
+        system: operation.file("config-candidate-system.json"),
+        domain_references: operation.file("config-candidate-domain-references.json"),
+        command_log: operation.file("config-archive.commands.log"),
+        export_stderr: operation.file("config-candidate-export.stderr.log"),
+        validate_stderr: operation.file("config-candidate-validate.stderr.log"),
+        bundle_verify_log: operation.file("config-candidate-bundle-verify.log"),
+        vault_archive_log: operation.file("config-vault-archive.log"),
+        vault_archive_stderr: operation.file("config-vault-archive.stderr.log"),
+        domain_references_result: io::optional(
+            &operation.file("config-candidate-domain-references.json"),
         ),
-        ("command_log", "config-archive.commands.log"),
-        ("export_stderr", "config-candidate-export.stderr.log"),
-        ("validate_stderr", "config-candidate-validate.stderr.log"),
-        ("bundle_verify_log", "config-candidate-bundle-verify.log"),
-        ("vault_archive_log", "config-vault-archive.log"),
-        ("vault_archive_stderr", "config-vault-archive.stderr.log"),
-    ] {
-        details.insert(key.into(), json!(operation.file(file)));
-    }
-    for (key, file) in [
-        (
-            "domain_references_result",
-            "config-candidate-domain-references.json",
-        ),
-        ("vault_archive", "config-vault-archive.json"),
-    ] {
-        details.insert(key.into(), io::optional(&operation.file(file)));
-    }
+        vault_archive: io::optional(&operation.file("config-vault-archive.json")),
+    };
     let path = operation.file("config-archive.json");
     match result {
         Ok(candidate) => {
             let submitted = submitted.context("missing original submission")?;
-            details.insert(
-                "reason".into(),
-                json!("config candidate validated in sys-config-validator"),
-            );
             let receipt = ArchivedConfiguration {
                 summary: ArchiveSummary {
                     schema: ArchiveSchema::V1,
@@ -237,7 +276,10 @@ pub(super) fn execute(request: Request) -> Result<()> {
                 submitted,
                 validated_candidate_sha256: candidate.archive_hash().clone(),
                 validation: candidate.validated().record().clone(),
-                details,
+                details: ArchiveSuccessEvidence {
+                    run: details,
+                    reason: "config candidate validated in sys-config-validator",
+                },
             };
             io::save(&path, &receipt)?;
             println!("{receipt}", receipt = serde_json::to_string(&receipt)?);
@@ -248,7 +290,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
                 schema: ArchiveSchema::V1,
                 status: CheckStatus::Failed,
                 reason: Some(format!("{error:#}")),
-                candidate_commit: commit,
+                candidate_commit: commit.clone(),
                 submitted,
                 validated_candidate_sha256,
                 validation: io::optional(&operation.file("config-candidate-validation.json")),

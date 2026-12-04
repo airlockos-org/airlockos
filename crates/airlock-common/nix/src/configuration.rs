@@ -581,7 +581,7 @@ pub struct ArchiveSummary {
 
 /// Protected archive result consumed by staged apply; older records lacking bindings fail closed.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ArchivedConfiguration {
+pub struct ArchivedConfiguration<Details = BTreeMap<String, Value>> {
     /// Archive outcome and its candidate identity.
     #[serde(flatten)]
     pub summary: ArchiveSummary,
@@ -593,10 +593,10 @@ pub struct ArchivedConfiguration {
     pub validation: ValidationRecord,
     /// Informational filenames, timings and vault results.
     #[serde(flatten)]
-    pub details: BTreeMap<String, Value>,
+    pub details: Details,
 }
 
-impl ArchivedConfiguration {
+impl<Details> ArchivedConfiguration<Details> {
     /// Refuse failed or contradictory archive summaries; actual artifacts still require independent validation.
     pub fn check(&self) -> Result<()> {
         if self.summary.status != CheckStatus::Passed
