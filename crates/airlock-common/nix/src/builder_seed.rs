@@ -1,6 +1,11 @@
 //! Shared builder seed metadata used by image preparation and the storage engine.
 
-use crate::{identity::FileHash, store_path::StorePath, wire::string_enum};
+use crate::{
+    configuration::OfflineInputs,
+    identity::FileHash,
+    store_path::{StoreArtifact, StorePath},
+    wire::string_enum,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -18,9 +23,33 @@ string_enum! {
 pub struct BuilderSeedInputs {
     /// Exact installed object roots that must be present in the registration.
     pub roots: Vec<StorePath>,
+    /// Provenance produced by the image derivation.
+    #[serde(flatten)]
+    pub provenance: BuilderSeedProvenance,
     /// Additional build-source diagnostics from the image derivation.
     #[serde(flatten)]
     pub details: BTreeMap<String, Value>,
+}
+
+/// Source and dependency identities measured when assembling the original builder seed.
+#[derive(Deserialize, Serialize)]
+pub struct BuilderSeedProvenance {
+    /// Native application source frozen into the seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applications: Option<StoreArtifact>,
+    /// Exact Cargo lock used to select dependencies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cargo_lock_sha256: Option<FileHash>,
+    /// Generated crate graph used to assemble the build inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crate_graph_sha256: Option<FileHash>,
+    /// Pinned flake inputs. An explicit null records a seed without offline sources.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub offline_inputs: Option<Option<OfflineInputs>>,
 }
 
 /// Image seed identity and accounting stored with its admitted builder generation.

@@ -497,7 +497,8 @@ mod tests {
         fs::write(&file, bytes)?;
         let inputs = json!({
             "roots": ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-source"],
-            "offline_inputs": {"preserved": true},
+            "offline_inputs": null,
+            "custom_diagnostic": {"preserved": true},
         });
         let seed = builder_seed(BuilderSeedInputs::deserialize(&inputs)?, &file, 80, 30)?;
         assert_eq!(

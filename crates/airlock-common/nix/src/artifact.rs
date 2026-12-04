@@ -32,7 +32,7 @@ use protocol::{
     Manifest, ManifestIdentity, MissingObjects, Object, ObjectIdentity, OfferedSource, Probe,
     ReceiverReply, Schema,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},

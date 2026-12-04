@@ -11,7 +11,8 @@ use super::{
 use airlock_deployment_core::retention::{ProtectedGenerations, Protection};
 use airlock_nix_core::{
     build_cache::{
-        BuildPublicationReceipt, BuilderDescriptor, BuilderSeed, BuilderSeedSchema, DOMAIN,
+        BuildPublicationReceipt, BuilderDescriptor, BuilderSeed, BuilderSeedProvenance,
+        BuilderSeedSchema, DOMAIN,
     },
     identity::{FileHash, GenerationId},
 };
@@ -73,6 +74,9 @@ pub(crate) fn release(protections: Vec<Protection>) -> Result<ReleasedBuildCache
 struct SeedInputsSummary {
     /// Count of exact roots checked in the seed registration.
     root_count: usize,
+    /// Source and dependency identities measured for the seed.
+    #[serde(flatten)]
+    provenance: BuilderSeedProvenance,
     /// Remaining source diagnostics from the seed.
     #[serde(flatten)]
     details: BTreeMap<String, Value>,
@@ -106,6 +110,7 @@ impl From<BuilderSeed> for SeedSummary {
             schema: seed.schema,
             inputs: SeedInputsSummary {
                 root_count: seed.inputs.roots.len(),
+                provenance: seed.inputs.provenance,
                 details,
             },
             registration_sha256: seed.registration_sha256,
