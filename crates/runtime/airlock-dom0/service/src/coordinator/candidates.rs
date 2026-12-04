@@ -256,7 +256,7 @@ impl Coordinator {
             host.system == r.manifest.host,
             "published host differs from candidate"
         );
-        let timings = host.timings.take().unwrap_or(json!({}));
+        let timings = host.timings.take().unwrap_or_default();
         manifest.host_pool = Some(host);
         manifest.source_release = Some(
             r.path

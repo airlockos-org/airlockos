@@ -14,6 +14,7 @@ use airlock_nix_core::{
     },
     review::{Decision, DeploymentPlan, Scope},
     root_artifact::RootDescriptor,
+    runtime::protocol::deployment::PlanningTimings,
 };
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, de::value::StrDeserializer};
@@ -434,7 +435,7 @@ pub struct MachineBinding {
     pub candidate: ReleasePath,
     /// Optional host publication diagnostics, whose keys vary by build and storage path.
     #[serde(default)]
-    pub timings: Value,
+    pub timings: PlanningTimings,
 }
 
 /// Guest-only admission context restricting a release to one VM.

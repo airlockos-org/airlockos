@@ -2,7 +2,10 @@
 //! The daemon and admission operations must open the same selected writable overlay.
 
 use crate::model::{GenerationId, StorePath};
-use airlock_nix_core::identity::{ClosureHash, FileHash};
+use airlock_nix_core::{
+    identity::{ClosureHash, FileHash},
+    runtime::protocol::deployment::PlanningTimings,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
@@ -60,7 +63,7 @@ pub struct HostReceipt {
     pub retired: Option<bool>,
     /// Publication timing is diagnostic and excluded from the durable identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timings: Option<Value>,
+    pub timings: Option<PlanningTimings>,
     /// Preserve extensions in the identity rather than silently dropping unclassified metadata.
     #[serde(flatten)]
     pub extensions: BTreeMap<String, Value>,

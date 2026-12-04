@@ -12,18 +12,15 @@ use airlock_machine_core::model::{
     GuestBackend, MANIFEST_SCHEMA, Manifest, NixosBackend, Topology, TransferredMachineAdmission,
 };
 use airlock_nix_core::{
-    admission::{
-        AdmissionReceipt, ArtifactTimings, ExpectedAdmission, GuestDeploymentRequest,
-        TransferCounts,
-    },
+    admission::{AdmissionReceipt, ArtifactTimings, ExpectedAdmission, GuestDeploymentRequest},
     identity::*,
     review::{DeploymentPlan, PreparedPlan},
     root_artifact::RootDescriptor,
     runtime::{
         progress,
         protocol::deployment::{
-            MachineDeploymentRequest, MachineDeploymentSchema, PlannedDeployment, ReleaseProfile,
-            StartedDeployment,
+            BuildSeconds, MachineDeploymentRequest, MachineDeploymentSchema, PlanReport,
+            PlannedDeployment, ReleaseProfile, StartedDeployment,
         },
     },
     state::{OperationLock, StateStore},
@@ -205,8 +202,8 @@ fn build_release(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Res
 #[serde(untagged)]
 pub(super) enum Outcome {
     Built(BuiltRelease),
-    Planned(PlannedDeployment),
-    Started(StartedDeployment),
+    Planned(PlannedDeployment<ControllerReport>),
+    Started(StartedDeployment<ControllerReport>),
 }
 
 /// A locally built release with its source identity and build-cache publication result.
@@ -224,10 +221,20 @@ pub(super) struct BuiltRelease {
 }
 
 impl Outcome {
-    fn planned_mut(&mut self) -> Result<&mut PlannedDeployment> {
+    fn planned_mut(&mut self) -> Result<&mut PlannedDeployment<ControllerReport>> {
         match self {
             Self::Planned(plan) => Ok(plan),
             Self::Started(started) => Ok(&mut started.planned),
+            Self::Built(_) => Err(Error::Message(
+                "unexpected build result in deployment".into(),
+            )),
+        }
+    }
+
+    fn save_deployment(&self, store: &StateStore, name: &str) -> Result<()> {
+        match self {
+            Self::Planned(reply) => records::save(store, name, reply),
+            Self::Started(reply) => records::save(store, name, reply),
             Self::Built(_) => Err(Error::Message(
                 "unexpected build result in deployment".into(),
             )),
@@ -258,19 +265,78 @@ impl Outcome {
     }
 }
 
-#[derive(Serialize)]
-struct GuestBuildReport {
-    /// Publication evidence for the guest's compiled artifacts.
-    build_publication: cache::PublicationRecord,
+/// Transport measurements and controller observations sent back to the caller.
+#[derive(Deserialize, Serialize)]
+pub(super) struct ControllerReport {
+    /// Effects-independent evidence produced by dom0, plus the combined counters.
+    #[serde(flatten)]
+    transport: PlanReport,
+    /// Evidence that the guest build cache was published.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_publication: Option<cache::PublicationRecord>,
+    /// Original producer evidence for candidate preparation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_preparation: Option<TransferredMachineAdmission>,
+    /// Elapsed time since candidate preparation began.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed_seconds: Option<f64>,
+    /// Transfer observations for each guest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guest_transfer: Option<BTreeMap<GuestName, GuestTransfer>>,
+    /// Root sizes grouped by content identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_inventory: Option<BTreeMap<String, RootSizes>>,
 }
 
-#[derive(Serialize)]
-struct PreparedBuildReport {
-    /// Time spent building during prepared apply, which reuses the existing build.
-    build_seconds: u64,
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A detached reply keeps its unit, measurements, and controller observations flat on the wire.
+    #[test]
+    fn planning_report_round_trips_the_existing_wire_fields() -> Result<()> {
+        let wire = json!({
+            "unit": "airlock-machine-deploy-123-456",
+            "plan": { "changed": [], "stop": [], "start": [], "host_reboot_required": false },
+            "paths_transferred": 1, "nar_bytes": 20, "compressed_bytes": 10,
+            "timings": { "prepared_check_seconds": 0.5, "host_publish_seconds": 1.5 },
+            "prepared_reused": true,
+            "build_seconds": 0,
+            "elapsed_seconds": 2.5,
+        });
+        assert!(
+            serde_json::from_value::<PlannedDeployment<ControllerReport>>(wire.clone()).is_err()
+        );
+        let mut started: StartedDeployment<ControllerReport> =
+            serde_json::from_value(wire.clone())?;
+        let report = started.planned.report_mut();
+        assert_eq!(
+            report
+                .transport
+                .counts
+                .map(|counts| counts.paths_transferred),
+            Some(1)
+        );
+        assert_eq!(report.elapsed_seconds, Some(2.5));
+        let encoded = serde_json::to_value(started)?;
+        for field in [
+            "unit",
+            "paths_transferred",
+            "nar_bytes",
+            "compressed_bytes",
+            "timings",
+            "prepared_reused",
+            "build_seconds",
+            "elapsed_seconds",
+        ] {
+            assert_eq!(encoded[field], wire[field], "{field}");
+        }
+        Ok(())
+    }
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct GuestTransfer {
     /// Whether an existing guest generation was reused.
     generation_reused: Option<bool>,
@@ -315,40 +381,12 @@ impl From<&AdmissionReceipt> for GuestTransfer {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct RootSizes {
     /// Logical size of the root before sparse encoding.
     logical_bytes: Option<u64>,
     /// Bytes allocated for the retained root.
     allocated_bytes: Option<u64>,
-}
-
-#[derive(Serialize)]
-struct MachineTimings {
-    /// Time spent querying package metadata on the controller.
-    machine_metadata_seconds: f64,
-    /// Measurements supplied by the receiver.
-    #[serde(flatten)]
-    receiver: serde_json::Map<String, Value>,
-}
-
-#[derive(Serialize)]
-struct MachineTransferReport {
-    /// Total object counts across preparation and plan or apply.
-    #[serde(flatten)]
-    counts: TransferCounts,
-    /// Original producer evidence for candidate preparation.
-    candidate_preparation: TransferredMachineAdmission,
-    /// Elapsed time since candidate preparation began.
-    elapsed_seconds: f64,
-    /// Combined controller and receiver measurements.
-    timings: MachineTimings,
-    /// Time measured during compilation.
-    build_seconds: f64,
-    /// Transfer observations grouped by guest.
-    guest_transfer: BTreeMap<GuestName, GuestTransfer>,
-    /// Root sizes grouped by content identity.
-    root_inventory: BTreeMap<String, RootSizes>,
 }
 
 pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Result<Outcome> {
@@ -404,17 +442,14 @@ pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -
         "airlock.Ctrl.GuestApply"
     };
     let mut outcome = progress::phase("planning_guest", || Outcome::rpc(service, &request, grant))?;
-    outcome.planned_mut()?.add_report(&GuestBuildReport {
-        build_publication: publication,
-    })?;
+    outcome.planned_mut()?.report_mut().build_publication = Some(publication);
 
-    records::save(
+    outcome.save_deployment(
         store,
         &name(
             grant,
             &format!("guest-{target}-{}", grant.header.action.as_str()),
         ),
-        &serde_json::to_value(&outcome)?,
     )?;
 
     Ok(outcome)
@@ -561,7 +596,7 @@ fn send_release(
 
     let plan_name = name(grant, "plan");
     if grant.header.action.is_apply() && records::record_path(&plan_name)?.try_exists()? {
-        let planned: PlannedDeployment = records::read_owned(&plan_name)?;
+        let planned: PlannedDeployment<ControllerReport> = records::read_owned(&plan_name)?;
         if let Some(prepared) = planned.prepared_for(&transport) {
             grant.check(lock)?;
             check_plan(planned.plan(), grant)?;
@@ -580,14 +615,9 @@ fn send_release(
                 },
                 grant,
             )?;
-            outcome
-                .planned_mut()?
-                .add_report(&PreparedBuildReport { build_seconds: 0 })?;
-            records::save(
-                store,
-                &name(grant, "apply"),
-                &serde_json::to_value(&outcome)?,
-            )?;
+            outcome.planned_mut()?.report_mut().transport.build_seconds =
+                Some(BuildSeconds::Whole(0));
+            outcome.save_deployment(store, &name(grant, "apply"))?;
             return Ok(outcome);
         }
     }
@@ -689,31 +719,26 @@ fn send_release(
     planning.complete();
     outcome = outcome.checked(grant)?;
 
-    let plan = outcome.planned_mut()?;
-    let counts = plan
-        .transfer_counts()?
+    let report = outcome.planned_mut()?.report_mut();
+    let counts = report
+        .transport
+        .counts
+        .ok_or_else(|| Error::Message("missing machine transfer counts".into()))?
         .checked_add(authorization.counts)
         .ok_or_else(|| Error::Message("transport metric overflow".into()))?;
-    let mut receiver = plan.timing_extensions();
-    receiver.remove("machine_metadata_seconds");
     let build: MachineBuildRecord = records::read_owned(&name(grant, "build"))?;
-    plan.add_report(&MachineTransferReport {
-        counts,
-        candidate_preparation: authorization,
-        elapsed_seconds: start.elapsed().as_secs_f64(),
-        timings: MachineTimings {
-            machine_metadata_seconds: metadata_seconds,
-            receiver,
-        },
-        build_seconds: build.build_seconds,
-        guest_transfer,
-        root_inventory,
-    })?;
-    records::save(
-        store,
-        &name(grant, action),
-        &serde_json::to_value(&outcome)?,
-    )?;
+    report.transport.counts = Some(counts);
+    report
+        .transport
+        .timings
+        .get_or_insert_with(Default::default)
+        .machine_metadata_seconds = Some(metadata_seconds);
+    report.transport.build_seconds = Some(BuildSeconds::Measured(build.build_seconds));
+    report.candidate_preparation = Some(authorization);
+    report.elapsed_seconds = Some(start.elapsed().as_secs_f64());
+    report.guest_transfer = Some(guest_transfer);
+    report.root_inventory = Some(root_inventory);
+    outcome.save_deployment(store, &name(grant, action))?;
 
     Ok(outcome)
 }

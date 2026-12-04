@@ -10,7 +10,6 @@ use crate::{
     wire::string_enum,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -122,16 +121,81 @@ impl TryFrom<String> for DeploymentUnit {
     }
 }
 
-/// Effects returned by a completed planning request and its transport-specific metadata.
+/// Measurements made during planning and artifact import, in seconds.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PlanningTimings {
+    /// Time spent validating the missing-object inventory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inventory_validation_seconds: Option<f64>,
+    /// Time spent receiving, decompressing and importing the payload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer_decompress_import_seconds: Option<f64>,
+    /// Time spent checking a previously prepared plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepared_check_seconds: Option<f64>,
+    /// Time spent querying package metadata on the controller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_metadata_seconds: Option<f64>,
+    /// Other named duration measurements reported by host publication.
+    #[serde(flatten)]
+    pub host: BTreeMap<String, f64>,
+}
+
+/// Time spent building, preserving the integer zero used when compilation was skipped.
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(try_from = "PlanFields")]
-pub struct PlannedDeployment(
-    /// Required effects and optional transport metadata.
-    PlanFields,
+#[serde(untagged)]
+pub enum BuildSeconds {
+    /// Whole seconds reported for an operation that skipped compilation.
+    Whole(
+        /// Seconds encoded as a JSON integer, normally zero.
+        u64,
+    ),
+    /// Measured time spent compiling artifacts, in seconds.
+    Measured(
+        /// Elapsed duration with subsecond precision.
+        f64,
+    ),
+}
+
+/// Fields reported by the guest and machine planning transports.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct PlanReport {
+    /// Transport version, included with machine release evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<MachineDeploymentSchema>,
+    /// Local candidate produced by machine admission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<PathBuf>,
+    /// Transfer counts, present for a machine transport.
+    #[serde(flatten)]
+    pub counts: Option<TransferCounts>,
+    /// Timing measurements collected for this route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<PlanningTimings>,
+    /// Whether a saved candidate passed a fresh state check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepared_reused: Option<bool>,
+    /// Whether the request changed only runtime settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_only: Option<bool>,
+    /// Time spent compiling artifacts, including zero for build-free routes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_seconds: Option<BuildSeconds>,
+}
+
+/// Effects returned by a completed planning request and its typed report.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(
+    try_from = "PlanFields<Report>",
+    bound(deserialize = "Report: Deserialize<'de>")
+)]
+pub struct PlannedDeployment<Report = PlanReport>(
+    /// Required effects and transport report.
+    PlanFields<Report>,
 );
 
 #[derive(Debug, Serialize, Deserialize)]
-struct PlanFields {
+struct PlanFields<Report> {
     /// Required on every successful plan, including a plan with no changes.
     plan: DeploymentPlan,
     /// Transport artifact tied to this plan, when the request transferred a release.
@@ -147,21 +211,23 @@ struct PlanFields {
     /// Candidate published by the local guest-plan endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     candidate: Option<PathBuf>,
-    /// Additional fields for the particular guest or machine transport.
+    /// A detached unit is only accepted by the activation reply.
+    #[serde(
+        rename = "unit",
+        default,
+        skip_serializing,
+        deserialize_with = "unexpected_unit"
+    )]
+    _unit: (),
+    /// Route-specific evidence carried at the top level on the wire.
     #[serde(flatten)]
-    details: Map<String, Value>,
+    report: Report,
 }
 
-impl TryFrom<PlanFields> for PlannedDeployment {
+impl<Report> TryFrom<PlanFields<Report>> for PlannedDeployment<Report> {
     type Error = Error;
 
-    fn try_from(fields: PlanFields) -> Result<Self> {
-        require(
-            ["unit", "plan", "source_release", "prepared", "candidate"]
-                .iter()
-                .all(|key| !fields.details.contains_key(*key)),
-            "planning metadata contains a reserved field",
-        )?;
+    fn try_from(fields: PlanFields<Report>) -> Result<Self> {
         require(
             fields.prepared.is_none() || fields.source_release.is_some(),
             "prepared plan is missing its transport release",
@@ -170,59 +236,29 @@ impl TryFrom<PlanFields> for PlannedDeployment {
     }
 }
 
-impl PlannedDeployment {
-    /// Assemble a planning result using the plan produced by the coordinator.
-    pub fn new(plan: DeploymentPlan, metadata: Value) -> Result<Self> {
-        PlanFields {
+/// Reject a detached unit when decoding a plan directly.
+fn unexpected_unit<'de, D: serde::Deserializer<'de>>(_: D) -> std::result::Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "unexpected unit in planning reply",
+    ))
+}
+
+impl<Report> PlannedDeployment<Report> {
+    /// Assemble a planning result with its transport report.
+    pub fn new(plan: DeploymentPlan, report: Report) -> Self {
+        Self(PlanFields {
             plan,
             source_release: None,
             prepared: None,
             candidate: None,
-            details: serde_json::from_value(metadata)?,
-        }
-        .try_into()
+            _unit: (),
+            report,
+        })
     }
 
-    /// Build a reply from a typed transport report while retaining the flat wire shape.
-    pub fn from_report(plan: DeploymentPlan, report: &impl Serialize) -> Result<Self> {
-        Self::new(plan, serde_json::to_value(report)?)
-    }
-
-    /// Add a typed observation to the reply without changing its validated effects.
-    pub fn add_report(&mut self, report: &impl Serialize) -> Result<()> {
-        let Value::Object(fields) = serde_json::to_value(report)? else {
-            return Err(Error::Message("deployment report must be an object".into()));
-        };
-        require(
-            ["unit", "plan", "source_release", "prepared", "candidate"]
-                .iter()
-                .all(|key| !fields.contains_key(*key)),
-            "deployment report contains a reserved field",
-        )?;
-        self.0.details.extend(fields);
-        Ok(())
-    }
-
-    /// Read the transfer measurements before adding counts from other stages.
-    pub fn transfer_counts(&self) -> Result<TransferCounts> {
-        Ok(TransferCounts::deserialize(
-            serde::de::value::MapDeserializer::new(
-                self.0
-                    .details
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value)),
-            ),
-        )?)
-    }
-
-    /// Preserve existing timing extensions when adding controller measurements.
-    pub fn timing_extensions(&self) -> Map<String, Value> {
-        self.0
-            .details
-            .get("timings")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default()
+    /// Borrow the report to add observations without changing the checked effects.
+    pub fn report_mut(&mut self) -> &mut Report {
+        &mut self.0.report
     }
 
     /// Bind the result to the transported release and its reusable plan, if one was saved.
@@ -267,10 +303,11 @@ fn prepared_token<'de, D: serde::Deserializer<'de>>(
 
 /// Receipt for a detached activation. The unit identifies the accepted start request.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct StartedDeployment {
-    /// Candidate effects associated with this activation.
-    #[serde(flatten)]
-    pub planned: PlannedDeployment,
+#[serde(bound(deserialize = "Report: Deserialize<'de>"))]
+pub struct StartedDeployment<Report = PlanReport> {
     /// Unit handed back only after systemd accepted the command.
     pub unit: DeploymentUnit,
+    /// Candidate effects associated with this activation.
+    #[serde(flatten)]
+    pub planned: PlannedDeployment<Report>,
 }

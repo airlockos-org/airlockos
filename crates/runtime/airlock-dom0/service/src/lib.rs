@@ -445,8 +445,8 @@ fn run(args: Args) -> Result<Value> {
             serde_json::to_value(
                 airlock_nix_core::runtime::protocol::deployment::PlannedDeployment::new(
                     c.inspect(&path)?,
-                    json!({}),
-                )?
+                    airlock_nix_core::runtime::protocol::deployment::PlanReport::default(),
+                )
                 .for_candidate(path),
             )?
         }
