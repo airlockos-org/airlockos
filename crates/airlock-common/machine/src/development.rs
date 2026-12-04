@@ -9,7 +9,6 @@ use airlock_nix_core::{
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
 
 /// Committed source of an installed boot entry. Legacy snapshots can omit the timestamp.
 #[derive(Clone, Deserialize, Serialize)]
@@ -19,9 +18,6 @@ pub struct BootSource {
     /// Timestamp used by boot-menu presentation when supplied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<u64>,
-    /// Informational details retained across development observation.
-    #[serde(flatten)]
-    pub details: BTreeMap<String, Value>,
 }
 
 /// Runtime state sampled by the read-only dom0 development observer.

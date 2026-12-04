@@ -82,7 +82,6 @@ pub(super) fn format(
                         .context("missing boot timestamp")?
                         .parse()?,
                 ),
-                details: BTreeMap::new(),
             })
         })
         .transpose()?;

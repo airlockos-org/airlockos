@@ -202,29 +202,18 @@ impl AssignmentOptions {
 }
 
 /// Required shape of an assignment with no custom options.
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(try_from = "std::collections::BTreeMap<String, serde::de::IgnoredAny>")]
 pub struct EmptyOptions {}
 
-impl<'de> Deserialize<'de> for EmptyOptions {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct EmptyObject;
+impl TryFrom<std::collections::BTreeMap<String, serde::de::IgnoredAny>> for EmptyOptions {
+    type Error = &'static str;
 
-        impl<'de> serde::de::Visitor<'de> for EmptyObject {
-            type Value = EmptyOptions;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("an empty PCI options object")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
-                    return Err(serde::de::Error::custom("custom PCI options"));
-                }
-
-                Ok(EmptyOptions {})
-            }
+    fn try_from(options: std::collections::BTreeMap<String, serde::de::IgnoredAny>) -> Result<Self, Self::Error> {
+        if options.is_empty() {
+            Ok(Self {})
+        } else {
+            Err("custom PCI options")
         }
-
-        decoder.deserialize_map(EmptyObject)
     }
 }
