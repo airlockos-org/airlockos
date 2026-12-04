@@ -133,10 +133,15 @@ impl Setup {
             peers.rules(name, json!([{}]))?;
         }
         let launcher = peers.path("bin/airlock-setup-config");
-        fs::copy(
-            common::binary("AIRLOCK_EXEC_BIN", "airlock-exec"),
-            &launcher,
-        )?;
+        // Keep the writable executable descriptor in the copy process. A
+        // concurrently forked fixture must never inherit it from the test runner.
+        common::run(
+            Command::new("cp")
+                .arg(common::binary("AIRLOCK_EXEC_BIN", "airlock-exec"))
+                .arg(&launcher),
+            None,
+        )?
+        .checked()?;
         fs::write(
             peers.path("bin/airlock-setup-config.json"),
             serde_json::to_vec(&json!({
