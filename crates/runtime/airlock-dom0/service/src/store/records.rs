@@ -4,7 +4,7 @@
 use super::{fs::*, root, views};
 use airlock_nix_core::identity::GenerationId;
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     fs,
     os::unix::fs::symlink,
@@ -188,9 +188,45 @@ pub(super) struct RetirementReceipt {
     domain: String,
     /// Issued number which must not be reused.
     generation: GenerationId,
+    /// Paths and observations recorded for retirement or discard.
+    #[serde(flatten)]
+    evidence: RetirementEvidence,
     /// Informational paths and discard details, including older records without paths.
     #[serde(flatten)]
     details: serde_json::Map<String, Value>,
+}
+
+/// Diagnostic observations recorded alongside the durable retirement state.
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct RetirementEvidence {
+    /// Pool containing the generation selected for retirement.
+    #[serde(
+        default,
+        deserialize_with = "manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) pool_root: Option<Option<PathBuf>>,
+    /// Manifest present before explicit retirement.
+    #[serde(
+        default,
+        deserialize_with = "manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) manifest: Option<Option<PathBuf>>,
+    /// Cause of an admission discard.
+    #[serde(
+        default,
+        deserialize_with = "manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) reason: Option<Option<String>>,
+    /// Time at which a discarded admission was recorded.
+    #[serde(
+        default,
+        deserialize_with = "manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) discarded_at: Option<Option<String>>,
 }
 
 impl RetirementReceipt {
@@ -199,14 +235,15 @@ impl RetirementReceipt {
         status: RetirementStatus,
         domain: &str,
         generation: u64,
-        details: serde_json::Map<String, Value>,
+        evidence: RetirementEvidence,
     ) -> Result<Self> {
         Ok(Self {
             schema: RetirementSchema::V1,
             status,
             domain: component(domain)?.to_owned(),
             generation: generation.try_into()?,
-            details,
+            evidence,
+            details: Default::default(),
         })
     }
 }
@@ -237,15 +274,14 @@ pub(super) fn forget(root: &Path, domain: &str, generation: u64, reason: &str) -
     let path = manifest_path(root, domain, generation)?;
     let (receipt, prior) = retirement(root, domain, generation)?;
     if prior.is_none() {
-        let details = [
-            ("reason".into(), json!(reason)),
-            ("discarded_at".into(), json!(now())),
-        ]
-        .into_iter()
-        .collect();
+        let evidence = RetirementEvidence {
+            reason: Some(Some(reason.to_owned())),
+            discarded_at: Some(Some(now())),
+            ..RetirementEvidence::default()
+        };
         write(
             &receipt,
-            &RetirementReceipt::new(RetirementStatus::Discarded, domain, generation, details)?,
+            &RetirementReceipt::new(RetirementStatus::Discarded, domain, generation, evidence)?,
             0o644,
         )?;
     }

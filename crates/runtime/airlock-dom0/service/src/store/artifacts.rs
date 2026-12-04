@@ -745,7 +745,8 @@ fn admit(
             builder: None,
             build_seed: None,
             previous_generation: Some(previous.map(GenerationId::try_from).transpose()?),
-            diagnostics: [("created_at".into(), json!(now()))].into(),
+            created_at: Some(Some(now())),
+            diagnostics: Default::default(),
         };
         let mut generation_manifest = GenerationManifest::prepared(
             &namespace,

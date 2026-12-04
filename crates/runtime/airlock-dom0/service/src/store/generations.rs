@@ -2,7 +2,7 @@
 //! Retention and retirement are separate from selection so rollback and running guests stay safe.
 
 use super::records::{
-    RetirementReceipt, RetirementStatus,
+    RetirementEvidence, RetirementReceipt, RetirementStatus,
     manifest::{
         GenerationDetails, GenerationKernel, GenerationManifest, GenerationRoot, Retention, Status,
         StoreView,
@@ -372,7 +372,8 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         builder: None,
         build_seed: None,
         previous_generation: Some(previous.map(TryInto::try_into).transpose()?),
-        diagnostics: [("created_at".into(), json!(now()))].into(),
+        created_at: Some(Some(now())),
+        diagnostics: Default::default(),
     };
     let mut manifest = GenerationManifest::prepared(
         args.domain,
@@ -820,14 +821,13 @@ pub(super) fn retire(root: &Path, domain: &str, generation: u64) -> Result<Value
                         .is_some_and(|v| v.status == RetirementStatus::Retiring))),
         "generation is not current"
     );
-    let details = [
-        ("pool_root".into(), json!(root)),
-        ("manifest".into(), json!(path)),
-    ]
-    .into_iter()
-    .collect();
+    let evidence = RetirementEvidence {
+        pool_root: Some(Some(root.to_owned())),
+        manifest: Some(Some(path.clone())),
+        ..RetirementEvidence::default()
+    };
     let mut result =
-        RetirementReceipt::new(RetirementStatus::Retiring, domain, generation, details)?;
+        RetirementReceipt::new(RetirementStatus::Retiring, domain, generation, evidence)?;
     write(&receipt, &result, 0o644)?;
     let retention = manifest
         .retention

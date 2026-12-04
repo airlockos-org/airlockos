@@ -193,6 +193,13 @@ pub(in crate::store) struct GenerationDetails {
         skip_serializing_if = "Option::is_none"
     )]
     pub(in crate::store) previous_generation: Option<Option<GenerationId>>,
+    /// Time at which admission recorded the generation metadata.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::store) created_at: Option<Option<String>>,
     /// Remaining generation metadata retained across recovery and retention updates.
     #[serde(flatten)]
     pub(in crate::store) diagnostics: BTreeMap<String, Value>,
@@ -243,7 +250,7 @@ pub(in crate::store) struct GenerationManifest {
 }
 
 /// A present field must contain a value of the indicated type.
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     decoder: D,
 ) -> std::result::Result<Option<T>, D::Error> {
     T::deserialize(decoder).map(Some)
