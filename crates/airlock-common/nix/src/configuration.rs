@@ -1121,13 +1121,13 @@ impl MaterializedDomain {
 }
 
 /// Location supplied by the typed source inventories in topology and system documents.
-pub enum SourceLocation<'a> {
+pub enum SourceLocation {
     /// Template key in the topology.
-    Template(&'a str),
+    Template(String),
     /// Linux domain and its declared source-bearing backend component.
     Linux {
         /// Evaluated domain identity.
-        domain: &'a str,
+        domain: String,
         /// Component named by the Linux source inventory.
         component: &'static str,
     },
@@ -1135,7 +1135,7 @@ pub enum SourceLocation<'a> {
     Host(&'static str),
 }
 
-impl SourceLocation<'_> {
+impl SourceLocation {
     fn path(&self) -> Vec<&str> {
         match self {
             Self::Template(name) => vec!["templates", name],
@@ -1145,17 +1145,49 @@ impl SourceLocation<'_> {
     }
 
     /// Locate the original descriptor without creating missing fields.
-    fn descriptor<'a>(&self, document: &'a Value) -> Option<&'a Value> {
+    pub fn descriptor<'a>(&self, document: &'a Value) -> Option<&'a Value> {
         self.path()
             .into_iter()
             .try_fold(document, |value, key| value.get(key))
     }
 
     /// Locate only the source descriptor selected by the declaration inventory.
-    pub fn descriptor_mut<'a>(&self, document: &'a mut Value) -> Option<&'a mut Value> {
+    fn descriptor_mut<'a>(&self, document: &'a mut Value) -> Option<&'a mut Value> {
         self.path()
             .into_iter()
             .try_fold(document, |value, key| value.get_mut(key))
+    }
+}
+
+/// Replacement for the source fields of one declared artifact.
+pub struct SourceUpdate {
+    /// Coordinate of the source-bearing descriptor.
+    pub location: SourceLocation,
+    /// Resolved local path to publish in place of the source reference.
+    pub source: PathBuf,
+}
+
+impl SourceUpdate {
+    /// Apply source updates without changing any other fields or creating missing descriptors.
+    pub fn apply_all(updates: &[Self], topology: &mut Value, system: &mut Value) -> Result<()> {
+        for update in updates {
+            let document = match update.location {
+                SourceLocation::Host(_) => &mut *system,
+                _ => &mut *topology,
+            };
+            let descriptor = update
+                .location
+                .descriptor_mut(document)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| invalid("source update names a missing descriptor"))?;
+            let source = update
+                .source
+                .to_str()
+                .ok_or_else(|| invalid("resolved source path is not UTF-8"))?;
+            descriptor.insert("source".into(), Value::String(source.into()));
+            descriptor.insert("source_ref".into(), Value::Null);
+        }
+        Ok(())
     }
 }
 
@@ -1345,14 +1377,17 @@ impl ValidatedConfiguration {
         &self.raw.system
     }
 
-    /// Seal actual resolver outputs while retaining this exact validated input identity.
+    /// Apply typed resolver updates to the checked input and seal the resulting documents.
     /// Source-reference resolution itself remains ordinary Rust and external Nix execution.
-    pub fn resolved(self, topology: &Value, system: &Value) -> Result<ResolvedConfiguration> {
-        let topology = serde_json::to_vec(topology).map_err(|source| Error::Json {
+    pub fn resolved(self, updates: &[SourceUpdate]) -> Result<ResolvedConfiguration> {
+        let mut topology = self.documents.topology.clone();
+        let mut system = self.documents.system.clone();
+        SourceUpdate::apply_all(updates, &mut topology, &mut system)?;
+        let topology = serde_json::to_vec(&topology).map_err(|source| Error::Json {
             path: "resolved topology".into(),
             source,
         })?;
-        let system = serde_json::to_vec(system).map_err(|source| Error::Json {
+        let system = serde_json::to_vec(&system).map_err(|source| Error::Json {
             path: "resolved system".into(),
             source,
         })?;

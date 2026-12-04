@@ -7,7 +7,7 @@ use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
         DomainMaterializations, MaterializedDomain, ResolvedConfiguration, SourceBuildSchema,
-        SourceLocation, ValidatedConfiguration,
+        SourceLocation, SourceUpdate, ValidatedConfiguration,
         system::{Dom0, Profile, SourceDescriptor, activation_path, direct_path},
         topology::TopologySources,
     },
@@ -210,16 +210,16 @@ impl Resolver<'_> {
     /// Resolve a build reference or retain a direct source, updating only that descriptor.
     fn resolve(
         &mut self,
-        descriptor: &mut Value,
+        descriptor: &Value,
         declared: &SourceDescriptor,
         kind: &str,
         owner: &str,
         schema: SourceBuildSchema,
-    ) -> Result<()> {
+    ) -> Result<Option<PathBuf>> {
         let direct = declared.direct()?;
         let reference = declared.source_ref.as_ref();
         if reference.is_none() && (direct.is_none() || schema == SourceBuildSchema::Template) {
-            return Ok(());
+            return Ok(None);
         }
         let requirements = Requirements::read(kind, descriptor)?;
         let family = schema.family();
@@ -354,9 +354,7 @@ impl Resolver<'_> {
             validate(kind, &physical(&resolved), &requirements)?;
             resolved
         };
-        descriptor["source"] = serde_json::to_value(source)?;
-        descriptor["source_ref"] = Value::Null;
-        Ok(())
+        Ok(Some(source))
     }
 }
 
@@ -368,18 +366,24 @@ pub(super) fn execute(request: Request) -> Result<()> {
         dom0: Option<Dom0>,
     }
 
-    let topology: Value = crate::state::configuration(&request.topology)?;
-    let system: Value = crate::state::configuration(&request.system)?;
+    let mut topology: Value = crate::state::configuration(&request.topology)?;
+    let mut system: Value = crate::state::configuration(&request.system)?;
     let sources = TopologySources::deserialize(&topology)?;
     let host = HostSources::deserialize(&system)?;
-    resolve(
+    let mut operation = Operation::new("config-resolve")?;
+    let updates = resolve(
+        &mut operation,
         &request.worktree,
         &request.commit,
-        topology,
-        system,
+        &topology,
+        &system,
         &sources,
         host.dom0.as_ref(),
     )?;
+    SourceUpdate::apply_all(&updates, &mut topology, &mut system)?;
+    io::save(&operation.file("config-apply-topology.json"), &topology)?;
+    io::save(&operation.file("config-apply-system.json"), &system)?;
+    finish_resolution(&operation, &topology, sources.linux_domains())?;
     Ok(())
 }
 
@@ -388,11 +392,13 @@ pub(super) fn validated(
     candidate: ValidatedConfiguration,
     worktree: &Path,
 ) -> Result<ResolvedConfiguration> {
-    let (topology, system) = resolve(
+    let operation = &mut Operation::new("config-resolve")?;
+    let updates = resolve(
+        operation,
         worktree,
         &candidate.identity().source.commit,
-        candidate.topology().clone(),
-        candidate.system().clone(),
+        candidate.topology(),
+        candidate.system(),
         candidate.topology_sources(),
         Some(candidate.host_declaration()),
     )?;
@@ -405,7 +411,12 @@ pub(super) fn validated(
         operation.file("config-apply-system-validated.json"),
         candidate.system_bytes(),
     )?;
-    let resolved = candidate.resolved(&topology, &system)?;
+    let domains = candidate
+        .topology_sources()
+        .linux_domains()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let resolved = candidate.resolved(&updates)?;
     fs::write(
         operation.file("config-apply-topology.json"),
         resolved.topology_bytes(),
@@ -414,6 +425,8 @@ pub(super) fn validated(
         operation.file("config-apply-system.json"),
         resolved.system_bytes(),
     )?;
+    let topology = serde_json::from_slice(resolved.topology_bytes())?;
+    finish_resolution(&operation, &topology, domains.iter().map(String::as_str))?;
     io::save(
         &operation.file("config-apply-resolution.json"),
         &serde_json::to_value(resolved.record())?,
@@ -423,21 +436,21 @@ pub(super) fn validated(
 
 /// Run the existing source resolver; the administrative CLI retains its separate explicit unvalidated entry point.
 fn resolve(
+    operation: &mut Operation,
     worktree: &Path,
     commit: &GitRevision,
-    mut topology: Value,
-    mut system: Value,
+    topology: &Value,
+    system: &Value,
     sources: &TopologySources,
     host: Option<&Dom0>,
-) -> Result<(Value, Value)> {
-    let mut operation = Operation::new("config-resolve")?;
+) -> Result<Vec<SourceUpdate>> {
     io::save(
         &operation.file("config-apply-topology-validated.json"),
-        &topology,
+        topology,
     )?;
     io::save(
         &operation.file("config-apply-system-validated.json"),
-        &system,
+        system,
     )?;
     for schema in [
         SourceBuildSchema::Template,
@@ -459,41 +472,54 @@ fn resolve(
     }
     let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
     let mut resolver = Resolver {
-        operation: &mut operation,
+        operation,
         worktree,
         retained: state.join("sources").join(commit.as_str()),
     };
+    let mut updates = Vec::new();
     for (location, declared) in sources.source_locations() {
-        let (component, owner, schema) = match location {
-            SourceLocation::Template(name) => ("template", name, SourceBuildSchema::Template),
+        let (component, owner, schema) = match &location {
+            SourceLocation::Template(name) => {
+                ("template", name.as_str(), SourceBuildSchema::Template)
+            }
             SourceLocation::Linux { domain, component } => {
-                (component, domain, SourceBuildSchema::LinuxDomain)
+                (*component, domain.as_str(), SourceBuildSchema::LinuxDomain)
             }
             SourceLocation::Host(_) => {
                 unreachable!("topology sources describe guests and templates")
             }
         };
         let descriptor = location
-            .descriptor_mut(&mut topology)
+            .descriptor(topology)
             .context("missing declared topology source")?;
-        resolver.resolve(descriptor, declared, component, owner, schema)?;
+        if let Some(source) = resolver.resolve(descriptor, declared, component, owner, schema)? {
+            updates.push(SourceUpdate { location, source });
+        }
     }
     for (component, declared) in host.into_iter().flat_map(Dom0::sources) {
-        let descriptor = SourceLocation::Host(component)
-            .descriptor_mut(&mut system)
+        let location = SourceLocation::Host(component);
+        let descriptor = location
+            .descriptor(system)
             .context("missing declared host source")?;
-        resolver.resolve(
+        if let Some(source) = resolver.resolve(
             descriptor,
             declared,
             component,
             "dom0",
             SourceBuildSchema::System,
-        )?;
+        )? {
+            updates.push(SourceUpdate { location, source });
+        }
     }
-    io::save(&operation.file("config-apply-topology.json"), &topology)?;
-    io::save(&operation.file("config-apply-system.json"), &system)?;
-    let domains = sources
-        .linux_domains()
+    Ok(updates)
+}
+
+fn finish_resolution<'a>(
+    operation: &Operation,
+    topology: &Value,
+    domains: impl Iterator<Item = &'a str>,
+) -> Result<()> {
+    let domains = domains
         .map(|name| -> Result<_> {
             Ok(MaterializedDomain::from_domain(
                 name.parse()?,
@@ -512,5 +538,5 @@ fn resolve(
         &operation.file("config-apply-topology.json"),
         &operation.file("config-apply-domain-references.json"),
     )?;
-    Ok((topology, system))
+    Ok(())
 }

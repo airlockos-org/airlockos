@@ -177,7 +177,7 @@ fn submission_manifest_bundle_and_all_evaluated_content_must_agree() {
 
 #[test]
 fn resolution_retry_retains_original_input_and_exact_outputs() {
-    let resolved = validated().resolved(&topology(), &system()).unwrap();
+    let resolved = validated().resolved(&[]).unwrap();
     let record = serde_json::to_value(resolved.record()).unwrap();
     let original_topology = resolved.topology_bytes().to_vec();
     let original_system = resolved.system_bytes().to_vec();
@@ -217,13 +217,30 @@ fn resolution_retry_retains_original_input_and_exact_outputs() {
 
 #[test]
 fn resolution_cannot_add_vm_policy_or_host_actions() {
+    let resolved = validated().resolved(&[]).unwrap();
+    let reject = |topology: Value, system: Value| {
+        let topology = serde_json::to_vec(&topology).unwrap();
+        let system = serde_json::to_vec(&system).unwrap();
+        let mut record = serde_json::to_value(resolved.record()).unwrap();
+        record["topology"] = json!(content_hash(&topology));
+        record["system"] = json!(content_hash(&system));
+        assert!(
+            ResolvedConfiguration::restore(
+                validated(),
+                serde_json::from_value(record).unwrap(),
+                topology,
+                system,
+            )
+            .is_err()
+        );
+    };
     let mut extra_vm = topology();
     extra_vm["domains"]["unrequested"] = json!({"class":"StandaloneVM"});
-    assert!(validated().resolved(&extra_vm, &system()).is_err());
+    reject(extra_vm, system());
     let mut policy = topology();
     policy["qrexec_policy"]["rules"] = json!([{"action":"allow"}]);
-    assert!(validated().resolved(&policy, &system()).is_err());
+    reject(policy, system());
     let mut host = system();
     host["plan"]["live_actions"] = json!([{"type":"unrequested-action"}]);
-    assert!(validated().resolved(&topology(), &host).is_err());
+    reject(topology(), host);
 }
