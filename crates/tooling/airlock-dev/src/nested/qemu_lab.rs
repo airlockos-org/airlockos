@@ -12,7 +12,6 @@ use airlock_nix_core::{
 use clap::Args as ClapArgs;
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     net::TcpListener,
@@ -161,7 +160,7 @@ struct InstanceStatus {
     // Directory where launch and build diagnostics are written.
     logs: PathBuf,
     // QEMU's runtime status or the synthetic status for an absent process.
-    qemu: Value,
+    qemu: qmp::RunStatus,
     // Advisory observation of the lifecycle lock, provided by explicit status requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     operation_active: Option<bool>,
@@ -279,7 +278,7 @@ impl Instance {
         let record = self.record()?;
         let qemu = match self.monitor()? {
             Some(mut monitor) => monitor.command("query-status")?,
-            None => json!({"status":"stopped","running":false}),
+            None => qmp::RunStatus::stopped(),
         };
         Ok(InstanceStatus {
             schema: record.is_none().then_some(InstanceSchema::V1),

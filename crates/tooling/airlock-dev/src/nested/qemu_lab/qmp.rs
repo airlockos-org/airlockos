@@ -3,6 +3,7 @@
 use super::*;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use std::{
+    collections::BTreeMap,
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixStream,
 };
@@ -13,29 +14,78 @@ pub(super) struct Monitor {
     input: BufReader<UnixStream>,
 }
 
-/// QMP's envelope distinguishes errors, command replies and asynchronous observations.
-#[derive(Deserialize)]
-#[serde(untagged)]
+/// One command for the argument-free QMP operations used by the lab.
+#[derive(Serialize)]
+struct CommandRequest<'a> {
+    /// Exact QMP command name to execute.
+    execute: &'a str,
+}
+
+/// QMP message with exactly one of the protocol's four discriminating fields.
 enum Message<T> {
-    Error {
-        // QEMU supplies error-specific fields for display.
-        error: Value,
-    },
-    Reply {
-        // Command-specific payload, including explicit null when returned by QEMU.
-        #[serde(rename = "return")]
-        result: T,
-    },
-    Event {
-        // Event name, with no bearing on the command in flight.
-        #[serde(rename = "event")]
-        _event: String,
-    },
-    Greeting {
-        // Initial monitor capabilities, left to QEMU's negotiation command.
-        #[serde(rename = "QMP")]
-        _greeting: IgnoredAny,
-    },
+    Error(Value),
+    Reply(T),
+    Event,
+    Greeting,
+}
+
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct Envelope<T> {
+    /// QEMU-provided error fields, including error-specific diagnostics.
+    #[serde(default, deserialize_with = "present")]
+    error: Option<Value>,
+    /// Command-specific payload, including an explicit null result.
+    #[serde(default, rename = "return", deserialize_with = "present")]
+    result: Option<T>,
+    /// Name of an asynchronous QEMU event.
+    #[serde(default, deserialize_with = "present")]
+    event: Option<String>,
+    /// Monitor negotiation data owned by QEMU.
+    #[serde(default, rename = "QMP", deserialize_with = "present")]
+    greeting: Option<BTreeMap<String, IgnoredAny>>,
+}
+
+/// Retain the presence of the discriminator even when the reply payload is null.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    decoder: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(decoder).map(Some)
+}
+
+impl<T> Envelope<T> {
+    fn classify(self) -> Result<Message<T>> {
+        match (self.error, self.result, self.event, self.greeting) {
+            (Some(error), None, None, None) => Ok(Message::Error(error)),
+            (None, Some(result), None, None) => Ok(Message::Reply(result)),
+            (None, None, Some(_), None) => Ok(Message::Event),
+            (None, None, None, Some(_)) => Ok(Message::Greeting),
+            _ => anyhow::bail!("invalid QMP envelope: expected exactly one message kind"),
+        }
+    }
+}
+
+/// Observed execution state and additional run-state details reported by QEMU.
+#[derive(Deserialize, Serialize)]
+pub(super) struct RunStatus {
+    /// Current execution state as spelled by QEMU.
+    status: String,
+    /// Whether the guest can execute instructions.
+    running: bool,
+    /// Additional fields such as single-step mode retained for display.
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
+}
+
+impl RunStatus {
+    /// Represent an instance whose QMP socket is absent.
+    pub(super) fn stopped() -> Self {
+        Self {
+            status: "stopped".into(),
+            running: false,
+            extensions: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -65,7 +115,7 @@ impl Monitor {
             input: BufReader::new(socket),
         };
         ensure!(
-            matches!(monitor.message::<IgnoredAny>()?, Message::Greeting { .. }),
+            matches!(monitor.message::<IgnoredAny>()?, Message::Greeting),
             "invalid QMP greeting"
         );
         monitor.command::<IgnoredAny>("qmp_capabilities")?;
@@ -79,14 +129,14 @@ impl Monitor {
 
     /// Execute one argument-free lifecycle command, ignoring asynchronous event notifications.
     pub(super) fn command<T: DeserializeOwned>(&mut self, operation: &str) -> Result<T> {
-        serde_json::to_writer(self.input.get_mut(), &json!({"execute":operation}))?;
+        serde_json::to_writer(self.input.get_mut(), &CommandRequest { execute: operation })?;
         self.input.get_mut().write_all(b"\n")?;
         loop {
             match self.message()? {
-                Message::Error { error } => anyhow::bail!("QMP {operation}: {error}"),
-                Message::Reply { result } => return Ok(result),
-                Message::Event { .. } => (),
-                Message::Greeting { .. } => {
+                Message::Error(error) => anyhow::bail!("QMP {operation}: {error}"),
+                Message::Reply(result) => return Ok(result),
+                Message::Event => (),
+                Message::Greeting => {
                     anyhow::bail!("unexpected QMP greeting after negotiation")
                 }
             }
@@ -102,9 +152,54 @@ impl Monitor {
             count > 0 && count <= 65536,
             "missing or oversized QMP reply"
         );
-        Ok(airlock_nix_core::state::parse_json(
-            message.as_bytes(),
-            Path::new("<QMP>"),
-        )?)
+        let envelope: Envelope<T> =
+            airlock_nix_core::state::parse_json(message.as_bytes(), Path::new("<QMP>"))?;
+        envelope.classify()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Socket replies retain QEMU fields while asynchronous events stay separate.
+    #[test]
+    fn qmp_command_skips_events_and_preserves_run_state_extensions() -> Result<()> {
+        let (socket, mut peer) = UnixStream::pair()?;
+        let timeout = Duration::from_secs(1);
+        socket.set_read_timeout(Some(timeout))?;
+        peer.set_read_timeout(Some(timeout))?;
+        peer.write_all(
+            br#"{"event":"STOP","data":{"reason":"paused"}}
+{"return":{"status":"paused","running":false,"singlestep":true}}
+"#,
+        )?;
+        let mut monitor = Monitor {
+            input: BufReader::new(socket),
+        };
+        let status: RunStatus = monitor.command("query-status")?;
+        assert_eq!(
+            serde_json::to_value(status)?,
+            serde_json::json!({"status":"paused","running":false,"singlestep":true})
+        );
+        assert_eq!(
+            serde_json::to_value(RunStatus::stopped())?,
+            serde_json::json!({"status":"stopped","running":false})
+        );
+        let mut request = String::new();
+        BufReader::new(&peer).read_line(&mut request)?;
+        assert_eq!(request, "{\"execute\":\"query-status\"}\n");
+        Ok(())
+    }
+
+    /// A mixed event/reply cannot satisfy a command, even if the reply is null.
+    #[test]
+    fn qmp_envelope_discriminates_null_replies_and_rejects_ambiguous_messages() -> Result<()> {
+        let null: Envelope<Value> = serde_json::from_str(r#"{"return":null}"#)?;
+        assert!(matches!(null.classify()?, Message::Reply(Value::Null)));
+
+        let mixed: Envelope<Value> = serde_json::from_str(r#"{"return":null,"event":"STOP"}"#)?;
+        assert!(mixed.classify().is_err());
+        Ok(())
     }
 }
