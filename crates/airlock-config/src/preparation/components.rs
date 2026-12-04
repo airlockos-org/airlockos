@@ -132,22 +132,28 @@ pub(crate) fn export(machine: &MachineSnapshot, directory: &Path, profile: &str)
     Ok(())
 }
 
-/// Render literal fetcher attributes from Nix's JSON lock schema, using serde and Rusix.
-/// Nested declarations are deliberately unsupported here and use the broad source boundary.
-fn declaration(fields: BTreeMap<String, Value>) -> Result<NixValue> {
-    let mut result = Vec::new();
-    for (key, value) in fields {
+/// Nix fetcher values the native source projection can render without evaluating source.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FetcherLiteral {
+    /// A textual fetcher argument.
+    Text(String),
+    /// A boolean fetcher option.
+    Flag(bool),
+    /// A signed Nix integer.
+    Integer(i64),
+}
+
+/// Render the selected input as literal Rusix attributes.
+fn declaration(fields: BTreeMap<String, FetcherLiteral>) -> NixValue {
+    NixValue::record(fields.into_iter().map(|(key, value)| {
         let literal = match value {
-            Value::String(value) => NixValue::from(value.clone()),
-            Value::Bool(value) => NixValue::from(value),
-            Value::Number(value) => {
-                NixValue::from(value.as_i64().ok_or("unsupported input integer")?)
-            }
-            _ => return Err("component input requires a broader lock context".into()),
+            FetcherLiteral::Text(value) => NixValue::from(value),
+            FetcherLiteral::Flag(value) => NixValue::from(value),
+            FetcherLiteral::Integer(value) => NixValue::from(value),
         };
-        result.push((key, literal));
-    }
-    Ok(NixValue::record(result))
+        (key, literal)
+    }))
 }
 
 const NATIVE_INPUTS: [&str; 3] = ["nixpkgs", "nixpkgs-libvirt_10_5", "hermit-xen"];
@@ -158,7 +164,7 @@ struct ProjectionNode {
     #[serde(default)]
     inputs: BTreeMap<String, LockInput>,
     // Literal fetcher settings used to regenerate a native flake input declaration.
-    original: Option<BTreeMap<String, Value>>,
+    original: Option<BTreeMap<String, FetcherLiteral>>,
 }
 
 /// Describe only native compilation; no synthetic release revision or boot descriptor is created.
@@ -183,7 +189,7 @@ fn native_flake(
             declaration(
                 node.original
                     .ok_or("missing original flake input declaration")?,
-            )?,
+            ),
         ));
         bindings.insert(name.into(), id.clone());
     }
