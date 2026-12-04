@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 /// Physical coordinates recorded for one version of an object's placement.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(in crate::store) struct RecordedExtent {
     /// Segment identity used to resolve the backing relative to the physical pool.
     pub(in crate::store) segment_id: String,
@@ -48,7 +48,7 @@ impl RecordedExtent {
 }
 
 /// Whether a placement is selected for new readers or retained for existing views.
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Status {
     /// The sole current location for this object.
@@ -58,7 +58,7 @@ enum Status {
 }
 
 /// One placement and its durable publication history.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(in crate::store) struct Entry {
     /// Whether this placement is currently selected.
     status: Status,
@@ -98,6 +98,7 @@ impl Entry {
 }
 
 /// A decoded location record with exactly one current coordinate set.
+#[derive(Clone)]
 pub(in crate::store) struct History {
     /// Current and retired placements in publication order.
     entries: Vec<Entry>,

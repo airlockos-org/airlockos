@@ -1,6 +1,6 @@
 //! Shared identity of the retained object record and its physical tar fragment.
 
-use super::{entry, now, record::wire_string};
+use super::{History, entry, now, record::wire_string};
 use airlock_nix_core::identity::TreeHash;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,39 @@ pub(super) enum ObjectSchema {
     V2,
 }
 
+/// Physical placement from the mirror, paired with the full canonical field set.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(try_from = "Value", into = "Value")]
+pub(in crate::store) struct Placement {
+    /// Exact nested fragment evidence used in snapshot and replacement comparisons.
+    pub(in crate::store) document: Value,
+    /// Validated current and previous segment coordinates.
+    pub(in crate::store) history: History,
+}
+
+impl TryFrom<Value> for Placement {
+    type Error = anyhow::Error;
+
+    fn try_from(document: Value) -> Result<Self> {
+        let history = History::decode(&document)?;
+        Ok(Self { document, history })
+    }
+}
+
+impl From<Placement> for Value {
+    fn from(value: Placement) -> Self {
+        value.document
+    }
+}
+
+impl PartialEq for Placement {
+    fn eq(&self, other: &Self) -> bool {
+        self.document == other.document
+    }
+}
+
+impl Eq for Placement {}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(in crate::store) struct ObjectRecord {
     /// Supported version of the durable logical mirror.
@@ -52,7 +85,7 @@ pub(in crate::store) struct ObjectRecord {
     #[serde(flatten)]
     pub identity: ObjectIdentity,
     /// Placement mirror read by the shared extent and history decoder.
-    pub tar_fragment: Value,
+    pub tar_fragment: Placement,
     /// Whether an older writer materialized a standalone tree outside the segment.
     #[serde(skip_serializing_if = "Option::is_none")]
     tree_materialized: Option<bool>,
@@ -67,7 +100,7 @@ pub(in crate::store) struct ObjectRecord {
 impl ObjectRecord {
     pub(super) fn new(
         identity: ObjectIdentity,
-        tar_fragment: Value,
+        tar_fragment: Placement,
         admitted_at: Option<String>,
     ) -> Self {
         Self {

@@ -198,7 +198,7 @@ fn publish_checked(publication: Publication, record: segments::FragmentRecord) -
 fn mirror_snapshot(root: &Path, name: &str, value: &Value) -> Result<Snapshot> {
     let object = segments::ObjectRecord::deserialize(value)?;
     object.identity.check_name(name)?;
-    let extent = segments::History::decode(&object.tar_fragment)?.current(root)?;
+    let extent = object.tar_fragment.history.current(root)?;
     Ok(Snapshot {
         identity: object.identity.into(),
         location: location(root, &extent)?,
@@ -259,7 +259,7 @@ fn write_mirror(
         "mirror payload differs from confirmed records"
     );
     let mirror = segments::ObjectRecord::deserialize(&object)?;
-    if mirror.tar_fragment == canonical.document {
+    if mirror.tar_fragment.document == canonical.document {
         return Ok(false);
     }
 

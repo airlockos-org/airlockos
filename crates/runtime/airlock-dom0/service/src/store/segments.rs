@@ -307,11 +307,6 @@ pub(super) fn append(
     })
 }
 
-pub(super) fn extent(root: &Path, meta: &Value, verify: bool) -> Result<Extent> {
-    let history = History::decode(meta)?;
-    resolve_extent(root, &history, verify)
-}
-
 fn resolve_extent(root: &Path, history: &History, verify: bool) -> Result<Extent> {
     let claimed = history.current(root)?;
     let checked = check_extent(root, &claimed, verify)?;
@@ -513,7 +508,7 @@ pub(super) fn reusable(root: &Path, path: &str) -> Result<Option<ObjectAdmission
         "object admission identity mismatch"
     );
     ensure!(
-        extent(root, &value.tar_fragment, false)? == current,
+        resolve_extent(root, &value.tar_fragment.history, false)? == current,
         "object extent identity mismatch"
     );
     Ok(Some(ObjectAdmission::new(value, false)))
@@ -624,7 +619,7 @@ fn publish_fragment(
     location: &Extent,
     transaction: &str,
     index: &[airlock_nix_core::artifact::fragment::IndexEntry],
-) -> Result<Value> {
+) -> Result<object::Placement> {
     // A failed earlier admission may have published only one of the paired
     // records. Never let that incomplete state overwrite an established tree
     // identity with a different payload under the same Nix store name.
@@ -683,7 +678,7 @@ fn publish_fragment(
     write(&file_index(root, &identity.entry)?, &index, 0o444)?;
     write(&fragment_path, &value, 0o644)?;
     failpoint("object-after-metadata")?;
-    Ok(serde_json::to_value(value)?)
+    serde_json::to_value(value)?.try_into()
 }
 
 /// Read the file index authenticated when the package fragment was admitted.
@@ -738,7 +733,10 @@ pub(super) fn admit_fragment(
                 "cached object extent mismatch"
             );
         }
-        (value.document, false)
+        (object::Placement {
+            document: value.document,
+            history: value.history,
+        }, false)
     } else {
         let location = append(root, fragment, name, transaction, target)?;
         if let Some(cached) = &cached {
@@ -782,7 +780,7 @@ pub(super) fn admit(
         // These descriptors are explicit Nix build inputs, not a sender-supplied runtime cache.
         // Verify bytes while appending; unchanged packages need no source rehash or tar rebuild.
         if let Some(value) = reusable(root, logical)? {
-            let extent = extent(root, &value.object.tar_fragment, true)?;
+            let extent = resolve_extent(root, &value.object.tar_fragment.history, true)?;
             ensure!(
                 value.tree_hash().as_str() == cached.identity.tree_hash
                     && extent.sha256 == cached.identity.sha256
@@ -812,7 +810,7 @@ pub(super) fn admit(
             value.tree_hash().as_str() == digest,
             "existing object hash mismatch"
         );
-        extent(root, &value.object.tar_fragment, true)?;
+        resolve_extent(root, &value.object.tar_fragment.history, true)?;
         return Ok(value);
     }
 
@@ -1019,7 +1017,7 @@ mod tests {
             {"status":"current", "segment_id":claimed.segment_id, "segment_blob":"/installed/logical/pool/000001.blob",
                 "segment_offset":claimed.segment_offset, "size":claimed.size, "sha256":claimed.sha256},
         ]);
-        assert_eq!(extent(root, &record, true)?, claimed);
+        assert_eq!(resolve_extent(root, &History::decode(&record)?, true)?, claimed);
         Ok(())
     }
 
@@ -1075,13 +1073,13 @@ mod tests {
             let second = admit(&root, &logical, &physical, "second", SEGMENT_TARGET)?;
             assert!(!second.admitted);
             assert_eq!(fs::metadata(&object)?.ino(), inode);
-            assert_eq!(first.object.tar_fragment, second.object.tar_fragment);
+            assert_eq!(first.object.tar_fragment.document, second.object.tar_fragment.document);
 
             fs::write(source.join("payload"), b"changed package")?;
             assert!(admit(&root, &logical, &physical, "changed", SEGMENT_TARGET).is_err());
             fs::write(source.join("payload"), b"immutable package")?;
 
-            let extent = extent(&root, &second.object.tar_fragment, false)?;
+            let extent = resolve_extent(&root, &second.object.tar_fragment.history, false)?;
             let mut backing = OpenOptions::new().write(true).open(extent.segment_blob)?;
             backing.seek(SeekFrom::Start(extent.segment_offset))?;
             backing.write_all(&[0xff])?;
