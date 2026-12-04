@@ -464,12 +464,6 @@ impl FragmentOwner {
         }
     }
 
-    /// Require the record to own the exact requested filename.
-    pub(super) fn decode(value: &Value, name: &str) -> Result<Self> {
-        let owner = Self::deserialize(value)?;
-        ensure!(owner.name()? == name, "fragment owner identity mismatch");
-        Ok(owner)
-    }
 }
 
 /// A decoded fragment, retaining its original document for relocation fingerprints.
@@ -484,18 +478,18 @@ pub(super) struct FragmentRecord {
 
 impl<'de> Deserialize<'de> for FragmentRecord {
     fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        let document = Value::deserialize(decoder)?;
-        let owner = FragmentOwner::deserialize(&document).map_err(serde::de::Error::custom)?;
-        let history = History::decode(&document).map_err(serde::de::Error::custom)?;
-        Ok(Self {
-            document,
-            owner,
-            history,
-        })
+        Self::from_document(Value::deserialize(decoder)?).map_err(serde::de::Error::custom)
     }
 }
 
 impl FragmentRecord {
+    /// Bind the complete canonical document to its typed owner and location history.
+    pub(super) fn from_document(document: Value) -> Result<Self> {
+        let owner = FragmentOwner::deserialize(&document)?;
+        let history = History::decode(&document)?;
+        Ok(Self { document, owner, history })
+    }
+
     /// Validate the owner and open the selected extent against the physical pool.
     pub(super) fn extent(&self, root: &Path, name: &str, verify: bool) -> Result<Extent> {
         ensure!(

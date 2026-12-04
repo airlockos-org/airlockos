@@ -7,7 +7,6 @@ use airlock_deployment_core::retention::{
     tracing::{Extent, Resource, Trace},
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
@@ -15,7 +14,7 @@ use std::{
 };
 
 /// Canonical current object locations used for compaction and checked physical resolution.
-pub(super) type Locations = BTreeMap<String, (Value, segments::Extent)>;
+pub(super) type Locations = BTreeMap<String, (segments::FragmentRecord, segments::Extent)>;
 
 /// Reported coordinates of a physical pin.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -63,10 +62,10 @@ pub(super) fn locations(root: &Path, trace: &Trace) -> Result<Locations> {
 }
 
 /// Authenticate one canonical object record and require an unambiguous current location.
-pub(super) fn object(root: &Path, name: &str) -> Result<(Value, segments::Extent)> {
+pub(super) fn object(root: &Path, name: &str) -> Result<(segments::FragmentRecord, segments::Extent)> {
     let record: segments::FragmentRecord = read(&segments::object_metadata(root, name)?)?;
     let extent = record.extent(root, name, true)?;
-    Ok((record.document, extent))
+    Ok((record, extent))
 }
 
 /// Convert an already checked canonical range without truncating its coordinates.

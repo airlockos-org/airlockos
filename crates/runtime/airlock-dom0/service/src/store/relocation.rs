@@ -45,19 +45,25 @@ fn location(root: &Path, extent: &segments::Extent) -> Result<Location> {
 }
 
 /// Preserve full logical identity and the complete decoded-record fingerprint in one observation.
-fn snapshot(root: &Path, name: &str, value: &Value, extent: &segments::Extent) -> Result<Snapshot> {
-    let identity = match segments::FragmentOwner::decode(value, name)? {
+fn snapshot(
+    root: &Path,
+    name: &str,
+    record: &segments::FragmentRecord,
+    extent: &segments::Extent,
+) -> Result<Snapshot> {
+    ensure!(record.owner.name()? == name, "fragment owner identity mismatch");
+    let identity = match &record.owner {
         segments::FragmentOwner::Terminator {} => Identity {
             name: name.to_owned(),
             path: String::new(),
             tree_hash: String::new(),
         },
-        segments::FragmentOwner::Package { identity } => identity.into(),
+        segments::FragmentOwner::Package { identity } => identity.clone().into(),
     };
     Ok(Snapshot {
         identity,
         location: location(root, extent)?,
-        revision: revision(value)?,
+        revision: revision(&record.document)?,
     })
 }
 
@@ -75,7 +81,7 @@ impl From<segments::ObjectIdentity> for Identity {
 pub(super) fn plan(
     root: &Path,
     name: &str,
-    value: &Value,
+    value: &segments::FragmentRecord,
     extent: &segments::Extent,
     transaction: &str,
 ) -> Result<MovePlan> {
@@ -158,27 +164,29 @@ fn patch_record(document: &mut Value, update: impl serde::Serialize) -> Result<(
 }
 
 /// Publish canonical authority only after the proposed contents also pass mirror-repair preflight.
-fn publish_checked(publication: Publication, mut value: Value) -> Result<()> {
+fn publish_checked(publication: Publication, record: segments::FragmentRecord) -> Result<()> {
+    let segments::FragmentRecord { mut document, history, .. } = record;
     let request = publication.request();
     let source = request.source();
     let root = Path::new(&source.location.pool);
     let name = &source.identity.name;
     ensure!(
-        revision(&value)? == source.revision,
+        revision(&document)? == source.revision,
         "publication record differs from checked source"
     );
     let replacement = extent(request.target())?;
     let transaction = request.transaction();
     let update = FragmentUpdate {
-        locations: segments::History::decode(&value)?.replace(&replacement, transaction),
+        locations: history.replace(&replacement, transaction),
         relocated_at: now(),
         relocated_by_transaction: transaction,
         transaction,
     };
-    patch_record(&mut value, update)?;
-    let repair = prepare_mirror(snapshot(root, name, &value, &replacement)?)?;
+    patch_record(&mut document, update)?;
+    let updated = segments::FragmentRecord::from_document(document)?;
+    let repair = prepare_mirror(snapshot(root, name, &updated, &replacement)?)?;
 
-    write(&segments::object_metadata(root, name)?, &value, 0o444)?;
+    write(&segments::object_metadata(root, name)?, &updated.document, 0o444)?;
     failpoint("compact-between-location-records")?;
     if let Some(repair) = repair {
         repair_mirror(repair)?;
@@ -238,7 +246,7 @@ fn repair_mirror(request: MirrorRequest) -> Result<bool> {
 /// Write only the confirmed original mirror, with payload fingerprints checked against the permission.
 fn write_mirror(
     publication: MirrorPublication,
-    canonical: Value,
+    canonical: segments::FragmentRecord,
     mut object: Value,
 ) -> Result<bool> {
     let request = publication.request();
@@ -246,12 +254,12 @@ fn write_mirror(
     let root = Path::new(&authority.location.pool);
     let name = &authority.identity.name;
     ensure!(
-        revision(&canonical)? == authority.revision
+        revision(&canonical.document)? == authority.revision
             && revision(&object)? == request.mirror().revision,
         "mirror payload differs from confirmed records"
     );
     let mirror = segments::ObjectRecord::deserialize(&object)?;
-    if mirror.tar_fragment == canonical {
+    if mirror.tar_fragment == canonical.document {
         return Ok(false);
     }
 
@@ -264,7 +272,7 @@ fn write_mirror(
     }
 
     let patch = MirrorUpdate {
-        tar_fragment: canonical,
+        tar_fragment: canonical.document,
         tree_materialized: false,
     };
     patch_record(&mut object, patch)?;
