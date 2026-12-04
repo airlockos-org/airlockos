@@ -5,7 +5,7 @@ use airlock_deployment_core::retention::relocation::Phase;
 use airlock_nix_core::identity::GenerationId;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 /// Wire format accepted for pool transactions.
@@ -79,9 +79,44 @@ pub(in crate::store) struct PoolTransaction {
     /// Timestamp of cancellation of the unfinished intent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aborted_at: Option<String>,
+    /// Observations from the admission or compaction protocol.
+    #[serde(flatten)]
+    observations: TransactionObservations,
     /// Diagnostics kept when an older record is rewritten during recovery.
     #[serde(flatten)]
     details: Map<String, Value>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct TransactionObservations {
+    /// Transfer source marker recorded before artifact admission.
+    #[serde(
+        default,
+        deserialize_with = "super::manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    kind: Option<Option<String>>,
+    /// Segments selected for a compaction attempt.
+    #[serde(
+        default,
+        deserialize_with = "super::manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    candidate_segments: Option<Option<Vec<String>>>,
+    /// Objects successfully relocated by compaction.
+    #[serde(
+        default,
+        deserialize_with = "super::manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    objects_moved: Option<Option<usize>>,
+    /// Physical bytes copied by compaction.
+    #[serde(
+        default,
+        deserialize_with = "super::manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    bytes_copied: Option<Option<u64>>,
 }
 
 impl PoolTransaction {
@@ -130,6 +165,7 @@ impl PoolTransaction {
             created_at: Some(now()),
             committed_at: None,
             aborted_at: None,
+            observations: TransactionObservations::default(),
             details: Map::new(),
         }
     }
@@ -145,8 +181,7 @@ impl PoolTransaction {
         tx.domain = Some(component(domain)?.into());
         tx.generation = Some(GenerationId::try_from(generation)?);
         if transferred {
-            tx.details
-                .insert("kind".into(), json!("transferred-artifact"));
+            tx.observations.kind = Some(Some("transferred-artifact".into()));
         }
         Ok(tx)
     }
@@ -155,8 +190,7 @@ impl PoolTransaction {
     pub(in crate::store) fn compaction_intent(id: &str, candidates: Vec<String>) -> Self {
         let mut tx = Self::preparing(id);
         tx.kind = Some(Kind::Compaction);
-        tx.details
-            .insert("candidate_segments".into(), json!(candidates));
+        tx.observations.candidate_segments = Some(Some(candidates));
         tx
     }
 
@@ -174,6 +208,7 @@ impl PoolTransaction {
         self.activated = Some(activated);
         self.created_at = None;
         self.details.clear();
+        self.observations = TransactionObservations::default();
         self.status = Status::Committed;
         self.committed_at = Some(now());
         Ok(())
@@ -187,8 +222,11 @@ impl PoolTransaction {
         );
         self.created_at = None;
         self.details.clear();
-        self.details.insert("objects_moved".into(), json!(moved));
-        self.details.insert("bytes_copied".into(), json!(copied));
+        self.observations = TransactionObservations {
+            objects_moved: Some(Some(moved)),
+            bytes_copied: Some(Some(copied)),
+            ..TransactionObservations::default()
+        };
         self.status = Status::Committed;
         self.committed_at = Some(now());
         Ok(())

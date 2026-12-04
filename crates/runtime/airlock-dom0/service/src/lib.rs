@@ -51,7 +51,7 @@ use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use coordinator::Coordinator;
 use model::{ApplyMode, Record, StorePath};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeSet,
     io::{self, Write},
@@ -452,7 +452,7 @@ fn run(args: Args) -> Result<Value> {
         }
         Action::GuestApply { receipt } => {
             let path = c.guest_candidate(input_json(&receipt)?)?;
-            json!(c.apply(&path, ApplyMode::New, None, false)?)
+            serde_json::to_value(c.apply(&path, ApplyMode::New, None, false)?)?
         }
         Action::Apply {
             release,
@@ -470,11 +470,37 @@ fn run(args: Args) -> Result<Value> {
         Action::GenerationRetentionPlan => c.generation_plan()?,
         Action::InspectRelease { release } => {
             let r = state::Release::load(&release)?;
-            json!({"authority":"local-inspection-only","release":r.path,"manifest":r.manifest,"domains":r.topology.domains.keys().collect::<Vec<_>>()})
+            #[derive(serde::Serialize)]
+            struct ReleaseInspection<'a> {
+                /// Boundary of this local observation.
+                authority: &'static str,
+                /// Release directory resolved by the loader.
+                release: &'a std::path::Path,
+                /// Checked manifest supplied by the release.
+                manifest: &'a model::Manifest,
+                /// Declared guests in the release topology.
+                domains: Vec<&'a airlock_nix_core::identity::GuestName>,
+            }
+            serde_json::to_value(ReleaseInspection {
+                authority: "local-inspection-only",
+                release: &r.path,
+                manifest: &r.manifest,
+                domains: r.topology.domains.keys().collect(),
+            })?
         }
         Action::InspectRecord { file } => {
             let record: Record = state::read(&file)?;
-            json!({"authority":"local-inspection-only","record":record})
+            #[derive(serde::Serialize)]
+            struct JournalInspection {
+                /// Boundary of this local observation.
+                authority: &'static str,
+                /// Saved deployment journal being inspected.
+                record: Record,
+            }
+            serde_json::to_value(JournalInspection {
+                authority: "local-inspection-only",
+                record,
+            })?
         }
     })
 }
@@ -548,8 +574,31 @@ pub fn main() -> ExitCode {
     if stream && result.is_ok() {
         return ExitCode::SUCCESS;
     }
+    #[derive(serde::Serialize)]
+    struct CommandFailure {
+        /// Error protocol for the selected command category.
+        schema: &'static str,
+        /// Whether a lock owner blocked the command.
+        status: model::MachineFailureKind,
+        /// Human-readable cause of failure.
+        error: String,
+        /// Serialized lock evidence when an owner blocked the command.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lock: Option<Value>,
+        /// Failure to serialize a lock observation.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lock_error: Option<String>,
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(untagged)]
+    enum CommandOutput {
+        Successful(Value),
+        Failed(CommandFailure),
+    }
+
     let (value, code) = match result {
-        Ok(v) => (v, ExitCode::SUCCESS),
+        Ok(value) => (CommandOutput::Successful(value), ExitCode::SUCCESS),
         Err(error) => {
             let busy = error.downcast_ref::<lock::Busy>();
             let status = if busy.is_some() {
@@ -557,14 +606,27 @@ pub fn main() -> ExitCode {
             } else {
                 model::MachineFailureKind::Failed
             };
-            let mut v = json!({"schema":if stream { "airlock.pool-artifact-error.v1" } else if review { "airlock.review-control-error.v1" } else { "airlock.machine-error.v1" },"status":status,"error":format!("{error:#}")});
-            if let Some(b) = busy {
-                match serde_json::to_value(&b.0) {
-                    Ok(owner) => v["lock"] = owner,
-                    Err(error) => v["lock_error"] = json!(error.to_string()),
+            let schema = if stream {
+                "airlock.pool-artifact-error.v1"
+            } else if review {
+                "airlock.review-control-error.v1"
+            } else {
+                "airlock.machine-error.v1"
+            };
+            let mut failure = CommandFailure {
+                schema,
+                status,
+                error: format!("{error:#}"),
+                lock: None,
+                lock_error: None,
+            };
+            if let Some(busy) = busy {
+                match serde_json::to_value(&busy.0) {
+                    Ok(owner) => failure.lock = Some(owner),
+                    Err(error) => failure.lock_error = Some(error.to_string()),
                 }
             }
-            (v, ExitCode::FAILURE)
+            (CommandOutput::Failed(failure), ExitCode::FAILURE)
         }
     };
 
