@@ -218,12 +218,12 @@ pub trait JobOutcome {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(bound(deserialize = "R: Deserialize<'de>"))]
-struct JobWire<R> {
+#[serde(bound(deserialize = "R: Deserialize<'de>, Status: Deserialize<'de>"))]
+struct JobWire<R, Status = JobStatus> {
     /// Correlation identity used to associate requests, decisions and status replies.
     request_id: JobId,
     /// Persisted worker phase, validated together with the approval decision.
-    status: JobStatus,
+    status: Status,
     /// Durable human approval, preserved even if later work fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decision: Option<StoredDecision>,
@@ -390,41 +390,106 @@ impl<R: JobOutcome> TryFrom<JobWire<R>> for JobSnapshot<R> {
 
 impl<R: Serialize> Serialize for JobSnapshot<R> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let (status, decision, authorization_id) = match self.state.clone() {
-            JobState::Queued { authorization_id } => (JobStatus::Queued, None, authorization_id),
-            JobState::AwaitingApproval { authorization_id } => {
-                (JobStatus::AwaitingApproval, None, Some(authorization_id))
-            }
-            JobState::Approved {
-                authorization_id,
-                status,
-            } => (
-                status.into(),
-                Some(StoredDecision::Approved),
-                Some(authorization_id),
-            ),
-            JobState::Stopped {
-                authorization_id,
-                reason,
-            } => (reason.into(), None, authorization_id),
-        };
+        self.wire(self.status()).serialize(serializer)
+    }
+}
 
+/// Display status is either the worker phase or a distinct approval notification.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SubmissionStatus {
+    Phase(
+        /// Phase reported to the submitting process.
+        JobStatus,
+    ),
+    Approval(
+        /// Stable wire marker for an approved submission.
+        ApprovalNotice,
+    ),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ApprovalNotice {
+    Approved,
+}
+
+#[derive(Serialize)]
+struct SubmissionReply<'a, R> {
+    /// Snapshot details with the status appropriate to this notification.
+    #[serde(flatten)]
+    job: JobWire<&'a R, SubmissionStatus>,
+    /// Worker state reported separately for an approval notification.
+    #[serde(flatten)]
+    approval: Option<ApprovalProgress>,
+}
+
+#[derive(Serialize)]
+struct ApprovalProgress {
+    /// Actual phase of the approved worker.
+    job_status: JobStatus,
+    /// Whether the worker is still carrying out the approved operation.
+    continuing: bool,
+    /// Command the submitting operator can use to check its progress.
+    status_command: String,
+}
+
+impl<R> JobSnapshot<R> {
+    fn wire<Status>(&self, status: Status) -> JobWire<&R, Status> {
         JobWire {
             request_id: self.request_id.clone(),
             status,
-            decision,
-            authorization_id,
+            decision: self.decision(),
+            authorization_id: self.authorization_id().cloned(),
             request: self.request.clone(),
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
             result: self.result.as_ref().map(|value| value.as_ref()),
             metadata: self.metadata.clone(),
         }
-        .serialize(serializer)
     }
-}
 
-impl<R> JobSnapshot<R> {
+    /// Render progress for the submitting process, with approval and worker phase distinct.
+    pub fn submission_reply(&self) -> impl Serialize + '_
+    where
+        R: Serialize,
+    {
+        let phase = self.status();
+        let (status, approval) = if self.decision().is_some() {
+            let id = &self.request_id;
+            (
+                SubmissionStatus::Approval(ApprovalNotice::Approved),
+                Some(ApprovalProgress {
+                    job_status: phase,
+                    continuing: phase.is_active(),
+                    status_command: format!("airlock machine review-status --request-id {id}"),
+                }),
+            )
+        } else {
+            (SubmissionStatus::Phase(phase), None)
+        };
+        let mut job = self.wire(status);
+        for field in ["job_status", "continuing", "status_command"] {
+            job.metadata.details.remove(field);
+        }
+        SubmissionReply { job, approval }
+    }
+
+    /// Render a pre-approval interruption without modifying the durable job.
+    #[cfg(feature = "job-writer")]
+    pub fn interrupted_submission_reply(
+        &self,
+        reason: StopReason,
+        message: &str,
+    ) -> impl Serialize + '_
+    where
+        R: Serialize,
+    {
+        let mut job = self.wire(JobStatus::from(reason));
+        job.metadata.error = Some(message.into());
+        job
+    }
+
     // Writers can construct and transition records without bypassing model
     // invariants. Protected dom0 authority must still be checked by the caller.
     /// Create a queued record without a review identity or approval decision.

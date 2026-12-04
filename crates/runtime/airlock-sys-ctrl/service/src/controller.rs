@@ -20,7 +20,6 @@ use airlock_nix_core::{
 };
 use clap::{Parser, Subcommand};
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 use std::{
     fs::File,
     io::Seek,
@@ -322,87 +321,13 @@ fn retry(previous_id: JobId) -> Result<u8> {
     wait(&id)
 }
 
-#[derive(PartialEq, serde::Serialize)]
-#[serde(untagged)]
-enum FeedbackStatus {
-    Approved(
-        // Historical approval notification, separate from the worker's job phase.
-        ApprovalFeedback,
-    ),
-    Job(
-        // Worker phase emitted when there is no approval notification.
-        JobStatus,
-    ),
-}
-
-#[derive(PartialEq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ApprovalFeedback {
-    Approved,
-}
-
-#[derive(Default, serde::Serialize)]
-struct JobFeedback {
-    // Status shown to the submission client when it differs from the saved phase.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    status: Option<FeedbackStatus>,
-    // Actual phase carried alongside an approval notification.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    job_status: Option<JobStatus>,
-    // Whether the worker is still active after approval.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    continuing: Option<bool>,
-    // Operator command for reconnecting to the job.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    status_command: Option<String>,
-    // Observed worker interruption.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<&'static str>,
-}
-
-/// Project the durable job and independent observation into the flat reply at serialization.
-struct JobReply<J, O> {
-    /// Recorded job whose durable state stays unchanged by presentation.
-    job: J,
-    /// Current observation, with present fields taking precedence on the wire.
-    observation: O,
-}
-
-impl<J: serde::Serialize, O: serde::Serialize> serde::Serialize for JobReply<J, O> {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::Error;
-        let Value::Object(mut fields) =
-            serde_json::to_value(&self.job).map_err(S::Error::custom)?
-        else {
-            return Err(S::Error::custom("invalid job presentation"));
-        };
-        let Value::Object(observed) =
-            serde_json::to_value(&self.observation).map_err(S::Error::custom)?
-        else {
-            return Err(S::Error::custom("invalid job observation"));
-        };
-        fields.extend(observed);
-        fields.serialize(serializer)
-    }
-}
-
 fn wait(id: &JobId) -> Result<u8> {
     let mut previous = None;
     loop {
         let job = records::job(id)?;
         let feedback = job.submission_feedback();
-        let mut observation = JobFeedback::default();
-        let mut status = FeedbackStatus::Job(job.status());
-        if job.decision().is_some() {
-            status = FeedbackStatus::Approved(ApprovalFeedback::Approved);
-            observation.job_status = Some(job.status());
-            observation.continuing = Some(job.status().is_active());
-            observation.status_command =
-                Some(format!("airlock machine review-status --request-id {id}"));
-        } else if job.status().is_active()
+        if job.decision().is_none()
+            && job.status().is_active()
             && now() - job.updated_at().unwrap_or(now()) > 10.0
             && !worker_alive(id)?
         {
@@ -411,35 +336,21 @@ fn wait(id: &JobId) -> Result<u8> {
             if !latest.same_active_snapshot(&job) {
                 continue;
             }
-            observation.status = Some(FeedbackStatus::Job(
-                if job.status() == JobStatus::AwaitingApproval {
-                    JobStatus::Cancelled
-                } else {
-                    JobStatus::Failed
-                },
-            ));
-            observation.error =
-                Some("Controller job was interrupted; reconnecting grants no approval");
-            emit(&JobReply {
-                job: &job,
-                observation: &observation,
-            })?;
-            return Ok(if job.status() == JobStatus::AwaitingApproval {
-                21
+            let reason = if job.status() == JobStatus::AwaitingApproval {
+                StopReason::Cancelled
             } else {
-                1
-            });
+                StopReason::Failed
+            };
+            emit(&job.interrupted_submission_reply(
+                reason,
+                "Controller job was interrupted; reconnecting grants no approval",
+            ))?;
+            return Ok(reason.exit_code());
         }
 
-        if previous.as_ref() != Some(&status) {
-            if matches!(&status, FeedbackStatus::Approved(_)) {
-                observation.status = Some(FeedbackStatus::Approved(ApprovalFeedback::Approved));
-            }
-            emit(&JobReply {
-                job: &job,
-                observation: &observation,
-            })?;
-            previous = Some(status);
+        if previous != Some(feedback) {
+            emit(&job.submission_reply())?;
+            previous = Some(feedback);
         }
         if let Some(code) = feedback.exit_code() {
             return Ok(code);

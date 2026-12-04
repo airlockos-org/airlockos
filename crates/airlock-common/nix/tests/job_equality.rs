@@ -26,6 +26,12 @@ fn approved_failure() -> Value {
 fn job_equality_covers_identity_approval_phase_and_all_details() -> Result<(), serde_json::Error> {
     let original = approved_failure();
     let saved: JobSnapshot = serde_json::from_value(original.clone())?;
+    let reply = serde_json::to_value(saved.submission_reply())?;
+    assert_eq!(reply["status"], "approved");
+    assert_eq!(reply["job_status"], "failed");
+    assert_eq!(reply["continuing"], false);
+    assert_eq!(reply["extension"], original["extension"]);
+
     assert_eq!(
         saved,
         serde_json::from_value::<JobSnapshot>(original.clone())?
