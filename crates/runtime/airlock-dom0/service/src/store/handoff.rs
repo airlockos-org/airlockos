@@ -182,8 +182,7 @@ pub(super) fn image(
             .kernels
             .get(&backend.nixos()?.kernel.name)
             .with_context(|| format!("missing boot kernel definition: {name}"))?;
-        let source = airlock_machine_core::model::kernel_bundle_source(kernel)?;
-        let kernel = Path::new(&source);
+        let kernel = Path::new(kernel.source()?);
         ensure!(
             fs::metadata(kernel.join("vmlinuz"))?.is_file(),
             "missing boot kernel: {name}"

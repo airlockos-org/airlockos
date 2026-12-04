@@ -373,14 +373,28 @@ impl Domain {
     }
 }
 
-/// Read the resolved bundle source from a kernel catalog declaration.
-pub fn kernel_bundle_source(declaration: &Value) -> anyhow::Result<String> {
-    use airlock_nix_core::configuration::system::SourceDescriptor;
-    use anyhow::Context;
+/// Kernel catalog entry shared by boot checks and setup.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct KernelBundle {
+    /// Resolved directory supplying the kernel files.
+    #[serde(default, deserialize_with = "journal::present", skip_serializing_if = "Option::is_none")]
+    source: Option<Option<String>>,
+    /// Additional evaluator metadata retained for exact configuration comparison.
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
 
-    SourceDescriptor::deserialize(declaration)?
-        .source
-        .context("declared kernel requires a source")
+impl KernelBundle {
+    /// Borrow the resolved directory and reject a malformed deferred declaration.
+    pub fn source(&self) -> Result<&str> {
+        if let Some(reference) = self.extra.get("source_ref") {
+            Option::<airlock_nix_core::configuration::system::OutputReference>::deserialize(reference)?;
+        }
+        self.source
+            .as_ref()
+            .and_then(Option::as_deref)
+            .context("declared kernel requires a source")
+    }
 }
 
 /// Ordered rule declarations. Authorization still requires the verified policy decoder.
@@ -403,7 +417,7 @@ pub struct Topology {
     pub prefs: HostPreferences,
     /// Kernel definitions available to configured guests.
     #[serde(default)]
-    pub kernels: BTreeMap<String, Value>,
+    pub kernels: BTreeMap<String, KernelBundle>,
     /// Template definitions available to configured guests.
     #[serde(default)]
     pub templates: BTreeMap<String, Value>,

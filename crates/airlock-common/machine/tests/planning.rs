@@ -430,7 +430,7 @@ fn only_kernel_and_host_preference_changes_seed_all_candidate_vms() {
     assert!(plan.changed.is_empty());
     assert!(plan.start.is_empty());
 
-    new.kernels.insert("new".into(), json!({}));
+    new.kernels.insert("new".into(), serde_json::from_value(json!({})).unwrap());
     let plan = planning::plan(&old, &new, &names(&[]), &[], false).unwrap();
     assert_eq!(
         plan.changed.into_iter().collect::<BTreeSet<_>>(),

@@ -2,7 +2,7 @@
 //! JSON and kernel-source lookup stay here; backend requirements are derived by the verified core.
 
 use super::BootInputs;
-use crate::model::{GuestBackend, kernel_bundle_source};
+use crate::model::{GuestBackend, KernelBundle};
 use airlock_deployment_core::boot::artifacts::{self as verified, Guest, Requirements};
 use airlock_nix_core::{identity::GuestName, store_path::StorePath};
 use anyhow::{Context, Result};
@@ -44,8 +44,9 @@ impl BootInputs {
                             .topology()
                             .kernels
                             .get(&backend.kernel.name)
-                            .map(kernel_bundle_source)
-                            .transpose()?,
+                            .map(KernelBundle::source)
+                            .transpose()?
+                            .map(str::to_owned),
                     },
                     GuestBackend::Hermit(backend) => Guest::Hermit {
                         name: name.to_string(),
