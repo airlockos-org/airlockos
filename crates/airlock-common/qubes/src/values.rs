@@ -6,7 +6,7 @@ use pyo3::{
     prelude::*,
     types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// Construct ordinary Python values for upstream property descriptors and volume constructors.
 pub fn python<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>> {
@@ -48,12 +48,12 @@ pub fn plain(value: &Bound<'_, PyAny>) -> Result<Value> {
         return Ok(Value::Null);
     }
     if value.is_instance_of::<PyBool>() {
-        return Ok(json!(value.extract::<bool>()?));
+        return Ok(Value::from(value.extract::<bool>()?));
     }
     if value.is_instance_of::<PyInt>() {
         return Ok(match value.extract::<i64>() {
-            Ok(value) => json!(value),
-            Err(_) => json!(value.extract::<u64>()?),
+            Ok(value) => Value::from(value),
+            Err(_) => Value::from(value.extract::<u64>()?),
         });
     }
     if value.is_instance_of::<PyFloat>() {
@@ -63,7 +63,7 @@ pub fn plain(value: &Bound<'_, PyAny>) -> Result<Value> {
             .ok_or_else(|| anyhow::anyhow!("non-finite upstream number"));
     }
     if value.is_instance_of::<PyString>() {
-        return Ok(json!(value.extract::<String>()?));
+        return Ok(Value::from(value.extract::<String>()?));
     }
     if let Ok(values) = value.cast::<PyDict>() {
         return values
@@ -85,7 +85,7 @@ pub fn plain(value: &Bound<'_, PyAny>) -> Result<Value> {
         return Ok(serde_json::to_value(identity(value)?)?);
     }
     if value.is_instance(&storage.getattr("Pool")?)? {
-        return Ok(json!(value.getattr("name")?.extract::<String>()?));
+        return Ok(Value::from(value.getattr("name")?.extract::<String>()?));
     }
 
     bail!(
