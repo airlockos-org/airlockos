@@ -198,7 +198,7 @@ pub(super) fn execute() -> Result<()> {
     };
     io::save(&operation.file("config-current-bootstrap.json"), &receipt)?;
     if result.is_ok() {
-        println!("{receipt}");
+        println!("{receipt}", receipt = serde_json::to_string(&receipt)?);
     }
     result
 }
