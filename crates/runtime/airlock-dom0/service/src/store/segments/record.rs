@@ -21,7 +21,7 @@ pub(in crate::store) enum Schema {
     V1,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::store) enum Status {
     /// New extents may still be appended.

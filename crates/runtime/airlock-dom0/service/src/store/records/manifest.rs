@@ -349,7 +349,7 @@ pub(in crate::store) struct GenerationManifest {
 }
 
 /// A present field must contain a value of the indicated type.
-pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+pub(in crate::store) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     decoder: D,
 ) -> std::result::Result<Option<T>, D::Error> {
     T::deserialize(decoder).map(Some)

@@ -391,7 +391,7 @@ pub(super) fn refresh_maps(root: &Path) -> Result<Vec<PathBuf>> {
             );
         }
         let new_segments: Vec<_> = segments.into_values().collect();
-        changed |= serde_json::to_value(&map.segments)? != serde_json::to_value(&new_segments)?;
+        changed |= map.segments.as_deref() != Some(new_segments.as_slice());
         if changed {
             map.segment_count = Some(new_segments.len());
             map.segments = Some(new_segments);
@@ -402,7 +402,7 @@ pub(super) fn refresh_maps(root: &Path) -> Result<Vec<PathBuf>> {
         // Every replacement row above passed the relocation identity gate.
         // Reissue even after an interrupted publication whose map is already current.
         if verified {
-            views::certify_map(&path, &serde_json::to_value(&map)?)?;
+            map.certify(&path)?;
         }
     }
     Ok(refreshed)

@@ -10,7 +10,7 @@ use super::{
 use airlock_deployment_core::retention::runtime::{Context as ReleaseContext, Phase, Presence};
 use airlock_machine_core::model::StoreMode;
 use airlock_nix_core::{
-    artifact::cache::{self, LogicalLayout},
+    artifact::cache::{self, LogicalExtent, LogicalLayout},
     identity::{ClosureHash, FileHash},
 };
 use anyhow::{Context, Result, ensure};
@@ -66,7 +66,7 @@ pub(super) struct MapExtent {
 }
 
 /// Segment metadata recorded beside the addressable extent rows.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct MapSegment {
     /// Stable pool segment identity.
     pub(super) id: String,
@@ -80,7 +80,7 @@ pub(super) struct MapSegment {
 
 /// Physical placement and metadata published together for an EROFS view.
 #[derive(Deserialize, Serialize)]
-pub(super) struct BlobMap<Details = serde_json::Map<String, Value>> {
+pub(super) struct BlobMap {
     /// Physical locations in logical tar order.
     pub(super) extents: Vec<MapExtent>,
     /// Distinct backing segments at publication, absent in legacy maps.
@@ -100,34 +100,124 @@ pub(super) struct BlobMap<Details = serde_json::Map<String, Value>> {
         skip_serializing
     )]
     _legacy_blob: (),
-    /// Other protocol fields identify the logical view and metadata image.
+    /// Logical view metadata retained unchanged during physical relocation.
     #[serde(flatten)]
-    details: Details,
+    details: MapDetails,
+    /// Additional fields carried through relocation.
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
 }
 
-/// Logical metadata supplied when creating a new canonical map.
-#[derive(Serialize)]
-struct NewMapDetails<'a> {
+/// Canonical logical map fields shared by publication and relocation.
+#[derive(Deserialize, Serialize)]
+struct MapDetails {
     /// Format of an EROFS view's external-data map.
-    schema: &'static str,
+    #[serde(
+        default,
+        deserialize_with = "super::records::manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    schema: Option<Option<String>>,
     /// Closure whose fragments occupy the logical tar stream.
-    closure_hash: &'a ClosureHash,
+    #[serde(
+        default,
+        deserialize_with = "super::records::manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    closure_hash: Option<Option<ClosureHash>>,
     /// Filesystem exposed by the accompanying index.
-    filesystem: &'static str,
+    #[serde(
+        default,
+        deserialize_with = "super::records::manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    filesystem: Option<Option<String>>,
     /// Backend that presents the indexed tar stream.
-    view_backend: &'static str,
+    #[serde(
+        default,
+        deserialize_with = "super::records::manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    view_backend: Option<Option<String>>,
     /// Encoding of the external data addressed by the index.
-    external_data_format: &'static str,
+    #[serde(
+        default,
+        deserialize_with = "super::records::manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    external_data_format: Option<Option<String>>,
     /// Canonical metadata image.
-    metadata_image: &'a Path,
+    #[serde(
+        default,
+        deserialize_with = "super::records::manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    metadata_image: Option<Option<PathBuf>>,
     /// Whole logical data size, including the shared trailer fragment.
-    logical_size: u64,
+    #[serde(
+        default,
+        deserialize_with = "super::records::manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    logical_size: Option<Option<u64>>,
     /// Number of package objects preceding the trailer.
-    object_count: usize,
+    #[serde(
+        default,
+        deserialize_with = "super::records::manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    object_count: Option<Option<usize>>,
     /// Tar stream bytes excluding the trailer.
-    object_data_bytes: u64,
+    #[serde(
+        default,
+        deserialize_with = "super::records::manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    object_data_bytes: Option<Option<u64>>,
     /// Package objects in exact logical stream order.
-    objects: &'a [String],
+    #[serde(
+        default,
+        deserialize_with = "super::records::manifest::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    objects: Option<Option<Vec<String>>>,
+}
+
+impl BlobMap {
+    /// Resolve the typed logical layout used by cache identity and retention.
+    fn logical_layout(&self) -> Result<LogicalLayout> {
+        Ok(LogicalLayout {
+            logical_size: self
+                .details
+                .logical_size
+                .flatten()
+                .context("missing logical map size")?,
+            extents: self
+                .extents
+                .iter()
+                .map(|row| {
+                    Ok(LogicalExtent {
+                        object: row.object.clone(),
+                        object_sha256: row.object_sha256.parse()?,
+                        logical_offset: row.logical_offset,
+                        length: row.length,
+                    })
+                })
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    /// Record the content and placement identities after checking this map for publication.
+    pub(super) fn certify(&self, path: &Path) -> Result<()> {
+        save_admission(
+            path,
+            &ViewAdmission {
+                schema: ViewAdmissionSchema::V1,
+                layout_sha256: cache::layout_hash(&self.logical_layout()?)?.parse()?,
+                placement_sha256: placement_hash_for_rows(&self.extents)?,
+            },
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -466,15 +556,19 @@ pub(super) fn certify_map(path: &Path, map: &Value) -> Result<()> {
         layout_sha256: layout_hash(map)?.parse()?,
         placement_sha256: placement_hash(map)?,
     };
+    save_admission(path, &receipt)
+}
+
+fn save_admission(path: &Path, receipt: &ViewAdmission) -> Result<()> {
     let path = admission_path(path);
     // Recovery and no-op maintenance preserve already published evidence.
     if !path.is_symlink()
         && path.try_exists()?
-        && read::<ViewAdmission>(&path).is_ok_and(|old| old == receipt)
+        && read::<ViewAdmission>(&path).is_ok_and(|old| &old == receipt)
     {
         return Ok(());
     }
-    write(&path, &receipt, 0o444)
+    write(&path, receipt, 0o444)
 }
 
 /// Reuse admission evidence while checking the selected generation and actual backing.
@@ -1186,25 +1280,26 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
             segments: Some(segments.into_values().collect()),
             refreshed_at: None,
             _legacy_blob: (),
-            details: NewMapDetails {
-                schema: "airlock.closure-store.blob-map.v1",
-                closure_hash: &identity,
-                filesystem: "erofs",
-                view_backend: "erofs-objectmap",
-                external_data_format: "posix-tar-index",
-                metadata_image: &metadata,
-                logical_size: logical,
-                object_count: order.len(),
-                object_data_bytes: logical - 1024,
-                objects: &order,
+            details: MapDetails {
+                schema: Some(Some("airlock.closure-store.blob-map.v1".into())),
+                closure_hash: Some(Some(identity.clone())),
+                filesystem: Some(Some("erofs".into())),
+                view_backend: Some(Some("erofs-objectmap".into())),
+                external_data_format: Some(Some("posix-tar-index".into())),
+                metadata_image: Some(Some(metadata.clone())),
+                logical_size: Some(Some(logical)),
+                object_count: Some(Some(order.len())),
+                object_data_bytes: Some(Some(logical - 1024)),
+                objects: Some(Some(order.clone())),
             },
+            extensions: Default::default(),
         };
-        let map = serde_json::to_value(&placements)?;
-
         let temporary_metadata = tempfile::NamedTempFile::new_in(&directory)?;
         let started = std::time::Instant::now();
         // A VM's system/generation identify its manifest, but do not alter these EROFS bytes.
-        let image_key = image_build().then(|| layout_hash(&map)).transpose()?;
+        let image_key = image_build()
+            .then(|| cache::layout_hash(&placements.logical_layout()?))
+            .transpose()?;
         let shared = match &image_key {
             Some(key) => {
                 super::image_cache::index(key, temporary_metadata.path())?
@@ -1288,7 +1383,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                     root,
                     &name,
                     &blob_path,
-                    &map,
+                    &serde_json::to_value(&placements)?,
                     &placements.extents,
                 )?)
             } else {
@@ -1364,7 +1459,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
         temporary_metadata
             .persist(&metadata)
             .map_err(|error| error.error)?;
-        write(&blob_path, &map, 0o444)?;
+        write(&blob_path, &placements, 0o444)?;
         atomic(
             &object_refs,
             format!("{}\n", order.join("\n")).as_bytes(),
@@ -1704,6 +1799,14 @@ mod image_index_tests {
         write(path, &map, 0o644)?;
         certify_map(path, &map)?;
         assert!(verified_attachment(&root, &binding).is_ok());
+
+        let mut typed = BlobMap::deserialize(&map)?;
+        let logical_hash = cache::layout_hash(&typed.logical_layout()?)?;
+        assert_eq!(logical_hash, layout_hash(&map)?);
+        let original_placement = placement_hash_for_rows(&typed.extents)?;
+        typed.extents[0].segment_offset += 512;
+        assert_ne!(placement_hash_for_rows(&typed.extents)?, original_placement);
+        assert_eq!(cache::layout_hash(&typed.logical_layout()?)?, logical_hash);
 
         let relocated = fixture.path().join("relocated");
         let mut geometry = MapGeometry::deserialize(&map)?;
