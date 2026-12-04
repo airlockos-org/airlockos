@@ -60,6 +60,50 @@ thread_local! {
     static PULSE: RefCell<Option<Instant>> = const { RefCell::new(None) };
 }
 
+/// Well-known progress counters shared by emitters and status readers.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Metrics {
+    /// Bytes written or received so far, when the producer knows.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bytes_completed: Option<Option<u64>>,
+    /// Expected bytes in the operation, including an explicitly unknown total.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bytes_total: Option<Option<u64>>,
+    /// Latest reported diagnostic activity.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    activity: Option<Option<String>>,
+    /// True when a transport omitted the rest of the metrics to stay within its frame limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details_truncated: Option<bool>,
+    /// Stage-specific metrics carried for diagnostic tools.
+    #[serde(flatten)]
+    details: Map<String, Value>,
+}
+
+impl Metrics {
+    fn merge(&mut self, update: Self) {
+        self.bytes_completed = update.bytes_completed.or(self.bytes_completed);
+        self.bytes_total = update.bytes_total.or(self.bytes_total);
+        if update.activity.is_some() {
+            self.activity = update.activity;
+        }
+        self.details_truncated = update.details_truncated.or(self.details_truncated);
+        self.details.extend(update.details);
+    }
+}
+
 /// One locally timed stage event. Wall timestamps are informational across VMs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,7 +123,7 @@ pub struct Event {
     /// Duration measured with the emitter's monotonic clock.
     pub elapsed_seconds: f64,
     /// Measured counters or a bounded current activity description.
-    pub metrics: Map<String, Value>,
+    pub metrics: Metrics,
     /// Error associated with a failed stage.
     pub error: Option<String>,
 }
@@ -116,7 +160,7 @@ impl Span {
             state: StageState::Started,
             timestamp: super::now(),
             elapsed_seconds: 0.0,
-            metrics: Map::new(),
+            metrics: Metrics::default(),
             error: None,
         };
         emit(&event);
@@ -130,12 +174,25 @@ impl Span {
 
     /// Publish actual counters, at most four times per second unless a stage finishes.
     pub fn update(&mut self, metrics: Value) {
-        if let Value::Object(update) = metrics {
-            self.event.metrics.extend(update);
+        if let Value::Object(_) = &metrics
+            && let Ok(update) = Metrics::deserialize(metrics)
+        {
+            self.event.metrics.merge(update);
         }
+        self.publish_update();
+    }
+
+    fn publish_update(&mut self) {
         if self.updated.elapsed() >= Duration::from_millis(250) {
             self.publish(StageState::Progress, None);
         }
+    }
+
+    /// Record bytes processed and the expected payload size for a transfer stage.
+    pub fn update_bytes(&mut self, completed: u64, total: u64) {
+        self.event.metrics.bytes_completed = Some(Some(completed));
+        self.event.metrics.bytes_total = Some(Some(total));
+        self.publish_update();
     }
 
     /// Identify the object currently moving through the artifact transport.
@@ -227,14 +284,15 @@ fn emit(event: &Event) {
 fn wire(event: &Event) -> Option<String> {
     let mut event = event.clone();
     event.error = event.error.map(|error| error.chars().take(512).collect());
-    if let Some(Value::String(activity)) = event.metrics.get_mut("activity") {
+    if let Some(Some(activity)) = &mut event.metrics.activity {
         *activity = activity.chars().take(256).collect();
     }
     let mut bytes = serde_json::to_string(&event).ok()?;
     if bytes.len() > MAX_EVENT {
-        event.metrics = [("details_truncated".into(), Value::Bool(true))]
-            .into_iter()
-            .collect();
+        event.metrics = Metrics {
+            details_truncated: Some(true),
+            ..Metrics::default()
+        };
         bytes = serde_json::to_string(&event).ok()?;
     }
     (bytes.len() <= MAX_EVENT).then(|| format!("{PREFIX}{bytes}\n"))
@@ -578,21 +636,7 @@ impl<W: Write> Write for CountingWriter<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let count = self.writer.write(bytes)?;
         self.completed += count as u64;
-        #[derive(Serialize)]
-        struct ByteProgress {
-            /// Bytes accepted by the underlying writer.
-            bytes_completed: u64,
-            /// Size expected by the sender.
-            bytes_total: u64,
-        }
-
-        self.span.update(
-            serde_json::to_value(ByteProgress {
-                bytes_completed: self.completed,
-                bytes_total: self.total,
-            })
-            .expect("serializable byte counters"),
-        );
+        self.span.update_bytes(self.completed, self.total);
         Ok(count)
     }
 
@@ -654,14 +698,9 @@ fn activity(bytes: &[u8]) {
                 event.state = StageState::Progress;
                 event.timestamp = super::now();
                 event.elapsed_seconds = start.elapsed().as_secs_f64();
-                event.metrics.insert(
-                    "activity".into(),
-                    String::from_utf8_lossy(bytes)
-                        .chars()
-                        .take(1024)
-                        .collect::<String>()
-                        .into(),
-                );
+                event.metrics.activity = Some(Some(
+                    String::from_utf8_lossy(bytes).chars().take(1024).collect(),
+                ));
                 event
             })
     });
@@ -731,10 +770,7 @@ mod tests {
         assert!(!receive(b"@airlock-progress {}"));
         let mut large = Span::start("bounded_diagnostics");
         large.event.error = Some("界".repeat(4000));
-        large
-            .event
-            .metrics
-            .insert("activity".into(), "界".repeat(4000).into());
+        large.event.metrics.activity = Some(Some("界".repeat(4000)));
         let encoded = wire(&large.event).unwrap();
         assert!(encoded.len() <= 4096);
         assert!(receive(encoded.trim_end().as_bytes()));
