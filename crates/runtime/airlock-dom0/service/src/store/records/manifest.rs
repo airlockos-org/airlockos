@@ -223,7 +223,7 @@ pub(in crate::store) struct ViewObservations {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub(in crate::store) segments: Option<Value>,
+    pub(in crate::store) segments: Option<Option<Vec<crate::store::views::MapSegment>>>,
 }
 
 /// Immutable root source and the corresponding sparse artifact.

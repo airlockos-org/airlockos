@@ -387,6 +387,7 @@ pub(super) fn refresh_maps(root: &Path) -> Result<Vec<PathBuf>> {
                     blob,
                     size: fs::metadata(&item.segment_blob)?.len(),
                     status: meta.status,
+                    extensions: Default::default(),
                 },
             );
         }

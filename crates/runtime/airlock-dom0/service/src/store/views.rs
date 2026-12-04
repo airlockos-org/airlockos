@@ -46,7 +46,7 @@ pub(super) struct MapExtent {
 }
 
 /// Segment metadata recorded beside the addressable extent rows.
-#[derive(Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct MapSegment {
     /// Stable pool segment identity.
     pub(super) id: String,
@@ -56,6 +56,9 @@ pub(super) struct MapSegment {
     pub(super) size: u64,
     /// Whether append operations remain possible.
     pub(super) status: segments::SegmentStatus,
+    /// Layout-specific information retained with the segment record.
+    #[serde(flatten)]
+    pub(super) extensions: BTreeMap<String, Value>,
 }
 
 /// Physical placement and metadata published together for an EROFS view.
@@ -403,8 +406,8 @@ fn remember_image_index(key: String, path: &Path) -> Result<()> {
 
 /// A committed view whose geometry was decoded and checked against its backing files.
 pub(super) struct VerifiedMap {
-    /// Original document retained for diagnostic extensions.
-    document: Value,
+    /// Typed map observations forwarded with the runtime reference.
+    labels: MapLabels,
     /// Checked extent order, coordinates and logical device size.
     geometry: MapGeometry,
 }
@@ -472,7 +475,7 @@ fn checked_map(root: &Path, view: &ViewBinding) -> Result<(VerifiedMap, ViewInte
     );
     Ok((
         VerifiedMap {
-            document: map,
+            labels: MapLabels::deserialize(&map)?,
             geometry,
         },
         measured,
@@ -760,17 +763,38 @@ fn attach_geometry(root: &Path, name: &str, size: u64, items: &[MapExtent]) -> R
     })
 }
 
+/// Descriptive map fields copied to runtime receipts without becoming physical pins.
+#[derive(Deserialize, Serialize)]
+struct MapLabels {
+    /// Closure associated with the source map.
+    closure_hash: Option<ClosureHash>,
+    /// Segment observations from the map.
+    segments: Option<Vec<MapSegment>>,
+}
+
+/// Geometry and diagnostic labels needed when retaining a retiring mapper reference.
+#[derive(Deserialize)]
+struct RuntimeMap {
+    /// Ordered extents used to compute protection.
+    #[serde(flatten)]
+    rows: MapRows,
+    /// Informational source labels.
+    #[serde(flatten)]
+    labels: MapLabels,
+}
+
 fn runtime_reference(
     root: &Path,
     name: &str,
     domain: &str,
     generation: u64,
     path: &Path,
-    map: &Value,
+    map: &RuntimeMap,
     status: Phase,
 ) -> Result<()> {
-    let rows = extents(map)?;
-    runtime_reference_for_rows(root, name, domain, generation, path, (map, &rows), status)
+    runtime_reference_for_rows(
+        root, name, domain, generation, path, (&map.labels, &map.rows.extents), status,
+    )
 }
 
 fn runtime_reference_for_rows(
@@ -779,7 +803,7 @@ fn runtime_reference_for_rows(
     domain: &str,
     generation: u64,
     path: &Path,
-    (document, rows): (&Value, &[MapExtent]),
+    (labels, rows): (&MapLabels, &[MapExtent]),
     status: Phase,
 ) -> Result<()> {
     #[derive(Serialize)]
@@ -797,18 +821,9 @@ fn runtime_reference_for_rows(
         blob_map: &'a Path,
         /// Labels copied from the map for diagnostics.
         #[serde(flatten)]
-        labels: MapLabels,
+        labels: &'a MapLabels,
         /// Time of the latest recorded lifecycle transition.
         updated_at: String,
-    }
-
-    #[derive(Deserialize, Serialize)]
-    struct MapLabels {
-        /// The source map's closure identity, absent for older temporary maps.
-        closure_hash: Option<String>,
-        /// Segment descriptions from the map, which maintenance never uses as pins.
-        #[serde(default)]
-        segments: Value,
     }
 
     let pins = references_for_rows(rows, &format!("runtime:{name}"))?;
@@ -822,7 +837,7 @@ fn runtime_reference_for_rows(
             generation,
             device: format!("/dev/mapper/{name}"),
             blob_map: path,
-            labels: MapLabels::deserialize(document)?,
+            labels,
             updated_at: now(),
         },
         0o644,
@@ -922,7 +937,7 @@ pub(super) fn attach<'a>(
         domain,
         generation,
         &path,
-        (&map.document, &map.geometry.rows.extents),
+        (&map.labels, &map.geometry.rows.extents),
         Phase::Preparing,
     )?;
     let view = map.geometry.attach(root, &mapper.dm_name)?;
@@ -933,7 +948,7 @@ pub(super) fn attach<'a>(
         domain,
         generation,
         &path,
-        (&map.document, &map.geometry.rows.extents),
+        (&map.labels, &map.geometry.rows.extents),
         Phase::Active,
     )?;
     Ok(Attachment {
@@ -968,7 +983,7 @@ pub(super) fn detach_generation<'a>(
     let mapper = MapperReceipt::new(root, domain, generation, &closure);
     let name = &mapper.dm_name;
     let path = store.binding.canonical_blob_map;
-    let map: Value = read(&path)?;
+    let map: RuntimeMap = read(&path)?;
     let reference = root.join("runtime").join(format!("{name}.json"));
 
     let removed = detach(name, true)?;
@@ -1099,7 +1114,7 @@ impl<'a> IndexMapping<'a> {
         root: &'a Path,
         name: &'a str,
         map_path: &Path,
-        document: &Value,
+        labels: &MapLabels,
         rows: &[MapExtent],
     ) -> Result<Self> {
         runtime_reference_for_rows(
@@ -1108,7 +1123,7 @@ impl<'a> IndexMapping<'a> {
             "index-build",
             0,
             map_path,
-            (document, rows),
+            (labels, rows),
             Phase::Preparing,
         )?;
         Ok(Self {
@@ -1231,6 +1246,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                     blob: extent.segment_blob.clone(),
                     size: fs::metadata(&extent.segment_blob)?.len(),
                     status: segment_meta.status,
+                    extensions: BTreeMap::new(),
                 });
             }
             items.push(MapExtent {
@@ -1365,7 +1381,10 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                     root,
                     &name,
                     &blob_path,
-                    &map,
+                    &MapLabels {
+                        closure_hash: placements.details.closure_hash.clone().flatten(),
+                        segments: placements.segments.clone(),
+                    },
                     &placements.extents,
                 )?)
             } else {
@@ -1498,9 +1517,8 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
         segment_count: Option<usize>,
         // Length of installed object data declared by the map, when recorded.
         object_data_bytes: Option<u64>,
-        // Segment descriptions retained for diagnostics across legacy map layouts.
-        #[serde(default)]
-        segments: Value,
+        // Segment descriptions retained for diagnostics across map layouts.
+        segments: Option<Vec<MapSegment>>,
     }
 
     let measurements = MapMeasurements::deserialize(&map)?;
@@ -1735,7 +1753,9 @@ mod image_index_tests {
             "not parsed at startup",
         )?;
         assert!(verify(root, &binding).is_err());
-        assert_eq!(verified_attachment(root, &binding)?.document, map);
+        let attached = verified_attachment(root, &binding)?;
+        assert_eq!(serde_json::to_value(&attached.geometry.rows.extents)?, map["extents"]);
+        assert_eq!(serde_json::to_value(&attached.labels.segments)?, map["segments"]);
 
         let mut changed = map.clone();
         changed["extents"][0]["segment_offset"] = json!(512);
