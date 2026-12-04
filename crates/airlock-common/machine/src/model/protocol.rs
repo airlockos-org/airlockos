@@ -394,7 +394,8 @@ pub struct ReviewStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress_error: Option<String>,
     /// Lock owner information for display, or null when the machine is idle.
-    pub lock: Value,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub lock: Option<crate::lock_status::HeldLockStatus>,
 }
 
 /// A baseline revision, when recorded, must identify a Git commit.

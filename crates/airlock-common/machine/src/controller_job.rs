@@ -42,10 +42,10 @@ pub struct JobObservation {
     /// Remote lock observation retained verbatim, including explicit null when idle.
     #[serde(
         default,
-        deserialize_with = "present_value",
+        deserialize_with = "crate::model::present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub lock: Option<serde_json::Value>,
+    pub lock: Option<Option<crate::lock_status::HeldLockStatus>>,
     /// Most recent deployment, build or preparation progress.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deployment_progress: Option<ReviewProgress>,
@@ -58,12 +58,6 @@ pub struct JobObservation {
     /// Failure to observe the coordinator or worker.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation_error: Option<String>,
-}
-
-fn present_value<'de, D: serde::Deserializer<'de>>(
-    decoder: D,
-) -> Result<Option<serde_json::Value>, D::Error> {
-    serde_json::Value::deserialize(decoder).map(Some)
 }
 
 /// Payload accepted for the requested action after validating the reply and its scope.

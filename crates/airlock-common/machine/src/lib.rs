@@ -6,6 +6,8 @@
 
 pub mod model;
 
+pub mod lock_status;
+
 #[cfg(feature = "controller-job")]
 pub mod controller_job;
 

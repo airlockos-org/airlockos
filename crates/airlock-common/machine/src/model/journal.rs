@@ -194,7 +194,7 @@ pub struct JournalMetadata {
 }
 
 // Optional override fields can be omitted, but a present value must decode as its type.
-pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> std::result::Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)

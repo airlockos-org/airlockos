@@ -2,13 +2,13 @@
 //! The kernel flock is authoritative; owner JSON is only a verified diagnostic.
 
 use crate::{
-    model::{BootId, MachineOperation, Phase, TransactionId},
+    model::{MachineOperation, Phase, TransactionId},
     state,
 };
+use airlock_machine_core::lock_status::{HeldLockStatus, OperationLabel, Owner, PhaseLabel};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Serialize;
 use std::{
     fmt,
     fs::{self, File},
@@ -17,65 +17,6 @@ use std::{
     os::fd::AsRawFd,
     path::{Path, PathBuf},
 };
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-enum OperationLabel {
-    Native(
-        /// Recognized native operation or phase used by this service.
-        MachineOperation,
-    ),
-    External(
-        /// Operation or phase label written by a compatible external coordinator.
-        String,
-    ),
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-enum PhaseLabel {
-    Native(
-        /// Recognized native operation or phase used by this service.
-        Phase,
-    ),
-    External(
-        /// Operation or phase label written by a compatible external coordinator.
-        String,
-    ),
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Owner {
-    /// Human-readable entity currently performing the machine operation.
-    owner: String,
-    /// Why the owner needs the whole-machine mutation lock.
-    reason: String,
-    /// Kind of work for which the named owner is holding exclusion.
-    operation: OperationLabel,
-    /// Process identity checked against the current boot and process start time.
-    pid: NonZeroU32,
-    /// Host boot identity, preventing metadata from a prior boot being trusted.
-    boot_id: BootId,
-    /// Process start time from procfs, preventing PID reuse from matching a stale owner.
-    process_start: String,
-    /// Open descriptor number used to verify the recorded lock holder.
-    lock_fd: u32,
-    /// Random seek position tying diagnostics to this lock acquisition.
-    lock_position: NonZeroU64,
-    /// Wall-clock acquisition time in seconds since the Unix epoch.
-    acquired_at: f64,
-    /// Monotonic acquisition time used to compute trustworthy elapsed duration.
-    acquired_monotonic: f64,
-    /// Latest reported phase of the operation; diagnostic rather than authorization.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    phase: Option<PhaseLabel>,
-    /// Associated transaction text, if the operation has created a journal.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    operation_id: Option<String>,
-    /// Additional protocol metadata retained without treating it as authority.
-    #[serde(flatten)]
-    extra: std::collections::BTreeMap<String, Value>,
-}
 
 /// Contended machine lock with verified owner context when process inspection succeeds.
 #[derive(Clone, Debug)]
@@ -100,51 +41,27 @@ impl HeldLock {
     }
 }
 
+impl From<HeldLock> for HeldLockStatus {
+    fn from(lock: HeldLock) -> Self {
+        match lock.verified {
+            Some((owner, elapsed_seconds)) => Self::Verified {
+                owner: Box::new(owner),
+                elapsed_seconds,
+            },
+            None => Self::Unknown {
+                owner: lock.name().to_owned(),
+                reason: lock.reason().to_owned(),
+            },
+        }
+    }
+}
+
 impl Serialize for HeldLock {
     fn serialize<S: serde::Serializer>(
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Verified<'a> {
-            /// Owner record whose process and descriptor still match the kernel lock.
-            #[serde(flatten)]
-            owner: &'a Owner,
-            /// Reports kernel contention independently of the diagnostic metadata.
-            held: bool,
-            /// Signals that owner metadata matched the live kernel lock.
-            verified: bool,
-            /// Elapsed hold duration calculated from the monotonic clock.
-            elapsed_seconds: f64,
-        }
-
-        #[derive(Serialize)]
-        struct Unknown<'a> {
-            /// Reports kernel contention despite unavailable owner verification.
-            held: bool,
-            /// False because no diagnostic owner could be authenticated.
-            verified: bool,
-            /// Fallback label explaining that the holder could not be identified.
-            owner: &'a str,
-            /// Fallback diagnostic explaining the missing verified owner context.
-            reason: &'a str,
-        }
-        match &self.verified {
-            Some((owner, elapsed_seconds)) => Verified {
-                owner,
-                held: true,
-                verified: true,
-                elapsed_seconds: *elapsed_seconds,
-            }
-            .serialize(serializer),
-            None => Unknown {
-                held: true,
-                verified: false,
-                owner: self.name(),
-                reason: self.reason(),
-            }
-            .serialize(serializer),
-        }
+        HeldLockStatus::from(self.clone()).serialize(serializer)
     }
 }
 

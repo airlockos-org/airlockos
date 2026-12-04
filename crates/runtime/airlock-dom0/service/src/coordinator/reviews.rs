@@ -161,7 +161,7 @@ impl Coordinator {
                 build_progress: None,
                 preparation_progress: None,
                 progress_error: None,
-                lock: serde_json::to_value(lock::status(&self.state.join("lock"))?)?,
+                lock: lock::status(&self.state.join("lock"))?.map(Into::into),
             };
             let progress_dir = self.state.join("progress");
             match self.current() {
