@@ -587,6 +587,31 @@ pub struct TemplateBundle {
     extra: BTreeMap<String, Value>,
 }
 
+impl TemplateBundle {
+    /// Borrow the resolved template directory, when supplied.
+    pub fn source(&self) -> Option<&str> {
+        self.source.as_ref().and_then(Option::as_deref)
+    }
+
+    /// Whether setup must reject this declaration as still unresolved.
+    pub fn has_reference(&self) -> bool {
+        self.source_ref.as_ref().and_then(Option::as_ref)
+            .and_then(|reference| reference.kind.as_ref())
+            .and_then(Option::as_deref)
+            .is_some_and(|kind| !kind.is_empty())
+    }
+
+    /// Whether setup may import a missing template.
+    pub fn imports_if_missing(&self) -> bool {
+        self.import.flatten() == Some(true)
+    }
+
+    /// Whether setup should suppress the template's initial start.
+    pub fn skip_start(&self) -> bool {
+        self.skip_start.flatten() != Some(false)
+    }
+}
+
 /// Ordered rule declarations. Authorization still requires the verified policy decoder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -798,9 +823,7 @@ pub struct HostRepair {
         deserialize_with = "journal::present"
     )]
     pub repair_revision: Option<GitRevision>,
-    /// Preserve additional recorded metadata in release fingerprints.
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
+
 }
 
 /// Built release artifacts and source identities used to stage a machine or guest update.
@@ -870,6 +893,13 @@ pub struct Manifest {
     /// Legacy null and omission both denote an ordinary release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_repair: Option<HostRepair>,
+    /// Source timestamp supplied by the release authoring pipeline.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    timestamp: Option<Option<u64>>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -975,9 +1005,7 @@ pub struct Selection {
     pub transaction: TransactionId,
     /// Machine configuration name selected when building the release.
     pub profile: MachineProfile,
-    /// Additional protocol metadata retained without treating it as authority.
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
+
 }
 
 /// Recovery authority comes from a checked journal, never a JSON flag.

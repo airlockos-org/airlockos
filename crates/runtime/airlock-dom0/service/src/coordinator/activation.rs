@@ -460,7 +460,6 @@ impl Coordinator {
             previous: record.previous.clone(),
             transaction: record.id.clone(),
             profile: r.manifest.profile.clone(),
-            extra: BTreeMap::new(),
         };
         state::save(&self.state.join("selection.json"), &selection)?;
 

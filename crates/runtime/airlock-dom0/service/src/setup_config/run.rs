@@ -6,7 +6,7 @@ use super::{
     runtime::{Session, path},
     wire::{BackendTag, BootDomain, QubesScalar, TopologyDomains},
 };
-use crate::model::{Source, TOPOLOGY_SCHEMA};
+use crate::model::{Source, TOPOLOGY_SCHEMA, TemplateBundle};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
@@ -68,28 +68,9 @@ struct Preparation {
     /// Kernel names and their already resolved installation sources.
     kernels: Option<BTreeMap<String, Source<String>>>,
     /// Declared Qubes templates, which setup may import when absent.
-    templates: Option<BTreeMap<GuestName, Template>>,
+    templates: Option<BTreeMap<GuestName, TemplateBundle>>,
     /// Individual resource and label requirements.
     domains: BTreeMap<GuestName, PreparationDomain>,
-}
-
-#[derive(Deserialize)]
-struct Template {
-    /// Resolved directory that supplies root.img.
-    source: Option<String>,
-    /// Deferred source still awaiting candidate evaluation.
-    source_ref: Option<TemplateSourceRef>,
-    /// Explicit permission to import a missing template.
-    import: Option<bool>,
-    /// Whether to suppress the usual post-install start. Omission suppresses it.
-    skip_start: Option<bool>,
-}
-
-#[derive(Deserialize)]
-struct TemplateSourceRef {
-    /// Named reference protocol. Older records can omit it when no reference is used.
-    #[serde(rename = "type")]
-    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -314,11 +295,7 @@ fn prepare(session: &mut Session, domains: &[String]) -> Result<()> {
     }
     for (name, template) in resources.templates.unwrap_or_default() {
         ensure!(
-            template
-                .source_ref
-                .as_ref()
-                .and_then(|source| source.kind.as_deref())
-                .is_none_or(str::is_empty),
+            !template.has_reference(),
             "template source reference was not resolved before setup-config: {name}"
         );
         let names = session.command(
@@ -329,12 +306,11 @@ fn prepare(session: &mut Session, domains: &[String]) -> Result<()> {
             continue;
         }
         ensure!(
-            template.import == Some(true),
+            template.imports_if_missing(),
             "template is missing and import is disabled: {name}"
         );
         let source = template
-            .source
-            .as_deref()
+            .source()
             .filter(|source| !source.is_empty())
             .context("template source is empty")?;
         ensure!(
@@ -342,7 +318,7 @@ fn prepare(session: &mut Session, domains: &[String]) -> Result<()> {
             "template source root.img is missing: {source}"
         );
         let mut args = vec!["--really", "--keep-source", "--no-installed-by-rpm"];
-        if template.skip_start != Some(false) {
+        if template.skip_start() {
             args.push("--skip-start");
         }
         args.extend(["post-install", name.as_str(), source]);
