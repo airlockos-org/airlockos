@@ -52,6 +52,7 @@ fn evidence() -> (
             .map(|name| ValidationCheck {
                 name,
                 status: CheckOutcome::Passed,
+                evidence: Default::default(),
                 details: Default::default(),
             })
             .collect(),
@@ -91,6 +92,7 @@ fn every_mandatory_check_is_required_and_only_the_full_build_can_be_skipped() {
             "duplicate" => record.checks.push(ValidationCheck {
                 name: CheckKind::Clean,
                 status: CheckOutcome::Passed,
+                evidence: Default::default(),
                 details: Default::default(),
             }),
             "failed" => record.checks[0].status = CheckOutcome::Failed,
@@ -118,6 +120,7 @@ fn every_mandatory_check_is_required_and_only_the_full_build_can_be_skipped() {
     record.checks.push(ValidationCheck {
         name: CheckKind::FullBuild,
         status: CheckOutcome::Skipped,
+        evidence: Default::default(),
         details: Default::default(),
     });
     ValidatedConfiguration::check(&source, record, raw, actual).unwrap();

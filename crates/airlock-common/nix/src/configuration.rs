@@ -11,7 +11,11 @@ use airlock_machine_planning::validation as verified;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, io::Read, path::Path};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 pub mod system;
 
@@ -246,9 +250,66 @@ pub struct ValidationCheck {
     pub name: CheckKind,
     /// Actual check outcome.
     pub status: CheckOutcome,
+    /// Paths and observations supplied by the validator.
+    #[serde(flatten)]
+    pub evidence: ValidationCheckEvidence,
     /// Logs and diagnostic fields, excluded from permission decisions.
     #[serde(flatten)]
     pub details: BTreeMap<String, Value>,
+}
+
+/// Diagnostic observations shared by the individual configuration validation checks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationCheckEvidence {
+    /// Log path from the validator operation.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub log: Option<Option<PathBuf>>,
+    /// Submitted manifest checked by the validator.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub manifest: Option<Option<PathBuf>>,
+    /// Failure explanation containing the original error context.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub error: Option<Option<String>>,
+    /// Worktree changes observed by the clean check.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub details: Option<Option<String>>,
+    /// Nix attribute selected for evaluation.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attr: Option<Option<String>>,
+    /// Evaluated document produced by the check.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub output: Option<Option<PathBuf>>,
+    /// Evaluated document checked by schema validation.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub path: Option<Option<PathBuf>>,
 }
 
 /// Digests of the exact files exported by the validator, without reserializing their JSON.

@@ -5,7 +5,7 @@ use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
         ArtifactHashes, CheckKind, CheckOutcome, PreparedArchive, PreparedSource, ValidationCheck,
-        ValidationRecord, ValidationSchema, ValidatorRole, file_hash,
+        ValidationCheckEvidence, ValidationRecord, ValidationSchema, ValidatorRole, file_hash,
         system::{Dom0, SourceDescriptor, SystemConfiguration, activation_path, direct_path},
         topology::EvaluatedTopology,
     },
@@ -13,9 +13,7 @@ use airlock_nix_core::{
     runtime::process,
 };
 use anyhow::{Result, ensure};
-use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     fs::{self, File},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -67,12 +65,12 @@ impl Validation {
         name: CheckKind,
         result: Result<()>,
         reason: &str,
-        mut details: BTreeMap<String, Value>,
+        mut evidence: ValidationCheckEvidence,
     ) -> bool {
         let status = match result {
             Ok(()) => CheckOutcome::Passed,
             Err(error) => {
-                details.insert("error".into(), format!("{error:#}").into());
+                evidence.error = Some(Some(format!("{error:#}")));
                 if self.status == CheckStatus::Passed {
                     self.status = CheckStatus::Failed;
                     self.reason = reason.into();
@@ -83,7 +81,8 @@ impl Validation {
         self.checks.push(ValidationCheck {
             name,
             status,
-            details,
+            evidence,
+            details: Default::default(),
         });
         status == CheckOutcome::Passed
     }
@@ -93,7 +92,11 @@ impl Validation {
         self.checks.push(ValidationCheck {
             name,
             status: CheckOutcome::Skipped,
-            details: [("log".into(), json!(log))].into(),
+            evidence: ValidationCheckEvidence {
+                log: Some(Some(log.to_owned())),
+                ..ValidationCheckEvidence::default()
+            },
+            details: Default::default(),
         });
     }
 }
@@ -288,15 +291,34 @@ pub(super) fn execute(config: &Config) -> Result<()> {
         status: CheckStatus::Passed,
         reason: "validation passed".into(),
         checks: [
-            (CheckKind::Manifest, "manifest", "manifest.json"),
-            (CheckKind::Bundle, "log", "bundle-verify.log"),
-            (CheckKind::Clone, "log", "snapshot-git-clone.log"),
+            (
+                CheckKind::Manifest,
+                ValidationCheckEvidence {
+                    manifest: Some(Some(directory.join("manifest.json"))),
+                    ..ValidationCheckEvidence::default()
+                },
+            ),
+            (
+                CheckKind::Bundle,
+                ValidationCheckEvidence {
+                    log: Some(Some(directory.join("bundle-verify.log"))),
+                    ..ValidationCheckEvidence::default()
+                },
+            ),
+            (
+                CheckKind::Clone,
+                ValidationCheckEvidence {
+                    log: Some(Some(directory.join("snapshot-git-clone.log"))),
+                    ..ValidationCheckEvidence::default()
+                },
+            ),
         ]
         .into_iter()
-        .map(|(name, field, file)| ValidationCheck {
+        .map(|(name, evidence)| ValidationCheck {
             name,
             status: CheckOutcome::Passed,
-            details: [(field.into(), json!(directory.join(file)))].into(),
+            evidence,
+            details: Default::default(),
         })
         .collect(),
     };
@@ -308,7 +330,10 @@ pub(super) fn execute(config: &Config) -> Result<()> {
             Err(anyhow::anyhow!("validated candidate worktree is dirty"))
         },
         "validated candidate worktree is dirty",
-        [("details".into(), dirty.clone().into())].into(),
+        ValidationCheckEvidence {
+            details: Some(Some(dirty.clone())),
+            ..ValidationCheckEvidence::default()
+        },
     );
     if !dirty.is_empty() {
         let record = validation.record(directory, false)?;
@@ -370,7 +395,10 @@ pub(super) fn execute(config: &Config) -> Result<()> {
         CheckKind::Flake,
         flake_result,
         "nix flake check --no-build failed",
-        [("log".into(), json!(flake_log))].into(),
+        ValidationCheckEvidence {
+            log: Some(Some(flake_log)),
+            ..ValidationCheckEvidence::default()
+        },
     );
     let full_log = logs.join(format!("flake-check-build-{revision}.log"));
     if flake_ok && full == "1" {
@@ -392,7 +420,10 @@ pub(super) fn execute(config: &Config) -> Result<()> {
             CheckKind::FullBuild,
             result,
             "nix flake check failed",
-            [("log".into(), json!(full_log))].into(),
+            ValidationCheckEvidence {
+                log: Some(Some(full_log)),
+                ..ValidationCheckEvidence::default()
+            },
         );
     } else {
         fs::write(&full_log, "full flake build skipped\n")?;
@@ -432,12 +463,12 @@ pub(super) fn execute(config: &Config) -> Result<()> {
             eval_name,
             result,
             &format!("nix eval .#airlock.{component} failed"),
-            [
-                ("attr".into(), format!("airlock.{component}").into()),
-                ("output".into(), format!("{component}.json").into()),
-                ("log".into(), json!(log)),
-            ]
-            .into(),
+            ValidationCheckEvidence {
+                attr: Some(Some(format!("airlock.{component}"))),
+                output: Some(Some(format!("{component}.json").into())),
+                log: Some(Some(log)),
+                ..ValidationCheckEvidence::default()
+            },
         );
         let schema_log = logs.join(format!("{component}-json-{revision}.log"));
         let refs_log = logs.join(format!("{component}-source-refs-{revision}.log"));
@@ -458,11 +489,11 @@ pub(super) fn execute(config: &Config) -> Result<()> {
                 schema_name,
                 schema,
                 &format!("evaluated airlock.{component} JSON validation failed"),
-                [
-                    ("path".into(), format!("{component}.json").into()),
-                    ("log".into(), json!(schema_log)),
-                ]
-                .into(),
+                ValidationCheckEvidence {
+                    path: Some(Some(format!("{component}.json").into())),
+                    log: Some(Some(schema_log)),
+                    ..ValidationCheckEvidence::default()
+                },
             );
             let refs = document
                 .and_then(|document| source_checks(config, &worktree, &document, &refs_log));
@@ -474,7 +505,10 @@ pub(super) fn execute(config: &Config) -> Result<()> {
                 } else {
                     "template source reference dry-run failed"
                 },
-                [("log".into(), json!(refs_log))].into(),
+                ValidationCheckEvidence {
+                    log: Some(Some(refs_log)),
+                    ..ValidationCheckEvidence::default()
+                },
             );
         } else {
             validation.skip(schema_name, &schema_log);

@@ -160,6 +160,7 @@ impl Config {
                 .map(|name| airlock_nix_core::configuration::ValidationCheck {
                     name,
                     status: airlock_nix_core::configuration::CheckOutcome::Passed,
+                    evidence: Default::default(),
                     details: Default::default(),
                 })
                 .collect(),
