@@ -468,13 +468,13 @@ fn stage(
     }
 
     let mut span = progress::Span::start(&format!("component_{name}"));
-    span.update(serde_json::to_value(ComponentProgress {
+    span.observe(&ComponentProgress {
         component: name,
         reused_evaluation: retained.is_some(),
         scope: &root.scope,
         reuse_reason: reason,
         capture_reason: &root.reason,
-    })?);
+    });
     let recipe = match retained {
         Some(recipe) => recipe,
         None => progress::phase("evaluating_component", || {

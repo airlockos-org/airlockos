@@ -77,6 +77,27 @@ pub struct Metrics {
         skip_serializing_if = "Option::is_none"
     )]
     pub bytes_total: Option<Option<u64>>,
+    /// Number of objects processed so far.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objects_completed: Option<u64>,
+    /// Number of objects covered by this stage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objects_total: Option<u64>,
+    /// Number of objects requested from the sender.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objects_to_transfer: Option<u64>,
+    /// Number of objects already available to the receiver.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objects_reused: Option<u64>,
+    /// Number of physical segments read to build the view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segments_read: Option<u64>,
+    /// Number of retained indexes read to build the view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indexes_reused: Option<u64>,
+    /// Store path or name of the current object.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
     /// Latest reported diagnostic activity.
     #[serde(
         default,
@@ -96,6 +117,15 @@ impl Metrics {
     fn merge(&mut self, update: Self) {
         self.bytes_completed = update.bytes_completed.or(self.bytes_completed);
         self.bytes_total = update.bytes_total.or(self.bytes_total);
+        self.objects_completed = update.objects_completed.or(self.objects_completed);
+        self.objects_total = update.objects_total.or(self.objects_total);
+        self.objects_to_transfer = update.objects_to_transfer.or(self.objects_to_transfer);
+        self.objects_reused = update.objects_reused.or(self.objects_reused);
+        self.segments_read = update.segments_read.or(self.segments_read);
+        self.indexes_reused = update.indexes_reused.or(self.indexes_reused);
+        if update.object.is_some() {
+            self.object = update.object;
+        }
         if update.activity.is_some() {
             self.activity = update.activity;
         }
@@ -172,14 +202,21 @@ impl Span {
         }
     }
 
-    /// Publish actual counters, at most four times per second unless a stage finishes.
-    pub fn update(&mut self, metrics: Value) {
-        if let Value::Object(_) = &metrics
-            && let Ok(update) = Metrics::deserialize(metrics)
-        {
-            self.event.metrics.merge(update);
-        }
+    /// Publish structured observations, at most four times per second unless a stage finishes.
+    pub fn update(&mut self, metrics: Metrics) {
+        self.event.metrics.merge(metrics);
         self.publish_update();
+    }
+
+    /// Project optional stage-specific observations into the common progress envelope.
+    pub fn observe(&mut self, observation: &impl Serialize) {
+        if let Ok(Value::Object(fields)) = serde_json::to_value(observation)
+            && let Ok(metrics) = Metrics::deserialize(Value::Object(fields))
+        {
+            self.update(metrics);
+        } else {
+            self.publish_update();
+        }
     }
 
     fn publish_update(&mut self) {
@@ -197,15 +234,8 @@ impl Span {
 
     /// Identify the object currently moving through the artifact transport.
     pub fn object(&mut self, object: &str) {
-        #[derive(Serialize)]
-        struct ObjectProgress<'a> {
-            /// Store path or basename supplied by the transfer stage.
-            object: &'a str,
-        }
-
-        self.update(
-            serde_json::to_value(ObjectProgress { object }).expect("serializable object name"),
-        );
+        self.event.metrics.object = Some(object.into());
+        self.publish_update();
     }
 
     /// Return the elapsed duration on this emitter's monotonic clock.
@@ -378,9 +408,6 @@ pub struct ProgressSnapshot<Observation = RecordedEvent> {
     /// Local log paths added when status is read for display.
     #[serde(skip_serializing_if = "Option::is_none")]
     logs: Option<ProgressLogs>,
-    /// Diagnostic extensions a newer writer may add to the view.
-    #[serde(flatten)]
-    details: Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -479,7 +506,6 @@ impl Recorder {
             last_observation_at: super::now(),
             request_elapsed_seconds: self.started.elapsed().as_secs_f64(),
             logs: None,
-            details: Map::new(),
         };
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
         serde_json::to_writer(&mut file, &snapshot)?;
@@ -816,7 +842,7 @@ mod tests {
             fs::read_to_string(temporary.path().join("tools.stderr.log"))?
                 .contains("fixture compiler error")
         );
-        span.update(json!({"bytes_completed":0,"bytes_total":1}));
+        span.observe(&json!({"bytes_completed":0,"bytes_total":1}));
         drop(span);
         assert_eq!(
             status(temporary.path())?.unwrap().current.event.state,

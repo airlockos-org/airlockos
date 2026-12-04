@@ -32,7 +32,7 @@ use protocol::{
     Manifest, ManifestIdentity, MissingObjects, Object, ObjectIdentity, OfferedSource, Probe,
     ReceiverReply, Schema,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -370,25 +370,13 @@ impl Source {
         let verify_reused = inventory.identity.build_registration.is_some();
         let mut payload_progress = progress::Span::start("sending_payload");
         let total = missing.len();
-        #[derive(Serialize)]
-        struct PayloadProgress {
-            /// Object count of the complete artifact inventory.
-            objects_total: u64,
-            /// Objects the receiver requested in this transfer.
-            objects_to_transfer: usize,
-            /// Objects already retained on the receiver.
-            objects_reused: usize,
-            /// Requested objects already written to the stream.
-            objects_completed: usize,
-        }
-
-        let mut progress = PayloadProgress {
-            objects_total: inventory.identity.object_count,
-            objects_to_transfer: total,
-            objects_reused: reused.len(),
-            objects_completed: 0,
-        };
-        payload_progress.update(serde_json::to_value(&progress)?);
+        let mut metrics = progress::Metrics::default();
+        metrics.objects_total = Some(inventory.identity.object_count);
+        metrics.objects_to_transfer = Some(total as u64);
+        metrics.objects_reused = Some(reused.len() as u64);
+        let mut objects_completed = 0;
+        metrics.objects_completed = Some(objects_completed);
+        payload_progress.update(metrics.clone());
         let temporary = tempfile::tempdir()?;
         let mut archive = tar::Builder::new(std::io::BufWriter::new(output));
         if missing_root {
@@ -456,8 +444,9 @@ impl Source {
             object.tree_hash = Some(identity.tree_hash.try_into()?);
             object.fragment_sha256 = Some(identity.sha256);
             fs::remove_file(fragment)?;
-            progress.objects_completed += 1;
-            payload_progress.update(serde_json::to_value(&progress)?);
+            objects_completed += 1;
+            metrics.objects_completed = Some(objects_completed);
+            payload_progress.update(metrics.clone());
         }
         let bytes = serde_json::to_vec(&inventory)?;
         ensure!(bytes.len() <= MAX_MESSAGE, "artifact manifest too large");

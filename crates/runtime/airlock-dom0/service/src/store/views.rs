@@ -26,26 +26,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Serialize)]
-struct MappingProgress {
-    /// Object ranges mapped including the tar trailer.
-    objects_completed: usize,
-    /// Total number of ranges to map.
-    objects_total: usize,
-    /// Number of physical segments referenced so far.
-    segments_read: usize,
-}
-
-#[derive(Serialize)]
-struct IndexProgress {
-    /// Number of logical objects visited while assembling the index.
-    objects_completed: usize,
-    /// Number of objects in the closure.
-    objects_total: usize,
-    /// Count of reused object indexes.
-    indexes_reused: usize,
-}
-
 /// One contiguous part of the logical tar stream, bound to admitted object bytes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct MapExtent {
@@ -1265,11 +1245,11 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
             logical = logical
                 .checked_add(extent.size)
                 .context("logical size overflow")?;
-            mapping.update(serde_json::to_value(MappingProgress {
-                objects_completed: items.len(),
-                objects_total: order.len() + 1,
-                segments_read: segments.len(),
-            })?);
+            let mut metrics = airlock_nix_core::runtime::progress::Metrics::default();
+            metrics.objects_completed = Some(items.len() as u64);
+            metrics.objects_total = Some((order.len() + 1) as u64);
+            metrics.segments_read = Some(segments.len() as u64);
+            mapping.update(metrics);
         }
 
         mapping.complete();
@@ -1322,11 +1302,11 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                 let mut indexing =
                     airlock_nix_core::runtime::progress::Span::start("assembling_file_index");
                 for (completed, item) in placements.extents.iter().enumerate() {
-                    indexing.update(serde_json::to_value(IndexProgress {
-                        objects_completed: completed,
-                        objects_total: order.len(),
-                        indexes_reused: reused,
-                    })?);
+                    let mut metrics = airlock_nix_core::runtime::progress::Metrics::default();
+                    metrics.objects_completed = Some(completed as u64);
+                    metrics.objects_total = Some(order.len() as u64);
+                    metrics.indexes_reused = Some(reused as u64);
+                    indexing.update(metrics);
                     if item.object == ".tar-eof" {
                         continue;
                     }
@@ -1341,11 +1321,11 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                     )?;
                 }
                 archive.into_inner()?.flush()?;
-                indexing.update(serde_json::to_value(IndexProgress {
-                    objects_completed: order.len(),
-                    objects_total: order.len(),
-                    indexes_reused: reused,
-                })?);
+                let mut metrics = airlock_nix_core::runtime::progress::Metrics::default();
+                metrics.objects_completed = Some(order.len() as u64);
+                metrics.objects_total = Some(order.len() as u64);
+                metrics.indexes_reused = Some(reused as u64);
+                indexing.update(metrics);
                 indexing.complete();
             }
             command(

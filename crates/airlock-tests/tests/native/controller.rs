@@ -609,7 +609,7 @@ fn review_status_exposes_progress_without_rewriting_the_job() -> Result<()> {
     {
         let _recording = progress::record_to(&directory)?;
         let mut span = progress::Span::start("transferring_guest");
-        span.update(json!({"objects_reused":12,"bytes_completed":1024,"bytes_total":2048}));
+        span.observe(&json!({"objects_reused":12,"bytes_completed":1024,"bytes_total":2048}));
         span.complete();
     }
     let job = json!({
