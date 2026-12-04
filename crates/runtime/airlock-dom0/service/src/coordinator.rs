@@ -200,18 +200,6 @@ impl Coordinator {
     /// Report the selected release, current transaction and machine-lock diagnostics.
     pub fn status(&self) -> Result<MachineStatus> {
         let latest = self.current()?;
-        let mut details = latest
-            .as_ref()
-            .map(|record| {
-                let value = serde_json::to_value(record)?;
-                serde_json::from_value::<BTreeMap<String, Value>>(value)
-            })
-            .transpose()?
-            .unwrap_or_default();
-        for field in ["phase", "revision", "host_matches_selection"] {
-            details.remove(field);
-        }
-
         let current = state::host()?;
         let selection = self.selection()?;
         let matches_selection = selection.as_ref().map(|_| {
@@ -258,16 +246,12 @@ impl Coordinator {
             }
             Err(error) => observation.firewall_parameters_error = Some(error.to_string()),
         }
-        let Value::Object(observed_fields) = serde_json::to_value(&observation)? else {
-            bail!("machine status did not serialize as an object");
-        };
-        details.retain(|key, _| !observed_fields.contains_key(key));
         Ok(MachineStatus {
             phase,
             revision: Some(revision),
             host_matches_selection: matches_selection,
             observations: observation,
-            diagnostics: details,
+            journal: latest.map(Into::into).unwrap_or_default(),
         })
     }
 

@@ -1050,6 +1050,107 @@ pub struct MachineStatusObservations {
     pub firewall_parameters_error: Option<String>,
 }
 
+/// Published fields from the latest deployment journal, independent of live measurements.
+#[derive(Default, Deserialize, Serialize)]
+pub struct MachineStatusJournal {
+    /// Identity of the latest deployment transaction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<TransactionId>,
+    /// Host boot under which the journal was written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot_id: Option<BootId>,
+    /// Release addressed by the deployment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release: Option<ReleasePath>,
+    /// Original rollback release.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous: Option<ReleasePath>,
+    /// Recorded machine effects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<Plan>,
+    /// Last per-guest observations recorded by the deployment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed: Option<BTreeMap<GuestName, Observation>>,
+    /// Host closure observed when the deployment was verified.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    host_running: Option<Option<StorePath>>,
+    /// Host closure selected by the deployment.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    host_selected: Option<Option<StorePath>>,
+    /// Time when the deployed state was verified.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    verified_at: Option<Option<f64>>,
+    /// Time when the selected machine generation was verified.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    generation_verified_at: Option<Option<f64>>,
+    /// Native journal version and release bindings.
+    #[serde(flatten)]
+    origin: Option<NativeJournal>,
+    /// Recovery links and diagnostic fields declared by the journal model.
+    #[serde(flatten, deserialize_with = "status_journal_details")]
+    details: JournalDetails,
+}
+
+fn status_journal_details<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> std::result::Result<JournalDetails, D::Error> {
+    let mut details = JournalDetails::deserialize(decoder)?;
+    details.extra.clear();
+    Ok(details)
+}
+
+impl From<Record> for MachineStatusJournal {
+    fn from(record: Record) -> Self {
+        let Record {
+            id,
+            boot_id,
+            release,
+            previous,
+            plan,
+            observed,
+            host_running,
+            host_selected,
+            verified_at,
+            generation_verified_at,
+            metadata,
+            revision: _,
+            phase: _,
+        } = record;
+        let mut details = metadata.details;
+        details.extra.clear();
+        Self {
+            id: Some(id),
+            boot_id: Some(boot_id),
+            release: Some(release),
+            previous: Some(previous),
+            plan: Some(plan),
+            observed: Some(observed),
+            host_running: Some(host_running),
+            host_selected: Some(host_selected),
+            verified_at: Some(verified_at),
+            generation_verified_at: Some(generation_verified_at),
+            origin: Some(metadata.origin),
+            details,
+        }
+    }
+}
+
 /// Status fields shared by dom0 and the controller when recording observed selections.
 #[derive(Deserialize, Serialize)]
 pub struct MachineStatus {
@@ -1063,9 +1164,9 @@ pub struct MachineStatus {
     /// Typed live measurements reported by the status endpoint.
     #[serde(flatten)]
     pub observations: MachineStatusObservations,
-    /// Additional journal fields forwarded for inspection.
+    /// Recorded deployment details, empty before the first deployment.
     #[serde(flatten)]
-    pub diagnostics: BTreeMap<String, Value>,
+    pub journal: MachineStatusJournal,
 }
 
 impl MachineStatus {
