@@ -16,28 +16,6 @@ pub(super) struct ImageBaseline {
     pub(super) release: Option<Release>,
 }
 
-#[derive(Serialize)]
-pub(super) struct ImageBaselineSummary<'a> {
-    /// Baseline source category displayed to observation clients.
-    kind: &'static str,
-    /// Whether successful setup has recorded an image release.
-    initialized: bool,
-    /// Saved release location, when setup has published one.
-    release: Option<&'a Path>,
-    /// Effective source revision at the baseline.
-    pub(super) revision: &'a GitRevision,
-    /// Dependency lock paired with the revision.
-    pub(super) lock_hash: &'a LockHash,
-    /// Expected host closure supplying the baseline.
-    host: &'a StorePath,
-    /// Machine profile that produced the baseline.
-    profile: &'a MachineProfile,
-    /// Whether the saved baseline corresponds to the running host.
-    pub(super) host_matches_baseline: Option<bool>,
-    /// Whether saved source identity agrees with the immutable host declaration.
-    source_matches_image: Option<bool>,
-}
-
 /// Read the running image's source identity through NixOS's generation symlinks.
 pub(super) fn installed_source() -> Result<Provenance> {
     let source: InstalledMachineSource = state::configuration(Path::new(
@@ -48,16 +26,16 @@ pub(super) fn installed_source() -> Result<Provenance> {
 
 impl ImageBaseline {
     /// Describe expected source and host identities without claiming runtime verification.
-    pub(super) fn summary(&self) -> ImageBaselineSummary<'_> {
+    pub(super) fn summary(&self) -> ImageBaselineSummary {
         let expected = self.release.as_ref().map(|release| &release.manifest);
         ImageBaselineSummary {
-            kind: "image",
+            kind: "image".into(),
             initialized: expected.is_some(),
-            release: self.release.as_ref().map(|release| release.path.as_path()),
-            revision: expected.map_or(&self.source.revision, |manifest| &manifest.revision),
-            lock_hash: expected.map_or(&self.source.lock_hash, |manifest| &manifest.lock_hash),
-            host: expected.map_or(&self.host, |manifest| &manifest.host),
-            profile: expected.map_or(&self.profile, |manifest| &manifest.profile),
+            release: self.release.as_ref().map(|release| release.path.clone()),
+            revision: expected.map_or(&self.source.revision, |manifest| &manifest.revision).clone(),
+            lock_hash: expected.map_or(&self.source.lock_hash, |manifest| &manifest.lock_hash).clone(),
+            host: expected.map_or(&self.host, |manifest| &manifest.host).clone(),
+            profile: expected.map_or(&self.profile, |manifest| &manifest.profile).clone(),
             host_matches_baseline: expected.map(|manifest| manifest.host == self.host),
             source_matches_image: expected.map(|manifest| {
                 manifest.revision == self.source.revision
@@ -161,7 +139,7 @@ impl Coordinator {
             /// Baseline phase reported before the first release.
             phase: &'static str,
             /// Image source and host identity checked in this call.
-            baseline: ImageBaselineSummary<'a>,
+            baseline: ImageBaselineSummary,
             /// No deployment selection exists on an unmodified image.
             selection: Option<Selection>,
             /// Revision associated with the retained release.

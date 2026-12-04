@@ -1091,6 +1091,71 @@ impl<'de> Deserialize<'de> for MachineStatusPhase {
     }
 }
 
+/// Observed installed source and host identity for the first boot.
+#[derive(Deserialize, Serialize)]
+pub struct ImageBaselineSummary {
+    /// Baseline source category displayed to observation clients.
+    pub kind: String,
+    /// Whether successful setup has recorded an image release.
+    pub initialized: bool,
+    /// Saved release location, when setup has published one.
+    pub release: Option<std::path::PathBuf>,
+    /// Effective source revision at the baseline.
+    pub revision: GitRevision,
+    /// Dependency lock paired with the revision.
+    pub lock_hash: LockHash,
+    /// Expected host closure supplying the baseline.
+    pub host: StorePath,
+    /// Machine profile that produced the baseline.
+    pub profile: MachineProfile,
+    /// Whether the saved baseline corresponds to the running host.
+    pub host_matches_baseline: Option<bool>,
+    /// Whether saved source identity agrees with the immutable host declaration.
+    pub source_matches_image: Option<bool>,
+}
+
+/// Live observations accompanying the recorded deployment phase.
+#[derive(Deserialize, Serialize)]
+pub struct MachineStatusObservations {
+    /// Selected machine generation, or null on an unmodified image.
+    #[serde(default, deserialize_with = "journal::present", skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Option<Selection>>,
+    /// Current machine lock holder when a writer owns the lock.
+    #[serde(default, deserialize_with = "journal::present", skip_serializing_if = "Option::is_none")]
+    pub lock: Option<Option<crate::lock_status::HeldLockStatus>>,
+    /// Host system currently observed by dom0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_running_now: Option<StorePath>,
+    /// Progress measured for the current deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ReviewProgress>,
+    /// Failure when reading the current deployment progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_error: Option<String>,
+    /// Dependency lock reported by the image baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_hash: Option<LockHash>,
+    /// Baseline host match, including null before initial setup.
+    #[serde(default, deserialize_with = "journal::present", skip_serializing_if = "Option::is_none")]
+    pub host_matches_baseline: Option<Option<bool>>,
+    /// Booted image information before any reviewed deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<ImageBaselineSummary>,
+    /// Current firewall parameter view, including null when unavailable by design.
+    #[serde(default, deserialize_with = "journal::present", skip_serializing_if = "Option::is_none")]
+    pub firewall_parameters: Option<
+        Option<
+            BTreeMap<
+                GuestName,
+                airlock_nix_core::runtime::protocol::FirewallParameterStatus,
+            >,
+        >,
+    >,
+    /// Failure when collecting the firewall parameter view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall_parameters_error: Option<String>,
+}
+
 /// Status fields shared by dom0 and the controller when recording observed selections.
 #[derive(Deserialize, Serialize)]
 pub struct MachineStatus {
@@ -1101,9 +1166,12 @@ pub struct MachineStatus {
     pub revision: Option<GitRevision>,
     /// Whether the host currently runs the selected deployment, or none without a selection.
     pub host_matches_selection: Option<bool>,
-    /// Deployment details and diagnostic observations preserved for display.
+    /// Typed live measurements reported by the status endpoint.
     #[serde(flatten)]
-    pub diagnostics: serde_json::Map<String, Value>,
+    pub observations: MachineStatusObservations,
+    /// Additional journal fields forwarded for inspection.
+    #[serde(flatten)]
+    pub diagnostics: BTreeMap<String, Value>,
 }
 
 impl MachineStatus {

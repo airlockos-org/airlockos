@@ -220,48 +220,10 @@ impl Coordinator {
                 .and_then(|record| record.host_selected.as_ref())
                 == Some(&current)
         });
-        #[derive(serde::Serialize)]
-        struct StatusObservations<'a> {
-            /// Selected machine generation, or null on an unmodified image.
-            selection: Option<Selection>,
-            /// Current machine lock holder when a writer owns the lock.
-            lock: Option<lock::HeldLock>,
-            /// Host system currently observed by dom0.
-            host_running_now: StorePath,
-            /// Progress measured for the current deployment.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            progress: Option<ReviewProgress>,
-            /// Failure when reading the current deployment progress.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            progress_error: Option<String>,
-            /// Dependency lock reported by the image baseline.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            lock_hash: Option<&'a LockHash>,
-            /// Baseline host match, including null before initial setup.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            host_matches_baseline: Option<Option<bool>>,
-            /// Booted image information before any reviewed deployment.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            baseline: Option<baseline::ImageBaselineSummary<'a>>,
-            /// Current firewall parameter view, including null when unavailable by design.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            firewall_parameters: Option<
-                Option<
-                    BTreeMap<
-                        GuestName,
-                        airlock_nix_core::runtime::protocol::FirewallParameterStatus,
-                    >,
-                >,
-            >,
-            /// Failure when collecting the firewall parameter view.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            firewall_parameters_error: Option<String>,
-        }
-
-        let mut observation = StatusObservations {
-            selection,
-            lock: lock::status(&self.state.join("lock"))?,
-            host_running_now: current,
+        let mut observation = MachineStatusObservations {
+            selection: Some(selection),
+            lock: Some(lock::status(&self.state.join("lock"))?.map(Into::into)),
+            host_running_now: Some(current),
             progress: None,
             progress_error: None,
             lock_hash: None,
@@ -270,7 +232,6 @@ impl Coordinator {
             firewall_parameters: None,
             firewall_parameters_error: None,
         };
-        let baseline;
         let (phase, revision) = if let Some(record) = &latest {
             match airlock_nix_core::runtime::progress::status(
                 &self.state.join("progress").join(record.id.as_str()),
@@ -283,10 +244,9 @@ impl Coordinator {
                 record.revision.clone(),
             )
         } else {
-            baseline = self.image_baseline()?;
-            let summary = baseline.summary();
+            let summary = self.image_baseline()?.summary();
             let revision = summary.revision.clone();
-            observation.lock_hash = Some(summary.lock_hash);
+            observation.lock_hash = Some(summary.lock_hash.clone());
             observation.host_matches_baseline = Some(summary.host_matches_baseline);
             observation.baseline = Some(summary);
             (MachineStatusPhase::Other("image-baseline".into()), revision)
@@ -298,15 +258,16 @@ impl Coordinator {
             }
             Err(error) => observation.firewall_parameters_error = Some(error.to_string()),
         }
-        let Value::Object(observation) = serde_json::to_value(observation)? else {
+        let Value::Object(observed_fields) = serde_json::to_value(&observation)? else {
             bail!("machine status did not serialize as an object");
         };
-        details.extend(observation);
+        details.retain(|key, _| !observed_fields.contains_key(key));
         Ok(serde_json::to_value(MachineStatus {
             phase,
             revision: Some(revision),
             host_matches_selection: matches_selection,
-            diagnostics: details,
+            observations: observation,
+            diagnostics: details.into_iter().collect(),
         })?)
     }
 
