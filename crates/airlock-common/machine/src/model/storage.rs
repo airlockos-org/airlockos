@@ -36,9 +36,26 @@ pub struct StorageIdentity {
     pub view_backend: String,
 }
 
+/// Object accounting shared by admission, retained generation reads and guest installation.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct GenerationObjectCounts {
+    /// Number of objects in the source closure, when counted by the view publisher.
+    #[serde(default, deserialize_with = "super::journal::present", skip_serializing_if = "Option::is_none")]
+    pub objects_total: Option<Option<u64>>,
+    /// Number of objects newly admitted as part of the operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objects_admitted: Option<u64>,
+    /// Number of objects reused, when counted by the view publisher.
+    #[serde(default, deserialize_with = "super::journal::present", skip_serializing_if = "Option::is_none")]
+    pub objects_reused: Option<Option<u64>>,
+}
+
 /// Measurements carried forward from a generation into a guest installation report.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct GenerationMeasurements {
+    /// Package object accounting when supplied by the storage engine.
+    #[serde(flatten)]
+    pub objects: GenerationObjectCounts,
     /// Length of the measured immutable metadata image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_size: Option<u64>,

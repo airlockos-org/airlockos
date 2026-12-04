@@ -305,8 +305,8 @@ pub(super) fn run(command: Request) -> Result<String> {
             g.generation,
         )?),
         Operation::DescribeGeneration(g) => super::cli::reply(generations::describe(&root, &g.domain, g.generation)?),
-        Operation::Switch(g) => super::cli::reply(generations::switch(&root, &g.domain, g.generation, false)?),
-        Operation::Rollback(g) => super::cli::reply(generations::switch(&root, &g.domain, g.generation, true)?),
+        Operation::Switch(g) => generations::switch(&root, &g.domain, g.generation, false),
+        Operation::Rollback(g) => generations::switch(&root, &g.domain, g.generation, true),
         Operation::AttachBlobView(g) => super::cli::reply(views::attach(
             &root,
             &g.domain,

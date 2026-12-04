@@ -419,12 +419,6 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         verification: &'a Option<VerificationReport<CheckOutcome>>,
         /// The exact committed storage declaration.
         store: &'a StoreView,
-        /// Number of paths in the complete closure.
-        objects_total: usize,
-        /// Number of paths admitted during this operation.
-        objects_admitted: usize,
-        /// Number of objects reused from the pool.
-        objects_reused: usize,
         /// Reports for new objects.
         admitted: &'a [T],
         /// Reports for previously admitted objects.
@@ -442,9 +436,6 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         retained: args.retain,
         verification: &manifest.details.verification,
         store: &manifest.store,
-        objects_total: paths.len(),
-        objects_admitted: admitted.len(),
-        objects_reused: reused.len(),
         admitted: &admitted,
         reused: &reused,
         canonical_view_image: &canonical_view_image,
@@ -476,6 +467,11 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         blob_volume,
         view_created,
         measurements: GenerationMeasurements {
+            objects: crate::model::GenerationObjectCounts {
+                objects_total: Some(Some(paths.len().try_into()?)),
+                objects_admitted: Some(admitted.len().try_into()?),
+                objects_reused: Some(Some(reused.len().try_into()?)),
+            },
             view_size: Some(view_size),
             root_image: None,
             root_artifact: Some(
@@ -553,6 +549,9 @@ fn storage_diagnostics(view: &StoreView) -> Result<serde_json::Map<String, Value
         "closure_hash",
         "image",
         "blob_volume",
+        "objects_total",
+        "objects_admitted",
+        "objects_reused",
     ] {
         diagnostics.remove(key);
     }
@@ -661,22 +660,18 @@ struct SelectionReport<'a> {
     /// Kernel selected for the generation, when recorded.
     kernel_name: Option<&'a str>,
     /// Complete view evidence, including store adapter properties.
-    store: &'a serde_json::Map<String, Value>,
+    store: &'a StoreView,
     /// Generation-local view image if recorded.
     view_image: Option<&'a str>,
     /// Canonical image shared across views if recorded.
     canonical_view_image: Option<&'a Path>,
 }
 
-pub(super) fn switch(root: &Path, domain: &str, generation: u64, rollback: bool) -> Result<Value> {
+pub(super) fn switch(root: &Path, domain: &str, generation: u64, rollback: bool) -> Result<String> {
     let manifest = records::load_generation(root, domain, generation)?;
     records::verified_root_image(root, manifest.details.root.as_ref())?;
     let previous = records::current(root, domain)?;
 
-    let mut result = serde_json::to_value(&manifest.store)?;
-    let store = result
-        .as_object_mut()
-        .context("invalid selection store evidence")?;
     let report = SelectionReport {
         schema: if rollback {
             "airlock.closure-store.rollback.v1"
@@ -692,18 +687,17 @@ pub(super) fn switch(root: &Path, domain: &str, generation: u64, rollback: bool)
         system: &manifest.system,
         root_source: manifest.details.root_source(),
         kernel_name: manifest.details.kernel_name(),
-        store,
+        store: &manifest.store,
         view_image: manifest.store.image.as_deref(),
         canonical_view_image: manifest.store.canonical_image.as_deref(),
     };
     // Validate serialization before switching the pointer. Fixed report fields
     // take precedence over any same-named fields in the flattened store evidence.
-    let Value::Object(fields) = serde_json::to_value(report)? else {
-        anyhow::bail!("invalid selection report")
-    };
-    store.extend(fields);
+    let mut fields = diagnostic_fields(&manifest.store)?;
+    fields.extend(diagnostic_fields(&report)?);
+    let encoded = super::cli::reply(fields)?;
     records::select(root, domain, generation)?;
-    Ok(result)
+    Ok(encoded)
 }
 
 /// Outcome when the protected generation already has the required retention.
@@ -975,6 +969,7 @@ pub(super) fn load(
         view_size: Some(view_size),
         root_image: Some(root_image),
         root_artifact: Some(root_artifact),
+        ..receipt.measurements
     };
     Ok(receipt)
 }
@@ -1019,20 +1014,11 @@ pub(super) fn observe_generation(
         canonical_view_image: Option<&'a Path>,
         /// Canonical metadata image for this view.
         canonical_metadata_image: Option<&'a Path>,
-        /// Total objects when the manifest recorded a count.
-        objects_total: Option<u64>,
-        /// Reading a retained view admits no objects.
-        objects_admitted: u64,
-        /// Objects reused with the retained view when counted.
-        objects_reused: Option<u64>,
     }
     diagnostics.extend(diagnostic_fields(&RetainedViewDiagnostics {
         previous_generation: details.previous_generation.flatten(),
         canonical_view_image: view.binding.canonical_metadata_image.as_deref(),
         canonical_metadata_image: view.binding.canonical_metadata_image.as_deref(),
-        objects_total: view.object_count,
-        objects_admitted: 0,
-        objects_reused: view.object_count,
     })?);
 
     let root_artifact = details
@@ -1071,7 +1057,14 @@ pub(super) fn observe_generation(
         image: view.image,
         blob_volume: view.blob_volume,
         view_created: false,
-        measurements: GenerationMeasurements::default(),
+        measurements: GenerationMeasurements {
+            objects: crate::model::GenerationObjectCounts {
+                objects_total: Some(view.object_count),
+                objects_admitted: Some(0),
+                objects_reused: Some(view.object_count),
+            },
+            ..Default::default()
+        },
         diagnostics: diagnostics.into_iter().collect(),
     };
     Ok(GenerationObservation {
