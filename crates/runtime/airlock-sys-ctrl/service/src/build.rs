@@ -12,7 +12,10 @@ use airlock_machine_core::model::{
     GuestBackend, MANIFEST_SCHEMA, Manifest, NixosBackend, Topology, TransferredMachineAdmission,
 };
 use airlock_nix_core::{
-    admission::{AdmissionReceipt, ExpectedAdmission, GuestDeploymentRequest, TransferCounts},
+    admission::{
+        AdmissionReceipt, ArtifactTimings, ExpectedAdmission, GuestDeploymentRequest,
+        TransferCounts,
+    },
     identity::*,
     review::{DeploymentPlan, PreparedPlan},
     root_artifact::RootDescriptor,
@@ -290,7 +293,7 @@ struct GuestTransfer {
     /// Allocated bytes recorded for the root image.
     root_allocated_bytes: Option<u64>,
     /// Receiver-specific timing diagnostics.
-    timings: Option<Value>,
+    timings: Option<ArtifactTimings>,
 }
 
 impl From<&AdmissionReceipt> for GuestTransfer {
@@ -307,7 +310,7 @@ impl From<&AdmissionReceipt> for GuestTransfer {
             root_payload_bytes_transferred: traffic.root_payload_bytes_transferred,
             root_logical_bytes: traffic.root_logical_bytes.flatten(),
             root_allocated_bytes: traffic.root_allocated_bytes,
-            timings: receipt.diagnostics.get("timings").cloned(),
+            timings: receipt.timings.clone().flatten(),
         }
     }
 }

@@ -23,8 +23,8 @@ use airlock_nix_core::artifact::{
 use airlock_nix_core::runtime::progress;
 use airlock_nix_core::{
     admission::{
-        AdmissionReceipt, AdmissionTransport, ArtifactTraffic, CheckStatus, ExpectedAdmission,
-        GenerationReceiptSchema,
+        AdmissionReceipt, AdmissionTransport, ArtifactTimings, ArtifactTraffic, CheckStatus,
+        ExpectedAdmission, GenerationReceiptSchema,
     },
     configuration::CheckOutcome,
     identity::{GenerationId, GitRevision, TreeHash},
@@ -539,6 +539,7 @@ fn reuse(
                 lock_hash: probe.lock_hash.clone(),
                 generation_reused: Some(true),
                 traffic,
+                timings: None,
                 diagnostics,
             },
             paths,
@@ -810,6 +811,7 @@ fn admit(
                 lock_hash: source.lock_hash.clone(),
                 generation_reused: None,
                 traffic,
+                timings: None,
                 diagnostics,
             },
             Some(validation_seconds),
@@ -1004,14 +1006,12 @@ pub(super) fn receive(
             root_reused,
         )
     })?;
-    let mut timings = BTreeMap::from([
-        ("receive_seconds", receive_seconds),
-        ("admission_seconds", admission_start.elapsed().as_secs_f64()),
-    ]);
-    if let Some(seconds) = validation_seconds {
-        timings.insert("manifest_validation_seconds", seconds);
-    }
-    receipt.diagnostics.insert("timings".into(), json!(timings));
+    receipt.timings = Some(Some(ArtifactTimings {
+        receive_seconds: Some(receive_seconds),
+        admission_seconds: Some(admission_start.elapsed().as_secs_f64()),
+        manifest_validation_seconds: validation_seconds,
+        extensions: Default::default(),
+    }));
     Ok(receipt)
 }
 

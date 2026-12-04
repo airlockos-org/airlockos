@@ -47,6 +47,23 @@ pub struct TransferTimings {
     pub transfer_decompress_import_seconds: f64,
 }
 
+/// Timings measured by the receiver for one artifact admission.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ArtifactTimings {
+    /// Time spent receiving the advertised stream and its metadata.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receive_seconds: Option<f64>,
+    /// Time spent checking and publishing the retained generation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission_seconds: Option<f64>,
+    /// Manifest validation cost when a new generation was admitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_validation_seconds: Option<f64>,
+    /// Receiver-specific timing fields forwarded for diagnostics.
+    #[serde(flatten)]
+    pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
 /// Transfer and allocation observations carried by an artifact admission receipt.
 /// Older receipts can omit these counters. They never supply admission authority.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -177,6 +194,13 @@ pub struct AdmissionReceipt {
     /// Transfer counters used by the worker and controller for display.
     #[serde(flatten)]
     pub traffic: ArtifactTraffic,
+    /// Receiver measurements. An explicitly null report means no timings were supplied.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timings: Option<Option<ArtifactTimings>>,
     /// Additional physical diagnostics, never interpreted as candidate authority.
     #[serde(flatten)]
     pub diagnostics: std::collections::BTreeMap<String, serde_json::Value>,
