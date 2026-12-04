@@ -4,7 +4,8 @@
 use crate::model::{AuthoringError, Machine, VmHandle, VmSnapshot};
 use airlock_build::{Application, Workspace, native};
 use airlock_diagnostics::{
-    ApprovalMode, CONFIG_SCHEMA, CallerId, OUTPUT_LIMIT, Probe, ServerConfig, TargetId,
+    ApprovalMode, CONFIG_SCHEMA, CallerId, OUTPUT_LIMIT, Probe, RELAY_SCHEMA, RelayConfig,
+    ServerConfig, TargetId,
 };
 use rusix::{
     interop::raw::{NixRepresentation, NixValue},
@@ -351,9 +352,11 @@ pub(crate) fn host_module(access: &Access, workspace: Workspace) -> NixValue {
     let policy = policy(access);
     let host = host.clone();
     let observer = access.observer.clone();
-    let relay =
-        serde_json::json!({"schema":"airlock.diagnostics-relay.v1", "observer":access.observer})
-            .to_string();
+    let relay = serde_json::to_string(&RelayConfig {
+        observer: observer.clone(),
+        schema: RELAY_SCHEMA.into(),
+    })
+    .expect("serialize diagnostics relay");
     let executable = Application::Diagnostics;
     ContextualModule::new(move |inputs| {
         let package = executable.build(&inputs.pkgs, &workspace);

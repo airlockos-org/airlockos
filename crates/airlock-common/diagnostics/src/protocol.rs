@@ -16,6 +16,19 @@ pub const OUTPUT_LIMIT: u64 = 1024 * 1024;
 /// Exact installed contract version.
 pub const CONFIG_SCHEMA: &str = "airlock.diagnostics-config.v1";
 
+/// Exact version of the installed return-path contract.
+pub const RELAY_SCHEMA: &str = "airlock.diagnostics-relay.v1";
+
+/// Protected relay configuration installed on dom0 by machine authoring.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayConfig {
+    /// Observer allowed to request the return path.
+    pub observer: CallerId,
+    /// Exact relay contract version.
+    pub schema: String,
+}
+
 /// Exact query wire version.
 pub const REQUEST_SCHEMA: &str = "airlock.diagnostics-request.v1";
 

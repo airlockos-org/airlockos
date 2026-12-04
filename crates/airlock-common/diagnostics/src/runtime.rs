@@ -28,16 +28,7 @@ pub const RELAY_CONFIG_PATH: &str = "/etc/airlock/diagnostics-relay.json";
 /// Separate dom0 RPC that can return a request only to its authenticated caller.
 pub const RELAY_SERVICE: &str = "airlock.Diagnostics.Self";
 
-/// Protected relay configuration, installed only on dom0.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RelayConfig {
-    /// Exact relay contract version.
-    pub schema: String,
-    /// Observer allowed to request the return path; every other caller is rejected.
-    pub observer: CallerId,
-}
-
+pub use crate::RelayConfig;
 /// Bound a request's complete lifetime, including input from an uncooperative client.
 const REQUEST_SECONDS: u64 = 45;
 
@@ -580,7 +571,7 @@ pub fn relay() -> Result<()> {
     ensure!(config.len() <= 8192, "relay contract too large");
     let config: RelayConfig = serde_json::from_slice(&config)?;
     ensure!(
-        config.schema == "airlock.diagnostics-relay.v1",
+        config.schema == RELAY_SCHEMA,
         "unknown relay contract schema"
     );
     let stdin = std::io::stdin();
