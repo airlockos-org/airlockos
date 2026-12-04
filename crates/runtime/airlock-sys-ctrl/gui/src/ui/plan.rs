@@ -95,7 +95,7 @@ impl Controller {
                 }
                 ui.add_space(8.0);
                 ui.label(RichText::new("Complete supplied plan · JSON").strong());
-                read_only_text(ui, "supplied-plan", &serde_json::to_string_pretty(self.review.deployment.as_ref().unwrap()).unwrap(), true);
+                read_only_text(ui, "supplied-plan", &self.review.deployment.as_ref().unwrap().pretty().unwrap(), true);
             });
         });
     }

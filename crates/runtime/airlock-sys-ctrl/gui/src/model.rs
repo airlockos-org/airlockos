@@ -2,9 +2,10 @@ use crate::{
     Decision,
     effects::{self, PlannedEffects},
 };
+use airlock_nix_core::review::DeploymentPlan;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,22 +34,15 @@ pub struct Revision {
 #[serde(transparent)]
 pub struct PlanDocument {
     /// Complete input, including diagnostic and release-specific extensions.
-    original: Value,
+    original: Box<RawValue>,
     /// Fields interpreted by the GUI after validating the applicable source binding.
     #[serde(skip)]
     preview: PlanPreview,
 }
 
-/// Lifecycle fields available in both bare and wrapped saved plans.
-#[derive(Clone, Deserialize, Serialize)]
+/// Display fields derived from the shared deployment plan.
+#[derive(Clone)]
 pub struct PlanPreview {
-    /// Candidate revision when the plan reports one.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    revision: Option<String>,
     /// Guests whose configured state differs from the baseline.
     pub changed: Vec<String>,
     /// Guests stopped in the supplied order.
@@ -56,37 +50,10 @@ pub struct PlanPreview {
     /// Guests started in the supplied order.
     pub start: Vec<String>,
     /// Retired guests, with omission distinct from an explicitly empty list.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub retire: Option<Vec<String>>,
     /// Restored guests, with omission distinct from an explicitly empty list.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub restore: Option<Vec<String>>,
-    /// Extra impact names checked on ingress and retained in the full source document.
-    #[serde(
-        rename = "stage",
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    _stage: Option<Vec<String>>,
-    /// Additional guest names checked on ingress for the complete supplied plan.
-    #[serde(
-        rename = "affected",
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    _affected: Option<Vec<String>>,
     /// Reboot requirement, absent when the plan cannot establish it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub host_reboot_required: Option<bool>,
 }
 
@@ -97,13 +64,13 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 impl PlanDocument {
-    /// Decode the display fields and check both envelope and inner candidate claims.
-    fn decode(original: Value, candidate: &str, lock_hash: Option<&str>) -> Result<Self> {
+    /// Decode the shared plan and check both envelope and inner candidate claims.
+    fn decode(original: Box<RawValue>, candidate: &str, lock_hash: Option<&str>) -> Result<Self> {
         #[derive(Deserialize)]
-        struct Envelope {
-            /// Wrapped plan when this input uses an envelope.
-            #[serde(default, deserialize_with = "present")]
-            plan: Option<serde_json::Map<String, Value>>,
+        struct Envelope<'a> {
+            /// Wrapped plan when the supplied file uses an envelope.
+            #[serde(borrow, default, deserialize_with = "present")]
+            plan: Option<&'a RawValue>,
             /// Revision reported alongside the plan or in a bare document.
             #[serde(default, deserialize_with = "present")]
             revision: Option<String>,
@@ -112,33 +79,68 @@ impl PlanDocument {
             lock_hash: Option<Option<String>>,
         }
 
+        #[derive(Deserialize)]
+        struct Presence {
+            /// Whether the producer reported retirements, including an empty list.
+            retire: Option<serde::de::IgnoredAny>,
+            /// Whether the producer reported restorations, including an empty list.
+            restore: Option<serde::de::IgnoredAny>,
+        }
+
         ensure!(
-            original.is_object(),
+            original.get().trim_start().starts_with('{'),
             "deployment plan must be a JSON object"
         );
-        let envelope =
-            Envelope::deserialize(&original).context("invalid deployment plan envelope")?;
-        let preview = match envelope.plan {
-            Some(plan) => {
-                PlanPreview::deserialize(Value::Object(plan)).context("invalid deployment plan")?
-            }
-            None => PlanPreview::deserialize(&original).context("invalid deployment plan")?,
-        };
+        let envelope: Envelope<'_> =
+            serde_json::from_str(original.get()).context("invalid deployment plan envelope")?;
+        let body = envelope.plan.unwrap_or(&original).get();
         ensure!(
-            [&envelope.revision, &preview.revision]
-                .into_iter()
-                .flatten()
-                .all(|revision| revision == candidate),
+            body.trim_start().starts_with('{'),
+            "deployment plan must be a JSON object"
+        );
+        let plan: DeploymentPlan = serde_json::from_str(body).context("invalid deployment plan")?;
+        let presence: Presence = serde_json::from_str(body)?;
+        ensure!(
+            [
+                envelope.revision.as_deref(),
+                plan.revision.as_ref().map(|revision| revision.as_str())
+            ]
+            .into_iter()
+            .flatten()
+            .all(|revision| revision == candidate),
             "plan revision differs from candidate commit"
         );
         ensure!(
             envelope
                 .lock_hash
                 .as_ref()
-                .is_none_or(|hash| hash.as_deref() == lock_hash),
+                .is_none_or(|hash| hash.as_deref() == lock_hash)
+                && plan
+                    .lock_hash
+                    .as_ref()
+                    .is_none_or(|hash| Some(hash.as_str()) == lock_hash),
             "plan lock hash differs from candidate flake.lock"
         );
+
+        let names = |names: Vec<airlock_nix_core::identity::GuestName>| {
+            names.into_iter().map(|name| name.to_string()).collect()
+        };
+        let preview = PlanPreview {
+            changed: names(plan.changed),
+            stop: names(plan.stop),
+            start: names(plan.start),
+            retire: presence.retire.map(|_| names(plan.retire)),
+            restore: presence.restore.map(|_| names(plan.restore)),
+            host_reboot_required: plan.host_reboot_required,
+        };
+
         Ok(Self { original, preview })
+    }
+
+    /// Present the original evidence with the established JSON field ordering.
+    pub fn pretty(&self) -> Result<String> {
+        let value: Value = serde_json::from_str(self.original.get())?;
+        Ok(serde_json::to_string_pretty(&value)?)
     }
 }
 
@@ -469,10 +471,10 @@ impl Review {
 
         let deployment = if let Some(path) = plan {
             ensure!(fs::metadata(path)?.len() <= MAX_PLAN, "plan exceeds 16 MiB");
-            let value = airlock_nix_core::state::parse_json(&fs::read(path)?, path)
+            let original = airlock_nix_core::state::parse_json(&fs::read(path)?, path)
                 .context("reading plan JSON")?;
             Some(PlanDocument::decode(
-                value,
+                original,
                 &candidate.commit,
                 lock_hash.as_deref(),
             )?)
@@ -611,10 +613,7 @@ impl Review {
         );
         if let Some(deployment) = &self.deployment {
             report.push_str("Supplied plan; machine state has not been verified.\n\n");
-            report.push_str(&code_block(
-                &serde_json::to_string_pretty(deployment)?,
-                "json",
-            ));
+            report.push_str(&code_block(&deployment.pretty()?, "json"));
         } else {
             report.push_str("No deployment plan supplied.\n");
         }
@@ -783,33 +782,43 @@ pub fn rules() -> &'static [&'static str] {
         #[derive(Serialize)]
         struct DemoPlan {
             /// Lifecycle changes shown in the example.
-            plan: PlanPreview,
+            plan: DemoEffects,
             /// Example state displayed alongside the changes.
             phase: &'static str,
             /// Marks the supplied plan as demonstration data.
             example: bool,
         }
 
+        #[derive(Serialize)]
+        struct DemoEffects {
+            /// VMs with configuration changes.
+            changed: [&'static str; 3],
+            /// VMs stopped during the example.
+            stop: [&'static str; 2],
+            /// VMs started during the example.
+            start: [&'static str; 3],
+            /// The example retires no VMs.
+            retire: [&'static str; 0],
+            /// The example restores no VMs.
+            restore: [&'static str; 0],
+            /// The example does not require a reboot.
+            host_reboot_required: bool,
+        }
+
         let plan = DemoPlan {
-            plan: PlanPreview {
-                revision: None,
-                changed: ["sys-ctrl", "usr-home", "usr-media"]
-                    .map(String::from)
-                    .into(),
-                stop: ["usr-home", "sys-ctrl"].map(String::from).into(),
-                start: ["sys-ctrl", "usr-home", "usr-media"]
-                    .map(String::from)
-                    .into(),
-                retire: Some(Vec::new()),
-                restore: Some(Vec::new()),
-                _stage: None,
-                _affected: None,
-                host_reboot_required: Some(false),
+            plan: DemoEffects {
+                changed: ["sys-ctrl", "usr-home", "usr-media"],
+                stop: ["usr-home", "sys-ctrl"],
+                start: ["sys-ctrl", "usr-home", "usr-media"],
+                retire: [],
+                restore: [],
+                host_reboot_required: false,
             },
             phase: "prepared",
             example: true,
         };
-        let original = serde_json::to_value(plan).expect("the embedded plan is serializable");
+        let original =
+            serde_json::value::to_raw_value(&plan).expect("the embedded plan is serializable");
         let deployment = PlanDocument::decode(original, "example-candidate", None)
             .expect("the embedded plan is valid");
 
@@ -833,5 +842,37 @@ pub fn rules() -> &'static [&'static str] {
         };
         review.fingerprint = review.calculate_fingerprint().unwrap();
         review
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    /// The typed preview leaves the complete canonical fingerprint input intact.
+    #[test]
+    fn plan_preview_retains_the_original_fingerprint_input() -> Result<()> {
+        let source = r#"{
+            "extension": {"report": null},
+            "plan": {
+                "stop": ["usr-home"],
+                "retire": [],
+                "start": [],
+                "changed": ["usr-home"],
+                "host_reboot_required": null
+            },
+            "lock_hash": null
+        }"#;
+        let baseline: Value = serde_json::from_str(source)?;
+        let original = RawValue::from_string(source.to_owned())?;
+        let plan = PlanDocument::decode(original, "example-candidate", None)?;
+        assert_eq!(plan.preview.stop, ["usr-home"]);
+        assert_eq!(plan.preview.retire, Some(Vec::new()));
+        assert_eq!(plan.preview.restore, None);
+        assert_eq!(
+            serde_json::to_vec(&serde_json::to_value(&plan)?)?,
+            serde_json::to_vec(&baseline)?
+        );
+        Ok(())
     }
 }
