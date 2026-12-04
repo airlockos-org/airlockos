@@ -947,7 +947,7 @@ impl Coordinator {
         &self,
         record: &Record,
         authorization: AuthorizedDeployment,
-        save: &mut impl FnMut(&Path, &Value) -> Result<()>,
+        save: &mut impl FnMut(&Path, &Record) -> Result<()>,
     ) -> Result<DurableAuthorization> {
         super::staging::current_snapshot(record)?;
         let operation = record

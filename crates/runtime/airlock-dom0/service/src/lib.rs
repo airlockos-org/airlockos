@@ -378,7 +378,7 @@ fn run(args: Args) -> Result<Value> {
             overrides,
         } => c.release_prune(&release, Some(&confirm), &overrides)?,
         Action::ReleaseRetain { release, retain } => c.release_retain(&release, retain)?,
-        Action::TrashList => c.trash_list()?,
+        Action::TrashList => serde_json::to_value(c.trash_list()?)?,
         Action::TrashPurge {
             identity,
             confirm,
@@ -403,7 +403,7 @@ fn run(args: Args) -> Result<Value> {
             c.admission_receive(&argument, &caller)?;
             Value::Null
         }
-        Action::Status => c.status()?,
+        Action::Status => serde_json::to_value(c.status()?)?,
         Action::Plan {
             release,
             baseline,

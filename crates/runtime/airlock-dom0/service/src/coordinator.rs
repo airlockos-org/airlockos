@@ -198,16 +198,16 @@ impl Coordinator {
     }
 
     /// Report the selected release, current transaction and machine-lock diagnostics.
-    pub fn status(&self) -> Result<Value> {
+    pub fn status(&self) -> Result<MachineStatus> {
         let latest = self.current()?;
-        let details = latest
+        let mut details = latest
             .as_ref()
-            .map(serde_json::to_value)
+            .map(|record| {
+                let value = serde_json::to_value(record)?;
+                serde_json::from_value::<BTreeMap<String, Value>>(value)
+            })
             .transpose()?
-            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-        let Value::Object(mut details) = details else {
-            bail!("machine journal did not serialize as an object");
-        };
+            .unwrap_or_default();
         for field in ["phase", "revision", "host_matches_selection"] {
             details.remove(field);
         }
@@ -262,13 +262,13 @@ impl Coordinator {
             bail!("machine status did not serialize as an object");
         };
         details.retain(|key, _| !observed_fields.contains_key(key));
-        Ok(serde_json::to_value(MachineStatus {
+        Ok(MachineStatus {
             phase,
             revision: Some(revision),
             host_matches_selection: matches_selection,
             observations: observation,
-            diagnostics: details.into_iter().collect(),
-        })?)
+            diagnostics: details,
+        })
     }
 
     fn baseline(&self) -> Result<Release> {
@@ -553,7 +553,7 @@ impl Coordinator {
     fn persist_with(
         &self,
         record: &Record,
-        save: &mut impl FnMut(&Path, &Value) -> Result<()>,
+        save: &mut impl FnMut(&Path, &Record) -> Result<()>,
     ) -> Result<()> {
         let latest = self.state.join("latest.json");
         let history = |id: &TransactionId| {
@@ -571,14 +571,13 @@ impl Coordinator {
         }
         if let Some(previous) = previous {
             if previous.id != record.id {
-                save(&history(&previous.id), &serde_json::to_value(previous)?)?;
+                save(&history(&previous.id), &previous)?;
             } else {
                 Self::same_intent(&previous, record)?;
             }
         }
-        let value = serde_json::to_value(record)?;
-        save(&latest, &value)?;
-        save(&history(&record.id), &value)
+        save(&latest, record)?;
+        save(&history(&record.id), record)
     }
 
     fn record_verified(
@@ -651,20 +650,21 @@ impl Coordinator {
     }
 
     /// Observe retired VM records without taking a writer lock or repairing data.
-    pub fn trash_list(&self) -> Result<Value> {
-        #[derive(serde::Serialize)]
-        struct TrashInventory {
-            /// Version of the retired VM inventory.
-            schema: TrashSchema,
-            /// Retained records reported without updating lifecycle state.
-            records: Vec<TrashRecord>,
-        }
-
-        Ok(serde_json::to_value(TrashInventory {
+    pub fn trash_list(&self) -> Result<TrashInventory> {
+        Ok(TrashInventory {
             schema: TrashSchema::V1,
             records: self.trash()?,
-        })?)
+        })
     }
+}
+
+/// Inventory of retired guests and their retained records.
+#[derive(serde::Serialize)]
+pub(crate) struct TrashInventory {
+    /// Version of the retired VM inventory.
+    schema: TrashSchema,
+    /// Retained records reported without updating lifecycle state.
+    records: Vec<TrashRecord>,
 }
 
 /// Decode all inventory rows before accepting a stable deployment-planning observation.
