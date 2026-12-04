@@ -304,7 +304,7 @@ fn system() -> Result<PathBuf> {
 #[serde(untagged)]
 pub(crate) enum BootSetupReply {
     /// Explicit partial helper or prediction, without finalized setup evidence.
-    Helper(Value),
+    Helper(Box<serde_json::value::RawValue>),
     /// Complete unscoped setup result verified against the invocation.
     Complete(Box<crate::setup_config::report::SetupReport>),
     /// Scoped boot configuration report.

@@ -130,9 +130,7 @@ pub(crate) fn execute(request: Request) -> Result<()> {
             plan,
         } => {
             ensure!(apply || plan, "setup requires --apply or --plan");
-            let raw: serde_json::Value = crate::state::configuration(&topology)?;
-            let definitions = reconcile::definitions(
-                &raw,
+            let definitions = reconcile::definitions_from_path(
                 script.to_str().context("invalid setup path")?,
                 &topology,
             )?;

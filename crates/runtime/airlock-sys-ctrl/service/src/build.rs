@@ -33,7 +33,6 @@ use airlock_nix_core::{
 };
 use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -127,9 +126,6 @@ struct MachineBuildRecord {
     /// Observed hit on an existing completed build. Omission describes a fresh build.
     #[serde(skip_serializing_if = "Option::is_none")]
     build_reused: Option<bool>,
-    /// Information retained from earlier versions of the controller.
-    #[serde(flatten)]
-    details: BTreeMap<String, Value>,
 }
 
 fn build_release(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Result<StorePath> {
@@ -195,7 +191,6 @@ fn build_release(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Res
             source: grant.header.source(),
             build_seconds: start.elapsed().as_secs_f64(),
             build_reused: None,
-            details: BTreeMap::new(),
         },
     )?;
 

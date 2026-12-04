@@ -9,7 +9,6 @@ use airlock_vm_service::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -86,9 +85,24 @@ struct RecoveryReport {
     /// Failure of the requested recovery operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    /// Other bounded captures retained alongside the required recovery evidence.
-    #[serde(flatten)]
-    diagnostics: BTreeMap<String, Value>,
+    /// Kernel journal collected before reset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kernel: Option<RecentKernel>,
+    /// Display manager journal collected before reset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desktop: Option<RecentKernel>,
+    /// GPU fence state collected before reset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fences: Option<RecentKernel>,
+    /// GPU firmware data collected before reset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    firmware: Option<RecentKernel>,
+    /// Kernel journal collected after the reset helper returns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after_kernel: Option<Observation>,
+    /// Result of the separately authorized display manager restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restart: Option<Observation>,
 }
 
 #[derive(Serialize)]
@@ -99,12 +113,6 @@ struct RecoveryReply<'a> {
     status: RecoveryStatus,
     /// Whether physical graphics output was verified.
     physical_recovery_verified: bool,
-}
-
-#[derive(Serialize)]
-struct CaptureFailure<'a> {
-    /// Reason the command result could not be retained.
-    error: &'a str,
 }
 
 /// Keep a capture failure distinct from an observed command exit.
@@ -255,23 +263,37 @@ fn command(program: &str, args: &[&str], timeout: Duration) -> Result<Observatio
     observe(Command::new(executable).args(args), timeout)
 }
 
-fn capture_record(record: &Path, report: &mut RecoveryReport, key: &str) -> Result<()> {
+/// Identify the capture which may need replacing when the combined evidence is too large.
+enum Capture {
+    /// Full bounded kernel history.
+    Kernel,
+    /// Recent kernel history used by recovery checks.
+    RecentKernel,
+    /// Recent display manager history.
+    Desktop,
+    /// Active GPU fence state.
+    Fences,
+    /// Loaded GPU firmware state.
+    Firmware,
+    /// Panel self-refresh evidence.
+    Psr,
+}
+
+fn capture_record(record: &Path, report: &mut RecoveryReport, field: Capture) -> Result<()> {
     if serde_json::to_vec(report)?.len() > 8 * 1024 * 1024 {
-        // Retain earlier evidence while discarding only the step that exceeded
-        // the total budget. A partial capture must never authorize recovery.
-        let error = "total GPU evidence limit exceeded";
-        if key == "recent_kernel" {
-            report.recent_kernel = Some(RecentKernel::Omitted {
-                error: error.into(),
-            });
-        } else if key == "psr" {
-            report.psr = Some(PsrCapture::Omitted {
-                error: error.into(),
-            });
-        } else {
-            report
-                .diagnostics
-                .insert(key.into(), serde_json::to_value(CaptureFailure { error })?);
+        // Keep earlier evidence. A partial capture cannot authorize recovery.
+        let omitted = || Some(RecentKernel::Omitted {
+            error: "total GPU evidence limit exceeded".into(),
+        });
+        match field {
+            Capture::Kernel => report.kernel = omitted(),
+            Capture::RecentKernel => report.recent_kernel = omitted(),
+            Capture::Desktop => report.desktop = omitted(),
+            Capture::Fences => report.fences = omitted(),
+            Capture::Firmware => report.firmware = omitted(),
+            Capture::Psr => report.psr = Some(PsrCapture::Omitted {
+                error: "total GPU evidence limit exceeded".into(),
+            }),
         }
         support::save(record, report)?;
         anyhow::bail!("total GPU evidence limit exceeded");
@@ -294,15 +316,12 @@ fn capture(directory: &Path, report: &mut RecoveryReport, record: &Path) -> Resu
             .context("GPU diagnostic capture deadline exceeded")?;
         command(program, args, remaining.min(Duration::from_secs(10)))
     }
-    report.diagnostics.insert(
-        "kernel".into(),
-        serde_json::to_value(diagnostic(
-            "journalctl",
-            &["-k", "-b", "-n", "200", "--no-pager"],
-            deadline,
-        )?)?,
-    );
-    capture_record(record, report, "kernel")?;
+    report.kernel = Some(RecentKernel::Captured(diagnostic(
+        "journalctl",
+        &["-k", "-b", "-n", "200", "--no-pager"],
+        deadline,
+    )?));
+    capture_record(record, report, Capture::Kernel)?;
     report.recent_kernel = Some(RecentKernel::Captured(diagnostic(
         "journalctl",
         &[
@@ -316,33 +335,22 @@ fn capture(directory: &Path, report: &mut RecoveryReport, record: &Path) -> Resu
         ],
         deadline,
     )?));
-    capture_record(record, report, "recent_kernel")?;
-    report.diagnostics.insert(
-        "desktop".into(),
-        serde_json::to_value(diagnostic(
-            "journalctl",
-            &["-b", "-u", "display-manager", "-n", "80", "--no-pager"],
-            deadline,
-        )?)?,
-    );
-    capture_record(record, report, "desktop")?;
-    for (key, name) in [
-        ("fences", "amdgpu_fence_info"),
-        ("firmware", "amdgpu_firmware_info"),
-    ] {
-        report.diagnostics.insert(
-            key.into(),
-            serde_json::to_value(diagnostic(
-                "cat",
-                &[directory
-                    .join(name)
-                    .to_str()
-                    .context("non-UTF-8 GPU path")?],
-                deadline,
-            )?)?,
-        );
-        capture_record(record, report, key)?;
-    }
+    capture_record(record, report, Capture::RecentKernel)?;
+    report.desktop = Some(RecentKernel::Captured(diagnostic(
+        "journalctl",
+        &["-b", "-u", "display-manager", "-n", "80", "--no-pager"],
+        deadline,
+    )?));
+    capture_record(record, report, Capture::Desktop)?;
+    let debugfs = |name: &str| -> Result<RecentKernel> {
+        let path = directory.join(name);
+        let path = path.to_str().context("non-UTF-8 GPU path")?;
+        Ok(RecentKernel::Captured(diagnostic("cat", &[path], deadline)?))
+    };
+    report.fences = Some(debugfs("amdgpu_fence_info")?);
+    capture_record(record, report, Capture::Fences)?;
+    report.firmware = Some(debugfs("amdgpu_firmware_info")?);
+    capture_record(record, report, Capture::Firmware)?;
     report.psr = Some(PsrCapture::Captured(BTreeMap::new()));
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -358,11 +366,11 @@ fn capture(directory: &Path, report: &mut RecoveryReport, record: &Path) -> Resu
                     anyhow::bail!("missing PSR diagnostics");
                 };
                 observations.insert(key.into(), result);
-                capture_record(record, report, "psr")?;
+                capture_record(record, report, Capture::Psr)?;
             }
         }
     }
-    capture_record(record, report, "psr")?;
+    capture_record(record, report, Capture::Psr)?;
     Ok(())
 }
 
@@ -493,7 +501,12 @@ pub(super) fn execute(action: Action, confirmed: bool) -> Result<()> {
         kernel_release: None,
         cmdline: None,
         error: None,
-        diagnostics: BTreeMap::new(),
+        kernel: None,
+        desktop: None,
+        fences: None,
+        firmware: None,
+        after_kernel: None,
+        restart: None,
     };
     support::save(&file, &report)?;
 
@@ -546,14 +559,11 @@ pub(super) fn execute(action: Action, confirmed: bool) -> Result<()> {
                 };
                 report.reset = Some(reset);
                 support::save(&file, &report)?;
-                report.diagnostics.insert(
-                    "after_kernel".into(),
-                    serde_json::to_value(command(
-                        "journalctl",
-                        &["-k", "-b", "-n", "80", "--no-pager"],
-                        Duration::from_secs(10),
-                    )?)?,
-                );
+                report.after_kernel = Some(command(
+                    "journalctl",
+                    &["-k", "-b", "-n", "80", "--no-pager"],
+                    Duration::from_secs(10),
+                )?);
                 ensure!(
                     success,
                     "reset failed or timed out; inspect {}",
@@ -595,9 +605,7 @@ pub(super) fn execute(action: Action, confirmed: bool) -> Result<()> {
                     Duration::from_secs(30),
                 )?;
                 let success = restart.returncode == Some(0) && !restart.timeout;
-                report
-                    .diagnostics
-                    .insert("restart".into(), serde_json::to_value(restart)?);
+                report.restart = Some(restart);
                 report.status = RecoveryStatus::DesktopRestartReturned;
                 ensure!(
                     success,
