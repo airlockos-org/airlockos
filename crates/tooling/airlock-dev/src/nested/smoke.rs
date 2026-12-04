@@ -2,12 +2,31 @@
 
 use super::*;
 use airlock_nix_core::configuration::AttemptStatus;
-use serde_json::json;
 use std::{
     collections::BTreeMap,
     os::unix::{fs::PermissionsExt, process::CommandExt},
     thread,
 };
+
+#[derive(serde::Serialize)]
+struct SkippedObservation<'a> {
+    /// Version of the report normally produced by this step.
+    schema: &'a str,
+    /// Outcome of skipping the optional step.
+    status: AttemptStatus,
+    /// Configuration that disabled the step.
+    reason: &'a str,
+}
+
+impl<'a> SkippedObservation<'a> {
+    fn new(schema: &'a str, reason: &'a str) -> Self {
+        Self {
+            schema,
+            status: AttemptStatus::Skipped,
+            reason,
+        }
+    }
+}
 
 /// Shared ownership serializes signal cleanup and status polling to prevent signalling a reused PID.
 type ChildState = std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>;
@@ -324,7 +343,13 @@ fn boot_setup(context: &Context, warm: bool) -> Result<()> {
             "reset-failed",
             "airlock-setup-config.service",
         ]);
-        context.save("vm-gui-setup-config-boot.json",&json!({"schema":"airlock.setup-config.v1","status":"skipped","reason":"warm tool sync uses explicit setup-config"}))?;
+        context.save(
+            "vm-gui-setup-config-boot.json",
+            &SkippedObservation::new(
+                "airlock.setup-config.v1",
+                "warm tool sync uses explicit setup-config",
+            ),
+        )?;
     }
     Ok(())
 }
@@ -618,7 +643,13 @@ pub(super) fn execute(context: &Context) -> Result<()> {
                 ),
             );
         } else {
-            context.save("vm-gui-sync-dom0-tools.json",&json!({"schema":"airlock.nested-dom0-tool-sync.v1","status":"skipped","reason":"AIRLOCK_SYNC_DOM0_TOOLS=0"}))?;
+            context.save(
+                "vm-gui-sync-dom0-tools.json",
+                &SkippedObservation::new(
+                    "airlock.nested-dom0-tool-sync.v1",
+                    "AIRLOCK_SYNC_DOM0_TOOLS=0",
+                ),
+            )?;
         }
         let bootstrap = assets(context)?;
         if toggle("AIRLOCK_BOOTSTRAP_QUBES", true)? {
@@ -634,7 +665,10 @@ pub(super) fn execute(context: &Context) -> Result<()> {
                 &forwarded(super::evidence::BOOTSTRAP, &bootstrap),
             )?;
         } else {
-            context.save("vm-gui-bootstrap.json", &json!({"schema":"airlock.qubes-bootstrap.v1","status":"skipped","reason":"AIRLOCK_BOOTSTRAP_QUBES=0"}))?;
+            context.save(
+                "vm-gui-bootstrap.json",
+                &SkippedObservation::new("airlock.qubes-bootstrap.v1", "AIRLOCK_BOOTSTRAP_QUBES=0"),
+            )?;
         }
 
         let setup_program = overrides
@@ -672,7 +706,10 @@ pub(super) fn execute(context: &Context) -> Result<()> {
         {
             context.save("vm-gui-setup-config.json", &record)?;
         } else {
-            context.save("vm-gui-setup-config.json",&json!({"schema":"airlock.setup-config.v1","status":"skipped","reason":"AIRLOCK_RUN_SETUP_CONFIG=0"}))?;
+            context.save(
+                "vm-gui-setup-config.json",
+                &SkippedObservation::new("airlock.setup-config.v1", "AIRLOCK_RUN_SETUP_CONFIG=0"),
+            )?;
         }
         for (flag, default, prefix, schema, command, remote, keys) in [
             (
@@ -786,7 +823,7 @@ pub(super) fn execute(context: &Context) -> Result<()> {
             } else {
                 context.save(
                     &format!("{prefix}.json"),
-                    &json!({"schema":schema,"status":"skipped","reason":format!("{flag}=0")}),
+                    &SkippedObservation::new(schema, &format!("{flag}=0")),
                 )?;
             }
         }

@@ -211,7 +211,7 @@ impl Context {
     }
 
     /// Record informational JSON evidence atomically.
-    fn save(&self, name: &str, value: &Value) -> Result<()> {
+    fn save(&self, name: &str, value: &impl serde::Serialize) -> Result<()> {
         support::atomic(&self.logs.join(name), &serde_json::to_vec_pretty(value)?)
     }
 

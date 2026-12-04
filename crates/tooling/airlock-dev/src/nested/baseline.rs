@@ -1,7 +1,6 @@
 //! Stable source-image binding for immutable baselines and two-boot activation tests.
 
 use super::*;
-use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -23,9 +22,71 @@ struct Baseline {
     // Setup evidence retained only after successful setup.
     #[serde(skip_serializing_if = "Option::is_none")]
     setup_config: Option<SetupEvidence>,
+    /// Timing, source, and failure observations supplied by the baseline runner.
+    #[serde(flatten)]
+    evidence: BaselineEvidence,
     // Timestamps, failure details, and other diagnostic context.
     #[serde(flatten)]
     diagnostics: std::collections::BTreeMap<String, Value>,
+}
+
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct BaselineEvidence {
+    /// Explanation of the overall run outcome.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    reason: Option<Option<String>>,
+    /// Link used to resolve the immutable source image.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    source_image_result_link: Option<Option<PathBuf>>,
+    /// UTC start time of setup.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    started_at: Option<Option<String>>,
+    /// UTC end time of setup.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    finished_at: Option<Option<String>>,
+    /// Whole seconds spent on setup.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    duration_seconds: Option<Option<u64>>,
+    /// Error detail if setup failed.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    error: Option<Option<String>>,
+    /// Exit code reported on setup failure.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    exit_code: Option<Option<u8>>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    decoder: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(decoder).map(Some)
 }
 
 #[derive(serde::Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -213,32 +274,25 @@ pub(super) fn execute(context: &Context) -> Result<()> {
         ovmf_vars: variables,
         reused: false,
         setup_config: None,
-        diagnostics: [
-            (
-                "reason".into(),
-                json!(if result.is_ok() {
-                    "baseline setup completed"
-                } else {
-                    "baseline setup run failed"
-                }),
-            ),
-            ("source_image_result_link".into(), json!(shared)),
-            ("started_at".into(), json!(started_at)),
-            ("finished_at".into(), json!(finished_at)),
-            (
-                "duration_seconds".into(),
-                json!(finished.saturating_sub(started)),
-            ),
-        ]
-        .into(),
+        evidence: BaselineEvidence {
+            reason: Some(Some(if result.is_ok() {
+                "baseline setup completed".into()
+            } else {
+                "baseline setup run failed".into()
+            })),
+            source_image_result_link: Some(Some(shared)),
+            started_at: Some(Some(started_at)),
+            finished_at: Some(Some(finished_at)),
+            duration_seconds: Some(Some(finished.saturating_sub(started))),
+            ..BaselineEvidence::default()
+        },
+        diagnostics: Default::default(),
     };
     match &result {
         Ok(setup) => record.setup_config = Some(setup.clone()),
         Err(error) => {
-            record
-                .diagnostics
-                .insert("error".into(), json!(format!("{error:#}")));
-            record.diagnostics.insert("exit_code".into(), json!(1));
+            record.evidence.error = Some(Some(format!("{error:#}")));
+            record.evidence.exit_code = Some(Some(1));
         }
     }
     support::atomic(
@@ -399,8 +453,38 @@ pub(super) fn boot_flow(context: &Context) -> Result<()> {
         );
         Ok(())
     })();
-    let record = json!({"schema":"airlock.config-boot-activate-flow.v1","status":if result.is_ok(){"passed"}else{"failed"},"reason":result.as_ref().map(|()|"staged dom0 generation became the running boot generation".to_owned()).unwrap_or_else(|e|format!("{e:#}")),"expected_host_system_source":expected,"stage":stage,"verify":verify});
+    #[derive(serde::Serialize)]
+    struct ActivationReport {
+        /// Two-boot activation report format.
+        schema: &'static str,
+        /// Overall outcome of staging and verifying the expected system.
+        status: BaselineStatus,
+        /// Human-readable outcome of the complete flow.
+        reason: String,
+        /// Staged NixOS generation expected to boot.
+        expected_host_system_source: String,
+        /// Full first-boot report, retained for failure diagnosis.
+        stage: Value,
+        /// Full second-boot report, retained for failure diagnosis.
+        verify: Value,
+    }
+
+    let record = ActivationReport {
+        schema: "airlock.config-boot-activate-flow.v1",
+        status: if result.is_ok() {
+            BaselineStatus::Passed
+        } else {
+            BaselineStatus::Failed
+        },
+        reason: result
+            .as_ref()
+            .map(|()| "staged dom0 generation became the running boot generation".to_owned())
+            .unwrap_or_else(|error| format!("{error:#}")),
+        expected_host_system_source: expected,
+        stage,
+        verify,
+    };
     context.save("vm-config-boot-activate-flow.json", &record)?;
-    println!("{record}");
+    println!("{record}", record = serde_json::to_string(&record)?);
     result
 }
