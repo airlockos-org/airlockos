@@ -369,7 +369,7 @@ pub(super) fn run(command: Request) -> Result<String> {
         )?),
         Operation::Status(_) => super::cli::reply(maintenance::status(&root)?),
         Operation::Recover(_) => {
-            super::cli::reply(super::segments::with_verification(|| maintenance::recover(&root))?.into_value()?)
+            super::cli::reply(super::segments::with_verification(|| maintenance::recover(&root))?)
         }
         Operation::Gc {
             keep_generations,
@@ -377,8 +377,7 @@ pub(super) fn run(command: Request) -> Result<String> {
             ..
         } => super::cli::reply(super::segments::with_verification(|| {
             maintenance::gc(&root, keep_generations, protections.decode())
-        })?
-        .into_value()?),
+        })?),
         Operation::Compact {
             dry_run,
             threshold_percent,
@@ -395,7 +394,6 @@ pub(super) fn run(command: Request) -> Result<String> {
                 target(segment_target_bytes)?,
                 dry_run,
             )
-        })?
-        .into_value()?),
+        })?),
     }
 }

@@ -900,18 +900,18 @@ pub(super) struct VerifiedOperation<T> {
     verification: VerificationMeasurements,
 }
 
-impl<T: Serialize> VerifiedOperation<T> {
-    /// Produce the flat CLI report with the scope's authoritative verification counters.
-    pub(super) fn into_value(self) -> Result<Value> {
-        let mut output = serde_json::to_value(self.outcome)?;
-        output
-            .as_object_mut()
-            .context("verified operation must report a JSON object")?
-            .insert(
-                "verification".into(),
-                serde_json::to_value(self.verification)?,
-            );
-        Ok(output)
+impl<T: Serialize> Serialize for VerifiedOperation<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+
+        let output = serde_json::to_value(&self.outcome).map_err(S::Error::custom)?;
+        let mut fields: serde_json::Map<String, Value> =
+            serde_json::from_value(output).map_err(S::Error::custom)?;
+        fields.insert(
+            "verification".into(),
+            serde_json::to_value(&self.verification).map_err(S::Error::custom)?,
+        );
+        fields.serialize(serializer)
     }
 }
 
@@ -986,7 +986,7 @@ mod tests {
             check_extent(root, &claimed, true)?;
             Ok(json!({"status": "passed", "verification": "superseded"}))
         })?;
-        let report = result.into_value()?;
+        let report = serde_json::to_value(result)?;
         assert_eq!(report["status"], "passed");
         assert_eq!(report["verification"]["payload_bytes_hashed"], 8);
         assert_eq!(report["verification"]["cache_hits"], 1);

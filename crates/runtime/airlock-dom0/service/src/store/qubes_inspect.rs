@@ -46,10 +46,9 @@ enum Request {
         pool: WirePool,
         // Complete proposed pair, reclassified before any Qubes mutation.
         volumes: Vec<ImmutableVolumeDeclaration>,
-        // Fresh objects read while the adapter holds Qubes' database lock.
-        snapshot: Value,
-        // Exact state previously inspected by the Rust storage coordinator.
-        expected: Value,
+        // Complete matching observations validated during request decoding.
+        #[serde(flatten)]
+        observation: InstallObservation,
     },
     VerifyInstalled {
         // Same consuming VM checked before installation.
@@ -213,6 +212,34 @@ pub(crate) fn pool_stats(root: &Path, include_usage: bool) -> Result<Stats> {
     })
 }
 
+/// Require equality of the complete upstream documents before projecting storage fields.
+#[derive(Deserialize)]
+#[serde(try_from = "ObservationPair")]
+struct InstallObservation(
+    // Snapshot whose complete wire representation matched the expected observation.
+    Snapshot,
+);
+
+#[derive(Deserialize)]
+struct ObservationPair {
+    // Fresh objects read while the adapter holds Qubes' database lock.
+    snapshot: Value,
+    // Exact state previously inspected by the Rust storage coordinator.
+    expected: Value,
+}
+
+impl TryFrom<ObservationPair> for InstallObservation {
+    type Error = anyhow::Error;
+
+    fn try_from(pair: ObservationPair) -> Result<Self> {
+        ensure!(
+            pair.snapshot == pair.expected,
+            "Qubes storage changed since it was inspected"
+        );
+        Ok(Self(Snapshot::deserialize(pair.snapshot)?))
+    }
+}
+
 pub(super) fn run() -> Result<String> {
     let mut bytes = Vec::new();
     std::io::stdin()
@@ -268,18 +295,10 @@ fn execute_request(request: Request) -> Result<String> {
             domain,
             pool,
             volumes,
-            snapshot,
-            expected,
-        } => {
-            ensure!(
-                snapshot == expected,
-                "Qubes storage changed since it was inspected"
-            );
-            let snapshot = Snapshot::deserialize(snapshot)?;
-            super::cli::reply(super::domain::authorize_install(
-                &domain, pool, &volumes, &snapshot,
-            )?)
-        }
+            observation,
+        } => super::cli::reply(super::domain::authorize_install(
+            &domain, pool, &volumes, &observation.0,
+        )?),
         Request::VerifyInstalled {
             domain,
             pool,
