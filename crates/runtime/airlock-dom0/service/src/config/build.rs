@@ -68,8 +68,38 @@ pub(super) fn safe(value: &str) -> String {
         .collect()
 }
 
+/// Source-specific settings read once before the artifact is checked.
+enum Requirements {
+    /// General artifact checks depend only on the component kind.
+    Component,
+    /// A direct host profile may supply its own activation command.
+    Profile(Profile),
+}
+
+impl Requirements {
+    fn read(kind: &str, descriptor: &Value) -> Result<Self> {
+        match kind {
+            "store" => {
+                #[derive(Deserialize)]
+                struct StoreContract {
+                    /// Sharing protocol, defaulting to the shared closure when omitted.
+                    mode: Option<StoreMode>,
+                }
+
+                let StoreContract { mode } = StoreContract::deserialize(descriptor)
+                    .context("unsupported Nix-native domain store mode")?;
+                match mode {
+                    None | Some(StoreMode::SharedClosure) => Ok(Self::Component),
+                }
+            }
+            "dom0.profile" => Ok(Self::Profile(Profile::deserialize(descriptor)?)),
+            _ => Ok(Self::Component),
+        }
+    }
+}
+
 /// Validate the kind-specific files required by existing setup and activation adapters.
-fn validate(kind: &str, source: &Path, contract: &Value) -> Result<()> {
+fn validate(kind: &str, source: &Path, requirements: &Requirements) -> Result<()> {
     ensure!(
         source.exists(),
         "source is missing: {source}",
@@ -102,17 +132,6 @@ fn validate(kind: &str, source: &Path, contract: &Value) -> Result<()> {
             "Nix-native domain root image directory is missing root.img"
         ),
         "store" => {
-            #[derive(Deserialize)]
-            struct StoreContract {
-                // Sharing protocol, omitted by legacy shared-closure declarations.
-                mode: Option<StoreMode>,
-            }
-
-            let StoreContract { mode } = StoreContract::deserialize(contract)
-                .context("unsupported Nix-native domain store mode")?;
-            match mode {
-                None | Some(StoreMode::SharedClosure) => {}
-            }
             ensure!(
                 source.is_dir()
                     && source.join("store-paths").is_file()
@@ -121,7 +140,9 @@ fn validate(kind: &str, source: &Path, contract: &Value) -> Result<()> {
             );
         }
         "dom0.profile" => {
-            let declaration = Profile::deserialize(contract)?;
+            let Requirements::Profile(declaration) = requirements else {
+                bail!("activation command requirements are missing");
+            };
             let activation = activation_path(source, declaration.activation_command.as_deref())?;
             ensure!(
                 source.is_dir()
@@ -200,6 +221,7 @@ impl Resolver<'_> {
         if reference.is_none() && (direct.is_none() || schema == SourceBuildSchema::Template) {
             return Ok(());
         }
+        let requirements = Requirements::read(kind, descriptor)?;
         let family = schema.family();
         let retained_name = if schema == SourceBuildSchema::LinuxDomain {
             format!("nix-domain-{owner}-{kind}")
@@ -263,7 +285,7 @@ impl Resolver<'_> {
                     !output_path.is_empty(),
                     "build did not print an output path for {kind}"
                 );
-                validate(kind, &physical(&source), descriptor)
+                validate(kind, &physical(&source), &requirements)
             });
             let record = BuildObservation {
                 attr: attr.into(),
@@ -329,7 +351,7 @@ impl Resolver<'_> {
                 )?;
                 retained
             };
-            validate(kind, &physical(&resolved), descriptor)?;
+            validate(kind, &physical(&resolved), &requirements)?;
             resolved
         };
         descriptor["source"] = serde_json::to_value(source)?;

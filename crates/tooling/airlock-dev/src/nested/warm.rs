@@ -64,16 +64,21 @@ fn site_packages(directory: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// Evaluate a declared JSON attribute and preserve the exact decoded input in evidence.
-fn evaluate(context: &Context, attribute: &str, output: &str) -> Result<Value> {
-    let value = serde_json::from_str(&support::text(&mut context.nix(&[
+/// Decode a declared Nix attribute and retain the evaluated bytes for diagnostics.
+fn evaluate<T: serde::de::DeserializeOwned>(
+    context: &Context,
+    attribute: &str,
+    output: &str,
+) -> Result<T> {
+    let stdout = support::text(&mut context.nix(&[
         "eval",
         "--impure",
         "--json",
         &format!("{root}#{attribute}", root = context.root.display()),
-    ])?)?)?;
-    context.save(output, &value)?;
-    Ok(value)
+    ])?)?;
+    let document = serde_json::from_str(&stdout)?;
+    support::atomic(&context.logs.join(output), stdout.as_bytes())?;
+    Ok(document)
 }
 
 /// Install one file with a separate data transfer; remote shells only parse quoted argv.
@@ -258,16 +263,16 @@ pub(super) fn execute(context: &Context) -> Result<()> {
     }
     let mut input_sources = BTreeSet::new();
     let inputs = if inputs_enabled {
-        let evaluated = evaluate(
+        let evaluated: EvaluatedInputs = evaluate(
             context,
             "airlock.configInputs",
             "vm-gui-current-config-inputs.json",
         )?;
-        let inputs = ConfigurationInputs::from(EvaluatedInputs::deserialize(&evaluated)?);
+        let inputs = ConfigurationInputs::from(evaluated);
         input_sources.extend(inputs.inputs.values().map(|path| path.object().clone()));
         context.save(
             "vm-gui-current-config-inputs-manifest.json",
-            &serde_json::to_value(&inputs)?,
+            &inputs,
         )?;
         inputs.inputs
     } else {
