@@ -78,6 +78,14 @@ pub struct GuestFeatures {
     // Upstream GUI marker. Hermit requires an explicit empty string.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     gui: Option<Feature<String>>,
+    // Serialized native firewall parameters, validated only for a native firewall.
+    #[serde(
+        rename = "airlock-hermit-firewall-params",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    firewall_parameters: Option<Feature<String>>,
     // Other feature values belong to Qubes or separate Airlock protocols.
     #[serde(flatten)]
     other: BTreeMap<String, Value>,
@@ -88,6 +96,8 @@ pub struct GuestFeatures {
 enum Feature<T> {
     /// Concrete setting with the expected wire shape.
     Declared(T),
+    /// Explicit feature reset.
+    Reset,
     /// Legacy or invalid shapes preserved for comparison and rejected where required.
     Other(Value),
 }
@@ -124,7 +134,7 @@ impl GuestFeatures {
         ensure!(
             self.role.is_none()
                 || self.role().is_some()
-                || (nullable && self.role == Some(Feature::Other(Value::Null))),
+                || (nullable && self.role == Some(Feature::Reset)),
             "invalid boot worker role"
         );
         Ok(())
@@ -187,9 +197,18 @@ impl GuestFeatures {
             && matches!(&self.gui, Some(Feature::Declared(value)) if value.is_empty())
     }
 
-    /// Borrow features interpreted by Qubes or another protocol adapter.
-    pub fn other(&self) -> &BTreeMap<String, Value> {
-        &self.other
+    /// Check whether the topology supplies the firewall parameter feature at all.
+    pub(super) fn has_firewall_parameters(&self) -> bool {
+        self.firewall_parameters.is_some()
+    }
+
+    /// Borrow the encoded document, rejecting other supplied feature shapes.
+    pub(super) fn firewall_parameter_bytes(&self) -> Result<Option<&[u8]>> {
+        match &self.firewall_parameters {
+            None => Ok(None),
+            Some(Feature::Declared(encoded)) => Ok(Some(encoded.as_bytes())),
+            Some(_) => bail!("firewall parameters must be a JSON string"),
+        }
     }
 
     /// Check whether a feature is present, including explicit legacy values and resets.
@@ -203,6 +222,7 @@ impl GuestFeatures {
             "airlock-clipboard-service" => self.clipboard_service.is_some(),
             "airlock-auto-network-pci" => self.auto_network_pci.is_some(),
             "internal" => self.internal.is_some(),
+            airlock_firewall_parameters::FEATURE => self.has_firewall_parameters(),
             "qrexec" => self.qrexec.is_some(),
             "gui" => self.gui.is_some(),
             _ => self.other.contains_key(key),
@@ -221,6 +241,7 @@ impl GuestFeatures {
             && (prior.auto_network_pci.is_none() || self.auto_network_pci.is_some())
             && (prior.qrexec.is_none() || self.qrexec.is_some())
             && (prior.gui.is_none() || self.gui.is_some())
+            && (!prior.has_firewall_parameters() || self.has_firewall_parameters())
             && prior.other.keys().all(|key| self.other.contains_key(key))
     }
 }

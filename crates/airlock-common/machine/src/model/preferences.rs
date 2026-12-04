@@ -68,6 +68,13 @@ pub struct GuestPreferences {
         skip_serializing_if = "Option::is_none"
     )]
     maxmem: Option<Option<u64>>,
+    /// Explicit keyboard layout or reset owned by the Qubes declaration.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    keyboard_layout: Option<KernelPreference>,
     /// Other Qubes properties forwarded to their owning adapters without losing values.
     #[serde(flatten)]
     other: BTreeMap<String, Value>,
@@ -216,9 +223,9 @@ impl GuestPreferences {
         })
     }
 
-    /// Borrow properties passed through to Qubes or interpreted by another adapter.
-    pub fn other(&self) -> &BTreeMap<String, Value> {
-        &self.other
+    /// Whether the declaration owns the keyboard setting, including an explicit reset.
+    pub fn owns_keyboard_layout(&self) -> bool {
+        self.keyboard_layout.is_some()
     }
 
     /// Decode an optional setup declaration and reject non-boolean legacy overrides.
@@ -263,6 +270,11 @@ impl GuestPreferences {
             && (prior.provides_network.is_none() || self.provides_network.is_some())
             && (prior.kernel.is_none() || self.kernel.is_some())
             && (prior.kernelopts.is_none() || self.kernelopts.is_some())
+            && (prior.virt_mode.is_none() || self.virt_mode.is_some())
+            && (prior.vcpus.is_none() || self.vcpus.is_some())
+            && (prior.memory.is_none() || self.memory.is_some())
+            && (prior.maxmem.is_none() || self.maxmem.is_some())
+            && (!prior.owns_keyboard_layout() || self.owns_keyboard_layout())
             && self.references.retains(&prior.references)
             && prior.other.keys().all(|key| self.other.contains_key(key))
     }
@@ -282,6 +294,8 @@ pub struct ProviderReference(
 enum DeclaredProvider {
     /// Provider in the existing Qubes reference syntax.
     Reference(VmReference),
+    /// A legacy non-provider string retained for conservative reference checks.
+    UnrecognizedName(String),
     /// Exact unsupported value, preserved for equality and rejected when used.
     Invalid(Value),
 }
@@ -303,7 +317,7 @@ impl ProviderReference {
         match &self.0 {
             None => Ok(&VmReference::Inherit),
             Some(DeclaredProvider::Reference(value)) => Ok(value),
-            Some(DeclaredProvider::Invalid(_)) => anyhow::bail!("invalid VM provider reference"),
+            Some(DeclaredProvider::UnrecognizedName(_) | DeclaredProvider::Invalid(_)) => anyhow::bail!("invalid VM provider reference"),
         }
     }
 
@@ -311,7 +325,7 @@ impl ProviderReference {
     /// whether to accept special tokens and must check a claimed target.
     pub fn string_claim(&self) -> Result<Option<&str>> {
         match &self.0 {
-            Some(DeclaredProvider::Invalid(Value::String(value))) => Ok(Some(value)),
+            Some(DeclaredProvider::UnrecognizedName(value)) => Ok(Some(value)),
             _ => Ok(self.reference()?.as_deref()),
         }
     }
@@ -416,11 +430,6 @@ impl HostPreferences {
         self.default_kernel
             .as_ref()
             .and_then(KernelPreference::text)
-    }
-
-    /// Borrow other host properties while keeping provider fields in their shared type.
-    pub fn other(&self) -> &BTreeMap<String, Value> {
-        &self.other
     }
 
     pub(crate) fn retains(&self, prior: &Self) -> bool {

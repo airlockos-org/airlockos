@@ -653,29 +653,18 @@ impl Domain {
 
     /// Return the validated startup selection without exposing a mutable document.
     pub fn firewall_limits(&self) -> Result<Option<airlock_firewall_parameters::Limits>> {
-        let supplied = self
-            .features
-            .other()
-            .get(airlock_firewall_parameters::FEATURE);
         if !self
             .backend
             .hermit()
             .is_some_and(|artifact| artifact.application.networking())
         {
             ensure!(
-                supplied.is_none(),
+                !self.features.has_firewall_parameters(),
                 "firewall parameters require a native firewall"
             );
             return Ok(None);
         }
-        let bytes = supplied
-            .map(|value| {
-                value
-                    .as_str()
-                    .context("firewall parameters must be a JSON string")
-            })
-            .transpose()?;
-        let limits = airlock_firewall_parameters::decode(bytes.map(str::as_bytes))
+        let limits = airlock_firewall_parameters::decode(self.features.firewall_parameter_bytes()?)
             .map_err(|error| anyhow::anyhow!("invalid firewall parameters: {error:?}"))?;
         Ok(Some(limits))
     }

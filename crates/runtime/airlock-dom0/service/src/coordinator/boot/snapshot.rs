@@ -18,7 +18,7 @@ struct Node {
 
 impl Node {
     /// Exclude representational noise and keyboard state not owned by the declaration.
-    fn normalize(&mut self, prefs: &BTreeMap<String, Value>) {
+    fn normalize(&mut self, owns_keyboard_layout: bool) {
         // Qubes creates device collections lazily. An empty collection grants no
         // assignments, regardless of when a loaded extension first serializes it.
         self.children.retain(|node| {
@@ -31,7 +31,7 @@ impl Node {
 
         // The GUI reports the session's layout after login. Explicit settings,
         // including an explicit reset, remain part of the startup comparison.
-        if !prefs.contains_key("keyboard_layout")
+        if !owns_keyboard_layout
             && let Some(properties) = self.children.iter_mut().find(|n| n.tag == "properties")
         {
             properties.children.retain(|property| {
@@ -475,7 +475,7 @@ impl Coordinator {
                 );
             }
             node.children.retain(|n| n.tag != "tags");
-            node.normalize(topology.domains[name].prefs.other());
+            node.normalize(topology.domains[name].prefs.owns_keyboard_layout());
             if let Some(features) = node.children.iter_mut().find(|n| n.tag == "features") {
                 features.children.retain(|n| {
                     n.attrs.get("name").is_some_and(|key| {
@@ -732,7 +732,7 @@ mod tests {
         )?;
         let normalized = |root: &Node, prefs: &BTreeMap<String, Value>| -> Result<Value> {
             let mut node = root.child("domains")?.child("domain")?.clone();
-            node.normalize(prefs);
+            node.normalize(prefs.contains_key("keyboard_layout"));
             Ok(node.value())
         };
         let empty = BTreeMap::new();
