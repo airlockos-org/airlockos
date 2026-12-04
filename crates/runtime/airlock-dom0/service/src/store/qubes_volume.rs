@@ -14,7 +14,7 @@ use airlock_deployment_core::volume_lifecycle::{
 };
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -51,12 +51,23 @@ fn supplied_vid<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<bool, D:
     serde::de::IgnoredAny::deserialize(decoder).map(|_| true)
 }
 
+/// Constructor arguments and Airlock metadata returned at the serialized Qubes boundary.
+#[derive(Serialize)]
+pub(super) struct NormalizedVolume {
+    /// Upstream configuration after policy-owned fields have been applied.
+    config: serde_json::Map<String, Value>,
+    /// Complete set of normalized Airlock metadata fields.
+    fields: Metadata,
+    /// Airlock metadata projected to the non-null fields persisted by Qubes.
+    persisted: serde_json::Map<String, Value>,
+}
+
 /// Normalize primitive Qubes configuration before constructing an upstream volume.
 pub(super) fn normalize(
     domain: Option<&GuestName>,
     config: Value,
     has_source: bool,
-) -> Result<Value> {
+) -> Result<NormalizedVolume> {
     let mut config = config
         .as_object()
         .context("invalid Qubes volume configuration")?
@@ -83,7 +94,7 @@ pub(super) fn normalize(
     if let Some(vid) = result.generated_vid {
         config.insert("vid".into(), json!(vid));
     }
-    let fields = serde_json::to_value(result.metadata)?;
+    let fields = serde_json::to_value(&result.metadata)?;
     for key in fields.as_object().expect("metadata fields").keys() {
         config.remove(key);
     }
@@ -94,7 +105,11 @@ pub(super) fn normalize(
         .filter(|(_, value)| !value.is_null())
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<serde_json::Map<_, _>>();
-    Ok(json!({"config":config,"fields":fields,"persisted":persisted}))
+    Ok(NormalizedVolume {
+        config,
+        fields: result.metadata,
+        persisted,
+    })
 }
 
 /// Normalize only Airlock-owned fields; upstream kwargs never enter this typed engine interface.
@@ -203,8 +218,17 @@ fn filtered_device(
     Ok(device.to_path_buf())
 }
 
+/// Result of an accepted immutable volume lifecycle operation.
+#[derive(Serialize)]
+pub(super) struct LifecycleReply {
+    /// Device path for operations that produce one.
+    path: Option<PathBuf>,
+    /// Successful validation and completion of the operation.
+    valid: bool,
+}
+
 /// Preserve the serialized CLI while native callbacks use the typed entry point directly.
-pub(super) fn execute(request: Request) -> Result<Value> {
+pub(super) fn execute(request: Request) -> Result<LifecycleReply> {
     let action = Action::parse(&request.action).context("unsupported volume lifecycle action")?;
     if matches!(action, Action::Immutable) {
         bail!("airlock-closure volumes are immutable");
@@ -219,9 +243,16 @@ pub(super) fn execute(request: Request) -> Result<Value> {
             })
         })
         .transpose()?;
-    Ok(json!({"path":execute_typed(LifecycleRequest {
-        action, root: request.root, identity, name: request.name, definition: request.definition,
-    })?, "valid":true}))
+    Ok(LifecycleReply {
+        path: execute_typed(LifecycleRequest {
+            action,
+            root: request.root,
+            identity,
+            name: request.name,
+            definition: request.definition,
+        })?,
+        valid: true,
+    })
 }
 
 /// Execute only the verified callback effects while holding their required admission lock.

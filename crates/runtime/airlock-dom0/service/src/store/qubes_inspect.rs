@@ -4,8 +4,8 @@
 use super::domain::{attachment::WirePool, snapshot::Snapshot};
 use airlock_machine_core::model::ImmutableVolumeDeclaration;
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     fs,
     io::Read,
@@ -232,15 +232,38 @@ pub(super) fn execute(request: Value) -> Result<Value> {
     execute_request(Request::deserialize(request)?)
 }
 
+#[derive(Serialize)]
+struct PoolRootReply {
+    /// Validated absolute directory backing the Qubes storage pool.
+    root: PathBuf,
+}
+
+#[derive(Serialize)]
+struct VolumeVerification {
+    /// Whether the retained volume definition was successfully verified.
+    valid: bool,
+}
+
+#[derive(Serialize)]
+struct Confirmed {}
+
 fn execute_request(request: Request) -> Result<Value> {
     match request {
-        Request::PoolRoot { root, create } => Ok(json!({"root": pool_root(&root, create)?})),
+        Request::PoolRoot { root, create } => Ok(serde_json::to_value(PoolRootReply {
+            root: pool_root(&root, create)?,
+        })?),
         Request::VolumeConfig {
             domain,
             config,
             has_source,
-        } => super::qubes_volume::normalize(domain.as_ref(), config, has_source),
-        Request::VolumeLifecycle { request } => super::qubes_volume::execute(request),
+        } => Ok(serde_json::to_value(super::qubes_volume::normalize(
+            domain.as_ref(),
+            config,
+            has_source,
+        )?)?),
+        Request::VolumeLifecycle { request } => Ok(serde_json::to_value(
+            super::qubes_volume::execute(request)?,
+        )?),
         Request::AuthorizeInstall {
             domain,
             pool,
@@ -265,7 +288,7 @@ fn execute_request(request: Request) -> Result<Value> {
             after,
         } => {
             super::domain::verify_installed(&domain, pool, &volumes, &before, &after)?;
-            Ok(json!({}))
+            Ok(serde_json::to_value(Confirmed {})?)
         }
         Request::RequireStopped {
             klass,
@@ -273,7 +296,7 @@ fn execute_request(request: Request) -> Result<Value> {
             power_state,
         } => {
             require_stopped(&klass, running, &power_state)?;
-            Ok(json!({}))
+            Ok(serde_json::to_value(Confirmed {})?)
         }
         Request::PoolStats {
             root,
@@ -281,7 +304,7 @@ fn execute_request(request: Request) -> Result<Value> {
         } => Ok(serde_json::to_value(pool_stats(&root, include_usage)?)?),
         Request::VerifyVolume { definition } => {
             verify(&definition)?;
-            Ok(json!({"valid":true}))
+            Ok(serde_json::to_value(VolumeVerification { valid: true })?)
         }
         Request::VolumeStats {
             definition,

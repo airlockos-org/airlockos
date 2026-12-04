@@ -8,7 +8,6 @@ use airlock_machine_core::gpu::{
 };
 use anyhow::Result;
 use pyo3::prelude::*;
-use serde_json::Value;
 
 /// Read template-inherited graphics features and assignments at a lifecycle boundary.
 pub fn vm(vm: &Bound<'_, PyAny>) -> Result<FirmwareVm> {
@@ -73,16 +72,12 @@ pub fn vm(vm: &Bound<'_, PyAny>) -> Result<FirmwareVm> {
 pub fn inventory(port: &str) -> Result<Inventory> {
     Python::attach(|py| {
         let app = py.import("qubesadmin")?.getattr("Qubes")?.call0()?;
-        observe_inventory(&app, port)
+        observe(&app, port)
     })
 }
 
 /// Read an existing Admin client object, also used by read-only upstream regression probes.
-pub fn observe(app: &Bound<'_, PyAny>, port: &str) -> Result<Value> {
-    Ok(serde_json::to_value(observe_inventory(app, port)?)?)
-}
-
-fn observe_inventory(app: &Bound<'_, PyAny>, port: &str) -> Result<Inventory> {
+pub fn observe(app: &Bound<'_, PyAny>, port: &str) -> Result<Inventory> {
     let domains = app.getattr("domains")?;
     let resolved = if port.is_empty() {
         None

@@ -6,9 +6,10 @@ use crate::setup_config::devices::PciAssignment;
 pub(super) use airlock_machine_core::gpu::FirmwareVm as Vm;
 use airlock_machine_core::gpu::Inventory;
 use airlock_machine_core::model::{BootFlag, GuestPreferences};
+use airlock_nix_core::admission::CheckStatus;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 #[derive(Serialize)]
 pub(super) struct Selected {
@@ -89,8 +90,9 @@ pub(super) fn selected(vm: &Vm, slot: u8) -> Result<Selected> {
     })
 }
 
-#[derive(Deserialize)]
-pub(super) struct Selection {
+/// Declared PCI selection for the physical GUI profile.
+#[derive(Clone, Deserialize)]
+pub struct Selection {
     /// A disabled physical-GPU profile must not inherit a stale assignment.
     #[serde(default = "enabled")]
     pub enable: bool,
@@ -99,7 +101,7 @@ pub(super) struct Selection {
     /// Qubes' topology port; distinct from a PCI bus/device/function address.
     pub port: Option<String>,
     /// Configured PCI vendor identifier, expressed in hexadecimal.
-    vendor: Option<String>,
+    pub vendor: Option<String>,
     /// Configured PCI device identifier, expressed in hexadecimal.
     device: Option<String>,
 }
@@ -154,21 +156,82 @@ struct GuiFeatures {
     video_model: String,
 }
 
-pub(super) fn check(
+/// Result of checking the selected GPU against the physical and Qubes observations.
+#[derive(Serialize)]
+pub struct CheckReport {
+    /// Version of the GPU assignment check reply.
+    schema: &'static str,
+    /// Lifecycle phase checked by the policy.
+    phase: Phase,
+    /// Whether the observed assignment satisfied the requested phase.
+    status: CheckStatus,
+    /// Observations specific to the check outcome.
+    #[serde(flatten)]
+    outcome: CheckOutcome,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum CheckOutcome {
+    Disabled {
+        /// Physical ownership is disabled for the selected profile.
+        enabled: bool,
+    },
+    Enabled {
+        /// Hardware identity resolved by Qubes and verified against sysfs.
+        bdf: Bdf,
+        /// Qubes port resolving to the selected hardware.
+        port: String,
+        /// Whether bootstrap already persisted the required assignment.
+        persistent_assignment: bool,
+        /// Whether sys-gui was observed running.
+        running: bool,
+    },
+    #[cfg(feature = "qubes")]
+    Failed {
+        /// Diagnostic for the failed check.
+        error: String,
+    },
+}
+
+impl CheckReport {
+    fn passed(phase: Phase, outcome: CheckOutcome) -> Self {
+        Self {
+            schema: "airlock.gui-gpu-check.v1",
+            phase,
+            status: CheckStatus::Passed,
+            outcome,
+        }
+    }
+
+    #[cfg(feature = "qubes")]
+    pub(super) fn failed(phase: Phase, error: String) -> Self {
+        Self {
+            schema: "airlock.gui-gpu-check.v1",
+            phase,
+            status: CheckStatus::Failed,
+            outcome: CheckOutcome::Failed { error },
+        }
+    }
+}
+
+/// Check whether the observed physical assignment satisfies the requested lifecycle phase.
+pub fn check(
     selection: &Selection,
     topology: &Value,
     inventory: &Inventory,
     phase: Phase,
-) -> Result<Value> {
+) -> Result<CheckReport> {
     if !selection.enable {
         ensure!(
             phase != Phase::Start,
             "physical sys-gui GPU ownership is disabled in this profile"
         );
         ensure!(inventory.domains.iter().all(|d| d.name!="sys-gui" || (d.assignments.is_empty() && d.attached.is_empty())),"physical sys-gui PCI state remains from another profile");
-        return Ok(
-            json!({"schema":"airlock.gui-gpu-check.v1","phase":phase,"status":"passed","enabled":false}),
-        );
+        return Ok(CheckReport::passed(
+            phase,
+            CheckOutcome::Disabled { enabled: false },
+        ));
     }
     let bdf = selection.bdf.context("missing selected GPU address")?;
     let port = selection.port.as_ref().context("missing Qubes GPU port")?;
@@ -262,7 +325,13 @@ pub(super) fn check(
         phase != Phase::Start || assigned,
         "bootstrap has not persisted the required sys-gui GPU assignment"
     );
-    Ok(
-        json!({"schema":"airlock.gui-gpu-check.v1","phase":phase,"status":"passed","bdf":bdf,"port":port,"persistent_assignment":assigned,"running":running}),
-    )
+    Ok(CheckReport::passed(
+        phase,
+        CheckOutcome::Enabled {
+            bdf,
+            port: port.clone(),
+            persistent_assignment: assigned,
+            running,
+        },
+    ))
 }

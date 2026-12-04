@@ -13,6 +13,7 @@ use pyo3::{
     prelude::*,
     types::{PyDict, PyTuple},
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -266,26 +267,26 @@ fn preflight(py: Python<'_>, payload: &Value) -> Result<Value> {
     let path = "/var/lib/qubes/qubes.xml";
     let before = fs::read(path)?;
     let app = py.import("qubesadmin")?.getattr("Qubes")?.call0()?;
-    let selection = &payload["selection"];
+    use airlock_dom0_service::gpu::{Phase, Selection, check_assignment};
+    use airlock_machine_core::gpu::Inventory;
+    let selection = Selection::deserialize(&payload["selection"])?;
     let topology = &payload["topology"];
-    let inventory = gpu::observe(&app, selection["port"].as_str().unwrap_or(""))?;
-    let validate =
-        |selection: &Value, inventory: &Value| match airlock_dom0_service::gpu_request(json!({
-            "operation":"check", "selection":selection, "topology":topology,
-            "inventory":inventory, "phase":"bootstrap",
-        })) {
-            Ok(value) => json!({"result":value,"error":null}),
-            Err(error) => json!({"result":null,"error":format!("{error:#}")}),
-        };
-    let actual = validate(selection, &inventory);
+    let inventory = gpu::observe(&app, selection.port.as_deref().unwrap_or(""))?;
+    let validate = |selection: &Selection, inventory: &Inventory| match check_assignment(
+        selection,
+        topology,
+        inventory,
+        Phase::Bootstrap,
+    ) {
+        Ok(value) => json!({"result":value,"error":null}),
+        Err(error) => json!({"result":null,"error":format!("{error:#}")}),
+    };
+    let actual = validate(&selection, &inventory);
     let mut projected = inventory;
-    projected["domains"]
-        .as_array_mut()
-        .context("inventory domains")?
-        .retain(|vm| vm["name"] != "sys-gui");
-    let projected_result = validate(selection, &projected);
-    let mut wrong = selection.clone();
-    wrong["vendor"] = json!("ffff");
+    projected.domains.retain(|vm| vm.name != "sys-gui");
+    let projected_result = validate(&selection, &projected);
+    let mut wrong = selection;
+    wrong.vendor = Some("ffff".into());
     use sha2::{Digest, Sha256};
     Ok(
         json!({"actual":actual, "projected":projected_result, "wrong_vendor":validate(&wrong,&projected),

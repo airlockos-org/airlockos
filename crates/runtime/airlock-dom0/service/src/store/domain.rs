@@ -24,7 +24,9 @@ use airlock_nix_core::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+#[cfg(feature = "qubes")]
+use serde_json::Value;
+use serde_json::json;
 use std::{
     fs,
     path::{Path, PathBuf},

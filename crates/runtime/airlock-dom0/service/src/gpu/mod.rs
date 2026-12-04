@@ -26,10 +26,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use assignment::{CheckReport, Selection, check as check_assignment};
+
+/// Stage at which the physical GPU assignment is checked.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-enum Phase {
+pub enum Phase {
+    /// Check the inputs before requiring a persisted assignment.
     Bootstrap,
+    /// Require the persisted assignment before allowing startup.
     Start,
 }
 
@@ -200,7 +205,9 @@ fn execute_hook(request: Hook) -> Result<Value> {
             topology,
             inventory,
             phase,
-        } => assignment::check(&selection, &topology, &inventory, phase),
+        } => Ok(serde_json::to_value(check_assignment(
+            &selection, &topology, &inventory, phase,
+        )?)?),
     }
 }
 
@@ -312,7 +319,7 @@ pub(crate) fn execute(request: Request) -> Result<()> {
             topology,
             phase,
         } => {
-            let result = (|| -> Result<Value> {
+            let result = (|| -> Result<CheckReport> {
                 let selection: assignment::Selection = crate::state::configuration(&config)?;
                 let topology: Value = crate::state::configuration(&topology)?;
                 let port = selection
@@ -321,15 +328,15 @@ pub(crate) fn execute(request: Request) -> Result<()> {
                     .filter(|_| selection.enable)
                     .unwrap_or("");
                 let inventory = airlock_qubes::gpu::inventory(port)?;
-                assignment::check(&selection, &topology, &inventory, phase)
+                check_assignment(&selection, &topology, &inventory, phase)
             })();
             if let Err(error) = &result {
                 println!(
                     "{}",
-                    json!({"schema":"airlock.gui-gpu-check.v1","phase":phase,"status":"failed","error":format!("{error:#}")})
+                    serde_json::to_value(CheckReport::failed(phase, format!("{error:#}")))?
                 );
             }
-            result?
+            serde_json::to_value(result?)?
         }
         Action::Framebuffer { gpu, report } => {
             let lock_root = path("AIRLOCK_GPU_RUNTIME", "/run/airlock/gpu");

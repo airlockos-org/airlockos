@@ -1,5 +1,6 @@
 //! Convert declarative data at the Python boundary without evaluating source text.
 
+use airlock_machine_core::qubes_snapshot::VolumeIdentity;
 use anyhow::{Result, bail};
 use pyo3::{
     prelude::*,
@@ -81,7 +82,7 @@ pub fn plain(value: &Bound<'_, PyAny>) -> Result<Value> {
 
     let storage = py.import("qubes.storage")?;
     if value.is_instance(&storage.getattr("Volume")?)? {
-        return identity(value);
+        return Ok(serde_json::to_value(identity(value)?)?);
     }
     if value.is_instance(&storage.getattr("Pool")?)? {
         return Ok(json!(value.getattr("name")?.extract::<String>()?));
@@ -94,11 +95,11 @@ pub fn plain(value: &Bound<'_, PyAny>) -> Result<Value> {
 }
 
 /// Read stable storage identities without retaining references to upstream object graphs.
-pub fn identity(volume: &Bound<'_, PyAny>) -> Result<Value> {
-    Ok(json!({
-        "pool": volume.getattr("pool")?.getattr("name")?.extract::<String>()?,
-        "vid": volume.getattr("vid")?.extract::<String>()?,
-    }))
+pub fn identity(volume: &Bound<'_, PyAny>) -> Result<VolumeIdentity> {
+    Ok(VolumeIdentity {
+        pool: volume.getattr("pool")?.getattr("name")?.extract()?,
+        vid: volume.getattr("vid")?.extract()?,
+    })
 }
 
 /// Preserve absent optional attributes while allowing property getter failures to propagate.

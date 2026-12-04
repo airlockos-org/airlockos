@@ -81,9 +81,12 @@ fn invoke(
     let vm = argument(args, 1)?;
     match name {
         "settings" => {
-            let settings = settings(&vm)?;
-            let value = call(py, || Ok(serde_json::to_value(settings)?))?;
-            return Ok(values::python(py, &value)?.unbind());
+            let Some(settings) = settings(&vm)? else {
+                return Ok(py.None());
+            };
+            let value = PyDict::new(py);
+            value.set_item("guestSlot", settings.slot())?;
+            return Ok(value.into_any().unbind());
         }
         "on_load" => {
             vm.getattr("app")?

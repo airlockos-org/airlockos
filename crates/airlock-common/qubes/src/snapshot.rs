@@ -1,7 +1,7 @@
 //! Observe reloaded upstream storage objects for the native image verifier.
 
-use super::values::{optional, plain};
-use airlock_machine_core::qubes_snapshot::{Reference, Snapshot, Volume, VolumeIdentity};
+use super::values::{identity, optional, plain};
+use airlock_machine_core::qubes_snapshot::{Reference, Snapshot, Volume};
 use anyhow::{Context, Result, ensure};
 use pyo3::{prelude::*, types::PyDict};
 use serde_json::Value;
@@ -25,14 +25,6 @@ fn backed(volume: &Bound<'_, PyAny>) -> Result<bool> {
         "missing backing identity on a real Qubes volume"
     );
     Ok(false)
-}
-
-/// Read each volume's persisted configuration and resolved upstream metadata.
-fn identity(volume: &Bound<'_, PyAny>) -> Result<VolumeIdentity> {
-    Ok(VolumeIdentity {
-        pool: volume.getattr("pool")?.getattr("name")?.extract()?,
-        vid: volume.getattr("vid")?.extract()?,
-    })
 }
 
 fn volumes(vm: &Bound<'_, PyAny>) -> Result<Vec<Volume>> {

@@ -15,7 +15,8 @@ fn normalization_preserves_immutable_metadata_without_transient_devices() {
     let config = json!({"name":"store-data", "generation":3,
         "view_kind":"erofs-blob-map", "view_path":"/dev/mapper/stale",
         "blob_map_path":"/pool/map.json", "blob_logical_size":"4096"});
-    let result = normalize(Some(&domain), config.clone(), false).unwrap();
+    let result =
+        serde_json::to_value(normalize(Some(&domain), config.clone(), false).unwrap()).unwrap();
     assert_eq!(
         result["config"]["vid"],
         "domains/usr-home-runtime-store/generations/3/store-data"
