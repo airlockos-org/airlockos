@@ -19,6 +19,7 @@ use vstd::prelude::*;
 verus! {
 
 /// Exact immutable artifacts and guest-facing layout selected for one boot VM.
+#[derive(Clone)]
 pub struct Selection {
     /// VM whose generation is being selected.
     pub domain: String,

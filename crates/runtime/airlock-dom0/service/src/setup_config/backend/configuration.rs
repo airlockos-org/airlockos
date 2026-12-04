@@ -1,7 +1,9 @@
 //! Decode the native boot identity and resolve its explicit or staged generation.
 
 use super::{Session, boot};
-use crate::model::{GenerationId, PrivateState, Source, StoreMode, guest_store_layout};
+use crate::model::{
+    GenerationId, PrivateState, Source, StorageIdentity, StoreMode, guest_store_layout,
+};
 use crate::setup_config::wire::SetupBackend;
 use airlock_deployment_core::storage as verified;
 use airlock_nix_core::{
@@ -90,7 +92,7 @@ pub(super) struct NativeConfig<'a> {
     /// Optional source bundle used to install or adopt the kernel.
     pub(super) kernel_source: &'a str,
     /// Validated shared-closure storage protocol.
-    pub(super) mode: &'a str,
+    pub(super) mode: StoreMode,
     /// Validated immutable metadata and external-data layout.
     pub(super) view: &'a str,
     /// Guest mountpoint for the shared software store.
@@ -111,7 +113,7 @@ impl<'a> NativeConfig<'a> {
         default_kernel: &'a str,
     ) -> Result<Self> {
         let store = &declaration.store;
-        let mode = store.mode.unwrap_or(StoreMode::SharedClosure).as_str();
+        let mode = store.mode.unwrap_or(StoreMode::SharedClosure);
         let view = compatible_setting(
             store.view_backend.as_deref(),
             store.view_backend_topology.as_deref(),
@@ -131,7 +133,7 @@ impl<'a> NativeConfig<'a> {
             guest_store_layout::BLOB_DEVICE,
         )?;
         ensure!(
-            guest_store_layout::supported(mode, device, blob_device, mount, view),
+            guest_store_layout::supported(mode.as_str(), device, blob_device, mount, view),
             "unsupported Nix-native store layout for {domain}"
         );
 
@@ -170,20 +172,19 @@ impl<'a> NativeConfig<'a> {
         })
     }
 
-    /// Project the exact retained layout for checked generation matching.
-    pub(super) fn selection(&self, generation: u64) -> airlock_deployment_core::boot::Selection {
-        airlock_deployment_core::boot::Selection {
-            domain: self.domain.into(),
+    /// Bind the resolved setup settings to the generation being checked.
+    pub(super) fn identity(&self, generation: GenerationId) -> StorageIdentity {
+        StorageIdentity {
             generation,
             system: self.system.into(),
-            root: self.root.into(),
+            root_source: self.root.into(),
             source: self.store.into(),
-            kernel: self.kernel.into(),
-            mode: self.mode.into(),
+            kernel_name: self.kernel.into(),
+            mode: self.mode,
             device: self.device.into(),
             blob_device: self.blob_device.into(),
             mountpoint: self.mount.into(),
-            backend: self.view.into(),
+            view_backend: self.view.into(),
         }
     }
 

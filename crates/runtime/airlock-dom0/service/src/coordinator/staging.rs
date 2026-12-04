@@ -66,11 +66,11 @@ impl Coordinator {
                         .transpose()?;
                     let generation = if let Some(original) = original {
                         match original {
-                            RecordedResolution::Retained(s) => s.generation.to_string().parse()?,
+                            RecordedResolution::Retained(s) => s.generation.try_into()?,
                             _ => bail!("retained staging classification differs"),
                         }
                     } else if let Some(pin) = pin {
-                        pin.to_string().parse()?
+                        pin.try_into()?
                     } else {
                         let prepared = Path::new(&native.artifact).join("prepared.json");
                         if prepared.try_exists()? {
@@ -99,7 +99,7 @@ impl Coordinator {
                         }
                     };
                     let wanted = match original {
-                        Some(RecordedResolution::Retained(s)) => clone_selection(s),
+                        Some(RecordedResolution::Retained(s)) => (**s).clone(),
                         _ => crate::store::handoff::expected(&name, backend, generation)?,
                     };
                     let info = self.generation(&name, generation)?;
@@ -232,9 +232,9 @@ pub(super) fn snapshot(saved: &GuestGenerationSnapshot) -> Result<Snapshot> {
                     RecordedResolution::Existing(domain.to_string())
                 }
                 GuestGenerationEntry::Retained { domain, identity } => {
-                    RecordedResolution::Retained(Box::new(crate::store::handoff::fields(
-                        domain, identity,
-                    )))
+                    RecordedResolution::Retained(Box::new(
+                        (**identity).clone().into_selection(domain),
+                    ))
                 }
             })
             .collect(),
@@ -261,7 +261,7 @@ fn encode_snapshot(
                     GuestGenerationEntry::Retained {
                         domain,
                         identity: Box::new(StorageIdentity {
-                            generation: s.generation.to_string().parse()?,
+                            generation: s.generation.try_into()?,
                             system: s.system.clone(),
                             root_source: s.root.clone(),
                             source: s.source.clone(),
@@ -286,25 +286,6 @@ fn encode_snapshot(
         fingerprint,
         entries,
     })
-}
-
-/// Copy inert expected evidence for fresh comparison against independently loaded committed storage.
-fn clone_selection(
-    s: &airlock_deployment_core::boot::Selection,
-) -> airlock_deployment_core::boot::Selection {
-    airlock_deployment_core::boot::Selection {
-        domain: s.domain.clone(),
-        generation: s.generation,
-        system: s.system.clone(),
-        root: s.root.clone(),
-        source: s.source.clone(),
-        kernel: s.kernel.clone(),
-        mode: s.mode.clone(),
-        device: s.device.clone(),
-        blob_device: s.blob_device.clone(),
-        mountpoint: s.mountpoint.clone(),
-        backend: s.backend.clone(),
-    }
 }
 
 #[cfg(test)]

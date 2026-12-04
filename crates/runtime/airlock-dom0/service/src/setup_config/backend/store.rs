@@ -37,6 +37,7 @@ pub(super) fn reconcile(
         blob_device,
         ..
     } = *config;
+    let mode = mode.as_str();
     let authority = requests.backend;
     let store_request = requests.store;
     let checked = requests.setup;

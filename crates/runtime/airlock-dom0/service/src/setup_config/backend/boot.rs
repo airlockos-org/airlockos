@@ -30,6 +30,7 @@ pub(super) fn publish(
         blob_device,
         ..
     } = *config;
+    let mode = mode.as_str();
     let authority = requests.backend;
 
     let accepted = match (requests.store, store_state.evidence.as_ref()) {

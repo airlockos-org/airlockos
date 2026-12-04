@@ -16,7 +16,7 @@ use super::{
 };
 use crate::model::{
     GenerationReceipt, ImmutableVolumeDeclaration, InstallationObservations, InstallationSchema,
-    InstalledStorageReceipt, guest_store_layout,
+    InstalledStorageReceipt, StorageIdentity, guest_store_layout,
 };
 use airlock_machine_core::qubes_snapshot::SnapshotCheck;
 use airlock_nix_core::{
@@ -235,9 +235,7 @@ fn staged(args: &Ensure) -> Result<Option<Retained<'_>>> {
         Some(path) => {
             let mapping: std::collections::BTreeMap<GuestName, GenerationId> =
                 read(Path::new(&path))?;
-            mapping
-                .get(&args.target.domain)
-                .map(|generation| generation.get())
+            mapping.get(&args.target.domain).copied()
         }
         None => None,
     };
@@ -250,25 +248,24 @@ fn staged(args: &Ensure) -> Result<Option<Retained<'_>>> {
     let Some(generation) = args.generation.or(supplied) else {
         return Ok(None);
     };
-    ensure!(generation > 0, "invalid requested generation");
-    let admission = load(&args.target, generation)?;
-    let wanted = airlock_deployment_core::boot::Selection {
-        domain: args.target.domain.to_string(),
+    let admission = load(&args.target, generation.get())?;
+    let wanted = StorageIdentity {
         generation,
         system: args.system.clone(),
-        root: args.root.clone(),
+        root_source: args.root.clone(),
         source: args
             .artifact
             .to_str()
             .context("non-UTF-8 store source")?
             .into(),
-        kernel: args.kernel.clone(),
-        mode: args.mode.clone(),
+        kernel_name: args.kernel.clone(),
+        mode: args.mode,
         device: args.target.device.clone(),
         blob_device: args.target.blob_device.clone(),
         mountpoint: args.target.mountpoint.clone(),
-        backend: args.view_backend.clone(),
-    };
+        view_backend: args.view_backend.clone(),
+    }
+    .into_selection(&args.target.domain);
     let observed = super::handoff::observed(&admission)?;
     let selected = airlock_deployment_core::boot::SelectedGeneration::check(wanted, &observed)
         .context("staged generation identity mismatch")?;
@@ -335,7 +332,7 @@ pub(super) fn ensure(args: &Ensure) -> Result<InstalledStorageReceipt> {
     let target = &args.target;
     ensure!(
         guest_store_layout::supported(
-            &args.mode,
+            args.mode.as_str(),
             &target.device,
             &target.blob_device,
             &target.mountpoint,

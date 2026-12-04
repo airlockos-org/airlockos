@@ -2,7 +2,7 @@
 //! Decoding never creates approval: retained entries must match freshly loaded committed
 //! generations; explicit manual entries retain the existing boot/manual admission policy.
 
-use crate::model::{GenerationId, StoreArtifact, StoreFile, StoreMode, StorePath};
+use crate::model::{GenerationId, StorageIdentity, StoreArtifact, StoreFile, StoreMode, StorePath};
 use airlock_deployment_core::boot::{Argument, Handoff, SelectedGeneration, Selection};
 use airlock_machine_core::boot::BootInputs;
 use airlock_nix_core::identity::{GuestName, LockHash};
@@ -49,7 +49,7 @@ struct WireSelection {
 impl WireSelection {
     fn encode(selection: &Selection) -> Result<Self> {
         Ok(Self {
-            generation: selection.generation.to_string().parse()?,
+            generation: selection.generation.try_into()?,
             system: selection.system.parse()?,
             root: selection.root.parse()?,
             source: selection.source.parse()?,
@@ -62,20 +62,19 @@ impl WireSelection {
         })
     }
 
-    fn decode(self, domain: &GuestName) -> Result<Selection> {
-        Ok(Selection {
-            domain: domain.to_string(),
-            generation: self.generation.to_string().parse()?,
+    fn into_identity(self) -> StorageIdentity {
+        StorageIdentity {
+            generation: self.generation,
             system: self.system.to_string(),
-            root: self.root.to_string(),
+            root_source: self.root.to_string(),
             source: self.source.to_string(),
-            kernel: self.kernel,
-            mode: self.mode.as_str().into(),
+            kernel_name: self.kernel,
+            mode: self.mode,
             device: self.device,
             blob_device: self.blob_device,
             mountpoint: self.mountpoint,
-            backend: self.backend,
-        })
+            view_backend: self.backend,
+        }
     }
 }
 
@@ -148,7 +147,7 @@ impl BootSetup {
                         &inputs.topology().domains[&name].backend,
                         wire.generation,
                     )?;
-                    let selection = wire.decode(&name)?;
+                    let selection = wire.into_identity().into_selection(&name);
                     // First check the transported identity against this exact topology.
                     let selected = SelectedGeneration::check(selection, &wanted)
                         .context("transported setup selection differs from topology")?;

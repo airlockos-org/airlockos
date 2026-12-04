@@ -3,7 +3,7 @@
 //! translates the final configuration into upstream Qubes storage objects.
 
 use super::{domain, fs::*};
-use airlock_machine_core::model::guest_store_layout;
+use airlock_machine_core::model::{GenerationId, StoreMode, guest_store_layout};
 use airlock_nix_core::admission::CheckStatus;
 use airlock_nix_core::{
     identity::GuestName,
@@ -63,8 +63,8 @@ pub(super) struct Ensure {
     /// Source identity authenticated by the approved deployment.
     pub(super) source: String,
     // Only immutable shared closure views are supported.
-    #[arg(long, default_value = guest_store_layout::MODE, value_parser = [guest_store_layout::MODE])]
-    pub(super) mode: String,
+    #[arg(long, default_value = guest_store_layout::MODE)]
+    pub(super) mode: StoreMode,
     /// Exact NixOS system whose root/kernel must match any reusable generation.
     #[arg(long)]
     pub(super) system: String,
@@ -76,7 +76,7 @@ pub(super) struct Ensure {
     pub(super) kernel: String,
     /// Exact retained generation requested by a checked deployment, when present.
     #[arg(long)]
-    pub(super) generation: Option<u64>,
+    pub(super) generation: Option<GenerationId>,
     /// Reviewed activation may attach retained or prepared generations without admitting bytes.
     #[arg(long)]
     pub(super) require_retained: bool,

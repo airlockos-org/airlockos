@@ -263,6 +263,38 @@ pub struct StorageIdentity {
     pub view_backend: String,
 }
 
+impl StorageIdentity {
+    /// Bind all recorded boot fields to their guest for comparison by the deployment verifier.
+    /// The caller supplies the guest after resolving the record's storage namespace.
+    pub fn into_selection(self, domain: &GuestName) -> airlock_deployment_core::boot::Selection {
+        let Self {
+            generation,
+            system,
+            root_source,
+            source,
+            kernel_name,
+            mode,
+            device,
+            blob_device,
+            mountpoint,
+            view_backend,
+        } = self;
+        airlock_deployment_core::boot::Selection {
+            domain: domain.to_string(),
+            generation: generation.get(),
+            system,
+            root: root_source,
+            source,
+            kernel: kernel_name,
+            mode: mode.as_str().into(),
+            device,
+            blob_device,
+            mountpoint,
+            backend: view_backend,
+        }
+    }
+}
+
 /// Object accounting shared by admission, retained generation reads and guest installation.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct GenerationObjectCounts {

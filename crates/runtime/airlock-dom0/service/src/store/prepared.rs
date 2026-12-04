@@ -522,7 +522,7 @@ impl TryFrom<&super::domain_cli::Ensure> for Verification {
             blob_device: args.target.blob_device.clone(),
             mountpoint: args.target.mountpoint.clone(),
             view_backend: args.view_backend.clone(),
-            generation: args.generation.map(TryInto::try_into).transpose()?,
+            generation: args.generation,
         })
     }
 }

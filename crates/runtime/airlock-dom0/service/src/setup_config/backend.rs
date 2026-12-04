@@ -104,8 +104,9 @@ fn reconcile_with(
     let config = NativeConfig::decode(domain, &declared, &default_kernel)?;
     let checked = selected
         .map(|selected| {
+            let identity = config.identity(selected.selection().generation.try_into()?);
             selected
-                .setup(&config.selection(selected.selection().generation))
+                .setup(&identity.into_selection(&name))
                 .context("backend differs from checked boot selection")
         })
         .transpose()?;

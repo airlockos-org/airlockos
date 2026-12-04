@@ -19,19 +19,20 @@ pub(crate) fn expected(
     backend: &Backend,
     generation: GenerationId,
 ) -> Result<Selection> {
-    Ok(Selection {
-        domain: name.to_string(),
-        generation: generation.to_string().parse()?,
+    let linux = backend.nixos()?;
+    Ok(StorageIdentity {
+        generation,
         system: backend.system.source.to_string(),
-        root: backend.nixos()?.root.source.to_string(),
-        source: backend.nixos()?.store.source.to_string(),
-        kernel: backend.nixos()?.kernel.name.clone(),
-        mode: backend.nixos()?.store.mode.as_str().into(),
-        device: backend.nixos()?.store.device.clone(),
-        blob_device: backend.nixos()?.store.blob_device.clone(),
-        mountpoint: backend.nixos()?.store.mountpoint.clone(),
-        backend: backend.nixos()?.store.view_backend.clone(),
-    })
+        root_source: linux.root.source.to_string(),
+        source: linux.store.source.to_string(),
+        kernel_name: linux.kernel.name.clone(),
+        mode: linux.store.mode,
+        device: linux.store.device.clone(),
+        blob_device: linux.store.blob_device.clone(),
+        mountpoint: linux.store.mountpoint.clone(),
+        view_backend: linux.store.view_backend.clone(),
+    }
+    .into_selection(name))
 }
 
 /// Project only a loaded generation; installation receipts cannot be supplied here.
@@ -42,29 +43,12 @@ pub(crate) fn observed(value: &GenerationReceipt) -> Result<Selection> {
         .strip_suffix("-runtime-store")
         .context("boot generation is not a runtime storage view")?
         .parse()?;
-    Ok(fields(&domain, &value.identity))
+    Ok(value.identity.clone().into_selection(&domain))
 }
 
 /// Project only an installation addressed to a guest; wire decoding checked its schema.
 pub(crate) fn installed(value: &InstalledStorageReceipt) -> Selection {
-    fields(&value.domain, &value.identity)
-}
-
-/// Preserve every typed identity field without wire-key selection or namespace guessing.
-pub(crate) fn fields(domain: &GuestName, identity: &StorageIdentity) -> Selection {
-    Selection {
-        domain: domain.to_string(),
-        generation: identity.generation.get(),
-        system: identity.system.clone(),
-        root: identity.root_source.clone(),
-        source: identity.source.clone(),
-        kernel: identity.kernel_name.clone(),
-        mode: identity.mode.as_str().into(),
-        device: identity.device.clone(),
-        blob_device: identity.blob_device.clone(),
-        mountpoint: identity.mountpoint.clone(),
-        backend: identity.view_backend.clone(),
-    }
+    value.identity.clone().into_selection(&value.domain)
 }
 
 /// Inspection has its own typed schema and nested layout, distinct from a loaded generation.
@@ -79,21 +63,19 @@ pub(crate) fn described(value: &GenerationInfo) -> Result<Selection> {
         .strip_suffix("-runtime-store")
         .context("boot generation is not a runtime storage view")?
         .parse()?;
-    Ok(fields(
-        &domain,
-        &StorageIdentity {
-            generation: value.generation,
-            system: value.system.to_string(),
-            root_source: value.root_source.to_string(),
-            source: value.closure_source.to_string(),
-            kernel_name: value.kernel_name.clone(),
-            mode: value.store._mode,
-            device: value.store.device.clone(),
-            blob_device: value.store.blob_device.clone(),
-            mountpoint: value.store.mountpoint.clone(),
-            view_backend: value.store.view_backend.clone(),
-        },
-    ))
+    Ok(StorageIdentity {
+        generation: value.generation,
+        system: value.system.to_string(),
+        root_source: value.root_source.to_string(),
+        source: value.closure_source.to_string(),
+        kernel_name: value.kernel_name.clone(),
+        mode: value.store._mode,
+        device: value.store.device.clone(),
+        blob_device: value.store.blob_device.clone(),
+        mountpoint: value.store.mountpoint.clone(),
+        view_backend: value.store.view_backend.clone(),
+    }
+    .into_selection(&domain))
 }
 
 /// Compare every explicitly staged VM before privileged boot setup.
