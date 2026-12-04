@@ -4,7 +4,7 @@ use super::{MARKER, device};
 use crate::support::{atomic_json, output, reported, root_only, run};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
@@ -269,6 +269,27 @@ pub(crate) fn backup_location(backup_base: &Path, info: &device::Disk) -> Result
     Ok(())
 }
 
+/// Evidence published after the checked root expansion completes.
+#[derive(Serialize)]
+struct ExpansionReceipt<'a> {
+    /// Version of the root expansion report.
+    schema: &'static str,
+    /// Hardware serial confirmed by the operator.
+    serial: &'a str,
+    /// Kernel disk path inspected during expansion.
+    device: &'a Path,
+    /// Filesystem UUID verified before and after resizing.
+    filesystem_uuid: String,
+    /// Original root partition capacity in bytes.
+    root_bytes_before: u64,
+    /// Expanded root partition capacity in bytes.
+    root_bytes_after: u64,
+    /// Final sfdisk table, retaining all upstream observations.
+    partition_table: Table,
+    /// Completion of the expansion and filesystem check.
+    status: &'static str,
+}
+
 pub(crate) fn expand(device: &Path, selected: &device::Disk, backup_base: &Path) -> Result<()> {
     root_only()?;
     let info = device::checked(device)?;
@@ -383,16 +404,16 @@ pub(crate) fn expand(device: &Path, selected: &device::Disk, backup_base: &Path)
     run(&mut Command::new("sync"))?;
     atomic_json(
         &backup.join("result.json"),
-        &json!({
-            "schema": "airlock.usb-root-expansion.v1",
-            "serial": serial,
-            "device": target,
-            "filesystem_uuid": filesystem_uuid,
-            "root_bytes_before": before.partitions[1].size * 512,
-            "root_bytes_after": bytes,
-            "partition_table": after,
-            "status": "complete",
-        }),
+        &serde_json::to_value(ExpansionReceipt {
+            schema: "airlock.usb-root-expansion.v1",
+            serial,
+            device: target,
+            filesystem_uuid,
+            root_bytes_before: before.partitions[1].size * 512,
+            root_bytes_after: bytes,
+            partition_table: after,
+            status: "complete",
+        })?,
     )?;
     run(Command::new("sync").arg("-f").arg(&backup))?;
     println!(

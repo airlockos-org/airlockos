@@ -19,7 +19,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -117,8 +117,52 @@ fn selected(root: &Path, explicit: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
-fn report(source: &SourceIdentity, output: &Path) -> Value {
-    json!({"revision":source.revision,"lock_hash":source.lock_hash,"archive":output})
+/// Identity and location of a source bundle produced by the workstation.
+#[derive(Serialize)]
+pub(crate) struct SourceArchive {
+    /// Revision and lock digest represented by the archive.
+    #[serde(flatten)]
+    source: SourceIdentity,
+    /// Archive path selected by the caller.
+    archive: PathBuf,
+}
+
+#[derive(Serialize)]
+struct PreparedSource {
+    /// Generated source tree retained by the preparation cache.
+    source: PathBuf,
+    /// Nix flake reference for evaluating that tree.
+    flake: String,
+}
+
+#[derive(Serialize)]
+struct PinnedSource {
+    /// User-selected retention pin.
+    pin: String,
+    /// Prepared source retained by the pin.
+    source: PathBuf,
+}
+
+#[derive(Serialize)]
+struct UnpinnedSource {
+    /// Retention pin released by the command.
+    released: String,
+}
+
+/// Result of writing a normalized offline inputs manifest.
+#[derive(Serialize)]
+pub(crate) struct OfflineArchive {
+    /// Path of the written manifest.
+    manifest: PathBuf,
+    /// Count of pinned input locations.
+    inputs: usize,
+}
+
+fn report(source: SourceIdentity, output: &Path) -> SourceArchive {
+    SourceArchive {
+        source,
+        archive: output.to_owned(),
+    }
 }
 
 pub(crate) fn bundle(repo: &Path, destination: &Path) -> Result<SourceIdentity> {
@@ -141,7 +185,7 @@ pub(crate) fn bundle(repo: &Path, destination: &Path) -> Result<SourceIdentity> 
 }
 
 /// Create a source-identified shallow checkout for the existing first-boot seeding service.
-pub(crate) fn seed(repo: &Path, destination: &Path, reuse: bool) -> Result<Value> {
+pub(crate) fn seed(repo: &Path, destination: &Path, reuse: bool) -> Result<SourceArchive> {
     let source = identity(repo)?;
     ensure!(
         git(repo, &["submodule", "status", "--recursive"])?.is_empty(),
@@ -163,7 +207,7 @@ pub(crate) fn seed(repo: &Path, destination: &Path, reuse: bool) -> Result<Value
             identity(repo)? == source,
             "machine source changed while checking seed reuse"
         );
-        return Ok(report(&source, destination));
+        return Ok(report(source, destination));
     }
 
     let temporary = tempfile::tempdir()?;
@@ -220,7 +264,7 @@ pub(crate) fn seed(repo: &Path, destination: &Path, reuse: bool) -> Result<Value
         },
     )?;
 
-    Ok(report(&source, destination))
+    Ok(report(source, destination))
 }
 
 fn relative(parent: &str, relative: &str) -> Result<String> {
@@ -313,7 +357,7 @@ fn collect(
     Ok(())
 }
 
-fn offline(repo: &Path, destination: &Path) -> Result<Value> {
+fn offline(repo: &Path, destination: &Path) -> Result<OfflineArchive> {
     let mut bytes = Vec::new();
     std::io::stdin()
         .take(32 * 1024 * 1024 + 1)
@@ -322,7 +366,11 @@ fn offline(repo: &Path, destination: &Path) -> Result<Value> {
 }
 
 /// Bind archived flake inputs to a clean machine source using the normal first-boot manifest.
-pub(crate) fn offline_archive(repo: &Path, destination: &Path, bytes: &[u8]) -> Result<Value> {
+pub(crate) fn offline_archive(
+    repo: &Path,
+    destination: &Path,
+    bytes: &[u8],
+) -> Result<OfflineArchive> {
     let source = identity(repo)?;
     let lock: FlakeLock = state::read_json(&repo.join("flake.lock"), 32 * 1024 * 1024)?;
     ensure!(
@@ -354,7 +402,10 @@ pub(crate) fn offline_archive(repo: &Path, destination: &Path, bytes: &[u8]) -> 
         inputs,
     };
     support::record(destination, &manifest)?;
-    Ok(json!({"manifest":destination,"inputs":manifest.inputs.len()}))
+    Ok(OfflineArchive {
+        manifest: destination.to_owned(),
+        inputs: manifest.inputs.len(),
+    })
 }
 
 pub(crate) fn push(
@@ -362,7 +413,7 @@ pub(crate) fn push(
     target: &str,
     repo: Option<&Path>,
     destination: Option<&Path>,
-) -> Result<Value> {
+) -> Result<SourceArchive> {
     crate::transport::target(target)?;
     let repo = selected(root, repo)?;
     let temporary = tempfile::tempdir()?;
@@ -392,7 +443,7 @@ pub(crate) fn push(
         "usr-assistant import failed with exit code {:?}",
         result.code()
     );
-    Ok(report(&source, &archive))
+    Ok(report(source, &archive))
 }
 
 pub(crate) fn execute(root: &Path, action: Action) -> Result<()> {
@@ -408,7 +459,10 @@ pub(crate) fn execute(root: &Path, action: Action) -> Result<()> {
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
             }
 
-            json!({"source": tree, "flake": format!("path:{path}", path = tree.display())})
+            serde_json::to_value(PreparedSource {
+                flake: format!("path:{path}", path = tree.display()),
+                source: tree,
+            })?
         }
         Action::Prune { keep, apply } => serde_json::to_value(
             airlock_config::preparation::cache::prune(&repository::prepared_cache()?, keep, apply)
@@ -417,34 +471,43 @@ pub(crate) fn execute(root: &Path, action: Action) -> Result<()> {
         Action::Pin { tree, name } => {
             airlock_config::preparation::cache::pin(&repository::prepared_cache()?, &tree, &name)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
-            json!({"pin": name, "source": tree})
+            serde_json::to_value(PinnedSource {
+                pin: name,
+                source: tree,
+            })?
         }
         Action::Unpin { name } => {
             airlock_config::preparation::cache::unpin(&repository::prepared_cache()?, &name)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
-            json!({"released": name})
+            serde_json::to_value(UnpinnedSource { released: name })?
         }
         Action::Create(dest) => {
             let repo = selected(root, dest.repository.as_deref())?;
             let source = bundle(&repo, &dest.output)?;
-            report(&source, &dest.output)
+            serde_json::to_value(report(source, &dest.output))?
         }
         Action::Seed {
             destination: dest,
             reuse,
-        } => seed(
+        } => serde_json::to_value(seed(
             &selected(root, dest.repository.as_deref())?,
             &dest.output,
             reuse,
-        )?,
-        Action::OfflineInputs(dest) => {
-            offline(&selected(root, dest.repository.as_deref())?, &dest.output)?
-        }
+        )?)?,
+        Action::OfflineInputs(dest) => serde_json::to_value(offline(
+            &selected(root, dest.repository.as_deref())?,
+            &dest.output,
+        )?)?,
         Action::Push {
             target,
             repository,
             output,
-        } => push(root, &target, repository.as_deref(), output.as_deref())?,
+        } => serde_json::to_value(push(
+            root,
+            &target,
+            repository.as_deref(),
+            output.as_deref(),
+        )?)?,
     };
     support::print(&result)
 }

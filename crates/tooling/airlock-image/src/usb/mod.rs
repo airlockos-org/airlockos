@@ -16,7 +16,7 @@ use airlock_nix_core::state::{OperationKind, OperationOwner, StateStore};
 use airlock_provisioning_core as verified;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use serde_json::json;
+use serde::Serialize;
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom},
@@ -279,6 +279,31 @@ fn latest(
     ))
 }
 
+/// Operator-visible inspection report printed before any proposed write.
+#[derive(Serialize)]
+struct ImageInspection<'a> {
+    /// Kernel disk name resolved for this invocation.
+    device: &'a Path,
+    /// Requested device selector.
+    identity: &'a Path,
+    /// Model reported by the disk inventory.
+    model: Option<&'a str>,
+    /// Serial reported for the resolved disk.
+    serial: Option<&'a str>,
+    /// Byte capacity of the target.
+    bytes: u64,
+    /// Canonical path of the inspected source image.
+    image: &'a Path,
+    /// Byte length of the source image.
+    image_bytes: u64,
+    /// Whether the operator requested provisioning.
+    write: bool,
+    /// Strategy requested for copying the image.
+    write_mode: &'static str,
+    /// Whether the full image will be verified after writing.
+    full_verify: bool,
+}
+
 fn write_image(args: &Write, policy: SourcePolicy, selected: Option<&device::Disk>) -> Result<()> {
     let image = fs::canonicalize(&args.image)?;
     ensure!(
@@ -305,18 +330,22 @@ fn write_image(args: &Write, policy: SourcePolicy, selected: Option<&device::Dis
 
     println!(
         "{}",
-        serde_json::to_string_pretty(&json!({
-            "device": info.name,
-            "identity": args.device,
-            "model": info.model,
-            "serial": info.serial,
-            "bytes": info.size,
-            "image": image,
-            "image_bytes": size,
-            "write": args.write,
-            "write_mode": if args.full_write || args.verify { "full" } else { "sparse" },
-            "full_verify": args.verify,
-        }))?
+        serde_json::to_string_pretty(&serde_json::to_value(ImageInspection {
+            device: &info.name,
+            identity: &args.device,
+            model: info.model.as_deref(),
+            serial: info.serial.as_deref(),
+            bytes: info.size,
+            image: &image,
+            image_bytes: size,
+            write: args.write,
+            write_mode: if args.full_write || args.verify {
+                "full"
+            } else {
+                "sparse"
+            },
+            full_verify: args.verify,
+        })?)?
     );
     if !args.write {
         println!(

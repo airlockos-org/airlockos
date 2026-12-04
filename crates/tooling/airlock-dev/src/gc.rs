@@ -6,7 +6,7 @@ use airlock_nix_core::store_path::StorePath;
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -21,7 +21,8 @@ use std::{
 const FRAGMENT_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Existing guarded store-maintenance entry modes.
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Serialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum Mode {
     /// Refresh roots, list dead paths, and collect only above the configured size threshold.
     Auto,
@@ -538,6 +539,51 @@ fn size(root: &Path) -> Result<u64> {
         .map_err(Into::into)
 }
 
+/// Recorded result of guarded private-store maintenance.
+#[derive(Serialize)]
+struct CollectionReport<'a> {
+    /// Version of the maintenance protocol.
+    schema: &'static str,
+    /// Maintenance operation requested by the caller.
+    mode: Mode,
+    /// Canonical disposable data directory.
+    data_root: &'a Path,
+    /// Private Nix root targeted by the operation.
+    nix_root: &'a Path,
+    /// Physical store directory within that root.
+    store_dir: &'a Path,
+    /// Managed GC root directory.
+    gcroots_dir: &'a Path,
+    /// List of managed roots published by this run.
+    root_manifest: PathBuf,
+    /// Managed root count after publishing.
+    root_count: usize,
+    /// Recent cached fragments protected by this run.
+    fragment_cache_roots: usize,
+    /// Referenced base images absent from the private store.
+    missing_backing_images: Vec<MissingBacking>,
+    /// Configured automatic threshold in GiB.
+    auto_threshold_gib: u64,
+    /// Equivalent threshold in bytes.
+    threshold_bytes: u64,
+    /// Allocated store bytes before collection.
+    store_bytes_before: u64,
+    /// Allocated store bytes after collection.
+    store_bytes_after: u64,
+    /// Count reported by the dead-path query, when requested.
+    dead_count: usize,
+    /// Whether a deletion command actually ran.
+    gc_ran: bool,
+    /// Output from the dead-path query.
+    dead_log: PathBuf,
+    /// Standard error from the dead-path query.
+    dead_stderr_log: PathBuf,
+    /// Combined garbage collection output.
+    gc_log: PathBuf,
+    /// Path of this JSON report.
+    result_json: &'a Path,
+}
+
 /// Refresh guarded roots and invoke Nix only against the selected private root.
 pub(crate) fn execute(root: &Path, mode: Mode) -> Result<()> {
     ensure!(
@@ -663,7 +709,28 @@ pub(crate) fn execute(root: &Path, mode: Mode) -> Result<()> {
     let result = logs.join("airlock-store-gc.json");
     support::record(
         &result,
-        &json!({"schema":"airlock.store-gc.v1","mode":match mode {Mode::Auto=>"auto",Mode::DryRun=>"dry-run",Mode::Run=>"run",Mode::Roots=>"roots"},"data_root":data,"nix_root":nix,"store_dir":store,"gcroots_dir":managed,"root_manifest":managed.join("manifest.tsv"),"root_count":roots.len(),"fragment_cache_roots":fragment_cache_roots,"missing_backing_images":missing,"auto_threshold_gib":threshold,"threshold_bytes":threshold_bytes,"store_bytes_before":before,"store_bytes_after":size(&nix)?,"dead_count":dead,"gc_ran":collected,"dead_log":dead_log,"dead_stderr_log":dead_errors,"gc_log":gc_log,"result_json":result}),
+        &serde_json::to_value(CollectionReport {
+            schema: "airlock.store-gc.v1",
+            mode,
+            data_root: &data,
+            nix_root: &nix,
+            store_dir: &store,
+            gcroots_dir: &managed,
+            root_manifest: managed.join("manifest.tsv"),
+            root_count: roots.len(),
+            fragment_cache_roots,
+            missing_backing_images: missing,
+            auto_threshold_gib: threshold,
+            threshold_bytes,
+            store_bytes_before: before,
+            store_bytes_after: size(&nix)?,
+            dead_count: dead,
+            gc_ran: collected,
+            dead_log,
+            dead_stderr_log: dead_errors,
+            gc_log,
+            result_json: &result,
+        })?,
     )?;
     println!(
         "Airlock data root: {data}\nAirlock Nix root:  {nix}\nRooted paths:     {count}\nFragment cache:   {fragment_cache_roots} roots\nDead path count:  {dead}\nResult JSON:      {result}",
@@ -678,6 +745,7 @@ pub(crate) fn execute(root: &Path, mode: Mode) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// Routine GC retains complete recent fragments and lets an aged packer cache expire.
     #[test]
