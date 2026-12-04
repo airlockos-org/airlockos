@@ -4,7 +4,8 @@ use super::{Created, Defaults, Label, VmObservation, VmPlan};
 use airlock_qubes::{snapshot, values};
 use anyhow::{Context, Result};
 use pyo3::{prelude::*, types::PyDict};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -75,15 +76,34 @@ impl<'py> Session<'py> {
             root.to_str()
                 .context("Qubes data directory must be UTF-8")?,
         )?;
-        let pools = json!({
-            "varlibqubes": {
-                "name": "varlibqubes", "driver": "file", "dir_path": root,
-            },
-            "linux-kernel": {
-                "name": "linux-kernel", "driver": "linux-kernel",
-                "dir_path": root.join("vm-kernels"),
-            },
-        });
+        #[derive(Serialize)]
+        struct PoolConfiguration {
+            /// Name matching the pool lookup key.
+            name: &'static str,
+            /// Driver registered with Qubes.
+            driver: &'static str,
+            /// Physical root owned by the offline pool.
+            dir_path: PathBuf,
+        }
+
+        let pools = serde_json::to_value(BTreeMap::from([
+            (
+                "varlibqubes",
+                PoolConfiguration {
+                    name: "varlibqubes",
+                    driver: "file",
+                    dir_path: root.to_owned(),
+                },
+            ),
+            (
+                "linux-kernel",
+                PoolConfiguration {
+                    name: "linux-kernel",
+                    driver: "linux-kernel",
+                    dir_path: root.join("vm-kernels"),
+                },
+            ),
+        ]))?;
         session
             .config
             .getattr("defaults")?
@@ -98,7 +118,7 @@ impl<'py> Session<'py> {
         )?);
         session.app()?.setattr("events_enabled", false)?;
         session.app_properties(&BTreeMap::from([
-            ("default_kernel".into(), json!("")),
+            ("default_kernel".into(), Value::from("")),
             ("default_template".into(), Value::Null),
         ]))?;
 

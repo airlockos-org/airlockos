@@ -6,7 +6,7 @@ use crate::support::run;
 use anyhow::{Context, Result, ensure};
 use pyo3::Python;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
@@ -186,8 +186,8 @@ fn assemble_objects(
 
     for vm in plans {
         let mut values = vm.prefs.clone();
-        values.insert("kernel".into(), json!(vm.kernel));
-        values.insert("kernelopts".into(), json!(vm.kernelopts));
+        values.insert("kernel".into(), Value::from(vm.kernel.clone()));
+        values.insert("kernelopts".into(), Value::from(vm.kernelopts.clone()));
         session.vm_properties(&vm.name, &values)?;
         session.features(vm)?;
 
@@ -206,7 +206,7 @@ fn assemble_objects(
                 .get(name)
                 .context("missing upstream disk configuration")?
                 .clone();
-            config["size"] = json!(size);
+            config["size"] = Value::from(size);
             let path = session
                 .volume(&vm.name, name, &config, true)?
                 .context("created upstream volume has no disk path")?;
@@ -244,7 +244,7 @@ fn assemble_objects(
         if vm.netvm.is_inherited() {
             session.inherit_netvm(&vm.name)?;
         } else {
-            providers.insert("netvm".into(), json!(vm.netvm));
+            providers.insert("netvm".into(), serde_json::to_value(&vm.netvm)?);
         }
         if !vm.guivm.is_inherited() {
             providers.insert("guivm".into(), serde_json::to_value(&vm.guivm)?);

@@ -15,7 +15,7 @@ use airlock_deployment_core::volume_lifecycle::{
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -74,7 +74,9 @@ pub(super) fn normalize(
         .clone();
     let options = QubesVolumeOptions::deserialize(&Value::Object(config.clone()))
         .context("invalid immutable volume flags or name")?;
-    config.entry("view_kind").or_insert(json!("metadata-image"));
+    config
+        .entry("view_kind")
+        .or_insert(Value::from("metadata-image"));
     let metadata: Metadata = serde_json::from_value(Value::Object(config.clone()))?;
     let result = normalize_typed(NormalizationInput {
         domain: domain.cloned(),
@@ -88,11 +90,17 @@ pub(super) fn normalize(
         has_source,
         metadata,
     })?;
-    config.insert("rw".into(), json!(result.options.writable()));
-    config.insert("snap_on_start".into(), json!(result.options.snapshot()));
-    config.insert("save_on_stop".into(), json!(result.options.persistent()));
+    config.insert("rw".into(), Value::from(result.options.writable()));
+    config.insert(
+        "snap_on_start".into(),
+        Value::from(result.options.snapshot()),
+    );
+    config.insert(
+        "save_on_stop".into(),
+        Value::from(result.options.persistent()),
+    );
     if let Some(vid) = result.generated_vid {
-        config.insert("vid".into(), json!(vid));
+        config.insert("vid".into(), Value::from(vid));
     }
     let fields = serde_json::to_value(&result.metadata)?;
     for key in fields.as_object().expect("metadata fields").keys() {
