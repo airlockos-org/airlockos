@@ -415,7 +415,8 @@ fn save(object: &Bound<'_, PyAny>) -> PyResult<()> {
     let mut snapshots = Vec::new();
     for vm in object.getattr("domains")?.try_iter()? {
         snapshots.push(
-            airlock_qubes::snapshot::read(object, &vm?)
+            airlock_qubes::snapshot::capture(object, &vm?)
+                .and_then(|snapshot| Ok(serde_json::to_value(snapshot)?))
                 .map_err(|error| PyValueError::new_err(format!("snapshot fixture: {error:#}")))?,
         );
     }

@@ -154,27 +154,25 @@ pub(super) fn observe(py: Python<'_>) -> Result<Value> {
     );
     let vm = app.getattr("domains")?.get_item("usr-home")?;
     let empty_kernel =
-        snapshot::read(&app, &vm).context("observe a newly created kernel-free VM")?;
+        snapshot::capture(&app, &vm).context("observe a newly created kernel-free VM")?;
     ensure!(
-        empty_kernel["volumes"]
-            .as_array()
-            .context("volumes")?
-            .iter()
-            .all(|volume| volume["name"] != "kernel"),
+        empty_kernel.volumes.iter().all(|volume| volume.name != "kernel"),
         "unused kernel slot is not a backing resource"
     );
     let private = vm.getattr("volumes")?.get_item("private")?;
     let private_id = private.getattr("vid")?;
     private.setattr("vid", py.None())?;
     ensure!(
-        snapshot::read(&app, &vm).is_err(),
+        snapshot::capture(&app, &vm).is_err(),
         "missing writable backing identity was accepted"
     );
     private.setattr("vid", private_id)?;
     vm.setattr("events_enabled", false)?;
     vm.setattr("kernel", "test-kernel")?;
     app.call_method0("save")?;
-    let before = snapshot::read(&app, &vm).context("read initial upstream storage objects")?;
+    let before = serde_json::to_value(
+        snapshot::capture(&app, &vm).context("read initial upstream storage objects")?,
+    )?;
     app.call_method0("close")?;
     let mut volume = before["volumes"]
         .as_array()
@@ -288,7 +286,7 @@ pub(super) fn observe(py: Python<'_>) -> Result<Value> {
     );
     let app = open(py, store, true)?;
     let vm = app.getattr("domains")?.get_item("usr-home")?;
-    let persisted = snapshot::read(&app, &vm)?;
+    let persisted = serde_json::to_value(snapshot::capture(&app, &vm)?)?;
     app.call_method0("close")?;
     runner.call_method0("close")?;
     ensure!(

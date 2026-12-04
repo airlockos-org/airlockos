@@ -4,7 +4,7 @@
 use crate::wire::string_enum;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     collections::BTreeMap,

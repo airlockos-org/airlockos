@@ -4,7 +4,6 @@ use super::values::{identity, optional, plain};
 use airlock_machine_core::qubes_snapshot::{Reference, Snapshot, Volume};
 use anyhow::{Context, Result, ensure};
 use pyo3::{prelude::*, types::PyDict};
-use serde_json::Value;
 
 /// Qubes keeps a kernel slot even when no kernel is selected; that slot has no backing object.
 /// Reject missing identities on every other volume, especially writable root/private storage.
@@ -141,9 +140,4 @@ pub fn capture(app: &Bound<'_, PyAny>, vm: &Bound<'_, PyAny>) -> Result<Snapshot
         pools,
         references,
     })
-}
-
-/// Serialize the typed snapshot for consumers of the original diagnostic document.
-pub fn read(app: &Bound<'_, PyAny>, vm: &Bound<'_, PyAny>) -> Result<Value> {
-    Ok(serde_json::to_value(capture(app, vm)?)?)
 }
