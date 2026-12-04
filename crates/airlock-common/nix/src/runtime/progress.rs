@@ -3,7 +3,9 @@
 
 use crate::wire::string_enum;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::{Map, Value};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -134,6 +136,19 @@ impl Span {
         if self.updated.elapsed() >= Duration::from_millis(250) {
             self.publish(StageState::Progress, None);
         }
+    }
+
+    /// Identify the object currently moving through the artifact transport.
+    pub fn object(&mut self, object: &str) {
+        #[derive(Serialize)]
+        struct ObjectProgress<'a> {
+            /// Store path or basename supplied by the transfer stage.
+            object: &'a str,
+        }
+
+        self.update(
+            serde_json::to_value(ObjectProgress { object }).expect("serializable object name"),
+        );
     }
 
     /// Return the elapsed duration on this emitter's monotonic clock.
@@ -563,8 +578,21 @@ impl<W: Write> Write for CountingWriter<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let count = self.writer.write(bytes)?;
         self.completed += count as u64;
-        self.span
-            .update(json!({"bytes_completed":self.completed,"bytes_total":self.total}));
+        #[derive(Serialize)]
+        struct ByteProgress {
+            /// Bytes accepted by the underlying writer.
+            bytes_completed: u64,
+            /// Size expected by the sender.
+            bytes_total: u64,
+        }
+
+        self.span.update(
+            serde_json::to_value(ByteProgress {
+                bytes_completed: self.completed,
+                bytes_total: self.total,
+            })
+            .expect("serializable byte counters"),
+        );
         Ok(count)
     }
 

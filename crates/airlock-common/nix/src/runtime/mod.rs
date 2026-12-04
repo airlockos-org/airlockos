@@ -13,7 +13,8 @@ pub mod source;
 
 use crate::{Error as CoreError, job::StopReason};
 
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::{io, path::Path, process::ExitCode};
 
 /// Result of shared transport, source validation or command reporting.
@@ -155,21 +156,55 @@ pub fn report(result: Result<u8>) -> ExitCode {
                 Error::Stopped(reason) => reason.exit_code(),
                 _ => 1,
             };
-            let details = match &error {
-                Error::Core(e) => serde_json::to_value(e.report()).unwrap_or(Value::Null),
-                Error::Remote { details, .. } => (**details).clone(),
-                Error::Command { program, source } => {
-                    json!({"program":program,"os_error":source.raw_os_error()})
-                }
-                Error::Io(source) => {
-                    json!({"os_error":source.raw_os_error(),"kind":source.kind().to_string()})
-                }
-                _ => Value::Null,
-            };
+            #[derive(Serialize)]
+            #[serde(untagged)]
+            enum FailureDetails<'a> {
+                Remote(&'a Value),
+                Command {
+                    /// Program the process runner attempted to start.
+                    program: &'a str,
+                    /// Operating system error code when available.
+                    os_error: Option<i32>,
+                },
+                Io {
+                    /// Operating system error code when available.
+                    os_error: Option<i32>,
+                    /// Standard Rust classification of the I/O failure.
+                    kind: String,
+                },
+                None,
+            }
 
-            let _ = emit(
-                &json!({"schema":"airlock.nix-runtime-error.v1", "status": if code==24 {"busy"} else {"failed"}, "error":error.to_string(), "details":details}),
-            );
+            #[derive(Serialize)]
+            struct RuntimeFailure<'a> {
+                /// Error protocol shared by runtime commands.
+                schema: &'static str,
+                /// Busy versus other failure for the submitting client.
+                status: &'static str,
+                /// Human-readable error explanation.
+                error: String,
+                /// Error-specific observations.
+                details: FailureDetails<'a>,
+            }
+
+            let details = match &error {
+                Error::Remote { details, .. } => FailureDetails::Remote(details),
+                Error::Command { program, source } => FailureDetails::Command {
+                    program,
+                    os_error: source.raw_os_error(),
+                },
+                Error::Io(source) => FailureDetails::Io {
+                    os_error: source.raw_os_error(),
+                    kind: source.kind().to_string(),
+                },
+                _ => FailureDetails::None,
+            };
+            let _ = emit(&RuntimeFailure {
+                schema: "airlock.nix-runtime-error.v1",
+                status: if code == 24 { "busy" } else { "failed" },
+                error: error.to_string(),
+                details,
+            });
             eprintln!("airlock-nix: {error}");
             ExitCode::from(code)
         }

@@ -252,7 +252,7 @@ fn receive_members(
                 .context("missing fragment suffix")?;
             let mut buffered = std::io::BufWriter::new(&mut output);
             let mut receiving = progress::Span::start("receiving_object");
-            receiving.update(json!({"object":entry}));
+            receiving.object(entry);
             let identity = artifact::fragment::inspect(
                 &mut member,
                 progress::CountingWriter::new(&mut buffered, &mut receiving, size),
