@@ -57,7 +57,7 @@ pub(crate) struct Request {
 
 /// Informational failure receipt, which may be written before any candidate is available.
 #[derive(Deserialize, Serialize)]
-struct ArchiveFailure<Details = BTreeMap<String, Value>> {
+pub(super) struct ArchiveFailure<Details = BTreeMap<String, Value>> {
     // Version of the archive command's existing receipt.
     schema: ArchiveSchema,
     // Terminal outcome of this command.

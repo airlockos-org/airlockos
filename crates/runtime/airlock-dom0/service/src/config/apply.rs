@@ -6,11 +6,13 @@ use super::{
     host,
     io::{self, Operation},
 };
-use crate::process::Files;
+use crate::{process::Files, setup_config::report::SetupReport};
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
-        ApplyInputs, ArchivedConfiguration, ResolutionRecord, ResolvedConfiguration,
+        ApplyInputs, ArchivedConfiguration, DomainMaterializations, ResolutionRecord,
+        ResolvedConfiguration,
+        references::ReferenceReport,
         setup::{SetupSchema, SetupSummary},
         system::{ApplyReceipt, ApplyStatus},
         vault::{ApplyAttempt, AttemptSchema, DeploymentArchiveReceipt, DeploymentAttempt},
@@ -245,12 +247,48 @@ pub(super) struct DeploymentReport {
     details: BTreeMap<String, Value>,
 }
 
-/// Compatibility receipt entries contain either a diagnostic path or an embedded helper reply.
+/// Candidate archival evidence can describe an authenticated archive or a failed attempt.
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
-enum ApplyEvidence {
-    Path(PathBuf),
-    Report(Value),
+enum ArchiveEvidence {
+    /// Candidate bundle and successful validation evidence.
+    Archived(Box<ArchivedConfiguration>),
+    /// Failure reported by the archival command.
+    Failed(Box<archive::ArchiveFailure>),
+}
+
+/// Domain backends the resolver could not prepare.
+#[derive(Deserialize, Serialize)]
+struct BackendReport {
+    /// Wire version of the unsupported backend inventory.
+    schema: String,
+    /// Unsupported domains found after resolving the accepted configuration.
+    domains: Vec<GuestName>,
+}
+
+/// Reports embedded by apply, keyed by their established wire field names.
+#[derive(Deserialize, Serialize)]
+struct ApplyReports {
+    /// Candidate archive or the failure that stopped archival.
+    archive: Option<ArchiveEvidence>,
+    /// Result of applying the evaluated topology.
+    setup: Option<SetupReport>,
+    /// Result of applying the resolved host configuration.
+    system_apply_result: Option<ApplyReceipt>,
+    /// Systemd operations attempted while configuring the host.
+    systemd_actions_result: Option<host::ServiceActions>,
+    /// Nix build observations for Linux guest artifacts.
+    nix_domain_builds_result: Option<build::BuildReport>,
+    /// Resolved guest artifact references.
+    nix_domain_materializations_result: Option<DomainMaterializations>,
+    /// Unsupported backends seen by the resolver.
+    unsupported_domain_backends_result: Option<BackendReport>,
+    /// Results of checking domain references.
+    domain_references_result: Option<ReferenceReport>,
+    /// Deployment record the vault archives.
+    deployment: Option<DeploymentReport>,
+    /// Vault acknowledgement for the same deployment attempt.
+    deployment_archive: Option<DeploymentArchiveReceipt>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -270,49 +308,49 @@ pub(super) struct ApplyReport {
     vault: GuestName,
     /// Configured qrexec service name for the deployment archive operation.
     deployment_archive_service: String,
-    /// Artifact paths and embedded helper reports for diagnostics.
+    /// Typed helper results embedded in the apply receipt.
     #[serde(flatten)]
-    details: BTreeMap<String, ApplyEvidence>,
+    reports: ApplyReports,
+    /// Artifact paths exposed to diagnostic consumers.
+    #[serde(flatten)]
+    paths: BTreeMap<String, PathBuf>,
 }
 
 impl Apply {
     /// Publish the compatibility apply receipt with both paths and embedded observations.
     fn receipt(&self, status: CheckStatus, reason: &str) -> Result<ApplyReport> {
-        let mut details = BTreeMap::new();
-        for (key, file, _) in ARTIFACTS.iter().chain(LOGS) {
-            details.insert(*key, ApplyEvidence::Path(self.operation.file(file)));
-        }
-        for (key, file) in [
-            ("archive", "config-archive.json"),
-            ("setup", "setup-config.json"),
-            ("system_apply_result", "config-system-apply.json"),
-            (
-                "systemd_actions_result",
-                "config-system-systemd-actions.json",
-            ),
-            (
-                "nix_domain_builds_result",
+        let file = |name| self.operation.file(name);
+        let reports = ApplyReports {
+            archive: crate::state::read(&file("config-archive.json")).ok(),
+            setup: crate::state::read(&file("setup-config.json")).ok(),
+            system_apply_result: crate::state::read(&file("config-system-apply.json")).ok(),
+            systemd_actions_result: crate::state::read(&file("config-system-systemd-actions.json"))
+                .ok(),
+            nix_domain_builds_result: crate::state::read(&file(
                 "config-apply-nix-domain-builds.json",
-            ),
-            (
-                "nix_domain_materializations_result",
+            ))
+            .ok(),
+            nix_domain_materializations_result: crate::state::read(&file(
                 "config-apply-nix-domain-materializations.json",
-            ),
-            (
-                "unsupported_domain_backends_result",
+            ))
+            .ok(),
+            unsupported_domain_backends_result: crate::state::read(&file(
                 "config-apply-unsupported-domain-backends.json",
-            ),
-            (
-                "domain_references_result",
+            ))
+            .ok(),
+            domain_references_result: crate::state::read(&file(
                 "config-apply-domain-references.json",
-            ),
-            ("deployment", "config-deployment.json"),
-            ("deployment_archive", "config-vault-deployment-archive.json"),
-        ] {
-            details.insert(
-                key,
-                ApplyEvidence::Report(io::optional(&self.operation.file(file))),
-            );
+            ))
+            .ok(),
+            deployment: crate::state::read(&file("config-deployment.json")).ok(),
+            deployment_archive: crate::state::read(&file("config-vault-deployment-archive.json"))
+                .ok(),
+        };
+        let mut paths = BTreeMap::new();
+        for (key, name, _) in ARTIFACTS.iter().chain(LOGS) {
+            if !matches!(*key, "archive" | "setup") {
+                paths.insert((*key).to_owned(), file(name));
+            }
         }
         for (key, file) in [
             ("deployment_record", "config-deployment.json"),
@@ -327,7 +365,7 @@ impl Apply {
             ),
             ("validated_candidate_tar", "config-candidate-validated.tar"),
         ] {
-            details.insert(key, ApplyEvidence::Path(self.operation.file(file)));
+            paths.insert(key.to_owned(), self.operation.file(file));
         }
         let receipt = ApplyReport {
             attempt: ApplyAttempt {
@@ -345,10 +383,8 @@ impl Apply {
                 "AIRLOCK_CONFIG_DEPLOYMENT_ARCHIVE_SERVICE",
                 "airlock.Config.ArchiveDeployment",
             ),
-            details: details
-                .into_iter()
-                .map(|(key, value)| (key.to_owned(), value))
-                .collect(),
+            reports,
+            paths,
         };
         io::save(&self.operation.file("config-apply.json"), &receipt)?;
         Ok(receipt)
@@ -418,21 +454,13 @@ impl Apply {
             )?);
         }
         let worktree = candidate.worktree(&mut self.operation)?;
-        #[derive(Serialize)]
-        struct BackendReport {
-            /// Wire version of the unsupported backend inventory.
-            schema: &'static str,
-            /// Unsupported domains found after resolving the accepted configuration.
-            domains: [GuestName; 0],
-        }
-
         io::save(
             &self
                 .operation
                 .file("config-apply-unsupported-domain-backends.json"),
             &BackendReport {
-                schema: "airlock.unsupported-domain-backends.v1",
-                domains: [],
+                schema: "airlock.unsupported-domain-backends.v1".into(),
+                domains: Vec::new(),
             },
         )?;
         let (_directory, validated) = candidate.into_parts();

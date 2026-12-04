@@ -153,7 +153,7 @@ struct Resolver<'a> {
 }
 
 #[derive(Deserialize, Serialize)]
-struct BuildReport {
+pub(super) struct BuildReport {
     /// Schema corresponding to the template, Linux domain or host artifact report.
     schema: SourceBuildSchema,
     /// Completed and failed builds in the order the resolver attempted them.

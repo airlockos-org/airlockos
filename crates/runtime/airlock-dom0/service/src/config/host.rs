@@ -23,10 +23,10 @@ use std::{
 };
 
 /// Evidence from executing the declared service actions.
-#[derive(Serialize)]
-struct ServiceActions {
+#[derive(Deserialize, Serialize)]
+pub(super) struct ServiceActions {
     /// Existing service action report version.
-    schema: &'static str,
+    schema: String,
     /// Overall outcome of the executed prefix of the request.
     status: ApplyStatus,
     /// Explanation for the aggregate outcome.
@@ -39,7 +39,7 @@ impl ServiceActions {
     /// Initialize evidence before attempting any service operations.
     fn skipped(reason: &str) -> Self {
         Self {
-            schema: "airlock.systemd-actions.v1",
+            schema: "airlock.systemd-actions.v1".into(),
             status: ApplyStatus::Skipped,
             reason: reason.into(),
             actions: Vec::new(),
@@ -48,7 +48,7 @@ impl ServiceActions {
 }
 
 /// Result of invoking systemctl for one declared unit.
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct AttemptedService {
     /// Systemd unit supplied by the declaration.
     name: String,
