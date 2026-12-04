@@ -205,7 +205,7 @@ impl Action {
 }
 
 /// Untrusted decoded rule fields. Deserialization supplies data; only the verified decoder checks it.
-#[cfg_attr(all(feature = "wire", not(verus_keep_ghost)), derive(serde::Deserialize))]
+#[cfg_attr(all(feature = "wire", not(verus_keep_ghost)), derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize))]
 #[cfg_attr(all(feature = "wire", not(verus_keep_ghost)), serde(deny_unknown_fields))]
 pub struct Declaration {
     /// Literal service spelling before namespace and protected-service validation.

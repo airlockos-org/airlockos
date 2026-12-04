@@ -5,9 +5,9 @@ use super::{
     runtime::Session,
     wire::TopologyDomains,
 };
-use crate::model::{GuestPreferences, VmReference};
+use crate::model::{AttachMode, GuestPreferences, MatchRule, PciAssignment, VmReference};
 use airlock_deployment_core::devices::{Assignment, Definition, Matching, Mode, OptionValue};
-use airlock_nix_core::identity::{GuestName, VmName};
+use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -85,89 +85,6 @@ struct DeviceFeatures {
     automatic_pci: Option<String>,
 }
 
-/// Exact PCI declaration consumed by both manual and reviewed reconciliation.
-#[derive(Deserialize)]
-pub(crate) struct PciAssignment {
-    /// Qubes backend naming the PCI bus.
-    backend: VmName,
-    /// Qubes PCI port and optional device identity.
-    id: String,
-    /// Requested attachment policy.
-    mode: AttachMode,
-    /// Match rule for device and port identity.
-    #[serde(rename = "match")]
-    matching: MatchRule,
-    /// Upstream options, retaining their original JSON scalar or structured value.
-    options: Option<BTreeMap<String, Value>>,
-    /// Extensions retained so strict authorizations can distinguish an exact declaration.
-    #[serde(flatten)]
-    extensions: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum AttachMode {
-    /// Attach when the device is available.
-    AutoAttach,
-    /// Ask before attaching the device.
-    AskToAttach,
-    /// Require the device for startup.
-    Required,
-}
-
-impl AttachMode {
-    /// Upstream spelling used in the assignment protocol and observations.
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::AutoAttach => "auto-attach",
-            Self::AskToAttach => "ask-to-attach",
-            Self::Required => "required",
-        }
-    }
-}
-
-impl From<AttachMode> for Mode {
-    fn from(value: AttachMode) -> Self {
-        match value {
-            AttachMode::AutoAttach => Self::Auto,
-            AttachMode::AskToAttach => Self::Ask,
-            AttachMode::Required => Self::Required,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum MatchRule {
-    /// Match the declared port and identity.
-    PortAndDevice,
-    /// Match only the declared port.
-    Port,
-    /// Match the declared device independently of its port.
-    Device,
-}
-
-impl MatchRule {
-    /// Upstream spelling included in live-action diagnostics.
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::PortAndDevice => "port-and-device",
-            Self::Port => "port",
-            Self::Device => "device",
-        }
-    }
-}
-
-impl From<MatchRule> for Matching {
-    fn from(value: MatchRule) -> Self {
-        match value {
-            MatchRule::PortAndDevice => Self::Exact,
-            MatchRule::Port => Self::Port,
-            MatchRule::Device => Self::Device,
-        }
-    }
-}
-
 impl DeviceDomain {
     fn assignments(&self) -> &[PciAssignment] {
         self.devices
@@ -202,78 +119,64 @@ impl DeviceDomain {
     }
 }
 
-impl PciAssignment {
-    /// Require the exact explicit wildcard assignment accepted for the physical GUI GPU.
-    pub(crate) fn is_required_dom0_port(&self, port: &str) -> bool {
-        self.backend.as_str() == "dom0"
-            && self.id == port
-            && matches!(self.mode, AttachMode::Required)
-            && matches!(self.matching, MatchRule::Port)
-            && self.options.as_ref().is_some_and(BTreeMap::is_empty)
-            && self.extensions.is_empty()
-    }
-
-    fn options(&self) -> impl Iterator<Item = (&str, String)> {
-        self.options.iter().flatten().map(|(key, value)| {
-            let value = match value {
-                Value::String(value) => value.clone(),
-                other => other.to_string(),
-            };
-            (key.as_str(), value)
+/// Validate reviewed physical coordinates before they enter a privileged request.
+fn reviewed(assignment: &PciAssignment) -> Result<Assignment> {
+    ensure!(
+        assignment.backend.as_str() == "dom0",
+        "reviewed PCI assignments require the physical dom0 backend"
+    );
+    let (port, identity) = assignment
+        .id
+        .split_once(':')
+        .map_or((assignment.id.as_str(), None), |(port, identity)| {
+            (port, Some(identity))
+        });
+    crate::qubes::pci::validate_port(port)?;
+    let mut options = assignment
+        .options()
+        .map(|(key, value)| {
+            ensure!(
+                !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
+                "invalid PCI option key"
+            );
+            ensure!(
+                value.is_ascii() && !value.bytes().any(|b| b.is_ascii_control()),
+                "invalid PCI option value"
+            );
+            Ok((key.to_owned(), value))
         })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    // Qubes normalizes the older ro option into its current read-only property.
+    if let Some(ro) = options.remove("ro") {
+        let value = match ro.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => "yes",
+            "0" | "false" | "no" => "no",
+            _ => bail!("invalid read-only assignment option"),
+        };
+        options.insert("read-only".into(), value.into());
     }
-
-    /// Validate reviewed physical coordinates before they enter a privileged request.
-    fn reviewed(&self) -> Result<Assignment> {
-        ensure!(
-            self.backend.as_str() == "dom0",
-            "reviewed PCI assignments require the physical dom0 backend"
-        );
-        let (port, identity) = self
-            .id
-            .split_once(':')
-            .map_or((self.id.as_str(), None), |(port, identity)| {
-                (port, Some(identity))
-            });
-        crate::qubes::pci::validate_port(port)?;
-        let mut options = self
-            .options()
-            .map(|(key, value)| {
-                ensure!(
-                    !key.is_empty()
-                        && key
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
-                    "invalid PCI option key"
-                );
-                ensure!(
-                    value.is_ascii() && !value.bytes().any(|b| b.is_ascii_control()),
-                    "invalid PCI option value"
-                );
-                Ok((key.to_owned(), value))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        // Qubes normalizes the older ro option into its current read-only property.
-        if let Some(ro) = options.remove("ro") {
-            let value = match ro.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" => "yes",
-                "0" | "false" | "no" => "no",
-                _ => bail!("invalid read-only assignment option"),
-            };
-            options.insert("read-only".into(), value.into());
-        }
-        Ok(Assignment {
-            backend: self.backend.to_string(),
-            port: port.into(),
-            identity: identity.map(str::to_owned),
-            mode: self.mode.into(),
-            matching: self.matching.into(),
-            options: options
-                .into_iter()
-                .map(|(name, value)| OptionValue { name, value })
-                .collect(),
-        })
-    }
+    Ok(Assignment {
+        backend: assignment.backend.to_string(),
+        port: port.into(),
+        identity: identity.map(str::to_owned),
+        mode: match assignment.mode {
+            AttachMode::AutoAttach => Mode::Auto,
+            AttachMode::AskToAttach => Mode::Ask,
+            AttachMode::Required => Mode::Required,
+        },
+        matching: match assignment.matching {
+            MatchRule::PortAndDevice => Matching::Exact,
+            MatchRule::Port => Matching::Port,
+            MatchRule::Device => Matching::Device,
+        },
+        options: options
+            .into_iter()
+            .map(|(name, value)| OptionValue { name, value })
+            .collect(),
+    })
 }
 
 /// Issue one exact upstream assignment, retaining the original mode and match semantics.
@@ -398,7 +301,7 @@ pub(crate) fn definitions<'de>(
                 assignments: domain
                     .assignments()
                     .iter()
-                    .map(PciAssignment::reviewed)
+                    .map(reviewed)
                     .collect::<Result<_>>()?,
                 provides_network: domain.provides_network(),
                 auto_feature: domain.auto_feature().into(),

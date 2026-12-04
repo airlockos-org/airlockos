@@ -694,7 +694,7 @@ fn common_dependencies_cover_defaults_devices_and_resets() {
                 dispvm: ReferenceSetting::Named("disp-web".parse().unwrap()).into(),
                 ..GuestReferences::default()
             },
-            devices: json!({"usb": [{"backend": "sys-usb"}]}),
+            devices: serde_json::from_value(json!({"usb": [{"backend": "sys-usb"}]})).unwrap(),
             service_providers: Vec::new(),
         },
     );
@@ -756,7 +756,8 @@ fn common_ordering_rejects_display_cycles_and_bad_devices() {
             .contains("dependency cycle")
     );
     graph.domains.get_mut(&gui_name).unwrap().prefs.guivm = ReferenceSetting::Disabled.into();
-    graph.domains.get_mut(&gui_name).unwrap().devices = serde_json::json!({"usb": 4});
+    graph.domains.get_mut(&gui_name).unwrap().devices =
+        serde_json::from_value(serde_json::json!({"usb": 4})).unwrap();
     assert!(
         graph
             .dependencies(false)

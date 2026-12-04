@@ -2,7 +2,7 @@
 //! A successful check never attaches devices or overrides Xen's isolation decisions.
 
 use super::{Bdf, Phase, attribute, driver, hex, pci_root};
-use crate::setup_config::devices::PciAssignment;
+use crate::model::PciAssignment;
 pub(super) use airlock_machine_core::gpu::FirmwareVm as Vm;
 use airlock_machine_core::gpu::Inventory;
 use airlock_machine_core::model::{BootFlag, GuestPreferences};

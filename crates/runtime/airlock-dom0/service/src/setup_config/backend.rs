@@ -11,11 +11,11 @@ mod root;
 mod store;
 
 use super::runtime::{Session, path};
-use super::wire::{BackendMarker, BackendTag, TopologyDomains};
+use super::wire::{SetupBackend, TopologyDomains};
 use airlock_deployment_core::storage as verified;
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
-use configuration::{BackendDomain, NativeConfig, NativeDeclaration};
+use configuration::{BackendDomain, NativeConfig};
 use serde::Deserialize;
 
 use std::path::{Path, PathBuf};
@@ -90,18 +90,14 @@ fn reconcile_with(
         ensure!(selected.is_none(), "selected boot backend is missing");
         return Ok(());
     };
-    if !matches!(
-        BackendMarker::deserialize(&backend)?.kind,
-        Some(BackendTag::Nix)
-    ) {
+    let SetupBackend::Native(declared) = backend else {
         ensure!(selected.is_none(), "unsupported selected boot backend");
         return Ok(());
-    }
+    };
     ensure!(
         definition.class_name.as_deref().unwrap_or("StandaloneVM") == "StandaloneVM",
         "nix-closure backend requires StandaloneVM class for {domain}"
     );
-    let declared: NativeDeclaration = serde_json::from_value(backend)?;
     let default_kernel = format!("airlock-{domain}");
     let config = NativeConfig::decode(domain, &declared, &default_kernel)?;
     let checked = selected
@@ -214,14 +210,13 @@ pub(crate) fn definitions<'de>(
             let mut native = None;
             let mut executable = None;
             if let Some(backend) = definition.backend {
-                match BackendMarker::deserialize(&backend)?.kind {
-                    Some(BackendTag::Nix) => {
+                match backend {
+                    SetupBackend::Native(declaration) => {
                         ensure!(
                             definition.class_name.as_deref().unwrap_or("StandaloneVM")
                                 == "StandaloneVM",
                             "native backend requires StandaloneVM"
                         );
-                        let declaration: NativeDeclaration = serde_json::from_value(backend)?;
                         let default_kernel = format!("airlock-{name}");
                         let config = NativeConfig::decode(&domain, &declaration, &default_kernel)?;
                         native = Some(verified::Native {
@@ -239,16 +234,13 @@ pub(crate) fn definitions<'de>(
                             generation: generations.get(&name).map(|generation| generation.get()),
                         });
                     }
-                    Some(BackendTag::Hermit) => {
-                        let backend: crate::model::Backend = serde_json::from_value(backend)?;
+                    SetupBackend::Hermit(backend) => {
                         executable = Some(verified::Executable {
                             system: backend.system.source.to_string(),
-                            descriptor: serde_json::to_string(
-                                backend.hermit().context("missing Hermit descriptor")?,
-                            )?,
+                            descriptor: serde_json::to_string(&backend.guest.artifact)?,
                         });
                     }
-                    _ => (),
+                    SetupBackend::External { .. } => (),
                 }
             }
             Ok(verified::Definition {

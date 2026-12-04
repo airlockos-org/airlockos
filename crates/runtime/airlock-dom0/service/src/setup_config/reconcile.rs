@@ -4,11 +4,11 @@
 
 use super::{
     report::{Action, ActionKind, VmAction},
-    wire::{BackendMarker, BackendTag, QubesScalar, TopologyDomains},
+    wire::{QubesScalar, SetupBackend, TopologyDomains},
     *,
 };
 use crate::{
-    model::{Backend, Record, VmReference},
+    model::{Record, VmReference},
     process::Runner,
 };
 use airlock_deployment_core::configuration::{self, Definition, Helper, Kind, Setting};
@@ -21,7 +21,7 @@ use std::{collections::BTreeMap, ffi::OsString, path::Path, time::Duration};
 struct DeclaredDomain {
     /// Known backend, or an older non-native VM declaration.
     #[serde(default)]
-    backend: DeclaredBackend,
+    backend: Option<SetupBackend<serde::de::IgnoredAny>>,
     /// Qubes class override. Omission uses the setup default for the backend.
     #[serde(rename = "class")]
     class_name: Option<String>,
@@ -42,36 +42,6 @@ struct DeclaredDomain {
     /// Optional template supplied when creating the VM.
     #[serde(default)]
     template: VmReference,
-}
-
-/// Reuse the admitted Backend for Hermit. Legacy Qubes setup only needs a Nix role marker.
-#[derive(Default)]
-enum DeclaredBackend {
-    /// Older VM configurations can have an absent or non-native backend.
-    #[default]
-    Other,
-    /// NixOS store configuration is handled by the native backend adapter.
-    Nix,
-    /// Admitted native executable definition.
-    Hermit(Box<Backend>),
-}
-
-impl<'de> Deserialize<'de> for DeclaredBackend {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
-        let document = Option::<Value>::deserialize(decoder)?;
-        let Some(document) = document else {
-            return Ok(Self::Other);
-        };
-        let marker = BackendMarker::deserialize(&document).map_err(serde::de::Error::custom)?;
-        match marker.kind {
-            Some(BackendTag::Nix) => Ok(Self::Nix),
-            Some(BackendTag::Hermit) => serde_json::from_value(document)
-                .map(Box::new)
-                .map(Self::Hermit)
-                .map_err(serde::de::Error::custom),
-            _ => Ok(Self::Other),
-        }
-    }
 }
 
 /// Preserve the existing argument grammar for dynamic Qubes setting names.
@@ -108,7 +78,7 @@ pub(crate) fn definitions<'de>(
         .domains
         .into_iter()
         .map(|(name, domain)| {
-            let native = matches!(domain.backend, DeclaredBackend::Nix);
+            let native = matches!(domain.backend, Some(SetupBackend::Native(_)));
             let class = domain.class_name.as_deref().unwrap_or(if native {
                 "StandaloneVM"
             } else {
@@ -123,8 +93,8 @@ pub(crate) fn definitions<'de>(
                 "nix-closure requires StandaloneVM"
             );
             let mut features = settings(&domain.features, QubesScalar::render)?;
-            if let DeclaredBackend::Hermit(backend) = &domain.backend {
-                let artifact = backend.hermit().context("missing Hermit image")?;
+            if let Some(SetupBackend::Hermit(backend)) = &domain.backend {
+                let artifact = &backend.guest.artifact;
                 artifact.validate(false)?;
                 ensure!(
                     class == "HermitVM",
@@ -151,7 +121,9 @@ pub(crate) fn definitions<'de>(
                 features.push(Setting {
                     name: "airlock-hermit-scratch".into(),
                     value: backend
-                        .hermit_scratch()
+                        .guest
+                        .scratch
+                        .as_ref()
                         .map(serde_json::to_string)
                         .transpose()?
                         .unwrap_or_default(),

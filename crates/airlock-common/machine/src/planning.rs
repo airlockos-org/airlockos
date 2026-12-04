@@ -1,7 +1,7 @@
 //! Compare intended VM configurations and observed running state without activation.
 
 use crate::model::*;
-use crate::relationships::{Relationships, guests, has_pci_assignments, strings};
+use crate::relationships::{Relationships, guests, strings};
 use airlock_machine_planning::deployment::{Change, Configuration, SeedPlan};
 use airlock_nix_core::{
     identity::GuestName,
@@ -58,7 +58,10 @@ fn pci_owner(t: &Topology) -> Result<Option<GuestName>> {
                 && d.prefs.provides_network()
                 && d.netvm.as_deref().is_none_or(str::is_empty)
                 && (n.as_str() == "sys-net" || d.features.auto_network_pci())
-                && !has_pci_assignments(&d.devices)
+                && !d
+                    .devices
+                    .as_ref()
+                    .is_some_and(DeviceAssignments::has_pci_assignments)
         })
         .map(|(n, _)| n.clone())
         .collect();
@@ -108,7 +111,7 @@ pub fn plan(
         );
     }
 
-    for rule in qrexec_declarations(Some(&new.qrexec_policy))? {
+    for rule in new.qrexec_policy.iter().flat_map(|policy| &policy.rules) {
         ensure!(
             !removed
                 .iter()
@@ -276,7 +279,9 @@ pub fn references_domain(topology: &Topology, name: &GuestName) -> Result<bool> 
             .prefs
             .string_claims()
             .any(|reference| reference == name.as_str())
-        || qrexec_declarations(Some(&topology.qrexec_policy))?
+        || topology
+            .qrexec_policy
             .iter()
+            .flat_map(|policy| &policy.rules)
             .any(|rule| name.as_str() == rule.source || name.as_str() == rule.target))
 }

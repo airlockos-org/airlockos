@@ -95,3 +95,70 @@ pub(crate) enum BackendTag {
     #[serde(other)]
     Other,
 }
+
+/// Decode the ABI while reading the setup declaration, including legacy external VMs.
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+pub(super) enum SetupBackend<Linux> {
+    /// Linux system with a native closure-store backend.
+    #[serde(rename = "nix-closure")]
+    Native(Box<Linux>),
+    /// Hermit executable with no Linux storage requirements.
+    #[serde(rename = "hermit")]
+    Hermit(Box<HermitDeclaration>),
+    /// A declaration with no native backend, including an omitted discriminator.
+    #[serde(untagged)]
+    External {
+        /// Accept absence, null or an unrecognized tag, but never an invalid known backend.
+        #[serde(rename = "type", default, deserialize_with = "external_backend")]
+        _marker: (),
+    },
+}
+
+/// Preserve externally managed VMs without allowing an invalid native declaration to fall back.
+fn external_backend<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<(), D::Error> {
+    match Option::<String>::deserialize(decoder)?.as_deref() {
+        Some("nix-closure" | "hermit") => Err(serde::de::Error::custom("invalid native backend")),
+        _ => Ok(()),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct HermitDeclaration {
+    /// Installed system identity associated with this executable.
+    pub(super) system: crate::model::Source<crate::model::StorePath>,
+    /// Shared Hermit launch and scratch disk fields.
+    #[serde(flatten)]
+    pub(super) guest: crate::model::HermitBackend,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Deserialize)]
+    struct Linux {
+        /// Required declaration used to distinguish incomplete native input.
+        system: String,
+    }
+
+    /// Accept external VMs without treating a malformed native declaration as external.
+    #[test]
+    fn setup_backend_preserves_external_and_native_boundaries() -> serde_json::Result<()> {
+        for input in ["{}", r#"{"type":null}"#, r#"{"type":"external"}"#] {
+            assert!(matches!(
+                serde_json::from_str::<SetupBackend<Linux>>(input)?,
+                SetupBackend::External { .. }
+            ));
+        }
+        for input in [r#"{"type":"hermit"}"#, r#"{"type":"nix-closure"}"#] {
+            assert!(serde_json::from_str::<SetupBackend<Linux>>(input).is_err());
+        }
+        let input = r#"{"type":"nix-closure","system":"example"}"#;
+        assert!(matches!(
+            serde_json::from_str::<SetupBackend<Linux>>(input)?,
+            SetupBackend::Native(linux) if linux.system == "example"
+        ));
+        Ok(())
+    }
+}

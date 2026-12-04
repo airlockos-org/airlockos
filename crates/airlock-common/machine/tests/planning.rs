@@ -1,7 +1,7 @@
 //! Check Qubes reference projection and deployment effects through the production planner.
 
 use airlock_machine_core::{
-    model::{BootFlag, GenerationInfo, Topology, VmReference},
+    model::{BootFlag, GenerationInfo, QrexecPolicy, Topology, VmReference},
     planning,
     relationships::{Relationships, VmRelationships},
 };
@@ -99,7 +99,9 @@ fn inherited_disabled_external_and_gui_relationships_keep_their_meaning() {
     }
     let home = graph.domains.get_mut(&"usr-home".parse().unwrap()).unwrap();
     home.prefs.audiovm = VmReference::Named("sys-audio".parse().unwrap()).into();
-    home.devices = json!({"block": [{"backend": "sys-usb"}, {"backend": "dom0"}]});
+    home.devices =
+        serde_json::from_value(json!({"block": [{"backend": "sys-usb"}, {"backend": "dom0"}]}))
+            .unwrap();
     let home = "usr-home".parse().unwrap();
     assert_eq!(
         graph.dependencies(false).unwrap()[&home],
@@ -167,7 +169,7 @@ fn cycles_and_invalid_references_fail_but_self_and_dom0_references_are_ignored()
         .domains
         .get_mut(&"usr-home".parse().unwrap())
         .unwrap()
-        .devices = json!({"block": {"backend": "sys-net"}});
+        .devices = serde_json::from_value(json!({"block": {"backend": "sys-net"}})).unwrap();
     assert!(graph.dependencies(false).is_err());
 }
 
@@ -347,16 +349,17 @@ fn wire_shapes_retain_optional_reset_and_invalid_reference_semantics() {
     assert!(graph.dependencies(false).is_err());
     assert!(graph.dependencies(true).is_ok());
     graph.domains.get_mut(&home).unwrap().prefs.guivm = VmReference::Disabled.into();
-    graph.domains.get_mut(&home).unwrap().devices = json!({"block": {"backend": "sys-net"}});
+    graph.domains.get_mut(&home).unwrap().devices =
+        serde_json::from_value(json!({"block": {"backend": "sys-net"}})).unwrap();
     assert!(graph.dependencies(false).is_err());
     // Non-object device containers and assignment rows without a backend remain optional.
-    graph.domains.get_mut(&home).unwrap().devices = json!([42]);
+    graph.domains.get_mut(&home).unwrap().devices = serde_json::from_value(json!([42])).unwrap();
     assert!(graph.dependencies(false).is_ok());
     graph.domains.get_mut(&home).unwrap().devices =
-        json!({"block": [42, {}, {"backend": "bad/name"}]});
+        serde_json::from_value(json!({"block": [42, {}, {"backend": "bad/name"}]})).unwrap();
     assert!(graph.dependencies(false).is_err());
     graph.domains.get_mut(&home).unwrap().devices =
-        json!({"block": [42, {}, {"backend": "sys-net"}]});
+        serde_json::from_value(json!({"block": [42, {}, {"backend": "sys-net"}]})).unwrap();
     assert_eq!(
         graph.dependencies(false).unwrap()[&home],
         names(&["sys-net", "disp-external"])
@@ -421,7 +424,7 @@ fn changed_added_removed_and_autostart_roots_preserve_distinct_semantics() {
 fn only_kernel_and_host_preference_changes_seed_all_candidate_vms() {
     let old = topology(&["first", "second"]);
     let mut new = old.clone();
-    new.qrexec_policy = json!({"rules": []});
+    new.qrexec_policy = Some(QrexecPolicy { rules: Vec::new() });
     new.templates.insert("external".into(), json!({}));
     let plan = planning::plan(&old, &new, &names(&[]), &[], false).unwrap();
     assert!(plan.changed.is_empty());

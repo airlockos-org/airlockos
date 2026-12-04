@@ -2,6 +2,7 @@
 
 use super::{Session, boot};
 use crate::model::{GenerationId, PrivateState, Source, StoreMode};
+use crate::setup_config::wire::SetupBackend;
 use airlock_deployment_core::storage as verified;
 use airlock_nix_core::{
     identity::GuestName,
@@ -9,14 +10,13 @@ use airlock_nix_core::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Backend-relevant topology fields used by both explicit setup and the reviewed planner.
 #[derive(Deserialize)]
 pub(super) struct BackendDomain {
-    /// Backend document decoded after choosing its ABI.
-    pub(super) backend: Option<Value>,
+    /// Native or externally managed backend chosen by the topology.
+    pub(super) backend: Option<SetupBackend<NativeDeclaration>>,
     /// Existing Qubes class, or the default for a native backend.
     #[serde(rename = "class")]
     pub(super) class_name: Option<String>,

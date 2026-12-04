@@ -13,6 +13,8 @@ use std::{
     path::{Component, Path},
 };
 
+mod devices;
+
 mod features;
 
 mod identity;
@@ -27,6 +29,7 @@ mod storage;
 
 mod volume;
 
+pub use devices::*;
 pub use features::*;
 pub use identity::*;
 pub use journal::*;
@@ -329,7 +332,7 @@ pub struct Domain {
     pub features: GuestFeatures,
     /// Qubes service enablement settings for the guest.
     #[serde(default)]
-    pub services: BTreeMap<String, Value>,
+    pub services: BTreeMap<String, bool>,
     /// Network-provider reference; absence inherits while explicit null disables it.
     #[serde(default, skip_serializing_if = "VmReference::is_inherited")]
     pub netvm: VmReference,
@@ -341,7 +344,7 @@ pub struct Domain {
     pub class_name: String,
     /// Device assignments included when comparing guest configuration.
     #[serde(default)]
-    pub devices: Value,
+    pub devices: Option<DeviceAssignments>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -350,15 +353,7 @@ pub struct Domain {
 impl Domain {
     /// Observe the declared Qubes GUI service boolean.
     fn provides_gui_service(&self) -> bool {
-        #[derive(Deserialize)]
-        struct GuiService {
-            // Boolean enablement of the Linux GUI provider service.
-            guivm: Option<bool>,
-        }
-
-        let decoded =
-            serde_json::to_value(&self.services).and_then(serde_json::from_value::<GuiService>);
-        decoded.is_ok_and(|services| services.guivm == Some(true))
+        self.services.get("guivm") == Some(&true)
     }
 }
 
@@ -372,51 +367,12 @@ pub fn kernel_bundle_source(declaration: &Value) -> anyhow::Result<String> {
         .context("declared kernel requires a source")
 }
 
-/// Decode the ordered Qubes RPC rules. An omitted or null policy has no rules.
-pub fn qrexec_declarations(
-    policy: Option<&Value>,
-) -> Result<Vec<airlock_machine_planning::ipc_policy::Declaration>> {
-    use airlock_machine_planning::ipc_policy::Declaration;
-
-    // Keep the verified declaration independent of the optional wire feature.
-    #[derive(Deserialize)]
-    #[serde(remote = "Declaration", deny_unknown_fields)]
-    struct Rule {
-        // Qrexec service being authorized or denied.
-        service: String,
-        // Exact argument or wildcard.
-        argument: String,
-        // Request origin before endpoint validation.
-        source: String,
-        // Requested destination before endpoint validation.
-        target: String,
-        // Action checked by the verified policy compiler.
-        action: String,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(transparent)]
-    struct PolicyRule(
-        // Verified declaration populated by Serde without a second conversion.
-        #[serde(with = "Rule")] Declaration,
-    );
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Policy {
-        // Complete ordered rule list, including unconditional denials if declared.
-        rules: Vec<PolicyRule>,
-    }
-
-    match policy {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(value) => Ok(Policy::deserialize(value)
-            .context("invalid topology qrexec policy")?
-            .rules
-            .into_iter()
-            .map(|rule| rule.0)
-            .collect()),
-    }
+/// Ordered rule declarations. Authorization still requires the verified policy decoder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QrexecPolicy {
+    /// Rules in their declared order, including explicit denials.
+    pub rules: Vec<airlock_machine_planning::ipc_policy::Declaration>,
 }
 
 /// Intended machine-wide Qubes configuration, including guests and RPC policy.
@@ -437,7 +393,7 @@ pub struct Topology {
     pub templates: BTreeMap<String, Value>,
     /// Inter-VM RPC policy declared by this topology.
     #[serde(default)]
-    pub qrexec_policy: Value,
+    pub qrexec_policy: Option<QrexecPolicy>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -586,10 +542,7 @@ impl Topology {
                     "{name}: Hermit has no Linux guest services"
                 );
                 ensure!(
-                    d.devices.is_null()
-                        || d.devices.as_object().is_some_and(|devices| devices
-                            .values()
-                            .all(|value| value.as_array().is_some_and(Vec::is_empty))),
+                    d.devices.as_ref().is_none_or(DeviceAssignments::is_empty),
                     "{name}: Hermit has no device assignments"
                 );
             } else {

@@ -22,7 +22,7 @@
 //! The bootstrap placeholder uses the same verified empty header, without claiming a live refresh.
 
 use crate::process::Runner;
-use airlock_machine_core::model::qrexec_declarations;
+use airlock_machine_core::model::QrexecPolicy;
 use airlock_machine_planning::ipc_policy::{
     CheckedPolicy, Installation, PolicyPaths, PublishedPolicy, RefreshKind, RefreshOutcome,
     RefreshRequest,
@@ -43,8 +43,20 @@ const LIMIT: u64 = 4 * 1024 * 1024;
 
 /// Decode and validate the same rule declarations used by the planner.
 fn checked(topology: &Value) -> Result<CheckedPolicy> {
-    CheckedPolicy::decode(qrexec_declarations(topology.get("qrexec_policy"))?)
-        .context("unsupported or unsafe topology qrexec policy rule")
+    #[derive(serde::Deserialize)]
+    struct PolicyInput {
+        /// Optional ordered rules from the setup topology.
+        qrexec_policy: Option<QrexecPolicy>,
+    }
+
+    use serde::Deserialize;
+    let input = PolicyInput::deserialize(topology)?;
+    CheckedPolicy::decode(
+        input
+            .qrexec_policy
+            .map_or_else(Vec::new, |policy| policy.rules),
+    )
+    .context("unsupported or unsafe topology qrexec policy rule")
 }
 
 /// Resolve parent aliases without following the final file, including missing descendant directories.
