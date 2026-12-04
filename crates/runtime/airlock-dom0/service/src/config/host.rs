@@ -8,13 +8,13 @@ use super::{
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::system::{
-        ActivationAction, ActivationEvidence, ApplyReceipt, ApplySchema, ApplyStatus, Dom0,
-        ServiceAction, SystemConfiguration, SystemPlan, activation_path,
+        ActivationAction, ActivationEvidence, ApplyPaths, ApplyReceipt, ApplySchema, ApplyStatus,
+        Dom0, ServiceAction, SystemConfiguration, SystemPlan, activation_path,
     },
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
@@ -194,6 +194,7 @@ fn publish_pending(operation: &Operation, plan: &SystemPlan, started: bool) -> R
             reason: Some(reason.into()),
             activation: Default::default(),
             reboot: Default::default(),
+            paths: ApplyPaths::default(),
             details: BTreeMap::new(),
         },
     )?;
@@ -264,42 +265,28 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
             host_system_switch_action: Some(switch_action),
         },
         reboot: plan.into(),
-        details: BTreeMap::from([
-            ("profile_source".into(), json!(source)),
-            (
-                "profile_source_physical".into(),
-                json!(if source.is_empty() {
-                    PathBuf::new()
-                } else {
-                    physical(Path::new(source))
-                }),
-            ),
-            ("profile".into(), json!(profile_path)),
-            ("host_system_profile".into(), json!(host_profile)),
-            ("host_current_system_link".into(), json!(current_link)),
-            ("host_current_system".into(), json!("")),
-            ("state_dir".into(), json!(state)),
-            ("etc_dir".into(), json!(etc)),
-            ("system".into(), json!(system_path)),
-            (
-                "plan".into(),
-                json!(operation.file("config-apply-system-plan.json")),
-            ),
-            (
-                "build_log".into(),
-                json!(operation.file("config-apply-system-builds.log")),
-            ),
-            ("activation_log".into(), json!(activation_log)),
-            ("host_system_activation_log".into(), json!(host_log)),
-            (
-                "systemd_actions".into(),
-                json!(operation.file("config-system-systemd-actions.json")),
-            ),
-            (
-                "systemd_actions_log".into(),
-                json!(operation.file("config-system-systemd-actions.log")),
-            ),
-        ]),
+        paths: ApplyPaths {
+            profile_source: Some(Some(source.to_owned())),
+            profile_source_physical: Some(Some(if source.is_empty() {
+                PathBuf::new()
+            } else {
+                physical(Path::new(source))
+            })),
+            profile: Some(Some(profile_path.clone())),
+            host_system_profile: Some(Some(host_profile.clone())),
+            host_current_system_link: Some(Some(current_link.clone())),
+            host_current_system: Some(Some(PathBuf::new())),
+            state_dir: Some(Some(state.clone())),
+            etc_dir: Some(Some(etc.clone())),
+            system: Some(Some(system_path.to_owned())),
+            plan: Some(Some(operation.file("config-apply-system-plan.json"))),
+            build_log: Some(Some(operation.file("config-apply-system-builds.log"))),
+            activation_log: Some(Some(activation_log.clone())),
+            host_system_activation_log: Some(Some(host_log.clone())),
+            systemd_actions: Some(Some(operation.file("config-system-systemd-actions.json"))),
+            systemd_actions_log: Some(Some(operation.file("config-system-systemd-actions.log"))),
+        },
+        details: BTreeMap::new(),
     };
     // Both skipped and failed activations retain an initialized service-action receipt.
     io::save(
@@ -383,10 +370,8 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
                     &[],
                 )
                 .with_context(|| format!("dom0 NixOS switch-to-configuration {action} failed"))?;
-            receipt.details.insert(
-                "host_current_system".into(),
-                json!(fs::read_link(&current_link).unwrap_or_default()),
-            );
+            receipt.paths.host_current_system =
+                Some(Some(fs::read_link(&current_link).unwrap_or_default()));
             for (name, value) in [
                 ("current-host-system", host_source.to_owned()),
                 (

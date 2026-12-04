@@ -215,9 +215,122 @@ pub struct ApplyReceipt {
     /// Reboot information copied from the plan on activation.
     #[serde(flatten)]
     pub reboot: RebootEvidence,
-    /// Artifact paths, nested diagnostics and compatibility fields.
+    /// Paths and source observations recorded by the host activation adapter.
+    #[serde(flatten)]
+    pub paths: ApplyPaths,
+    /// Additional diagnostics associated with the attempt.
     #[serde(flatten)]
     pub details: BTreeMap<String, Value>,
+}
+
+/// Source and evidence locations written by host activation.
+#[derive(Default, Deserialize, Serialize)]
+pub struct ApplyPaths {
+    /// Declared source of the Airlock management profile.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub profile_source: Option<Option<String>>,
+    /// Physical path used to inspect or install that profile.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub profile_source_physical: Option<Option<PathBuf>>,
+    /// Destination profile managed by Airlock.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub profile: Option<Option<PathBuf>>,
+    /// NixOS system profile selected by activation.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub host_system_profile: Option<Option<PathBuf>>,
+    /// Path inspected to identify the system running after activation.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub host_current_system_link: Option<Option<PathBuf>>,
+    /// Observed link target after activation, empty before it runs.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub host_current_system: Option<Option<PathBuf>>,
+    /// Directory retaining host activation receipts.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub state_dir: Option<Option<PathBuf>>,
+    /// Directory receiving the selected system declarations.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub etc_dir: Option<Option<PathBuf>>,
+    /// Original system declaration supplied to the activation command.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub system: Option<Option<PathBuf>>,
+    /// Saved plan used to report pending reboot work.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub plan: Option<Option<PathBuf>>,
+    /// Log from materializing system inputs.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub build_log: Option<Option<PathBuf>>,
+    /// Log from the Airlock management profile activation.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub activation_log: Option<Option<PathBuf>>,
+    /// Log from the host NixOS activation command.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub host_system_activation_log: Option<Option<PathBuf>>,
+    /// Location of the systemd action receipt.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub systemd_actions: Option<Option<PathBuf>>,
+    /// Log produced by live systemd actions.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub systemd_actions_log: Option<Option<PathBuf>>,
 }
 
 /// Optional step status and exact host generation coordinates recorded during activation.
