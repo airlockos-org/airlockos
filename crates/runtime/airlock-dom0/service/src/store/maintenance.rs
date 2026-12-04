@@ -24,7 +24,7 @@ use airlock_nix_core::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -226,18 +226,16 @@ fn liveness(root: &Path, keep: usize) -> Result<(Liveness, ProtectionInventory)>
     struct FragmentTransaction {
         // Admission transaction claiming this fragment. Only a pending one adds a pin.
         transaction: String,
-        // Decode the owner only for fragments belonging to a pending admission.
-        #[serde(flatten)]
-        owner: serde_json::Map<String, Value>,
     }
 
     for path in children(&root.join("objects/blob-metadata"))? {
         if path.extension().is_none_or(|s| s != "json") {
             continue;
         }
-        let fragment: FragmentTransaction = read(&path)?;
+        let document: Box<RawValue> = read(&path)?;
+        let fragment: FragmentTransaction = serde_json::from_str(document.get())?;
         if live.transactions.contains(&fragment.transaction) {
-            let owner = segments::FragmentOwner::deserialize(Value::Object(fragment.owner))?;
+            let owner = serde_json::from_str::<segments::FragmentOwner>(document.get())?;
             let name = owner.name()?;
             ensure!(
                 path.file_stem().and_then(|s| s.to_str()) == Some(name),
@@ -462,9 +460,6 @@ pub(crate) struct CollectionReport {
     /// Physical retirement observations and reclaimed bytes.
     #[serde(flatten)]
     retirement: Retirement,
-    /// Additional measurements added by the storage command wrapper.
-    #[serde(flatten)]
-    diagnostics: serde_json::Map<String, Value>,
 }
 
 pub(super) fn gc(
@@ -608,7 +603,6 @@ pub(super) fn gc(
         segment_store_append_only: true,
         segment_compaction: "available".into(),
         retirement,
-        diagnostics: Default::default(),
     })
 }
 

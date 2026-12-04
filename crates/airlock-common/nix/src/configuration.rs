@@ -1165,7 +1165,7 @@ fn resolution_shape(original: &Documents, resolved: Documents) -> Result<()> {
     /// Restore only materialized source coordinates, retaining all other descriptor fields for comparison.
     fn descriptor(
         source: &system::SourceDescriptor,
-        original: &Value,
+        original: Option<&Value>,
         resolved: Option<&mut Value>,
     ) -> Result<()> {
         if source.source.is_none() && source.source_ref.is_none() {
@@ -1189,7 +1189,7 @@ fn resolution_shape(original: &Documents, resolved: Documents) -> Result<()> {
             .as_object_mut()
             .ok_or_else(|| invalid("resolved declared source descriptor"))?;
         for key in ["source", "source_ref"] {
-            if let Some(value) = original.get(key) {
+            if let Some(value) = original.and_then(|document| document.get(key)) {
                 resolved.insert(key.into(), value.clone());
             } else {
                 resolved.remove(key);
@@ -1210,9 +1210,7 @@ fn resolution_shape(original: &Documents, resolved: Documents) -> Result<()> {
         }
         descriptor(
             source,
-            location
-                .descriptor(&original.topology)
-                .unwrap_or(&Value::Null),
+            location.descriptor(&original.topology),
             location.descriptor_mut(&mut normalized_topology),
         )?;
     }
@@ -1220,9 +1218,7 @@ fn resolution_shape(original: &Documents, resolved: Documents) -> Result<()> {
         let location = SourceLocation::Host(component);
         descriptor(
             source,
-            location
-                .descriptor(&original.system)
-                .unwrap_or(&Value::Null),
+            location.descriptor(&original.system),
             location.descriptor_mut(&mut normalized_system),
         )?;
     }

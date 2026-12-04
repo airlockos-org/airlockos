@@ -141,12 +141,16 @@ pub(super) fn normalize(
     mut config: serde_json::Map<String, Value>,
     has_source: bool,
 ) -> Result<NormalizedVolume> {
-    let options = QubesVolumeOptions::deserialize(&Value::Object(config.clone()))
-        .context("invalid immutable volume flags or name")?;
+    let options = QubesVolumeOptions::deserialize(serde::de::value::MapDeserializer::new(
+        config.iter().map(|(key, value)| (key.as_str(), value)),
+    ))
+    .context("invalid immutable volume flags or name")?;
     config
         .entry("view_kind")
         .or_insert(Value::from("metadata-image"));
-    let metadata: Metadata = serde_json::from_value(Value::Object(config.clone()))?;
+    let metadata = Metadata::deserialize(serde::de::value::MapDeserializer::new(
+        config.iter().map(|(key, value)| (key.as_str(), value)),
+    ))?;
     let result = normalize_typed(NormalizationInput {
         domain: domain.cloned(),
         name: match options.name {
