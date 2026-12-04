@@ -1,7 +1,12 @@
 //! EROFS indexes describe a logical tar stream backed by immutable pool extents.
 //! Device-mapper exposes that stream without copying package bytes into each VM.
 
-use super::{fs::*, records, records::manifest::StoreView, runtime, segments};
+use super::{
+    fs::*,
+    records,
+    records::manifest::{StoreView, ViewObservations},
+    runtime, segments,
+};
 use airlock_deployment_core::retention::runtime::{Context as ReleaseContext, Phase, Presence};
 use airlock_machine_core::model::StoreMode;
 use airlock_nix_core::{
@@ -10,7 +15,9 @@ use airlock_nix_core::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
@@ -18,6 +25,26 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
+
+#[derive(Serialize)]
+struct MappingProgress {
+    /// Object ranges mapped including the tar trailer.
+    objects_completed: usize,
+    /// Total number of ranges to map.
+    objects_total: usize,
+    /// Number of physical segments referenced so far.
+    segments_read: usize,
+}
+
+#[derive(Serialize)]
+struct IndexProgress {
+    /// Number of logical objects visited while assembling the index.
+    objects_completed: usize,
+    /// Number of objects in the closure.
+    objects_total: usize,
+    /// Count of reused object indexes.
+    indexes_reused: usize,
+}
 
 /// One contiguous part of the logical tar stream, bound to admitted object bytes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1144,10 +1171,11 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
             logical = logical
                 .checked_add(extent.size)
                 .context("logical size overflow")?;
-            mapping.update(
-                json!({"objects_completed":items.len(),"objects_total":order.len()+1,
-                "segments_read":segments.len()}),
-            );
+            mapping.update(serde_json::to_value(MappingProgress {
+                objects_completed: items.len(),
+                objects_total: order.len() + 1,
+                segments_read: segments.len(),
+            })?);
         }
 
         mapping.complete();
@@ -1197,7 +1225,11 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                 let mut indexing =
                     airlock_nix_core::runtime::progress::Span::start("assembling_file_index");
                 for (completed, item) in placements.extents.iter().enumerate() {
-                    indexing.update(json!({"objects_completed":completed,"objects_total":order.len(),"indexes_reused":reused}));
+                    indexing.update(serde_json::to_value(IndexProgress {
+                        objects_completed: completed,
+                        objects_total: order.len(),
+                        indexes_reused: reused,
+                    })?);
                     if item.object == ".tar-eof" {
                         continue;
                     }
@@ -1212,7 +1244,11 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                     )?;
                 }
                 archive.into_inner()?.flush()?;
-                indexing.update(json!({"objects_completed":order.len(),"objects_total":order.len(),"indexes_reused":reused}));
+                indexing.update(serde_json::to_value(IndexProgress {
+                    objects_completed: order.len(),
+                    objects_total: order.len(),
+                    indexes_reused: reused,
+                })?);
                 indexing.complete();
             }
             command(
@@ -1416,30 +1452,21 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
     }
     sync_dir(generation_dir)?;
     let image = generation_dir.join("store.erofs");
-    let properties = [
-        ("filesystem".into(), json!(view.filesystem)),
-        ("view_dir".into(), json!(directory)),
-        (
-            "object_refs".into(),
-            json!(generation_dir.join("object-refs")),
-        ),
-        (
-            "object_data_bytes".into(),
-            json!(measurements.object_data_bytes),
-        ),
-        ("object_extent_count".into(), json!(extent_count)),
-        ("segment_count".into(), json!(measurements.segment_count)),
-        ("segments".into(), measurements.segments),
-        (
-            "image_contains_materialized_store_copy".into(),
-            json!(view.image_contains_materialized_store_copy),
-        ),
-        ("index_depth".into(), json!(view.index_depth)),
-        ("read_only".into(), json!(view.read_only)),
-        ("segment_target_bytes".into(), json!(target)),
-    ]
-    .into_iter()
-    .collect();
+    let observations = ViewObservations {
+        filesystem: Some(Some(view.filesystem)),
+        view_dir: Some(Some(directory)),
+        object_refs: Some(Some(generation_dir.join("object-refs"))),
+        object_data_bytes: Some(measurements.object_data_bytes),
+        object_extent_count: Some(Some(extent_count)),
+        segment_count: Some(measurements.segment_count),
+        segments: Some(measurements.segments),
+        image_contains_materialized_store_copy: Some(Some(
+            view.image_contains_materialized_store_copy,
+        )),
+        index_depth: Some(Some(view.index_depth)),
+        read_only: Some(Some(view.read_only)),
+        segment_target_bytes: Some(Some(target)),
+    };
 
     Ok(MaterializedView {
         store: StoreView {
@@ -1470,7 +1497,8 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
             blob_logical_size: Some(measurements.logical_size),
             blob_volume: Some("store-data".into()),
             object_count: Some(u64::try_from(view.object_count)?),
-            properties,
+            observations,
+            properties: Default::default(),
         },
         created,
         preparation,

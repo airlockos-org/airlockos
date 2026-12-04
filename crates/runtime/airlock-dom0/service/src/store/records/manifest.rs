@@ -122,9 +122,94 @@ pub(in crate::store) struct StoreView {
     /// Number of objects in the selected view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::store) object_count: Option<u64>,
+    /// Measurements and file coordinates published with the view.
+    #[serde(flatten)]
+    pub(in crate::store) observations: ViewObservations,
     /// Remaining view properties interpreted by the Qubes and image adapters.
     #[serde(flatten)]
     pub(in crate::store) properties: Map<String, Value>,
+}
+
+/// Measurements and diagnostic coordinates supplied by the store view publisher.
+#[derive(Deserialize, Serialize)]
+pub(in crate::store) struct ViewObservations {
+    /// Filesystem read by the guest kernel.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::store) filesystem: Option<Option<String>>,
+    /// Directory containing the canonical view files.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::store) view_dir: Option<Option<PathBuf>>,
+    /// Generation-local list of retained objects.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::store) object_refs: Option<Option<PathBuf>>,
+    /// Installed bytes of package data excluding the tar trailer.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::store) object_data_bytes: Option<Option<u64>>,
+    /// Number of checked logical extents.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::store) object_extent_count: Option<Option<usize>>,
+    /// Number of backing segments reported by the map.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::store) segment_count: Option<Option<usize>>,
+    /// Whether the metadata image embeds all package data.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::store) image_contains_materialized_store_copy: Option<Option<bool>>,
+    /// Predecessor index depth needed to reconstruct the view.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::store) index_depth: Option<Option<u64>>,
+    /// Whether the published view is immutable.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::store) read_only: Option<Option<bool>>,
+    /// Requested segment size target used for this admission.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::store) segment_target_bytes: Option<Option<u64>>,
+    /// Segment descriptors preserved from the address map, including layout-specific extensions.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::store) segments: Option<Value>,
 }
 
 /// Immutable root source and the corresponding sparse artifact.

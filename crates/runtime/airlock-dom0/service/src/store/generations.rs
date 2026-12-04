@@ -514,6 +514,9 @@ fn storage_diagnostics(view: &StoreView) -> Result<serde_json::Map<String, Value
         /// Number of objects in the view when recorded.
         #[serde(skip_serializing_if = "Option::is_none")]
         object_count: Option<u64>,
+        /// Measurements published by the canonical view adapter.
+        #[serde(flatten)]
+        observations: &'a super::records::manifest::ViewObservations,
     }
     let mut diagnostics = diagnostic_fields(&ViewDiagnostics {
         binding: &view.binding,
@@ -521,6 +524,7 @@ fn storage_diagnostics(view: &StoreView) -> Result<serde_json::Map<String, Value
         canonical_image: view.canonical_image.as_deref(),
         canonical_object_refs: view.canonical_object_refs.as_deref(),
         object_count: view.object_count,
+        observations: &view.observations,
     })?;
     diagnostics.extend(view.properties.clone());
     for key in [
