@@ -684,7 +684,7 @@ pub(crate) enum BootReply {
     /// Boot attempt updated by the request.
     Recorded {
         /// Identifier of the updated boot attempt.
-        boot_id: AttemptId,
+        boot_id: String,
         /// Confirmation that the requested event was persisted.
         status: &'static str,
     },
@@ -755,7 +755,7 @@ pub(crate) fn execute(request: Request, coordinator: &Coordinator) -> Result<Boo
     }
 
     Ok(BootReply::Recorded {
-        boot_id: s.id,
+        boot_id: s.id.into(),
         status: "recorded",
     })
 }
