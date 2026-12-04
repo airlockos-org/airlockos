@@ -354,6 +354,7 @@ dependencies = [
  "airlock-qubes-network",
  "anyhow",
  "pyo3",
+ "serde",
  "serde_json",
  "tempfile",
 ]

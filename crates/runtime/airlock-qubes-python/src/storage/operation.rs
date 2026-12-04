@@ -1,10 +1,12 @@
 //! Await owned storage work without occupying Qubes' asyncio thread.
 //! A per-object completion future survives cancellation and retains Python updates until the worker settles.
 
+use airlock_nix_core::admission::CheckStatus;
 use pyo3::{
     exceptions::{PyAttributeError, PyRuntimeError, PyStopIteration, PyTypeError},
     prelude::*,
 };
+use serde::Serialize;
 use std::{mem, path::PathBuf, time::Instant};
 
 #[cfg(test)]
@@ -68,13 +70,37 @@ impl Worker {
             .detach(work.run)
             .map_err(|error| detail(format!("{error:#}")));
 
-        let record = serde_json::json!({
-            "event":"airlock.storage-operation", "operation":detail(work.label),
-            "queue_ms":queue_ms, "elapsed_ms":started.elapsed().as_millis(),
-            "status":if result.is_ok() { "passed" } else { "failed" },
-            "error":result.as_ref().err(),
-        });
-        eprintln!("{record}");
+        #[derive(Serialize)]
+        struct OperationEvent<'a> {
+            /// Trace event identifier shared by storage workers.
+            event: &'static str,
+            /// Operation label with controls removed and length bounded.
+            operation: String,
+            /// Milliseconds spent in the executor queue.
+            queue_ms: u128,
+            /// Milliseconds spent running the storage operation.
+            elapsed_ms: u128,
+            /// Whether the engine operation succeeded.
+            status: CheckStatus,
+            /// Bounded failure description, or null on success.
+            error: Option<&'a String>,
+        }
+
+        let record = OperationEvent {
+            event: "airlock.storage-operation",
+            operation: detail(work.label),
+            queue_ms,
+            elapsed_ms: started.elapsed().as_millis(),
+            status: if result.is_ok() {
+                CheckStatus::Passed
+            } else {
+                CheckStatus::Failed
+            },
+            error: result.as_ref().err(),
+        };
+        if let Ok(line) = serde_json::to_string(&record) {
+            eprintln!("{line}");
+        }
         Ok(WorkerResult { result })
     }
 }
