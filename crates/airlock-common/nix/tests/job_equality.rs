@@ -24,6 +24,9 @@ fn job_equality_covers_identity_approval_phase_and_all_details() -> Result<(), s
         ("status", json!("built")),
         ("decision", Value::Null),
         ("updated_at", json!(2.5)),
+        ("retry_of", json!("3".repeat(32))),
+        ("error", json!("worker failed")),
+        ("control_error", Value::Null),
         ("extension", json!({"progress":[2,1], "message":"retained"})),
         ("new_detail", json!(true)),
     ] {
@@ -49,5 +52,26 @@ fn canonical_job_state_preserves_legacy_optional_field_semantics() -> Result<(),
         serde_json::from_value(json!({"request_id":"1".repeat(32),"status":"queued",
         "decision":null,"authorization_id":null}))?;
     assert_eq!(pending, explicit);
+    Ok(())
+}
+
+/// Saved failure metadata round-trips alongside independent, opaque extensions.
+#[test]
+fn saved_job_metadata_keeps_wire_fields_and_extension_data() -> Result<(), serde_json::Error> {
+    let mut original = approved_failure();
+    let previous = "a".repeat(32);
+    original["retry_of"] = json!(previous);
+    original["error"] = json!("source import failed");
+    original["control_error"] = Value::Null;
+    let saved: JobSnapshot = serde_json::from_value(original.clone())?;
+    assert_eq!(
+        saved.retry_of().map(|id| id.as_str()),
+        Some(previous.as_str())
+    );
+    assert_eq!(saved.failure_message(), Some("source import failed"));
+    assert_eq!(saved.control_error(), Some(&Value::Null));
+    assert_eq!(serde_json::to_value(saved)?, original);
+    original["retry_of"] = json!("not a job id");
+    assert!(serde_json::from_value::<JobSnapshot>(original).is_err());
     Ok(())
 }

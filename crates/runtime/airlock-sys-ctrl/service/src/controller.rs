@@ -18,7 +18,7 @@ use airlock_nix_core::{
 };
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     fs::File,
     io::Seek,
@@ -240,7 +240,7 @@ fn start_job(store: &StateStore, header: &Header, retry_of: Option<&JobId>) -> R
 
     let mut job = JobSnapshot::queued(id.clone());
     if let Some(previous) = retry_of {
-        job.set_detail("retry_of", json!(previous));
+        job.record_retry(previous.clone());
     }
     job.record_submission(header.clone(), now())?;
     records::save_job(store, &mut job)?;
@@ -271,7 +271,7 @@ fn start_job(store: &StateStore, header: &Header, retry_of: Option<&JobId>) -> R
     );
     if let Err(error) = result.and_then(|r| r.checked("start controller worker")) {
         job.stop(StopReason::Failed)?;
-        job.set_detail("error", json!(error.to_string()));
+        job.record_failure(error.to_string(), None);
         records::save_job(store, &mut job)?;
     }
 
@@ -883,10 +883,11 @@ fn work(id: JobId) -> Result<u8> {
             };
 
             job.stop(reason)?;
-            job.set_detail("error", json!(error.to_string()));
-            if let Error::Remote { details, .. } = &error {
-                job.set_detail("control_error", (**details).clone());
-            }
+            let control_error = match &error {
+                Error::Remote { details, .. } => Some((**details).clone()),
+                _ => None,
+            };
+            job.record_failure(error.to_string(), control_error);
             records::save_job(&store, &mut job)?;
             Err(error)
         }

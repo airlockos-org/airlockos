@@ -612,7 +612,14 @@ fn review_status_exposes_progress_without_rewriting_the_job() -> Result<()> {
         span.update(json!({"objects_reused":12,"bytes_completed":1024,"bytes_total":2048}));
         span.complete();
     }
-    let job = json!({"request_id":id,"status":"failed","error":"original failure"});
+    let job = json!({
+        "request_id": id,
+        "status": "failed",
+        "error": "original failure",
+        "retry_of": "b".repeat(32),
+        "control_error": {"reason": "remote diagnostic"},
+        "extension": {"detail": "kept"}
+    });
     let path = root.join("records").join(format!("job-{id}.json"));
     let bytes = serde_json::to_vec(&job)?;
     fs::create_dir_all(path.parent().unwrap())?;
@@ -629,6 +636,9 @@ fn review_status_exposes_progress_without_rewriting_the_job() -> Result<()> {
     )?;
     assert_eq!(output["status"], "failed");
     assert_eq!(output["error"], "original failure");
+    for field in ["retry_of", "control_error", "extension"] {
+        assert_eq!(output[field], job[field]);
+    }
     assert_eq!(
         output["progress"]["current"]["metrics"]["bytes_completed"],
         1024

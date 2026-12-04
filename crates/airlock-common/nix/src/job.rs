@@ -190,6 +190,27 @@ string_enum! {
     }
 }
 
+/// Saved provenance and diagnostics owned by the controller worker.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct JobMetadata {
+    /// Earlier controller request that this job was created to retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_of: Option<JobId>,
+    /// Message recorded by the worker when its operation failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    /// Exact upstream diagnostic reply, including an explicitly null reply.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    control_error: Option<serde_json::Value>,
+    /// Extensions preserved with the saved record.
+    #[serde(flatten)]
+    details: BTreeMap<String, serde_json::Value>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct JobWire {
     /// Correlation identity used to associate requests, decisions and status replies.
@@ -218,9 +239,9 @@ struct JobWire {
         skip_serializing_if = "Option::is_none"
     )]
     result: Option<serde_json::Value>,
-    // Diagnostics remain observations and grant no authority to resume a job.
+    /// Saved diagnostic and retry metadata, independent of the validated worker phase.
     #[serde(flatten)]
-    details: BTreeMap<String, serde_json::Value>,
+    metadata: JobMetadata,
 }
 
 // A recorded approval always carries its authorization ID and a post-approval
@@ -269,8 +290,8 @@ pub struct JobSnapshot {
     updated_at: Option<serde_json::Number>,
     /// Encoded outcome owned by the worker, present only when recorded.
     result: Option<serde_json::Value>,
-    /// Additional record metadata retained without treating it as authority.
-    details: BTreeMap<String, serde_json::Value>,
+    /// Durable worker diagnostics and retry history.
+    metadata: JobMetadata,
 }
 
 impl TryFrom<JobWire> for JobSnapshot {
@@ -344,7 +365,7 @@ impl TryFrom<JobWire> for JobSnapshot {
             created_at: value.created_at,
             updated_at: value.updated_at,
             result: value.result,
-            details: value.details,
+            metadata: value.metadata,
         })
     }
 }
@@ -379,7 +400,7 @@ impl From<JobSnapshot> for JobWire {
             created_at: value.created_at,
             updated_at: value.updated_at,
             result: value.result,
-            details: value.details,
+            metadata: value.metadata,
         }
     }
 }
@@ -399,7 +420,7 @@ impl JobSnapshot {
             created_at: None,
             updated_at: None,
             result: None,
-            details: BTreeMap::new(),
+            metadata: JobMetadata::default(),
         }
     }
 
@@ -541,10 +562,38 @@ impl JobSnapshot {
         Ok(())
     }
 
+    /// Return the earlier job referenced by this retry, when recorded.
+    pub fn retry_of(&self) -> Option<&JobId> {
+        self.metadata.retry_of.as_ref()
+    }
+
+    /// Return the worker's saved failure message.
+    pub fn failure_message(&self) -> Option<&str> {
+        self.metadata.error.as_deref()
+    }
+
+    /// Borrow the original control failure details, when a response was available.
+    pub fn control_error(&self) -> Option<&serde_json::Value> {
+        self.metadata.control_error.as_ref()
+    }
+
+    /// Record the previous job on a newly created retry.
+    #[cfg(feature = "job-writer")]
+    pub fn record_retry(&mut self, previous: JobId) {
+        self.metadata.retry_of = Some(previous);
+    }
+
+    /// Save the worker's failure text and any original remote response.
+    #[cfg(feature = "job-writer")]
+    pub fn record_failure(&mut self, message: String, control_error: Option<serde_json::Value>) {
+        self.metadata.error = Some(message);
+        self.metadata.control_error = control_error;
+    }
+
     /// Borrow untrusted extension metadata without interpreting it as authority.
     #[cfg(feature = "job-writer")]
     pub fn detail(&self, key: &str) -> Option<&serde_json::Value> {
-        self.details.get(key)
+        self.metadata.details.get(key)
     }
 
     /// Set extension metadata without allowing it to shadow the validated job identity or phase.
@@ -564,9 +613,12 @@ impl JobSnapshot {
                 | "created_at"
                 | "updated_at"
                 | "result"
+                | "retry_of"
+                | "error"
+                | "control_error"
         ));
 
-        self.details.insert(key.to_owned(), value);
+        self.metadata.details.insert(key.to_owned(), value);
     }
 
     /// Return the controller job identity used by follow-up status queries.
