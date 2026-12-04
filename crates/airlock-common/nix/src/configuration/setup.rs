@@ -13,7 +13,7 @@ pub enum SetupSchema {
 
 /// Outcome available from native reports, legacy reports and the pending placeholder.
 /// This is a summary of progress, independent of boot's checked run and topology bindings.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct SetupSummary {
     /// Supported setup result format.
     pub schema: SetupSchema,

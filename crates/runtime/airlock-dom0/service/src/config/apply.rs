@@ -19,7 +19,7 @@ use airlock_nix_core::{
 };
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -221,31 +221,55 @@ struct Apply {
     deployment: String,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(super) struct DeploymentReport {
+    /// Shared identity and outcome of the attempt being archived.
+    #[serde(flatten)]
+    pub(super) attempt: DeploymentAttempt,
+    /// Explanation for the outcome.
+    reason: String,
+    /// UTC timestamp used for the attempt.
+    deployed_at: String,
+    /// Control domain that produced the archive.
+    deployed_by: String,
+    /// VM that provided the candidate.
+    staging: GuestName,
+    /// VM that validated the candidate.
+    validator: GuestName,
+    /// VM recording the deployment.
+    vault: GuestName,
+    /// Evidence names mapped to their members in the tar file.
+    artifacts: BTreeMap<String, String>,
+    /// Optional copies of diagnostic evidence.
+    #[serde(flatten)]
+    details: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct ApplyReport {
+    /// Identity and outcome that the vault checks against the deployment attempt.
+    #[serde(flatten)]
+    pub(super) attempt: ApplyAttempt,
+    /// Explanation presented to the operator.
+    reason: String,
+    /// Final or partial operation selected by the caller.
+    stage: String,
+    /// VM supplying the candidate.
+    staging: GuestName,
+    /// VM that validated the candidate.
+    validator: GuestName,
+    /// VM that archives the deployment evidence.
+    vault: GuestName,
+    /// Configured qrexec service name for the deployment archive operation.
+    deployment_archive_service: String,
+    /// Artifact paths and embedded helper reports for diagnostics.
+    #[serde(flatten)]
+    details: BTreeMap<String, Value>,
+}
+
 impl Apply {
     /// Publish the compatibility apply receipt with both paths and embedded observations.
-    fn receipt<'a>(&'a self, status: CheckStatus, reason: &'a str) -> Result<impl Serialize + 'a> {
-        #[derive(Serialize)]
-        struct Report<'a> {
-            /// Identity and outcome that the vault checks against the deployment attempt.
-            #[serde(flatten)]
-            attempt: ApplyAttempt,
-            /// Explanation presented to the operator.
-            reason: &'a str,
-            /// Final or partial operation selected by the caller.
-            stage: &'a str,
-            /// VM supplying the candidate.
-            staging: &'a GuestName,
-            /// VM that validated the candidate.
-            validator: &'a GuestName,
-            /// VM that archives the deployment evidence.
-            vault: &'a GuestName,
-            /// Configured qrexec service name for the deployment archive operation.
-            deployment_archive_service: String,
-            /// Artifact paths and embedded helper reports for diagnostics.
-            #[serde(flatten)]
-            details: BTreeMap<&'static str, Value>,
-        }
-
+    fn receipt(&self, status: CheckStatus, reason: &str) -> Result<ApplyReport> {
         let mut details = BTreeMap::new();
         for (key, file, _) in ARTIFACTS.iter().chain(LOGS) {
             details.insert(*key, json!(self.operation.file(file)));
@@ -294,23 +318,26 @@ impl Apply {
         ] {
             details.insert(key, json!(self.operation.file(file)));
         }
-        let receipt = Report {
+        let receipt = ApplyReport {
             attempt: ApplyAttempt {
                 schema: AttemptSchema::Apply,
                 status,
                 deployment_id: self.deployment.clone(),
                 candidate_commit: self.commit.clone(),
             },
-            reason,
-            stage: &self.stage,
-            staging: &self.request.staging,
-            validator: &self.request.validator,
-            vault: &self.request.vault,
+            reason: reason.to_owned(),
+            stage: self.stage.clone(),
+            staging: self.request.staging.clone(),
+            validator: self.request.validator.clone(),
+            vault: self.request.vault.clone(),
             deployment_archive_service: io::setting(
                 "AIRLOCK_CONFIG_DEPLOYMENT_ARCHIVE_SERVICE",
                 "airlock.Config.ArchiveDeployment",
             ),
-            details,
+            details: details
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
         };
         io::save(&self.operation.file("config-apply.json"), &receipt)?;
         Ok(receipt)
@@ -500,30 +527,6 @@ impl Apply {
 
     /// Archive success or failure before updating the current/last deployment evidence pointers.
     fn archive(&mut self, status: CheckStatus, reason: &str) -> Result<()> {
-        #[derive(Serialize)]
-        struct Archive<'a> {
-            /// Shared identity and outcome of the attempt being archived.
-            #[serde(flatten)]
-            attempt: DeploymentAttempt,
-            /// Explanation for the outcome.
-            reason: &'a str,
-            /// UTC timestamp used for the attempt.
-            deployed_at: &'a str,
-            /// Control domain that produced the archive.
-            deployed_by: &'static str,
-            /// VM that provided the candidate.
-            staging: &'a GuestName,
-            /// VM that validated the candidate.
-            validator: &'a GuestName,
-            /// VM recording the deployment.
-            vault: &'a GuestName,
-            /// Evidence names mapped to their members in the tar file.
-            artifacts: BTreeMap<&'static str, &'static str>,
-            /// Optional copies of diagnostic evidence.
-            #[serde(flatten)]
-            details: BTreeMap<&'static str, Value>,
-        }
-
         let commit = self
             .commit
             .clone()
@@ -541,19 +544,19 @@ impl Apply {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         self.deployment = format!("{at}-{short}-{attempt}", short = &commit.as_str()[..12]);
-        let mut record = Archive {
+        let mut record = DeploymentReport {
             attempt: DeploymentAttempt {
                 schema: AttemptSchema::Deployment,
                 status,
                 deployment_id: self.deployment.clone(),
                 candidate_commit: commit.clone(),
             },
-            reason,
-            deployed_at: &at,
-            deployed_by: "dom0",
-            staging: &self.request.staging,
-            validator: &self.request.validator,
-            vault: &self.request.vault,
+            reason: reason.to_owned(),
+            deployed_at: at,
+            deployed_by: "dom0".into(),
+            staging: self.request.staging.clone(),
+            validator: self.request.validator.clone(),
+            vault: self.request.vault.clone(),
             artifacts: BTreeMap::new(),
             details: BTreeMap::new(),
         };
@@ -563,7 +566,9 @@ impl Apply {
                 "validated_system" => "system",
                 other => other,
             };
-            record.artifacts.insert(key, member);
+            record
+                .artifacts
+                .insert(key.to_owned(), (*member).to_owned());
             if [
                 "archive",
                 "setup",
@@ -578,10 +583,10 @@ impl Apply {
             {
                 record
                     .details
-                    .insert(key, io::optional(&self.operation.file(file)));
+                    .insert(key.to_owned(), io::optional(&self.operation.file(file)));
             }
         }
-        record.artifacts.insert("apply", "apply.json");
+        record.artifacts.insert("apply".into(), "apply.json".into());
         io::save(&self.operation.file("config-deployment.json"), &record)?;
         self.receipt(status, reason)?;
         let temporary = tempfile::tempdir()?;

@@ -12,7 +12,7 @@ use std::{
 pub const SCHEMA: &str = "airlock.system.v1";
 
 /// Supported host configuration format.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub enum Schema {
     /// Host configuration with separate declarations and a deployment plan.
     #[serde(rename = "airlock.system.v1")]
@@ -176,7 +176,7 @@ impl PlanAction {
 }
 
 /// Reboot fields retained in informational receipts, including older partial records.
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct RebootEvidence {
     /// Pending entries retained in the receipt. Absence allows using the other observed record.
     #[serde(skip_serializing_if = "Option::is_none")]

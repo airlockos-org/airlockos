@@ -1,5 +1,6 @@
 //! Read-only compatibility status: intended configuration, persisted progress and runtime observations stay distinct.
 
+use super::apply::{ApplyReport, DeploymentReport};
 use crate::{process::Runner, setup_config::report};
 use airlock_nix_core::{
     Error,
@@ -7,12 +8,17 @@ use airlock_nix_core::{
     configuration::{
         AttemptStatus,
         setup::SetupSummary,
-        system::{ApplyReceipt, ApplyStatus, PlanAction, RebootEvidence, SwitchAction},
+        system::{
+            self, ApplyReceipt, ApplyStatus, PlanAction, RebootEvidence, SwitchAction, SystemPlan,
+        },
         vault::AttemptSchema,
     },
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize, de::IgnoredAny};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,17 +36,17 @@ fn path(key: &str, fallback: impl AsRef<Path>) -> PathBuf {
 }
 
 /// Missing or invalid informational records remain null, never reconstructed authority.
-fn read(path: &Path) -> Value {
-    airlock_nix_core::state::read_json(path, 32 * 1024 * 1024).unwrap_or(Value::Null)
+fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    airlock_nix_core::state::read_json(path, 32 * 1024 * 1024)
+        .ok()
+        .flatten()
 }
 
 /// Treat an absent host record as missing evidence and preserve errors from present records.
-fn read_host(path: &Path) -> Result<Value> {
+fn read_host<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match airlock_nix_core::state::read_json(path, 32 * 1024 * 1024) {
         Ok(value) => Ok(value),
-        Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            Ok(Value::Null)
-        }
+        Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
@@ -143,15 +149,15 @@ pub(super) struct StatusDocument {
     /// Original deployment records attached for diagnosis.
     deployment: DeploymentEvidence,
     /// Selected setup report used for this status.
-    setup: Value,
+    setup: Option<SetupEvidence>,
     /// Origin of the selected setup report.
     setup_source: &'static str,
     /// Most recent setup log, including failed attempts.
-    setup_log: Value,
+    setup_log: Option<SetupEvidence>,
     /// Last installed setup record.
-    current_setup: Value,
+    current_setup: Option<SetupEvidence>,
     /// Most recent configuration apply log.
-    apply: Value,
+    apply: Option<AttemptEvidence<ApplyReport>>,
     /// Host evidence and profile links under the existing system view.
     system: SystemStatus,
 }
@@ -221,13 +227,13 @@ struct PolicyStatus {
 #[derive(Serialize)]
 struct DeploymentEvidence {
     /// Original active deployment record.
-    current: Value,
+    current: Option<AttemptEvidence<DeploymentReport>>,
     /// Original most recent deployment attempt.
-    last_attempt: Value,
+    last_attempt: Option<AttemptEvidence<DeploymentReport>>,
     /// Original active configuration apply record.
-    current_apply: Value,
+    current_apply: Option<AttemptEvidence<ApplyReport>>,
     /// Original most recent configuration apply result.
-    last_apply_result: Value,
+    last_apply_result: Option<AttemptEvidence<ApplyReport>>,
 }
 
 #[derive(Serialize)]
@@ -281,15 +287,15 @@ struct SystemStatus {
     /// Directory containing the inspected host system records.
     state_dir: PathBuf,
     /// Original applied system declaration.
-    current_system: Value,
+    current_system: Option<SystemEvidence>,
     /// Original plan used when projecting reboot work.
-    current_plan: Value,
+    current_plan: Option<PlanEvidence>,
     /// Effective reboot requirements.
     pending_reboot: PendingReboot,
     /// Typed view of selected and running host generations.
     host_generation: HostGeneration,
     /// Original receipt used for the prior-apply projection.
-    last_apply: Value,
+    last_apply: Option<ApplyReceipt>,
     /// Airlock management profile path.
     profile: PathBuf,
     /// Literal destination of the Airlock management profile.
@@ -311,11 +317,13 @@ struct SystemStatus {
 }
 
 /// Restart evidence present in native and compatibility setup reports.
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct RestartObservation {
     /// Explicit pending-work flag, if the report included one.
+    #[serde(skip_serializing_if = "Option::is_none")]
     restart_required: Option<bool>,
     /// Deferred VM operations, independent of the reported flag.
+    #[serde(skip_serializing_if = "Option::is_none")]
     restart_actions: Option<Vec<report::SetupEvent>>,
 }
 
@@ -367,13 +375,131 @@ impl QvmDomain {
     }
 }
 
-/// Apply outcome exposed by legacy reports even when full attempt coordinates are absent.
-#[derive(Deserialize)]
-struct ApplyObservation {
-    /// Envelope identifies this as apply evidence, rather than an archive report.
-    schema: AttemptSchema,
-    /// Compatibility helper's reported result.
-    status: CheckStatus,
+/// Preserve a complete producer report or the fields from a partial status snapshot.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum AttemptEvidence<T> {
+    Report(Box<T>),
+    Summary(AttemptObservation),
+}
+
+#[derive(Deserialize, Serialize)]
+struct AttemptObservation {
+    /// Report family when old or partial evidence includes its schema.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema: Option<AttemptSchema>,
+    /// Observed outcome of the attempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<CheckStatus>,
+    /// Correlation identity when the attempt recorded one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deployment_id: Option<String>,
+    /// Candidate spelling, which need not be an admitted revision in display-only evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_commit: Option<String>,
+    /// Optional diagnostics from a partial producer record.
+    #[serde(flatten)]
+    details: BTreeMap<String, Value>,
+}
+
+impl AttemptEvidence<ApplyReport> {
+    fn passed(&self) -> bool {
+        match self {
+            Self::Report(report) => {
+                report.attempt.schema == AttemptSchema::Apply
+                    && report.attempt.status == CheckStatus::Passed
+            }
+            Self::Summary(summary) => {
+                summary.schema == Some(AttemptSchema::Apply)
+                    && summary.status == Some(CheckStatus::Passed)
+            }
+        }
+    }
+}
+
+/// Native setup emits a complete report. The aggregate boot and early setup paths emit summaries.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+enum SetupEvidence {
+    Native(Box<report::SetupReport>),
+    Summary(SetupObservation),
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct SetupObservation {
+    /// Outcome supplied by complete and partial setup producers.
+    #[serde(flatten)]
+    summary: SetupSummary,
+    /// Deferred restart evidence included by some producers.
+    #[serde(flatten)]
+    restarts: RestartObservation,
+    /// Extra details included by the aggregate boot and setup reporters.
+    #[serde(flatten)]
+    details: BTreeMap<String, Value>,
+}
+
+impl SetupEvidence {
+    fn passed(&self) -> bool {
+        match self {
+            Self::Native(report) => report.status == CheckStatus::Passed,
+            Self::Summary(report) => report.summary.status == AttemptStatus::Passed,
+        }
+    }
+
+    fn restarts(&self) -> RestartObservation {
+        match self {
+            Self::Native(report) => RestartObservation {
+                restart_required: Some(report.restart_required),
+                restart_actions: Some(report.restart_actions.clone()),
+            },
+            Self::Summary(report) => report.restarts.clone(),
+        }
+    }
+}
+
+/// Allow a complete evaluated plan and partial observational receipts from the host path.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum PlanEvidence {
+    Full(SystemPlan),
+    Partial(PartialPlan),
+}
+
+#[derive(Deserialize, Serialize)]
+struct PartialPlan {
+    /// Pending reboot observations may precede capture of a full evaluated plan.
+    #[serde(flatten)]
+    reboot: RebootEvidence,
+    /// Live actions when a partial writer has already supplied them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_actions: Option<Vec<PlanAction>>,
+    /// Other evaluator metadata kept for the operator.
+    #[serde(flatten)]
+    details: BTreeMap<String, Value>,
+}
+
+impl PlanEvidence {
+    fn reboot(&self) -> RebootEvidence {
+        match self {
+            Self::Full(plan) => RebootEvidence::from(plan),
+            Self::Partial(plan) => plan.reboot.clone(),
+        }
+    }
+}
+
+/// Status includes the evaluated host declaration, whose open component settings remain evidence.
+#[derive(Deserialize, Serialize)]
+struct SystemEvidence {
+    /// Version of the normalized machine declaration.
+    schema: system::Schema,
+    /// Evaluator-generated host component settings, including upstream extensions.
+    dom0: BTreeMap<String, Value>,
+    /// Evaluated plan when included in the saved declaration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<PlanEvidence>,
+    /// Other properties emitted by the evaluator.
+    #[serde(flatten)]
+    details: BTreeMap<String, Value>,
 }
 
 /// Return stable unique nonempty reason or guest strings from restart observations.
@@ -428,9 +554,9 @@ pub(super) fn observe() -> Result<StatusDocument> {
         "AIRLOCK_CONFIG_STATUS_CURRENT_SETUP_JSON",
         state.join("current-setup.json"),
     );
-    let setup_log = read(&setup_path);
+    let setup_log: Option<SetupEvidence> = read(&setup_path);
     let current_setup = read(&current_setup_path);
-    let (setup_source, setup) = if !setup_log.is_null() {
+    let (setup_source, setup) = if setup_log.is_some() {
         ("log", &setup_log)
     } else {
         ("current", &current_setup)
@@ -439,9 +565,11 @@ pub(super) fn observe() -> Result<StatusDocument> {
         "AIRLOCK_CONFIG_STATUS_APPLY_JSON",
         logs.join("config-apply.json"),
     );
-    let apply = read(&apply_path);
-    let plan = read_host(&state.join("current-plan.json"))?;
-    let last = read_host(&state.join("last-apply.json"))?;
+    let apply: Option<AttemptEvidence<ApplyReport>> = read(&apply_path);
+    let plan: Option<PlanEvidence> =
+        read_host(&state.join("current-plan.json")).context("invalid current host plan")?;
+    let last_apply: Option<ApplyReceipt> = read_host(&state.join("last-apply.json"))
+        .context("invalid last host activation receipt")?;
     let profile = LinkObservation::observe(path(
         "AIRLOCK_CONFIG_STATUS_SYSTEM_PROFILE",
         "/nix/var/nix/profiles/airlock-system",
@@ -456,17 +584,16 @@ pub(super) fn observe() -> Result<StatusDocument> {
     ));
     let active = !host.resolved_target.as_os_str().is_empty()
         && host.resolved_target == running.resolved_target;
-    let current_reboot = Option::<RebootEvidence>::deserialize(&plan)
-        .context("invalid current host plan")?
-        .unwrap_or_default();
-    let last_apply = Option::<ApplyReceipt>::deserialize(&last)
-        .context("invalid last host activation receipt")?;
+    let current_reboot = plan.as_ref().map(PlanEvidence::reboot).unwrap_or_default();
     let empty_reboot = RebootEvidence::default();
     let last_reboot = last_apply
         .as_ref()
         .map_or(&empty_reboot, |record| &record.reboot);
     let pending = PendingReboot::observe(&current_reboot, last_reboot, active);
-    let restarts = RestartObservation::deserialize(setup).unwrap_or_default();
+    let restarts = setup
+        .as_ref()
+        .map(SetupEvidence::restarts)
+        .unwrap_or_default();
     let actions = restarts.restart_actions.unwrap_or_default();
     let pending_restarts = PendingRestarts {
         required: restarts.restart_required.unwrap_or(false) || !actions.is_empty(),
@@ -565,13 +692,9 @@ pub(super) fn observe() -> Result<StatusDocument> {
             !line.is_empty() && !line.starts_with('#')
         })
         .count();
-    let status = if ApplyObservation::deserialize(&apply).is_ok_and(|report| {
-        report.schema == AttemptSchema::Apply && report.status == CheckStatus::Passed
-    }) {
+    let status = if apply.as_ref().is_some_and(AttemptEvidence::passed) {
         "applied"
-    } else if SetupSummary::deserialize(setup)
-        .is_ok_and(|report| report.status == AttemptStatus::Passed)
-    {
+    } else if setup.as_ref().is_some_and(SetupEvidence::passed) {
         "setup"
     } else if topology_present {
         "declared"
@@ -632,7 +755,7 @@ pub(super) fn observe() -> Result<StatusDocument> {
             current_plan: plan,
             pending_reboot: pending,
             host_generation: generation,
-            last_apply: last,
+            last_apply,
             profile: profile.path,
             profile_target: profile.target,
             profile_resolved_target: profile.resolved_target,
