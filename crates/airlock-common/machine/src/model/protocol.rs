@@ -583,6 +583,20 @@ pub struct RetentionReport {
     /// Whether this guest generation must be kept during retention planning.
     #[serde(default)]
     pub retain: bool,
+    /// Time of a manual retention change, when recorded.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub updated_at: Option<Option<String>>,
+    /// Time at which this generation was retired, if known.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub retired_at: Option<Option<String>>,
     /// Retention diagnostics preserved without treating unknown keys as protection.
     #[serde(flatten)]
     pub diagnostics: BTreeMap<String, Value>,

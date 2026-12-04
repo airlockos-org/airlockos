@@ -9,7 +9,7 @@ use crate::{
     state::{self, Release},
     store::Store,
 };
-use airlock_nix_core::identity::{GitRevision, GuestName, LockHash};
+use airlock_nix_core::identity::{GitRevision, GuestName};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 #[cfg(test)]
