@@ -144,6 +144,51 @@ pub enum InstallationSchema {
     V1,
 }
 
+/// Observations made while reconciling a guest's immutable Qubes volumes.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct InstallationObservations {
+    /// Primary metadata volume whose configuration was checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
+    /// Whether the installed store volume is read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+    /// Whether installing runtime or builder volumes changed Qubes metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_changed: Option<bool>,
+    /// Whether Qubes was active before any storage update in this call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qubesd_was_active: Option<bool>,
+    /// Qubes pool assigned to the immutable volumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// Whether this call registered the immutable closure pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_created: Option<bool>,
+    /// Root directory backing the assigned pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_root: Option<PathBuf>,
+    /// Checked manifest for the selected generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<PathBuf>,
+    /// Metadata-image path attached by the selected generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_image: Option<PathBuf>,
+    /// Logical size of the attached external-data volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_logical_size: Option<u64>,
+    /// Approval source for the generation, explicitly null when checked and absent.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub approval_source: Option<Option<String>>,
+    /// Generation published as current by this operation, if selection changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_current_generation: Option<GenerationId>,
+}
+
 /// Storage installation result addressed to a guest, not a storage namespace.
 ///
 /// ```compile_fail
@@ -188,6 +233,9 @@ pub struct InstalledStorageReceipt {
     /// Qubes data-volume slot supplied for derived guest features.
     #[serde(default)]
     pub blob_volume: Option<String>,
+    /// Typed observations about the installation and any reused volumes.
+    #[serde(flatten)]
+    pub observations: InstallationObservations,
     /// Diagnostics retained at serialization boundaries, never interpreted as decision fields.
     #[serde(flatten)]
     pub diagnostics: BTreeMap<String, Value>,

@@ -253,7 +253,9 @@ fn execute_request(request: Request) -> Result<Value> {
                 "Qubes storage changed since it was inspected"
             );
             let snapshot = Snapshot::deserialize(snapshot)?;
-            super::domain::authorize_install(&domain, pool, &volumes, &snapshot)
+            Ok(serde_json::to_value(super::domain::authorize_install(
+                &domain, pool, &volumes, &snapshot,
+            )?)?)
         }
         Request::VerifyInstalled {
             domain,

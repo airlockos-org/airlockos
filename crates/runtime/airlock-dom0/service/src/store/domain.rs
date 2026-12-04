@@ -15,7 +15,8 @@ use super::{
     pool_cli, prepared, records, runtime_namespace,
 };
 use crate::model::{
-    GenerationReceipt, ImmutableVolumeDeclaration, InstallationSchema, InstalledStorageReceipt,
+    GenerationReceipt, ImmutableVolumeDeclaration, InstallationObservations, InstallationSchema,
+    InstalledStorageReceipt,
 };
 use airlock_nix_core::{
     build_cache::BuilderDescriptor,
@@ -420,19 +421,9 @@ pub(super) fn ensure(args: &Ensure) -> Result<InstalledStorageReceipt> {
         result.qubesd_restarted |= builder.restarted;
         result.qubesd_restart_required =
             (result.qubesd_restart_required || builder.changed) && !result.qubesd_restarted;
-        for (key, changed) in [
-            ("metadata_changed", builder.changed),
-            ("qubesd_was_active", builder.was_active),
-        ] {
-            let previous = result
-                .diagnostics
-                .get(key)
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            result
-                .diagnostics
-                .insert(key.into(), json!(previous || changed));
-        }
+        let observations = &mut result.observations;
+        *observations.metadata_changed.get_or_insert(false) |= builder.changed;
+        *observations.qubesd_was_active.get_or_insert(false) |= builder.was_active;
         result.volume_created |= !builder.created.is_empty();
         result
             .volumes_created
@@ -552,15 +543,13 @@ impl airlock_qubes::storage::Policy for ObjectsPolicy {
 }
 
 /// Repeat semantic checks while Qubes holds its database lock and return only checked fields.
-pub(super) fn authorize_install(
+pub(super) fn authorize_install<'a>(
     domain: &GuestName,
     pool: WirePool,
     volumes: &[ImmutableVolumeDeclaration],
-    observed: &Snapshot,
-) -> Result<Value> {
-    Ok(serde_json::to_value(
-        attachment::Installation::new(domain, observed, pool, volumes)?.wire()?,
-    )?)
+    observed: &'a Snapshot,
+) -> Result<WorkerRequest<&'a Snapshot>> {
+    attachment::Installation::new(domain, observed, pool, volumes)?.wire()
 }
 
 /// Refuse database publication if the adapter changed either writable volume or its isolation.
@@ -668,24 +657,35 @@ fn receipt(
         "volumes_created",
         "qubesd_restart_required",
         "qubesd_restarted",
+        "volume",
+        "read_only",
+        "metadata_changed",
+        "qubesd_was_active",
+        "pool",
+        "pool_created",
+        "pool_root",
+        "manifest",
+        "metadata_image",
+        "blob_logical_size",
+        "approval_source",
+        "engine_current_generation",
     ] {
         diagnostics.remove(key);
     }
-    for (key, value) in json!({
-        "volume":"store", "read_only":true, "metadata_changed":outcome.changed,
-        "qubesd_was_active":outcome.was_active, "pool":target.pool_name,
-        "pool_created":outcome.pool_created, "pool_root":target.pool_root,
-        "manifest":admission.manifest, "metadata_image":admission.metadata_image,
-        "blob_logical_size":admission.blob_logical_size, "approval_source":admission.approval_source,
-    }).as_object().expect("diagnostic object") {
-        diagnostics.insert(key.clone(), value.clone());
-    }
-    if outcome.changed {
-        diagnostics.insert(
-            "engine_current_generation".into(),
-            json!(identity.generation),
-        );
-    }
+    let observations = InstallationObservations {
+        volume: Some("store".into()),
+        read_only: Some(true),
+        metadata_changed: Some(outcome.changed),
+        qubesd_was_active: Some(outcome.was_active),
+        pool: Some(target.pool_name.clone()),
+        pool_created: Some(outcome.pool_created),
+        pool_root: Some(target.pool_root.clone()),
+        manifest: Some(admission.manifest.clone()),
+        metadata_image: Some(admission.metadata_image.clone()),
+        blob_logical_size: Some(admission.blob_logical_size),
+        approval_source: Some(admission.approval_source.clone()),
+        engine_current_generation: outcome.changed.then_some(identity.generation),
+    };
     InstalledStorageReceipt {
         schema: InstallationSchema::V1,
         domain: target.domain.clone(),
@@ -700,6 +700,7 @@ fn receipt(
         image: admission.image.clone(),
         blob_map: Some(admission.blob_map.to_string_lossy().into_owned()),
         blob_volume: admission.blob_volume.clone(),
+        observations,
         diagnostics,
     }
 }

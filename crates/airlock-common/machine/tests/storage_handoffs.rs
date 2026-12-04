@@ -19,6 +19,8 @@ fn installed() -> Value {
     value["schema"] = json!("airlock.nix-domain-storage.v1");
     value["qubesd_restart_required"] = json!(false);
     value["qubesd_restarted"] = json!(false);
+    value["metadata_changed"] = json!(false);
+    value["approval_source"] = Value::Null;
     value
 }
 
@@ -68,11 +70,18 @@ fn round_trips_preserve_identity_and_diagnostics_without_duplicate_fields() {
     let original = installed();
     let typed: InstalledStorageReceipt = serde_json::from_value(original.clone()).unwrap();
     assert_eq!(typed.domain.as_str(), "sys-gui");
+    assert_eq!(typed.observations.metadata_changed, Some(false));
+    assert_eq!(typed.observations.approval_source, Some(None));
+    assert_eq!(
+        typed.diagnostics.get("diagnostic_counter"),
+        Some(&json!(12))
+    );
 
     let encoded = serde_json::to_vec(&typed).unwrap();
     let decoded: Value =
         airlock_nix_core::state::parse_json(&encoded, std::path::Path::new("<test>")).unwrap();
     for (key, value) in original.as_object().unwrap() {
-        assert_eq!(&decoded[key], value, "{key}");
+        assert_eq!(decoded.get(key), Some(value), "{key}");
     }
+    assert!(decoded.get("engine_current_generation").is_none());
 }

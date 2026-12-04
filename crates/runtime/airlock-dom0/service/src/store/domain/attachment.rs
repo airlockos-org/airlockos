@@ -151,7 +151,7 @@ impl<'a> Installation<'a> {
         })
     }
 
-    pub(super) fn wire(&self) -> Result<WorkerRequest<&Snapshot>> {
+    pub(super) fn wire(&self) -> Result<WorkerRequest<&'a Snapshot>> {
         let pool = self.checked.pool();
         Ok(WorkerRequest::Install {
             domain: self.checked.plan().target().parse()?,
