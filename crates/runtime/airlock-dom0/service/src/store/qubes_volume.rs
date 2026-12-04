@@ -52,10 +52,27 @@ fn supplied_vid<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<bool, D:
     serde::de::IgnoredAny::deserialize(decoder).map(|_| true)
 }
 
+/// Checked settings combined with the upstream constructor fields they do not own.
+#[derive(Serialize)]
+struct ConstructorArguments {
+    /// Immutable views are never writable.
+    rw: bool,
+    /// Immutable views do not derive snapshots.
+    snap_on_start: bool,
+    /// The retained backing survives a VM stop.
+    save_on_stop: bool,
+    /// Synthesized identity when the upstream configuration supplied none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vid: Option<String>,
+    /// Unrelated upstream constructor fields and any explicitly supplied vid.
+    #[serde(flatten)]
+    upstream: serde_json::Map<String, Value>,
+}
+
 /// Constructor arguments and Airlock metadata returned at the serialized Qubes boundary.
 pub(super) struct NormalizedVolume {
     /// Upstream configuration after policy-owned fields have been applied.
-    config: serde_json::Map<String, Value>,
+    config: ConstructorArguments,
     /// Complete set of normalized Airlock metadata fields.
     fields: Metadata,
 }
@@ -65,7 +82,7 @@ impl Serialize for NormalizedVolume {
         #[derive(Serialize)]
         struct Reply<'a> {
             /// Upstream constructor arguments after applying storage policy.
-            config: &'a serde_json::Map<String, Value>,
+            config: &'a ConstructorArguments,
             /// Complete normalized metadata, including absent fields.
             fields: &'a Metadata,
             /// Airlock metadata written into the Qubes volume configuration.
@@ -121,13 +138,9 @@ struct PersistedMetadata<'a> {
 /// Normalize primitive Qubes configuration before constructing an upstream volume.
 pub(super) fn normalize(
     domain: Option<&GuestName>,
-    config: Value,
+    mut config: serde_json::Map<String, Value>,
     has_source: bool,
 ) -> Result<NormalizedVolume> {
-    let mut config = config
-        .as_object()
-        .context("invalid Qubes volume configuration")?
-        .clone();
     let options = QubesVolumeOptions::deserialize(&Value::Object(config.clone()))
         .context("invalid immutable volume flags or name")?;
     config
@@ -146,19 +159,10 @@ pub(super) fn normalize(
         has_source,
         metadata,
     })?;
-    config.insert("rw".into(), Value::from(result.options.writable()));
-    config.insert(
-        "snap_on_start".into(),
-        Value::from(result.options.snapshot()),
-    );
-    config.insert(
-        "save_on_stop".into(),
-        Value::from(result.options.persistent()),
-    );
-    if let Some(vid) = result.generated_vid {
-        config.insert("vid".into(), Value::from(vid));
-    }
     for key in [
+        "rw",
+        "snap_on_start",
+        "save_on_stop",
         "domain_name",
         "generation",
         "closure_hash",
@@ -171,7 +175,13 @@ pub(super) fn normalize(
         config.remove(key);
     }
     Ok(NormalizedVolume {
-        config,
+        config: ConstructorArguments {
+            rw: result.options.writable(),
+            snap_on_start: result.options.snapshot(),
+            save_on_stop: result.options.persistent(),
+            vid: result.generated_vid,
+            upstream: config,
+        },
         fields: result.metadata,
     })
 }

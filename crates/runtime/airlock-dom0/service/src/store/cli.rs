@@ -64,7 +64,7 @@ pub(crate) fn execute(command: Command) -> Result<()> {
             super::domain::objects_from_wire(crate::input_json("-")?)?,
             super::ObjectsPolicy,
         )?)?,
-        Command::QubesInspect => reply(super::qubes_inspect::run()?)?,
+        Command::QubesInspect => super::qubes_inspect::run()?,
         Command::Domain(request) => super::domain_cli::run(*request)?,
         Command::Builder(request) => super::builder_cli::run(request)?,
         Command::Image(request) => super::image_cli::run(request)?,

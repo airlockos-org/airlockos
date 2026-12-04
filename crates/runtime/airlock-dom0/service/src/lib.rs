@@ -638,7 +638,7 @@ pub fn main() -> ExitCode {
 }
 
 /// Execute a storage plugin operation using the same validation and engine as the CLI.
-pub fn storage_request(request: Value) -> Result<Value> {
+pub fn storage_request(request: &[u8]) -> Result<String> {
     store::qubes_request(request)
 }
 

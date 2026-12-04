@@ -315,7 +315,9 @@ fn qubes_installation_guard_uses_native_fresh_state() -> Result<()> {
         "pool":{"name":"airlock-closure", "driver":"airlock-closure", "root_dir":"/pool", "revisions_to_keep":0},
         "volumes":volumes,
     });
-    let checked = airlock_dom0_service::storage_request(request.clone())?;
+    let checked: Value = serde_json::from_str(&airlock_dom0_service::storage_request(
+        &serde_json::to_vec(&request)?,
+    )?)?;
     assert_eq!(checked["volumes"], request["volumes"]);
     assert_eq!(checked["domain"], request["domain"]);
     let policy = airlock_dom0_service::storage_objects_policy();
@@ -371,7 +373,7 @@ fn qubes_installation_guard_uses_native_fresh_state() -> Result<()> {
             }
         }
         assert!(
-            airlock_dom0_service::storage_request(invalid).is_err(),
+            airlock_dom0_service::storage_request(&serde_json::to_vec(&invalid)?).is_err(),
             "{damage}"
         );
     }
@@ -385,13 +387,13 @@ fn qubes_installation_guard_uses_native_fresh_state() -> Result<()> {
         "operation":"verify-installed", "domain":"usr-home", "pool":request["pool"],
         "volumes":volumes, "before":snapshot, "after":after,
     });
-    airlock_dom0_service::storage_request(verification.clone())?;
+    airlock_dom0_service::storage_request(&serde_json::to_vec(&verification)?)?;
     policy.verify(&installation, &Snapshot::deserialize(&after)?)?;
     let mut replaced = verification;
     replaced["after"]["volumes"][1]["vid"] = json!("replacement-private");
     let replacement = Snapshot::deserialize(&replaced["after"])?;
     assert!(policy.verify(&installation, &replacement).is_err());
-    assert!(airlock_dom0_service::storage_request(replaced).is_err());
+    assert!(airlock_dom0_service::storage_request(&serde_json::to_vec(&replaced)?).is_err());
 
     let mut stale = snapshot.clone();
     stale["features"]["external-change"] = json!("1");

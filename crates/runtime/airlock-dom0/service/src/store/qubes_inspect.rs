@@ -30,7 +30,7 @@ enum Request {
         // Qubes VM owning a newly synthesized volume identifier, if needed.
         domain: Option<airlock_nix_core::identity::GuestName>,
         // Primitive upstream fields before Airlock's immutable-volume normalization.
-        config: Value,
+        config: serde_json::Map<String, Value>,
         // Upstream source objects cannot cross JSON and are forbidden for this driver.
         has_source: bool,
     },
@@ -213,7 +213,7 @@ pub(crate) fn pool_stats(root: &Path, include_usage: bool) -> Result<Stats> {
     })
 }
 
-pub(super) fn run() -> Result<Value> {
+pub(super) fn run() -> Result<String> {
     let mut bytes = Vec::new();
     std::io::stdin()
         .take(1024 * 1024 + 1)
@@ -228,8 +228,8 @@ pub(super) fn run() -> Result<Value> {
 }
 
 /// Run validated storage policy for both native CLI and loaded Qubes plugins.
-pub(super) fn execute(request: Value) -> Result<Value> {
-    execute_request(Request::deserialize(request)?)
+pub(super) fn execute(request: &[u8]) -> Result<String> {
+    execute_request(airlock_nix_core::runtime::decode(request)?)
 }
 
 #[derive(Serialize)]
@@ -247,23 +247,23 @@ struct VolumeVerification {
 #[derive(Serialize)]
 struct Confirmed {}
 
-fn execute_request(request: Request) -> Result<Value> {
+fn execute_request(request: Request) -> Result<String> {
     match request {
-        Request::PoolRoot { root, create } => Ok(serde_json::to_value(PoolRootReply {
+        Request::PoolRoot { root, create } => super::cli::reply(PoolRootReply {
             root: pool_root(&root, create)?,
-        })?),
+        }),
         Request::VolumeConfig {
             domain,
             config,
             has_source,
-        } => Ok(serde_json::to_value(super::qubes_volume::normalize(
+        } => super::cli::reply(super::qubes_volume::normalize(
             domain.as_ref(),
             config,
             has_source,
-        )?)?),
-        Request::VolumeLifecycle { request } => Ok(serde_json::to_value(
-            super::qubes_volume::execute(request)?,
         )?),
+        Request::VolumeLifecycle { request } => super::cli::reply(
+            super::qubes_volume::execute(request)?,
+        ),
         Request::AuthorizeInstall {
             domain,
             pool,
@@ -276,9 +276,9 @@ fn execute_request(request: Request) -> Result<Value> {
                 "Qubes storage changed since it was inspected"
             );
             let snapshot = Snapshot::deserialize(snapshot)?;
-            Ok(serde_json::to_value(super::domain::authorize_install(
+            super::cli::reply(super::domain::authorize_install(
                 &domain, pool, &volumes, &snapshot,
-            )?)?)
+            )?)
         }
         Request::VerifyInstalled {
             domain,
@@ -288,7 +288,7 @@ fn execute_request(request: Request) -> Result<Value> {
             after,
         } => {
             super::domain::verify_installed(&domain, pool, &volumes, &before, &after)?;
-            Ok(serde_json::to_value(Confirmed {})?)
+            super::cli::reply(Confirmed {})
         }
         Request::RequireStopped {
             klass,
@@ -296,23 +296,23 @@ fn execute_request(request: Request) -> Result<Value> {
             power_state,
         } => {
             require_stopped(&klass, running, &power_state)?;
-            Ok(serde_json::to_value(Confirmed {})?)
+            super::cli::reply(Confirmed {})
         }
         Request::PoolStats {
             root,
             include_usage,
-        } => Ok(serde_json::to_value(pool_stats(&root, include_usage)?)?),
+        } => super::cli::reply(pool_stats(&root, include_usage)?),
         Request::VerifyVolume { definition } => {
             verify(&definition)?;
-            Ok(serde_json::to_value(VolumeVerification { valid: true })?)
+            super::cli::reply(VolumeVerification { valid: true })
         }
         Request::VolumeStats {
             definition,
             fallback_size,
-        } => Ok(serde_json::to_value(volume_stats(
+        } => super::cli::reply(volume_stats(
             &definition,
             fallback_size,
-        )?)?),
+        )?),
     }
 }
 

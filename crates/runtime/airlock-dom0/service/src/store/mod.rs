@@ -533,7 +533,7 @@ impl<'a> Store<'a> {
 }
 
 /// Dispatch storage requests shared with the native Qubes extension module.
-pub(crate) fn qubes_request(request: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+pub(crate) fn qubes_request(request: &[u8]) -> anyhow::Result<String> {
     qubes_inspect::execute(request)
 }
 
