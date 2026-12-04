@@ -82,7 +82,7 @@ impl TransactionId {
 }
 
 pub use airlock_nix_core::configuration::topology::{
-    ArtifactReference, BootComponent, PrivateState, PrivateVolumeSetting,
+    ArtifactReference, BootComponent, PrivateState, PrivateVolumeSetting, QubesScalar,
 };
 
 /// Artifact source with extension metadata retained for topology comparison.

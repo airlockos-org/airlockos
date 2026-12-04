@@ -12,7 +12,7 @@ use airlock_machine_core::model::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use airlock_nix_core::configuration::topology::QubesScalar;
 use sha1::{Digest, Sha1};
 use std::{
     collections::BTreeMap,
@@ -33,7 +33,7 @@ pub(super) struct VmPlan {
     // Custom label color, if this VM declares a managed label.
     pub(super) color: Option<String>,
     // VM properties excluding separately managed providers and kernel options.
-    pub(super) prefs: BTreeMap<String, Value>,
+    pub(super) prefs: BTreeMap<String, QubesScalar>,
     // Selected bundle installed under the offline kernel pool.
     pub(super) kernel: String,
     // Validated immutable-store boot parameters.
@@ -190,7 +190,7 @@ pub(super) fn plan(name: &str, domain: &Domain, pool: &Path) -> Result<VmPlan> {
         features.insert(key.clone(), feature(value)?);
     }
     for (key, value) in &domain.services {
-        features.insert(format!("service.{key}"), feature(value)?);
+        features.insert(format!("service.{key}"), feature(&QubesScalar::Flag(*value))?);
     }
 
     let mut add = |key: &str, value: String| {

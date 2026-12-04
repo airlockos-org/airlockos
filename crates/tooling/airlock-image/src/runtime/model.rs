@@ -2,10 +2,9 @@
 //! those declarations before its offline API writes the initial machine state.
 
 use airlock_machine_core::model::{KernelPreference, ProviderReference, VmReference};
-use airlock_nix_core::identity::GuestName;
-use anyhow::{Context, Result, ensure};
+use airlock_nix_core::{configuration::topology::QubesScalar, identity::GuestName};
+use anyhow::{Result, ensure};
 use serde::Deserialize;
-use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
 
 #[derive(Deserialize)]
@@ -16,7 +15,7 @@ pub(crate) struct Topology {
     pub(super) kernels: BTreeMap<String, Kernel>,
     // Machine-level Qubes properties applied after all VM references exist.
     #[serde(default)]
-    pub(super) prefs: BTreeMap<String, Value>,
+    pub(super) prefs: BTreeMap<String, QubesScalar>,
 }
 
 #[derive(Deserialize)]
@@ -40,10 +39,10 @@ pub(crate) struct Domain {
     pub(super) prefs: ImagePreferences,
     // Airlock and upstream flags converted to Qubes string feature values.
     #[serde(default)]
-    pub(super) features: BTreeMap<String, Value>,
+    pub(super) features: BTreeMap<String, QubesScalar>,
     // Qubes service flags become features prefixed with "service.".
     #[serde(default)]
-    pub(super) services: BTreeMap<String, Value>,
+    pub(super) services: BTreeMap<String, bool>,
     // Immutable software and initial state selected for this VM.
     pub(super) backend: Backend,
 }
@@ -58,7 +57,7 @@ pub(super) struct ImagePreferences {
     kernelopts: Option<KernelPreference>,
     // Upstream properties applied directly or interpreted by the kernel adapter.
     #[serde(flatten)]
-    pub(super) other: BTreeMap<String, Value>,
+    pub(super) other: BTreeMap<String, QubesScalar>,
 }
 
 use airlock_machine_core::model::Backend;
@@ -80,13 +79,13 @@ fn safe_component(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn feature(value: &Value) -> Result<String> {
+pub(crate) fn feature(value: &QubesScalar) -> Result<String> {
     match value {
-        Value::Bool(true) => Ok("1".into()),
-        Value::Bool(false) => Ok(String::new()),
-        Value::String(s) => Ok(s.clone()),
-        Value::Number(n) => Ok(n.to_string()),
-        _ => anyhow::bail!("features must be strings, numbers or booleans"),
+        QubesScalar::Flag(true) => Ok("1".into()),
+        QubesScalar::Flag(false) => Ok(String::new()),
+        QubesScalar::Text(s) => Ok(s.clone()),
+        QubesScalar::Number(n) => Ok(n.to_string()),
+        QubesScalar::Clear => anyhow::bail!("features must be strings, numbers or booleans"),
     }
 }
 
@@ -94,7 +93,9 @@ pub(crate) fn custom_color(domain: &Domain) -> Result<Option<String>> {
     let Some(color) = domain.features.get("airlock-label-color") else {
         return Ok(None);
     };
-    let text = String::deserialize(color).context("invalid managed custom label")?;
+    let QubesScalar::Text(text) = color else {
+        anyhow::bail!("invalid managed custom label");
+    };
     ensure!(
         matches!(domain.label.as_str(), "khaki" | "light-gray")
             && text.len() == 8
@@ -102,7 +103,7 @@ pub(crate) fn custom_color(domain: &Domain) -> Result<Option<String>> {
             && text[2..].bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid managed custom label"
     );
-    Ok(Some(text))
+    Ok(Some(text.clone()))
 }
 
 pub(crate) fn kernelopts(domain: &Domain) -> Result<String> {
@@ -217,7 +218,7 @@ pub(crate) fn validate(topology: &Topology) -> Result<()> {
                 "missing GUI provider for {name}"
             );
         }
-        for value in domain.features.values().chain(domain.services.values()) {
+        for value in domain.features.values() {
             feature(value)?;
         }
     }

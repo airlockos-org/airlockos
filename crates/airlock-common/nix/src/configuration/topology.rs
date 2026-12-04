@@ -295,3 +295,30 @@ impl PrivateVolumeSetting {
         }
     }
 }
+
+/// Values accepted by upstream Qubes for preferences, properties and features.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum QubesScalar {
+    /// Explicit request to clear the setting.
+    Clear,
+    /// Boolean rendered using Qubes spelling.
+    Flag(bool),
+    /// Native string value supplied to Qubes.
+    Text(String),
+    /// Numeric setting rendered as its JSON number.
+    Number(serde_json::Number),
+}
+
+impl QubesScalar {
+    /// Convert the decoded value to an upstream command argument.
+    pub fn render(&self) -> String {
+        match self {
+            Self::Clear => "none".into(),
+            Self::Flag(true) => "True".into(),
+            Self::Flag(false) => "False".into(),
+            Self::Text(text) => text.clone(),
+            Self::Number(number) => number.to_string(),
+        }
+    }
+}

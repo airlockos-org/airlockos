@@ -955,13 +955,13 @@ pub struct MaterializedDomain {
     pub netvm: Option<String>,
     /// Qubes preference settings.
     #[serde(default, deserialize_with = "null_settings")]
-    pub prefs: BTreeMap<String, Value>,
+    pub prefs: BTreeMap<String, topology::QubesScalar>,
     /// Upstream feature extensions.
     #[serde(default, deserialize_with = "null_settings")]
-    pub features: BTreeMap<String, Value>,
+    pub features: BTreeMap<String, topology::QubesScalar>,
     /// VM service settings.
     #[serde(default, deserialize_with = "null_settings")]
-    pub services: BTreeMap<String, Value>,
+    pub services: BTreeMap<String, bool>,
     /// Device classes and assignments.
     #[serde(default, deserialize_with = "null_settings")]
     pub devices: BTreeMap<String, Value>,
@@ -970,9 +970,9 @@ pub struct MaterializedDomain {
     pub backend: MaterializedBackend,
 }
 
-fn null_settings<'de, D: serde::Deserializer<'de>>(
+fn null_settings<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     decoder: D,
-) -> std::result::Result<BTreeMap<String, Value>, D::Error> {
+) -> std::result::Result<BTreeMap<String, T>, D::Error> {
     Ok(Option::deserialize(decoder)?.unwrap_or_default())
 }
 
@@ -1088,13 +1088,13 @@ impl MaterializedDomain {
             netvm: Option<String>,
             /// Upstream preferences.
             #[serde(default, deserialize_with = "null_settings")]
-            prefs: BTreeMap<String, Value>,
+            prefs: BTreeMap<String, topology::QubesScalar>,
             /// Upstream features.
             #[serde(default, deserialize_with = "null_settings")]
-            features: BTreeMap<String, Value>,
+            features: BTreeMap<String, topology::QubesScalar>,
             /// Upstream services.
             #[serde(default, deserialize_with = "null_settings")]
-            services: BTreeMap<String, Value>,
+            services: BTreeMap<String, bool>,
             /// Upstream device assignments.
             #[serde(default, deserialize_with = "null_settings")]
             devices: BTreeMap<String, Value>,

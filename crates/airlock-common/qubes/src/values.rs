@@ -1,6 +1,6 @@
 //! Convert declarative data at the Python boundary without evaluating source text.
 
-use airlock_machine_core::qubes_snapshot::VolumeIdentity;
+use airlock_machine_core::{model::QubesScalar, qubes_snapshot::VolumeIdentity};
 use anyhow::{Result, bail};
 use pyo3::{
     prelude::*,
@@ -13,15 +13,7 @@ pub fn python<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>
     Ok(match value {
         Value::Null => py.None().into_bound(py),
         Value::Bool(value) => value.into_pyobject(py)?.to_owned().into_any(),
-        Value::Number(value) => {
-            if let Some(value) = value.as_i64() {
-                value.into_pyobject(py)?.into_any()
-            } else if let Some(value) = value.as_u64() {
-                value.into_pyobject(py)?.into_any()
-            } else {
-                value.as_f64().unwrap().into_pyobject(py)?.into_any()
-            }
-        }
+        Value::Number(value) => python_number(py, value)?,
         Value::String(value) => value.into_pyobject(py)?.into_any(),
         Value::Array(values) => {
             let items = values
@@ -39,6 +31,26 @@ pub fn python<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>
             dictionary.into_any()
         }
     })
+}
+
+/// Pass scalar property values to Qubes' upstream Python setters.
+pub fn scalar<'py>(py: Python<'py>, value: &QubesScalar) -> PyResult<Bound<'py, PyAny>> {
+    Ok(match value {
+        QubesScalar::Clear => py.None().into_bound(py),
+        QubesScalar::Flag(value) => value.into_pyobject(py)?.to_owned().into_any(),
+        QubesScalar::Text(value) => value.into_pyobject(py)?.into_any(),
+        QubesScalar::Number(value) => python_number(py, value)?,
+    })
+}
+
+fn python_number<'py>(py: Python<'py>, value: &serde_json::Number) -> PyResult<Bound<'py, PyAny>> {
+    if let Some(value) = value.as_i64() {
+        Ok(value.into_pyobject(py)?.into_any())
+    } else if let Some(value) = value.as_u64() {
+        Ok(value.into_pyobject(py)?.into_any())
+    } else {
+        Ok(value.as_f64().unwrap().into_pyobject(py)?.into_any())
+    }
 }
 
 /// Replace Qubes pool/volume references with identities and reject unknown object types.

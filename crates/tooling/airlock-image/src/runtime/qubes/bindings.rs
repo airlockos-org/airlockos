@@ -1,11 +1,11 @@
 //! Call Qubes' offline object API directly while retaining its Python-owned references.
 
 use super::{Created, Defaults, Label, VmObservation, VmPlan};
+use airlock_nix_core::configuration::topology::QubesScalar;
 use airlock_qubes::{snapshot, values};
 use anyhow::{Context, Result};
 use pyo3::{prelude::*, types::PyDict};
 use serde::Serialize;
-use serde_json::Value;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -118,8 +118,8 @@ impl<'py> Session<'py> {
         )?);
         session.app()?.setattr("events_enabled", false)?;
         session.app_properties(&BTreeMap::from([
-            ("default_kernel".into(), Value::from("")),
-            ("default_template".into(), Value::Null),
+            ("default_kernel".into(), QubesScalar::Text(String::new())),
+            ("default_template".into(), QubesScalar::Clear),
         ]))?;
 
         Ok(session)
@@ -209,7 +209,7 @@ impl<'py> Session<'py> {
             .app()?
             .call_method("add_new_vm", (&plan.class,), Some(&options))?;
         vm.setattr("events_enabled", false)?;
-        properties(&vm, &BTreeMap::from([("netvm".into(), Value::Null)]))?;
+        properties(&vm, &BTreeMap::from([("netvm".into(), QubesScalar::Clear)]))?;
 
         Ok(Created {
             directory: vm.getattr("dir_path")?.extract()?,
@@ -218,7 +218,7 @@ impl<'py> Session<'py> {
     }
 
     /// Set a VM's validated properties through upstream descriptors.
-    pub(super) fn vm_properties(&self, name: &str, values: &BTreeMap<String, Value>) -> Result<()> {
+    pub(super) fn vm_properties(&self, name: &str, values: &BTreeMap<String, QubesScalar>) -> Result<()> {
         properties(&self.vm(name)?, values).with_context(|| format!("set properties for {name}"))
     }
 
@@ -229,7 +229,7 @@ impl<'py> Session<'py> {
     }
 
     /// Set machine-wide preferences through upstream descriptors.
-    pub(super) fn app_properties(&self, values: &BTreeMap<String, Value>) -> Result<()> {
+    pub(super) fn app_properties(&self, values: &BTreeMap<String, QubesScalar>) -> Result<()> {
         properties(self.app()?, values)
     }
 
@@ -246,16 +246,17 @@ impl<'py> Session<'py> {
         &self,
         vm: &str,
         name: &str,
-        config: &Value,
+        config: &impl Serialize,
         create: bool,
     ) -> Result<Option<PathBuf>> {
         let vm = self.vm(vm)?;
+        let config = serde_json::to_value(config)?;
         // Upstream constructors may mutate their argument; keep the persisted copy independent.
         vm.getattr("volume_config")?
-            .set_item(name, values::python(self.py, config)?)?;
+            .set_item(name, values::python(self.py, &config)?)?;
         let volume = vm
             .getattr("storage")?
-            .call_method1("init_volume", (name, values::python(self.py, config)?))?;
+            .call_method1("init_volume", (name, values::python(self.py, &config)?))?;
         if !create {
             return Ok(None);
         }
@@ -390,10 +391,10 @@ impl Drop for Session<'_> {
 }
 
 /// Validate each property name before invoking its upstream setter.
-fn properties(target: &Bound<'_, PyAny>, values: &BTreeMap<String, Value>) -> Result<()> {
+fn properties(target: &Bound<'_, PyAny>, values: &BTreeMap<String, QubesScalar>) -> Result<()> {
     for (name, value) in values {
         target.call_method1("property_get_def", (name,))?;
-        target.setattr(name, values::python(target.py(), value)?)?;
+        target.setattr(name, values::scalar(target.py(), value)?)?;
     }
     Ok(())
 }

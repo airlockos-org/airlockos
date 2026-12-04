@@ -6,6 +6,7 @@ use crate::support::run;
 use anyhow::{Context, Result, ensure};
 use pyo3::Python;
 use serde::{Deserialize, Serialize};
+use airlock_nix_core::configuration::topology::QubesScalar;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -137,7 +138,7 @@ fn image_path(root: &Path, path: &Path) -> Result<()> {
 pub(super) fn assemble(
     root: &Path,
     plans: &[VmPlan],
-    prefs: &BTreeMap<String, Value>,
+    prefs: &BTreeMap<String, QubesScalar>,
 ) -> Result<BTreeMap<String, VmObservation>> {
     // Qubes configuration and extension discovery are process-global Python state.
     // Serialize sessions before attaching so another caller cannot wait with the GIL held.
@@ -157,7 +158,7 @@ pub(super) fn assemble(
 fn assemble_objects(
     root: &Path,
     plans: &[VmPlan],
-    prefs: &BTreeMap<String, Value>,
+    prefs: &BTreeMap<String, QubesScalar>,
     session: &mut Session<'_>,
 ) -> Result<BTreeMap<String, VmObservation>> {
     let defaults = session.defaults()?;
@@ -186,8 +187,8 @@ fn assemble_objects(
 
     for vm in plans {
         let mut values = vm.prefs.clone();
-        values.insert("kernel".into(), Value::from(vm.kernel.clone()));
-        values.insert("kernelopts".into(), Value::from(vm.kernelopts.clone()));
+        values.insert("kernel".into(), QubesScalar::Text(vm.kernel.clone()));
+        values.insert("kernelopts".into(), QubesScalar::Text(vm.kernelopts.clone()));
         session.vm_properties(&vm.name, &values)?;
         session.features(vm)?;
 
@@ -230,7 +231,7 @@ fn assemble_objects(
             session.volume(
                 &vm.name,
                 &config.name,
-                &serde_json::to_value(config)?,
+                config,
                 false,
             )?;
         }
@@ -244,10 +245,16 @@ fn assemble_objects(
         if vm.netvm.is_inherited() {
             session.inherit_netvm(&vm.name)?;
         } else {
-            providers.insert("netvm".into(), serde_json::to_value(&vm.netvm)?);
+            let provider = vm.netvm.as_deref().map_or(QubesScalar::Clear, |name| {
+                QubesScalar::Text(name.into())
+            });
+            providers.insert("netvm".into(), provider);
         }
         if !vm.guivm.is_inherited() {
-            providers.insert("guivm".into(), serde_json::to_value(&vm.guivm)?);
+            let provider = vm.guivm.as_deref().map_or(QubesScalar::Clear, |name| {
+                QubesScalar::Text(name.into())
+            });
+            providers.insert("guivm".into(), provider);
         }
         session.vm_properties(&vm.name, &providers)?;
     }

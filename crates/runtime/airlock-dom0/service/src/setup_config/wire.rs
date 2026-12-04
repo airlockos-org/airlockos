@@ -49,32 +49,7 @@ impl BootDomain {
     }
 }
 
-/// Values accepted by upstream Qubes for preferences, properties and features.
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub(super) enum QubesScalar {
-    /// Explicit request to clear the setting.
-    Clear,
-    /// Boolean rendered using Qubes spelling.
-    Flag(bool),
-    /// Native string value supplied to Qubes.
-    Text(String),
-    /// Numeric setting rendered as its JSON number.
-    Number(serde_json::Number),
-}
-
-impl QubesScalar {
-    /// Convert the decoded value to an upstream command argument.
-    pub(super) fn render(&self) -> String {
-        match self {
-            Self::Clear => "none".into(),
-            Self::Flag(true) => "True".into(),
-            Self::Flag(false) => "False".into(),
-            Self::Text(text) => text.clone(),
-            Self::Number(number) => number.to_string(),
-        }
-    }
-}
+pub(super) use airlock_nix_core::configuration::topology::QubesScalar;
 
 #[derive(Deserialize)]
 pub(super) struct BackendMarker {
