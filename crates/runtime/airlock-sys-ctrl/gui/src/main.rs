@@ -25,7 +25,8 @@ use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 
 /// Human choice stored by local review tooling or returned to the launch controller.
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, serde::Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
 pub enum Decision {
     Approve,
     Reject,

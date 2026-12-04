@@ -87,7 +87,7 @@ pub struct Controller {
     /// Controller launch session, absent in standalone local review mode.
     approval: Option<Session>,
     /// Most recent local decision record shown to the user.
-    receipt: Option<serde_json::Value>,
+    receipt: Option<crate::model::LocalDecision>,
     /// Copied-item label and expiry time for temporary clipboard feedback.
     copy_feedback: Option<(&'static str, f64)>,
     /// User-facing diagnostic from the most recent failed action.

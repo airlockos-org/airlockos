@@ -3,6 +3,7 @@
 
 use crate::model::Review;
 use airlock_nix_core::{
+    identity::{GuestName, ReviewId},
     review::{DeploymentTarget, ResponseSchema, ReviewRequest, ReviewResponse, Scope},
     state::read_json,
 };
@@ -102,14 +103,32 @@ impl Session {
             DeploymentTarget::Guest(name) => ("guest", Some(name)),
         };
 
+        #[derive(serde::Serialize)]
+        struct ClipboardScope<'a> {
+            /// Review request bound to the source and displayed permissions.
+            request_id: &'a ReviewId,
+            /// Whether planning affects the whole machine or one guest.
+            family: &'static str,
+            /// Guest selected for guest-only planning.
+            target: Option<&'a GuestName>,
+            /// Allowed changes entered in the current review window.
+            scope: Option<Scope>,
+            /// Operator-facing explanation of reboot handling.
+            system_reboot: &'static str,
+            /// What the operator is allowing while the final plan is still being computed.
+            purpose: &'static str,
+        }
+
         let mut report = base_report.to_owned();
         report.push_str("\n## Approval scope\n\n");
-        report.push_str(&serde_json::to_string_pretty(&serde_json::json!({
-            "request_id": self.request.request_id(), "family": family,
-            "target": target, "scope": self.scope(),
-            "system_reboot": REBOOT_NOTICE,
-            "purpose": "Approval permits evaluation, building and deployment within this scope, including changes that require a reboot. The final deployment plan is not yet known."
-        }))?);
+        report.push_str(&serde_json::to_string_pretty(&ClipboardScope {
+            request_id: self.request.request_id(),
+            family,
+            target,
+            scope: self.scope(),
+            system_reboot: REBOOT_NOTICE,
+            purpose: "Approval permits evaluation, building and deployment within this scope, including changes that require a reboot. The final deployment plan is not yet known.",
+        })?);
         report.push('\n');
         Ok(report)
     }

@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,10 +40,14 @@ pub struct PlanDocument {
 }
 
 /// Lifecycle fields available in both bare and wrapped saved plans.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct PlanPreview {
     /// Candidate revision when the plan reports one.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     revision: Option<String>,
     /// Guests whose configured state differs from the baseline.
     pub changed: Vec<String>,
@@ -52,18 +56,37 @@ pub struct PlanPreview {
     /// Guests started in the supplied order.
     pub start: Vec<String>,
     /// Retired guests, with omission distinct from an explicitly empty list.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub retire: Option<Vec<String>>,
     /// Restored guests, with omission distinct from an explicitly empty list.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub restore: Option<Vec<String>>,
     /// Extra impact names checked on ingress and retained in the full source document.
-    #[serde(rename = "stage", default, deserialize_with = "present")]
+    #[serde(
+        rename = "stage",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     _stage: Option<Vec<String>>,
     /// Additional guest names checked on ingress for the complete supplied plan.
-    #[serde(rename = "affected", default, deserialize_with = "present")]
+    #[serde(
+        rename = "affected",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     _affected: Option<Vec<String>>,
     /// Reboot requirement, absent when the plan cannot establish it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub host_reboot_required: Option<bool>,
 }
 
@@ -167,6 +190,69 @@ pub struct Review {
     pub deployment: Option<PlanDocument>,
     /// Digest binding the decision to the complete displayed review record.
     pub fingerprint: String,
+}
+
+/// Local audit receipt recording a human decision on the material displayed.
+#[derive(Serialize)]
+pub struct LocalDecision {
+    /// Wire version of the local audit record.
+    schema: &'static str,
+    /// Authority scope carried by a purely local decision.
+    authority: &'static str,
+    /// Human choice about this review.
+    decision: Decision,
+    /// Digest of the complete material displayed.
+    review_fingerprint: String,
+    /// Source commit used for the baseline.
+    baseline_revision: String,
+    /// Candidate commit presented to the reviewer.
+    candidate_revision: String,
+    /// Dependency lock digest, absent in a source tree without flake.lock.
+    lock_hash: Option<String>,
+    /// Supplied plan with its original fields retained intact.
+    deployment: Option<PlanDocument>,
+    /// Seconds since the Unix epoch when the receipt was created.
+    recorded_at_unix: u64,
+}
+
+#[derive(Serialize)]
+struct ClipboardIdentities<'a> {
+    /// Wire version of the review model.
+    schema: &'static str,
+    /// Whether the review came from a repository or the embedded demo.
+    mode: &'static str,
+    /// Repository path, when supplied.
+    repository: Option<&'a str>,
+    /// Commit and subject of the baseline.
+    baseline: &'a Revision,
+    /// Commit and subject of the proposed source.
+    candidate: &'a Revision,
+    /// Digest of the candidate dependency lock, when present.
+    lock_hash: Option<&'a str>,
+    /// Digest binding the entire review.
+    fingerprint: &'a str,
+}
+
+#[derive(Serialize)]
+struct ClipboardFile<'a> {
+    /// Repository-relative path shown in the review.
+    path: &'a str,
+    /// Git classification of this change.
+    status: &'a str,
+    /// Baseline mode when present.
+    old_mode: Option<&'a str>,
+    /// Candidate mode when present.
+    new_mode: Option<&'a str>,
+    /// Baseline blob identity when present.
+    old_oid: Option<&'a str>,
+    /// Candidate blob identity when present.
+    new_oid: Option<&'a str>,
+    /// Why the diff could not display this file, when applicable.
+    opaque: Option<&'a str>,
+    /// Number of added lines in the patch.
+    additions: usize,
+    /// Number of removed lines in the patch.
+    deletions: usize,
 }
 
 #[derive(Clone)]
@@ -433,24 +519,24 @@ impl Review {
     }
 
     /// Create a local decision record bound to the review fingerprint; grant no deployment authority.
-    pub fn receipt(&self, decision: Decision) -> Result<Value> {
+    pub fn receipt(&self, decision: Decision) -> Result<LocalDecision> {
         if matches!(decision, Decision::Approve)
             && let Some(reason) = self.approval_blocker()
         {
             bail!("{reason}");
         }
 
-        Ok(json!({
-            "schema": "airlock.ctrl-local-decision.v1",
-            "authority": "local-review-only",
-            "decision": match decision { Decision::Approve => "approve", Decision::Reject => "reject" },
-            "review_fingerprint": self.fingerprint,
-            "baseline_revision": self.baseline.commit,
-            "candidate_revision": self.candidate.commit,
-            "lock_hash": self.lock_hash,
-            "deployment": self.deployment,
-            "recorded_at_unix": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-        }))
+        Ok(LocalDecision {
+            schema: "airlock.ctrl-local-decision.v1",
+            authority: "local-review-only",
+            decision,
+            review_fingerprint: self.fingerprint.clone(),
+            baseline_revision: self.baseline.commit.clone(),
+            candidate_revision: self.candidate.commit.clone(),
+            lock_hash: self.lock_hash.clone(),
+            deployment: self.deployment.clone(),
+            recorded_at_unix: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+        })
     }
 
     /// Write a unique local decision receipt and return its path without overwriting an earlier decision.
@@ -489,32 +575,30 @@ impl Review {
     pub fn clipboard_report(&self) -> Result<String> {
         let patch = self.patch()?;
         let effects = self.plan().map(PlannedEffects::from_plan);
-        let identities = json!({
-            "schema": self.schema,
-            "mode": self.mode,
-            "repository": self.repository,
-            "baseline": self.baseline,
-            "candidate": self.candidate,
-            "lock_hash": self.lock_hash,
-            "fingerprint": self.fingerprint,
-        });
+        let identities = ClipboardIdentities {
+            schema: self.schema,
+            mode: self.mode,
+            repository: self.repository.as_deref(),
+            baseline: &self.baseline,
+            candidate: &self.candidate,
+            lock_hash: self.lock_hash.as_deref(),
+            fingerprint: &self.fingerprint,
+        };
 
         // Keep source text in the patch rather than cloning it into metadata.
         let files = self
             .files
             .iter()
-            .map(|file| {
-                json!({
-                    "path": file.path,
-                    "status": file.status,
-                    "old_mode": file.old_mode,
-                    "new_mode": file.new_mode,
-                    "old_oid": file.old_oid,
-                    "new_oid": file.new_oid,
-                    "opaque": file.opaque,
-                    "additions": file.additions,
-                    "deletions": file.deletions,
-                })
+            .map(|file| ClipboardFile {
+                path: &file.path,
+                status: &file.status,
+                old_mode: file.old_mode.as_deref(),
+                new_mode: file.new_mode.as_deref(),
+                old_oid: file.old_oid.as_deref(),
+                new_oid: file.new_oid.as_deref(),
+                opaque: file.opaque.as_deref(),
+                additions: file.additions,
+                deletions: file.deletions,
             })
             .collect::<Vec<_>>();
 
@@ -696,6 +780,39 @@ pub fn rules() -> &'static [&'static str] {
             .collect();
         files.sort_by(|left, right| left.path.cmp(&right.path));
 
+        #[derive(Serialize)]
+        struct DemoPlan {
+            /// Lifecycle changes shown in the example.
+            plan: PlanPreview,
+            /// Example state displayed alongside the changes.
+            phase: &'static str,
+            /// Marks the supplied plan as demonstration data.
+            example: bool,
+        }
+
+        let plan = DemoPlan {
+            plan: PlanPreview {
+                revision: None,
+                changed: ["sys-ctrl", "usr-home", "usr-media"]
+                    .map(String::from)
+                    .into(),
+                stop: ["usr-home", "sys-ctrl"].map(String::from).into(),
+                start: ["sys-ctrl", "usr-home", "usr-media"]
+                    .map(String::from)
+                    .into(),
+                retire: Some(Vec::new()),
+                restore: Some(Vec::new()),
+                _stage: None,
+                _affected: None,
+                host_reboot_required: Some(false),
+            },
+            phase: "prepared",
+            example: true,
+        };
+        let original = serde_json::to_value(plan).expect("the embedded plan is serializable");
+        let deployment = PlanDocument::decode(original, "example-candidate", None)
+            .expect("the embedded plan is valid");
+
         let mut review = Self {
             schema: "airlock.ctrl-local-review.v1",
             mode: "demo",
@@ -711,10 +828,7 @@ pub fn rules() -> &'static [&'static str] {
             },
             lock_hash: None,
             files,
-            deployment: Some(PlanDocument::decode(
-                json!({"plan": {"changed": ["sys-ctrl", "usr-home", "usr-media"], "stop": ["usr-home", "sys-ctrl"], "start": ["sys-ctrl", "usr-home", "usr-media"], "retire": [], "restore": [], "host_reboot_required": false}, "phase": "prepared", "example": true}),
-                "example-candidate", None,
-            ).expect("embedded demonstration plan is valid")),
+            deployment: Some(deployment),
             fingerprint: String::new(),
         };
         review.fingerprint = review.calculate_fingerprint().unwrap();
