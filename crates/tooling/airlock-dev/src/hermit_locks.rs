@@ -4,6 +4,7 @@
 
 use crate::support;
 use anyhow::{Context, Result, ensure};
+use serde::Serialize;
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 /// Read a source-owned lock/manifest through the maintained TOML implementation.
@@ -87,9 +88,19 @@ fn catalog(kernel: &toml::Value, application: &toml::Value) -> Result<String> {
             }
         }
     }
-    Ok(toml::to_string(
-        &serde_json::json!({"version":4, "package":packages.into_values().collect::<Vec<_>>()}),
-    )?)
+    #[derive(Serialize)]
+    struct Catalog {
+        /// Cargo lockfile format used for the vendor catalog.
+        version: u8,
+        /// Cargo-owned package coordinates, including upstream extension fields.
+        #[serde(rename = "package")]
+        packages: Vec<toml::Value>,
+    }
+
+    Ok(toml::to_string(&Catalog {
+        version: 4,
+        packages: packages.into_values().collect(),
+    })?)
 }
 
 /// Regenerate source-owned locks only; no image evaluation, build, test or deployment occurs.
@@ -126,10 +137,55 @@ pub(crate) fn run(root: &Path, integration: &Path) -> Result<u8> {
                 .arg(directory.join(".hermit-xen/crates")),
         )?;
         fs::copy(root.join("crates/Cargo.lock"), directory.join("Cargo.lock"))?;
-        let workspace = serde_json::json!({
-            "workspace":{"resolver":"3", "members":source.members.iter().map(|member| format!("crates/{member}")).collect::<Vec<_>>(), "exclude":[".hermit-xen/crates/xen-transport"]},
-            "profile":{"release":{"debug":2,"strip":false}}
-        });
+        #[derive(Serialize)]
+        struct ProjectedCargo {
+            /// Build profiles retained in the projected manifest.
+            profile: Profiles,
+            /// Explicit Cargo membership and resolution settings.
+            workspace: Workspace,
+        }
+
+        #[derive(Serialize)]
+        struct Profiles {
+            /// Release options matching the production build.
+            release: ReleaseProfile,
+        }
+
+        #[derive(Serialize)]
+        struct ReleaseProfile {
+            /// Keep full debug information in the release artifact.
+            debug: u8,
+            /// Keep debuginfo and symbols in the executable.
+            strip: bool,
+        }
+
+        #[derive(Serialize)]
+        struct Workspace {
+            /// Vendored transport lives outside the application workspace membership.
+            exclude: [&'static str; 1],
+            /// Only the application and its owned build inputs participate.
+            members: Vec<String>,
+            /// Cargo edition resolver used by the production workspace.
+            resolver: &'static str,
+        }
+
+        let workspace = ProjectedCargo {
+            profile: Profiles {
+                release: ReleaseProfile {
+                    debug: 2,
+                    strip: false,
+                },
+            },
+            workspace: Workspace {
+                exclude: [".hermit-xen/crates/xen-transport"],
+                members: source
+                    .members
+                    .iter()
+                    .map(|member| format!("crates/{member}"))
+                    .collect(),
+                resolver: "3",
+            },
+        };
         fs::write(directory.join("Cargo.toml"), toml::to_string(&workspace)?)?;
         support::output(
             Command::new("cargo")

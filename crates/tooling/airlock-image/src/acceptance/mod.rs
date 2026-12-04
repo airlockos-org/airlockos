@@ -15,7 +15,9 @@ use airlock_nix_core::{
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -554,15 +556,25 @@ fn lock(path: &Path, reason: &str) -> Result<File> {
         );
     }
 
+    #[derive(Serialize)]
+    struct LockOwner<'a> {
+        /// Process that acquired the offline acceptance lock.
+        pid: u32,
+        /// Tool that published the owner metadata.
+        entity: &'static str,
+        /// Operator-facing purpose of the acceptance run.
+        reason: &'a str,
+    }
+
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
     serde_json::to_writer(
         &mut file,
-        &json!({
-            "pid": std::process::id(),
-            "entity": "airlock-image-check",
-            "reason": reason,
-        }),
+        &LockOwner {
+            pid: std::process::id(),
+            entity: "airlock-image-check",
+            reason,
+        },
     )?;
     file.write_all(b"\n")?;
     file.sync_all()?;

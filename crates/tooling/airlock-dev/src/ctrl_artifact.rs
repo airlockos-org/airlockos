@@ -5,7 +5,6 @@ use airlock_nix_core::{identity::FileHash, state::read_json};
 use anyhow::{Context, Result, ensure};
 use clap::{Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -163,7 +162,15 @@ pub(crate) fn execute(root: &Path, action: Action) -> Result<()> {
                 airlock_dev_paths::path("AIRLOCK_LOG_DIR", "logs")?.join("ctrl-build.json");
             let record = read_json(&receipt, 32 * 1024 * 1024)
                 .context("GUI build receipt missing; run make ctrl-build")?;
-            support::print(&json!({"binary": verify(root, &record, binary.as_deref())?}))
+            #[derive(Serialize)]
+            struct VerifiedGui {
+                /// Canonical executable matching the prepared GUI receipt.
+                binary: PathBuf,
+            }
+
+            support::print(&VerifiedGui {
+                binary: verify(root, &record, binary.as_deref())?,
+            })
         }
         Action::Record { binary } => record(root, &binary, sources(root)?),
         Action::Build { builder } => {

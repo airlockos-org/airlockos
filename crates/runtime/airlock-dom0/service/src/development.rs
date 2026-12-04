@@ -6,14 +6,16 @@ use airlock_machine_core::{
     model::{MANIFEST_SCHEMA, Manifest, Record, Selection, Topology},
 };
 use airlock_nix_core::{
-    admission::AdmissionReceipt, configuration::record_digest, identity::GuestName,
+    admission::AdmissionReceipt,
+    configuration::record_digest,
+    identity::{GitRevision, GuestName, LockHash},
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -157,11 +159,35 @@ airlock artifact send --domain usr-assistant --system {system} --closure-source 
     fs::create_dir_all(work)?;
     // Preserve the original topology and the disposable command's local path spelling.
     let mut updated = topology;
-    updated["domains"]["usr-assistant"]["backend"]["store"]["source"] = json!(closure);
+    updated["domains"]["usr-assistant"]["backend"]["store"]["source"] = Value::from(closure);
     state::save(&work.join("topology.json"), &updated)?;
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SmokeRelease {
+        /// Machine release envelope expected by the administrative apply command.
+        schema: &'static str,
+        /// Development profile used only by the pool admission smoke operation.
+        profile: &'static str,
+        /// Running system retained as the host baseline.
+        host: PathBuf,
+        /// Setup program supplied by the running system.
+        setup: PathBuf,
+        /// Fixed revision used by the development-only transport.
+        revision: GitRevision,
+        /// Fixed dependency identity used by the development-only transport.
+        lock_hash: LockHash,
+    }
+
     state::save(
         &work.join("release.json"),
-        &json!({"schema":"airlock.machine-release.v1","profile":"vm-pool-admission-test","host":fs::canonicalize("/run/current-system")?,"setup":fs::canonicalize("/run/current-system/sw/bin/airlock-setup-config")?,"revision":"1".repeat(40),"lockHash":"2".repeat(64)}),
+        &SmokeRelease {
+            schema: MANIFEST_SCHEMA,
+            profile: "vm-pool-admission-test",
+            host: fs::canonicalize("/run/current-system")?,
+            setup: fs::canonicalize("/run/current-system/sw/bin/airlock-setup-config")?,
+            revision: "1".repeat(40).parse()?,
+            lock_hash: "2".repeat(64).parse()?,
+        },
     )?;
     let executable = std::env::current_exe()?;
     let executable = executable.to_str().context("coordinator executable")?;

@@ -9,6 +9,7 @@ use airlock_nix_core::{
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use serde_json::json;
 use std::{
     fs::{self, File, Permissions},
@@ -338,13 +339,38 @@ store_formats=erofs
                 .arg(&image)
                 .arg("--output")
                 .arg(metadata.join("root.json")))?;
+            #[derive(Serialize)]
+            struct ClosureRootLayout {
+                /// Format version of the reproducible root image manifest.
+                schema: &'static str,
+                /// Image filename relative to the output directory.
+                image: &'static str,
+                /// Whether the guest filesystem already contains a Nix store.
+                contains_store: bool,
+                /// Init entry point inside the guest filesystem.
+                init: &'static str,
+                /// Mountpoint for the externally supplied store.
+                store_mountpoint: &'static str,
+                /// Default guest device for the store metadata image.
+                store_device_default: &'static str,
+                /// Default guest device for the store's external file data.
+                store_blob_device_default: &'static str,
+                /// Filesystem formats accepted by this guest image.
+                store_formats: [&'static str; 1],
+            }
+
             write_json(
                 &out.join("manifest.json"),
-                &json!({
-                    "schema": "airlock.nix-closure-root-image.v1", "image": "root.img", "contains_store": false,
-                    "init": "/sbin/init", "store_mountpoint": "/nix/store", "store_device_default": "/dev/xvde",
-                    "store_blob_device_default": "/dev/xvdf", "store_formats": ["erofs"],
-                }),
+                &serde_json::to_value(ClosureRootLayout {
+                    schema: "airlock.nix-closure-root-image.v1",
+                    image: "root.img",
+                    contains_store: false,
+                    init: "/sbin/init",
+                    store_mountpoint: "/nix/store",
+                    store_device_default: "/dev/xvde",
+                    store_blob_device_default: "/dev/xvdf",
+                    store_formats: ["erofs"],
+                })?,
             )
         }
         Operation::HermitArtifact {
