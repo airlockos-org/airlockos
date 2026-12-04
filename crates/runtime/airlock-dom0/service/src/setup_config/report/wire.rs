@@ -99,9 +99,12 @@ pub(in crate::setup_config) struct VmAction {
     /// Explanation for deferred or partially applied changes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::setup_config) reason: Option<String>,
-    /// Setting names, displayed values, and operator diagnostics.
-    #[serde(flatten)]
-    pub(in crate::setup_config) details: BTreeMap<String, Value>,
+    /// Rendered setting value supplied by reconciliation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::setup_config) value: Option<String>,
+    /// Observed power state when this change needs a restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::setup_config) state: Option<String>,
 }
 
 impl VmAction {
@@ -118,7 +121,8 @@ impl VmAction {
             domain: self.domain.as_ref().map(ToString::to_string),
             field: self.field,
             reason: self.reason,
-            details: self.details,
+            value: self.value,
+            state: self.state,
         }
     }
 }
@@ -147,9 +151,12 @@ pub(crate) struct SetupEvent {
     /// Reported reason a change requires further work.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Details such as displayed values or an observed domain state.
-    #[serde(flatten)]
-    pub details: BTreeMap<String, Value>,
+    /// Rendered setting value reported by the helper.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Observed guest power state, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 impl SetupEvent {
@@ -376,7 +383,7 @@ pub(crate) struct SetupReport {
     /// Required restart/deferred-work evidence.
     pub restart_actions: Vec<SetupEvent>,
     /// Required unsupported-work evidence.
-    pub unsupported_domains: Vec<Value>,
+    pub unsupported_domains: Vec<GuestName>,
     /// Explicit remaining-work flag; missing never means false.
     pub restart_required: bool,
     /// Run for which helper aggregation has already completed.

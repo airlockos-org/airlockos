@@ -13,7 +13,6 @@ use crate::{
 };
 use airlock_deployment_core::configuration::{self, Definition, Helper, Kind, Setting};
 use serde::Deserialize;
-use serde_json::Value;
 use std::{collections::BTreeMap, ffi::OsString, path::Path, time::Duration};
 
 /// The configuration portion of a topology, including supported partial setup inputs.
@@ -591,7 +590,8 @@ fn reconcile_setting(
                 restart: None,
                 field: Some("netvm".into()),
                 reason: Some("external NetVM does not exist yet; create the stock Qubes domain and rerun setup-config".into()),
-                details: BTreeMap::from([("value".into(), Value::from(setting.value.as_str()))]),
+                value: Some(setting.value.clone()),
+                state: None,
             };
             super::report::append(log, "rust-vm-actions.jsonl", &event)?;
             return Ok(());
@@ -754,10 +754,6 @@ fn event(
     value: &str,
     restart: bool,
 ) -> Result<()> {
-    let mut details = BTreeMap::from([("value".into(), Value::from(value))]);
-    if restart {
-        details.insert("state".into(), Value::from("Running"));
-    }
     let event = VmAction {
         kind,
         action,
@@ -767,7 +763,8 @@ fn event(
         reason: restart.then(|| {
             "domain is running; restart required for this change to fully take effect".into()
         }),
-        details,
+        value: Some(value.into()),
+        state: restart.then(|| "Running".into()),
     };
     super::report::append(directory, "rust-vm-actions.jsonl", &event)
 }

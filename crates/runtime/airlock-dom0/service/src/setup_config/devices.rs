@@ -10,7 +10,6 @@ use airlock_deployment_core::devices::{Assignment, Definition, Matching, Mode, O
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -399,7 +398,8 @@ pub(crate) fn apply_deployment(
             restart: Some(false),
             field: Some("pci".into()),
             reason: None,
-            details: BTreeMap::from([("value".into(), Value::from(target))]),
+            value: Some(target),
+            state: None,
         };
         super::report::append(log, "rust-vm-actions.jsonl", &event)?;
     }

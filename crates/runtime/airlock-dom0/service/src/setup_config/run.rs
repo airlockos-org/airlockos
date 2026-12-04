@@ -649,8 +649,8 @@ mod tests {
             })?;
             assert!(dispatched);
             assert_eq!(
-                session.result.live_actions.last().unwrap().details["value"],
-                json!(target)
+                session.result.live_actions.last().unwrap().value.as_deref(),
+                target.to_str()
             );
         }
         assert!(!target.exists());

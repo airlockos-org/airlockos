@@ -185,16 +185,14 @@ impl Session {
         field: &str,
         value: &str,
     ) -> Result<SetupEvent> {
-        let mut event = SetupEvent {
+        let event = SetupEvent {
             kind: Some(kind.into()),
             action: Some(action.into()),
             domain: (!domain.is_empty()).then(|| domain.into()),
             field: (!field.is_empty()).then(|| field.into()),
+            value: (!value.is_empty()).then(|| value.into()),
             ..SetupEvent::default()
         };
-        if !value.is_empty() {
-            event.details.insert("value".into(), value.into());
-        }
         self.result.live_actions.push(event.clone());
         super::report::append(&self.directory, "setup-config-live-actions.jsonl", &event)?;
         Ok(event)
@@ -233,7 +231,8 @@ impl Session {
             domain: Some(domain.into()),
             field: Some(field.into()),
             reason: Some("domain is running; stop it and re-run setup-config for this storage change to take effect".into()),
-            details: [("value".into(), value.into()), ("state".into(), state.into())].into(),
+            value: Some(value.into()),
+            state: Some(state),
             ..SetupEvent::default()
         };
         event.require_restart();
@@ -270,7 +269,7 @@ impl Session {
         let mut event = self.action(kind, "set", domain, key, value)?;
         if self.apply && self.state(domain).is_ok_and(|state| state == "Running") {
             event.require_restart();
-            event.details.insert("state".into(), "Running".into());
+            event.state = Some("Running".into());
             self.result.restart_actions.push(event.clone());
             self.result.restart_required = true;
             super::report::append(
