@@ -4,8 +4,7 @@
 
 use super::{Result, digest, output};
 use airlock_build::{crate_graph, git_sources};
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 #[derive(Deserialize)]
@@ -26,6 +25,33 @@ struct Package {
     version: String,
     /// Cargo-selected manifest inside the explicitly supplied vendor tree.
     manifest_path: std::path::PathBuf,
+}
+
+/// Pin a locally vendored directory to the Git revision selected by Cargo.
+#[derive(Serialize)]
+struct GitCrate {
+    /// Repository URL reviewed for source replacement.
+    repository: &'static str,
+    /// Exact upstream revision named by the lockfile.
+    revision: &'static str,
+    /// Vendored directory relative to the captured workspace.
+    path: String,
+}
+
+#[derive(Serialize)]
+struct PreparationReceipt<'a> {
+    /// Wire version of the crate graph preparation receipt.
+    schema: &'static str,
+    /// Version output from the crate2nix generator.
+    generator: &'a str,
+    /// Digest of the generator executable used for preparation.
+    generator_sha256: String,
+    /// Digest of the application workspace lock used during resolution.
+    workspace_lock: String,
+    /// Digest of the independent packer workspace lock.
+    packer_lock: String,
+    /// Feature selection used to discover dependency recipes.
+    discovery: &'static str,
 }
 
 /// Generate recipes for one captured workspace. Keep CLI paths relative so random staging
@@ -116,11 +142,11 @@ replace-with = "airlock-admitted"
             if git_crates
                 .insert(
                     name,
-                    json!({
-                        "repository": source.repository,
-                        "revision": source.revision,
-                        "path": relative,
-                    }),
+                    GitCrate {
+                        repository: source.repository,
+                        revision: source.revision,
+                        path: relative.clone(),
+                    },
                 )
                 .is_some()
             {
@@ -131,7 +157,7 @@ replace-with = "airlock-admitted"
     }
     fs::write(
         root.join("airlock-git-crates.json"),
-        serde_json::to_vec_pretty(&git_crates)?,
+        serde_json::to_vec_pretty(&serde_json::to_value(&git_crates)?)?,
     )?;
 
     // importCargoLock continues to own registry downloads and checksums. Git crates
@@ -252,14 +278,14 @@ pub(super) fn generate(applications: &Path) -> Result<()> {
     }
     fs::write(
         applications.join("crate2nix-preparation.json"),
-        serde_json::to_vec_pretty(&json!({
-            "schema": "airlock.crate2nix-preparation.v1",
-            "generator": version,
-            "generator_sha256": digest(&identity)?,
-            "workspace_lock": digest(&applications.join("Cargo.lock"))?,
-            "packer_lock": digest(&applications.join("tooling/airlock-store-packer/Cargo.lock"))?,
-            "discovery": "all-features; production builds select their own features",
-        }))?,
+        serde_json::to_vec_pretty(&serde_json::to_value(PreparationReceipt {
+            schema: "airlock.crate2nix-preparation.v1",
+            generator: version,
+            generator_sha256: digest(&identity)?,
+            workspace_lock: digest(&applications.join("Cargo.lock"))?,
+            packer_lock: digest(&applications.join("tooling/airlock-store-packer/Cargo.lock"))?,
+            discovery: "all-features; production builds select their own features",
+        })?)?,
     )?;
     Ok(())
 }

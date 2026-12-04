@@ -18,7 +18,9 @@ use airlock_nix_core::{
 };
 use rusix::{Config, interop::raw::NixValue, nix_record, nix_text};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -455,11 +457,20 @@ pub fn prepare(
         );
     }
     // The manifest is an observation for the caller, never an authorization receipt.
+    #[derive(Serialize)]
+    struct ComponentInputs<'a> {
+        /// Version of the evaluation input inventory.
+        schema: &'static str,
+        /// Selected evaluation roots keyed by component.
+        roots: &'a BTreeMap<String, Root>,
+    }
+
     fs::write(
         capture.path().join("inputs.json"),
-        serde_json::to_vec_pretty(&json!({
-            "schema": "airlock.component-inputs.v1", "roots": roots,
-        }))?,
+        serde_json::to_vec_pretty(&serde_json::to_value(ComponentInputs {
+            schema: "airlock.component-inputs.v1",
+            roots: &roots,
+        })?)?,
     )?;
     Ok(Prepared {
         roots,

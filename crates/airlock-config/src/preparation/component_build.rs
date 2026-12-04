@@ -19,6 +19,7 @@ use rusix::{
     nix_record,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+#[cfg(test)]
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -452,11 +453,28 @@ fn stage(
         }
     };
 
+    #[derive(Serialize)]
+    struct ComponentProgress<'a> {
+        /// Cache slot evaluated by this component build.
+        component: &'a str,
+        /// Whether the registered derivation was reused.
+        reused_evaluation: bool,
+        /// Source boundary used for this evaluation.
+        scope: &'a super::components::Scope,
+        /// Why evaluation was reused or repeated.
+        reuse_reason: &'a str,
+        /// Why this source boundary was selected.
+        capture_reason: &'a str,
+    }
+
     let mut span = progress::Span::start(&format!("component_{name}"));
-    span.update(
-        json!({"component":name, "reused_evaluation":retained.is_some(), "scope":root.scope,
-            "reuse_reason":reason, "capture_reason":root.reason}),
-    );
+    span.update(serde_json::to_value(ComponentProgress {
+        component: name,
+        reused_evaluation: retained.is_some(),
+        scope: &root.scope,
+        reuse_reason: reason,
+        capture_reason: &root.reason,
+    })?);
     let recipe = match retained {
         Some(recipe) => recipe,
         None => progress::phase("evaluating_component", || {

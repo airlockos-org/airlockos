@@ -3,8 +3,8 @@
 
 // Reuse the runtime identity that excludes dom0 from VM targets.
 use airlock_nix_core::identity::GuestName as VmName;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
 /// Review operations can fail on filesystem access, JSON decoding or invalid identities.
@@ -22,10 +22,52 @@ struct ReviewTopology {
     domains: BTreeMap<VmName, Value>,
 }
 
+/// Differences between two evaluated VM topologies, with open upstream VM properties.
+#[derive(Serialize)]
+pub struct TopologyDiff {
+    /// Complete evaluated properties of newly introduced VMs.
+    #[serde(rename = "addedVMs")]
+    added: BTreeMap<VmName, Value>,
+    /// Identities absent from the newer topology.
+    #[serde(rename = "removedVMs")]
+    removed: Vec<VmName>,
+    /// Individual changes for VMs present in both topologies.
+    #[serde(rename = "changedVMs")]
+    changed: BTreeMap<VmName, Vec<FieldChange>>,
+}
+
+/// A difference at one escaped JSON Pointer in an evaluated VM.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FieldChange {
+    /// Escaped path relative to the VM root.
+    path: String,
+    /// Original property, including a possible explicit null.
+    before: Option<Value>,
+    /// Updated property, including a possible explicit null.
+    after: Option<Value>,
+    /// Whether the original document contained the property.
+    before_present: bool,
+    /// Whether the updated document contains the property.
+    after_present: bool,
+}
+
+impl FieldChange {
+    fn new(path: String, before: Option<&Value>, after: Option<&Value>) -> Self {
+        Self {
+            path,
+            before: before.cloned(),
+            after: after.cloned(),
+            before_present: before.is_some(),
+            after_present: after.is_some(),
+        }
+    }
+}
+
 /// Appends field differences using escaped JSON Pointer paths.
 /// Objects are compared recursively; arrays and other values are compared whole.
 /// Presence flags distinguish an omitted field from one explicitly set to null.
-fn changes(path: &str, before: &Value, after: &Value, output: &mut Vec<Value>) {
+fn changes(path: &str, before: &Value, after: &Value, output: &mut Vec<FieldChange>) {
     if before == after {
         return;
     }
@@ -37,21 +79,18 @@ fn changes(path: &str, before: &Value, after: &Value, output: &mut Vec<Value>) {
             let path = format!("{path}/{escaped}");
             match (left.get(key), right.get(key)) {
                 (Some(before), Some(after)) => changes(&path, before, after, output),
-                (before, after) => output
-                    .push(json!({"path": path, "before": before, "after": after,
-                    "beforePresent": before.is_some(), "afterPresent": after.is_some()})),
+                (before, after) => output.push(FieldChange::new(path, before, after)),
             }
         }
     } else {
-        output.push(json!({"path": path, "before": before, "after": after,
-            "beforePresent": true, "afterPresent": true}));
+        output.push(FieldChange::new(path.into(), Some(before), Some(after)));
     }
 }
 
 /// Reads two evaluated topologies and reports added, removed and changed VMs.
 /// The result describes configuration differences only; the existing service
 /// separately determines staging and lifecycle actions. Input errors are propagated.
-pub fn compare_files(before: &Path, after: &Path) -> Result<Value> {
+pub fn compare_files(before: &Path, after: &Path) -> Result<TopologyDiff> {
     let before: ReviewInput = serde_json::from_slice(&std::fs::read(before)?)?;
     let after: ReviewInput = serde_json::from_slice(&std::fs::read(after)?)?;
     let left = before.topology.domains;
@@ -63,16 +102,23 @@ pub fn compare_files(before: &Path, after: &Path) -> Result<Value> {
             let mut fields = Vec::new();
             changes("", previous, next, &mut fields);
             if !fields.is_empty() {
-                changed.insert(name, fields);
+                changed.insert(name.clone(), fields);
             }
         }
     }
 
-    Ok(json!({
-        "addedVMs": right.iter()
-            .filter(|(name, _)| !left.contains_key(*name))
-            .collect::<BTreeMap<_, _>>(),
-        "removedVMs": left.keys().filter(|name| !right.contains_key(*name)).collect::<Vec<_>>(),
-        "changedVMs": changed,
-    }))
+    let removed = left
+        .keys()
+        .filter(|name| !right.contains_key(*name))
+        .cloned()
+        .collect();
+    let added = right
+        .into_iter()
+        .filter(|(name, _)| !left.contains_key(name))
+        .collect();
+    Ok(TopologyDiff {
+        added,
+        removed,
+        changed,
+    })
 }

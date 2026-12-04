@@ -81,11 +81,20 @@ pub fn plan(
         arguments.extend([PathBuf::from("--running"), PathBuf::from(name)]);
     }
 
+    #[derive(serde::Serialize)]
+    struct PlannerCommand<'a> {
+        /// Service executable invoked to compare the snapshots.
+        program: &'a Path,
+        /// Exact arguments used for the offline plan.
+        arguments: &'a [PathBuf],
+    }
+
     std::fs::write(
         output.join("command.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "program": planner, "arguments": arguments,
-        }))?,
+        serde_json::to_vec_pretty(&PlannerCommand {
+            program: &planner,
+            arguments: &arguments,
+        })?,
     )?;
 
     let result = Command::new(planner).args(arguments).output()?;

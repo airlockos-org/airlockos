@@ -208,11 +208,18 @@ fn write_snapshot(
     let generated = generate(machine)?;
     std::fs::write(output.join("default.nix"), &generated.source)?;
     if metadata {
+        #[derive(serde::Serialize)]
+        struct Connections<'a> {
+            /// Provider and consumer pairs authorized to capture display output.
+            #[serde(rename = "screenCapture")]
+            screen_capture: &'a [airlock_machine_core::services::CaptureConnection],
+        }
+
         std::fs::write(
             output.join("connections.json"),
-            serde_json::to_vec_pretty(
-                &serde_json::json!({ "screenCapture": machine.capture_connections() }),
-            )?,
+            serde_json::to_vec_pretty(&Connections {
+                screen_capture: machine.capture_connections(),
+            })?,
         )?;
         std::fs::write(
             output.join("default.json"),
