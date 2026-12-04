@@ -4,6 +4,16 @@ mod completion;
 
 pub(super) use completion::VerifiedDeployment;
 
+/// Verification evidence for the initial image or a completed deployment.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum VerificationReply {
+    /// Initial image verified before a release has been selected.
+    Image(Box<super::baseline::BaselineVerification>),
+    /// Selected deployment checked against its journal and running guests.
+    Deployment(Box<Record>),
+}
+
 impl Coordinator {
     pub(super) fn check_recorded_release(&self, r: &Release, record: &Record) -> Result<()> {
         ensure!(
@@ -378,7 +388,7 @@ impl Coordinator {
 
     /// Verify image generations or the selected deployment under exclusion.
     /// Image verification reports observations without creating a deployment transaction.
-    pub fn verify(&self) -> Result<Value> {
+    pub fn verify(&self) -> Result<impl serde::Serialize> {
         let mut guard = MachineLock::acquire(
             &self.state,
             "Deployment verification",
@@ -386,9 +396,9 @@ impl Coordinator {
             MachineOperation::Verify,
         )?;
         if self.selection()?.is_none() {
-            return self.verify_image_baseline();
+            return Ok(VerificationReply::Image(Box::new(self.verify_image_baseline()?)));
         }
-        Ok(serde_json::to_value(self.verify_locked(&mut guard)?)?)
+        Ok(VerificationReply::Deployment(Box::new(self.verify_locked(&mut guard)?)))
     }
 
     pub(super) fn verify_locked(&self, guard: &mut MachineLock) -> Result<Record> {

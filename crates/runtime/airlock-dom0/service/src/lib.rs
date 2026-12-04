@@ -318,7 +318,7 @@ fn run(args: Args) -> Result<Value> {
             Value::Null
         }
         Action::BootCache(request) => store::boot_cache::execute(&c.state, request)?,
-        Action::DevelopmentSnapshot => development::snapshot()?,
+        Action::DevelopmentSnapshot => serde_json::to_value(development::snapshot()?)?,
         Action::PoolAdmissionSmoke => serde_json::to_value(development::pool_smoke()?)?,
         Action::Gpu(request) => {
             gpu::execute(request)?;

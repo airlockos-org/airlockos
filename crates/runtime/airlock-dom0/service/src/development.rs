@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) fn snapshot() -> Result<Value> {
+pub(crate) fn snapshot() -> Result<DevelopmentSnapshot> {
     let selection = Path::new("/var/lib/airlock/machine/selection.json");
     let chosen: Option<Selection> = state::optional(selection)?;
     let manifest: Option<Manifest> = chosen
@@ -33,7 +33,7 @@ pub(crate) fn snapshot() -> Result<Value> {
     );
     let topology: Value = state::read(Path::new("/var/lib/airlock/system/current-topology.json"))?;
     let topology_hash = record_digest(&topology)?;
-    Ok(serde_json::to_value(DevelopmentSnapshot {
+    Ok(DevelopmentSnapshot {
         host: state::host()?,
         profile: state::profile()?,
         dev_mode: Path::new("/etc/airlock/dev-mode").exists(),
@@ -41,7 +41,7 @@ pub(crate) fn snapshot() -> Result<Value> {
         manifest,
         topology,
         topology_hash,
-    })?)
+    })
 }
 
 fn text(runner: &Runner, args: &[&str], input: Option<Vec<u8>>, timeout: u64) -> Result<String> {

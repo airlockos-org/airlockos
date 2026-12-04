@@ -16,6 +16,36 @@ pub(super) struct ImageBaseline {
     pub(super) release: Option<Release>,
 }
 
+/// Observations verified against the active initial image.
+#[derive(Serialize)]
+pub(super) struct BaselineVerification {
+    /// Wire format for machine verification.
+    schema: &'static str,
+    /// Outcome of the baseline verification.
+    status: CheckStatus,
+    /// Baseline phase reported before the first release.
+    phase: &'static str,
+    /// Image source and host identity checked in this call.
+    baseline: ImageBaselineSummary,
+    /// No deployment selection exists on an unmodified image.
+    selection: Option<Selection>,
+    /// Revision associated with the retained release.
+    revision: GitRevision,
+    /// Dependency lock used to produce the retained release.
+    lock_hash: LockHash,
+    /// Host system named by the retained release.
+    host_selected: StorePath,
+    /// Host system observed on the running image.
+    host_running: StorePath,
+    /// Whether the running host matched the retained release.
+    host_matches_baseline: bool,
+    /// Boot identity rechecked after inspecting the baseline.
+    boot_id: BootId,
+    /// Verified guest runtime observations.
+    observed: BTreeMap<GuestName, Observation>,
+}
+
+
 /// Read the running image's source identity through NixOS's generation symlinks.
 pub(super) fn installed_source() -> Result<Provenance> {
     let source: InstalledMachineSource = state::configuration(Path::new(
@@ -72,7 +102,7 @@ impl Coordinator {
     }
 
     /// Verify a boot-created image snapshot without creating deployment history or initializing state.
-    pub(super) fn verify_image_baseline(&self) -> Result<Value> {
+    pub(super) fn verify_image_baseline(&self) -> Result<BaselineVerification> {
         ensure!(
             self.current()?.is_none() && self.selection()?.is_none(),
             "deployment history exists without a selection; inspect recovery state before verifying the image baseline"
@@ -130,47 +160,19 @@ impl Coordinator {
                 && state::read::<Value>(topology_path)? == applied,
             "image baseline changed during verification"
         );
-        #[derive(Serialize)]
-        struct BaselineVerification<'a> {
-            /// Wire format for machine verification.
-            schema: &'static str,
-            /// Outcome of the baseline verification.
-            status: CheckStatus,
-            /// Baseline phase reported before the first release.
-            phase: &'static str,
-            /// Image source and host identity checked in this call.
-            baseline: ImageBaselineSummary,
-            /// No deployment selection exists on an unmodified image.
-            selection: Option<Selection>,
-            /// Revision associated with the retained release.
-            revision: &'a GitRevision,
-            /// Dependency lock used to produce the retained release.
-            lock_hash: &'a LockHash,
-            /// Host system named by the retained release.
-            host_selected: &'a StorePath,
-            /// Host system observed on the running image.
-            host_running: &'a StorePath,
-            /// Whether the running host matched the retained release.
-            host_matches_baseline: bool,
-            /// Boot identity rechecked after inspecting the baseline.
-            boot_id: BootId,
-            /// Verified guest runtime observations.
-            observed: BTreeMap<GuestName, Observation>,
-        }
-
-        Ok(serde_json::to_value(BaselineVerification {
+        Ok(BaselineVerification {
             schema: "airlock.machine-verification.v1",
             status: CheckStatus::Passed,
             phase: "image-baseline",
             baseline: image.summary(),
             selection: None,
-            revision: &release.manifest.revision,
-            lock_hash: &release.manifest.lock_hash,
-            host_selected: &release.manifest.host,
-            host_running: &image.host,
+            revision: release.manifest.revision.clone(),
+            lock_hash: release.manifest.lock_hash.clone(),
+            host_selected: release.manifest.host.clone(),
+            host_running: image.host.clone(),
             host_matches_baseline: true,
             boot_id: boot,
             observed,
-        })?)
+        })
     }
 }
