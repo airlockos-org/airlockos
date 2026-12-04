@@ -15,7 +15,7 @@ use super::{
 };
 use airlock_machine_core::model::{
     GenerationApproval, GenerationEvidence, GenerationObservation, GenerationSchema,
-    GenerationStore, VerificationReport,
+    GenerationStore, VerificationEvidence, VerificationReport,
 };
 use airlock_nix_core::{
     admission::CheckStatus, configuration::CheckOutcome, identity::GenerationId,
@@ -119,11 +119,12 @@ fn verification(
 ) -> Result<VerificationReport<CheckOutcome>> {
     let summary = |status, reason: &str| VerificationReport {
         status,
-        diagnostics: [
-            ("mode".into(), json!(mode)),
-            ("reason".into(), json!(reason)),
-        ]
-        .into(),
+        evidence: VerificationEvidence {
+            mode: Some(Some(mode.into())),
+            reason: Some(Some(reason.into())),
+            ..VerificationEvidence::default()
+        },
+        diagnostics: Default::default(),
     };
     if paths.is_empty() {
         return Ok(summary(CheckOutcome::Passed, "no new objects"));
@@ -159,16 +160,19 @@ fn verification(
     failpoint("verification-after-command")?;
     Ok(VerificationReport {
         status: CheckOutcome::Passed,
-        diagnostics: [
-            ("mode".into(), json!(mode)),
-            (
-                "command".into(),
-                json!(std::iter::once("nix").chain(args).collect::<Vec<_>>()),
-            ),
-            ("stdout".into(), json!(stdout)),
-            ("stderr".into(), json!("")),
-        ]
-        .into(),
+        evidence: VerificationEvidence {
+            mode: Some(Some(mode.into())),
+            command: Some(Some(
+                std::iter::once("nix")
+                    .chain(args)
+                    .map(str::to_owned)
+                    .collect(),
+            )),
+            stdout: Some(Some(stdout)),
+            stderr: Some(Some(String::new())),
+            ..VerificationEvidence::default()
+        },
+        diagnostics: Default::default(),
     })
 }
 
@@ -229,11 +233,9 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
                     .cloned()
                     .collect();
                 let mut result = verification(&additions, "nix-store", false)?;
-                result.diagnostics.extend([
-                    ("mode".into(), json!("incremental")),
-                    ("verified_objects".into(), json!(additions.len())),
-                    ("reused_objects".into(), json!(cached.len())),
-                ]);
+                result.evidence.mode = Some(Some("incremental".into()));
+                result.evidence.verified_objects = Some(Some(additions.len()));
+                result.evidence.reused_objects = Some(Some(cached.len()));
                 result
             } else {
                 verification(&[args.system.to_owned()], args.verification, true)?

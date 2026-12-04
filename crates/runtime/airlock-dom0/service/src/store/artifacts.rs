@@ -12,7 +12,9 @@ use super::{
     records::transaction::{PoolTransaction, Status},
     root, segments, views,
 };
-use airlock_machine_core::model::{GenerationApproval, GenerationProvenance, VerificationReport};
+use airlock_machine_core::model::{
+    GenerationApproval, GenerationProvenance, VerificationEvidence, VerificationReport,
+};
 use airlock_nix_core::artifact::{
     self, MAX_MESSAGE,
     protocol::{
@@ -733,11 +735,12 @@ fn admit(
             }),
             verification: Some(VerificationReport {
                 status: CheckOutcome::Passed,
-                diagnostics: [
-                    ("mode".into(), json!("transferred-artifact")),
-                    ("verified_objects".into(), json!(paths.len())),
-                ]
-                .into(),
+                evidence: VerificationEvidence {
+                    mode: Some(Some("transferred-artifact".into())),
+                    verified_objects: Some(Some(paths.len())),
+                    ..VerificationEvidence::default()
+                },
+                diagnostics: Default::default(),
             }),
             builder: None,
             build_seed: None,

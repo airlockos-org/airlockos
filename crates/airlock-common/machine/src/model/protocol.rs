@@ -479,9 +479,66 @@ pub struct GenerationStore {
 pub struct VerificationReport<Status = CheckStatus> {
     /// Whether the storage helper reports verification succeeded.
     pub status: Status,
+    /// Common verification evidence shared by both local and transferred admissions.
+    #[serde(flatten)]
+    pub evidence: VerificationEvidence,
     /// Additional verification diagnostics retained only for wire publication.
     #[serde(flatten)]
     pub diagnostics: BTreeMap<String, Value>,
+}
+
+/// Measurements and command observations recorded during storage verification.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct VerificationEvidence {
+    /// Verification method that was selected.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mode: Option<Option<String>>,
+    /// Explanation when no verification command was needed.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason: Option<Option<String>>,
+    /// Exact command that verified objects, from executable through arguments.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub command: Option<Option<Vec<String>>>,
+    /// Output captured from successful verification.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stdout: Option<Option<String>>,
+    /// Reported diagnostic output from the verification command.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stderr: Option<Option<String>>,
+    /// Number of objects verified for this admission.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub verified_objects: Option<Option<usize>>,
+    /// Number of objects reused without another verification command.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reused_objects: Option<Option<usize>>,
 }
 
 /// Storage retention protection attached to an inspected guest generation.
