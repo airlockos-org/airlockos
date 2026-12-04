@@ -112,6 +112,16 @@ pub(crate) use airlock_deployment_core::attachment::runtime_namespace;
 
 pub(crate) use cli::{Command, execute};
 
+/// Completed storage step reported to the build publication journal.
+pub(crate) enum BuildPublicationObservation<'a> {
+    /// Reviewed build artifact was admitted to the pool.
+    Admission(&'a AdmissionReceipt),
+    /// Controller builder successor was published.
+    Controller(&'a airlock_nix_core::build_cache::BuilderDescriptor),
+    /// Assistant builder successor was published.
+    Assistant(&'a airlock_nix_core::build_cache::BuilderDescriptor),
+}
+
 /// Receive only missing canonical pool objects, then reuse the existing additive builder publisher.
 /// The checked gate is borrowed throughout receipt and publication, never reconstructed from JSON.
 pub(crate) fn receive_build_cache(
@@ -119,7 +129,7 @@ pub(crate) fn receive_build_cache(
     gate: &airlock_deployment_core::publication::Publication,
     attempt: &str,
     binding: &str,
-    mut saved: impl FnMut(&str, &serde_json::Value) -> anyhow::Result<()>,
+    mut saved: impl FnMut(BuildPublicationObservation<'_>) -> anyhow::Result<()>,
 ) -> anyhow::Result<(
     AdmissionReceipt,
     airlock_nix_core::build_cache::BuilderViews,
@@ -139,7 +149,7 @@ pub(crate) fn receive_build_cache(
         true,
         artifacts::Expectation::Build(request),
     )?;
-    saved("admission", &serde_json::to_value(&admission)?)?;
+    saved(BuildPublicationObservation::Admission(&admission))?;
     let manifest = &admission.manifest;
     fs::pool_path(root, manifest)?;
     let registration = std::fs::read_to_string(
@@ -149,9 +159,7 @@ pub(crate) fn receive_build_cache(
             .join("registration"),
     )?;
     request.check_registration(&registration)?;
-    let views = publish_build_cache(&registration, gate, attempt, binding, |role, view| {
-        saved(role, view)
-    })?;
+    let views = publish_build_cache(&registration, gate, attempt, binding, saved)?;
     Ok((admission, views))
 }
 
@@ -162,12 +170,12 @@ pub(crate) fn report_build_error(error: &anyhow::Error) {
 
 /// Publish independently complete builder successors; existing attachments retain their old pins.
 /// The caller holds machine exclusion and an acknowledged, source-bound execution gate.
-pub(crate) fn publish_build_cache(
+fn publish_build_cache(
     registration: &str,
     gate: &airlock_deployment_core::publication::Publication,
     attempt: &str,
     binding: &str,
-    mut saved: impl FnMut(&str, &serde_json::Value) -> anyhow::Result<()>,
+    mut saved: impl FnMut(BuildPublicationObservation<'_>) -> anyhow::Result<()>,
 ) -> anyhow::Result<airlock_nix_core::build_cache::BuilderViews> {
     use anyhow::ensure;
     let root = std::path::Path::new(host::POOL);
@@ -177,7 +185,7 @@ pub(crate) fn publish_build_cache(
         gate.executing(attempt, binding),
         "build publication lacks its durable execution gate"
     );
-    let mut publish = |role, seed| {
+    let publish = |role, seed| {
         ensure!(
             gate.executing(attempt, binding),
             "build publication binding changed"
@@ -185,11 +193,12 @@ pub(crate) fn publish_build_cache(
         let view = host::refresh_builder(root, role, registration, true, seed, None)?;
         // Each descriptor points only to an already committed, pinned, reference-complete
         // generation. A second-role failure leaves the first valid and retryable.
-        saved(role, &serde_json::to_value(&view)?)?;
         anyhow::Ok(view)
     };
     let controller = publish("sys-ctrl", None)?;
+    saved(BuildPublicationObservation::Controller(&controller))?;
     let assistant = publish("usr-assistant", Some("sys-ctrl"))?;
+    saved(BuildPublicationObservation::Assistant(&assistant))?;
     Ok(airlock_nix_core::build_cache::BuilderViews {
         controller,
         assistant,

@@ -202,7 +202,7 @@ impl Coordinator {
         let active = Attempt {
             attempt: attempt.clone(),
             binding: binding.clone(),
-            progress: BTreeMap::new(),
+            progress: Default::default(),
         };
         record.stage = Stage::Receiving { active };
         state::save(&journal, &record)?;
@@ -228,11 +228,11 @@ impl Coordinator {
             &gate,
             &attempt,
             binding.as_str(),
-            |stage, observation| {
+            |observation| {
                 let Stage::Authorized { active } = &mut record.stage else {
                     bail!("publication attempt is not authorized");
                 };
-                active.progress.insert(stage.into(), observation.clone());
+                active.progress.record(observation);
                 state::save(&journal, &record)
             },
         );

@@ -1,7 +1,11 @@
 //! Durable stages shared by preparation, receive, retry, and retirement.
 
 use super::*;
-use airlock_nix_core::build_cache::{BuildPublicationReceipt, PublicationSchema};
+use crate::store::BuildPublicationObservation;
+use airlock_nix_core::{
+    admission::AdmissionReceipt,
+    build_cache::{BuildPublicationReceipt, BuilderDescriptor, PublicationSchema},
+};
 use serde::{Deserialize, Serialize};
 
 /// Source, boot and review identity that must remain valid on each attempt.
@@ -26,8 +30,30 @@ pub(super) struct Journal {
     pub(super) previous_progress: Option<Progress>,
 }
 
-/// Store progress without interpreting diagnostics as authority.
-pub(super) type Progress = BTreeMap<String, Value>;
+/// Completed steps retained for display after a build publication is interrupted.
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct Progress {
+    /// Admission receipt from the pool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admission: Option<AdmissionReceipt>,
+    /// Controller's new verified builder descriptor.
+    #[serde(rename = "sys-ctrl", skip_serializing_if = "Option::is_none")]
+    controller: Option<BuilderDescriptor>,
+    /// Assistant's new verified builder descriptor.
+    #[serde(rename = "usr-assistant", skip_serializing_if = "Option::is_none")]
+    assistant: Option<BuilderDescriptor>,
+}
+
+impl Progress {
+    /// Replace the observation for the corresponding completed step.
+    pub(super) fn record(&mut self, observation: BuildPublicationObservation<'_>) {
+        match observation {
+            BuildPublicationObservation::Admission(receipt) => self.admission = Some(receipt.clone()),
+            BuildPublicationObservation::Controller(view) => self.controller = Some(view.clone()),
+            BuildPublicationObservation::Assistant(view) => self.assistant = Some(view.clone()),
+        }
+    }
+}
 
 /// Exact attempt acknowledged by the publication gate.
 #[derive(Deserialize, Serialize)]

@@ -171,7 +171,7 @@ pub enum GenerationReceiptSchema {
 
 /// Qrexec admission response addressed to a VM, distinct from a namespace inspection or installation.
 /// A decoded response is not authority; candidate preparation checks the committed generation separately.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AdmissionReceipt {
     /// Closed artifact-admission schema.
     pub schema: GenerationReceiptSchema,
