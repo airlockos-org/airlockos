@@ -1,12 +1,15 @@
 //! Child ownership and bounded capture. Locks stay with the orchestrator, never
 //! an exec'd child. Dropping a pipe owner terminates and reaps its child.
 use super::{Error, Result, require};
-use crate::wire::{JsonShape, json_shape};
+pub use crate::error::RpcFailure;
+use crate::{
+    error::{ProcessDiagnostics, RemoteDiagnostics},
+    wire::{JsonShape, json_shape},
+};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
 };
-use serde::Serialize;
 use std::{
     io::{self, Read, Write},
     os::fd::AsFd,
@@ -46,17 +49,8 @@ impl Output {
     /// Return stdout on successful exit, or preserve a bounded diagnostic and exit status.
     pub fn checked(self, operation: &str) -> Result<Vec<u8>> {
         if !self.status.success() {
-            #[derive(Serialize)]
-            struct ExitEvidence {
-                /// Process exit code, absent after a signal.
-                exit_code: Option<i32>,
-                /// At most 4096 decoded characters from standard output.
-                stdout: String,
-                /// At most 4096 decoded characters from standard error.
-                stderr: String,
-            }
-
-            let evidence = ExitEvidence {
+            let evidence = ProcessDiagnostics {
+                response: None,
                 exit_code: self.status.code(),
                 stdout: String::from_utf8_lossy(&self.stdout)
                     .chars()
@@ -67,11 +61,10 @@ impl Output {
                     .take(4096)
                     .collect(),
             };
-            let details = serde_json::to_value(&evidence)?;
             return Err(Error::Remote {
                 operation: operation.to_owned(),
-                message: evidence.stderr,
-                details: Box::new(details),
+                message: evidence.stderr.clone(),
+                details: Box::new(RemoteDiagnostics::Process(evidence)),
             });
         }
 
@@ -306,16 +299,6 @@ pub fn text(program: &str, args: &[&str]) -> Result<String> {
         .to_owned())
 }
 
-/// Shared error envelope emitted by dom0 and read by controller transports.
-#[derive(serde::Deserialize, serde::Serialize)]
-pub struct RpcFailure<T = serde_json::Value, M = serde_json::Map<String, serde_json::Value>> {
-    /// Remote error detail. An explicitly null field still marks a failure.
-    pub error: T,
-    /// Fixed route metadata or the uninterpreted fields accompanying a failure.
-    #[serde(flatten)]
-    pub metadata: M,
-}
-
 /// Decode a successful object response directly into its wire type. A top-level
 /// error is reported even when the same object also contains valid success fields.
 pub fn decode_rpc_reply<T: serde::de::DeserializeOwned>(
@@ -346,7 +329,7 @@ fn checked_reply<T: serde::de::DeserializeOwned>(
         return Err(Error::Remote {
             operation: operation.to_owned(),
             message: failure.error.to_string(),
-            details: Box::new(serde_json::to_value(failure)?),
+            details: Box::new(RemoteDiagnostics::Rpc(failure)),
         });
     }
 
@@ -401,30 +384,18 @@ fn decode_rpc_output<T: serde::de::DeserializeOwned>(operation: &str, output: Ou
         (None, Err(_)) => None,
     };
 
-    #[derive(serde::Serialize)]
-    struct Diagnostics {
-        /// Process exit code, absent if the process was terminated by a signal.
-        exit_code: Option<i32>,
-        /// Complete JSON evidence when the failed process returned a valid document.
-        response: Option<serde_json::Value>,
-        /// Bounded standard output excerpt.
-        stdout: String,
-        /// Bounded standard error excerpt.
-        stderr: String,
-    }
-
     Err(Error::Remote {
         operation: operation.to_owned(),
         message,
-        details: Box::new(serde_json::to_value(Diagnostics {
+        details: Box::new(RemoteDiagnostics::Process(ProcessDiagnostics {
             exit_code: output.status.code(),
-            response,
+            response: Some(response),
             stdout: String::from_utf8_lossy(&output.stdout)
                 .chars()
                 .take(4096)
                 .collect(),
             stderr,
-        })?),
+        })),
     })
 }
 
@@ -458,6 +429,7 @@ mod rpc_tests {
             panic!("error marker must take precedence over success");
         };
         assert_eq!(message, "null");
+        let details = serde_json::to_value(details)?;
         assert_eq!(details["attachment"]["code"], 4);
 
         /// Simulate a finished subprocess with the provided exit code and JSON reply.
@@ -475,6 +447,7 @@ mod rpc_tests {
             panic!("a remote error must fail even on process success");
         };
         assert_eq!(message, "null");
+        let details = serde_json::to_value(details)?;
         assert_eq!(details["response"]["attachment"]["code"], 4);
         let Err(Error::Remote {
             message, details, ..
@@ -483,6 +456,7 @@ mod rpc_tests {
             panic!("a nonzero exit must fail even with a success document");
         };
         assert_eq!(message, "probe failed");
+        let details = serde_json::to_value(details)?;
         assert_eq!(details["exit_code"], 2);
         assert_eq!(details["response"]["accepted"], true);
         Ok(())

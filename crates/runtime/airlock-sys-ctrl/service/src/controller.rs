@@ -450,12 +450,6 @@ fn wait(id: &JobId) -> Result<u8> {
 }
 
 fn control<T: DeserializeOwned>(request: &ReviewControl) -> Result<T> {
-    #[derive(Deserialize)]
-    struct RemoteFailure {
-        /// Authenticated dom0 error reply within the process diagnostics.
-        response: Option<MachineFailureStatus>,
-    }
-
     let started = std::time::Instant::now();
     let mut waiting = None;
     loop {
@@ -465,11 +459,10 @@ fn control<T: DeserializeOwned>(request: &ReviewControl) -> Result<T> {
             Some(Duration::from_secs(10)),
         ) {
             Err(Error::Remote { details, .. })
-                if RemoteFailure::deserialize(details.as_ref()).is_ok_and(|failure| {
-                    failure
-                        .response
-                        .is_some_and(|status| status.maintenance_is_busy())
-                }) && started.elapsed() < Duration::from_secs(900) =>
+                if details
+                    .process_reply::<MachineFailureStatus>()
+                    .is_some_and(|status| status.maintenance_is_busy())
+                    && started.elapsed() < Duration::from_secs(900) =>
             {
                 waiting.get_or_insert_with(|| {
                     airlock_nix_core::runtime::progress::Span::start("waiting_for_maintenance")

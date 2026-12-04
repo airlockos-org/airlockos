@@ -81,7 +81,7 @@ fn saved_job_metadata_keeps_wire_fields_and_extension_data() -> Result<(), serde
         Some(previous.as_str())
     );
     assert_eq!(saved.failure_message(), Some("source import failed"));
-    assert_eq!(saved.control_error(), Some(&Value::Null));
+    assert_eq!(saved.control_error(), Some(None));
     assert_eq!(serde_json::to_value(saved)?, original);
     original["retry_of"] = json!("not a job id");
     assert!(serde_json::from_value::<JobSnapshot>(original).is_err());

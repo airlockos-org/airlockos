@@ -205,7 +205,7 @@ struct JobMetadata {
         deserialize_with = "crate::wire::present",
         skip_serializing_if = "Option::is_none"
     )]
-    control_error: Option<serde_json::Value>,
+    control_error: Option<Option<crate::error::RemoteDiagnostics>>,
     /// Extensions preserved with the saved record.
     #[serde(flatten)]
     details: BTreeMap<String, serde_json::Value>,
@@ -610,8 +610,8 @@ impl<R> JobSnapshot<R> {
     }
 
     /// Borrow the original control failure details, when a response was available.
-    pub fn control_error(&self) -> Option<&serde_json::Value> {
-        self.metadata.control_error.as_ref()
+    pub fn control_error(&self) -> Option<Option<&crate::error::RemoteDiagnostics>> {
+        self.metadata.control_error.as_ref().map(Option::as_ref)
     }
 
     /// Record the previous job on a newly created retry.
@@ -622,9 +622,13 @@ impl<R> JobSnapshot<R> {
 
     /// Save the worker's failure text and any original remote response.
     #[cfg(feature = "job-writer")]
-    pub fn record_failure(&mut self, message: String, control_error: Option<serde_json::Value>) {
+    pub fn record_failure(
+        &mut self,
+        message: String,
+        control_error: Option<crate::error::RemoteDiagnostics>,
+    ) {
         self.metadata.error = Some(message);
-        self.metadata.control_error = control_error;
+        self.metadata.control_error = control_error.map(Some);
     }
 
     /// Return the controller job identity used by follow-up status queries.

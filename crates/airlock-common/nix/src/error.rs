@@ -10,6 +10,54 @@ use std::{
 /// Result of validating Airlock records or accessing protected local state.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Shared error envelope emitted by dom0 and read by controller transports.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct RpcFailure<T = serde_json::Value, M = serde_json::Map<String, serde_json::Value>> {
+    /// Remote error detail. An explicitly null field still marks a failure.
+    pub error: T,
+    /// Fixed route metadata or the uninterpreted fields accompanying a failure.
+    #[serde(flatten)]
+    pub metadata: M,
+}
+
+/// Structured evidence for a failed command or RPC.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum RemoteDiagnostics {
+    /// A direct error document from the RPC peer.
+    Rpc(RpcFailure),
+    /// Captured output from an unsuccessful child process.
+    Process(ProcessDiagnostics),
+}
+
+/// Bounded output and any decoded reply from an unsuccessful child process.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
+pub struct ProcessDiagnostics {
+    /// Process exit code, absent when the process was terminated by a signal.
+    pub exit_code: Option<i32>,
+    /// Original valid JSON on output, when the command was expected to return a document.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub response: Option<Option<serde_json::Value>>,
+    /// Bounded standard output excerpt.
+    pub stdout: String,
+    /// Bounded standard error excerpt.
+    pub stderr: String,
+}
+
+impl RemoteDiagnostics {
+    /// Decode the original process reply into the shape expected by its caller.
+    pub fn process_reply<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
+        match self {
+            Self::Process(process) => <T as serde::Deserialize>::deserialize(process.response.as_ref()?.as_ref()?).ok(),
+            Self::Rpc(_) => None,
+        }
+    }
+}
+
 /// Errors remain distinguishable until the CLI/protocol boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

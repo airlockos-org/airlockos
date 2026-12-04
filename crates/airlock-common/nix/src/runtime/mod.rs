@@ -11,10 +11,9 @@ pub mod protocol;
 #[cfg(feature = "artifacts")]
 pub mod source;
 
-use crate::{Error as CoreError, job::StopReason};
+use crate::{Error as CoreError, error::RemoteDiagnostics, job::StopReason};
 
 use serde::Serialize;
-use serde_json::Value;
 use std::{io, path::Path, process::ExitCode};
 
 /// Result of shared transport, source validation or command reporting.
@@ -75,7 +74,7 @@ pub enum Error {
         /// Remote human-readable failure explanation.
         message: String,
         /// Original structured failure reply retained for the calling agent.
-        details: Box<Value>,
+        details: Box<RemoteDiagnostics>,
     },
 }
 
@@ -146,7 +145,7 @@ pub fn now() -> f64 {
 
 /// Error reply emitted by a runtime command after it fails.
 #[derive(serde::Deserialize, Serialize)]
-pub struct RuntimeFailure<D = Value> {
+pub struct RuntimeFailure {
     /// Error protocol shared by runtime commands.
     pub schema: String,
     /// Busy versus other failure for the submitting client.
@@ -154,7 +153,31 @@ pub struct RuntimeFailure<D = Value> {
     /// Human-readable error explanation.
     pub error: String,
     /// Error-specific observations, including opaque remote diagnostics.
-    pub details: D,
+    pub details: RuntimeFailureDetails,
+}
+
+/// Optional source-specific evidence accompanying a runtime failure.
+#[derive(serde::Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum RuntimeFailureDetails {
+    /// Original structured reply or subprocess evidence.
+    Remote(Box<RemoteDiagnostics>),
+    /// Failure to execute a local program.
+    Command {
+        /// Program the process runner attempted to start.
+        program: String,
+        /// Operating system error code when available.
+        os_error: Option<i32>,
+    },
+    /// Failure to access a local resource.
+    Io {
+        /// Operating system error code when available.
+        os_error: Option<i32>,
+        /// Standard Rust classification of the I/O failure.
+        kind: String,
+    },
+    /// No extra evidence is available.
+    None,
 }
 
 /// Return a successful command status or emit structured failure feedback.
@@ -169,36 +192,17 @@ pub fn report(result: Result<u8>) -> ExitCode {
                 Error::Stopped(reason) => reason.exit_code(),
                 _ => 1,
             };
-            #[derive(Serialize)]
-            #[serde(untagged)]
-            enum FailureDetails<'a> {
-                Remote(&'a Value),
-                Command {
-                    /// Program the process runner attempted to start.
-                    program: &'a str,
-                    /// Operating system error code when available.
-                    os_error: Option<i32>,
-                },
-                Io {
-                    /// Operating system error code when available.
-                    os_error: Option<i32>,
-                    /// Standard Rust classification of the I/O failure.
-                    kind: String,
-                },
-                None,
-            }
-
             let details = match &error {
-                Error::Remote { details, .. } => FailureDetails::Remote(details),
-                Error::Command { program, source } => FailureDetails::Command {
-                    program,
+                Error::Remote { details, .. } => RuntimeFailureDetails::Remote(details.clone()),
+                Error::Command { program, source } => RuntimeFailureDetails::Command {
+                    program: program.clone(),
                     os_error: source.raw_os_error(),
                 },
-                Error::Io(source) => FailureDetails::Io {
+                Error::Io(source) => RuntimeFailureDetails::Io {
                     os_error: source.raw_os_error(),
                     kind: source.kind().to_string(),
                 },
-                _ => FailureDetails::None,
+                _ => RuntimeFailureDetails::None,
             };
             let _ = emit(&RuntimeFailure {
                 schema: "airlock.nix-runtime-error.v1".into(),
