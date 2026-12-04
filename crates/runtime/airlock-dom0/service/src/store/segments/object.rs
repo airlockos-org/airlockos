@@ -1,6 +1,7 @@
 //! Shared identity of the retained object record and its physical tar fragment.
 
 use super::{History, entry, now, record::wire_string};
+use airlock_machine_core::model::{StorageObjectObservation, StorageObjectSchema};
 use airlock_nix_core::identity::TreeHash;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -36,13 +37,6 @@ impl ObjectIdentity {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-pub(super) enum ObjectSchema {
-    /// Canonical logical object and its placement mirror.
-    #[serde(rename = "airlock.closure-store.object.v2")]
-    V2,
-}
-
 /// Physical placement from the mirror, paired with the full canonical field set.
 #[derive(Clone, Deserialize)]
 #[serde(try_from = "Value")]
@@ -72,7 +66,7 @@ impl Serialize for Placement {
 pub(in crate::store) struct ObjectRecord {
     /// Supported version of the durable logical mirror.
     #[serde(deserialize_with = "wire_string")]
-    schema: ObjectSchema,
+    schema: StorageObjectSchema,
     /// Identity checked against the independent fragment metadata before reuse.
     #[serde(flatten)]
     pub identity: ObjectIdentity,
@@ -96,7 +90,7 @@ impl ObjectRecord {
         admitted_at: Option<String>,
     ) -> Self {
         Self {
-            schema: ObjectSchema::V2,
+            schema: StorageObjectSchema::V2,
             identity,
             tar_fragment,
             tree_materialized: Some(false),
@@ -120,6 +114,29 @@ impl ObjectAdmission {
     pub(super) fn new(mut object: ObjectRecord, admitted: bool) -> Self {
         object.extra.remove("admitted");
         Self { object, admitted }
+    }
+
+    /// Publish typed object identity with the original placement and its extensions.
+    pub(in crate::store) fn into_observation(self) -> StorageObjectObservation {
+        let ObjectRecord {
+            schema,
+            identity,
+            tar_fragment,
+            tree_materialized,
+            admitted_at,
+            extra,
+        } = self.object;
+        StorageObjectObservation {
+            schema,
+            path: identity.path,
+            entry: identity.entry,
+            tree_hash: identity.tree_hash,
+            tar_fragment: tar_fragment.document,
+            tree_materialized,
+            admitted_at,
+            admitted: self.admitted,
+            extensions: extra,
+        }
     }
 
     /// Digest independently verified during admission or reuse.

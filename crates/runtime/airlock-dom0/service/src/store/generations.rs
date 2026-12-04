@@ -14,8 +14,9 @@ use super::{
     views,
 };
 use airlock_machine_core::model::{
-    GenerationApproval, GenerationEvidence, GenerationMeasurements, GenerationObservation,
-    GenerationSchema, GenerationStore, VerificationEvidence, VerificationReport,
+    AdmissionTimings, GenerationApproval, GenerationEvidence, GenerationMeasurements,
+    GenerationObservation, GenerationSchema, GenerationStore, StorageReceiptEvidence,
+    VerificationEvidence, VerificationReport,
 };
 use airlock_nix_core::{
     admission::CheckStatus, configuration::CheckOutcome, identity::GenerationId,
@@ -109,7 +110,9 @@ pub(super) fn guest_receipt(
         blob_volume: receipt.blob_volume,
         view_created: receipt.view_created,
         measurements: receipt.measurements,
-        diagnostics: receipt.diagnostics,
+        read_only: receipt.read_only,
+        pool_root: receipt.pool_root,
+        evidence: receipt.evidence,
     })
 }
 
@@ -314,26 +317,12 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         },
     )?;
 
-    #[derive(Serialize)]
-    struct Timings {
-        // How much of the index could be reused before generation publication.
-        #[serde(flatten)]
-        preparation: views::IndexPreparation,
-        // Time spent checking source object identities.
-        object_verification_seconds: f64,
-        // Time spent admitting verified objects to physical storage.
-        object_admission_seconds: f64,
-        // Total time spent preparing this generation's view.
-        view_preparation_seconds: f64,
-    }
-
-    let timings = Timings {
+    let timings = AdmissionTimings {
         preparation,
         object_verification_seconds: verification_seconds,
         object_admission_seconds: admission_seconds,
         view_preparation_seconds: started.elapsed().as_secs_f64(),
     };
-    let mut diagnostics = storage_diagnostics(&view)?;
     let canonical_view_image = view
         .canonical_image
         .clone()
@@ -396,47 +385,37 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         records::select(root, args.domain, generation)?;
     }
 
-    #[derive(Serialize)]
-    struct AdmissionDiagnostics<'a, T: Serialize> {
-        /// Successful local generation admission.
-        status: CheckStatus,
-        /// Measurements of the view construction.
-        timings: Timings,
-        /// Pool selected by the local command.
-        pool_root: &'a Path,
-        /// Selection before admitting this generation.
-        previous_generation: Option<u64>,
-        /// Selection after this operation, including an absent selection.
-        current_generation: Option<u64>,
-        /// Whether the command selected the newly committed generation.
-        activated: bool,
-        /// Whether explicit retention was requested.
-        retained: bool,
-        /// Verification performed for the source tree.
-        verification: &'a Option<VerificationReport<CheckOutcome>>,
-        /// The exact committed storage declaration.
-        store: &'a StoreView,
-        /// Reports for new objects.
-        admitted: &'a [T],
-        /// Reports for previously admitted objects.
-        reused: &'a [T],
-        /// Canonical metadata image measured for this receipt.
-        canonical_view_image: &'a Path,
-    }
-    diagnostics.extend(diagnostic_fields(&AdmissionDiagnostics {
-        status: CheckStatus::Passed,
-        timings,
-        pool_root: root,
-        previous_generation: previous,
-        current_generation: records::current(root, args.domain)?,
-        activated: args.activate,
-        retained: args.retain,
-        verification: &manifest.details.verification,
-        store: &manifest.store,
-        admitted: &admitted,
-        reused: &reused,
-        canonical_view_image: &canonical_view_image,
-    })?);
+    let read_only = manifest.store.read_only;
+    let admitted_count = admitted.len().try_into()?;
+    let reused_count = reused.len().try_into()?;
+    let evidence = StorageReceiptEvidence {
+        view: (&manifest.store).into(),
+        status: Some(CheckStatus::Passed),
+        timings: Some(timings),
+        previous_generation: Some(previous.map(TryInto::try_into).transpose()?),
+        current_generation: Some(
+            records::current(root, args.domain)?
+                .map(TryInto::try_into)
+                .transpose()?,
+        ),
+        activated: Some(args.activate),
+        retained: Some(args.retain),
+        verification: Some(manifest.details.verification),
+        store: Some(manifest.store),
+        admitted: Some(
+            admitted
+                .into_iter()
+                .map(|object| object.into_observation())
+                .collect(),
+        ),
+        reused: Some(
+            reused
+                .into_iter()
+                .map(|object| object.into_observation())
+                .collect(),
+        ),
+        canonical_view_image: Some(Some(canonical_view_image)),
+    };
 
     Ok(crate::model::GenerationReceipt {
         schema: Some(airlock_nix_core::admission::GenerationReceiptSchema::Admission),
@@ -466,8 +445,8 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         measurements: GenerationMeasurements {
             objects: crate::model::GenerationObjectCounts {
                 objects_total: Some(Some(paths.len().try_into()?)),
-                objects_admitted: Some(admitted.len().try_into()?),
-                objects_reused: Some(Some(reused.len().try_into()?)),
+                objects_admitted: Some(admitted_count),
+                objects_reused: Some(Some(reused_count)),
             },
             view_size: Some(view_size),
             root_image: None,
@@ -480,7 +459,9 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
                     .cloned(),
             ),
         },
-        diagnostics: diagnostics.into_iter().collect(),
+        read_only,
+        pool_root: Some(root.to_owned()),
+        evidence,
     })
 }
 
@@ -489,69 +470,6 @@ fn diagnostic_fields(value: &impl Serialize) -> Result<serde_json::Map<String, V
         anyhow::bail!("invalid diagnostic report");
     };
     Ok(fields)
-}
-
-/// Preserve compatibility fields as diagnostics without shadowing the structured receipt.
-fn storage_diagnostics(view: &StoreView) -> Result<serde_json::Map<String, Value>> {
-    #[derive(Serialize)]
-    struct ViewDiagnostics<'a> {
-        /// Canonical files and their integrity binding.
-        #[serde(flatten)]
-        binding: &'a views::ViewBinding,
-        /// Paths retained in this closure.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        paths: Option<&'a [StorePath]>,
-        /// Historical alias for the canonical metadata image.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        canonical_image: Option<&'a Path>,
-        /// Canonical file containing the retained object names.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        canonical_object_refs: Option<&'a Path>,
-        /// Number of objects in the view when recorded.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        object_count: Option<u64>,
-        /// Measurements published by the canonical view adapter.
-        #[serde(flatten)]
-        observations: &'a super::records::manifest::ViewObservations,
-    }
-    let mut diagnostics = diagnostic_fields(&ViewDiagnostics {
-        binding: &view.binding,
-        paths: view.paths.as_deref(),
-        canonical_image: view.canonical_image.as_deref(),
-        canonical_object_refs: view.canonical_object_refs.as_deref(),
-        object_count: view.object_count,
-        observations: &view.observations,
-    })?;
-    for key in [
-        "schema",
-        "domain",
-        "manifest",
-        "approval_source",
-        "view_image",
-        "view_created",
-        "generation",
-        "system",
-        "root_source",
-        "source",
-        "kernel_name",
-        "mode",
-        "device",
-        "blob_device",
-        "mountpoint",
-        "view_backend",
-        "metadata_image",
-        "blob_map",
-        "blob_logical_size",
-        "closure_hash",
-        "image",
-        "blob_volume",
-        "objects_total",
-        "objects_admitted",
-        "objects_reused",
-    ] {
-        diagnostics.remove(key);
-    }
-    Ok(diagnostics)
 }
 
 /// Pool command response for both guest and administrative generations.
@@ -962,9 +880,6 @@ pub(super) fn load(
         root_image,
         root_artifact,
     } = observe_generation(root, logical, domain, generation)?;
-    for key in ["view_size", "root_image", "root_artifact"] {
-        receipt.diagnostics.remove(key);
-    }
     receipt.measurements = GenerationMeasurements {
         view_size: Some(view_size),
         root_image: Some(root_image),
@@ -1002,24 +917,15 @@ pub(super) fn observe_generation(
         .to_owned();
     let view_size = fs::metadata(&physical)?.len();
 
-    let mut diagnostics = storage_diagnostics(&view)?;
-    for field in ["root_artifact", "root_image", "view_size"] {
-        diagnostics.remove(field);
-    }
-    #[derive(Serialize)]
-    struct RetainedViewDiagnostics<'a> {
-        /// Selection before the recorded admission, if any.
-        previous_generation: Option<GenerationId>,
-        /// Historical alias for the canonical metadata image.
-        canonical_view_image: Option<&'a Path>,
-        /// Canonical metadata image for this view.
-        canonical_metadata_image: Option<&'a Path>,
-    }
-    diagnostics.extend(diagnostic_fields(&RetainedViewDiagnostics {
-        previous_generation: details.previous_generation.flatten(),
-        canonical_view_image: view.binding.canonical_metadata_image.as_deref(),
-        canonical_metadata_image: view.binding.canonical_metadata_image.as_deref(),
-    })?);
+    let evidence = StorageReceiptEvidence {
+        view: crate::model::GenerationViewEvidence {
+            canonical_metadata_image: Some(view.binding.canonical_metadata_image.clone()),
+            ..(&view).into()
+        },
+        previous_generation: Some(details.previous_generation.flatten()),
+        canonical_view_image: Some(view.binding.canonical_metadata_image.clone()),
+        ..Default::default()
+    };
 
     let root_artifact = details
         .root
@@ -1065,7 +971,9 @@ pub(super) fn observe_generation(
             },
             ..Default::default()
         },
-        diagnostics: diagnostics.into_iter().collect(),
+        read_only: view.read_only,
+        pool_root: None,
+        evidence,
     };
     Ok(GenerationObservation {
         receipt,

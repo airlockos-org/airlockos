@@ -656,29 +656,6 @@ fn receipt(
 ) -> InstalledStorageReceipt {
     let mut identity = admission.identity.clone();
     identity.source = source.into();
-    // Diagnostic fields are preserved for existing wire consumers, never used to construct identity.
-    let mut diagnostics = admission.diagnostics.clone();
-    for key in [
-        "schema",
-        "volume_created",
-        "volumes_created",
-        "qubesd_restart_required",
-        "qubesd_restarted",
-        "volume",
-        "read_only",
-        "metadata_changed",
-        "qubesd_was_active",
-        "pool",
-        "pool_created",
-        "pool_root",
-        "manifest",
-        "metadata_image",
-        "blob_logical_size",
-        "approval_source",
-        "engine_current_generation",
-    ] {
-        diagnostics.remove(key);
-    }
     let observations = InstallationObservations {
         volume: Some("store".into()),
         read_only: Some(true),
@@ -709,7 +686,7 @@ fn receipt(
         blob_volume: admission.blob_volume.clone(),
         observations,
         measurements: admission.measurements.clone(),
-        diagnostics,
+        evidence: admission.evidence.clone(),
     }
 }
 

@@ -2,6 +2,7 @@
 
 use super::{blob, metadata, read};
 use airlock_deployment_core::retention::segments::{Candidate, State};
+pub(in crate::store) use airlock_machine_core::model::SegmentStatus as Status;
 use airlock_nix_core::identity::FileHash;
 use anyhow::{Context, Result, ensure};
 use serde::{
@@ -19,24 +20,6 @@ pub(in crate::store) enum Schema {
     /// Physical segment backed by a single pool blob.
     #[serde(rename = "airlock.closure-store.segment.v1")]
     V1,
-}
-
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(in crate::store) enum Status {
-    /// New extents may still be appended.
-    Open,
-    /// The recorded backing file has been sealed.
-    Sealed,
-}
-
-impl Status {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Sealed => "sealed",
-        }
-    }
 }
 
 #[derive(Deserialize, Serialize)]

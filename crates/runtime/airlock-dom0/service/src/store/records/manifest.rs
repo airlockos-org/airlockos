@@ -1,21 +1,19 @@
 //! Generation identity and retention fields shared by admission and pool recovery.
 
 use super::Result;
-use crate::store::views::ViewBinding;
+pub(in crate::store) use airlock_machine_core::model::StoreView;
+
 use airlock_deployment_core::retention::{Candidate, Generation, Pin};
-use airlock_machine_core::model::{
-    GenerationApproval, GenerationProvenance, StoreMode, VerificationReport,
-};
+use airlock_machine_core::model::{GenerationApproval, GenerationProvenance, VerificationReport};
 use airlock_nix_core::{
     artifact::RootDescriptor,
     build_cache::{BuilderDescriptor, BuilderSeed},
     configuration::CheckOutcome,
-    identity::{ClosureHash, GenerationId},
+    identity::GenerationId,
     store_path::StorePath,
 };
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 
 /// Supported persisted generation format.
 #[derive(Deserialize, Serialize)]
@@ -61,161 +59,6 @@ impl Retention {
             retired_at: None,
         }
     }
-}
-
-/// The selected closure view and its canonical attachment metadata.
-#[derive(Deserialize, Serialize)]
-pub(in crate::store) struct StoreView {
-    /// Canonical view files and content binding used to authenticate attachment.
-    #[serde(flatten)]
-    pub(in crate::store) binding: ViewBinding,
-    /// Content identity used to select the canonical view.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) closure_hash: Option<ClosureHash>,
-    /// Source designation used by local or transferred storage admission.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) source: Option<String>,
-    /// Exact Nix store objects retained in the closure.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) paths: Option<Vec<StorePath>>,
-    /// Immutable store mounting protocol, required for a guest-facing inspection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) mode: Option<StoreMode>,
-    /// Guest mountpoint for the immutable view.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) mountpoint: Option<String>,
-    /// Guest block-device frontend for the metadata image.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) device: Option<String>,
-    /// Guest block-device frontend for external package data.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) blob_device: Option<String>,
-    /// Storage adapter that serves the immutable view.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) view_backend: Option<String>,
-    /// Generation-local metadata image exposed to the guest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) metadata_image: Option<PathBuf>,
-    /// Historical name for the generation-local metadata image.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) image: Option<String>,
-    /// Historical name for the canonical metadata image.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) canonical_image: Option<PathBuf>,
-    /// Canonical list of retained object names used to build the prepared inventory.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) canonical_object_refs: Option<PathBuf>,
-    /// Generation-local address map for the external data volume.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) blob_map: Option<PathBuf>,
-    /// Size of the logical stream exposed by the external data volume.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) blob_logical_size: Option<u64>,
-    /// Guest's persistent name for the immutable external data volume.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) blob_volume: Option<String>,
-    /// Number of objects in the selected view.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) object_count: Option<u64>,
-    /// Measurements and file coordinates published with the view.
-    #[serde(flatten)]
-    pub(in crate::store) observations: ViewObservations,
-}
-
-/// Measurements and diagnostic coordinates supplied by the store view publisher.
-#[derive(Deserialize, Serialize)]
-pub(in crate::store) struct ViewObservations {
-    /// Filesystem read by the guest kernel.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(in crate::store) filesystem: Option<Option<String>>,
-    /// Directory containing the canonical view files.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(in crate::store) view_dir: Option<Option<PathBuf>>,
-    /// Generation-local list of retained objects.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(in crate::store) object_refs: Option<Option<PathBuf>>,
-    /// Installed bytes of package data excluding the tar trailer.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(in crate::store) object_data_bytes: Option<Option<u64>>,
-    /// Number of checked logical extents.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(in crate::store) object_extent_count: Option<Option<usize>>,
-    /// Number of backing segments reported by the map.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(in crate::store) segment_count: Option<Option<usize>>,
-    /// Whether the metadata image embeds all package data.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(in crate::store) image_contains_materialized_store_copy: Option<Option<bool>>,
-    /// Predecessor index depth needed to reconstruct the view.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(in crate::store) index_depth: Option<Option<u64>>,
-    /// Whether the published view is immutable.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(in crate::store) read_only: Option<Option<bool>>,
-    /// Requested segment size target used for this admission.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(in crate::store) segment_target_bytes: Option<Option<u64>>,
-    /// Whether transferred admission created a new view image.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(in crate::store) image_created: Option<Option<bool>>,
-    /// Index construction measurements recorded by transferred admission.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(in crate::store) preparation: Option<Option<crate::store::views::IndexPreparation>>,
-    /// Segment descriptors preserved from the address map, including layout-specific extensions.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(in crate::store) segments: Option<Option<Vec<crate::store::views::MapSegment>>>,
 }
 
 /// Immutable root source and the corresponding sparse artifact.

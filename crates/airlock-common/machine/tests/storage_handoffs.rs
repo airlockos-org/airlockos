@@ -55,31 +55,56 @@ fn incomplete_or_malformed_daemon_results_cannot_mean_no_restart() {
 }
 
 #[test]
-fn round_trips_preserve_identity_and_diagnostics_without_duplicate_fields() {
-    let original = generation();
+fn round_trips_preserve_typed_fields_without_duplicate_fields() {
+    let mut original = generation();
+    original["canonical_metadata_image"] = Value::Null;
+    original["previous_generation"] = Value::Null;
+    original["verification"] = json!({"status":"passed","verified_objects":4});
     let typed: GenerationReceipt = serde_json::from_value(original.clone()).unwrap();
     assert_eq!(typed.identity.generation.get(), 7);
+    assert_eq!(typed.evidence.view.canonical_metadata_image, Some(None));
+    assert_eq!(typed.evidence.previous_generation, Some(None));
+    assert!(typed.evidence.verification.as_ref().unwrap().is_some());
 
     let encoded = serde_json::to_vec(&typed).unwrap();
     let decoded: Value =
         airlock_nix_core::state::parse_json(&encoded, std::path::Path::new("<test>")).unwrap();
+    assert!(
+        original
+            .as_object_mut()
+            .unwrap()
+            .remove("diagnostic_counter")
+            .is_some()
+    );
+    assert!(decoded.get("diagnostic_counter").is_none());
     for (key, value) in original.as_object().unwrap() {
         assert_eq!(&decoded[key], value, "{key}");
     }
 
-    let original = installed();
+    let mut original = installed();
+    original["canonical_blob_map"] = json!("/pool/canonical/blobs.json");
+    original["read_only"] = json!(true);
     let typed: InstalledStorageReceipt = serde_json::from_value(original.clone()).unwrap();
     assert_eq!(typed.domain.as_str(), "sys-gui");
     assert_eq!(typed.observations.metadata_changed, Some(false));
-    assert_eq!(typed.observations.approval_source, Some(None));
+    assert_eq!(typed.observations.read_only, Some(true));
     assert_eq!(
-        typed.diagnostics.get("diagnostic_counter"),
-        Some(&json!(12))
+        typed.evidence.view.canonical_blob_map.as_deref(),
+        Some(std::path::Path::new("/pool/canonical/blobs.json"))
     );
+    assert_eq!(typed.observations.approval_source, Some(None));
 
     let encoded = serde_json::to_vec(&typed).unwrap();
     let decoded: Value =
         airlock_nix_core::state::parse_json(&encoded, std::path::Path::new("<test>")).unwrap();
+    assert!(
+        original
+            .as_object_mut()
+            .unwrap()
+            .remove("diagnostic_counter")
+            .is_some()
+    );
+    assert!(decoded.get("diagnostic_counter").is_none());
     for (key, value) in original.as_object().unwrap() {
         assert_eq!(decoded.get(key), Some(value), "{key}");
     }

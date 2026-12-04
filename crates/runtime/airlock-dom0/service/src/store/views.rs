@@ -1,14 +1,10 @@
 //! EROFS indexes describe a logical tar stream backed by immutable pool extents.
 //! Device-mapper exposes that stream without copying package bytes into each VM.
 
-use super::{
-    fs::*,
-    records,
-    records::manifest::{StoreView, ViewObservations},
-    runtime, segments,
-};
+use super::{fs::*, records, records::manifest::StoreView, runtime, segments};
 use airlock_deployment_core::retention::runtime::{Context as ReleaseContext, Phase, Presence};
-use airlock_machine_core::model::StoreMode;
+pub(super) use airlock_machine_core::model::{IndexPreparation, MapSegment, ViewBinding};
+use airlock_machine_core::model::{StoreMode, ViewIntegrity, ViewObservations};
 use airlock_nix_core::{
     artifact::cache::{self, LogicalExtent, LogicalLayout},
     identity::{ClosureHash, FileHash},
@@ -43,22 +39,6 @@ pub(super) struct MapExtent {
     pub(super) object: String,
     /// Digest of this object's tar fragment.
     pub(super) object_sha256: String,
-}
-
-/// Segment metadata recorded beside the addressable extent rows.
-#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
-pub(super) struct MapSegment {
-    /// Stable pool segment identity.
-    pub(super) id: String,
-    /// Backing file for this segment.
-    pub(super) blob: PathBuf,
-    /// Backing file length at the time of observation.
-    pub(super) size: u64,
-    /// Whether append operations remain possible.
-    pub(super) status: segments::SegmentStatus,
-    /// Layout-specific information retained with the segment record.
-    #[serde(flatten)]
-    pub(super) extensions: BTreeMap<String, Value>,
 }
 
 /// Physical placement and metadata published together for an EROFS view.
@@ -297,37 +277,12 @@ fn references_for_rows(
         .collect()
 }
 
-/// Canonical files required to authenticate an attached view.
-#[derive(Deserialize, Serialize)]
-pub(in crate::store) struct ViewBinding {
-    /// Map located in the canonical closure directory rather than its generation symlink.
-    pub(in crate::store) canonical_blob_map: PathBuf,
-    /// Canonical metadata image, required for attachment but optional in older retention records.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::store) canonical_metadata_image: Option<PathBuf>,
-    /// Measurement stored by the view publisher, required before attachment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    integrity: Option<ViewIntegrity>,
-}
-
-/// Exact content observations bound to the map and its metadata image.
-#[derive(Deserialize, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct ViewIntegrity {
-    /// SHA-256 of the EROFS metadata image.
-    metadata_sha256: FileHash,
-    /// SHA-256 of the canonical logical tar layout.
-    layout_sha256: FileHash,
-}
-
-impl ViewIntegrity {
-    /// Measure the metadata bytes and the mount-independent layout.
-    fn measure(metadata: &Path, map: &BlobMap) -> Result<Self> {
-        Ok(Self {
-            metadata_sha256: hash(metadata)?.parse()?,
-            layout_sha256: cache::layout_hash(&map.logical_layout()?)?.parse()?,
-        })
-    }
+/// Measure the metadata bytes and the mount-independent layout.
+fn measure_view_integrity(metadata: &Path, map: &BlobMap) -> Result<ViewIntegrity> {
+    Ok(ViewIntegrity {
+        metadata_sha256: hash(metadata)?.parse()?,
+        layout_sha256: cache::layout_hash(&map.logical_layout()?)?.parse()?,
+    })
 }
 
 #[cfg(test)]
@@ -337,7 +292,7 @@ fn integrity(store: &Value) -> Result<Value> {
         .canonical_metadata_image
         .context("missing metadata image")?;
     let map = read(&view.canonical_blob_map)?;
-    Ok(serde_json::to_value(ViewIntegrity::measure(
+    Ok(serde_json::to_value(measure_view_integrity(
         &metadata, &map,
     )?)?)
 }
@@ -435,7 +390,7 @@ fn checked_map(root: &Path, view: &ViewBinding) -> Result<(VerifiedMap, ViewInte
         pool_path(root, path)?;
     }
     let map: BlobMap = read(&view.canonical_blob_map)?;
-    let measured = ViewIntegrity::measure(metadata, &map)?;
+    let measured = measure_view_integrity(metadata, &map)?;
     ensure!(
         view.integrity.as_ref() == Some(&measured),
         "retained view checksum mismatch"
@@ -1046,17 +1001,6 @@ pub(super) struct ViewRequest<'a> {
     pub(super) mountpoint: &'a str,
 }
 
-/// Preparation measurements shared by local admission and artifact transfer reports.
-#[derive(Default, Deserialize, Serialize)]
-pub(super) struct IndexPreparation {
-    // Object headers reused from checked cached indexes.
-    index_reused_objects: usize,
-    // Object headers assembled for the first time.
-    index_new_objects: usize,
-    // Wall time spent assembling an index when the view did not already exist.
-    index_build_seconds: f64,
-}
-
 /// Canonical storage view and the accounting for this materialization request.
 pub(super) struct MaterializedView {
     /// Store record used directly by the generation writer and loader.
@@ -1524,7 +1468,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
     let binding = ViewBinding {
         canonical_blob_map: blob_path.clone(),
         canonical_metadata_image: Some(metadata.clone()),
-        integrity: Some(ViewIntegrity::measure(&metadata, &map)?),
+        integrity: Some(measure_view_integrity(&metadata, &map)?),
     };
     let extent_count = verify(root, &binding)?.len();
     map.certify(&blob_path)?;
@@ -1552,7 +1496,6 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
             view.image_contains_materialized_store_copy,
         )),
         index_depth: Some(Some(view.index_depth)),
-        read_only: Some(Some(view.read_only)),
         segment_target_bytes: Some(Some(target)),
         image_created: None,
         preparation: None,
@@ -1560,6 +1503,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
 
     Ok(MaterializedView {
         store: StoreView {
+            read_only: Some(Some(view.read_only)),
             binding,
             closure_hash: Some(identity),
             source: Some(source.into()),

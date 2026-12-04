@@ -511,7 +511,7 @@ pub struct GenerationStore {
 }
 
 /// Storage-integrity outcome attached to an inspected guest generation.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VerificationReport<Status = CheckStatus> {
     /// Whether the storage helper reports verification succeeded.
     pub status: Status,
@@ -524,7 +524,7 @@ pub struct VerificationReport<Status = CheckStatus> {
 }
 
 /// Measurements and command observations recorded during storage verification.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VerificationEvidence {
     /// Verification method that was selected.
     #[serde(
