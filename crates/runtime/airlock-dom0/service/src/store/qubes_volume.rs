@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs,
+    num::NonZeroU64,
     path::{Path, PathBuf},
 };
 
@@ -52,14 +53,69 @@ fn supplied_vid<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<bool, D:
 }
 
 /// Constructor arguments and Airlock metadata returned at the serialized Qubes boundary.
-#[derive(Serialize)]
 pub(super) struct NormalizedVolume {
     /// Upstream configuration after policy-owned fields have been applied.
     config: serde_json::Map<String, Value>,
     /// Complete set of normalized Airlock metadata fields.
     fields: Metadata,
-    /// Airlock metadata projected to the non-null fields persisted by Qubes.
-    persisted: serde_json::Map<String, Value>,
+}
+
+impl Serialize for NormalizedVolume {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Reply<'a> {
+            /// Upstream constructor arguments after applying storage policy.
+            config: &'a serde_json::Map<String, Value>,
+            /// Complete normalized metadata, including absent fields.
+            fields: &'a Metadata,
+            /// Airlock metadata written into the Qubes volume configuration.
+            persisted: PersistedMetadata<'a>,
+        }
+
+        Reply {
+            config: &self.config,
+            fields: &self.fields,
+            persisted: PersistedMetadata {
+                domain_name: self.fields.domain_name.as_deref(),
+                generation: self.fields.generation.map(|number| number.to_string()),
+                closure_hash: self.fields.closure_hash.as_deref(),
+                view_kind: self.fields.definition.view_kind.name(),
+                view_path: self.fields.definition.view_path.as_deref(),
+                blob_map_path: self.fields.definition.blob_map_path.as_deref(),
+                blob_logical_size: self.fields.definition.blob_logical_size,
+                manifest_path: self.fields.definition.manifest_path.as_deref(),
+            },
+        }
+        .serialize(serializer)
+    }
+}
+
+/// Only populated Airlock metadata fields are added to the persisted Qubes configuration.
+#[derive(Serialize)]
+struct PersistedMetadata<'a> {
+    /// Retained store namespace when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    domain_name: Option<&'a str>,
+    /// Retained generation number in Qubes' decimal-string representation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<String>,
+    /// Closure digest for the immutable view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closure_hash: Option<&'a str>,
+    /// Upstream spelling for the normalized view kind.
+    view_kind: &'static str,
+    /// Path of the permanent view, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    view_path: Option<&'a Path>,
+    /// Extent map backing an external-data view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blob_map_path: Option<&'a Path>,
+    /// Positive logical size of the external-data view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blob_logical_size: Option<NonZeroU64>,
+    /// Retained generation manifest when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest_path: Option<&'a Path>,
 }
 
 /// Normalize primitive Qubes configuration before constructing an upstream volume.
@@ -102,21 +158,21 @@ pub(super) fn normalize(
     if let Some(vid) = result.generated_vid {
         config.insert("vid".into(), Value::from(vid));
     }
-    let fields = serde_json::to_value(&result.metadata)?;
-    for key in fields.as_object().expect("metadata fields").keys() {
+    for key in [
+        "domain_name",
+        "generation",
+        "closure_hash",
+        "view_kind",
+        "view_path",
+        "blob_map_path",
+        "blob_logical_size",
+        "manifest_path",
+    ] {
         config.remove(key);
     }
-    let persisted = fields
-        .as_object()
-        .expect("metadata fields")
-        .iter()
-        .filter(|(_, value)| !value.is_null())
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect::<serde_json::Map<_, _>>();
     Ok(NormalizedVolume {
         config,
         fields: result.metadata,
-        persisted,
     })
 }
 
