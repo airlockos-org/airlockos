@@ -62,7 +62,6 @@ pub(super) fn export(config: &Config) -> Result<()> {
             branch: Some(branch),
             source_role: Some("sys-config-staging".parse()?),
             source: None,
-            details: Default::default(),
         },
     )?;
     io::export(temporary.path(), &["config.bundle", "manifest.json"])

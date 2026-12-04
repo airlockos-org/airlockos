@@ -835,11 +835,6 @@ impl PrivateCopy {
     pub fn target_name(&self) -> &VmName {
         &self.target_name
     }
-
-    /// Borrow unmodeled plan metadata without interpreting it as authority.
-    pub fn details(&self) -> &BTreeMap<String, serde_json::Value> {
-        &self.details
-    }
 }
 
 impl PrivateCopySource {
@@ -855,11 +850,6 @@ impl PrivateCopySource {
     /// Return the VM whose private data supplies the copy.
     pub fn domain(&self) -> &VmName {
         &self.domain
-    }
-
-    /// Borrow unmodeled plan metadata without interpreting it as authority.
-    pub fn details(&self) -> &BTreeMap<String, serde_json::Value> {
-        &self.details
     }
 }
 

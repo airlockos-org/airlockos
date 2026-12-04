@@ -292,7 +292,6 @@ pub(super) fn init(config: &Config) -> Result<()> {
             branch: Some("main".into()),
             source_role: Some("sys-config-vault".parse()?),
             source: Some(Some("initial-runtime-config".into())),
-            details: Default::default(),
         },
     )?;
     // Archive committed files only; authoring outputs must not enter the vault snapshot.

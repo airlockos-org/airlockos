@@ -548,9 +548,6 @@ pub struct CandidateManifest {
         skip_serializing_if = "Option::is_none"
     )]
     pub source: Option<Option<String>>,
-    /// Additional provenance retained across candidate handling.
-    #[serde(flatten)]
-    pub details: BTreeMap<String, Value>,
 }
 
 /// Closed staged source protocol.
