@@ -159,7 +159,49 @@ pub struct PlanAction {
     /// Operator-facing explanation retained with the action.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Other evaluator fields rendered as supplied, including artifact references.
+    /// The systemd unit named by a service action.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub name: Option<Option<String>>,
+    /// Concrete source path emitted for the profile or host component.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source: Option<Option<String>>,
+    /// Flake output used when the source is resolved during staging.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_ref: Option<Option<OutputReference>>,
+    /// Profile activation entry point relative to its installed output.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub activation_command: Option<Option<String>>,
+    /// Whether the selected profile should be activated.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub activation_action: Option<Option<ActivationAction>>,
+    /// Evaluator-provided description of the selected profile.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub message: Option<Option<String>>,
+    /// Other evaluator fields rendered as supplied.
     #[serde(flatten)]
     pub details: BTreeMap<String, Value>,
 }
@@ -424,7 +466,7 @@ impl SourceDescriptor {
 }
 
 /// Reference to a specific output of the evaluated candidate flake.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct OutputReference {
     /// Reference protocol. Older descriptors omitted this marker.
     #[serde(rename = "type")]
@@ -436,7 +478,7 @@ pub struct OutputReference {
 }
 
 /// Reference protocols that evaluate within the selected candidate source.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub enum OutputReferenceKind {
     /// Output selected by a Nix flake attribute.
     #[serde(rename = "flake-output")]
