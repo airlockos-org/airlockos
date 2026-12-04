@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Older Nix versions return records in an array, while newer versions key them by store path.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
 pub enum PathInfo<T> {
     /// Records carrying an explicit store path.
@@ -15,7 +15,7 @@ pub enum PathInfo<T> {
 }
 
 /// The object's identity and a caller-selected projection of Nix metadata.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct PathRecord<T> {
     /// Present in the array form and sometimes repeated in the keyed form.
     path: Option<StorePath>,
@@ -62,7 +62,7 @@ impl<T> PathInfo<T> {
 }
 
 /// Metadata required when calculating transfer size or admitting a recorded build inventory.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NarSize {
     /// Canonical uncompressed NAR length in bytes.
@@ -70,7 +70,7 @@ pub struct NarSize {
 }
 
 /// Metadata frozen in a guest artifact offer and verified against the Nix registration.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NarMetadata {
     /// Canonical archive length checked by the receiver.

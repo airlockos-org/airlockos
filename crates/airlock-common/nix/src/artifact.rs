@@ -33,7 +33,6 @@ use protocol::{
     ReceiverReply, Schema,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -85,7 +84,7 @@ pub struct Source {
     /// Optional Nix store URI containing the frozen configuration.
     pub nix_store: Option<String>,
     /// Optional cached metadata; may contain a union of several machine closures.
-    pub path_info: Option<Value>,
+    pub path_info: Option<PathInfo<NarMetadata>>,
 }
 
 /// Reject uncommitted or malformed source provenance before requesting package bytes.
@@ -243,8 +242,8 @@ impl Source {
                 .map(|p| p.parse())
                 .collect::<crate::Result<_>>()?,
         };
-        let batches = if let Some(value) = &self.path_info {
-            vec![PathInfo::<NarMetadata>::deserialize(value)?]
+        let batches = if let Some(info) = &self.path_info {
+            vec![info.clone()]
         } else {
             let mut batches = Vec::new();
             for chunk in paths.chunks(128) {
@@ -476,12 +475,8 @@ impl Source {
     }
 
     /// Write a complete streaming artifact without contacting dom0 or modifying a pool.
-    pub fn write(&self, output: &mut dyn Write) -> Result<Value> {
-        Ok(serde_json::to_value(self.payload(
-            output,
-            self.inventory_paths(false, None)?,
-            None,
-        )?)?)
+    pub fn write(&self, output: &mut dyn Write) -> Result<Manifest<'_>> {
+        self.payload(output, self.inventory_paths(false, None)?, None)
     }
 
     /// Negotiate and transfer missing objects over an existing duplex admission channel.
