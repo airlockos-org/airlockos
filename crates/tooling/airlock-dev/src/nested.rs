@@ -15,7 +15,10 @@ mod evidence;
 pub(crate) mod qemu_lab;
 
 use crate::{environment, support};
-use airlock_nix_core::runtime::process::{self, OwnedChild};
+use airlock_nix_core::{
+    runtime::process::{self, OwnedChild},
+    store_path::StorePath,
+};
 use anyhow::{Context as AnyhowContext, Result, ensure};
 use clap::Subcommand;
 use serde_json::Value;
@@ -185,7 +188,7 @@ impl Context {
     }
 
     /// Build one declared attribute, retaining the existing explicit build logs.
-    fn build(&self, attribute: &str, link: Option<&Path>) -> Result<String> {
+    fn build(&self, attribute: &str, link: Option<&Path>) -> Result<StorePath> {
         let mut command = self.nix(&[
             "build",
             &format!("{root}#{attribute}", root = self.root.display()),
@@ -204,11 +207,7 @@ impl Context {
             .rev()
             .find(|line| !line.trim().is_empty())
             .context("Nix build did not return an output path")?;
-        ensure!(
-            source.starts_with("/nix/store/"),
-            "unexpected Nix output path"
-        );
-        Ok(source.into())
+        source.parse().context("unexpected Nix output path")
     }
 
     /// Record informational JSON evidence atomically.

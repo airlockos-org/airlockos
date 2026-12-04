@@ -118,7 +118,7 @@ pub(super) fn execute(context: &Context) -> Result<u8> {
             .context("skip-base-build requested but result link is missing")?;
         (source.clone(), source)
     } else {
-        let logical = PathBuf::from(context.build(&attribute, None)?);
+        let logical = PathBuf::from(context.build(&attribute, None)?.as_str());
         let physical = environment::physical(&logical);
         link(&physical, &output_link)?;
         (logical, physical)
@@ -134,7 +134,7 @@ pub(super) fn execute(context: &Context) -> Result<u8> {
     let qemu = context.build("qemu-kvm", Some(&links.join("qemu-kvm-result")))?;
     let utils = context.build("qemu-utils", Some(&links.join("qemu-utils-result")))?;
     let ovmf = context.build("ovmf-fd", Some(&links.join("ovmf-fd-result")))?;
-    let image_program = PathBuf::from(&utils).join("bin/qemu-img");
+    let image_program = PathBuf::from(utils.as_str()).join("bin/qemu-img");
     let inspect = |source: &Path| -> Result<support::QemuImageInfo> {
         Ok(serde_json::from_slice(&support::output(
             context
@@ -181,7 +181,7 @@ pub(super) fn execute(context: &Context) -> Result<u8> {
     if !variables.exists() {
         let source = path(
             "AIRLOCK_VM_OVMF_VARS_TEMPLATE",
-            environment::physical(Path::new(&ovmf)).join("FV/OVMF_VARS.fd"),
+            environment::physical(Path::new(ovmf.as_str())).join("FV/OVMF_VARS.fd"),
         );
         ensure!(source.is_file(), "OVMF variables template is missing");
         fs::copy(source, &variables)?;
@@ -199,7 +199,8 @@ pub(super) fn execute(context: &Context) -> Result<u8> {
         ensure!(!metadata.is_dir(), "monitor path is a directory");
         fs::remove_file(&monitor)?;
     }
-    let mut command = context.store(&PathBuf::from(qemu).join("bin/qemu-system-x86_64"))?;
+    let mut command =
+        context.store(&PathBuf::from(qemu.as_str()).join("bin/qemu-system-x86_64"))?;
     if managed {
         let qmp = directory.join("qmp.sock");
         ensure!(!qmp.exists(), "managed QMP socket already exists");

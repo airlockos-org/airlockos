@@ -2,7 +2,12 @@
 
 use super::*;
 use airlock_machine_core::model::TOPOLOGY_SCHEMA;
-use serde_json::json;
+use airlock_nix_core::{
+    admission::CheckStatus,
+    configuration::{ConfigurationInputs, EvaluatedInputs},
+    store_path::StoreArtifact,
+};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Collect immutable store object roots from structured configuration, never grep command text.
@@ -27,6 +32,20 @@ fn roots(value: &Value, output: &mut BTreeSet<String>) {
         }
         _ => {}
     }
+}
+
+/// Check the topology's wire version before collecting its open closure inventory.
+fn topology_roots(topology: &Value, output: &mut BTreeSet<String>) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Header<'a> {
+        /// Wire version governing the store roots in the evaluated document.
+        schema: &'a str,
+    }
+
+    let header = Header::deserialize(topology)?;
+    ensure!(header.schema == TOPOLOGY_SCHEMA, "invalid topology schema");
+    roots(topology, output);
+    Ok(())
 }
 
 /// Find one regular package directory without traversing symlinked subtrees.
@@ -78,25 +97,120 @@ fn install(context: &Context, source: &Path, destination: &str) -> Result<()> {
     Ok(())
 }
 
+/// Program outputs used both for linking executables and for the sync receipt.
+#[derive(Serialize)]
+struct Programs {
+    /// Configuration setup commands.
+    setup_config: StorePath,
+    /// Guest configuration input importer.
+    config_inputs_import: StorePath,
+    /// Configuration service smoke commands.
+    config_vms_smoke: StorePath,
+    /// Nix closure storage smoke commands.
+    nix_closure_smoke: StorePath,
+    /// Native dom0 storage helper.
+    storage: StorePath,
+}
+
+impl Programs {
+    fn links(&self) -> [(&'static str, &StorePath); 5] {
+        [
+            ("airlock-setup-config", &self.setup_config),
+            ("airlock-config-inputs-import", &self.config_inputs_import),
+            ("airlock-config-vms-smoke", &self.config_vms_smoke),
+            ("airlock-nix-closure-domain-smoke", &self.nix_closure_smoke),
+            ("airlock-dom0-service", &self.storage),
+        ]
+    }
+}
+
+#[derive(Serialize)]
+struct DomainOutputs {
+    /// Configured domain whose artifacts were built for the warm topology.
+    domain: String,
+    /// Built NixOS system.
+    system: StorePath,
+    /// Built root disk image output.
+    root: StorePath,
+    /// Built store closure output.
+    store: StorePath,
+}
+
+#[derive(Serialize)]
+struct TopologySync {
+    /// Whether evaluated topology and guest outputs were transferred.
+    synced: bool,
+    /// Guest path for the full evaluated topology.
+    remote_path: String,
+    /// Store roots discovered in the open topology plus built guest and kernel outputs.
+    sources: BTreeSet<String>,
+    /// Explicitly built guest outputs available in the warm VM.
+    domains: Vec<DomainOutputs>,
+}
+
+#[derive(Serialize)]
+struct InputSync {
+    /// Whether configuration inputs were made available to the warm VM.
+    synced: bool,
+    /// Runtime destination of the normalized manifest and input mounts.
+    remote_path: String,
+    /// System configuration destination for the same inputs.
+    system_path: String,
+    /// Whole store objects owning the input source paths.
+    sources: BTreeSet<StorePath>,
+    /// Exact evaluated source artifacts used as mount sources.
+    inputs: BTreeMap<String, StoreArtifact>,
+}
+
+#[derive(Serialize)]
+struct QubesdOverride {
+    /// Effective search path for the storage adapter.
+    pythonpath: String,
+    /// Executable search path installed in the service override.
+    path: String,
+    /// Whether the command also restarted qubesd.
+    restarted: bool,
+}
+
+#[derive(Serialize)]
+struct SyncReport {
+    /// Version of the warm tool sync receipt.
+    schema: &'static str,
+    /// Completed addressable sync operation.
+    status: CheckStatus,
+    /// Store outputs linked into the warm VM.
+    #[serde(flatten)]
+    programs: Programs,
+    /// Evaluated topology and guest artifacts transferred.
+    topology: TopologySync,
+    /// Input manifest and mounts installed.
+    config_inputs: InputSync,
+    /// Guest-relative store path of the Qubes adapter's Python directory.
+    storage_site: String,
+    /// Guest directory containing links for warmed executables.
+    remote_bin_dir: String,
+    /// Installed runtime service override.
+    qubesd: QubesdOverride,
+    /// Total paths in the selected Nix closure.
+    closure_paths_total: usize,
+    /// Paths imported because they were absent in the warm VM.
+    imported_paths: usize,
+}
+
 /// Import the selected tool/artifact closure and install transient guest overrides.
 pub(super) fn execute(context: &Context) -> Result<()> {
     let topology_enabled = toggle("AIRLOCK_NESTED_WARM_SYNC_TOPOLOGY", true)?;
     let inputs_enabled = toggle("AIRLOCK_NESTED_WARM_SYNC_CONFIG_INPUTS", true)?;
     let restart = toggle("AIRLOCK_NESTED_WARM_RESTART_QUBESD", true)?;
-    let mut tools = BTreeMap::new();
-    for (key, attribute) in [
-        ("setup_config", "airlock-setup-config"),
-        ("config_inputs_import", "airlock-config-inputs-import"),
-        ("config_vms_smoke", "airlock-config-vms-smoke"),
-        ("nix_closure_smoke", "airlock-nix-closure-domain-smoke"),
-        ("storage", "airlock-dom0-service"),
-        ("adapter", "airlock-qubes-storage-adapter"),
-    ] {
-        tools.insert(
-            key,
-            context.build(&format!("packages.x86_64-linux.{attribute}"), None)?,
-        );
-    }
+    let package = |name| context.build(&format!("packages.x86_64-linux.{name}"), None);
+    let programs = Programs {
+        setup_config: package("airlock-setup-config")?,
+        config_inputs_import: package("airlock-config-inputs-import")?,
+        config_vms_smoke: package("airlock-config-vms-smoke")?,
+        nix_closure_smoke: package("airlock-nix-closure-domain-smoke")?,
+        storage: package("airlock-dom0-service")?,
+    };
+    let adapter = package("airlock-qubes-storage-adapter")?;
     let mut topology_sources = BTreeSet::new();
     let mut domains = Vec::new();
     if topology_enabled {
@@ -105,17 +219,8 @@ pub(super) fn execute(context: &Context) -> Result<()> {
             "nixosConfigurations.vm-gui-config-dev.config.airlock.qubes.topology",
             "vm-gui-current-qubes-topology.json",
         )?;
-        #[derive(serde::Deserialize)]
-        struct TopologyHeader<'a> {
-            // Wire version governing the store roots in this evaluated document.
-            schema: &'a str,
-        }
-
-        let header: TopologyHeader<'_> = serde::Deserialize::deserialize(&topology)?;
-        ensure!(header.schema == TOPOLOGY_SCHEMA, "invalid topology schema");
-        roots(&topology, &mut topology_sources);
-        topology_sources
-            .insert(context.build("packages.x86_64-linux.airlock-qubes-vm-kernel", None)?);
+        topology_roots(&topology, &mut topology_sources)?;
+        topology_sources.insert(package("airlock-qubes-vm-kernel")?.to_string());
         for domain in setting(
             "AIRLOCK_NESTED_WARM_NIX_DOMAINS",
             "sys-config-staging sys-config-validator sys-config-vault",
@@ -142,22 +247,24 @@ pub(super) fn execute(context: &Context) -> Result<()> {
                 &format!("packages.x86_64-linux.airlock-domain-{domain}-store-closure"),
                 None,
             )?;
-            topology_sources.extend([system.clone(), root.clone(), store.clone()]);
-            domains.push(json!({"domain":domain,"system":system,"root":root,"store":store}));
+            topology_sources.extend([&system, &root, &store].map(ToString::to_string));
+            domains.push(DomainOutputs {
+                domain: domain.into(),
+                system,
+                root,
+                store,
+            });
         }
     }
     let mut input_sources = BTreeSet::new();
     let inputs = if inputs_enabled {
-        use airlock_nix_core::configuration::{ConfigurationInputs, EvaluatedInputs};
-
         let evaluated = evaluate(
             context,
             "airlock.configInputs",
             "vm-gui-current-config-inputs.json",
         )?;
-        let inputs =
-            ConfigurationInputs::from(serde_json::from_value::<EvaluatedInputs>(evaluated)?);
-        input_sources.extend(inputs.inputs.values().map(|path| path.object().to_string()));
+        let inputs = ConfigurationInputs::from(EvaluatedInputs::deserialize(&evaluated)?);
+        input_sources.extend(inputs.inputs.values().map(|path| path.object().clone()));
         context.save(
             "vm-gui-current-config-inputs-manifest.json",
             &serde_json::to_value(&inputs)?,
@@ -166,24 +273,24 @@ pub(super) fn execute(context: &Context) -> Result<()> {
     } else {
         BTreeMap::new()
     };
-    let sources = tools
-        .values()
-        .chain(topology_sources.iter())
-        .chain(input_sources.iter())
+    let sources = programs
+        .links()
+        .into_iter()
+        .map(|(_, source)| source.as_str())
+        .chain(std::iter::once(adapter.as_str()))
+        .chain(topology_sources.iter().map(String::as_str))
+        .chain(input_sources.iter().map(StorePath::as_str))
         .collect::<BTreeSet<_>>();
     let closure = support::text(Command::new("nix-store").arg("-qR").args(&sources))?;
-    let closure = closure.lines().map(str::to_owned).collect::<BTreeSet<_>>();
-    ensure!(
-        closure
-            .iter()
-            .all(|path| path.starts_with("/nix/store/") && !path.chars().any(char::is_whitespace)),
-        "invalid closure root"
-    );
-    let adapter = &tools["adapter"];
-    let physical = environment::physical(Path::new(adapter));
+    let closure = closure
+        .lines()
+        .map(str::parse::<StorePath>)
+        .collect::<airlock_nix_core::Result<BTreeSet<_>>>()
+        .context("invalid closure root")?;
+    let physical = environment::physical(Path::new(adapter.as_str()));
     let site = site_packages(&physical.join("lib"))?
         .context("storage adapter has no Python site-packages")?;
-    let site = PathBuf::from(adapter)
+    let site = PathBuf::from(adapter.as_str())
         .join(site.strip_prefix(&physical)?)
         .to_string_lossy()
         .into_owned();
@@ -192,7 +299,7 @@ pub(super) fn execute(context: &Context) -> Result<()> {
         let source = closure
             .iter()
             .find(|source| {
-                environment::physical(Path::new(source))
+                environment::physical(Path::new(source.as_str()))
                     .join("bin")
                     .join(program)
                     .is_file()
@@ -202,14 +309,16 @@ pub(super) fn execute(context: &Context) -> Result<()> {
     }
     let mut missing = Vec::new();
     for source in &closure {
-        if context.remote(&["test", "-e", source]).is_err() {
+        if context.remote(&["test", "-e", source.as_str()]).is_err() {
             missing.push(source);
         }
     }
     if !missing.is_empty() {
         let export = context.logs.join("vm-gui-warm-export.nar");
         files(
-            Command::new("nix-store").arg("--export").args(&missing),
+            Command::new("nix-store")
+                .arg("--export")
+                .args(missing.iter().map(|path| path.as_str())),
             None,
             &export,
         )?;
@@ -263,19 +372,13 @@ pub(super) fn execute(context: &Context) -> Result<()> {
         &bin,
         "/run/systemd/system/qubesd.service.d",
     ])?;
-    for (key, program) in [
-        ("setup_config", "airlock-setup-config"),
-        ("config_inputs_import", "airlock-config-inputs-import"),
-        ("config_vms_smoke", "airlock-config-vms-smoke"),
-        ("nix_closure_smoke", "airlock-nix-closure-domain-smoke"),
-        ("storage", "airlock-dom0-service"),
-    ] {
+    for (program, source) in programs.links() {
         context.remote(&[
             "sudo",
             "-n",
             "ln",
             "-sfn",
-            &format!("{source}/bin/{program}", source = tools[key]),
+            &format!("{source}/bin/{program}"),
             &format!("{bin}/{program}"),
         ])?;
     }
@@ -359,8 +462,58 @@ pub(super) fn execute(context: &Context) -> Result<()> {
         let _ = context.remote(&["sudo", "-n", "systemctl", "reset-failed", "qubesd.service"]);
         context.remote(&["sudo", "-n", "systemctl", "restart", "qubesd.service"])?;
     }
-    let record = json!({"schema":"airlock.nested-dom0-tool-sync.v1","status":"passed","setup_config":tools["setup_config"],"config_inputs_import":tools["config_inputs_import"],"config_vms_smoke":tools["config_vms_smoke"],"nix_closure_smoke":tools["nix_closure_smoke"],"storage":tools["storage"],"topology":{"synced":topology_enabled,"remote_path":remote_topology,"sources":topology_sources,"domains":domains},"config_inputs":{"synced":inputs_enabled,"remote_path":remote_inputs,"system_path":system_inputs,"sources":input_sources,"inputs":inputs},"storage_site":site,"remote_bin_dir":bin,"qubesd":{"pythonpath":python,"path":program_path,"restarted":restart},"closure_paths_total":closure.len(),"imported_paths":missing.len()});
+    let record = serde_json::to_value(SyncReport {
+        schema: "airlock.nested-dom0-tool-sync.v1",
+        status: CheckStatus::Passed,
+        programs,
+        topology: TopologySync {
+            synced: topology_enabled,
+            remote_path: remote_topology,
+            sources: topology_sources,
+            domains,
+        },
+        config_inputs: InputSync {
+            synced: inputs_enabled,
+            remote_path: remote_inputs,
+            system_path: system_inputs,
+            sources: input_sources,
+            inputs,
+        },
+        storage_site: site,
+        remote_bin_dir: bin,
+        qubesd: QubesdOverride {
+            pythonpath: python,
+            path: program_path,
+            restarted: restart,
+        },
+        closure_paths_total: closure.len(),
+        imported_paths: missing.len(),
+    })?;
     context.save("vm-gui-sync-dom0-tools.json", &record)?;
     println!("{record}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Opaque topology extensions may supply Nix roots, but another schema cannot.
+    #[test]
+    fn topology_roots_include_open_extensions_after_schema_check() -> Result<()> {
+        let root = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-tool";
+        let mut evaluated = serde_json::json!({
+            "schema": TOPOLOGY_SCHEMA,
+            "extensions": [{"arbitrary": format!("{root}/bin/tool")}, root, "local text"]
+        });
+        let mut output = BTreeSet::new();
+        topology_roots(&evaluated, &mut output)?;
+        assert_eq!(output, BTreeSet::from([root.to_string()]));
+
+        evaluated["schema"] = serde_json::json!("unrecognized");
+        output.clear();
+        assert!(topology_roots(&evaluated, &mut output).is_err());
+        assert!(output.is_empty());
+        Ok(())
+    }
 }
