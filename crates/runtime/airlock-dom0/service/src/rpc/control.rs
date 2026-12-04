@@ -24,6 +24,26 @@ fn record_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Maintenance request result from the coordinator or a detached launch.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum ControlReply {
+    /// Forward a synchronous result from the installed coordinator.
+    Forwarded(Value),
+    /// Report the systemd unit accepting an asynchronous maintenance request.
+    Detached(DetachedControl),
+}
+
+#[derive(Serialize)]
+pub(super) struct DetachedControl {
+    /// Machine-control protocol version.
+    schema: &'static str,
+    /// Systemd unit carrying the machine action.
+    unit: DeploymentUnit,
+    /// Maintenance operation accepted by the receiver.
+    action: &'static str,
+}
+
 impl Receiver {
     fn recorded_release(&self, release: &ReleasePath) -> Result<()> {
         let path = release.as_path();
@@ -40,7 +60,7 @@ impl Receiver {
         Ok(())
     }
 
-    pub(super) fn control(&self, input: &mut impl BufRead) -> Result<Value> {
+    pub(super) fn control(&self, input: &mut impl BufRead) -> Result<ControlReply> {
         let MachineControlRequest::V1(request): MachineControlRequest<ReleasePath, String> =
             message(input, 65536)?;
         let mut args = Vec::<String>::new();
@@ -110,23 +130,13 @@ impl Receiver {
             Err(error) => return Err(error.into()),
         };
         if synchronous {
-            self.engine_json(&engine, &args, None::<&Value>)
+            Ok(ControlReply::Forwarded(self.engine_json(&engine, &args, None::<&()>)?))
         } else {
-            #[derive(Serialize)]
-            struct DetachedControl {
-                /// Machine-control protocol version.
-                schema: &'static str,
-                /// Systemd unit carrying the machine action.
-                unit: DeploymentUnit,
-                /// Maintenance operation accepted by the receiver.
-                action: &'static str,
-            }
-
-            Ok(serde_json::to_value(DetachedControl {
+            Ok(ControlReply::Detached(DetachedControl {
                 schema: SCHEMA,
                 unit: self.detach(&engine, &args)?,
                 action,
-            })?)
+            }))
         }
     }
 }

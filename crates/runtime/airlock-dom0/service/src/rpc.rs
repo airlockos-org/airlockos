@@ -86,7 +86,7 @@ struct FailureFields {
     // Coordinator's failure category, when it emitted a structured response.
     status: Option<MachineFailureKind>,
     // Lock diagnostics supplied by the coordinator.
-    lock: Option<Value>,
+    lock: Option<airlock_machine_core::lock_status::HeldLockStatus>,
     // Operator-facing detail emitted by the coordinator.
     error: Option<String>,
 }
@@ -138,7 +138,8 @@ struct FailureMetadata<'a> {
 #[serde(untagged)]
 enum FailureLock<'a> {
     Local(LockObservation<'a>),
-    Relayed(Value),
+    Relayed(airlock_machine_core::lock_status::HeldLockStatus),
+    Missing,
 }
 
 #[derive(Serialize)]
@@ -169,6 +170,30 @@ struct GuestFailure {
     exit_code: Option<i32>,
 }
 
+/// Successful deployment responses, shaped by the request's stage.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum DeploymentReply {
+    /// Inactive guest artifact admission was prepared.
+    Prepared(Box<crate::model::TransferredMachineAdmission>),
+    /// Candidate plan was generated for review or inspection.
+    Planned(Box<PlannedDeployment>),
+    /// Activation was handed to a detached systemd unit.
+    Started(Box<StartedDeployment>),
+}
+
+/// Responses from the policy-specific handlers sharing this transport.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Response {
+    /// Reviewed compilation inputs were prepared.
+    Build(Box<airlock_nix_core::build_cache::TransferredBuildPreparation>),
+    /// Guest or machine deployment completed the requested stage.
+    Deployment(DeploymentReply),
+    /// Maintenance operation or forwarded coordinator output.
+    Control(control::ControlReply),
+}
+
 /// Own the response stream, preserving structured failures without a second reply.
 pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
     let schema = match request.operation {
@@ -186,7 +211,7 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
         } => Some("guest-apply"),
         _ => None,
     };
-    let result = (|| {
+    let result = (|| -> Result<Response> {
         let engine = request
             .engine
             .or_else(|| std::env::var_os("AIRLOCK_DOM0_SERVICE").map(PathBuf::from))
@@ -203,10 +228,10 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
         };
         let mut input = transfer::input()?;
         match request.operation {
-            Operation::BuildPrepare => Ok(serde_json::to_value(receiver.build_cache(&mut input)?)?),
-            Operation::MachineReceive { action } => receiver.machine(action, &mut input),
-            Operation::GuestReceive { action } => receiver.guest(action, &mut input),
-            Operation::MachineControl => receiver.control(&mut input),
+            Operation::BuildPrepare => Ok(Response::Build(Box::new(receiver.build_cache(&mut input)?))),
+            Operation::MachineReceive { action } => Ok(Response::Deployment(receiver.machine(action, &mut input)?)),
+            Operation::GuestReceive { action } => Ok(Response::Deployment(receiver.guest(action, &mut input)?)),
+            Operation::MachineControl => Ok(Response::Control(receiver.control(&mut input)?)),
         }
     })();
 
@@ -256,7 +281,7 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
             if response.guest.is_some() {
                 response
                     .lock
-                    .get_or_insert(FailureLock::Relayed(Value::Null));
+                    .get_or_insert(FailureLock::Missing);
             }
             eprintln!("airlock-dom0-service RPC: {detail}");
             let _ = emit(&airlock_nix_core::runtime::process::RpcFailure {
@@ -422,7 +447,7 @@ impl Receiver {
             let _: serde::de::IgnoredAny = self.engine_json(
                 &self.engine,
                 &["review-bind", id.as_str(), candidate.as_str()],
-                None::<&Value>,
+                None::<&()>,
             )?;
         }
         Ok(())
@@ -451,7 +476,7 @@ impl Receiver {
         Ok(unit)
     }
 
-    fn guest(&self, action: GuestAction, input: &mut impl BufRead) -> Result<Value> {
+    fn guest(&self, action: GuestAction, input: &mut impl BufRead) -> Result<DeploymentReply> {
         let request: airlock_nix_core::admission::GuestDeploymentRequest = message(input, 65536)?;
         let (receipt, review) = request.into_parts();
         let approval = review.as_ref();
@@ -473,9 +498,9 @@ impl Receiver {
         self.bind(approval, &candidate)?;
         if action == GuestAction::Apply {
             let unit = self.detach(&self.engine, &["apply", candidate.as_str()])?;
-            return Ok(serde_json::to_value(StartedDeployment { planned, unit })?);
+            return Ok(DeploymentReply::Started(Box::new(StartedDeployment { planned, unit })));
         }
-        Ok(serde_json::to_value(planned)?)
+        Ok(DeploymentReply::Planned(Box::new(planned)))
     }
 }
 

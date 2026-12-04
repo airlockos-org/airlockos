@@ -114,7 +114,7 @@ impl Receiver {
         self.engine_json(
             engine,
             &["prepared-check", candidate.as_str()],
-            None::<&Value>,
+            None::<&()>,
         )
     }
 
@@ -144,7 +144,7 @@ impl Receiver {
         Ok((token, checked))
     }
 
-    fn apply_prepared(&self, header: &Header, token: &PreparedPlanId) -> Result<Value> {
+    fn apply_prepared(&self, header: &Header, token: &PreparedPlanId) -> Result<DeploymentReply> {
         let path = self.state.join("prepared").join(format!("{token}.json"));
         state::trusted(&path)?;
         let raw: Value = state::read(&path)?;
@@ -198,14 +198,14 @@ impl Receiver {
                 saved.state.as_str(),
             ],
         )?;
-        Ok(serde_json::to_value(StartedDeployment { planned, unit })?)
+        Ok(DeploymentReply::Started(Box::new(StartedDeployment { planned, unit })))
     }
 
     pub(super) fn machine(
         &self,
         action: MachineAction,
         input: &mut transfer::Input,
-    ) -> Result<Value> {
+    ) -> Result<DeploymentReply> {
         let header = match message(input, state::LIMIT)? {
             Request::Release(header) => header,
             Request::FirewallSettings(settings) => return self.firewall_settings(action, settings),
@@ -284,9 +284,9 @@ impl Receiver {
                     "--caller",
                     "sys-ctrl",
                 ],
-                None::<&Value>,
+                None::<&()>,
             )?;
-            return Ok(serde_json::to_value(TransferredMachineAdmission {
+            return Ok(DeploymentReply::Prepared(Box::new(TransferredMachineAdmission {
                 admission,
                 counts: TransferCounts {
                     paths_transferred: missing.len(),
@@ -297,7 +297,7 @@ impl Receiver {
                     inventory_validation_seconds: inventory_seconds,
                     transfer_decompress_import_seconds: import_seconds,
                 },
-            })?);
+            })));
         }
         let engine = if self.review_required {
             self.engine.clone()
@@ -315,7 +315,7 @@ impl Receiver {
         )?;
         let candidate = binding.candidate;
         self.candidate_path(&candidate)?;
-        let plan = self.engine_json(&engine, &["plan", candidate.as_str()], None::<&Value>)?;
+        let plan = self.engine_json(&engine, &["plan", candidate.as_str()], None::<&()>)?;
         self.bind(header.review_authorization.as_ref(), &candidate)?;
 
         state::directory(&self.state.join("roots"))?;
@@ -360,11 +360,11 @@ impl Receiver {
             let (token, checked) = self.save_prepared(&header, candidate.clone(), &engine)?;
             let planned = PlannedDeployment::new(checked.plan, report)
                 .for_release(header.release, Some(token));
-            return Ok(serde_json::to_value(planned)?);
+            return Ok(DeploymentReply::Planned(Box::new(planned)));
         }
         let planned = PlannedDeployment::new(plan, report).for_release(header.release, None);
         let unit = self.detach(&engine, &["apply", candidate.as_str()])?;
-        Ok(serde_json::to_value(StartedDeployment { planned, unit })?)
+        Ok(DeploymentReply::Started(Box::new(StartedDeployment { planned, unit })))
     }
 
     /// Run the same bind and detached apply checks against a candidate that reuses the baseline.
@@ -372,7 +372,7 @@ impl Receiver {
         &self,
         action: MachineAction,
         settings: FirewallSettingsUpdate,
-    ) -> Result<Value> {
+    ) -> Result<DeploymentReply> {
         ensure!(
             self.review_required && action != MachineAction::Prepare,
             "firewall settings require reviewed machine plan or apply"
@@ -399,8 +399,8 @@ impl Receiver {
                     checked.state.as_str(),
                 ],
             )?;
-            return Ok(serde_json::to_value(StartedDeployment { planned, unit })?);
+            return Ok(DeploymentReply::Started(Box::new(StartedDeployment { planned, unit })));
         }
-        Ok(serde_json::to_value(planned)?)
+        Ok(DeploymentReply::Planned(Box::new(planned)))
     }
 }
