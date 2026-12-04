@@ -12,10 +12,30 @@ mod inputs;
 
 mod validator;
 
+use airlock_nix_core::{admission::CheckStatus, identity::GitRevision};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+/// Result header shared by local staging rejection and historical vault evidence.
+#[derive(Deserialize, Serialize)]
+struct HistoricalValidation {
+    /// Protocol version for results without content-bound validation evidence.
+    schema: HistoricalValidationSchema,
+    /// Candidate inspected by the validator or local worktree check.
+    commit: GitRevision,
+    /// Recorded validation outcome.
+    status: CheckStatus,
+}
+
+/// Archived validation version that cannot serve as current apply evidence.
+#[derive(Deserialize, Serialize)]
+enum HistoricalValidationSchema {
+    /// Original local validation result protocol.
+    #[serde(rename = "airlock.config-validation.v1")]
+    V1,
+}
 
 /// Installed paths and tools shared by the existing configuration-role commands.
 #[derive(Deserialize)]

@@ -3,13 +3,13 @@
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
-        CandidateManifest, CandidateSchema, CheckKind, StagingImportReceipt, StagingImportSchema,
-        StagingImportStatus, ValidationRecord,
+        CandidateManifest, CandidateSchema, CheckKind, CheckOutcome, StagingImportReceipt,
+        StagingImportSchema, StagingImportStatus, ValidationRecord,
     },
     identity::GitRevision,
 };
 
-use super::{Config, io};
+use super::{Config, HistoricalValidation, HistoricalValidationSchema, io};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::json;
@@ -155,6 +155,36 @@ pub(super) fn import(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Local validation failure recorded before exporting any source.
+#[derive(Serialize)]
+struct DirtyWorktree<'a> {
+    /// Historical validation protocol, commit and failed outcome.
+    #[serde(flatten)]
+    validation: HistoricalValidation,
+    /// Explanation of why local validation did not run.
+    reason: &'static str,
+    /// Local role that observed the dirty worktree.
+    validator_role: &'static str,
+    /// Worktree that needs to be committed.
+    repo: &'a Path,
+    /// Cleanliness result followed by operations deliberately skipped.
+    checks: [DirtyCheck<'a>; 4],
+}
+
+#[derive(Serialize)]
+struct DirtyCheck<'a> {
+    /// Shared validation check identity.
+    name: CheckKind,
+    /// Whether this check failed or was skipped.
+    status: CheckOutcome,
+    /// Porcelain Git status when reporting a dirty worktree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<&'a str>,
+    /// Expected Nix output for a skipped evaluation check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attr: Option<&'static str>,
+}
+
 /// Validate local staging through the same native export/validator commands, retaining caller-visible receipts.
 pub(super) fn validate(config: &Config, contract: &std::path::Path) -> Result<()> {
     let repo = io::path("AIRLOCK_CONFIG_REPO_PATH", &config.repo);
@@ -168,7 +198,42 @@ pub(super) fn validate(config: &Config, contract: &std::path::Path) -> Result<()
     fs::create_dir_all(directory.join("logs"))?;
     let result_path = directory.join(format!("{revision}.json"));
     if !dirty.is_empty() {
-        let record = json!({"schema":"airlock.config-validation.v1","status":"failed","reason":"config staging worktree is dirty; commit changes before export","validator_role":"config-staging-local","repo":repo,"commit":revision,"checks":[{"name":"git-clean","status":"failed","details":dirty},{"name":"nix-eval-airlock-topology","status":"skipped","attr":"airlock.topology"},{"name":"nix-eval-airlock-system","status":"skipped","attr":"airlock.system"},{"name":"nix-flake-check-no-build","status":"skipped"}]});
+        let record = serde_json::to_value(DirtyWorktree {
+            validation: HistoricalValidation {
+                schema: HistoricalValidationSchema::V1,
+                commit: revision,
+                status: CheckStatus::Failed,
+            },
+            reason: "config staging worktree is dirty; commit changes before export",
+            validator_role: "config-staging-local",
+            repo: &repo,
+            checks: [
+                DirtyCheck {
+                    name: CheckKind::Clean,
+                    status: CheckOutcome::Failed,
+                    details: Some(&dirty),
+                    attr: None,
+                },
+                DirtyCheck {
+                    name: CheckKind::TopologyEval,
+                    status: CheckOutcome::Skipped,
+                    details: None,
+                    attr: Some("airlock.topology"),
+                },
+                DirtyCheck {
+                    name: CheckKind::SystemEval,
+                    status: CheckOutcome::Skipped,
+                    details: None,
+                    attr: Some("airlock.system"),
+                },
+                DirtyCheck {
+                    name: CheckKind::Flake,
+                    status: CheckOutcome::Skipped,
+                    details: None,
+                    attr: None,
+                },
+            ],
+        })?;
         io::save(&result_path, &record)?;
         println!("{record}");
         anyhow::bail!("config staging worktree is dirty");

@@ -6,11 +6,12 @@ use airlock_nix_core::{
     configuration::{CandidateManifest, StagingImportReceipt},
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::json;
+use serde::Serialize;
+use serde_json::Value;
 use std::{
     fs,
     os::unix::fs::FileTypeExt,
-    path::Path,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -58,6 +59,43 @@ fn rpc(
         }
     }
     unreachable!()
+}
+
+/// Bootstrap outcome and paths to the retained evidence.
+#[derive(Serialize)]
+struct BootstrapReceipt {
+    /// Version of the current-configuration bootstrap reply.
+    schema: &'static str,
+    /// Whether current export and staging import both succeeded.
+    status: CheckStatus,
+    /// Completion reason or reported failure.
+    reason: String,
+    /// Vault VM supplying its current archived candidate.
+    vault: String,
+    /// Staging VM receiving the candidate.
+    staging: String,
+    /// Service used to export the vault archive.
+    export_service: String,
+    /// Service used to initialize staging.
+    import_service: String,
+    /// Commit read from the vault manifest, empty if not yet known.
+    candidate_commit: String,
+    /// Exported archive size when the file was available.
+    archive_bytes: u64,
+    /// Original staging response retained even on a failed import.
+    import: Value,
+    /// Path to the extracted vault manifest.
+    manifest: PathBuf,
+    /// Path to the exported current archive.
+    current_archive: PathBuf,
+    /// Log of commands attempted during bootstrap.
+    command_log: PathBuf,
+    /// Standard error from the vault export.
+    export_stderr: PathBuf,
+    /// Standard output from the staging import.
+    import_stdout: PathBuf,
+    /// Standard error from the staging import.
+    import_stderr: PathBuf,
 }
 
 /// Transfer the vault's current inert bundle and require the staging import's passing result.
@@ -131,26 +169,34 @@ pub(super) fn execute() -> Result<()> {
 
         Ok(())
     })();
-    let mut receipt = json!({"schema":"airlock.config-current-bootstrap.v1","status":if result.is_ok() {"passed"} else {"failed"},"reason":match &result {Ok(())=>"sys-config-vault current exported and sys-config-staging initialized".into(),Err(error)=>format!("{error:#}")},"vault":vault,"staging":staging,"export_service":export,"import_service":import,"candidate_commit":commit,"archive_bytes":archive.metadata().map(|metadata| metadata.len()).unwrap_or(0),"import":io::optional(&output)});
-    for (key, file) in [
-        ("manifest", "config-current-bootstrap-manifest.json"),
-        ("current_archive", "config-current-bootstrap-current.tar"),
-        ("command_log", "config-current-bootstrap.commands.log"),
-        (
-            "export_stderr",
-            "config-current-bootstrap-export.stderr.log",
-        ),
-        (
-            "import_stdout",
-            "config-current-bootstrap-import.stdout.log",
-        ),
-        (
-            "import_stderr",
-            "config-current-bootstrap-import.stderr.log",
-        ),
-    ] {
-        receipt[key] = json!(operation.file(file));
-    }
+    let receipt = serde_json::to_value(BootstrapReceipt {
+        schema: "airlock.config-current-bootstrap.v1",
+        status: if result.is_ok() {
+            CheckStatus::Passed
+        } else {
+            CheckStatus::Failed
+        },
+        reason: match &result {
+            Ok(()) => "sys-config-vault current exported and sys-config-staging initialized".into(),
+            Err(error) => format!("{error:#}"),
+        },
+        vault,
+        staging,
+        export_service: export,
+        import_service: import,
+        candidate_commit: commit,
+        archive_bytes: archive
+            .metadata()
+            .map(|metadata| metadata.len())
+            .unwrap_or(0),
+        import: io::optional(&output),
+        manifest: operation.file("config-current-bootstrap-manifest.json"),
+        current_archive: archive,
+        command_log: operation.file("config-current-bootstrap.commands.log"),
+        export_stderr: operation.file("config-current-bootstrap-export.stderr.log"),
+        import_stdout: output,
+        import_stderr: operation.file("config-current-bootstrap-import.stderr.log"),
+    })?;
     io::save(&operation.file("config-current-bootstrap.json"), &receipt)?;
     if result.is_ok() {
         println!("{receipt}");

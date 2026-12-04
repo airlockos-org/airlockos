@@ -2,12 +2,13 @@
 
 use airlock_nix_core::configuration::{CandidateManifest, CandidateSchema};
 
-use super::{Config, io, workspace};
+use super::{Config, HistoricalValidation, io, workspace};
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
         ArchiveSummary, CandidateDocuments, CandidateFiles, SourceBuildSchema,
-        SubmittedConfiguration, ValidatedConfiguration, ValidationRecord, file_hash,
+        SubmittedConfiguration, ValidatedConfiguration, ValidationRecord, ValidationSchema,
+        file_hash,
         references::ReferenceReport,
         setup::SetupSummary,
         system::{ApplyReceipt, ApplyStatus},
@@ -20,7 +21,7 @@ use airlock_nix_core::{
     identity::GitRevision,
 };
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     fs,
@@ -149,6 +150,48 @@ fn latest_deployment(repo: &Path) -> Result<Option<DeploymentAttempt>> {
     Ok(Some(record))
 }
 
+/// Metadata kept with the vault's initial configuration snapshot.
+#[derive(Serialize)]
+struct InitialArchive<'a> {
+    /// Version of the initial vault snapshot record.
+    schema: &'static str,
+    /// Current baseline selected when initializing the vault.
+    status: &'static str,
+    /// Source commit of the initial configuration.
+    candidate_commit: &'a GitRevision,
+    /// Branch bundled for staging import.
+    branch: &'static str,
+    /// Origin of the baseline.
+    source: &'static str,
+    /// Retained checkout of the committed files.
+    snapshot: PathBuf,
+    /// Git bundle offered to staging.
+    bundle: PathBuf,
+}
+
+/// Coordinates recorded alongside the archived candidate artifacts.
+#[derive(Serialize)]
+struct ArchivedCandidate<'a> {
+    /// Version of the vault candidate metadata record.
+    schema: &'static str,
+    /// Commit proven by the archived bundle and validation.
+    candidate_commit: &'a GitRevision,
+    /// Version of the retained candidate manifest.
+    manifest_schema: CandidateSchema,
+    /// Version of the content-bound validation retained with the candidate.
+    validation_schema: ValidationSchema,
+    /// Version of the evaluated host contract.
+    system_schema: &'static str,
+    /// Retained checkout of the validated source.
+    snapshot: PathBuf,
+    /// Evaluated topology artifact.
+    topology: PathBuf,
+    /// Evaluated host contract artifact.
+    system: PathBuf,
+    /// Role whose submission was archived.
+    archived_by: &'static str,
+}
+
 /// Create or repair the vault's archive and trusted initial runtime baseline.
 pub(super) fn init(config: &Config) -> Result<()> {
     let repo = io::path("AIRLOCK_CONFIG_ARCHIVE_PATH", &config.archive);
@@ -263,7 +306,15 @@ pub(super) fn init(config: &Config) -> Result<()> {
     tar::Archive::new(source.as_slice()).unpack(&snapshot)?;
     io::save(
         &archive.join("metadata.json"),
-        &json!({"schema":"airlock.config-vault-current.v1","status":"current","candidate_commit":revision,"branch":"main","source":"initial-runtime-config","snapshot":snapshot,"bundle":archive.join("config.bundle")}),
+        &serde_json::to_value(InitialArchive {
+            schema: "airlock.config-vault-current.v1",
+            status: "current",
+            candidate_commit: &revision,
+            branch: "main",
+            source: "initial-runtime-config",
+            snapshot,
+            bundle: archive.join("config.bundle"),
+        })?,
     )?;
     fs::write(repo.join("latest-candidate"), format!("{revision}\n"))?;
     current(&repo, &revision)?;
@@ -362,7 +413,17 @@ pub(super) fn candidate(config: &Config) -> Result<()> {
     io::run(Command::new("cp").arg("-a").arg(snapshot).arg(&target))?;
     io::save(
         &destination.join("metadata.json"),
-        &json!({"schema":"airlock.config-candidate-archive-record.v1","candidate_commit":revision,"manifest_schema":"airlock.config-candidate.v1","validation_schema":"airlock.config-validation.v2","system_schema":"airlock.system.v1","snapshot":target,"topology":destination.join("topology.json"),"system":destination.join("system.json"),"archived_by":"dom0"}),
+        &serde_json::to_value(ArchivedCandidate {
+            schema: "airlock.config-candidate-archive-record.v1",
+            candidate_commit: &revision,
+            manifest_schema: CandidateSchema::V1,
+            validation_schema: ValidationSchema::V2,
+            system_schema: airlock_nix_core::configuration::system::SCHEMA,
+            snapshot: target,
+            topology: destination.join("topology.json"),
+            system: destination.join("system.json"),
+            archived_by: "dom0",
+        })?,
     )?;
     fs::write(repo.join("latest-candidate"), format!("{revision}\n"))?;
     io::git(
@@ -399,23 +460,6 @@ enum DeploymentValidation {
     Current(ValidationRecord),
     /// Identity and outcome of an older validation record, kept as evidence only.
     Historical(HistoricalValidation),
-}
-
-#[derive(Deserialize)]
-struct HistoricalValidation {
-    /// Require the historical protocol explicitly before interpreting its reduced evidence.
-    #[serde(rename = "schema")]
-    _schema: HistoricalValidationSchema,
-    /// Candidate inspected by the historical validator.
-    commit: GitRevision,
-    /// Recorded validation outcome.
-    status: CheckStatus,
-}
-
-#[derive(Deserialize)]
-enum HistoricalValidationSchema {
-    #[serde(rename = "airlock.config-validation.v1")]
-    V1,
 }
 
 /// Archive one deployment attempt, validating every required document and its shared candidate identity.

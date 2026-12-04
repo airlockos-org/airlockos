@@ -187,7 +187,33 @@ fn configuration_validator_produces_content_bound_evidence_used_by_dom0() -> Res
         .arg("validate");
     let produced =
         common::run(&mut command, Some(fs::read(config.path("staged.tar"))?))?.checked()?;
-    fs::write(config.path("candidate.tar"), produced)?;
+    fs::write(config.path("candidate.tar"), &produced)?;
+    let vault = config.path("vault");
+    common::run(
+        Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .arg(&vault),
+        None,
+    )?
+    .checked()?;
+    let saved = common::json(
+        Command::new(common::binary("AIRLOCK_VM_BIN", "airlock-vm-service"))
+            .args(["configuration", "--config"])
+            .arg(&settings)
+            .arg("vault-candidate"),
+        Some(produced),
+    )?;
+    assert_eq!(saved["candidate_commit"], config.data["commit"]);
+    let candidate_dir = vault
+        .join("candidates")
+        .join(saved["candidate_commit"].as_str().unwrap());
+    let metadata: Value = serde_json::from_slice(&fs::read(candidate_dir.join("metadata.json"))?)?;
+    assert_eq!(metadata["candidate_commit"], saved["candidate_commit"]);
+    assert_eq!(metadata["snapshot"], json!(candidate_dir.join("snapshot")));
+    assert_eq!(
+        metadata["validation_schema"],
+        "airlock.config-validation.v2"
+    );
     let archived = common::json(
         &mut config.command(
             "archive",
@@ -981,6 +1007,13 @@ fn configuration_staging_import_preserves_dirty_and_divergent_work() -> Result<(
         fs::read_to_string(work.join("user-work"))?,
         "keep this edit\n"
     );
+    let validation = common::run(&mut command("staging-validate"), None)?;
+    assert!(!validation.status.success());
+    let validation = serde_json::from_slice::<Value>(&validation.stdout)?;
+    assert_eq!(validation["schema"], "airlock.config-validation.v1");
+    assert_eq!(validation["commit"], fixture.data["commit"]);
+    assert_eq!(validation["checks"][0]["status"], "failed");
+    assert_eq!(validation["checks"][1]["attr"], "airlock.topology");
     common::run(
         Command::new("git")
             .arg("-C")

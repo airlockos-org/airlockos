@@ -2,18 +2,46 @@
 
 use super::io::{self, Operation};
 use crate::process::Files;
-use airlock_nix_core::configuration::{
-    ConfigurationInputs, ConfigurationInputsSchema, INPUT_NAMES, InstalledInputs,
+use airlock_nix_core::{
+    admission::CheckStatus,
+    configuration::{ConfigurationInputs, ConfigurationInputsSchema, INPUT_NAMES, InstalledInputs},
 };
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, write::GzEncoder};
-use serde_json::json;
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+/// Dom0's aggregate result of dispatching the input archive to its receivers.
+#[derive(Serialize)]
+struct ImportReport {
+    /// Version used by the configuration input import replies.
+    schema: &'static str,
+    /// Whether the archive was sent to every required receiver.
+    status: CheckStatus,
+    /// Reported transfer outcome.
+    reason: String,
+    /// Source directory supplying the input manifest and lockfile.
+    source_root: PathBuf,
+    /// qrexec service invoked on the receiving VMs.
+    service: String,
+    /// Staging receiver.
+    staging: String,
+    /// Validator receiver.
+    validator: String,
+    /// Total input archive size.
+    archive_bytes: u64,
+    /// Size of the compressed Nix store export.
+    store_export_bytes: u64,
+    /// Count of package roots included in the export.
+    store_path_count: usize,
+    /// UTC timestamp of the completed attempt.
+    timestamp: String,
+}
 
 /// Export the exact manifest roots, rejecting references that would import runtime dependencies.
 pub(super) fn execute() -> Result<()> {
@@ -131,7 +159,27 @@ pub(super) fn execute() -> Result<()> {
         }
         Ok(())
     })();
-    let receipt = json!({"schema":"airlock.config-inputs-import.v1","status":if result.is_ok() {"passed"} else {"failed"},"reason":match &result {Ok(()) => "configuration inputs imported".into(),Err(error) => format!("{error:#}")},"source_root":root,"service":service,"staging":staging,"validator":validator,"archive_bytes":archive_bytes,"store_export_bytes":export_bytes,"store_path_count":roots.len(),"timestamp":time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?});
+    let receipt = serde_json::to_value(ImportReport {
+        schema: "airlock.config-inputs-import.v1",
+        status: if result.is_ok() {
+            CheckStatus::Passed
+        } else {
+            CheckStatus::Failed
+        },
+        reason: match &result {
+            Ok(()) => "configuration inputs imported".into(),
+            Err(error) => format!("{error:#}"),
+        },
+        source_root: root,
+        service,
+        staging,
+        validator,
+        archive_bytes,
+        store_export_bytes: export_bytes,
+        store_path_count: roots.len(),
+        timestamp: time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)?,
+    })?;
     io::save(&operation.file("config-inputs-import.json"), &receipt)?;
     println!("{receipt}");
     result

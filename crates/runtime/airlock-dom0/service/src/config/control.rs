@@ -2,9 +2,10 @@
 
 use super::io::{self, Operation};
 use crate::process::Files;
+use airlock_nix_core::admission::CheckStatus;
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
-use serde_json::json;
+use serde::Serialize;
 use std::{
     fs::{self, File},
     io::{Read, Write},
@@ -67,6 +68,30 @@ fn input(target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Control failure reported when a delegated operation has no receipt of its own.
+#[derive(Serialize)]
+struct ControlFailure<'a> {
+    /// Version of the fallback control reply.
+    schema: &'static str,
+    /// Requested candidate operation.
+    operation: &'a str,
+    /// Failure status of the operation.
+    status: CheckStatus,
+    /// Failure diagnosed by the control service.
+    reason: &'a str,
+}
+
+fn print_failure(operation: &str, reason: &str) -> Result<()> {
+    let receipt = serde_json::to_value(ControlFailure {
+        schema: "airlock.config-control.v1",
+        operation,
+        status: CheckStatus::Failed,
+        reason,
+    })?;
+    println!("{receipt}");
+    Ok(())
+}
+
 /// Run only the fixed validator/apply helper; return its persisted receipt even when it fails.
 fn submit(action: Action, operation: &str, replied: &mut bool) -> Result<()> {
     let temporary = tempfile::tempdir()?;
@@ -126,12 +151,28 @@ fn submit(action: Action, operation: &str, replied: &mut bool) -> Result<()> {
     if receipt.is_file() {
         std::io::stdout().write_all(&fs::read(receipt)?)?;
     } else {
-        println!(
-            "{receipt}",
-            receipt = json!({"schema":"airlock.config-control.v1","operation":operation,"status":"failed","reason":"candidate operation did not produce result JSON"})
-        );
+        print_failure(operation, "candidate operation did not produce result JSON")?;
     }
     result
+}
+
+/// Result of restoring the previous host system.
+#[derive(Serialize)]
+struct RollbackReceipt {
+    /// Version of the host rollback reply.
+    schema: &'static str,
+    /// Whether the host profile and running system were restored.
+    status: CheckStatus,
+    /// Outcome of the rollback.
+    reason: String,
+    /// Source of the previous generation selection.
+    method: &'static str,
+    /// Host system selected before rollback.
+    previous_current_system: PathBuf,
+    /// Generation chosen for rollback, empty if none was found.
+    target_system: PathBuf,
+    /// Activation log kept in the rollback operation directory.
+    switch_log: PathBuf,
 }
 
 /// Restore the selected previous host generation, retaining failures instead of reporting false success.
@@ -225,7 +266,22 @@ fn rollback() -> Result<()> {
         }
         Ok(())
     })();
-    let receipt = json!({"schema":"airlock.config-rollback.v1","status":if result.is_ok() {"passed"} else {"failed"},"reason":match &result { Ok(()) => "rolled back host system profile to previous generation".into(), Err(error) => format!("{error:#}") },"method":method,"previous_current_system":current,"target_system":target,"switch_log":directory.join("switch-to-configuration.log")});
+    let receipt = serde_json::to_value(RollbackReceipt {
+        schema: "airlock.config-rollback.v1",
+        status: if result.is_ok() {
+            CheckStatus::Passed
+        } else {
+            CheckStatus::Failed
+        },
+        reason: match &result {
+            Ok(()) => "rolled back host system profile to previous generation".into(),
+            Err(error) => format!("{error:#}"),
+        },
+        method,
+        previous_current_system: current,
+        target_system: target,
+        switch_log: directory.join("switch-to-configuration.log"),
+    })?;
     io::save(&directory.join("config-rollback.json"), &receipt)?;
     println!("{receipt}");
     result
@@ -248,10 +304,7 @@ pub(super) fn execute(action: Action) -> Result<()> {
     let result = submit(action, operation, &mut replied);
     if let Err(error) = &result {
         if !replied {
-            println!(
-                "{receipt}",
-                receipt = json!({"schema":"airlock.config-control.v1","operation":operation,"status":"failed","reason":format!("{error:#}")})
-            );
+            print_failure(operation, &format!("{error:#}"))?;
         }
         eprintln!("airlock config control failed: {error:#}");
     }

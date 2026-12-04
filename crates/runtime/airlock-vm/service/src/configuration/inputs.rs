@@ -2,12 +2,13 @@
 
 use super::{Config, io};
 use airlock_nix_core::{
+    admission::CheckStatus,
     configuration::{ConfigurationInputs, INPUT_NAMES},
     store_path::StorePath,
 };
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
-use serde_json::json;
+use serde::Serialize;
 use std::{
     collections::BTreeSet,
     fs::{self, File},
@@ -15,6 +16,19 @@ use std::{
     path::{Component, Path},
     process::Command,
 };
+
+/// Guest-side confirmation of the installed configuration inputs.
+#[derive(Serialize)]
+struct ImportReceipt<'a> {
+    /// Version used by the configuration input import replies.
+    schema: &'static str,
+    /// Successful completion of the guest installation.
+    status: CheckStatus,
+    /// Directory containing the imported inputs.
+    path: &'a Path,
+    /// Whether staging produced its refreshed flake lock.
+    flake_lock: bool,
+}
 
 /// Keep path overrides beneath their existing private-volume boundary without traversal.
 fn absolute(path: &Path) -> Result<()> {
@@ -197,9 +211,12 @@ pub(super) fn execute(config: &Config, contract: &Path) -> Result<()> {
         )?;
         locked = config.repo.join("flake.lock").is_file();
     }
-    println!(
-        "{receipt}",
-        receipt = json!({"schema":"airlock.config-inputs-import.v1","status":"passed","path":target,"flake_lock":locked})
-    );
+    let receipt = serde_json::to_value(ImportReceipt {
+        schema: "airlock.config-inputs-import.v1",
+        status: CheckStatus::Passed,
+        path: &target,
+        flake_lock: locked,
+    })?;
+    println!("{receipt}");
     Ok(())
 }
