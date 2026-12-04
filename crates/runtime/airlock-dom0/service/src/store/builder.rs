@@ -13,7 +13,6 @@ use airlock_nix_core::{
     store_path::StorePath,
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -561,7 +560,7 @@ pub(super) fn release_predecessors(
     root: &Path,
     role: &str,
     descriptor: &BuilderDescriptor,
-) -> Result<Value> {
+) -> Result<()> {
     descriptor.identity.check_role(role)?;
     let domain = descriptor.identity.domain.as_str();
     let current = records::load_generation(root, domain, descriptor.identity.generation.get())?;
@@ -595,5 +594,5 @@ pub(super) fn release_predecessors(
             false,
         )?;
     }
-    Ok(json!({"released":true}))
+    Ok(())
 }

@@ -3,13 +3,15 @@
 //! translates the final configuration into upstream Qubes storage objects.
 
 use super::{domain, fs::*};
+use airlock_nix_core::admission::CheckStatus;
 use airlock_nix_core::{
     identity::GuestName,
     state::{OperationKind, OperationOwner, StateStore},
 };
 use anyhow::{Result, ensure};
 use clap::{Args, Subcommand};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::path::PathBuf;
 
 /// Guest storage lifecycle operation, independent of deployment admission.
@@ -133,7 +135,18 @@ pub(super) fn run(request: Request) -> Result<Value> {
     match request.operation {
         Operation::VerifyNativeVolumes { domain: name } => {
             domain::verify_native(&name)?;
-            Ok(json!({"domain":name,"native_volume_isolation":"passed"}))
+            #[derive(Serialize)]
+            struct NativeIsolationCheck {
+                /// Native guest whose attached volumes were inspected.
+                domain: GuestName,
+                /// Outcome of the storage isolation check.
+                native_volume_isolation: CheckStatus,
+            }
+
+            Ok(serde_json::to_value(NativeIsolationCheck {
+                domain: name,
+                native_volume_isolation: CheckStatus::Passed,
+            })?)
         }
         Operation::ImageVolumes {
             target,
@@ -146,7 +159,18 @@ pub(super) fn run(request: Request) -> Result<Value> {
         )?)?),
         Operation::VerifySnapshot { domain, request } => {
             domain::verify_snapshot(&domain, request_record(&request)?)?;
-            Ok(json!({"domain":domain,"status":"passed"}))
+            #[derive(Serialize)]
+            struct SnapshotCheck {
+                /// Guest whose configuration matched the requested snapshot.
+                domain: GuestName,
+                /// Outcome of snapshot verification.
+                status: CheckStatus,
+            }
+
+            Ok(serde_json::to_value(SnapshotCheck {
+                domain,
+                status: CheckStatus::Passed,
+            })?)
         }
         Operation::EnsureStore(args) => {
             validate(&args.target)?;

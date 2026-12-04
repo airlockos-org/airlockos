@@ -61,7 +61,7 @@ pub(super) fn run(command: Request) -> Result<Value> {
                 &domain,
             )?;
             let Some(([metadata, data], _)) = definitions else {
-                return Ok(serde_json::json!({}));
+                return Ok(Value::Object(serde_json::Map::new()));
             };
             Ok(serde_json::to_value(BuilderVolumeDeclarations {
                 metadata,
@@ -75,7 +75,17 @@ pub(super) fn run(command: Request) -> Result<Value> {
         } => {
             ensure_pool(&pool_root)?;
             let _lock = PoolLock::acquire(&pool_root.join("admission.lock"))?;
-            builder::release_predecessors(&pool_root, &domain, &request(&descriptor)?)
+            builder::release_predecessors(&pool_root, &domain, &request(&descriptor)?)?;
+
+            #[derive(serde::Serialize)]
+            struct ReleaseConfirmation {
+                /// Predecessor retention was reconciled after builder attachment.
+                released: bool,
+            }
+
+            Ok(serde_json::to_value(ReleaseConfirmation {
+                released: true,
+            })?)
         }
     }
 }

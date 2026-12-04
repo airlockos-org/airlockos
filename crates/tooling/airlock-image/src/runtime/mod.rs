@@ -12,10 +12,10 @@ use model::{Topology, validate};
 
 use crate::support::{atomic_json, json, read, run};
 use airlock_machine_core::boot::{BootHandoff, PreparedRuntime};
+use airlock_machine_core::qubes_snapshot::SnapshotCheck;
 use anyhow::{Result, ensure};
 use clap::Parser;
 use plan::{plan, storage};
-use serde_json::json;
 use std::{
     fs,
     io::Write,
@@ -107,10 +107,15 @@ pub(crate) fn main() -> Result<()> {
         )?;
     }
 
-    let snapshots = qubes::assemble(&root, &plans, &topology.prefs)?;
+    let mut snapshots = qubes::assemble(&root, &plans, &topology.prefs)?;
 
-    for vm in &plans {
-        let observed = &snapshots[&vm.name];
+    for vm in plans {
+        let observed = snapshots.remove(&vm.name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing Qubes snapshot after reload: {name}",
+                name = vm.name
+            )
+        })?;
         ensure!(
             observed.label == vm.label,
             "label did not survive reload: {}",
@@ -134,7 +139,11 @@ pub(crate) fn main() -> Result<()> {
         );
         storage::<serde::de::IgnoredAny>(
             &["domain", "verify-snapshot", &vm.name, "--request", "-"],
-            &json!({"snapshot":observed.snapshot,"volumes":vm.volumes,"source":vm.source}),
+            &SnapshotCheck {
+                snapshot: observed.snapshot,
+                volumes: vm.volumes,
+                source: vm.source,
+            },
         )?;
 
         let selection = args

@@ -18,7 +18,8 @@ use airlock_nix_core::{
     store_path::StorePath,
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -239,7 +240,14 @@ fn admit(
         paths.as_bytes(),
         0o644,
     )?;
-    write(&temporary.path().join("manifest.json"), &json!({}), 0o644)?;
+    #[derive(Serialize)]
+    struct HostClosureManifest {}
+
+    write(
+        &temporary.path().join("manifest.json"),
+        &HostClosureManifest {},
+        0o644,
+    )?;
 
     let result = generations::admit(&Admission {
         pool: root,
@@ -623,7 +631,18 @@ pub(super) fn retire(root: &Path, esp: &Path, system: &str) -> Result<Value> {
         sync_dir(&root.join("host/boots"))?;
         records::running(root, "dom0", generation, "host-retained", false)?;
     }
-    Ok(json!({"system":system,"retired":true}))
+    #[derive(Serialize)]
+    struct HostRetirement<'a> {
+        /// NixOS system whose retained boot entry was retired.
+        system: &'a str,
+        /// Whether the retirement completed.
+        retired: bool,
+    }
+
+    Ok(serde_json::to_value(HostRetirement {
+        system,
+        retired: true,
+    })?)
 }
 
 pub(super) fn allocated(path: &Path) -> Result<u64> {

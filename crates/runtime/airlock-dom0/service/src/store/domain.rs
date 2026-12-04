@@ -18,6 +18,7 @@ use crate::model::{
     GenerationReceipt, ImmutableVolumeDeclaration, InstallationObservations, InstallationSchema,
     InstalledStorageReceipt,
 };
+use airlock_machine_core::qubes_snapshot::SnapshotCheck;
 use airlock_nix_core::{
     build_cache::BuilderDescriptor,
     identity::{ClosureHash, GenerationId, GuestName},
@@ -26,7 +27,6 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "qubes")]
 use serde_json::Value;
-use serde_json::json;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -86,17 +86,6 @@ pub(super) fn verify_native(domain: &GuestName) -> Result<()> {
     snapshot(domain)?.verify_isolation()
 }
 
-/// Reloaded Qubes objects and the exact declarations produced by image planning.
-#[derive(Deserialize)]
-pub(super) struct SnapshotCheck {
-    // Observed upstream state independently reloaded from the database.
-    snapshot: Snapshot,
-    // Expected immutable volumes for this VM.
-    volumes: Vec<ImmutableVolumeDeclaration>,
-    // Source identity expected in VM features.
-    source: String,
-}
-
 /// Check the image constructor's reloaded Qubes objects without contacting a daemon.
 pub(super) fn verify_snapshot(domain: &GuestName, request: SnapshotCheck) -> Result<()> {
     let SnapshotCheck {
@@ -104,6 +93,7 @@ pub(super) fn verify_snapshot(domain: &GuestName, request: SnapshotCheck) -> Res
         volumes: configs,
         source,
     } = request;
+    let snapshot = Snapshot(snapshot);
     snapshot.validate(domain)?;
     snapshot.verify_isolation()?;
     for config in &configs {
@@ -932,15 +922,29 @@ fn active() -> Result<bool> {
 }
 
 fn systemctl(action: &str) -> Result<()> {
-    eprintln!(
-        "{}",
-        json!({"event":"service-command-start","service":"qubesd.service","action":action})
-    );
-    let result = crate::process::Runner::default().text("systemctl", &[action, "qubesd.service"]);
-    eprintln!(
-        "{}",
-        json!({"event":if result.is_ok(){"service-command-finish"}else{"service-command-error"},"service":"qubesd.service","action":action})
-    );
+    #[derive(Serialize)]
+    struct ServiceEvent<'a> {
+        /// Phase of the systemd command.
+        event: &'static str,
+        /// Service whose state is being transitioned.
+        service: &'static str,
+        /// Requested systemctl subcommand.
+        action: &'a str,
+    }
+
+    let mut event = ServiceEvent {
+        event: "service-command-start",
+        service: "qubesd.service",
+        action,
+    };
+    eprintln!("{}", serde_json::to_string(&event)?);
+    let result = crate::process::Runner::default().text("systemctl", &[action, event.service]);
+    event.event = if result.is_ok() {
+        "service-command-finish"
+    } else {
+        "service-command-error"
+    };
+    eprintln!("{}", serde_json::to_string(&event)?);
     result?;
     let expected = if action == "stop" {
         DaemonState::Offline

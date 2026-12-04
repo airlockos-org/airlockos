@@ -5,6 +5,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
 
+/// Reloaded Qubes state and the storage declarations selected by the image planner.
+#[derive(Deserialize, Serialize)]
+pub struct SnapshotCheck {
+    /// Observed upstream state reloaded from the image's Qubes database.
+    pub snapshot: Snapshot,
+    /// Expected immutable volumes and their frontend order.
+    pub volumes: Vec<crate::model::ImmutableVolumeDeclaration>,
+    /// Prepared closure source expected in the VM's features.
+    pub source: String,
+}
+
 /// Stable backing identity, independent of a VM's current device frontend.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct VolumeIdentity {

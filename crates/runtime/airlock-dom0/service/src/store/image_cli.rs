@@ -3,10 +3,11 @@
 
 use super::{fs::*, generations, prepared, root};
 use airlock_machine_core::model::PreparedImageInspection;
+use airlock_nix_core::admission::CheckStatus;
 use anyhow::{Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     ffi::OsString,
     fs,
@@ -270,7 +271,18 @@ fn execute(command: Request) -> Result<Value> {
             let inputs = airlock_machine_core::boot::BootInputs::new(crate::state::configuration(
                 &topology,
             )?)?;
-            Ok(json!({"status":"passed","domains":inputs.topology().domains.len()}))
+            #[derive(Serialize)]
+            struct TopologyCheck {
+                /// Outcome of validating image boot inputs.
+                status: CheckStatus,
+                /// Number of domains declared by the validated topology.
+                domains: usize,
+            }
+
+            Ok(serde_json::to_value(TopologyCheck {
+                status: CheckStatus::Passed,
+                domains: inputs.topology().domains.len(),
+            })?)
         }
         Operation::PrepareHost {
             seed,
@@ -385,7 +397,13 @@ fn execute(command: Request) -> Result<Value> {
                 super::presentation::source(Path::new(&system))?.as_ref(),
             )?;
             atomic(&entry, formatted.as_bytes(), 0o644)?;
-            Ok(json!({"formatted":entry}))
+            #[derive(Serialize)]
+            struct FormattedEntry {
+                /// EFI boot entry file written by the command.
+                formatted: PathBuf,
+            }
+
+            Ok(serde_json::to_value(FormattedEntry { formatted: entry })?)
         }
     }
 }
