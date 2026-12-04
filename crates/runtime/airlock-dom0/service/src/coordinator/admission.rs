@@ -8,16 +8,16 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AdmissionState<S, R> {
+struct AdmissionState {
     // Exact deployed selection, including its serialized extensions.
-    selection: S,
+    selection: Option<Selection>,
     // Exact latest transaction, including its serialized extensions.
-    latest: R,
+    latest: Option<Record>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Admission<S, R> {
+struct Admission {
     // Version of the protected artifact-admission record.
     schema: MachineAdmissionSchema,
     // Immutable transport release whose inventory was inspected.
@@ -27,7 +27,7 @@ struct Admission<S, R> {
     // Boot identity at which the candidate was authorized.
     boot_id: BootId,
     // Deployed selection and transaction at authorization time.
-    state: AdmissionState<S, R>,
+    state: AdmissionState,
     // Exact permitted system, closure, root and build identities for each guest.
     guests: BTreeMap<GuestName, ExpectedAdmission>,
     // Fingerprint preventing release edits after preparation.
@@ -35,7 +35,7 @@ struct Admission<S, R> {
 }
 
 impl Coordinator {
-    fn admission_state(&self) -> Result<AdmissionState<Option<Selection>, Option<Record>>> {
+    fn admission_state(&self) -> Result<AdmissionState> {
         let latest: Option<Record> = state::optional(&self.state.join("latest.json"))?;
         if let Some(record) = &latest {
             ensure!(
@@ -164,16 +164,15 @@ impl Coordinator {
         )?;
         let path = self.state.join("admissions").join(format!("{token}.json"));
         state::trusted(&path)?;
-        let record: Admission<Value, Value> = state::read(&path)?;
+        let original: Value = state::read(&path)?;
+        let record = Admission::deserialize(&original)?;
         ensure!(
-            state::digest(&serde_json::to_value(&record)?)? == token.as_str()
-                && record.caller == caller,
+            state::digest(&original)? == token.as_str() && record.caller == caller,
             "candidate admission identity mismatch"
         );
         ensure!(
             record.boot_id == state::boot_id()?
-                && serde_json::to_value(&record.state)?
-                    == serde_json::to_value(self.admission_state()?)?,
+                && original.get("state") == Some(&serde_json::to_value(self.admission_state()?)?),
             "candidate admission is stale; prepare the release again"
         );
         self.ensure_no_pruning()?;
