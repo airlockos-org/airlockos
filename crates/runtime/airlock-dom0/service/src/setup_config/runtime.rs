@@ -1,14 +1,23 @@
 //! Shared setup session: command evidence, predicted changes and compatibility receipts.
 
 use super::{
-    policy::Paths,
+    backend::SetupBackendDomain,
+    devices::DeviceDomain,
+    policy::{Paths, PolicyInput},
     report::{Counts, Mode, Phase, Schema, Scope, SetupEvent, SetupPaths, SetupReport},
+    run::Preparation,
+    selection::BootSetup,
+    wire::{BootDomain, QubesScalar, TopologyDomains},
 };
 use crate::model::CheckStatus;
 use crate::process::Runner;
+use airlock_deployment_core::configuration::Definition;
+use airlock_nix_core::identity::{GuestName, LockHash};
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::Write,
@@ -16,10 +25,86 @@ use std::{
     time::Duration,
 };
 
+/// Exact topology snapshot with typed views for each setup phase.
+pub(super) struct SetupTopology {
+    /// Original JSON for fingerprints and projections specific to the requested phase.
+    snapshot: Value,
+    /// Boot scope reused by preparation and VM selection.
+    boot: Option<TopologyDomains<BootDomain>>,
+    /// Global preferences reused before and after VM reconciliation.
+    preferences: Option<BTreeMap<String, QubesScalar>>,
+}
+
+impl SetupTopology {
+    pub(super) fn schema(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Header {
+            /// Schema reported by the topology producer.
+            schema: String,
+        }
+
+        Ok(Header::deserialize(&self.snapshot)?.schema)
+    }
+
+    pub(super) fn contains_domain(&self, domain: &GuestName) -> Result<bool> {
+        Ok(TopologyDomains::<IgnoredAny>::deserialize(&self.snapshot)?
+            .domains
+            .contains_key(domain))
+    }
+
+    pub(super) fn boot_domains(&mut self) -> Result<&TopologyDomains<BootDomain>> {
+        if self.boot.is_none() {
+            self.boot = Some(TopologyDomains::deserialize(&self.snapshot)?);
+        }
+        Ok(self.boot.as_ref().expect("boot declaration was decoded"))
+    }
+
+    pub(super) fn global_preferences(&mut self) -> Result<&BTreeMap<String, QubesScalar>> {
+        #[derive(Deserialize)]
+        struct Globals {
+            /// Dynamic Qubes preference names, including explicitly cleared values.
+            prefs: Option<BTreeMap<String, QubesScalar>>,
+        }
+
+        if self.preferences.is_none() {
+            self.preferences = Some(
+                Globals::deserialize(&self.snapshot)?
+                    .prefs
+                    .unwrap_or_default(),
+            );
+        }
+        Ok(self.preferences.as_ref().expect("preferences were decoded"))
+    }
+
+    pub(super) fn policy(&self) -> Result<PolicyInput> {
+        Ok(PolicyInput::deserialize(&self.snapshot)?)
+    }
+
+    pub(super) fn preparation(&self) -> Result<Preparation> {
+        Ok(Preparation::deserialize(&self.snapshot)?)
+    }
+
+    pub(super) fn backends(&self) -> Result<TopologyDomains<SetupBackendDomain>> {
+        Ok(TopologyDomains::deserialize(&self.snapshot)?)
+    }
+
+    pub(super) fn devices(&self) -> Result<TopologyDomains<DeviceDomain>> {
+        Ok(TopologyDomains::deserialize(&self.snapshot)?)
+    }
+
+    pub(super) fn definitions(&self, program: &str, path: &Path) -> Result<Vec<Definition>> {
+        super::reconcile::definitions(&self.snapshot, program, path)
+    }
+
+    pub(super) fn checked_boot(&self, path: &Path, digest: &LockHash) -> Result<BootSetup> {
+        BootSetup::read(path, digest, &self.snapshot)
+    }
+}
+
 /// Runtime paths and informational evidence for one setup invocation.
 pub(super) struct Session {
     /// Decoded desired topology; never inferred from current Qubes settings.
-    pub topology: Value,
+    pub topology: SetupTopology,
     /// Apply external changes, or only record their intended requests.
     pub apply: bool,
     /// Child/helper receipts and command evidence belonging to this invocation.
@@ -55,13 +140,15 @@ impl Session {
         directory: PathBuf,
     ) -> Result<Self> {
         // Decode before opening/truncating evidence: retain the actual read error.
-        let decoded = crate::state::configuration(topology)?;
+        let mut decoded = SetupTopology {
+            snapshot: crate::state::configuration(topology)?,
+            boot: None,
+            preferences: None,
+        };
 
         fs::create_dir_all(&directory)?;
         if matches!(phase, Phase::All | Phase::PrepareOnly) {
-            use serde::Deserialize;
-            let boot = super::wire::TopologyDomains::deserialize(&decoded)?;
-            for task in super::report::tasks::required(&boot, scope)? {
+            for task in super::report::tasks::required(decoded.boot_domains()?, scope)? {
                 super::report::clear_result(&task.path(&directory))?;
             }
         }
@@ -89,7 +176,7 @@ impl Session {
             run_id: std::env::var("AIRLOCK_SETUP_RUN_ID")
                 .unwrap_or_else(|_| std::process::id().to_string())
                 .try_into()?,
-            topology_hash: super::report::fingerprint(&decoded)?,
+            topology_hash: super::report::fingerprint(&decoded.snapshot)?,
             counts: Counts::default(),
             live_actions: Vec::new(),
             restart_actions: Vec::new(),

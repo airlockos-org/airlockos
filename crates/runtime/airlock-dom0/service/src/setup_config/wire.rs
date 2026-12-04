@@ -16,7 +16,7 @@ pub(super) struct TopologyDomains<T> {
 pub(crate) struct BootDomain {
     /// Explicit provider reference. Missing or disabled references create no local dependency.
     #[serde(default)]
-    netvm: crate::model::VmReference,
+    pub(super) netvm: crate::model::VmReference,
     /// Only preferences that affect whether and when setup starts the domain.
     #[serde(
         default,

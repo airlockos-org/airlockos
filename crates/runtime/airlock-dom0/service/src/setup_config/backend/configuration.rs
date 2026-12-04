@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 /// Backend-relevant topology fields used by both explicit setup and the reviewed planner.
 #[derive(Deserialize)]
-pub(super) struct BackendDomain {
+pub(in crate::setup_config) struct BackendDomain {
     /// Native or externally managed backend chosen by the topology.
     pub(super) backend: Option<SetupBackend<NativeDeclaration>>,
     /// Existing Qubes class, or the default for a native backend.

@@ -4,7 +4,7 @@ use super::{
     backend, devices, policy,
     report::{Phase, Scope},
     runtime::{Session, path},
-    wire::{BackendTag, BootDomain, QubesScalar, TopologyDomains},
+    wire::{BackendTag, BootDomain, TopologyDomains},
 };
 use crate::model::{Source, TOPOLOGY_SCHEMA, TemplateBundle};
 use airlock_nix_core::identity::GuestName;
@@ -63,7 +63,7 @@ pub(crate) struct Request {
 
 /// Global setup resources and per-VM preparation metadata in the effective topology.
 #[derive(Deserialize)]
-struct Preparation {
+pub(super) struct Preparation {
     /// Kernel names and their already resolved installation sources.
     kernels: Option<BTreeMap<String, Source<String>>>,
     /// Declared Qubes templates, which setup may import when absent.
@@ -199,14 +199,8 @@ fn domain_default(name: &str) -> bool {
 
 /// Reconcile one class of global settings, including explicit empty overrides.
 fn globals(session: &mut Session, domain_backed: bool) -> Result<()> {
-    #[derive(Deserialize)]
-    struct GlobalPreferences {
-        /// Dynamic upstream preference names with scalar values and explicit clears.
-        prefs: Option<BTreeMap<String, QubesScalar>>,
-    }
-
-    let globals = GlobalPreferences::deserialize(&session.topology)?;
-    for (key, value) in globals.prefs.unwrap_or_default() {
+    let globals = session.topology.global_preferences()?.clone();
+    for (key, value) in globals {
         if domain_default(&key) != domain_backed {
             continue;
         }
@@ -268,7 +262,7 @@ fn prepare_policy(
     session: &mut Session,
     reconcile: impl FnOnce(policy::PolicyInput, &policy::Paths, bool) -> Result<bool>,
 ) -> Result<()> {
-    let policy = policy::PolicyInput::deserialize(&session.topology)?;
+    let policy = session.topology.policy()?;
     if reconcile(policy, &session.policy_paths, session.apply)? {
         let target = session.policy_paths.target().to_owned();
         session.count("qrexec_policy_changed")?;
@@ -288,7 +282,7 @@ fn prepare_policy(
 
 /// Prepare the reusable global resources and labels used by the selected VM scope.
 fn prepare(session: &mut Session, domains: &[String]) -> Result<()> {
-    let resources = Preparation::deserialize(&session.topology)?;
+    let resources = session.topology.preparation()?;
     preflight(&resources)?;
     prepare_policy(session, policy::reconcile)?;
     globals(session, false)?;
@@ -356,12 +350,6 @@ fn prepare(session: &mut Session, domains: &[String]) -> Result<()> {
 
 /// Preserve the installed setup CLI while every decision and loop runs in native Rust.
 pub(super) fn execute(request: Request) -> Result<()> {
-    #[derive(Deserialize)]
-    struct Header {
-        /// Schema of the topology selected for this setup run.
-        schema: String,
-    }
-
     if request.protocol {
         ensure!(
             !request.apply
@@ -410,13 +398,12 @@ pub(super) fn execute(request: Request) -> Result<()> {
         .boot_selection
         .as_ref()
         .map(|path| {
-            super::selection::BootSetup::read(
+            session.topology.checked_boot(
                 path,
                 request
                     .boot_selection_hash
                     .as_ref()
                     .context("checked selection digest is missing")?,
-                &session.topology,
             )
         })
         .transpose();
@@ -470,7 +457,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
             session.command("systemctl", &["is-active", "--quiet", service])?;
         }
         ensure!(
-            Header::deserialize(&session.topology)?.schema == TOPOLOGY_SCHEMA,
+            session.topology.schema()? == TOPOLOGY_SCHEMA,
             "unsupported topology schema"
         );
         if PathBuf::from("/etc/airlock/gui-gpu.json").exists() {
@@ -490,9 +477,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
         }
         if let Some(domain) = &request.backend_only {
             ensure!(
-                TopologyDomains::<IgnoredAny>::deserialize(&session.topology)?
-                    .domains
-                    .contains_key(domain),
+                session.topology.contains_domain(domain)?,
                 "requested VM is not declared: {domain}"
             );
             return match boot
@@ -510,8 +495,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
         if let Some(domain) = &request.devices_only {
             return devices::reconcile(&mut session, domain.as_str());
         }
-        let topology = TopologyDomains::deserialize(&session.topology)?;
-        let domains = selected(&topology, scope)?;
+        let domains = selected(session.topology.boot_domains()?, scope)?;
         if !request.finish_only {
             status.show(
                 2,
@@ -525,6 +509,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
             return Ok(());
         }
         if !request.finish_only {
+            let mut checked_definitions = None;
             for (index, domain) in domains.iter().enumerate() {
                 status.show(
                     3,
@@ -542,14 +527,17 @@ pub(super) fn execute(request: Request) -> Result<()> {
                     .flatten()
                 {
                     // Checked boot backends stay in Rust; helper selection cannot be lost in an environment hop.
-                    let definitions = super::reconcile::definitions(
-                        &session.topology,
-                        request.script.to_str().context("setup script path")?,
-                        &request.topology,
-                    )?;
+                    if checked_definitions.is_none() {
+                        checked_definitions = Some(session.topology.definitions(
+                            request.script.to_str().context("setup script path")?,
+                            &request.topology,
+                        )?);
+                    }
                     super::reconcile::apply_boot(
                         &crate::process::Runner::default(),
-                        &definitions,
+                        checked_definitions
+                            .as_deref()
+                            .expect("checked definitions were decoded"),
                         request.apply,
                         domain,
                         selected,

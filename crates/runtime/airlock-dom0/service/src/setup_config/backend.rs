@@ -16,6 +16,8 @@ use airlock_deployment_core::storage as verified;
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use configuration::{BackendDomain, NativeConfig};
+
+pub(super) use configuration::BackendDomain as SetupBackendDomain;
 use serde::Deserialize;
 
 use std::path::{Path, PathBuf};
@@ -81,7 +83,7 @@ fn reconcile_with(
 ) -> Result<()> {
     let authority = staged_authority.map(|staged| staged.backend());
     let name: GuestName = domain.parse()?;
-    let mut topology = TopologyDomains::<BackendDomain>::deserialize(&session.topology)?;
+    let mut topology = session.topology.backends()?;
     let definition = topology
         .domains
         .remove(&name)

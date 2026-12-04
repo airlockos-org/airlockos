@@ -3,9 +3,9 @@
 use super::{
     report::{Action, ActionKind, VmAction},
     runtime::Session,
-    wire::TopologyDomains,
+    wire::{BootDomain, TopologyDomains},
 };
-use crate::model::{AttachMode, GuestPreferences, MatchRule, PciAssignment, VmReference};
+use crate::model::{AttachMode, MatchRule, PciAssignment};
 use airlock_deployment_core::devices::{Assignment, Definition, Matching, Mode, OptionValue};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, bail, ensure};
@@ -58,15 +58,12 @@ fn recovery_ports(mut command: impl FnMut(&str, &[&str]) -> Result<String>) -> R
 
 /// PCI-relevant declarations also accepted from legacy partial setup input.
 #[derive(Deserialize)]
-struct DeviceDomain {
+pub(super) struct DeviceDomain {
     /// Optional assignments grouped by upstream device class.
     devices: Option<DeviceClasses>,
-    /// Provider relationship used for automatic network PCI selection.
-    #[serde(default)]
-    netvm: VmReference,
-    /// Preferences that decide whether networking is provided.
-    #[serde(default, deserialize_with = "GuestPreferences::for_setup")]
-    prefs: Option<GuestPreferences>,
+    /// Provider and preferences shared with boot scope selection.
+    #[serde(flatten)]
+    boot: BootDomain,
     /// Feature selecting automatic PCI network assignment.
     features: Option<DeviceFeatures>,
 }
@@ -92,12 +89,6 @@ impl DeviceDomain {
             .unwrap_or_default()
     }
 
-    fn provides_network(&self) -> bool {
-        self.prefs
-            .as_ref()
-            .is_some_and(GuestPreferences::provides_network)
-    }
-
     fn auto_feature(&self) -> &str {
         self.features
             .as_ref()
@@ -106,14 +97,14 @@ impl DeviceDomain {
     }
 
     fn netvm(&self) -> &str {
-        self.netvm.as_deref().unwrap_or("")
+        self.boot.netvm.as_deref().unwrap_or("")
     }
 
     /// The conventional root provider, or an explicit opt-in provider, receives automatic network PCI.
     fn automatic(&self, domain: &str) -> bool {
         self.assignments().is_empty()
             && (domain == "sys-net" || self.auto_feature() == "1")
-            && self.provides_network()
+            && self.boot.provides_network()
             && (self.netvm().is_empty() || self.netvm().eq_ignore_ascii_case("none"))
     }
 }
@@ -227,7 +218,7 @@ fn assign(session: &mut Session, domain: &str, assignment: &PciAssignment) -> Re
 
 /// Apply explicit assignments or automatic network discovery; never silently replace an empty result.
 pub(super) fn reconcile(session: &mut Session, domain: &str) -> Result<()> {
-    let topology = TopologyDomains::<DeviceDomain>::deserialize(&session.topology)?;
+    let topology = session.topology.devices()?;
     let name: GuestName = domain.parse()?;
     let definition = topology
         .domains
@@ -302,7 +293,7 @@ pub(crate) fn definitions<'de>(
                     .iter()
                     .map(reviewed)
                     .collect::<Result<_>>()?,
-                provides_network: domain.provides_network(),
+                provides_network: domain.boot.provides_network(),
                 auto_feature: domain.auto_feature().into(),
                 netvm: domain.netvm().to_lowercase(),
                 excludes: words(&std::env::var("AIRLOCK_SYS_NET_PCI_EXCLUDE").unwrap_or_default()),
