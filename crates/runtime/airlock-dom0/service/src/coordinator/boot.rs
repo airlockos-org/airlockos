@@ -352,7 +352,7 @@ impl Coordinator {
         }
         let selected = self.selection()?;
         let image_boot = selected.is_none();
-        let (setup, raw, staged) = if let Some(selected) = selected {
+        let (setup, inputs, staged) = if let Some(selected) = selected {
             ensure!(
                 selected.profile == state::profile()?,
                 "selected deployment belongs to another boot profile"
@@ -380,15 +380,15 @@ impl Coordinator {
                 );
                 Some(path)
             };
-            (release.manifest.setup, release.raw_topology, staged)
+            let (setup, inputs) = release.into_boot()?;
+            (setup, inputs, staged)
         } else {
             (
                 setup,
-                state::configuration(topology)?,
+                BootInputs::new(state::configuration(topology)?)?,
                 self.store().image_staged()?,
             )
         };
-        let inputs = BootInputs::new(raw)?;
         let topology = inputs.topology().clone();
         let mut generations = staged
             .as_ref()

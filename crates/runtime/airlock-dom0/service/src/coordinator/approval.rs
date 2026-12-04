@@ -764,7 +764,7 @@ impl Coordinator {
 
         let topology_path = release.path.join("topology.json");
         let mut definitions = crate::setup_config::reconcile::definitions(
-            &release.raw_topology,
+            release.setup_topology(),
             release.manifest.setup.as_str(),
             &topology_path,
         )?;
@@ -830,12 +830,12 @@ impl Coordinator {
                 .context("restoration definitions differ from checked plan")?,
             devices: checked_plan
                 .devices(crate::setup_config::devices::definitions(
-                    &release.raw_topology,
+                    release.setup_topology(),
                 )?)
                 .context("device definitions differ from checked configuration scope")?,
             storage: checked_plan
                 .storage(crate::setup_config::backend::definitions(
-                    &release.raw_topology,
+                    release.setup_topology(),
                     &service,
                     &release.manifest.staged_generations,
                 )?)

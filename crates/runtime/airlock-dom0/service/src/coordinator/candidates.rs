@@ -28,7 +28,7 @@ impl Coordinator {
     pub(super) fn local_candidate(&self, path: &Path) -> Result<PathBuf> {
         let r = Release::load(path)?;
         r.trust()?;
-        self.publish_candidate(&r.manifest, &r.raw_topology, BTreeMap::new())
+        self.publish_candidate(&r.manifest, r.topology_document(), BTreeMap::new())
     }
 
     pub(super) fn pin(&self, name: &str, path: &Path) -> Result<()> {
@@ -266,7 +266,7 @@ impl Coordinator {
         );
         let path = self.publish_candidate(
             &manifest,
-            &r.raw_topology,
+            r.topology_document(),
             BTreeMap::from([("admissions.json", json!(checked_receipts))]),
         )?;
         Ok(MachineBinding {
@@ -308,7 +308,7 @@ impl Coordinator {
             "admitted guest system is already selected"
         );
         let topology =
-            super::topology_edit::guest_sources(&baseline.raw_topology, name, before, info)?;
+            super::topology_edit::guest_sources(baseline.topology_document(), name, before, info)?;
 
         let mut manifest = baseline.manifest.clone();
         manifest.host_repair = None;

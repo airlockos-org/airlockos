@@ -2,7 +2,7 @@
 
 use super::{Mode, Phase, Scope, SetupReport, VmAction};
 use crate::model::{CheckStatus, TransactionId};
-use crate::setup_config::wire::{BackendMarker, BackendTag, TopologyDomains};
+use crate::setup_config::wire::{BackendMarker, BackendTag, BootDomain, TopologyDomains};
 use airlock_deployment_core::setup::{Evidence, tasks as verified};
 use airlock_nix_core::identity::{GuestName, LockHash};
 use anyhow::{Context, Result, ensure};
@@ -130,19 +130,20 @@ impl Outcome {
 
 /// Enumerate all responsibilities for each VM in the independently selected setup scope.
 /// Scope selection/JSON interpretation remain ordinary Rust; invocation logs are not inputs.
-pub(super) fn domains(topology: &Value, scope: Scope) -> Result<Vec<String>> {
+pub(super) fn domains(topology: &TopologyDomains<BootDomain>, scope: Scope) -> Result<Vec<String>> {
     ensure!(
         scope != Scope::Single,
         "single helper is not a complete setup scope"
     );
-    let mut domains = super::super::run::selected(topology, scope)?;
+    let mut domains = super::super::run::selected_domains(&topology.domains, scope)?;
     domains.sort();
     Ok(domains)
 }
 
 /// Expand the same independently selected namespace through the verified production function.
 pub(in crate::setup_config) fn required(topology: &Value, scope: Scope) -> Result<Vec<Task>> {
-    let domains = domains(topology, scope)?;
+    let topology = TopologyDomains::deserialize(topology)?;
+    let domains = domains(&topology, scope)?;
     verified::required(&domains)
         .context("too many required setup tasks")?
         .into_iter()

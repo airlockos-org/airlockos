@@ -386,8 +386,8 @@ pub(super) fn reconcile(session: &mut Session, domain: &str) -> Result<()> {
 }
 
 /// Decode exact desired PCI rules before the deployment's intent is published.
-pub(crate) fn definitions(
-    topology: &Value,
+pub(crate) fn definitions<'de>(
+    topology: impl serde::Deserializer<'de, Error = serde_json::Error>,
 ) -> Result<Vec<airlock_deployment_core::devices::Definition>> {
     TopologyDomains::<DeviceDomain>::deserialize(topology)?
         .domains

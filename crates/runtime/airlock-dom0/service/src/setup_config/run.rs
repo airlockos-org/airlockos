@@ -145,15 +145,23 @@ fn dependency<'a>(
 
 /// Preserve setup's provider-first NetVM ordering and typed boot-scope selection.
 pub(super) fn selected(topology: &Value, scope: Scope) -> Result<Vec<String>> {
+    let TopologyDomains { domains } = TopologyDomains::<BootDomain>::deserialize(topology)?;
+    selected_domains(&domains, scope)
+}
+
+/// Order typed setup declarations and select the requested boot scope.
+pub(super) fn selected_domains(
+    domains: &BTreeMap<GuestName, BootDomain>,
+    scope: Scope,
+) -> Result<Vec<String>> {
     ensure!(
         scope != Scope::Single,
         "single helper is not a complete setup scope"
     );
-    let TopologyDomains { domains } = TopologyDomains::<BootDomain>::deserialize(topology)?;
     let mut pending = domains.keys().cloned().collect::<Vec<_>>();
     let mut ordered = Vec::<GuestName>::new();
     let network: GuestName = "sys-net".parse()?;
-    if domains.contains_key(&network) && dependency(&domains, &network).is_none() {
+    if domains.contains_key(&network) && dependency(domains, &network).is_none() {
         pending.retain(|name| *name != network);
         ordered.push(network);
     }
@@ -161,7 +169,7 @@ pub(super) fn selected(topology: &Value, scope: Scope) -> Result<Vec<String>> {
         let before = pending.len();
         let mut next = Vec::new();
         for name in pending {
-            if dependency(&domains, &name).is_none_or(|parent| ordered.contains(parent)) {
+            if dependency(domains, &name).is_none_or(|parent| ordered.contains(parent)) {
                 ordered.push(name);
             } else {
                 next.push(name);
@@ -185,7 +193,7 @@ pub(super) fn selected(topology: &Value, scope: Scope) -> Result<Vec<String>> {
         let before = critical.len();
         let parents = critical
             .iter()
-            .filter_map(|name| dependency(&domains, name).cloned())
+            .filter_map(|name| dependency(domains, name).cloned())
             .collect::<Vec<_>>();
         critical.extend(parents);
         if critical.len() == before {

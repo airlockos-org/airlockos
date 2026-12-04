@@ -121,7 +121,7 @@ impl Coordinator {
         let topology_path = Path::new("/var/lib/airlock/system/current-topology.json");
         let applied: Value = state::read(topology_path)?;
         ensure!(
-            applied == release.raw_topology,
+            release.matches_topology(&applied),
             "applied topology differs from the image baseline"
         );
         let mut required: BTreeSet<_> = planning::plan(

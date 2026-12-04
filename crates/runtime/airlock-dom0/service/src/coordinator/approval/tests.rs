@@ -391,14 +391,14 @@ fn scenarios() -> Result<()> {
     let manifest: Value = state::read(&baseline.path.join("release.json"))?;
     assert_eq!(
         baseline.fingerprint().as_str(),
-        state::digest(&json!({"manifest":manifest,"topology":baseline.raw_topology}))?
+        state::digest(&json!({"manifest":manifest,"topology":baseline.topology_document()}))?
     );
     assert_eq!(
         state::release_key(baseline)?,
         state::digest(&json!({
             "host": baseline.manifest.host,
             "setup": baseline.manifest.setup,
-            "topology": baseline.raw_topology,
+            "topology": baseline.topology_document(),
         }))?
     );
     let original = state::digest(&json!({
@@ -552,7 +552,7 @@ fn rollback_before_selection() -> Result<()> {
 
 /// Declare a small protected topology for lifecycle dependency and observation scenarios.
 fn lifecycle_topology(fixture: &Fixture) -> Result<Topology> {
-    let mut topology = fixture.release.raw_topology.clone();
+    let mut topology = fixture.release.topology_document().clone();
     let host = fixture.release.manifest.host.as_str();
     let domain = json!({
         "class": "StandaloneVM", "netvm": null, "template": null,
@@ -767,7 +767,7 @@ fn reviewed_firewall_change() -> Result<()> {
     assert!(staged.is_empty());
     assert_eq!(staged, candidate.manifest.staged_generations);
     assert_eq!(candidate.manifest.host, selected.manifest.host);
-    assert_eq!(candidate.raw_topology, serde_json::to_value(after)?);
+    assert!(candidate.matches_topology(&serde_json::to_value(after)?));
     assert_eq!(
         candidate.topology.domains[&firewall].backend,
         selected.topology.domains[&firewall].backend

@@ -261,8 +261,8 @@ impl Coordinator {
             ensure!(
                 administrative
                     && repair.baseline_host == state::host()?
-                    && repair.topology_hash.as_str() == state::digest(&baseline.raw_topology)?
-                    && baseline.raw_topology == r.raw_topology,
+                    && repair.topology_hash.as_str() == baseline.topology_digest()?
+                    && baseline.same_topology(&r),
                 "host repair requires administrative access and an unchanged live baseline"
             );
             plan.start.retain(|n| actual.contains(n));
@@ -499,7 +499,7 @@ impl Coordinator {
         }
         use crate::setup_config::report::ExpectedSetup;
         use airlock_deployment_core::configuration::SetupPhase;
-        let expected = ExpectedSetup::new(record.id.clone(), &r.raw_topology)?;
+        let expected = ExpectedSetup::for_release(record.id.clone(), r)?;
         let result_path = directory.join("setup/setup-config.json");
         self.runner
             .configuration_protocol(durable.configuration_batch(record, SetupPhase::Protocol)?)?;
@@ -545,7 +545,7 @@ impl Coordinator {
             ..
         } = activation;
         let expected =
-            crate::setup_config::report::ExpectedSetup::new(record.id.clone(), &r.raw_topology)?;
+            crate::setup_config::report::ExpectedSetup::for_release(record.id.clone(), r)?;
         completed.require(&expected)?;
         use airlock_deployment_core::host::Action as HostAction;
 

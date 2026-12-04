@@ -99,7 +99,11 @@ fn settings<T>(
 
 /// Decode the complete definition set from the same immutable release as plan binding.
 /// This is a trusted wire adapter; request selection and argv construction are verified.
-pub(crate) fn definitions(topology: &Value, program: &str, path: &Path) -> Result<Vec<Definition>> {
+pub(crate) fn definitions<'de>(
+    topology: impl serde::Deserializer<'de, Error = serde_json::Error>,
+    program: &str,
+    path: &Path,
+) -> Result<Vec<Definition>> {
     TopologyDomains::<DeclaredDomain>::deserialize(topology)?
         .domains
         .into_iter()

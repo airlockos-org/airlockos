@@ -10,10 +10,11 @@ pub(crate) use airlock_nix_core::configuration::setup::SetupSchema as Schema;
 pub(super) use wire::{Action, ActionKind, VmAction};
 pub(crate) use wire::{Counts, Mode, Phase, Scope, SetupEvent, SetupReport};
 
-use crate::model::CheckStatus;
+use super::wire::{BootDomain, TopologyDomains};
+use crate::{model::CheckStatus, state::Release};
 use airlock_deployment_core::setup as verified;
 use anyhow::{Context, Result, ensure};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
     fs,
@@ -29,8 +30,8 @@ pub(crate) struct ExpectedSetup {
     topology: airlock_nix_core::identity::LockHash,
     // Scope requested by the invoking coordinator.
     scope: Scope,
-    // Effective configuration retained independently of reported task coverage.
-    topology_input: Value,
+    /// Typed guest declarations used to derive task coverage independently of the report.
+    topology_input: TopologyDomains<BootDomain>,
 }
 
 /// Checked evidence from the finalized setup report for this invocation.
@@ -48,7 +49,17 @@ impl ExpectedSetup {
             run,
             topology: fingerprint(topology)?,
             scope: Scope::All,
-            topology_input: topology.clone(),
+            topology_input: TopologyDomains::deserialize(topology)?,
+        })
+    }
+
+    /// Bind setup to the captured release and its typed task inputs.
+    pub(crate) fn for_release(run: crate::model::TransactionId, release: &Release) -> Result<Self> {
+        Ok(Self {
+            run,
+            topology: fingerprint(release.topology_document())?,
+            scope: Scope::All,
+            topology_input: TopologyDomains::deserialize(release.setup_topology())?,
         })
     }
 

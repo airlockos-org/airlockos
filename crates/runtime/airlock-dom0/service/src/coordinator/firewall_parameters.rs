@@ -114,7 +114,7 @@ impl Coordinator {
             "reviewed settings differ from the selected firewall document"
         );
         let topology = super::topology_edit::firewall_settings(
-            &baseline.raw_topology,
+            baseline.topology_document(),
             &name,
             *request.after.document(),
         )?;

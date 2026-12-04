@@ -66,7 +66,7 @@ impl Coordinator {
             boot: boot.as_str().to_owned(),
             host: release.manifest.host.to_string(),
             definitions: crate::setup_config::backend::definitions(
-                &release.raw_topology,
+                release.setup_topology(),
                 "",
                 &release.manifest.staged_generations,
             )?,

@@ -3,7 +3,7 @@
 use crate::model::*;
 use airlock_nix_core::state::read_json;
 use anyhow::{Context, Result, ensure};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
@@ -333,8 +333,8 @@ pub struct Release {
     pub manifest: Manifest,
     /// Parsed intended Qubes configuration used for planning and activation.
     pub topology: Topology,
-    /// Original topology value retained for canonical release fingerprinting.
-    pub raw_topology: Value,
+    /// Complete wire document retained for exact identity and lossless publication.
+    topology_document: Value,
     /// Digest of the same manifest/topology snapshot used for planning.
     fingerprint: ReleaseFingerprint,
 }
@@ -362,7 +362,7 @@ impl Release {
         .parse()?;
 
         let manifest: Manifest = serde_json::from_value(raw_manifest)?;
-        let topology: Topology = serde_json::from_value(raw_topology.clone())?;
+        let topology = Topology::deserialize(&raw_topology)?;
         topology.validate()?;
         manifest.validate(&topology)?;
 
@@ -370,7 +370,7 @@ impl Release {
             path,
             manifest,
             topology,
-            raw_topology,
+            topology_document: raw_topology,
             fingerprint,
         })
     }
@@ -378,6 +378,39 @@ impl Release {
     /// Borrow the canonical manifest/topology digest captured when this release was loaded.
     pub fn fingerprint(&self) -> &ReleaseFingerprint {
         &self.fingerprint
+    }
+
+    /// Borrow the complete topology when publishing, editing or fingerprinting it.
+    pub(crate) fn topology_document(&self) -> &Value {
+        &self.topology_document
+    }
+
+    /// Decode adapter-specific setup declarations without exposing the retained document to planning.
+    pub(crate) fn setup_topology(&self) -> impl serde::Deserializer<'_, Error = serde_json::Error> {
+        &self.topology_document
+    }
+
+    /// Compare a saved effective topology with the original release declaration.
+    pub(crate) fn matches_topology(&self, document: &Value) -> bool {
+        self.topology_document == *document
+    }
+
+    /// Require complete topology equality even for members the planner does not interpret.
+    pub(crate) fn same_topology(&self, other: &Self) -> bool {
+        self.matches_topology(&other.topology_document)
+    }
+
+    /// Return the canonical topology digest used by host repair.
+    pub(crate) fn topology_digest(&self) -> Result<String> {
+        digest(&self.topology_document)
+    }
+
+    /// Keep the complete declaration at the boot fingerprinting and scoped-edit boundary.
+    pub(crate) fn into_boot(self) -> Result<(StoreFile, airlock_machine_core::boot::BootInputs)> {
+        Ok((
+            self.manifest.setup,
+            airlock_machine_core::boot::BootInputs::new(self.topology_document)?,
+        ))
     }
 
     /// Reload trusted release metadata and reject any change from the captured fingerprint.
@@ -399,7 +432,7 @@ impl Release {
         // using the same boundary as other store-backed configuration inputs.
         if self.path.starts_with("/nix/store") {
             for name in ["release.json", "topology.json"] {
-                immutable_configuration::<Value>(&self.path.join(name))?;
+                immutable_configuration::<serde::de::IgnoredAny>(&self.path.join(name))?;
             }
             return Ok(());
         }
@@ -465,6 +498,56 @@ pub fn release_key(r: &Release) -> Result<String> {
     digest_record(&RetainedRelease {
         host: &r.manifest.host,
         setup: &r.manifest.setup,
-        topology: &r.raw_topology,
+        topology: &r.topology_document,
     })
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    /// Preserve canonical release and retention fingerprints, including opaque fields and nulls.
+    #[test]
+    fn release_fingerprints_preserve_complete_documents() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path();
+        let host = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-host";
+        let setup = format!("{host}/bin/setup");
+        let mut manifest = json!({
+            "schema": MANIFEST_SCHEMA,
+            "profile": "test",
+            "host": host,
+            "setup": setup,
+            "revision": "a".repeat(40),
+            "lockHash": "b".repeat(64),
+            "extension": {"label": "café", "other": null},
+        });
+        let mut topology = json!({
+            "schema": "airlock.qubes-topology.v1",
+            "domains": {},
+            "extension": [{"optional":null}, "雪"],
+        });
+        fs::write(path.join("release.json"), serde_json::to_vec(&manifest)?)?;
+        fs::write(path.join("topology.json"), serde_json::to_vec(&topology)?)?;
+        let release = Release::load(path)?;
+        let original = digest(&json!({"manifest": manifest, "topology": topology}))?;
+        assert_eq!(release.fingerprint().as_str(), original);
+        assert_eq!(
+            release_key(&release)?,
+            digest(&json!({"host": host, "setup": setup, "topology": topology}))?
+        );
+
+        manifest["extension"]["other"] = json!(false);
+        fs::write(path.join("release.json"), serde_json::to_vec(&manifest)?)?;
+        let changed_manifest = Release::load(path)?;
+        assert_ne!(changed_manifest.fingerprint(), release.fingerprint());
+        assert_eq!(release_key(&changed_manifest)?, release_key(&release)?);
+
+        topology["extension"][0] = json!({});
+        fs::write(path.join("topology.json"), serde_json::to_vec(&topology)?)?;
+        let changed_topology = Release::load(path)?;
+        assert!(!release.same_topology(&changed_topology));
+        assert_ne!(release_key(&changed_topology)?, release_key(&release)?);
+        Ok(())
+    }
 }

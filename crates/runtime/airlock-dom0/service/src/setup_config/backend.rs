@@ -17,7 +17,6 @@ use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use configuration::{BackendDomain, NativeConfig, NativeDeclaration};
 use serde::Deserialize;
-use serde_json::Value;
 
 use std::path::{Path, PathBuf};
 
@@ -199,8 +198,8 @@ fn reconcile_with(
 }
 
 /// Decode every native backend from the admitted topology before authority publication.
-pub(crate) fn definitions(
-    topology: &Value,
+pub(crate) fn definitions<'de>(
+    topology: impl serde::Deserializer<'de, Error = serde_json::Error>,
     service: &str,
     generations: &std::collections::BTreeMap<
         airlock_nix_core::identity::GuestName,
