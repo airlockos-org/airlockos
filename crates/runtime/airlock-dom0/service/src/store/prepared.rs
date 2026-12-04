@@ -13,7 +13,7 @@ use airlock_machine_core::boot::PreparedIdentity;
 use airlock_nix_core::{build_cache::BuilderSeed, identity::ClosureHash, store_path::StorePath};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -814,11 +814,28 @@ pub(super) fn prepare_host(
     })
 }
 
+/// Final storage accounting published when sealing a bootable image.
+#[derive(Serialize)]
+pub(super) struct HostInstallReport {
+    /// Version of the host install report.
+    schema: &'static str,
+    /// Number of store objects preserved for independent recovery.
+    recovery_objects: usize,
+    /// Allocated bytes in the independent recovery store.
+    recovery_allocated_bytes: u64,
+    /// Number of ordinary store objects remaining outside the retained stores.
+    ordinary_host_objects_remaining: usize,
+    /// Bytes allocated by the sealed host and guest pool.
+    pool_allocated_bytes: u64,
+    /// Combined allocated bytes before removing ordinary store objects.
+    installation_pool_plus_store_allocated_bytes: u64,
+}
+
 pub(super) fn install_host(
     root: &Path,
     recovery_paths: &Path,
     recovery_system: &str,
-) -> Result<Value> {
+) -> Result<HostInstallReport> {
     #[derive(Deserialize)]
     struct BootstrapInventory {
         // The initial host view contributes its complete object inventory.
@@ -896,17 +913,17 @@ pub(super) fn install_host(
         }
     }
 
-    let receipt = json!({
-        "schema": "airlock.host-store.install.v1",
-        "recovery_objects": recovery.len(),
-        "recovery_allocated_bytes": host::allocated(&destination)?,
-        "ordinary_host_objects_remaining": 0,
-        "pool_allocated_bytes": pool_bytes,
-        "installation_pool_plus_store_allocated_bytes": pool_bytes+staging_bytes,
-    });
+    let receipt = HostInstallReport {
+        schema: "airlock.host-store.install.v1",
+        recovery_objects: recovery.len(),
+        recovery_allocated_bytes: host::allocated(&destination)?,
+        ordinary_host_objects_remaining: 0,
+        pool_allocated_bytes: pool_bytes,
+        installation_pool_plus_store_allocated_bytes: pool_bytes + staging_bytes,
+    };
     write(
         &root.join("var/lib/airlock/host-store-install.json"),
-        &receipt,
+        &serde_json::to_value(&receipt)?,
         0o644,
     )?;
     rustix::fs::syncfs(&std::fs::File::open(root)?)?;

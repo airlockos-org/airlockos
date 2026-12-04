@@ -5,7 +5,7 @@ use super::{fs::*, generations, prepared, root};
 use airlock_machine_core::model::PreparedImageInspection;
 use anyhow::{Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -197,6 +197,25 @@ pub(super) fn run(command: Request) -> Result<Value> {
     super::progress::run(label, || execute(command))
 }
 
+/// Native boot requirements consumed by the image builder.
+#[derive(Serialize)]
+struct BootRequirementsReport<'a> {
+    /// Version of the boot requirement output.
+    schema: &'static str,
+    /// Host paths retained separately from the detached topology.
+    host_roots: Vec<&'a str>,
+    /// Boot-volume requirements of the declared guests.
+    guests: Vec<GuestRequirements<'a>>,
+}
+
+#[derive(Serialize)]
+struct GuestRequirements<'a> {
+    /// Guest name in the validated topology.
+    domain: &'a str,
+    /// Volume slots required by the guest's backend.
+    volumes: Vec<String>,
+}
+
 fn execute(command: Request) -> Result<Value> {
     match command.operation {
         Operation::BootRequirements { topology } => {
@@ -207,14 +226,20 @@ fn execute(command: Request) -> Result<Value> {
             let guests = requirements
                 .guests()
                 .iter()
-                .map(|guest| {
-                    json!({"domain":guest.name(),
-                "volumes":guest.volumes().iter().map(|volume| volume.name()).collect::<Vec<_>>()})
+                .map(|guest| GuestRequirements {
+                    domain: guest.name(),
+                    volumes: guest
+                        .volumes()
+                        .into_iter()
+                        .map(|volume| volume.name().to_owned())
+                        .collect(),
                 })
-                .collect::<Vec<_>>();
-            Ok(
-                json!({"schema":"airlock.boot-requirements.v1","host_roots":requirements.host_roots(),"guests":guests}),
-            )
+                .collect();
+            Ok(serde_json::to_value(BootRequirementsReport {
+                schema: "airlock.boot-requirements.v1",
+                host_roots: requirements.host_roots(),
+                guests,
+            })?)
         }
         Operation::PreparePool {
             root,
@@ -273,7 +298,11 @@ fn execute(command: Request) -> Result<Value> {
             recovery_paths,
             recovery_system,
         } => super::progress::phase("Installing recovery and sealing host boot", || {
-            prepared::install_host(&root, &recovery_paths, &recovery_system)
+            Ok(serde_json::to_value(prepared::install_host(
+                &root,
+                &recovery_paths,
+                &recovery_system,
+            )?)?)
         }),
         Operation::VerifyHost {
             seed,

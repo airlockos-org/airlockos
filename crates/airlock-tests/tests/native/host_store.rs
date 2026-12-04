@@ -231,6 +231,20 @@ fn mixed_image_assembly_requires_checked_seed_and_complete_host_artifacts() -> R
         }
     }});
     fs::write(&topology_path, serde_json::to_vec(&topology)?)?;
+    let requirements = common::json(
+        host.store
+            .command(&["image", "boot-requirements"])
+            .arg(&topology_path),
+        None,
+    )?;
+    assert_eq!(
+        requirements["guests"],
+        json!([
+            {"domain": "sys-clipboard", "volumes": []},
+            {"domain": "usr-home", "volumes": ["root", "private", "store", "store-data"]},
+        ])
+    );
+    assert_eq!(requirements["host_roots"], json!([host.store.system]));
     let command = |operation: &str| {
         let mut command = host.store.command(&["image", operation]);
         command.arg(&seed).arg(&topology_path).args([

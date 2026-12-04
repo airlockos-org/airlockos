@@ -53,7 +53,7 @@ pub(super) struct MapSegment {
 
 /// Physical placement and metadata published together for an EROFS view.
 #[derive(Deserialize, Serialize)]
-pub(super) struct BlobMap {
+pub(super) struct BlobMap<Details = serde_json::Map<String, Value>> {
     /// Physical locations in logical tar order.
     pub(super) extents: Vec<MapExtent>,
     /// Distinct backing segments at publication, absent in legacy maps.
@@ -75,7 +75,32 @@ pub(super) struct BlobMap {
     _legacy_blob: (),
     /// Other protocol fields identify the logical view and metadata image.
     #[serde(flatten)]
-    details: serde_json::Map<String, Value>,
+    details: Details,
+}
+
+/// Logical metadata supplied when creating a new canonical map.
+#[derive(Serialize)]
+struct NewMapDetails<'a> {
+    /// Format of an EROFS view's external-data map.
+    schema: &'static str,
+    /// Closure whose fragments occupy the logical tar stream.
+    closure_hash: &'a ClosureHash,
+    /// Filesystem exposed by the accompanying index.
+    filesystem: &'static str,
+    /// Backend that presents the indexed tar stream.
+    view_backend: &'static str,
+    /// Encoding of the external data addressed by the index.
+    external_data_format: &'static str,
+    /// Canonical metadata image.
+    metadata_image: &'a Path,
+    /// Whole logical data size, including the shared trailer fragment.
+    logical_size: u64,
+    /// Number of package objects preceding the trailer.
+    object_count: usize,
+    /// Tar stream bytes excluding the trailer.
+    object_data_bytes: u64,
+    /// Package objects in exact logical stream order.
+    objects: &'a [String],
 }
 
 #[derive(Deserialize)]
@@ -1133,18 +1158,18 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
             segments: Some(segments.into_values().collect()),
             refreshed_at: None,
             _legacy_blob: (),
-            details: serde_json::from_value(json!({
-                "schema": "airlock.closure-store.blob-map.v1",
-                "closure_hash": closure,
-                "filesystem": "erofs",
-                "view_backend": "erofs-objectmap",
-                "external_data_format": "posix-tar-index",
-                "metadata_image": metadata,
-                "logical_size": logical,
-                "object_count": order.len(),
-                "object_data_bytes": logical - 1024,
-                "objects": order,
-            }))?,
+            details: NewMapDetails {
+                schema: "airlock.closure-store.blob-map.v1",
+                closure_hash: &identity,
+                filesystem: "erofs",
+                view_backend: "erofs-objectmap",
+                external_data_format: "posix-tar-index",
+                metadata_image: &metadata,
+                logical_size: logical,
+                object_count: order.len(),
+                object_data_bytes: logical - 1024,
+                objects: &order,
+            },
         };
         let map = serde_json::to_value(&placements)?;
 
