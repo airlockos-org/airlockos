@@ -44,8 +44,8 @@ pub(super) enum ObjectSchema {
 }
 
 /// Physical placement from the mirror, paired with the full canonical field set.
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(try_from = "Value", into = "Value")]
+#[derive(Clone, Deserialize)]
+#[serde(try_from = "Value")]
 pub(in crate::store) struct Placement {
     /// Exact nested fragment evidence used in snapshot and replacement comparisons.
     pub(in crate::store) document: Value,
@@ -62,19 +62,11 @@ impl TryFrom<Value> for Placement {
     }
 }
 
-impl From<Placement> for Value {
-    fn from(value: Placement) -> Self {
-        value.document
+impl Serialize for Placement {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.document.serialize(serializer)
     }
 }
-
-impl PartialEq for Placement {
-    fn eq(&self, other: &Self) -> bool {
-        self.document == other.document
-    }
-}
-
-impl Eq for Placement {}
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(in crate::store) struct ObjectRecord {

@@ -194,15 +194,34 @@ fn publish_checked(publication: Publication, record: segments::FragmentRecord) -
     Ok(())
 }
 
+/// A parsed mirror paired with the full document used for compare-and-swap.
+#[derive(Deserialize)]
+#[serde(try_from = "Value")]
+struct MirrorRecord {
+    /// Full nested fields covered by the existing journal fingerprint.
+    document: Value,
+    /// Checked object identity and placement projection.
+    object: segments::ObjectRecord,
+}
+
+impl TryFrom<Value> for MirrorRecord {
+    type Error = anyhow::Error;
+
+    fn try_from(document: Value) -> Result<Self> {
+        let object = segments::ObjectRecord::deserialize(&document)?;
+        Ok(Self { document, object })
+    }
+}
+
 /// Decode mirror coordinates without requiring retired backing bytes to still exist.
-fn mirror_snapshot(root: &Path, name: &str, value: &Value) -> Result<Snapshot> {
-    let object = segments::ObjectRecord::deserialize(value)?;
+fn mirror_snapshot(root: &Path, name: &str, record: &MirrorRecord) -> Result<Snapshot> {
+    let object = &record.object;
     object.identity.check_name(name)?;
     let extent = object.tar_fragment.history.current(root)?;
     Ok(Snapshot {
-        identity: object.identity.into(),
+        identity: object.identity.clone().into(),
         location: location(root, &extent)?,
-        revision: revision(value)?,
+        revision: revision(&record.document)?,
     })
 }
 
@@ -235,7 +254,7 @@ fn repair_mirror(request: MirrorRequest) -> Result<bool> {
     let current = snapshot(root, name, &canonical, &location)?;
     let path = root.join("objects/metadata").join(format!("{name}.json"));
     pool_path(root, &path)?;
-    let object: Value = read(&path)?;
+    let object: MirrorRecord = read(&path)?;
     let mirror = mirror_snapshot(root, name, &object)?;
     let publication = request
         .confirm(&current, &mirror)
@@ -247,7 +266,7 @@ fn repair_mirror(request: MirrorRequest) -> Result<bool> {
 fn write_mirror(
     publication: MirrorPublication,
     canonical: segments::FragmentRecord,
-    mut object: Value,
+    mut mirror: MirrorRecord,
 ) -> Result<bool> {
     let request = publication.request();
     let authority = request.canonical();
@@ -255,30 +274,29 @@ fn write_mirror(
     let name = &authority.identity.name;
     ensure!(
         revision(&canonical.document)? == authority.revision
-            && revision(&object)? == request.mirror().revision,
+            && revision(&mirror.document)? == request.mirror().revision,
         "mirror payload differs from confirmed records"
     );
-    let mirror = segments::ObjectRecord::deserialize(&object)?;
-    if mirror.tar_fragment.document == canonical.document {
+    if mirror.object.tar_fragment.document == canonical.document {
         return Ok(false);
     }
 
     #[derive(serde::Serialize)]
-    struct MirrorUpdate {
+    struct MirrorUpdate<'a> {
         // Confirmed canonical fragment replacing this mirror's old placement.
-        tar_fragment: Value,
+        tar_fragment: &'a Value,
         // The updated object points at a segment rather than a materialized tree.
         tree_materialized: bool,
     }
 
     let patch = MirrorUpdate {
-        tar_fragment: canonical.document,
+        tar_fragment: &canonical.document,
         tree_materialized: false,
     };
-    patch_record(&mut object, patch)?;
+    patch_record(&mut mirror.document, patch)?;
     let path = root.join("objects/metadata").join(format!("{name}.json"));
     pool_path(root, &path)?;
-    write(&path, &object, 0o644)?;
+    write(&path, &mirror.document, 0o644)?;
     Ok(true)
 }
 
