@@ -16,6 +16,19 @@ struct Node {
     children: Vec<Node>,
 }
 
+/// Canonical XML tuple used by saved boot fingerprints.
+#[derive(Clone, serde::Serialize)]
+struct CanonicalNode<'a>(
+    /// Element name from the saved Qubes configuration.
+    &'a str,
+    /// Unescaped attributes in lexical key order.
+    Vec<(&'a String, &'a String)>,
+    /// Text with formatting whitespace removed.
+    &'a str,
+    /// Children sorted by their encoded representation.
+    Vec<CanonicalNode<'a>>,
+);
+
 impl Node {
     /// Exclude representational noise and keyboard state not owned by the declaration.
     fn normalize(&mut self, owns_keyboard_layout: bool) {
@@ -83,17 +96,13 @@ impl Node {
         name.context("missing VM name")
     }
 
-    fn value(&self) -> Value {
-        let mut children: Vec<_> = self.children.iter().map(Node::value).collect();
-        children.sort_by_cached_key(Value::to_string);
-        // This tuple preserves the canonical four-element XML projection.
-        serde_json::to_value((
-            &self.tag,
-            self.attrs.iter().collect::<Vec<_>>(),
-            self.text.trim(),
-            children,
-        ))
-        .expect("XML snapshot consists of serializable strings and arrays")
+    /// Project the XML into the stable sequence hashed by boot receipts.
+    fn canonical(&self) -> CanonicalNode<'_> {
+        let mut children: Vec<_> = self.children.iter().map(Node::canonical).collect();
+        children.sort_by_cached_key(|child| {
+            serde_json::to_string(child).expect("XML snapshot consists of strings and arrays")
+        });
+        CanonicalNode(&self.tag, self.attrs.iter().collect(), self.text.trim(), children)
     }
 }
 
@@ -220,9 +229,9 @@ struct SharedFingerprint<'a> {
     // Original Qubes pool attributes keyed by pool name.
     pools: &'a BTreeMap<String, BTreeMap<String, String>>,
     // Canonical Qubes XML projection of labels.
-    labels: Value,
+    labels: CanonicalNode<'a>,
     // Canonical Qubes XML projection of global properties.
-    prefs: Value,
+    prefs: CanonicalNode<'a>,
     // Pool, volume identity and owner in the original order.
     owners: Vec<(&'a String, &'a String, &'a String)>,
     // Digest of the managed qrexec policy bytes.
@@ -233,7 +242,7 @@ struct SharedFingerprint<'a> {
 #[derive(serde::Serialize)]
 struct DomainFingerprint<'a> {
     // Canonical Qubes XML projection after normalization.
-    xml: &'a Value,
+    xml: &'a CanonicalNode<'a>,
     // Identity and metadata of required immutable artifacts.
     artifacts: &'a BTreeMap<PathBuf, ArtifactMetadata>,
     // Capacity of the checked persistent disk files.
@@ -244,7 +253,7 @@ struct DomainFingerprint<'a> {
 #[derive(serde::Serialize)]
 struct DomainCategories<'a> {
     // The same normalized XML used in the aggregate digest.
-    configuration: &'a Value,
+    configuration: &'a CanonicalNode<'a>,
     // The same required artifact observations.
     #[serde(rename = "artifact metadata")]
     artifacts: &'a BTreeMap<PathBuf, ArtifactMetadata>,
@@ -312,8 +321,8 @@ pub(super) struct Snapshot {
 }
 
 /// Hash object members independently without retaining configuration contents.
-fn categories(value: &Value) -> Result<BTreeMap<String, LockHash>> {
-    value
+fn categories(record: &impl serde::Serialize) -> Result<BTreeMap<String, LockHash>> {
+    serde_json::to_value(record)?
         .as_object()
         .context("snapshot categories must be an object")?
         .iter()
@@ -444,19 +453,19 @@ impl Coordinator {
             policy_bytes.len() as u64 <= state::LIMIT,
             "policy exceeds size limit"
         );
-        let shared_value = serde_json::to_value(SharedFingerprint {
+        let shared_fields = SharedFingerprint {
             pools: &pools,
-            labels: root.child("labels")?.value(),
-            prefs: root.child("properties")?.value(),
+            labels: root.child("labels")?.canonical(),
+            prefs: root.child("properties")?.canonical(),
             owners: owners
                 .iter()
                 .map(|((pool, volume), guest)| (pool, volume, guest))
                 .collect(),
             policy: format!("{:x}", Sha256::digest(policy_bytes)),
-        })?;
-        let shared = state::digest(&shared_value)?.parse()?;
+        };
+        let shared = state::digest_record(&shared_fields)?.parse()?;
         let mut details = Details {
-            shared: categories(&shared_value)?,
+            shared: categories(&shared_fields)?,
             domains: BTreeMap::new(),
         };
         let mut snapshots = BTreeMap::new();
@@ -622,22 +631,22 @@ impl Coordinator {
                     }
                 }
             }
-            let configuration = node.value();
-            let diagnostics = serde_json::to_value(DomainCategories {
+            let configuration = node.canonical();
+            let diagnostics = DomainCategories {
                 configuration: &configuration,
                 artifacts: &artifacts,
                 disks: &disks,
-            })?;
+            };
             details
                 .domains
                 .insert(name.clone(), categories(&diagnostics)?);
 
-            let domain = serde_json::to_value(DomainFingerprint {
+            let domain = DomainFingerprint {
                 xml: &configuration,
                 artifacts: &artifacts,
                 disks: &disks,
-            })?;
-            snapshots.insert(name.clone(), state::digest(&domain)?.parse()?);
+            };
+            snapshots.insert(name.clone(), state::digest_record(&domain)?.parse()?);
         }
         Ok(Snapshot {
             shared,
@@ -671,7 +680,8 @@ mod tests {
         let pool = String::from("default");
         let volume = String::from("home/private");
         let owner = String::from("usr-home");
-        let xml = json!(["domain", [], "", []]);
+        let xml = CanonicalNode("domain", Vec::new(), "", Vec::new());
+        let original_xml = json!(["domain", [], "", []]);
         let shared = serde_json::to_value(SharedFingerprint {
             pools: &pools,
             labels: xml.clone(),
@@ -682,7 +692,7 @@ mod tests {
         assert_eq!(
             serde_json::to_vec(&shared)?,
             serde_json::to_vec(&json!({
-                "pools": pools, "labels": xml, "prefs": xml,
+                "pools": pools, "labels": original_xml, "prefs": original_xml,
                 "owners": [[pool, volume, owner]], "policy": "policy-digest",
             }))?,
         );
@@ -699,7 +709,7 @@ mod tests {
         })?;
         assert_eq!(
             serde_json::to_vec(&domain)?,
-            serde_json::to_vec(&json!({"xml":xml,"artifacts":prior_artifacts,"disks":disks}))?,
+            serde_json::to_vec(&json!({"xml":original_xml,"artifacts":prior_artifacts,"disks":disks}))?,
         );
         let diagnostic = serde_json::to_value(DomainCategories {
             configuration: &xml,
@@ -709,7 +719,7 @@ mod tests {
         assert_eq!(
             categories(&diagnostic)?,
             categories(&json!({
-                "configuration": xml, "artifact metadata": prior_artifacts, "persistent disks": disks,
+                "configuration": original_xml, "artifact metadata": prior_artifacts, "persistent disks": disks,
             }))?,
         );
         Ok(())
@@ -733,7 +743,7 @@ mod tests {
         let normalized = |root: &Node, prefs: &BTreeMap<String, Value>| -> Result<Value> {
             let mut node = root.child("domains")?.child("domain")?.clone();
             node.normalize(prefs.contains_key("keyboard_layout"));
-            Ok(node.value())
+            Ok(serde_json::to_value(node.canonical())?)
         };
         let empty = BTreeMap::new();
         assert_eq!(normalized(&before, &empty)?, normalized(&after, &empty)?);
