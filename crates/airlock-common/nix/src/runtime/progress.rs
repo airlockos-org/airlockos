@@ -5,7 +5,6 @@ use crate::wire::string_enum;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::json;
-use serde_json::{Map, Value};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -60,6 +59,34 @@ thread_local! {
     static PULSE: RefCell<Option<Instant>> = const { RefCell::new(None) };
 }
 
+/// Why an evaluation can use a narrower source projection, or requires the complete snapshot.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum EvaluationScope {
+    /// Ordinary Nix modules can observe arbitrary captured files, including their absence.
+    FullSnapshot,
+    /// Native compilation reads an explicit crate projection and never imports user VM modules.
+    Hermit {
+        /// Supported native capability profile; the existing Hermit catalogue owns its files.
+        application: String,
+    },
+}
+
+/// Evaluation decision reported when a component realization starts.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ComponentProgress {
+    /// Component selected for evaluation.
+    pub component: String,
+    /// Whether the saved derivation could be reused.
+    pub reused_evaluation: bool,
+    /// Source boundary used for the evaluation.
+    pub scope: EvaluationScope,
+    /// Explanation for repeating or reusing evaluation.
+    pub reuse_reason: String,
+    /// Explanation for selecting this source boundary.
+    pub capture_reason: String,
+}
+
 /// Well-known progress counters shared by emitters and status readers.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Metrics {
@@ -108,9 +135,9 @@ pub struct Metrics {
     /// True when a transport omitted the rest of the metrics to stay within its frame limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     details_truncated: Option<bool>,
-    /// Stage-specific metrics carried for diagnostic tools.
+    /// Component evaluation feedback when the stage evaluates a retained source.
     #[serde(flatten)]
-    details: Map<String, Value>,
+    pub evaluation: Option<ComponentProgress>,
 }
 
 impl Metrics {
@@ -130,7 +157,9 @@ impl Metrics {
             self.activity = update.activity;
         }
         self.details_truncated = update.details_truncated.or(self.details_truncated);
-        self.details.extend(update.details);
+        if update.evaluation.is_some() {
+            self.evaluation = update.evaluation;
+        }
     }
 }
 
@@ -206,17 +235,6 @@ impl Span {
     pub fn update(&mut self, metrics: Metrics) {
         self.event.metrics.merge(metrics);
         self.publish_update();
-    }
-
-    /// Project optional stage-specific observations into the common progress envelope.
-    pub fn observe(&mut self, observation: &impl Serialize) {
-        if let Ok(Value::Object(fields)) = serde_json::to_value(observation)
-            && let Ok(metrics) = Metrics::deserialize(Value::Object(fields))
-        {
-            self.update(metrics);
-        } else {
-            self.publish_update();
-        }
     }
 
     fn publish_update(&mut self) {
@@ -842,7 +860,7 @@ mod tests {
             fs::read_to_string(temporary.path().join("tools.stderr.log"))?
                 .contains("fixture compiler error")
         );
-        span.observe(&json!({"bytes_completed":0,"bytes_total":1}));
+        span.update_bytes(0, 1);
         drop(span);
         assert_eq!(
             status(temporary.path())?.unwrap().current.event.state,

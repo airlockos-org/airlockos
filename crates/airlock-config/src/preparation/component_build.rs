@@ -453,28 +453,16 @@ fn stage(
         }
     };
 
-    #[derive(Serialize)]
-    struct ComponentProgress<'a> {
-        /// Cache slot evaluated by this component build.
-        component: &'a str,
-        /// Whether the registered derivation was reused.
-        reused_evaluation: bool,
-        /// Source boundary used for this evaluation.
-        scope: &'a super::components::Scope,
-        /// Why evaluation was reused or repeated.
-        reuse_reason: &'a str,
-        /// Why this source boundary was selected.
-        capture_reason: &'a str,
-    }
-
     let mut span = progress::Span::start(&format!("component_{name}"));
-    span.observe(&ComponentProgress {
-        component: name,
+    let mut metrics = progress::Metrics::default();
+    metrics.evaluation = Some(progress::ComponentProgress {
+        component: name.into(),
         reused_evaluation: retained.is_some(),
-        scope: &root.scope,
-        reuse_reason: reason,
-        capture_reason: &root.reason,
+        scope: root.scope.clone(),
+        reuse_reason: reason.into(),
+        capture_reason: root.reason.clone(),
     });
+    span.update(metrics);
     let recipe = match retained {
         Some(recipe) => recipe,
         None => progress::phase("evaluating_component", || {

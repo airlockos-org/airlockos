@@ -32,18 +32,7 @@ use std::{
 /// Bound the number of declared evaluation roots before starting Nix subprocesses.
 pub(super) const MAX_GUESTS: usize = 64;
 
-/// Why an evaluation can use a narrower source projection, or requires the complete snapshot.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum Scope {
-    /// Ordinary Nix modules can observe arbitrary captured files, including their absence.
-    FullSnapshot,
-    /// Native compilation reads an explicit crate projection and never imports user VM modules.
-    Hermit {
-        /// Supported native capability profile; the existing Hermit catalogue owns its files.
-        application: String,
-    },
-}
+pub use airlock_nix_core::runtime::progress::EvaluationScope as Scope;
 
 /// A stable evaluation root and the remaining context required when consuming it.
 #[derive(Debug, Serialize)]

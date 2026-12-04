@@ -609,7 +609,11 @@ fn review_status_exposes_progress_without_rewriting_the_job() -> Result<()> {
     {
         let _recording = progress::record_to(&directory)?;
         let mut span = progress::Span::start("transferring_guest");
-        span.observe(&json!({"objects_reused":12,"bytes_completed":1024,"bytes_total":2048}));
+        let mut metrics = airlock_nix_core::runtime::progress::Metrics::default();
+        metrics.objects_reused = Some(12);
+        metrics.bytes_completed = Some(Some(1024));
+        metrics.bytes_total = Some(Some(2048));
+        span.update(metrics);
         span.complete();
     }
     let job = json!({
