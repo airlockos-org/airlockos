@@ -1294,6 +1294,8 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
             },
             extensions: Default::default(),
         };
+        // Host receipts hash the file bytes, so retain the established sorted encoding.
+        let map = serde_json::to_value(&placements)?;
         let temporary_metadata = tempfile::NamedTempFile::new_in(&directory)?;
         let started = std::time::Instant::now();
         // A VM's system/generation identify its manifest, but do not alter these EROFS bytes.
@@ -1383,7 +1385,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                     root,
                     &name,
                     &blob_path,
-                    &serde_json::to_value(&placements)?,
+                    &map,
                     &placements.extents,
                 )?)
             } else {
@@ -1459,7 +1461,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
         temporary_metadata
             .persist(&metadata)
             .map_err(|error| error.error)?;
-        write(&blob_path, &placements, 0o444)?;
+        write(&blob_path, &map, 0o444)?;
         atomic(
             &object_refs,
             format!("{}\n", order.join("\n")).as_bytes(),
