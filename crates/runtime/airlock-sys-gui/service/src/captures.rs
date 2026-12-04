@@ -5,7 +5,7 @@ use airlock_machine_core::services::{CaptureOperation, CaptureSenderConfig};
 use airlock_nix_core::identity::GuestName;
 use airlock_sys_gui_service::command::CaptureAction as Action;
 use airlock_vm_service::{
-    capture::{self, Header, Kind, Receipt},
+    capture::{self, Header, Kind, OpenAction, OpenRequest, Receipt},
     support,
 };
 use anyhow::{Context, Result, ensure};
@@ -212,6 +212,12 @@ fn drain(target: &GuestName) -> Result<()> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct BackfillComplete {
+    /// Existing captures were scanned for this destination.
+    complete: bool,
+}
+
 fn backfill(target: &GuestName) -> Result<()> {
     let root = sender_root(target)?;
     let _guard = support::lock(&root, "backfill", "queue existing completed captures once")?;
@@ -251,10 +257,10 @@ fn backfill(target: &GuestName) -> Result<()> {
             enqueue(kind, &entry.path(), target)?;
         }
     }
-    support::save(&marker, &serde_json::json!({"complete":true}))
+    support::save(&marker, &BackfillComplete { complete: true })
 }
 
-fn open(kind: Kind, filename: PathBuf, target: GuestName, action: &str) -> Result<()> {
+fn open(kind: Kind, filename: PathBuf, target: GuestName, action: OpenAction) -> Result<()> {
     let (path, file) = source(kind, &filename)?;
     let id = identity(&path, &file.metadata()?);
     drain(&target)?;
@@ -269,7 +275,7 @@ fn open(kind: Kind, filename: PathBuf, target: GuestName, action: &str) -> Resul
         );
         return Ok(());
     }
-    let mut bytes = serde_json::to_vec(&serde_json::json!({"id":id,"action":action}))?;
+    let mut bytes = serde_json::to_vec(&OpenRequest { action, id })?;
     bytes.push(b'\n');
     support::run(
         &mut transport(&target, &CaptureOperation::Open.request(kind)),
@@ -331,11 +337,11 @@ pub(crate) fn execute(action: Action, path: Option<&Path>) -> Result<()> {
             kind,
             filename,
             target,
-        } => open(kind, filename, destination(target)?, "open"),
+        } => open(kind, filename, destination(target)?, OpenAction::Open),
         Action::Show {
             kind,
             filename,
             target,
-        } => open(kind, filename, destination(target)?, "show"),
+        } => open(kind, filename, destination(target)?, OpenAction::Show),
     }
 }

@@ -301,6 +301,11 @@ fn capture_sender_retries_only_its_bound_destination() -> Result<()> {
     assert!(!capture.directory("image", true).exists());
 
     capture.run(true, &["retry"], None, true)?;
+    let backfill = capture.path("home/state/airlock/captures/outgoing/usr-home/backfill.json");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(backfill)?)?,
+        json!({"complete": true})
+    );
     assert!(capture.pending("usr-home")?.is_empty());
     let received = files(&capture.directory("image", true))?;
     assert_eq!(received.len(), 1);

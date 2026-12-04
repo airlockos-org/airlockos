@@ -260,19 +260,23 @@ pub fn receive(kind: Kind, input: &mut impl BufRead) -> Result<Receipt> {
     anyhow::bail!("too many capture filename collisions")
 }
 
-#[derive(Deserialize)]
+/// Request to locate and open a capture by its delivery receipt.
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct OpenRequest {
-    // Receipt identity; another VM cannot select a filesystem path directly.
-    id: String,
-    // Fixed user action invoked after looking up and validating the receipt.
-    action: OpenAction,
+pub struct OpenRequest {
+    /// Fixed user action performed after looking up and validating the receipt.
+    pub action: OpenAction,
+    /// Delivery receipt identity, which the receiver resolves to a local file.
+    pub id: String,
 }
 
-#[derive(Deserialize)]
+/// Supported user action on an already delivered capture.
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum OpenAction {
+pub enum OpenAction {
+    /// Launch the receiver's default application for the capture.
     Open,
+    /// Show the capture in the receiver's file manager.
     Show,
 }
 

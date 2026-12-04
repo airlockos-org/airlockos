@@ -164,6 +164,10 @@ fn namespace_keyboard_recovery_is_durable_and_cursor_scoped() -> Result<()> {
     );
     assert_eq!(fs::read(guard.peers.path("controller/unbind"))?, b"i8042");
     assert_eq!(
+        guard.peers.read(format!("logs/{BOOT}/input-rebind.json"))?,
+        json!({"schema": "airlock.input-rebind.v1", "consumed": true})
+    );
+    assert_eq!(
         guard
             .peers
             .read(format!("logs/{BOOT}/input-kernel-before.json"))?,

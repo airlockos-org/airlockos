@@ -390,6 +390,15 @@ pub(super) fn finalize() -> Result<()> {
     state::save(&guard.path(), &report)
 }
 
+/// Durable record that this boot's prepared keyboard reset was claimed.
+#[derive(Serialize)]
+struct RebindClaim {
+    /// The claim was consumed before either sysfs write.
+    consumed: bool,
+    /// Version of the boot-local rebind marker.
+    schema: &'static str,
+}
+
 pub(super) fn rebind() -> Result<()> {
     let guard = Guard::load()?;
     let store = StateStore::initialize(&guard.directory)?;
@@ -435,7 +444,10 @@ pub(super) fn rebind() -> Result<()> {
     let mut bind = attribute(&guard.controller.join("bind"))?;
     state::save(
         &claim,
-        &serde_json::json!({"schema":"airlock.input-rebind.v1","consumed":true}),
+        &RebindClaim {
+            consumed: true,
+            schema: "airlock.input-rebind.v1",
+        },
     )?;
 
     // The durable claim remains even if either write blocks or this helper dies.
