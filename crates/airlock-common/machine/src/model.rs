@@ -354,6 +354,19 @@ pub struct Domain {
 }
 
 impl Domain {
+    /// Select an admitted Linux guest source while keeping the existing storage layout.
+    pub fn update_linux_sources(&mut self, info: &GenerationInfo) -> Result<()> {
+        let GuestBackend::Nixos(linux) = &mut self.backend.guest else {
+            bail!("Hermit does not support Linux guest storage");
+        };
+        self.prefs
+            .rewrite_kernel_system(self.backend.system.source.as_str(), info.system.as_str())?;
+        self.backend.system.source = info.system.clone();
+        linux.root.source = info.root_source.clone();
+        linux.store.source = info.closure_source.clone();
+        Ok(())
+    }
+
     /// Observe the declared Qubes GUI service boolean.
     fn provides_gui_service(&self) -> bool {
         self.services.get("guivm") == Some(&true)

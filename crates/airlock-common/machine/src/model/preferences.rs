@@ -1,7 +1,7 @@
 //! Preserve Qubes property overrides while decoding the flags Airlock uses for boot.
 
 use super::{VmReference, journal::present};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -40,6 +40,34 @@ pub struct GuestPreferences {
         skip_serializing_if = "Option::is_none"
     )]
     kernelopts: Option<KernelPreference>,
+    /// Xen virtualization mode selected for this guest. A present null resets the property.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    virt_mode: Option<Option<String>>,
+    /// Number of virtual CPUs assigned to the guest. A present null resets the property.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    vcpus: Option<Option<u64>>,
+    /// Startup RAM allocation in MiB. A present null resets the property.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    memory: Option<Option<u64>>,
+    /// Maximum RAM allocation in MiB. A present null resets the property.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    maxmem: Option<Option<u64>>,
     /// Other Qubes properties forwarded to their owning adapters without losing values.
     #[serde(flatten)]
     other: BTreeMap<String, Value>,
@@ -103,7 +131,6 @@ impl KernelPreference {
 }
 
 /// Declared launch properties for a Hermit guest. The topology checks their application limits.
-#[derive(Deserialize)]
 pub struct HermitBoot<'a> {
     /// Xen virtualization mode selected for this guest.
     pub(super) virt_mode: &'a str,
@@ -148,18 +175,45 @@ impl GuestPreferences {
             .flatten())
     }
 
+    /// Update the existing Linux command line while checking its baseline system binding.
+    pub(super) fn rewrite_kernel_system(&mut self, previous: &str, new: &str) -> Result<()> {
+        let Some(options) = self.kernel_options()? else {
+            return Ok(());
+        };
+        let mut tokens: Vec<_> = options.split_whitespace().map(str::to_owned).collect();
+        let systems: Vec<_> = tokens
+            .iter()
+            .filter_map(|token| token.strip_prefix("airlock.system="))
+            .collect();
+        ensure!(
+            systems.is_empty() || systems == [previous],
+            "baseline guest boot system differs from topology"
+        );
+        for token in &mut tokens {
+            if token.starts_with("airlock.system=") {
+                *token = format!("airlock.system={new}");
+            }
+        }
+        self.kernelopts = Some(KernelPreference::Text(tokens.join(" ")));
+        Ok(())
+    }
+
     /// Decode the Hermit launch properties used to validate the topology and its executable.
     pub fn hermit_boot(&self) -> Result<HermitBoot<'_>> {
         ensure!(
             self.kernel_name() == Some(""),
             "Hermit requires an empty Qubes kernel override"
         );
-        let fields = self
-            .other
-            .iter()
-            .map(|(name, value)| (name.as_str(), value));
-        let decoder = serde::de::value::MapDeserializer::<_, serde_json::Error>::new(fields);
-        Ok(HermitBoot::deserialize(decoder)?)
+        Ok(HermitBoot {
+            virt_mode: self
+                .virt_mode
+                .as_ref()
+                .and_then(Option::as_deref)
+                .context("Hermit requires virt_mode")?,
+            vcpus: self.vcpus.flatten().context("Hermit requires vcpus")?,
+            memory: self.memory.flatten().context("Hermit requires memory")?,
+            maxmem: self.maxmem.flatten().context("Hermit requires maxmem")?,
+        })
     }
 
     /// Borrow properties passed through to Qubes or interpreted by another adapter.

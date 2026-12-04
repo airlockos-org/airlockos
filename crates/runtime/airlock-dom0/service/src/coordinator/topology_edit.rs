@@ -3,7 +3,8 @@
 use crate::model::{Domain, GenerationInfo, Topology};
 use airlock_firewall_parameters::Document;
 use airlock_nix_core::identity::GuestName;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -21,29 +22,82 @@ pub(super) fn guest_sources(
     before: &Domain,
     info: &GenerationInfo,
 ) -> Result<Value> {
-    let mut raw = raw.clone();
-    let domain = domain(&mut raw, name)?;
-    domain["backend"]["system"]["source"] = serde_json::to_value(&info.system)?;
-    domain["backend"]["root"]["source"] = serde_json::to_value(&info.root_source)?;
-    domain["backend"]["store"]["source"] = serde_json::to_value(&info.closure_source)?;
-    if let Some(opts) = before.prefs.kernel_options()? {
-        let mut tokens: Vec<_> = opts.split_whitespace().map(str::to_owned).collect();
-        let matches: Vec<_> = tokens
-            .iter()
-            .filter_map(|s| s.strip_prefix("airlock.system="))
-            .collect();
-        ensure!(
-            matches.is_empty() || matches == [before.backend.system.source.as_str()],
-            "baseline guest boot system differs from topology"
-        );
-        for token in &mut tokens {
-            if token.starts_with("airlock.system=") {
-                *token = format!("airlock.system={system}", system = info.system);
-            }
-        }
-        domain["prefs"]["kernelopts"] = Value::from(tokens.join(" "));
+    #[derive(Serialize)]
+    struct Source<'a, T> {
+        /// Admitted immutable source to replace.
+        source: &'a T,
     }
+
+    #[derive(Serialize)]
+    struct LinuxSources<'a> {
+        /// NixOS system closure selected for this guest.
+        system: Source<'a, airlock_nix_core::store_path::StorePath>,
+        /// Immutable root image belonging to this system.
+        root: Source<'a, airlock_nix_core::store_path::StoreFile>,
+        /// Store descriptor serving the selected closure.
+        store: Source<'a, airlock_nix_core::store_path::StoreArtifact>,
+    }
+
+    #[derive(Serialize)]
+    struct CommandLine<'a> {
+        /// Existing Linux command line with its system token updated.
+        kernelopts: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct GuestEdit<'a> {
+        /// Replace only the three source paths in the backend.
+        backend: LinuxSources<'a>,
+        /// Include a command line edit only when the original declared one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prefs: Option<CommandLine<'a>>,
+    }
+
+    let mut updated = before.clone();
+    updated.update_linux_sources(info)?;
+    let backend = updated.backend.nixos()?;
+    let edit = GuestEdit {
+        backend: LinuxSources {
+            system: Source {
+                source: &updated.backend.system.source,
+            },
+            root: Source {
+                source: &backend.root.source,
+            },
+            store: Source {
+                source: &backend.store.source,
+            },
+        },
+        prefs: updated
+            .prefs
+            .kernel_options()?
+            .map(|kernelopts| CommandLine { kernelopts }),
+    };
+
+    let mut raw = raw.clone();
+    // Merge the typed projection into the lossless form. Re-encoding the entire
+    // topology would normalize omitted defaults and change the release identity.
+    apply_edit(domain(&mut raw, name)?, serde_json::to_value(edit)?)?;
+
     Ok(raw)
+}
+
+/// Apply a typed projection without recreating any of the containing objects.
+fn apply_edit(original: &mut Value, edit: Value) -> Result<()> {
+    if let Value::Object(fields) = edit {
+        let document = original
+            .as_object_mut()
+            .context("topology edit requires an object")?;
+        for (field, replacement) in fields {
+            let current = document
+                .get_mut(&field)
+                .with_context(|| format!("topology edit target has no {field}"))?;
+            apply_edit(current, replacement)?;
+        }
+    } else {
+        *original = edit;
+    }
+    Ok(())
 }
 
 /// Replace the reviewed native firewall's settings and preserve the other features.
@@ -141,4 +195,51 @@ impl BootScope {
 /// Project only the selected scope while preserving settings the coordinator does not interpret.
 pub(super) fn scoped_boot(raw: &Value, topology: &Topology, names: &[GuestName]) -> Result<Value> {
     BootScope::select(topology, names)?.apply(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Deserialize;
+    use serde_json::json;
+
+    /// A Linux source update preserves sparse declarations and unrelated wire fields.
+    #[test]
+    fn guest_update_changes_only_the_selected_paths_and_kernel_system() -> Result<()> {
+        let old_system = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-system";
+        let new_system = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-system";
+        let new_root = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-root/root.img";
+        let new_store = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-store";
+        let original = json!({"domains": {"usr-home":{
+            "class":"StandaloneVM",
+            "prefs":{"kernelopts":format!("quiet airlock.system={old_system}"),"unmanaged":null},
+            "backend":{
+                "type":"nix-closure", "system":{"source":old_system,"source_ref":null},
+                "root":{"source":"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-root/root.img"},
+                "kernel":{"name":"linux"}, "store":{"source":"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-store",
+                "mode":"shared-closure","mountpoint":"/nix/store","device":"/dev/xvde",
+                "blobDevice":"/dev/xvdf","viewBackend":"erofs-objectmap"}
+            }
+        },"untouched":{"vendor":null}}});
+        let info: GenerationInfo = serde_json::from_value(json!({
+            "schema":"airlock.closure-store.generation-info.v1", "status":"passed",
+            "domain":"usr-home-runtime-store", "generation":1, "manifest":"/pool/generation.json",
+            "system":new_system,"root_source":new_root,"closure_source":new_store,"kernel_name":"linux",
+            "store":{"mode":"shared-closure","closure_hash":"c".repeat(64),"mountpoint":"/nix/store",
+                "device":"/dev/xvde","blob_device":"/dev/xvdf","view_backend":"erofs-objectmap"},
+            "verification":{"status":"passed"},"selected":false
+        }))?;
+        let before = Domain::deserialize(&original["domains"]["usr-home"])?;
+        let mut expected = original.clone();
+        let guest = &mut expected["domains"]["usr-home"];
+        guest["prefs"]["kernelopts"] = json!(format!("quiet airlock.system={new_system}"));
+        guest["backend"]["system"]["source"] = json!(new_system);
+        guest["backend"]["root"]["source"] = json!(new_root);
+        guest["backend"]["store"]["source"] = json!(new_store);
+        assert_eq!(
+            guest_sources(&original, &"usr-home".parse()?, &before, &info)?,
+            expected
+        );
+        Ok(())
+    }
 }
