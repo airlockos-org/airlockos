@@ -59,9 +59,9 @@ pub struct ArtifactTimings {
     /// Manifest validation cost when a new generation was admitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_validation_seconds: Option<f64>,
-    /// Receiver-specific timing fields forwarded for diagnostics.
+    /// Additional named measurements, in seconds.
     #[serde(flatten)]
-    pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
+    pub extensions: std::collections::BTreeMap<String, f64>,
 }
 
 /// Transfer and allocation observations carried by an artifact admission receipt.

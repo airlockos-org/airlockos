@@ -129,13 +129,13 @@ fn manual_rootless_transfers_remain_distinct_from_candidate_admission_evidence()
     assert!(typed.check_expected(&expected()).is_err());
 }
 
-/// Receiver timing projections preserve sparse measurements and open diagnostics.
+/// Receiver timing projections preserve sparse measurements and require numeric timing extensions.
 #[test]
 fn admission_timings_round_trip_as_typed_measurements() {
     let mut original = receipt();
     for timings in [
         Value::Null,
-        json!({"admission_seconds":1.25,"receiver_extra":[true]}),
+        json!({"admission_seconds":1.25,"receiver_seconds":2.5}),
     ] {
         original["timings"] = timings.clone();
         let typed: AdmissionReceipt = serde_json::from_value(original.clone()).unwrap();
@@ -146,4 +146,6 @@ fn admission_timings_round_trip_as_typed_measurements() {
         let saved = serde_json::to_value(typed).unwrap();
         assert_eq!(saved.get("timings"), Some(&timings));
     }
+    original["timings"] = json!({"receiver_seconds": [true]});
+    assert!(serde_json::from_value::<AdmissionReceipt>(original).is_err());
 }
