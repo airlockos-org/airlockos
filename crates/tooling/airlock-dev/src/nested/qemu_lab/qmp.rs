@@ -21,9 +21,19 @@ struct CommandRequest<'a> {
     execute: &'a str,
 }
 
+/// Error classification and explanation returned by the QEMU monitor.
+#[derive(Deserialize)]
+struct CommandError {
+    /// Upstream QMP error class.
+    class: String,
+    /// Human-readable diagnostic from the monitor.
+    #[serde(rename = "desc")]
+    description: String,
+}
+
 /// QMP message with exactly one of the protocol's four discriminating fields.
 enum Message<T> {
-    Error(Value),
+    Error(CommandError),
     Reply(T),
     Event,
     Greeting,
@@ -34,7 +44,7 @@ enum Message<T> {
 struct Envelope<T> {
     /// QEMU-provided error fields, including error-specific diagnostics.
     #[serde(default, deserialize_with = "present")]
-    error: Option<Value>,
+    error: Option<CommandError>,
     /// Command-specific payload, including an explicit null result.
     #[serde(default, rename = "return", deserialize_with = "present")]
     result: Option<T>,
@@ -72,7 +82,10 @@ pub(super) struct RunStatus {
     status: String,
     /// Whether the guest can execute instructions.
     running: bool,
-    /// Additional fields such as single-step mode retained for display.
+    /// Whether the monitor enabled single-step mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    singlestep: Option<bool>,
+    /// QEMU status fields outside the current run-state contract.
     #[serde(flatten)]
     extensions: BTreeMap<String, Value>,
 }
@@ -83,6 +96,7 @@ impl RunStatus {
         Self {
             status: "stopped".into(),
             running: false,
+            singlestep: None,
             extensions: BTreeMap::new(),
         }
     }
@@ -133,7 +147,11 @@ impl Monitor {
         self.input.get_mut().write_all(b"\n")?;
         loop {
             match self.message()? {
-                Message::Error(error) => anyhow::bail!("QMP {operation}: {error}"),
+                Message::Error(error) => anyhow::bail!(
+                    "QMP {operation}: {class}: {description}",
+                    class = error.class,
+                    description = error.description
+                ),
                 Message::Reply(result) => return Ok(result),
                 Message::Event => (),
                 Message::Greeting => {

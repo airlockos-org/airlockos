@@ -9,13 +9,12 @@ use change::TrialChange;
 use crate::support::{atomic_json, digest, file_digest, json, output, read};
 use airlock_nix_core::{
     configuration::{AttemptStatus, OfflineInputs},
-    identity::SourceIdentity,
+    identity::{GitRevision, LockHash},
     store_path::{StoreArtifact, StorePath},
 };
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 use std::{
@@ -362,16 +361,17 @@ fn executable(name: &str) -> Result<PathBuf> {
 }
 
 /// Digests of the original bytes used by the trial and assembly operations.
-#[derive(Serialize)]
-struct AcceptanceHashes<'a> {
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptanceHashes {
     /// Digest of the committed prepared machine source tree inventory.
     prepared_machine: String,
     /// Exact seed archive handed to image assembly.
     seed_archive: String,
     /// Exact original offline input manifest bytes.
-    manifest: &'a str,
+    manifest: String,
     /// Exact closure inventory bytes, including input order.
-    closure_paths: &'a str,
+    closure_paths: String,
     /// Registration bytes loaded by the trial store.
     registration: String,
     /// Executable that runs the trial and verifies the cached results.
@@ -387,43 +387,44 @@ struct AcceptanceHashes<'a> {
 }
 
 /// Fixed fingerprint input for the offline acceptance cache.
-#[derive(Serialize)]
-struct AcceptanceIdentity<'a> {
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptanceIdentity {
     /// Cache input protocol version.
-    schema: &'static str,
-    /// Exact reviewed machine revision and flake lock digest.
-    #[serde(flatten)]
-    source: SourceIdentity,
+    schema: String,
+    /// Exact reviewed machine revision.
+    revision: GitRevision,
+    /// Digest of the reviewed flake lock.
+    lock_hash: LockHash,
     /// Selected builder closure path.
-    closure: &'a Path,
+    closure: PathBuf,
     /// Nix executable requested through the admitted store.
-    nix_bin: &'a Path,
+    nix_bin: PathBuf,
     /// Host Nix version used for transport and store setup.
     host_nix_version: String,
     /// Architecture used for offline guest trials.
-    target_system: &'static str,
+    target_system: String,
     /// Per-trial execution limit in seconds.
     trial_timeout_seconds: u64,
     /// Canonical store root used to read the admitted closure.
     source_store_root: PathBuf,
     /// Isolation contract used for the trial build.
-    isolation: &'static str,
+    isolation: String,
     /// Number of admitted store paths available to the trial.
     paths: usize,
     /// Byte-level identities of the original trial inputs.
-    hashes: AcceptanceHashes<'a>,
+    hashes: AcceptanceHashes,
 }
 
-impl AcceptanceIdentity<'_> {
-    /// Convert through the existing ordered JSON document before hashing its compact bytes.
-    fn document(&self) -> Result<(Value, String)> {
+impl AcceptanceIdentity {
+    /// Preserve the digest of the original sorted JSON representation.
+    fn fingerprint(&self) -> Result<String> {
         let document = serde_json::to_value(self)?;
-        let fingerprint = digest(&serde_json::to_vec(&document)?);
-        Ok((document, fingerprint))
+        Ok(digest(&serde_json::to_vec(&document)?))
     }
 }
 
-fn identity<'a>(args: &'a Args, inputs: &'a Inputs) -> Result<AcceptanceIdentity<'a>> {
+fn identity(args: &Args, inputs: &Inputs) -> Result<AcceptanceIdentity> {
     let closure = physical(
         &args.source_store_root,
         args.closure.to_str().context("closure UTF-8")?,
@@ -446,8 +447,8 @@ fn identity<'a>(args: &'a Args, inputs: &'a Inputs) -> Result<AcceptanceIdentity
     let hashes = AcceptanceHashes {
         prepared_machine: prepared,
         seed_archive: file_digest(&args.seed_archive)?,
-        manifest: &inputs.manifest_hash,
-        closure_paths: &inputs.paths_hash,
+        manifest: inputs.manifest_hash.clone(),
+        closure_paths: inputs.paths_hash.clone(),
         registration: digest(inputs.registration.as_bytes()),
         runner: file_digest(&std::env::current_exe()?)?,
         nix_binary: file_digest(&store_file(
@@ -459,18 +460,16 @@ fn identity<'a>(args: &'a Args, inputs: &'a Inputs) -> Result<AcceptanceIdentity
         prepared_store: file_digest(Path::new("crates/airlock-config/src/image/store.rs"))?,
     };
     Ok(AcceptanceIdentity {
-        schema: RECEIPT_SCHEMA,
-        source: SourceIdentity {
-            revision: inputs.revision.parse()?,
-            lock_hash: inputs.lock_hash.parse()?,
-        },
-        closure: &args.closure,
-        nix_bin: &args.nix_bin,
+        schema: RECEIPT_SCHEMA.into(),
+        revision: inputs.revision.parse()?,
+        lock_hash: inputs.lock_hash.parse()?,
+        closure: args.closure.clone(),
+        nix_bin: args.nix_bin.clone(),
         host_nix_version: output(Command::new("nix").arg("--version"))?,
-        target_system: "x86_64-linux",
+        target_system: "x86_64-linux".into(),
         trial_timeout_seconds: args.timeout,
         source_store_root: fs::canonicalize(&args.source_store_root)?,
-        isolation: "bwrap-unshare-net-empty-store-no-substitutes-sandbox-v2",
+        isolation: "bwrap-unshare-net-empty-store-no-substitutes-sandbox-v2".into(),
         paths: inputs.paths.len(),
         hashes,
     })
@@ -485,7 +484,7 @@ struct AcceptanceReceipt {
     // Outcome recorded after all trials.
     status: AttemptStatus,
     // Exact input identity retained for equality and diagnosis.
-    identity: Value,
+    identity: AcceptanceIdentity,
     // Outcome and timing for each required scenario.
     scenarios: BTreeMap<String, TrialResult>,
     // Evidence retained for each required scenario.
@@ -501,8 +500,8 @@ struct TrialEvidence {
     stderr: PathBuf,
 }
 
-fn valid_receipt(path: &Path, fingerprint: &str, identity: &Value) -> Option<AcceptanceReceipt> {
-    let receipt: AcceptanceReceipt = serde_json::from_value(json(path).ok()?).ok()?;
+fn valid_receipt(path: &Path, fingerprint: &str, identity: &AcceptanceIdentity) -> Option<AcceptanceReceipt> {
+    let receipt: AcceptanceReceipt = json(path).ok()?;
     if receipt.schema != RECEIPT_SCHEMA
         || receipt.fingerprint != fingerprint
         || receipt.status != AttemptStatus::Passed
@@ -645,7 +644,7 @@ fn run_gate(args: &Args, report: &mut GateReport, output: Option<&Path>) -> Resu
     let acceptance = airlock_nix_core::runtime::progress::Span::start("offline-acceptance");
     let inputs = inputs(args)?;
     let captured = identity(args, &inputs)?;
-    let (identity_value, fingerprint) = captured.document()?;
+    let fingerprint = captured.fingerprint()?;
     report.fingerprint = Some(fingerprint.clone());
     report.revision = Some(inputs.revision.clone());
     report.lock_hash = Some(inputs.lock_hash.clone());
@@ -657,7 +656,7 @@ fn run_gate(args: &Args, report: &mut GateReport, output: Option<&Path>) -> Resu
         "verify pinned builder inputs",
     )?;
     if let Some(cached) =
-        valid_receipt(&receipt_path, &fingerprint, &identity_value).filter(|_| !args.force)
+        valid_receipt(&receipt_path, &fingerprint, &captured).filter(|_| !args.force)
     {
         report.cache = Some(CacheUse::Hit);
         report.scenarios = cached.scenarios;
@@ -721,7 +720,7 @@ fn run_gate(args: &Args, report: &mut GateReport, output: Option<&Path>) -> Resu
 
         source_unchanged(args, &inputs)?;
         ensure!(
-            identity(args, &inputs)?.document()?.1 == fingerprint,
+            identity(args, &inputs)?.fingerprint()? == fingerprint,
             "builder inputs changed during offline trials"
         );
         atomic_json(
@@ -730,7 +729,7 @@ fn run_gate(args: &Args, report: &mut GateReport, output: Option<&Path>) -> Resu
                 schema: RECEIPT_SCHEMA.into(),
                 status: AttemptStatus::Passed,
                 fingerprint: fingerprint.clone(),
-                identity: identity_value.clone(),
+                identity: captured.clone(),
                 scenarios: report.scenarios.clone(),
                 evidence,
             },
@@ -739,7 +738,7 @@ fn run_gate(args: &Args, report: &mut GateReport, output: Option<&Path>) -> Resu
 
     source_unchanged(args, &inputs)?;
     ensure!(
-        identity(args, &inputs)?.document()?.1 == fingerprint,
+        identity(args, &inputs)?.fingerprint()? == fingerprint,
         "builder inputs changed before image assembly"
     );
     report.receipt = Some(receipt_path);
@@ -792,7 +791,7 @@ fn output_link(command: &[OsString]) -> Result<Option<PathBuf>> {
 fn assemble(
     args: &Args,
     inputs: &Inputs,
-    captured: &AcceptanceIdentity<'_>,
+    captured: &AcceptanceIdentity,
     fingerprint: &str,
     report: &mut GateReport,
     final_link: &Path,
@@ -847,7 +846,7 @@ fn assemble(
     ensure!(status.success(), "image assembly failed with {status}");
     source_unchanged(args, inputs)?;
     ensure!(
-        identity(args, inputs)?.document()?.1 == fingerprint,
+        identity(args, inputs)?.fingerprint()? == fingerprint,
         "builder inputs changed during image assembly"
     );
     ensure!(matches()?, "image input snapshot changed during assembly");
@@ -951,10 +950,10 @@ mod tests {
             "closure": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-closure",
             "nix_bin": "/nix/store/cccccccccccccccccccccccccccccccc-nix/bin/nix",
             "host_nix_version": "nix test version",
-            "target_system": "x86_64-linux",
+            "target_system": "x86_64-linux".into(),
             "trial_timeout_seconds": 360,
             "source_store_root": "/store with spaces",
-            "isolation": "bwrap-unshare-net-empty-store-no-substitutes-sandbox-v2",
+            "isolation": "bwrap-unshare-net-empty-store-no-substitutes-sandbox-v2".into(),
             "paths": 3,
             "hashes": {
                 "prepared_machine": "prepared",
@@ -970,24 +969,22 @@ mod tests {
             },
         });
         let capture = AcceptanceIdentity {
-            schema: RECEIPT_SCHEMA,
-            source: SourceIdentity {
-                revision: "a".repeat(40).parse()?,
-                lock_hash: "b".repeat(64).parse()?,
-            },
-            closure: Path::new("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-closure"),
-            nix_bin: Path::new("/nix/store/cccccccccccccccccccccccccccccccc-nix/bin/nix"),
+            schema: RECEIPT_SCHEMA.into(),
+            revision: "a".repeat(40).parse()?,
+            lock_hash: "b".repeat(64).parse()?,
+            closure: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-closure".into(),
+            nix_bin: "/nix/store/cccccccccccccccccccccccccccccccc-nix/bin/nix".into(),
             host_nix_version: "nix test version".into(),
-            target_system: "x86_64-linux",
+            target_system: "x86_64-linux".into(),
             trial_timeout_seconds: 360,
             source_store_root: "/store with spaces".into(),
-            isolation: "bwrap-unshare-net-empty-store-no-substitutes-sandbox-v2",
+            isolation: "bwrap-unshare-net-empty-store-no-substitutes-sandbox-v2".into(),
             paths: 3,
             hashes: AcceptanceHashes {
                 prepared_machine: "prepared".into(),
                 seed_archive: "seed".into(),
-                manifest: "manifest",
-                closure_paths: "paths",
+                manifest: "manifest".into(),
+                closure_paths: "paths".into(),
                 registration: "registration".into(),
                 runner: "runner".into(),
                 nix_binary: "nix".into(),
@@ -996,7 +993,8 @@ mod tests {
                 prepared_store: "store".into(),
             },
         };
-        let (document, fingerprint) = capture.document()?;
+        let document = serde_json::to_value(&capture)?;
+        let fingerprint = capture.fingerprint()?;
         let bytes = serde_json::to_vec(&original)?;
         assert_eq!(serde_json::to_vec(&document)?, bytes);
         assert_eq!(fingerprint, digest(&bytes));

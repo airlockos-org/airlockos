@@ -109,7 +109,7 @@ pub(crate) fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn json(path: &Path) -> Result<serde_json::Value> {
+pub(crate) fn json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(&read(path, 32 * 1024 * 1024)?)?)
 }
 
