@@ -627,37 +627,6 @@ impl<R> JobSnapshot<R> {
         self.metadata.control_error = control_error;
     }
 
-    /// Borrow untrusted extension metadata without interpreting it as authority.
-    #[cfg(feature = "job-writer")]
-    pub fn detail(&self, key: &str) -> Option<&serde_json::Value> {
-        self.metadata.details.get(key)
-    }
-
-    /// Set extension metadata without allowing it to shadow the validated job identity or phase.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the key belongs to a typed job field.
-    #[cfg(feature = "job-writer")]
-    pub fn set_detail(&mut self, key: &str, value: serde_json::Value) {
-        assert!(!matches!(
-            key,
-            "request_id"
-                | "status"
-                | "decision"
-                | "authorization_id"
-                | "request"
-                | "created_at"
-                | "updated_at"
-                | "result"
-                | "retry_of"
-                | "error"
-                | "control_error"
-        ));
-
-        self.metadata.details.insert(key.to_owned(), value);
-    }
-
     /// Return the controller job identity used by follow-up status queries.
     pub fn request_id(&self) -> &JobId {
         &self.request_id

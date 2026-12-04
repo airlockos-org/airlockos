@@ -1,6 +1,6 @@
 //! Host configuration emitted by machine evaluation and consumed by the validator and dom0.
 
-use crate::{Error, Result};
+use crate::{Error, Result, admission::CheckStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -199,6 +199,34 @@ impl From<&SystemPlan> for RebootEvidence {
     }
 }
 
+/// Evidence from executing the declared service actions.
+#[derive(Deserialize, Serialize)]
+pub struct ServiceActions {
+    /// Existing service action report version.
+    pub schema: String,
+    /// Overall outcome of the executed prefix of the request.
+    pub status: ApplyStatus,
+    /// Explanation for the aggregate outcome.
+    pub reason: String,
+    /// Individual operations that were attempted.
+    pub actions: Vec<AttemptedService>,
+}
+
+/// Result of invoking systemctl for one declared unit.
+#[derive(Deserialize, Serialize)]
+pub struct AttemptedService {
+    /// Systemd unit supplied by the declaration.
+    pub name: String,
+    /// Live operation attempted for this unit.
+    pub action: ServiceAction,
+    /// Reason originally given in the configuration.
+    pub reason: String,
+    /// Whether systemctl completed successfully.
+    pub status: CheckStatus,
+    /// Local command output for this attempt.
+    pub log: PathBuf,
+}
+
 /// Host activation receipt written by dom0 and read by status and archival consumers.
 #[derive(Deserialize, Serialize)]
 pub struct ApplyReceipt {
@@ -218,6 +246,13 @@ pub struct ApplyReceipt {
     /// Paths and source observations recorded by the host activation adapter.
     #[serde(flatten)]
     pub paths: ApplyPaths,
+    /// Result of executing live service actions, explicitly null if evidence was unavailable.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub systemd_actions_result: Option<Option<ServiceActions>>,
     /// Additional diagnostics associated with the attempt.
     #[serde(flatten)]
     pub details: BTreeMap<String, Value>,

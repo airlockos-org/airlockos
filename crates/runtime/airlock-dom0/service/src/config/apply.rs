@@ -14,7 +14,7 @@ use airlock_nix_core::{
         ResolvedConfiguration,
         references::ReferenceReport,
         setup::{SetupSchema, SetupSummary},
-        system::{ApplyReceipt, ApplyStatus},
+        system::{ApplyReceipt, ApplyStatus, ServiceActions},
         vault::{ApplyAttempt, AttemptSchema, DeploymentArchiveReceipt, DeploymentAttempt},
     },
     identity::{GitRevision, GuestName},
@@ -300,7 +300,7 @@ struct ApplyReports {
     /// Result of applying the resolved host configuration.
     system_apply_result: Option<ApplyReceipt>,
     /// Systemd operations attempted while configuring the host.
-    systemd_actions_result: Option<host::ServiceActions>,
+    systemd_actions_result: Option<ServiceActions>,
     /// Nix build observations for Linux guest artifacts.
     nix_domain_builds_result: Option<build::BuildReport>,
     /// Resolved guest artifact references.

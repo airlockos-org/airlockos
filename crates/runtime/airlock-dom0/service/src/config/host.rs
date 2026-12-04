@@ -9,11 +9,11 @@ use airlock_nix_core::{
     admission::CheckStatus,
     configuration::system::{
         ActivationAction, ActivationEvidence, ApplyPaths, ApplyReceipt, ApplySchema, ApplyStatus,
-        Dom0, ServiceAction, SystemConfiguration, SystemPlan, activation_path,
+        AttemptedService, Dom0, ServiceAction, ServiceActions, SystemConfiguration, SystemPlan,
+        activation_path,
     },
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -22,44 +22,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Evidence from executing the declared service actions.
-#[derive(Deserialize, Serialize)]
-pub(super) struct ServiceActions {
-    /// Existing service action report version.
-    schema: String,
-    /// Overall outcome of the executed prefix of the request.
-    status: ApplyStatus,
-    /// Explanation for the aggregate outcome.
-    reason: String,
-    /// Individual operations that were attempted.
-    actions: Vec<AttemptedService>,
-}
-
-impl ServiceActions {
-    /// Initialize evidence before attempting any service operations.
-    fn skipped(reason: &str) -> Self {
-        Self {
-            schema: "airlock.systemd-actions.v1".into(),
-            status: ApplyStatus::Skipped,
-            reason: reason.into(),
-            actions: Vec::new(),
-        }
+/// Initialize a report before attempting any service operations.
+fn skipped_service_actions(reason: &str) -> ServiceActions {
+    ServiceActions {
+        schema: "airlock.systemd-actions.v1".into(),
+        status: ApplyStatus::Skipped,
+        reason: reason.into(),
+        actions: Vec::new(),
     }
-}
-
-/// Result of invoking systemctl for one declared unit.
-#[derive(Deserialize, Serialize)]
-struct AttemptedService {
-    /// Systemd unit supplied by the declaration.
-    name: String,
-    /// Live operation attempted for this unit.
-    action: ServiceAction,
-    /// Reason originally given in the configuration.
-    reason: String,
-    /// Whether systemctl completed successfully.
-    status: CheckStatus,
-    /// Local command output for this attempt.
-    log: PathBuf,
 }
 
 /// Require an existing executable activation entry point before changing its profile selection.
@@ -104,7 +74,7 @@ fn profile(
 
 /// Apply each explicitly declared service action and preserve a failed action before stopping.
 fn services(operation: &mut Operation, dom0: &Dom0) -> Result<ServiceActions> {
-    let mut receipt = ServiceActions::skipped("no systemd live actions declared");
+    let mut receipt = skipped_service_actions("no systemd live actions declared");
     let summary = operation.file("config-system-systemd-actions.log");
     fs::write(&summary, [])?;
     let result: Result<()> = (|| {
@@ -195,12 +165,13 @@ fn publish_pending(operation: &Operation, plan: &SystemPlan, started: bool) -> R
             activation: Default::default(),
             reboot: Default::default(),
             paths: ApplyPaths::default(),
+            systemd_actions_result: None,
             details: BTreeMap::new(),
         },
     )?;
     io::save(
         &operation.file("config-system-systemd-actions.json"),
-        &ServiceActions::skipped("service actions have not been attempted"),
+        &skipped_service_actions("service actions have not been attempted"),
     )?;
     for name in [
         "config-system-apply.log",
@@ -286,12 +257,13 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
             systemd_actions: Some(Some(operation.file("config-system-systemd-actions.json"))),
             systemd_actions_log: Some(Some(operation.file("config-system-systemd-actions.log"))),
         },
+        systemd_actions_result: None,
         details: BTreeMap::new(),
     };
     // Both skipped and failed activations retain an initialized service-action receipt.
     io::save(
         &operation.file("config-system-systemd-actions.json"),
-        &ServiceActions::skipped("no systemd live actions declared"),
+        &skipped_service_actions("no systemd live actions declared"),
     )?;
     let result: Result<()> = (|| {
         for (component, artifact) in system.dom0.sources() {
@@ -401,9 +373,8 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
         receipt.status = ApplyStatus::Failed;
         receipt.reason = Some(error.to_string());
     }
-    receipt.details.insert(
-        "systemd_actions_result".into(),
-        io::optional(&operation.file("config-system-systemd-actions.json")),
+    receipt.systemd_actions_result = Some(
+        crate::state::read(&operation.file("config-system-systemd-actions.json")).ok(),
     );
     io::save(&operation.file("config-system-apply.json"), &receipt)?;
     io::save(&state.join("last-apply.json"), &receipt)?;
