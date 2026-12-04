@@ -4,7 +4,9 @@ use crate::model::*;
 use airlock_nix_core::state::read_json;
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::{
     fs::{self, File, Permissions},
     io::Write,
@@ -345,8 +347,19 @@ impl Release {
         let raw_manifest: Value = read(&path.join("release.json"))?;
         let raw_topology: Value = read(&path.join("topology.json"))?;
 
-        let fingerprint =
-            digest(&json!({"manifest":raw_manifest,"topology":raw_topology}))?.parse()?;
+        #[derive(Serialize)]
+        struct Snapshot<'a> {
+            /// Complete manifest document, including extension fields and omissions.
+            manifest: &'a Value,
+            /// Complete topology document used to plan this release.
+            topology: &'a Value,
+        }
+
+        let fingerprint = digest_record(&Snapshot {
+            manifest: &raw_manifest,
+            topology: &raw_topology,
+        })?
+        .parse()?;
 
         let manifest: Manifest = serde_json::from_value(raw_manifest)?;
         let topology: Topology = serde_json::from_value(raw_topology.clone())?;
@@ -439,5 +452,19 @@ pub(super) fn digest_record(record: &impl serde::Serialize) -> Result<String> {
 
 /// Hash the host system, setup program and topology to identify a retention-equivalent release.
 pub fn release_key(r: &Release) -> Result<String> {
-    digest(&json!({"host":r.manifest.host,"setup":r.manifest.setup,"topology":r.raw_topology}))
+    #[derive(Serialize)]
+    struct RetainedRelease<'a> {
+        /// Host closure needed to boot the retained release.
+        host: &'a StorePath,
+        /// Setup program used to reconstruct the retained topology.
+        setup: &'a StoreFile,
+        /// Complete topology, including settings outside the typed projection.
+        topology: &'a Value,
+    }
+
+    digest_record(&RetainedRelease {
+        host: &r.manifest.host,
+        setup: &r.manifest.setup,
+        topology: &r.raw_topology,
+    })
 }

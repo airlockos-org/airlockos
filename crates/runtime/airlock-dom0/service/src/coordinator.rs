@@ -264,11 +264,37 @@ impl Coordinator {
         let host = state::host()?;
         let setup = fs::canonicalize("/run/current-system/sw/bin/airlock-setup-config")?;
         let coordinator = fs::canonicalize("/run/current-system/sw/bin/airlock-dom0-service")?;
-        let manifest = json!({"schema":"airlock.machine-release.v1","profile":state::profile()?,"host":host,"setup":setup,"coordinator":coordinator,"revision":revision,"lockHash":lock_hash,"retireDomains":[],"trashRetentionDays":30});
-        let manifest: Manifest = serde_json::from_value(manifest)?;
+        let store_file = |path: PathBuf| -> Result<StoreFile> {
+            Ok(StoreFile::try_from(
+                path.into_os_string()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("invalid UTF-8 in baseline executable path"))?,
+            )?)
+        };
+        let manifest = Manifest {
+            schema: MANIFEST_SCHEMA.into(),
+            profile: state::profile()?,
+            host,
+            setup: store_file(setup)?,
+            revision,
+            lock_hash,
+            coordinator: Some(store_file(coordinator)?),
+            staged_generations: BTreeMap::new(),
+            retire_domains: Vec::new(),
+            trash_retention_days: Some(30),
+            private_volume_copies: BTreeMap::new(),
+            guest_root_artifacts: BTreeMap::new(),
+            guest_provenance: BTreeMap::new(),
+            guest_transport: None,
+            source_release: None,
+            guest_admission: None,
+            host_pool: None,
+            host_repair: None,
+            extra: BTreeMap::new(),
+        };
         let parent = self.state.join("baseline");
         state::directory(&parent)?;
-        self.pin("baseline-host", Path::new(host.as_str()))?;
+        self.pin("baseline-host", Path::new(manifest.host.as_str()))?;
         state::save(&parent.join("topology.json"), &raw)?;
         state::save(&parent.join("staged.json"), &manifest.staged_generations)?;
         state::save(&parent.join("release.json"), &manifest)

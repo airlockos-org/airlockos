@@ -389,7 +389,6 @@ impl Coordinator {
             )
         };
         let inputs = BootInputs::new(raw)?;
-        let raw = inputs.raw().clone();
         let topology = inputs.topology().clone();
         let mut generations = staged
             .as_ref()
@@ -440,9 +439,22 @@ impl Coordinator {
                 })
             })
             .transpose()?;
-        let identity =
-            state::digest(&json!({"topology":raw,"setup":setup,"generations":generations}))?
-                .parse()?;
+        #[derive(Serialize)]
+        struct SelectionIdentity<'a> {
+            /// Complete declaration, including absent and explicitly reset settings.
+            topology: &'a Value,
+            /// Exact setup program selected for boot.
+            setup: &'a StoreFile,
+            /// Exact guest generations selected for boot, if available.
+            generations: Option<&'a BTreeMap<GuestName, GenerationId>>,
+        }
+
+        let identity = state::digest_record(&SelectionIdentity {
+            topology: inputs.raw(),
+            setup: &setup,
+            generations: generations.as_ref(),
+        })?
+        .parse()?;
         Ok(BootSelection {
             setup,
             inputs,

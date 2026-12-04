@@ -388,6 +388,19 @@ fn scenarios() -> Result<()> {
     }))?;
     assert_eq!(decision(&approval)?.as_str(), original);
     let baseline = &fixture.baseline;
+    let manifest: Value = state::read(&baseline.path.join("release.json"))?;
+    assert_eq!(
+        baseline.fingerprint().as_str(),
+        state::digest(&json!({"manifest":manifest,"topology":baseline.raw_topology}))?
+    );
+    assert_eq!(
+        state::release_key(baseline)?,
+        state::digest(&json!({
+            "host": baseline.manifest.host,
+            "setup": baseline.manifest.setup,
+            "topology": baseline.raw_topology,
+        }))?
+    );
     let original = state::digest(&json!({
         "selection": fixture.coordinator.selection()?,
         "boot_id": state::boot_id()?,
