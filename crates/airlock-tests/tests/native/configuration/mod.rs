@@ -879,6 +879,18 @@ fn configuration_status_reports_applied_state_and_consumes_boot_intent() -> Resu
     assert_eq!(result["host_generation"]["active"], true);
     assert_eq!(result["host_generation"]["staged_source"], "");
     assert_eq!(result["host_generation"]["current_source"], json!(host));
+    assert_eq!(
+        result["host_generation"]["last_apply"]["switch_action"],
+        "switch"
+    );
+    assert_eq!(
+        result["host_generation"],
+        result["system"]["host_generation"]
+    );
+    assert_eq!(
+        result["deployment"]["last_attempt"]["deployment_id"],
+        "last-deployment.json"
+    );
 
     config.write("state/current-plan.json", &json!({"live_actions": [], "reboot_actions": [{"type": "dom0-nixos-system", "action": "boot", "reason": "next host boot"}], "reboot_required": true, "reboot_reasons": ["next host boot"]}))?;
     fs::remove_file(config.path("current-system"))?;
@@ -912,6 +924,23 @@ fn configuration_status_reports_applied_state_and_consumes_boot_intent() -> Resu
     assert_eq!(current["pending_vm_restarts"]["required"], false);
     for field in ["actions", "domains", "reasons"] {
         assert_eq!(current["pending_vm_restarts"][field], json!([]));
+    }
+    for record in ["current-plan.json", "last-apply.json"] {
+        let path = config.path(&format!("state/{record}"));
+        fs::remove_file(&path)?;
+        let absent = status()?;
+        assert!(
+            absent["system"][if record == "current-plan.json" {
+                "current_plan"
+            } else {
+                "last_apply"
+            }]
+            .is_null()
+        );
+        config.write(&format!("state/{record}"), &json!(["damaged record"]))?;
+        let damaged = common::run(&mut config.command("status", &[])?, None)?;
+        assert!(!damaged.status.success(), "{record} must fail status");
+        fs::remove_file(&path)?;
     }
     Ok(())
 }

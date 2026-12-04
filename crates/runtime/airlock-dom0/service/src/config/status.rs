@@ -7,13 +7,13 @@ use airlock_nix_core::{
     configuration::{
         AttemptStatus,
         setup::SetupSummary,
-        system::{ApplyReceipt, PlanAction, RebootEvidence, SwitchAction},
+        system::{ApplyReceipt, ApplyStatus, PlanAction, RebootEvidence, SwitchAction},
         vault::AttemptSchema,
     },
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -46,7 +46,7 @@ fn read_host(path: &Path) -> Result<Value> {
 }
 
 /// Literal and resolved filesystem identities of a host profile or running system.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct LinkObservation {
     /// Configured link path.
     path: PathBuf,
@@ -68,7 +68,7 @@ impl LinkObservation {
 }
 
 /// Reboot requirements that were not cleared by the host currently running.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct PendingReboot {
     /// Whether reboot work is still reported.
     required: bool,
@@ -119,18 +119,195 @@ impl PendingReboot {
     }
 }
 
-/// Observations shared with boot verification before formatting its diagnostic document.
-pub(super) struct StatusSnapshot {
-    /// Existing external configuration status presentation.
-    pub(super) document: Value,
-    /// Current selection of the host NixOS profile.
-    host: LinkObservation,
-    /// Actual running NixOS system.
-    running: LinkObservation,
-    /// Candidate source recorded by the most recent apply attempt.
-    last_source: Option<PathBuf>,
-    /// Reboot work reported by the observed plan and host state.
+/// External status assembled from typed observations and original evidence.
+#[derive(Serialize)]
+pub(super) struct StatusDocument {
+    /// Version of the configuration status reply.
+    schema: &'static str,
+    /// Strongest observed configuration milestone.
+    status: &'static str,
+    /// Selected and running host generation.
+    host_generation: HostGeneration,
+    /// Sources consulted to assemble the reply.
+    paths: StatusPaths,
+    /// Names and policy count from the effective declaration.
+    topology: TopologyStatus,
+    /// Domain inventory observed through Qubes.
+    qvm: QvmStatus,
+    /// Installed managed policy file.
+    qrexec_policy: PolicyStatus,
+    /// Outstanding reboot work, also exposed alongside the host generation.
     pending_reboot: PendingReboot,
+    /// Deferred VM restart actions and their affected domains.
+    pending_vm_restarts: PendingRestarts,
+    /// Original deployment records attached for diagnosis.
+    deployment: DeploymentEvidence,
+    /// Selected setup report used for this status.
+    setup: Value,
+    /// Origin of the selected setup report.
+    setup_source: &'static str,
+    /// Most recent setup log, including failed attempts.
+    setup_log: Value,
+    /// Last installed setup record.
+    current_setup: Value,
+    /// Most recent configuration apply log.
+    apply: Value,
+    /// Host evidence and profile links under the existing system view.
+    system: SystemStatus,
+}
+
+#[derive(Serialize)]
+struct StatusPaths {
+    /// Topology source chosen for this reply.
+    topology: PathBuf,
+    /// Topology shipped in the booted system.
+    boot_topology: PathBuf,
+    /// Topology last installed by configuration.
+    current_topology: PathBuf,
+    /// Most recent setup log location.
+    setup: PathBuf,
+    /// Installed setup record location.
+    current_setup: PathBuf,
+    /// Most recent apply log location.
+    apply: PathBuf,
+    /// Directory holding host state records.
+    system_state_dir: PathBuf,
+    /// Managed policy file inspected for this reply.
+    qrexec_policy_file: PathBuf,
+}
+
+#[derive(Serialize)]
+struct TopologyStatus {
+    /// Which topology source was selected.
+    source: &'static str,
+    /// Whether the selected topology was readable.
+    present: bool,
+    /// Whether the shipped topology was readable.
+    boot_present: bool,
+    /// Whether the installed topology was readable.
+    current_present: bool,
+    /// Domain names in the effective declaration.
+    domain_names: Vec<String>,
+    /// Template names in the effective declaration.
+    template_names: Vec<String>,
+    /// Kernel names in the effective declaration.
+    kernel_names: Vec<String>,
+    /// Rules declared by the effective topology.
+    qrexec_policy_rule_count: usize,
+}
+
+#[derive(Serialize)]
+struct QvmStatus {
+    /// Whether the inventory command returned usable output.
+    available: bool,
+    /// Inventory command outcome.
+    status: &'static str,
+    /// All domain rows returned by Qubes.
+    domains: Vec<QvmDomain>,
+    /// Rows belonging to domains declared in the effective topology.
+    managed_domains: Vec<QvmDomain>,
+}
+
+#[derive(Serialize)]
+struct PolicyStatus {
+    /// Managed policy path.
+    file: PathBuf,
+    /// Whether the file was read.
+    exists: bool,
+    /// Number of installed non-comment rules.
+    rule_count: usize,
+}
+
+#[derive(Serialize)]
+struct DeploymentEvidence {
+    /// Original active deployment record.
+    current: Value,
+    /// Original most recent deployment attempt.
+    last_attempt: Value,
+    /// Original active configuration apply record.
+    current_apply: Value,
+    /// Original most recent configuration apply result.
+    last_apply_result: Value,
+}
+
+#[derive(Serialize)]
+struct PendingRestarts {
+    /// Whether deferred VM restart work was reported.
+    required: bool,
+    /// Actions retained from setup, in their reported order.
+    actions: Vec<report::SetupEvent>,
+    /// Unique affected domains.
+    domains: Vec<String>,
+    /// Unique restart reasons.
+    reasons: Vec<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct HostGeneration {
+    /// Whether the selected profile matches the running system.
+    active: bool,
+    /// Canonical path of the running NixOS system.
+    current_source: PathBuf,
+    /// Expected next system when reboot work is pending, otherwise empty.
+    staged_source: PathBuf,
+    /// Selected host system profile.
+    profile: LinkObservation,
+    /// Running host system profile.
+    running: LinkObservation,
+    /// Effective reboot requirements after accounting for the current boot.
+    pending_reboot: PendingReboot,
+    /// Fixed projection of the most recent host apply receipt.
+    last_apply: LastHostApply,
+}
+
+#[derive(Clone, Serialize)]
+struct LastHostApply {
+    /// Outcome of the overall host apply attempt, when present.
+    status: Option<ApplyStatus>,
+    /// Outcome of the NixOS system step, when present.
+    host_system_status: Option<ApplyStatus>,
+    /// Intended host generation, or an empty path when absent.
+    source: PathBuf,
+    /// Resolved path observed by the activation adapter, or an empty path when absent.
+    source_physical: PathBuf,
+    /// Requested switch action, or an empty string when absent.
+    switch_action: &'static str,
+    /// Reboot flag recorded by the apply attempt itself.
+    reboot_required: bool,
+}
+
+#[derive(Serialize)]
+struct SystemStatus {
+    /// Directory containing the inspected host system records.
+    state_dir: PathBuf,
+    /// Original applied system declaration.
+    current_system: Value,
+    /// Original plan used when projecting reboot work.
+    current_plan: Value,
+    /// Effective reboot requirements.
+    pending_reboot: PendingReboot,
+    /// Typed view of selected and running host generations.
+    host_generation: HostGeneration,
+    /// Original receipt used for the prior-apply projection.
+    last_apply: Value,
+    /// Airlock management profile path.
+    profile: PathBuf,
+    /// Literal destination of the Airlock management profile.
+    profile_target: PathBuf,
+    /// Canonical destination of the Airlock management profile.
+    profile_resolved_target: PathBuf,
+    /// Host NixOS profile path.
+    host_system_profile: PathBuf,
+    /// Literal destination of the host NixOS profile.
+    host_system_profile_target: PathBuf,
+    /// Canonical destination of the host NixOS profile.
+    host_system_profile_resolved_target: PathBuf,
+    /// Running NixOS system link.
+    run_current_system: PathBuf,
+    /// Literal destination of the running system link.
+    run_current_system_target: PathBuf,
+    /// Canonical destination of the running system link.
+    run_current_system_resolved_target: PathBuf,
 }
 
 /// Restart evidence present in native and compatibility setup reports.
@@ -161,7 +338,7 @@ struct PolicyObservation {
     rules: Option<Vec<IgnoredAny>>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct QvmDomain {
     /// VM name returned by qvm-ls, including domains outside the configured topology.
     name: String,
@@ -215,7 +392,7 @@ fn unique<'a>(
 }
 
 /// Produce the existing status schema without using observations to grant control authority.
-pub(super) fn observe() -> Result<StatusSnapshot> {
+pub(super) fn observe() -> Result<StatusDocument> {
     let logs = path("AIRLOCK_LOG_DIR", "/var/log/airlock");
     let state = path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
     let boot_path = path(
@@ -291,12 +468,12 @@ pub(super) fn observe() -> Result<StatusSnapshot> {
     let pending = PendingReboot::observe(&current_reboot, last_reboot, active);
     let restarts = RestartObservation::deserialize(setup).unwrap_or_default();
     let actions = restarts.restart_actions.unwrap_or_default();
-    let pending_restarts = json!({
-        "required":restarts.restart_required.unwrap_or(false) || !actions.is_empty(),
-        "actions":actions,
-        "domains":unique(&actions, |event| event.domain.as_deref()),
-        "reasons":unique(&actions, |event| event.reason.as_deref()),
-    });
+    let pending_restarts = PendingRestarts {
+        required: restarts.restart_required.unwrap_or(false) || !actions.is_empty(),
+        domains: unique(&actions, |event| event.domain.as_deref()),
+        reasons: unique(&actions, |event| event.reason.as_deref()),
+        actions,
+    };
     let last_source = last_apply
         .as_ref()
         .and_then(|record| record.activation.host_system_source.as_deref());
@@ -306,18 +483,26 @@ pub(super) fn observe() -> Result<StatusSnapshot> {
         Path::new("")
     };
     let activation = last_apply.as_ref().map(|record| &record.activation);
-    let generation = json!({
-        "active":active,"current_source":running.resolved_target,"staged_source":staged,
-        "profile":host,"running":running,"pending_reboot":pending,
-        "last_apply":{
-            "status":last_apply.as_ref().map(|record| record.status),
-            "host_system_status":activation.and_then(|value| value.host_system_status),
-            "source":last_source.unwrap_or(Path::new("")),
-            "source_physical":activation.and_then(|value| value.host_system_source_physical.as_deref()).unwrap_or(Path::new("")),
-            "switch_action":activation.and_then(|value| value.host_system_switch_action).map_or("", SwitchAction::as_str),
-            "reboot_required":last_reboot.reboot_required.unwrap_or(false),
+    let generation = HostGeneration {
+        active,
+        current_source: running.resolved_target.clone(),
+        staged_source: staged.to_owned(),
+        profile: host.clone(),
+        running: running.clone(),
+        pending_reboot: pending.clone(),
+        last_apply: LastHostApply {
+            status: last_apply.as_ref().map(|record| record.status),
+            host_system_status: activation.and_then(|value| value.host_system_status),
+            source: last_source.unwrap_or(Path::new("")).to_owned(),
+            source_physical: activation
+                .and_then(|value| value.host_system_source_physical.clone())
+                .unwrap_or_default(),
+            switch_action: activation
+                .and_then(|value| value.host_system_switch_action)
+                .map_or("", SwitchAction::as_str),
+            reboot_required: last_reboot.reboot_required.unwrap_or(false),
         },
-    });
+    };
     let qvm = path("AIRLOCK_QVM_LS_BIN", "qvm-ls");
     let exists = if qvm.components().count() > 1 {
         qvm.is_file()
@@ -356,6 +541,7 @@ pub(super) fn observe() -> Result<StatusSnapshot> {
     let managed = domains
         .iter()
         .filter(|domain| declared.contains_key(&domain.name))
+        .cloned()
         .collect::<Vec<_>>();
     let expected_rules = topology
         .qrexec_policy
@@ -392,47 +578,96 @@ pub(super) fn observe() -> Result<StatusSnapshot> {
     } else {
         "unknown"
     };
-    let document = json!({
-        "schema":"airlock.config-status.v1", "status":status, "host_generation":generation,
-        "paths":{
-            "topology":topology_path, "boot_topology":boot_path, "current_topology":current_path,
-            "setup":setup_path, "current_setup":current_setup_path, "apply":apply_path,
-            "system_state_dir":state, "qrexec_policy_file":policy,
+    Ok(StatusDocument {
+        schema: "airlock.config-status.v1",
+        status,
+        host_generation: generation.clone(),
+        paths: StatusPaths {
+            topology: topology_path,
+            boot_topology: boot_path,
+            current_topology: current_path,
+            setup: setup_path,
+            current_setup: current_setup_path,
+            apply: apply_path,
+            system_state_dir: state.clone(),
+            qrexec_policy_file: policy.clone(),
         },
-        "topology":{
-            "source":topology_source, "present":topology_present, "boot_present":boot_present,
-            "current_present":current_present, "domain_names":declared.into_keys().collect::<Vec<_>>(),
-            "template_names":topology.templates.unwrap_or_default().into_keys().collect::<Vec<_>>(),
-            "kernel_names":topology.kernels.unwrap_or_default().into_keys().collect::<Vec<_>>(),
-            "qrexec_policy_rule_count":expected_rules,
+        topology: TopologyStatus {
+            source: topology_source,
+            present: topology_present,
+            boot_present,
+            current_present,
+            domain_names: declared.into_keys().collect(),
+            template_names: topology.templates.unwrap_or_default().into_keys().collect(),
+            kernel_names: topology.kernels.unwrap_or_default().into_keys().collect(),
+            qrexec_policy_rule_count: expected_rules,
         },
-        "qvm":{"available":qvm_status=="ok", "status":qvm_status, "domains":domains, "managed_domains":managed},
-        "qrexec_policy":{"file":policy, "exists":policy_text.is_some(), "rule_count":rule_count},
-        "pending_reboot":pending, "pending_vm_restarts":pending_restarts,
-        "deployment":{
-            "current":read(&state.join("current-deployment.json")),
-            "last_attempt":read(&state.join("last-deployment.json")),
-            "current_apply":read(&state.join("current-config-apply.json")),
-            "last_apply_result":read(&state.join("last-config-apply.json")),
+        qvm: QvmStatus {
+            available: qvm_status == "ok",
+            status: qvm_status,
+            domains,
+            managed_domains: managed,
         },
-        "setup":setup, "setup_source":setup_source, "setup_log":setup_log, "current_setup":current_setup,
-        "apply":apply,
-        "system":{
-            "state_dir":state, "current_system":read(&state.join("current-system.json")),
-            "current_plan":plan, "pending_reboot":pending, "host_generation":generation, "last_apply":last,
-            "profile":profile.path, "profile_target":profile.target, "profile_resolved_target":profile.resolved_target,
-            "host_system_profile":host.path, "host_system_profile_target":host.target,
-            "host_system_profile_resolved_target":host.resolved_target, "run_current_system":running.path,
-            "run_current_system_target":running.target, "run_current_system_resolved_target":running.resolved_target,
+        qrexec_policy: PolicyStatus {
+            file: policy,
+            exists: policy_text.is_some(),
+            rule_count,
         },
-    });
-    Ok(StatusSnapshot {
-        document,
-        host,
-        running,
-        last_source: last_source.map(Path::to_path_buf),
-        pending_reboot: pending,
+        pending_reboot: pending.clone(),
+        pending_vm_restarts: pending_restarts,
+        deployment: DeploymentEvidence {
+            current: read(&state.join("current-deployment.json")),
+            last_attempt: read(&state.join("last-deployment.json")),
+            current_apply: read(&state.join("current-config-apply.json")),
+            last_apply_result: read(&state.join("last-config-apply.json")),
+        },
+        setup: setup.clone(),
+        setup_source,
+        setup_log,
+        current_setup,
+        apply,
+        system: SystemStatus {
+            current_system: read(&state.join("current-system.json")),
+            state_dir: state,
+            current_plan: plan,
+            pending_reboot: pending,
+            host_generation: generation,
+            last_apply: last,
+            profile: profile.path,
+            profile_target: profile.target,
+            profile_resolved_target: profile.resolved_target,
+            host_system_profile: host.path,
+            host_system_profile_target: host.target,
+            host_system_profile_resolved_target: host.resolved_target,
+            run_current_system: running.path,
+            run_current_system_target: running.target,
+            run_current_system_resolved_target: running.resolved_target,
+        },
     })
+}
+
+#[derive(Serialize)]
+struct BootVerification<'a> {
+    /// Version of the boot verification receipt.
+    schema: &'static str,
+    /// Whether the running system passed all checks.
+    status: CheckStatus,
+    /// Human-readable check outcome.
+    reason: String,
+    /// System path expected by the boot verification.
+    expected_host_system_source: &'a Path,
+    /// Source named in the last apply receipt.
+    last_apply_host_system_source: &'a Path,
+    /// Canonical target of the selected host profile.
+    host_system_profile_resolved_target: &'a Path,
+    /// Canonical target of the running system link.
+    run_current_system_resolved_target: &'a Path,
+    /// Outstanding reboot work when status was available.
+    pending_reboot: Option<&'a PendingReboot>,
+    /// Complete configuration status if observation succeeded.
+    status_json: Option<&'a StatusDocument>,
+    /// Boot marker contents, when readable.
+    marker: Option<&'a str>,
 }
 
 /// Check selected, running and pending-reboot state without mutating the machine.
@@ -449,21 +684,21 @@ pub(super) fn boot_verify() -> Result<()> {
         let status = observation.insert(observe()?);
         report::save(
             &logs.join("config-boot-verify-status.json"),
-            &status.document,
+            &serde_json::to_value(&*status)?,
         )?;
         if expected.as_os_str().is_empty() {
-            expected = status.last_source.clone().unwrap_or_default();
+            expected = status.host_generation.last_apply.source.clone();
         }
         ensure!(
             !expected.as_os_str().is_empty(),
             "expected host system source is empty"
         );
         ensure!(
-            status.host.resolved_target.as_os_str() == expected.as_os_str(),
+            status.host_generation.profile.resolved_target.as_os_str() == expected.as_os_str(),
             "host system profile does not point at expected generation"
         );
         ensure!(
-            status.running.resolved_target.as_os_str() == expected.as_os_str(),
+            status.host_generation.running.resolved_target.as_os_str() == expected.as_os_str(),
             "running system does not point at expected generation"
         );
         ensure!(
@@ -481,16 +716,30 @@ pub(super) fn boot_verify() -> Result<()> {
         Ok(())
     })();
     let status = observation.as_ref();
-    let record = json!({
-        "schema":"airlock.config-boot-verify.v1", "status":if result.is_ok(){"passed"}else{"failed"},
-        "reason":result.as_ref().map(|()|"running dom0 booted into the staged NixOS generation".to_owned()).unwrap_or_else(|error|format!("{error:#}")),
-        "expected_host_system_source":expected,
-        "last_apply_host_system_source":status.and_then(|status| status.last_source.as_deref()).unwrap_or(Path::new("")),
-        "host_system_profile_resolved_target":status.map(|status| status.host.resolved_target.as_path()).unwrap_or(Path::new("")),
-        "run_current_system_resolved_target":status.map(|status| status.running.resolved_target.as_path()).unwrap_or(Path::new("")),
-        "pending_reboot":status.map(|status| &status.pending_reboot),
-        "status_json":status.map(|status| &status.document), "marker":marker,
-    });
+    let generation = status.map(|status| &status.host_generation);
+    let empty = Path::new("");
+    let record = serde_json::to_value(BootVerification {
+        schema: "airlock.config-boot-verify.v1",
+        status: if result.is_ok() {
+            CheckStatus::Passed
+        } else {
+            CheckStatus::Failed
+        },
+        reason: result
+            .as_ref()
+            .map(|()| "running dom0 booted into the staged NixOS generation".to_owned())
+            .unwrap_or_else(|error| format!("{error:#}")),
+        expected_host_system_source: &expected,
+        last_apply_host_system_source: generation
+            .map_or(empty, |generation| &generation.last_apply.source),
+        host_system_profile_resolved_target: generation
+            .map_or(empty, |generation| &generation.profile.resolved_target),
+        run_current_system_resolved_target: generation
+            .map_or(empty, |generation| &generation.running.resolved_target),
+        pending_reboot: status.map(|status| &status.pending_reboot),
+        status_json: status,
+        marker: marker.as_deref(),
+    })?;
     report::save(&logs.join("config-boot-verify.json"), &record)?;
     println!("{record}");
     result

@@ -100,7 +100,10 @@ pub(crate) fn execute(request: Request) -> Result<()> {
             managed_file,
         } => policy_paths::execute(static_dir, runtime_dir, managed_file),
         Action::Status => {
-            println!("{status}", status = status::observe()?.document);
+            println!(
+                "{status}",
+                status = serde_json::to_value(status::observe()?)?
+            );
             Ok(())
         }
         Action::BootVerify => status::boot_verify(),
