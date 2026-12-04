@@ -422,8 +422,8 @@ impl KernelBundle {
     pub fn source(&self) -> Result<&str> {
         if let Some(Some(reference)) = &self.source_ref {
             ensure!(
-                reference.kind.as_ref().and_then(Option::as_deref).is_none_or(|kind| kind == "flake-output")
-                    && reference.attr.as_ref().is_some_and(Option::is_some),
+                reference.kind().is_none_or(|kind| kind == "flake-output")
+                    && reference.attribute().is_some(),
                 "invalid deferred kernel source"
             );
         }
@@ -479,8 +479,7 @@ impl TemplateBundle {
     /// Whether setup must reject this declaration as still unresolved.
     pub fn has_reference(&self) -> bool {
         self.source_ref.as_ref().and_then(Option::as_ref)
-            .and_then(|reference| reference.kind.as_ref())
-            .and_then(Option::as_deref)
+            .and_then(ArtifactReference::kind)
             .is_some_and(|kind| !kind.is_empty())
     }
 

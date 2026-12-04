@@ -194,6 +194,18 @@ pub struct ArtifactReference {
     extra: BTreeMap<String, Value>,
 }
 
+impl ArtifactReference {
+    /// Borrow the declared resolution protocol, if supplied.
+    pub fn kind(&self) -> Option<&str> {
+        self.kind.as_ref().and_then(Option::as_deref)
+    }
+
+    /// Borrow the selected output attribute, if supplied.
+    pub fn attribute(&self) -> Option<&str> {
+        self.attr.as_ref().and_then(Option::as_deref)
+    }
+}
+
 /// Optional initrd or modules declaration alongside a Linux kernel.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct BootComponent {
