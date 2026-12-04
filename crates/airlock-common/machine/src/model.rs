@@ -82,11 +82,62 @@ impl TransactionId {
     }
 }
 
+/// Deferred reference retained in an evaluated artifact declaration.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ArtifactReference {
+    #[serde(rename = "type")]
+    /// Protocol used to resolve the reference.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    kind: Option<Option<String>>,
+    /// Attribute selected from the reviewed source.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    attr: Option<Option<String>>,
+    /// Optional path below the resolved output.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    subpath: Option<Option<String>>,
+    /// Evaluator extensions carried into configuration comparison.
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
 /// Artifact source with extension metadata retained for topology comparison.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source<T> {
     /// Immutable store location supplying the enclosing artifact.
     pub source: T,
+    /// Source to resolve before this artifact can be used.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    source_ref: Option<Option<ArtifactReference>>,
+    /// Root artifact layout, when recorded.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    mode: Option<Option<String>>,
+    /// Whether the root mounting policy declares the image read-only.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    read_only: Option<Option<bool>>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -97,6 +148,20 @@ pub struct Source<T> {
 pub struct Kernel {
     /// Qubes kernel directory name used for this guest.
     pub name: String,
+    /// Resolved source directory when declared.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    source: Option<Option<String>>,
+    /// Source to resolve before this artifact can be used.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    source_ref: Option<Option<ArtifactReference>>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -118,6 +183,20 @@ pub struct Store {
     pub blob_device: String,
     /// Storage implementation used to expose the closure to the guest.
     pub view_backend: String,
+    /// Source to resolve before this artifact can be used.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    source_ref: Option<Option<ArtifactReference>>,
+    /// Whether this shared view is mounted read-only.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    read_only: Option<Option<bool>>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -156,6 +235,35 @@ pub struct HermitBackend {
     pub scratch: Option<airlock_nix_core::hermit_artifact::ScratchDisk>,
 }
 
+/// Optional initrd or modules declaration alongside a Linux kernel.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BootComponent {
+    /// Configured component name, when present.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    name: Option<Option<String>>,
+    /// Resolved path supplying the boot component.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    source: Option<Option<String>>,
+    /// Source to resolve before this artifact can be used.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    source_ref: Option<Option<ArtifactReference>>,
+    /// Additional fields supplied by the evaluator.
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
 /// Existing Linux root, kernel and shared-store implementation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NixosBackend {
@@ -168,6 +276,27 @@ pub struct NixosBackend {
     /// Persistent state compared during migration planning.
     #[serde(default)]
     pub state: Option<PrivateState>,
+    /// Template marker carried by the evaluated backend.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    template: Option<Option<String>>,
+    /// Optional initrd declaration.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    initrd: Option<Option<BootComponent>>,
+    /// Optional kernel modules declaration.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    modules: Option<Option<BootComponent>>,
     /// Extension metadata preserved for existing Linux topology comparisons.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -190,6 +319,13 @@ pub struct PrivateState {
         skip_serializing_if = "Option::is_none"
     )]
     persistent_size: Option<Option<u64>>,
+    /// Optional volatile-volume identity emitted by the evaluator.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    volatile: Option<Option<String>>,
     /// Other state settings retained for exact comparison of complete declarations.
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
@@ -348,6 +484,13 @@ pub struct Domain {
     /// Device assignments included when comparing guest configuration.
     #[serde(default)]
     pub devices: Option<DeviceAssignments>,
+    /// Qubes label requested by the evaluator.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    label: Option<Option<String>>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -379,6 +522,13 @@ pub struct KernelBundle {
     /// Resolved directory supplying the kernel files.
     #[serde(default, deserialize_with = "journal::present", skip_serializing_if = "Option::is_none")]
     source: Option<Option<String>>,
+    /// Source to resolve before this artifact can be used.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    source_ref: Option<Option<ArtifactReference>>,
     /// Additional evaluator metadata retained for exact configuration comparison.
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
@@ -387,14 +537,54 @@ pub struct KernelBundle {
 impl KernelBundle {
     /// Borrow the resolved directory and reject a malformed deferred declaration.
     pub fn source(&self) -> Result<&str> {
-        if let Some(reference) = self.extra.get("source_ref") {
-            Option::<airlock_nix_core::configuration::system::OutputReference>::deserialize(reference)?;
+        if let Some(Some(reference)) = &self.source_ref {
+            ensure!(
+                reference.kind.as_ref().and_then(Option::as_deref).is_none_or(|kind| kind == "flake-output")
+                    && reference.attr.as_ref().is_some_and(Option::is_some),
+                "invalid deferred kernel source"
+            );
         }
         self.source
             .as_ref()
             .and_then(Option::as_deref)
             .context("declared kernel requires a source")
     }
+}
+
+/// Template catalog entry retaining source and setup policy.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TemplateBundle {
+    /// Resolved directory supplying the template root.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    source: Option<Option<String>>,
+    /// Source to resolve before this artifact can be used.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    source_ref: Option<Option<ArtifactReference>>,
+    /// Permission to import a template if it is missing.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    import: Option<Option<bool>>,
+    /// Whether template import suppresses the initial start.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    skip_start: Option<Option<bool>>,
+    /// Additional evaluator fields retained in deployment comparisons.
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
 }
 
 /// Ordered rule declarations. Authorization still requires the verified policy decoder.
@@ -420,7 +610,7 @@ pub struct Topology {
     pub kernels: BTreeMap<String, KernelBundle>,
     /// Template definitions available to configured guests.
     #[serde(default)]
-    pub templates: BTreeMap<String, Value>,
+    pub templates: BTreeMap<String, Option<TemplateBundle>>,
     /// Inter-VM RPC policy declared by this topology.
     #[serde(default)]
     pub qrexec_policy: Option<QrexecPolicy>,
