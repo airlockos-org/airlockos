@@ -559,44 +559,44 @@ fn storage_diagnostics(view: &StoreView) -> Result<serde_json::Map<String, Value
     Ok(diagnostics)
 }
 
-pub(super) fn describe(root: &Path, domain: &str, generation: u64) -> Result<Value> {
-    /// Pool command response for both guest and administrative generations.
-    /// Administrative identities can name an empty root or a locally staged closure.
-    #[derive(Serialize)]
-    struct Inspection<'a> {
-        /// Wire version also recognized by the guest-only coordinator reader.
-        schema: GenerationSchema,
-        /// Outcome of inspecting the committed generation.
-        status: CheckStatus,
-        /// Pool namespace as it appears on disk.
-        domain: &'a str,
-        /// Number read from the committed manifest.
-        generation: GenerationId,
-        /// Selected generation in the same pool namespace.
-        current_generation: Option<u64>,
-        /// Whether the requested generation is selected.
-        selected: bool,
-        /// Filesystem location confirmed against the generation's committed transaction.
-        manifest: std::path::PathBuf,
-        /// Software root used by the generation.
-        system: StorePath,
-        /// Configured root disk source if this generation records one.
-        root_source: Option<String>,
-        /// Kernel selected at admission, if recorded.
-        kernel_name: Option<String>,
-        /// Original closure source from admission.
-        closure_source: Option<String>,
-        /// Guest-facing layout of the software view.
-        store: GenerationStore,
-        /// Original verification, which local administration can disable explicitly.
-        verification: Option<VerificationReport<CheckOutcome>>,
-        /// Retention protection attached to the generation.
-        retention: Option<Retention>,
-        /// Optional checked root identity and recorded admission provenance.
-        #[serde(flatten)]
-        evidence: GenerationEvidence,
-    }
+/// Pool command response for both guest and administrative generations.
+/// Administrative identities can name an empty root or a locally staged closure.
+#[derive(Serialize)]
+pub(super) struct Inspection<'a> {
+    /// Wire version also recognized by the guest-only coordinator reader.
+    schema: GenerationSchema,
+    /// Outcome of inspecting the committed generation.
+    status: CheckStatus,
+    /// Pool namespace as it appears on disk.
+    domain: &'a str,
+    /// Number read from the committed manifest.
+    generation: GenerationId,
+    /// Selected generation in the same pool namespace.
+    current_generation: Option<u64>,
+    /// Whether the requested generation is selected.
+    selected: bool,
+    /// Filesystem location confirmed against the generation's committed transaction.
+    manifest: std::path::PathBuf,
+    /// Software root used by the generation.
+    system: StorePath,
+    /// Configured root disk source if this generation records one.
+    root_source: Option<String>,
+    /// Kernel selected at admission, if recorded.
+    kernel_name: Option<String>,
+    /// Original closure source from admission.
+    closure_source: Option<String>,
+    /// Guest-facing layout of the software view.
+    store: GenerationStore,
+    /// Original verification, which local administration can disable explicitly.
+    verification: Option<VerificationReport<CheckOutcome>>,
+    /// Retention protection attached to the generation.
+    retention: Option<Retention>,
+    /// Optional checked root identity and recorded admission provenance.
+    #[serde(flatten)]
+    evidence: GenerationEvidence,
+}
 
+pub(super) fn describe<'a>(root: &Path, domain: &'a str, generation: u64) -> Result<Inspection<'a>> {
     let manifest = records::load_generation(root, domain, generation)?;
     records::verified_root_image(root, manifest.details.root.as_ref())?;
     let selected = records::current(root, domain)?;
@@ -607,7 +607,7 @@ pub(super) fn describe(root: &Path, domain: &str, generation: u64) -> Result<Val
         .map(|root| (root.source, root.artifact.flatten()))
         .unwrap_or_default();
 
-    Ok(serde_json::to_value(Inspection {
+    Ok(Inspection {
         schema: GenerationSchema::V1,
         status: CheckStatus::Passed,
         domain,
@@ -634,7 +634,7 @@ pub(super) fn describe(root: &Path, domain: &str, generation: u64) -> Result<Val
             approval: details.approval,
             provenance: details.provenance,
         },
-    })?)
+    })
 }
 
 /// Selection result and the complete store evidence exposed by the CLI.
@@ -801,7 +801,7 @@ pub(super) fn retention<'a>(
     })
 }
 
-pub(super) fn retire(root: &Path, domain: &str, generation: u64) -> Result<Value> {
+pub(super) fn retire(root: &Path, domain: &str, generation: u64) -> Result<RetirementReceipt> {
     let path = records::manifest_path(root, domain, generation)?;
     let (receipt, prior) = records::retirement(root, domain, generation)?;
     let current = records::current(root, domain)?;
@@ -816,7 +816,7 @@ pub(super) fn retire(root: &Path, domain: &str, generation: u64) -> Result<Value
         ensure!(current.is_none(), "another generation is selected");
         prior.status = RetirementStatus::Retired;
         write(&receipt, &prior, 0o644)?;
-        return Ok(serde_json::to_value(prior)?);
+        return Ok(prior);
     }
     let mut manifest = records::load_generation(root, domain, generation)?;
     ensure!(
@@ -850,7 +850,7 @@ pub(super) fn retire(root: &Path, domain: &str, generation: u64) -> Result<Value
     }
     result.status = RetirementStatus::Retired;
     write(&receipt, &result, 0o644)?;
-    Ok(serde_json::to_value(result)?)
+    Ok(result)
 }
 
 pub(super) fn find(

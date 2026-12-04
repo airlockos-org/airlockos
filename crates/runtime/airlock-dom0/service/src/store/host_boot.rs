@@ -4,7 +4,6 @@
 use super::{builder, database, fs::*, host, host_machine, records, segments, views};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use serde_json::Value;
 use std::{
     collections::BTreeSet,
     ffi::CString,
@@ -120,14 +119,14 @@ struct AssembledBase<'a> {
 }
 
 #[derive(Serialize)]
-struct AssembleReport<'a> {
+pub(super) struct AssembleReport {
     /// System mounted by the host store assembly.
-    assembled: &'a str,
+    assembled: String,
     /// Selected host generation.
     generation: u64,
 }
 
-pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<Value> {
+pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<AssembleReport> {
     let root = sysroot.join(host::POOL.trim_start_matches('/'));
     let storage = sysroot.join(host::HOST.trim_start_matches('/'));
     mkdir_all(&storage)?;
@@ -195,7 +194,7 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<Value> {
     };
 
     let mut mounts = Vec::new();
-    let result = (|| -> Result<Value> {
+    let result = (|| -> Result<AssembleReport> {
         let target = storage.join("bases").join(generation.to_string());
         mkdir_all(&target)?;
         let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
@@ -363,10 +362,10 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<Value> {
                 records::running(&root, "dom0", old, "host-upper", false)?;
             }
         }
-        Ok(serde_json::to_value(AssembleReport {
-            assembled: &system,
+        Ok(AssembleReport {
+            assembled: system,
             generation,
-        })?)
+        })
     })();
     if let Err(error) = &result {
         report_failure(sysroot, error);

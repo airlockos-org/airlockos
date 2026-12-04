@@ -5,7 +5,6 @@ use super::fs::*;
 use airlock_machine_core::development::BootSource;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path};
 
 pub(super) fn fields(text: &str) -> BTreeMap<String, String> {
@@ -274,11 +273,21 @@ fn classified(entries: &Path, store: &Path) -> Result<Vec<MenuEntry>> {
 }
 
 #[derive(Serialize)]
-struct BootMenuReport<'a, Name> {
+struct BootMenuReport<Name> {
     /// File name selected by the boot loader.
     default: Name,
     /// Ordered boot menu entries and the systems they identify.
-    entries: &'a [MenuEntry],
+    entries: Vec<MenuEntry>,
+}
+
+/// Boot menu report with the selected filename in the command's established wire form.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum MenuReply {
+    /// Preview retains the operating-system filename spelling.
+    Preview(BootMenuReport<std::ffi::OsString>),
+    /// Applying a menu requires a UTF-8 boot selection.
+    Applied(BootMenuReport<String>),
 }
 
 pub(super) fn configure_menu(
@@ -288,7 +297,7 @@ pub(super) fn configure_menu(
     nix_env: &str,
     firmware: bool,
     dry_run: bool,
-) -> Result<Value> {
+) -> Result<impl Serialize> {
     let entries = esp.join("loader/entries");
     let loader = esp.join("loader/loader.conf");
     ensure!(
@@ -351,10 +360,11 @@ pub(super) fn configure_menu(
         formatted.push((&entry.path, formatted_text));
     }
     if dry_run {
-        return Ok(serde_json::to_value(BootMenuReport {
-            default: current.path.file_name().context("invalid selected entry")?,
-            entries: &selected,
-        })?);
+        let name = current.path.file_name().context("invalid selected entry")?.to_owned();
+        return Ok(MenuReply::Preview(BootMenuReport {
+            default: name,
+            entries: selected,
+        }));
     }
     if let Some(profile) = recovery_profile.filter(|_| {
         !recovery
@@ -418,8 +428,8 @@ pub(super) fn configure_menu(
         lines.push(format!("preferred {name}"));
     }
     atomic(&loader, format!("{}\n", lines.join("\n")).as_bytes(), 0o644)?;
-    Ok(serde_json::to_value(BootMenuReport {
-        default: name,
-        entries: &selected,
-    })?)
+    Ok(MenuReply::Applied(BootMenuReport {
+        default: name.into(),
+        entries: selected,
+    }))
 }

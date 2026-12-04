@@ -19,7 +19,6 @@ use airlock_nix_core::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -59,11 +58,6 @@ pub struct ValidatedHost {
 }
 
 impl ValidatedHost {
-    /// Render the original wire record for diagnostics without granting a decoding constructor.
-    pub fn report(&self) -> Result<Value> {
-        Ok(serde_json::to_value(&self.receipt)?)
-    }
-
     pub(crate) fn receipt(&self) -> &HostReceipt {
         &self.receipt
     }
@@ -570,7 +564,16 @@ pub(super) fn select(
     Ok(record)
 }
 
-pub(super) fn retire(root: &Path, esp: &Path, system: &str) -> Result<Value> {
+/// Result of retiring a retained host boot entry.
+#[derive(Serialize)]
+pub(super) struct HostRetirement {
+    /// NixOS system whose retained boot entry was retired.
+    system: String,
+    /// Confirmation that retirement completed.
+    retired: bool,
+}
+
+pub(super) fn retire(root: &Path, esp: &Path, system: &str) -> Result<HostRetirement> {
     let path = boot_record_path(root, system)?;
     for name in ["selected", "running"] {
         let active = root.join(format!("host/{name}.json"));
@@ -631,18 +634,10 @@ pub(super) fn retire(root: &Path, esp: &Path, system: &str) -> Result<Value> {
         sync_dir(&root.join("host/boots"))?;
         records::running(root, "dom0", generation, "host-retained", false)?;
     }
-    #[derive(Serialize)]
-    struct HostRetirement<'a> {
-        /// NixOS system whose retained boot entry was retired.
-        system: &'a str,
-        /// Whether the retirement completed.
-        retired: bool,
-    }
-
-    Ok(serde_json::to_value(HostRetirement {
-        system,
+    Ok(HostRetirement {
+        system: system.into(),
         retired: true,
-    })?)
+    })
 }
 
 pub(super) fn allocated(path: &Path) -> Result<u64> {

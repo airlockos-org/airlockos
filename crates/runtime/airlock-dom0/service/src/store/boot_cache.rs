@@ -7,7 +7,6 @@ use crate::{lock::MachineLock, model::MachineOperation};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde::Serialize;
-use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
@@ -55,22 +54,22 @@ struct Plan {
 }
 
 #[derive(Serialize)]
-struct Receipt<'a> {
+struct Receipt {
     // Exact inventory authorized for quarantine.
     #[serde(flatten)]
-    plan: &'a Plan,
+    plan: Plan,
     // Filesystem progress observed before publishing this receipt.
     #[serde(flatten)]
-    phase: QuarantinePhase<'a>,
+    phase: QuarantinePhase,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-enum QuarantinePhase<'a> {
+enum QuarantinePhase {
     Copying,
     Complete {
         // Recovery directory holding the verified copy.
-        destination: &'a Path,
+        destination: PathBuf,
     },
 }
 
@@ -225,11 +224,21 @@ fn inspect(esp: &Path, descriptors: &Path) -> Result<Plan> {
     })
 }
 
-pub(crate) fn execute(state: &Path, request: Request) -> Result<Value> {
+/// Preview or completion of the requested EFI cache quarantine.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Reply {
+    /// Read-only inventory of files that could be copied.
+    Plan(Plan),
+    /// Recovery receipt recording the verified copy.
+    Applied(Receipt),
+}
+
+pub(crate) fn execute(state: &Path, request: Request) -> Result<impl Serialize> {
     let esp = fs::canonicalize(request.esp)?;
     let descriptors = fs::canonicalize(request.descriptors)?;
     if !request.apply {
-        return Ok(serde_json::to_value(inspect(&esp, &descriptors)?)?);
+        return Ok(Reply::Plan(inspect(&esp, &descriptors)?));
     }
     let _lock = MachineLock::acquire(
         state,
@@ -267,12 +276,12 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<Value> {
     fs::set_permissions(&destination, fs::Permissions::from_mode(0o700))?;
     sync_dir(&root)?;
     let mut receipt = Receipt {
-        plan: &plan,
+        plan,
         phase: QuarantinePhase::Copying,
     };
     write(&destination.join("receipt.json"), &receipt, 0o600)?;
 
-    for entry in &plan.files {
+    for entry in &receipt.plan.files {
         let source = esp.join("EFI/nixos").join(&entry.name);
         let target = destination.join(&entry.name);
         let mut from = OpenOptions::new()
@@ -293,17 +302,17 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<Value> {
         );
     }
     ensure!(
-        inspect(&esp, &descriptors)? == plan,
+        inspect(&esp, &descriptors)? == receipt.plan,
         "boot state changed while copying"
     );
     sync_dir(&destination)?;
-    for entry in &plan.files {
+    for entry in &receipt.plan.files {
         fs::remove_file(esp.join("EFI/nixos").join(&entry.name))?;
     }
     sync_dir(&esp.join("EFI/nixos"))?;
     receipt.phase = QuarantinePhase::Complete {
-        destination: &destination,
+        destination: destination.clone(),
     };
     write(&destination.join("receipt.json"), &receipt, 0o600)?;
-    Ok(serde_json::to_value(receipt)?)
+    Ok(Reply::Applied(receipt))
 }
