@@ -20,7 +20,6 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use model::{Attempt, AttemptId, Current};
 use serde::Serialize;
-use serde_json::Value;
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -676,8 +675,23 @@ pub(crate) fn guest_checkpoint(name: &GuestName, phase: GuestState, detail: &str
     supervisor.guest(name.clone(), phase, detail)
 }
 
+/// Result of recording a boot event or observing the desktop.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum BootReply {
+    /// Current desktop readiness and guest state.
+    Desktop(DesktopStatus),
+    /// Boot attempt updated by the request.
+    Recorded {
+        /// Identifier of the updated boot attempt.
+        boot_id: AttemptId,
+        /// Confirmation that the requested event was persisted.
+        status: &'static str,
+    },
+}
+
 /// Record one boot observation or return a read-only desktop status.
-pub(crate) fn execute(request: Request, coordinator: &Coordinator) -> Result<Value> {
+pub(crate) fn execute(request: Request, coordinator: &Coordinator) -> Result<BootReply> {
     let s = Supervisor::load()?;
     match request.action {
         Action::Prepare => {
@@ -706,7 +720,7 @@ pub(crate) fn execute(request: Request, coordinator: &Coordinator) -> Result<Val
                 reply.stage = state.stage;
                 reply.detail = state.detail;
             }
-            return Ok(serde_json::to_value(reply)?);
+            return Ok(BootReply::Desktop(reply));
         }
         Action::Snapshot { label } => {
             s.snapshot(&s.id, &label, None)?;
@@ -740,16 +754,8 @@ pub(crate) fn execute(request: Request, coordinator: &Coordinator) -> Result<Val
         Action::RecoveryAck => s.recovery_ack()?,
     }
 
-    #[derive(Serialize)]
-    struct RecordedAttempt<'a> {
-        /// Boot attempt updated by this invocation.
-        boot_id: &'a AttemptId,
-        /// Confirmation that the requested boot event was persisted.
-        status: &'static str,
-    }
-
-    Ok(serde_json::to_value(RecordedAttempt {
-        boot_id: &s.id,
+    Ok(BootReply::Recorded {
+        boot_id: s.id,
         status: "recorded",
-    })?)
+    })
 }

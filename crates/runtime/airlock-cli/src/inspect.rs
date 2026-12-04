@@ -159,7 +159,7 @@ fn inspect(command: Command) -> Result<Inspection> {
             let store = StateStore::open(&store)?;
             let observation = if record {
                 store
-                    .record::<serde_json::Value>(resource, 4 * 1024 * 1024)?
+                    .record::<()>(resource, 4 * 1024 * 1024)?
                     .lock_status()?
             } else {
                 store.operation_status(&resource)?
