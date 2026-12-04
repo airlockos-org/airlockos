@@ -8,7 +8,8 @@ use super::{
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
-        ArchiveSchema, ArchiveSummary, ArchivedConfiguration, SubmittedConfiguration,
+        ArchiveRunEvidence, ArchiveSchema, ArchiveSuccessEvidence, ArchiveSummary,
+        ArchivedConfiguration, SubmittedConfiguration,
         vault::CandidateArchiveReceipt,
     },
     identity::ConfigurationHash,
@@ -77,61 +78,6 @@ pub(super) struct ArchiveFailure<Details = BTreeMap<String, Value>> {
     // Other diagnostic paths and observations.
     #[serde(flatten)]
     details: Details,
-}
-
-#[derive(Serialize)]
-struct ArchiveRunEvidence<'a> {
-    /// Staging VM supplying the submitted bundle.
-    staging: &'a str,
-    /// VM validating the evaluated candidate.
-    validator: &'a str,
-    /// VM retaining the candidate archive.
-    vault: &'a str,
-    /// Service used to export the candidate.
-    candidate_export_service: String,
-    /// Service used to validate candidate evaluation.
-    candidate_validate_service: String,
-    /// Service used to archive validated data.
-    archive_service: String,
-    /// Candidate commit reported by validation, or an empty string.
-    validation_commit: &'a str,
-    /// Vault commit reported by archival, or an empty string.
-    vault_commit: String,
-    /// Bundle exported from staging.
-    staged_candidate_tar: PathBuf,
-    /// Bundle returned by validation.
-    validated_candidate_tar: PathBuf,
-    /// Evaluated topology in the validated archive.
-    topology: PathBuf,
-    /// Evaluated system declaration in the archive.
-    system: PathBuf,
-    /// Report of domain references retained by validation.
-    domain_references: PathBuf,
-    /// Log of commands issued during archive processing.
-    command_log: PathBuf,
-    /// Diagnostics produced during export.
-    export_stderr: PathBuf,
-    /// Diagnostics produced by validation.
-    validate_stderr: PathBuf,
-    /// Log of bundle verification.
-    bundle_verify_log: PathBuf,
-    /// Vault response log.
-    vault_archive_log: PathBuf,
-    /// Diagnostics from vault archival.
-    vault_archive_stderr: PathBuf,
-    /// Original domain-reference evidence, if available.
-    domain_references_result: Value,
-    /// Original vault response, if available.
-    vault_archive: Value,
-}
-
-#[derive(Serialize)]
-struct ArchiveSuccessEvidence<'a> {
-    /// Paths and source observations shared across archive outcomes.
-    #[serde(flatten)]
-    run: ArchiveRunEvidence<'a>,
-    /// Explanation supplied by successful validation.
-    reason: &'static str,
 }
 
 /// Recover the command's failure explanation without treating it as candidate evidence.
@@ -239,29 +185,31 @@ pub(super) fn execute(request: Request) -> Result<()> {
         Ok(candidate)
     })();
     let details = ArchiveRunEvidence {
-        staging,
-        validator,
-        vault,
-        candidate_export_service: export,
-        candidate_validate_service: validate,
-        archive_service: archive,
-        validation_commit: &commit,
-        vault_commit,
-        staged_candidate_tar: operation.file("config-candidate-staged.tar"),
-        validated_candidate_tar: operation.file("config-candidate-validated.tar"),
-        topology: operation.file("config-candidate-topology.json"),
-        system: operation.file("config-candidate-system.json"),
-        domain_references: operation.file("config-candidate-domain-references.json"),
-        command_log: operation.file("config-archive.commands.log"),
-        export_stderr: operation.file("config-candidate-export.stderr.log"),
-        validate_stderr: operation.file("config-candidate-validate.stderr.log"),
-        bundle_verify_log: operation.file("config-candidate-bundle-verify.log"),
-        vault_archive_log: operation.file("config-vault-archive.log"),
-        vault_archive_stderr: operation.file("config-vault-archive.stderr.log"),
-        domain_references_result: io::optional(
-            &operation.file("config-candidate-domain-references.json"),
+        staging: Some(staging.to_owned()),
+        validator: Some(validator.to_owned()),
+        vault: Some(vault.to_owned()),
+        candidate_export_service: Some(export),
+        candidate_validate_service: Some(validate),
+        archive_service: Some(archive),
+        validation_commit: Some(commit.clone()),
+        vault_commit: Some(vault_commit),
+        staged_candidate_tar: Some(operation.file("config-candidate-staged.tar")),
+        validated_candidate_tar: Some(operation.file("config-candidate-validated.tar")),
+        topology: Some(operation.file("config-candidate-topology.json")),
+        system: Some(operation.file("config-candidate-system.json")),
+        domain_references: Some(operation.file("config-candidate-domain-references.json")),
+        command_log: Some(operation.file("config-archive.commands.log")),
+        export_stderr: Some(operation.file("config-candidate-export.stderr.log")),
+        validate_stderr: Some(operation.file("config-candidate-validate.stderr.log")),
+        bundle_verify_log: Some(operation.file("config-candidate-bundle-verify.log")),
+        vault_archive_log: Some(operation.file("config-vault-archive.log")),
+        vault_archive_stderr: Some(operation.file("config-vault-archive.stderr.log")),
+        domain_references_result: Some(
+            crate::state::read(&operation.file("config-candidate-domain-references.json")).ok(),
         ),
-        vault_archive: io::optional(&operation.file("config-vault-archive.json")),
+        vault_archive: Some(
+            crate::state::read(&operation.file("config-vault-archive.json")).ok(),
+        ),
     };
     let path = operation.file("config-archive.json");
     match result {
@@ -278,7 +226,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
                 validation: candidate.validated().record().clone(),
                 details: ArchiveSuccessEvidence {
                     run: details,
-                    reason: "config candidate validated in sys-config-validator",
+                    reason: Some("config candidate validated in sys-config-validator".into()),
                 },
             };
             io::save(&path, &receipt)?;

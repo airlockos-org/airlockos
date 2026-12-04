@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Version of the domain reference report.
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub enum ReferenceSchema {
     /// Report shared with the original shell setup tools.
     #[serde(rename = "airlock.domain-references.v1")]
@@ -13,7 +13,7 @@ pub enum ReferenceSchema {
 }
 
 /// Setting or runtime check that produced a reference.
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReferenceKind {
     /// A guest's upstream network VM.
@@ -37,7 +37,7 @@ pub enum ReferenceKind {
 }
 
 /// One topology reference or the subject of a related runtime check.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DomainReference {
     /// Source of the observation.
     pub kind: ReferenceKind,
@@ -50,7 +50,7 @@ pub struct DomainReference {
 }
 
 /// Reference that could not be resolved or used.
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ReferenceFailure {
     /// Reference or runtime check for which evidence failed.
     #[serde(flatten)]
@@ -78,7 +78,7 @@ impl From<DomainReference> for ReferenceFailure {
 }
 
 /// Recorded resolution of the references in a topology. It confers no deployment authority.
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ReferenceReport {
     /// Exact report protocol.
     pub schema: ReferenceSchema,

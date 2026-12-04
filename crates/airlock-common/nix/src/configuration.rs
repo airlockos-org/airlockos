@@ -647,9 +647,96 @@ pub struct ArchiveSummary {
     pub candidate_commit: GitRevision,
 }
 
+/// Paths and observations recorded during candidate archival.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ArchiveRunEvidence {
+    /// Staging VM supplying the submitted bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging: Option<String>,
+    /// VM validating the evaluated candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator: Option<String>,
+    /// VM retaining the candidate archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
+    /// Service used to export the candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_export_service: Option<String>,
+    /// Service used to validate candidate evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_validate_service: Option<String>,
+    /// Service used to archive validated data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_service: Option<String>,
+    /// Candidate commit reported by validation, or an empty string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_commit: Option<String>,
+    /// Vault commit reported by archival, or an empty string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_commit: Option<String>,
+    /// Bundle exported from staging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_candidate_tar: Option<PathBuf>,
+    /// Bundle returned by validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validated_candidate_tar: Option<PathBuf>,
+    /// Evaluated topology in the validated archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<PathBuf>,
+    /// Evaluated system declaration in the archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<PathBuf>,
+    /// Report of domain references retained by validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_references: Option<PathBuf>,
+    /// Log of commands issued during archive processing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_log: Option<PathBuf>,
+    /// Diagnostics produced during export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_stderr: Option<PathBuf>,
+    /// Diagnostics produced by validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validate_stderr: Option<PathBuf>,
+    /// Log of bundle verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_verify_log: Option<PathBuf>,
+    /// Vault response log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_archive_log: Option<PathBuf>,
+    /// Diagnostics from vault archival.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_archive_stderr: Option<PathBuf>,
+    /// Original domain-reference evidence, if available.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub domain_references_result: Option<Option<references::ReferenceReport>>,
+    /// Original vault response, if available.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub vault_archive: Option<Option<vault::CandidateArchiveReceipt>>,
+}
+
+/// Successful validation and archival diagnostics from the archive command.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ArchiveSuccessEvidence {
+    /// Paths and source observations shared across archive outcomes.
+    #[serde(flatten)]
+    pub run: ArchiveRunEvidence,
+    /// Explanation supplied by successful validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Protected archive result consumed by staged apply; older records lacking bindings fail closed.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ArchivedConfiguration<Details = BTreeMap<String, Value>> {
+pub struct ArchivedConfiguration {
     /// Archive outcome and its candidate identity.
     #[serde(flatten)]
     pub summary: ArchiveSummary,
@@ -661,10 +748,10 @@ pub struct ArchivedConfiguration<Details = BTreeMap<String, Value>> {
     pub validation: ValidationRecord,
     /// Informational filenames, timings and vault results.
     #[serde(flatten)]
-    pub details: Details,
+    pub details: ArchiveSuccessEvidence,
 }
 
-impl<Details> ArchivedConfiguration<Details> {
+impl ArchivedConfiguration {
     /// Refuse failed or contradictory archive summaries; actual artifacts still require independent validation.
     pub fn check(&self) -> Result<()> {
         if self.summary.status != CheckStatus::Passed

@@ -44,7 +44,7 @@ pub struct ApplyAttempt {
 }
 
 /// Version of the vault's candidate archive response.
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub enum CandidateArchiveSchema {
     /// Receipt from the existing offline configuration vault.
     #[serde(rename = "airlock.config-vault-archive.v1")]
@@ -52,7 +52,7 @@ pub enum CandidateArchiveSchema {
 }
 
 /// Whether archiving a candidate changed the vault repository.
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CandidateArchiveStatus {
     /// This request created a new vault revision.
@@ -62,7 +62,7 @@ pub enum CandidateArchiveStatus {
 }
 
 /// Candidate archive receipt associated with the exact requested source revision.
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct CandidateArchiveReceipt {
     /// Supported candidate archive reply.
     pub schema: CandidateArchiveSchema,
