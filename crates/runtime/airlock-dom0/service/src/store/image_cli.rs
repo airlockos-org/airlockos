@@ -258,11 +258,12 @@ fn execute(command: Request) -> Result<String> {
             topology,
             pool,
             runtime_root,
-        } => super::cli::reply(super::handoff::image(
-            crate::state::configuration(&topology)?,
-            &pool,
-            &runtime_root,
-        )?),
+        } => {
+            let inputs = airlock_machine_core::boot::BootInputs::new(
+                crate::state::configuration(&topology)?,
+            )?;
+            super::cli::reply(super::handoff::image(inputs, &pool, &runtime_root)?)
+        }
         Operation::VerifyTopology { topology } => {
             let inputs = airlock_machine_core::boot::BootInputs::new(crate::state::configuration(
                 &topology,

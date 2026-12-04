@@ -26,9 +26,6 @@ struct Baseline {
     /// Timing, source, and failure observations supplied by the baseline runner.
     #[serde(flatten)]
     evidence: BaselineEvidence,
-    // Timestamps, failure details, and other diagnostic context.
-    #[serde(flatten)]
-    diagnostics: std::collections::BTreeMap<String, Value>,
 }
 
 #[derive(Default, serde::Deserialize, serde::Serialize)]
@@ -287,7 +284,6 @@ pub(super) fn execute(context: &Context) -> Result<()> {
             duration_seconds: Some(Some(finished.saturating_sub(started))),
             ..BaselineEvidence::default()
         },
-        diagnostics: Default::default(),
     };
     match &result {
         Ok(setup) => record.setup_config = Some(setup.clone()),

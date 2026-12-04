@@ -130,7 +130,7 @@ impl Snapshot {
             };
             // Qubes versions spell primitive fields differently, and driver-owned
             // extensions stay in the original config for exact observation comparison.
-            serde_json::to_value(config).is_ok_and(|fields| config_matches(&volume.config, &fields))
+            matches_persisted_fields(&volume.config, config)
                 && !volume.rw
                 && !volume.snap_on_start
                 && volume.save_on_stop
@@ -198,21 +198,48 @@ impl Snapshot {
     }
 }
 
-pub(super) fn config_matches(actual: &Value, desired: &Value) -> bool {
-    desired.as_object().is_some_and(|fields| {
-        fields.iter().all(|(key, expected)| {
-            if key == "size" {
+/// Primitive fields accepted by the immutable-volume declaration.
+#[derive(Deserialize, PartialEq)]
+#[serde(untagged)]
+enum ConfigScalar {
+    /// Qubes can persist a flag as either a bool or text.
+    Flag(bool),
+    /// Qubes can persist a numeric argument as either a number or decimal text.
+    Number(u64),
+    /// Literal path, name, identity or XML attribute spelling.
+    Text(String),
+    /// Explicitly unset or missing upstream value.
+    Null,
+}
+
+impl ConfigScalar {
+    fn matches(&self, actual: &Self) -> bool {
+        if self == actual {
+            return true;
+        }
+        match (self, actual) {
+            (Self::Flag(false), Self::Null) => true,
+            (Self::Flag(expected), Self::Text(actual)) => match expected {
+                false => matches!(actual.as_str(), "False" | "false"),
+                true => matches!(actual.as_str(), "True" | "true"),
+            },
+            (Self::Number(expected), Self::Text(actual)) => *actual == expected.to_string(),
+            _ => false,
+        }
+    }
+}
+
+/// Compare only the fields owned by the immutable declaration, with Qubes XML spellings.
+fn matches_persisted_fields(actual: &Value, desired: &ImmutableVolumeDeclaration) -> bool {
+    let desired = serde_json::to_value(desired)
+        .and_then(serde_json::from_value::<std::collections::BTreeMap<String, ConfigScalar>>);
+    desired.is_ok_and(|fields| {
+        fields.iter().all(|(name, expected)| {
+            if name == "size" {
                 return true;
             }
-            let value = &actual[key];
-            value == expected
-                || match expected {
-                    Value::Bool(false) => value.is_null() || value == "False" || value == "false",
-                    Value::Bool(true) => value == "True" || value == "true",
-                    Value::Number(number) => value.as_str() == Some(number.to_string().as_str()),
-                    Value::Null => value.is_null(),
-                    _ => false,
-                }
+            ConfigScalar::deserialize(&actual[name])
+                .is_ok_and(|actual| expected.matches(&actual))
         })
     })
 }

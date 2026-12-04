@@ -11,7 +11,6 @@ use airlock_deployment_core::boot::{Handoff, SelectedGeneration, Selection};
 use airlock_machine_core::boot::BootInputs;
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path};
 
 /// Retain every identity and layout field that setup uses to select a guest generation.
@@ -125,11 +124,10 @@ pub(crate) fn selected(
 /// Payload hashes are checked by the existing image-output gate. This additionally
 /// checks the metadata hashes and exact generation/descriptor/topology bindings.
 pub(super) fn image(
-    topology: Value,
+    inputs: BootInputs,
     physical: &Path,
     logical: &Path,
 ) -> Result<airlock_machine_core::boot::BootHandoff> {
-    let inputs = BootInputs::new(topology)?;
     let mut wanted = Vec::new();
     let mut actual = Vec::new();
     let mut mapping = BTreeMap::new();
