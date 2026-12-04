@@ -141,9 +141,11 @@ pub(super) fn domains(topology: &TopologyDomains<BootDomain>, scope: Scope) -> R
 }
 
 /// Expand the same independently selected namespace through the verified production function.
-pub(in crate::setup_config) fn required(topology: &Value, scope: Scope) -> Result<Vec<Task>> {
-    let topology = TopologyDomains::deserialize(topology)?;
-    let domains = domains(&topology, scope)?;
+pub(in crate::setup_config) fn required(
+    topology: &TopologyDomains<BootDomain>,
+    scope: Scope,
+) -> Result<Vec<Task>> {
+    let domains = domains(topology, scope)?;
     verified::required(&domains)
         .context("too many required setup tasks")?
         .into_iter()

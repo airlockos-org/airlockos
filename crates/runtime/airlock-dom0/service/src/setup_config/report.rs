@@ -270,7 +270,8 @@ pub(super) fn finalize(path: &Path) -> Result<()> {
             fingerprint(&topology)? == root.topology_hash,
             "setup topology changed before finalization"
         );
-        let required = tasks::required(&topology, root.scope)?;
+        let boot = super::wire::TopologyDomains::deserialize(&topology)?;
+        let required = tasks::required(&boot, root.scope)?;
         root.task_results = tasks::collect(directory, &required)?;
         for outcome in &root.task_results {
             let task = outcome.verified().evidence;

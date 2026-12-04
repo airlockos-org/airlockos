@@ -28,6 +28,7 @@ use airlock_machine_planning::ipc_policy::{
     RefreshRequest,
 };
 use anyhow::{Context, Result, ensure};
+#[cfg(test)]
 use serde_json::Value;
 use std::{
     fs::{self, File, OpenOptions},
@@ -41,22 +42,25 @@ const MARKER: &str = "# Managed by Airlock setup-config.";
 
 const LIMIT: u64 = 4 * 1024 * 1024;
 
-/// Decode and validate the same rule declarations used by the planner.
-fn checked(topology: &Value) -> Result<CheckedPolicy> {
-    #[derive(serde::Deserialize)]
-    struct PolicyInput {
-        /// Optional ordered rules from the setup topology.
-        qrexec_policy: Option<QrexecPolicy>,
-    }
+/// Policy declarations interpreted by setup, with absent policy meaning no managed rules.
+#[derive(serde::Deserialize)]
+pub(super) struct PolicyInput {
+    /// Ordered qrexec rules from the effective setup topology.
+    qrexec_policy: Option<QrexecPolicy>,
+}
 
+impl PolicyInput {
+    /// Validate the declared rules with the planner's checked policy decoder.
+    fn checked(self) -> Result<CheckedPolicy> {
+        CheckedPolicy::decode(self.qrexec_policy.map_or_else(Vec::new, |policy| policy.rules))
+            .context("unsupported or unsafe topology qrexec policy rule")
+    }
+}
+
+#[cfg(test)]
+fn checked(topology: &Value) -> Result<CheckedPolicy> {
     use serde::Deserialize;
-    let input = PolicyInput::deserialize(topology)?;
-    CheckedPolicy::decode(
-        input
-            .qrexec_policy
-            .map_or_else(Vec::new, |policy| policy.rules),
-    )
-    .context("unsupported or unsafe topology qrexec policy rule")
+    PolicyInput::deserialize(topology)?.checked()
 }
 
 /// Resolve parent aliases without following the final file, including missing descendant directories.
@@ -342,13 +346,13 @@ fn configured_target() -> Result<PathBuf> {
 
 /// Refresh even an unchanged file: a previous attempt may have crashed after rename or failed reload.
 fn reconcile_paths(
-    topology: &Value,
+    policy: PolicyInput,
     paths: &Paths,
     apply: bool,
     service: &mut impl Service,
     checkpoint: &mut impl FnMut(Boundary) -> Result<()>,
 ) -> Result<bool> {
-    let policy = checked(topology)?;
+    let policy = policy.checked()?;
     ensure!(
         policy.text().len() as u64 <= LIMIT,
         "rendered policy exceeds size limit"
@@ -416,13 +420,13 @@ fn reconcile_paths(
 
 /// Validate the entire policy, durably publish its exact encoding, and require a running refreshed daemon.
 /// The return value reports byte changes; even false still requires refresh acknowledgment in apply mode.
-pub(super) fn reconcile(topology: &Value, paths: &Paths, apply: bool) -> Result<bool> {
+pub(super) fn reconcile(policy: PolicyInput, paths: &Paths, apply: bool) -> Result<bool> {
     // Preserve the installed daemon's path check for both setup and explicit administrative callers.
     ensure!(
         coordinate(paths.target())? == coordinate(&configured_target()?)?,
         "policy target differs from the configured daemon policy file"
     );
-    reconcile_paths(topology, paths, apply, &mut Systemd, &mut |_| Ok(()))
+    reconcile_paths(policy, paths, apply, &mut Systemd, &mut |_| Ok(()))
 }
 
 /// Keep interruption scenarios focused on real I/O while exercising the typed production boundary.
@@ -435,8 +439,9 @@ fn reconcile_with(
     service: &mut impl Service,
     checkpoint: &mut impl FnMut(Boundary) -> Result<()>,
 ) -> Result<bool> {
+    use serde::Deserialize;
     reconcile_paths(
-        topology,
+        PolicyInput::deserialize(topology)?,
         &Paths::new(target, rendered)?,
         apply,
         service,

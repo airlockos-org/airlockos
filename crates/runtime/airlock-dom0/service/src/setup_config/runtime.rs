@@ -59,7 +59,9 @@ impl Session {
 
         fs::create_dir_all(&directory)?;
         if matches!(phase, Phase::All | Phase::PrepareOnly) {
-            for task in super::report::tasks::required(&decoded, scope)? {
+            use serde::Deserialize;
+            let boot = super::wire::TopologyDomains::deserialize(&decoded)?;
+            for task in super::report::tasks::required(&boot, scope)? {
                 super::report::clear_result(&task.path(&directory))?;
             }
         }

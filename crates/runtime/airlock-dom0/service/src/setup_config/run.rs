@@ -11,7 +11,6 @@ use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde::{Deserialize, de::IgnoredAny};
-use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -125,9 +124,8 @@ fn dependency<'a>(
 }
 
 /// Preserve setup's provider-first NetVM ordering and typed boot-scope selection.
-pub(super) fn selected(topology: &Value, scope: Scope) -> Result<Vec<String>> {
-    let TopologyDomains { domains } = TopologyDomains::<BootDomain>::deserialize(topology)?;
-    selected_domains(&domains, scope)
+pub(super) fn selected(topology: &TopologyDomains<BootDomain>, scope: Scope) -> Result<Vec<String>> {
+    selected_domains(&topology.domains, scope)
 }
 
 /// Order typed setup declarations and select the requested boot scope.
@@ -265,9 +263,10 @@ fn preflight(resources: &Preparation) -> Result<()> {
 /// Publish selected policy paths directly; the compatibility report is output, never execution input.
 fn prepare_policy(
     session: &mut Session,
-    reconcile: impl FnOnce(&Value, &policy::Paths, bool) -> Result<bool>,
+    reconcile: impl FnOnce(policy::PolicyInput, &policy::Paths, bool) -> Result<bool>,
 ) -> Result<()> {
-    if reconcile(&session.topology, &session.policy_paths, session.apply)? {
+    let policy = policy::PolicyInput::deserialize(&session.topology)?;
+    if reconcile(policy, &session.policy_paths, session.apply)? {
         let target = session.policy_paths.target().to_owned();
         session.count("qrexec_policy_changed")?;
         session.action(
@@ -508,7 +507,8 @@ pub(super) fn execute(request: Request) -> Result<()> {
         if let Some(domain) = &request.devices_only {
             return devices::reconcile(&mut session, domain.as_str());
         }
-        let domains = selected(&session.topology, scope)?;
+        let topology = TopologyDomains::deserialize(&session.topology)?;
+        let domains = selected(&topology, scope)?;
         if !request.finish_only {
             status.show(
                 2,
@@ -666,6 +666,7 @@ mod tests {
             "sys-firewall":{"netvm":"sys-net"},
             "sys-net":{"netvm":null}
         }});
+        let topology = TopologyDomains::deserialize(&topology)?;
         let critical = super::super::report::tasks::required(
             &topology,
             super::super::report::Scope::BootCritical,
@@ -697,10 +698,9 @@ mod tests {
     #[test]
     fn setup_rejects_netvm_cycles() {
         assert!(
-            selected(
-                &json!({"domains":{"a":{"netvm":"b"},"b":{"netvm":"a"}}}),
-                Scope::All
-            )
+            TopologyDomains::deserialize(&json!({"domains":{"a":{"netvm":"b"},"b":{"netvm":"a"}}}))
+                .map_err(Into::into)
+                .and_then(|topology| selected(&topology, Scope::All))
             .is_err()
         );
     }

@@ -116,9 +116,9 @@ pub(crate) fn execute(request: Request) -> Result<()> {
             target,
             apply,
         } => {
-            let raw: serde_json::Value = crate::state::configuration(&topology)?;
+            let policy = crate::state::configuration(&topology)?;
             let paths = policy::Paths::new(&target, &rendered)?;
-            let changed = policy::reconcile(&raw, &paths, apply)?;
+            let changed = policy::reconcile(policy, &paths, apply)?;
             println!("{changed}");
         }
         Action::Finalize { result } => report::finalize(&result)?,
