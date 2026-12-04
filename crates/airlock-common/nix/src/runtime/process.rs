@@ -1,6 +1,7 @@
 //! Child ownership and bounded capture. Locks stay with the orchestrator, never
 //! an exec'd child. Dropping a pipe owner terminates and reaps its child.
 use super::{Error, Result, require};
+use crate::wire::{JsonShape, json_shape};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
@@ -307,15 +308,41 @@ impl RpcFailure {
     }
 }
 
-/// Send a JSON line through the existing dom0 qrexec policy and decode its reply.
-///
-/// Reject failed exit, malformed JSON or a remote error field; this supplies no authority.
-pub fn rpc(
-    service: &str,
-    request: &impl serde::Serialize,
-    timeout: Option<Duration>,
-) -> Result<serde_json::Value> {
-    rpc_decoded(service, request, timeout)
+/// Decode a successful object response directly into its wire type. A top-level
+/// error is reported even when the same object also contains valid success fields.
+pub fn decode_rpc_reply<T: serde::de::DeserializeOwned>(
+    operation: &str,
+    bytes: &[u8],
+) -> Result<T> {
+    let shape = rpc_shape(bytes)?;
+    checked_reply(operation, bytes, shape)
+}
+
+fn rpc_shape(bytes: &[u8]) -> Result<JsonShape> {
+    Ok(json_shape(bytes).map_err(|source| crate::Error::Json {
+        path: "<protocol>".into(),
+        source,
+    })?)
+}
+
+fn checked_reply<T: serde::de::DeserializeOwned>(
+    operation: &str,
+    bytes: &[u8],
+    shape: JsonShape,
+) -> Result<T> {
+    let JsonShape::Object { has_error } = shape else {
+        return Err(Error::Message("RPC response must be an object".into()));
+    };
+    if has_error {
+        let failure: RpcFailure = serde_json::from_slice(bytes)?;
+        return Err(Error::Remote {
+            operation: operation.to_owned(),
+            message: failure.error.to_string(),
+            details: Box::new(serde_json::to_value(failure)?),
+        });
+    }
+
+    Ok(serde_json::from_slice(bytes)?)
 }
 
 /// Send a JSON request and return the caller's success type after checking the remote outcome.
@@ -332,30 +359,124 @@ pub fn rpc_decoded<T: serde::de::DeserializeOwned>(
         Some(bytes),
         timeout,
     )?;
-    let parsed = super::decode::<serde_json::Value>(&result.stdout);
-    let failure = parsed.as_ref().ok().and_then(RpcFailure::from_reply);
-    if !result.status.success() || parsed.is_err() || failure.is_some() {
-        let diagnostic = parsed.as_ref().err().map(ToString::to_string);
-        return Err(Error::Remote {
-            operation: service.to_owned(),
-            message: failure
-                .map(|reply| reply.error.to_string())
-                .unwrap_or_else(|| {
-                    String::from_utf8_lossy(&result.stderr)
-                        .chars()
-                        .take(4096)
-                        .collect::<String>()
-                        + &diagnostic
-                            .map(|error| format!("; invalid response: {error}"))
-                            .unwrap_or_default()
-                }),
-            details: Box::new(
-                serde_json::json!({"exit_code":result.status.code(),"response":parsed.ok(),"stdout":String::from_utf8_lossy(&result.stdout).chars().take(4096).collect::<String>(),"stderr":String::from_utf8_lossy(&result.stderr).chars().take(4096).collect::<String>()}),
-            ),
-        });
+    decode_rpc_output(service, result)
+}
+
+fn decode_rpc_output<T: serde::de::DeserializeOwned>(operation: &str, output: Output) -> Result<T> {
+    let shape = rpc_shape(&output.stdout);
+    if output.status.success()
+        && let Ok(shape @ (JsonShape::Other | JsonShape::Object { has_error: false })) = shape
+    {
+        return checked_reply(operation, &output.stdout, shape);
     }
 
-    let value = parsed?;
-    require(value.is_object(), "RPC response must be an object")?;
-    Ok(serde_json::from_value(value)?)
+    let failure = match &shape {
+        Ok(JsonShape::Object { has_error: true }) => {
+            Some(serde_json::from_slice::<RpcFailure>(&output.stdout)?)
+        }
+        _ => None,
+    };
+    let stderr: String = String::from_utf8_lossy(&output.stderr)
+        .chars()
+        .take(4096)
+        .collect();
+    let message = if let Some(failure) = &failure {
+        failure.error.to_string()
+    } else if let Err(error) = &shape {
+        format!("{stderr}; invalid response: {error}")
+    } else {
+        stderr.clone()
+    };
+    let response = match (failure, shape) {
+        (Some(failure), _) => Some(serde_json::to_value(failure)?),
+        (None, Ok(_)) => Some(serde_json::from_slice(&output.stdout)?),
+        (None, Err(_)) => None,
+    };
+
+    #[derive(serde::Serialize)]
+    struct Diagnostics {
+        /// Process exit code, absent if the process was terminated by a signal.
+        exit_code: Option<i32>,
+        /// Complete JSON evidence when the failed process returned a valid document.
+        response: Option<serde_json::Value>,
+        /// Bounded standard output excerpt.
+        stdout: String,
+        /// Bounded standard error excerpt.
+        stderr: String,
+    }
+
+    Err(Error::Remote {
+        operation: operation.to_owned(),
+        message,
+        details: Box::new(serde_json::to_value(Diagnostics {
+            exit_code: output.status.code(),
+            response,
+            stdout: String::from_utf8_lossy(&output.stdout)
+                .chars()
+                .take(4096)
+                .collect(),
+            stderr,
+        })?),
+    })
+}
+
+#[cfg(test)]
+mod rpc_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[derive(serde::Deserialize)]
+    struct Acknowledgement {
+        /// Whether the test operation was acknowledged.
+        accepted: bool,
+    }
+
+    /// Decode known success fields while rejecting ambiguous JSON and remote error markers.
+    #[test]
+    fn rpc_success_and_error_are_disjoint() -> Result<()> {
+        assert!(decode_rpc_reply::<Acknowledgement>("test", br#"{"accepted":true}"#)?.accepted);
+        for invalid in [
+            &br#"[]"#[..],
+            br#"{"accepted":true,"ignored":{"duplicate":0,"duplicate":1}}"#,
+            br#"{"accepted":true} null"#,
+        ] {
+            assert!(decode_rpc_reply::<Acknowledgement>("test", invalid).is_err());
+        }
+        let reply = br#"{"accepted":true,"error":null,"attachment":{"code":4}}"#;
+        let Err(Error::Remote {
+            message, details, ..
+        }) = decode_rpc_reply::<Acknowledgement>("test", reply)
+        else {
+            panic!("error marker must take precedence over success");
+        };
+        assert_eq!(message, "null");
+        assert_eq!(details["attachment"]["code"], 4);
+
+        /// Simulate a finished subprocess with the provided exit code and JSON reply.
+        fn output(code: i32, stdout: &[u8]) -> Output {
+            Output {
+                status: ExitStatus::from_raw(code << 8),
+                stdout: stdout.to_vec(),
+                stderr: b"probe failed".to_vec(),
+            }
+        }
+        let Err(Error::Remote {
+            message, details, ..
+        }) = decode_rpc_output::<Acknowledgement>("test", output(0, reply))
+        else {
+            panic!("a remote error must fail even on process success");
+        };
+        assert_eq!(message, "null");
+        assert_eq!(details["response"]["attachment"]["code"], 4);
+        let Err(Error::Remote {
+            message, details, ..
+        }) = decode_rpc_output::<Acknowledgement>("test", output(2, br#"{"accepted":true}"#))
+        else {
+            panic!("a nonzero exit must fail even with a success document");
+        };
+        assert_eq!(message, "probe failed");
+        assert_eq!(details["exit_code"], 2);
+        assert_eq!(details["response"]["accepted"], true);
+        Ok(())
+    }
 }

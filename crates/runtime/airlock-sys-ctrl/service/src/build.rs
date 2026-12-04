@@ -744,17 +744,7 @@ fn send_release(
 }
 
 fn response<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    let result: Value = decode(bytes)?;
-    require(result.is_object(), "invalid dom0 machine response")?;
-    if let Some(failure) = airlock_nix_core::runtime::process::RpcFailure::from_reply(&result) {
-        return Err(Error::Remote {
-            operation: "machine transport".into(),
-            message: failure.error.to_string(),
-            details: Box::new(result),
-        });
-    }
-
-    Ok(serde_json::from_value(result)?)
+    airlock_nix_core::runtime::process::decode_rpc_reply("machine transport", bytes)
 }
 
 fn send_transport<T: DeserializeOwned>(
