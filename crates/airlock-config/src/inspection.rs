@@ -2,7 +2,7 @@
 //! The caller supplies running VM names and the baseline host; no live state is queried.
 
 use airlock_machine_core::inspection::{EvaluatedMachine, Inspection};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -11,11 +11,11 @@ use std::process::Command;
 /// or filesystem failures are errors. Writing a snapshot does not build or admit a release.
 fn snapshot(input: &Path, directory: &Path) -> Result<String, Box<dyn std::error::Error>> {
     #[derive(serde::Deserialize)]
-    struct Snapshot {
+    struct Snapshot<'a> {
         // Original manifest retained for exact release identity.
-        manifest: Value,
+        manifest: &'a RawValue,
         // Original topology retained for exact release identity.
-        topology: Value,
+        topology: &'a RawValue,
     }
 
     let bytes = std::fs::read(input)?;
@@ -26,11 +26,11 @@ fn snapshot(input: &Path, directory: &Path) -> Result<String, Box<dyn std::error
     std::fs::create_dir_all(directory)?;
     std::fs::write(
         directory.join("release.json"),
-        serde_json::to_vec_pretty(&manifest)?,
+        manifest.get(),
     )?;
     std::fs::write(
         directory.join("topology.json"),
-        serde_json::to_vec_pretty(&topology)?,
+        topology.get(),
     )?;
 
     Ok(host.to_string())
@@ -47,7 +47,7 @@ pub fn plan(
     after: &Path,
     output: &Path,
     running: &[String],
-) -> Result<Value, Box<dyn std::error::Error>> {
+) -> Result<Inspection, Box<dyn std::error::Error>> {
     let planner = planner.canonicalize()?;
     std::fs::create_dir_all(output)?;
     let output = output.canonicalize()?;
@@ -103,14 +103,15 @@ pub fn plan(
     if !result.status.success() {
         // The service emits protocol errors as JSON on stdout; CLI/loader errors
         // can instead arrive on stderr. Keep both original streams on disk.
-        let message = serde_json::from_slice(&result.stdout)
+        #[derive(serde::Deserialize)]
+        struct PlannerError {
+            /// Human-readable explanation emitted by the service.
+            error: String,
+        }
+
+        let message = serde_json::from_slice::<PlannerError>(&result.stdout)
             .ok()
-            .as_ref()
-            .and_then(airlock_nix_core::runtime::process::RpcFailure::from_reply)
-            .and_then(|failure| match failure.error {
-                Value::String(message) => Some(message),
-                _ => None,
-            })
+            .map(|failure| failure.error)
             .unwrap_or_else(|| String::from_utf8_lossy(&result.stderr).into_owned());
         return Err(format!(
             "existing Airlock planner rejected inspection ({status}): {message}",
@@ -128,7 +129,7 @@ pub fn plan(
 
     std::fs::write(output.join("plan.json"), serde_json::to_vec_pretty(&value)?)?;
 
-    Ok(value)
+    Ok(observed)
 }
 
 /// Decode and validate evaluated configuration before passing it to the common planner.

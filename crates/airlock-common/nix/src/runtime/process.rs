@@ -316,16 +316,6 @@ pub struct RpcFailure<T = serde_json::Value, M = serde_json::Map<String, serde_j
     pub metadata: M,
 }
 
-impl RpcFailure {
-    /// Recognize the error envelope only on an object response.
-    pub fn from_reply(value: &serde_json::Value) -> Option<Self> {
-        if !value.is_object() {
-            return None;
-        }
-        <Self as serde::Deserialize>::deserialize(value).ok()
-    }
-}
-
 /// Decode a successful object response directly into its wire type. A top-level
 /// error is reported even when the same object also contains valid success fields.
 pub fn decode_rpc_reply<T: serde::de::DeserializeOwned>(
