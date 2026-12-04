@@ -86,6 +86,7 @@ name = "airlock-cli"
 version = "0.1.0"
 dependencies = [
  "airlock-diagnostics",
+ "airlock-machine-core",
  "airlock-nix-core",
  "anyhow",
  "clap",

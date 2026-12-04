@@ -8,19 +8,23 @@ use super::{
     protocol::{Action, identity},
     records, require,
 };
+pub(super) use airlock_machine_core::controller_job::Outcome;
+use airlock_machine_core::controller_job::{
+    BuiltRelease, ControllerReport, GuestTransfer, RootSizes,
+};
 use airlock_machine_core::model::{
     GuestBackend, MANIFEST_SCHEMA, Manifest, NixosBackend, Topology, TransferredMachineAdmission,
 };
 use airlock_nix_core::{
-    admission::{AdmissionReceipt, ArtifactTimings, ExpectedAdmission, GuestDeploymentRequest},
+    admission::{AdmissionReceipt, ExpectedAdmission, GuestDeploymentRequest},
     identity::*,
     review::{DeploymentPlan, PreparedPlan},
     root_artifact::RootDescriptor,
     runtime::{
         progress,
         protocol::deployment::{
-            BuildSeconds, MachineDeploymentRequest, MachineDeploymentSchema, PlanReport,
-            PlannedDeployment, ReleaseProfile, StartedDeployment,
+            BuildSeconds, MachineDeploymentRequest, MachineDeploymentSchema, PlannedDeployment,
+            ReleaseProfile,
         },
     },
     state::{OperationLock, StateStore},
@@ -197,30 +201,14 @@ fn build_release(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Res
     Ok(release)
 }
 
-/// Payload accepted for the requested action after validating the reply and its scope.
-#[derive(serde::Serialize)]
-#[serde(untagged)]
-pub(super) enum Outcome {
-    Built(BuiltRelease),
-    Planned(PlannedDeployment<ControllerReport>),
-    Started(StartedDeployment<ControllerReport>),
+trait OutcomeAdapters: Sized {
+    fn planned_mut(&mut self) -> Result<&mut PlannedDeployment<ControllerReport>>;
+    fn save_deployment(&self, store: &StateStore, name: &str) -> Result<()>;
+    fn checked(self, grant: &Grant) -> Result<Self>;
+    fn rpc(service: &str, request: &impl Serialize, grant: &Grant) -> Result<Self>;
 }
 
-/// A locally built release with its source identity and build-cache publication result.
-#[derive(serde::Serialize)]
-pub(super) struct BuiltRelease {
-    // Machine release wire version used by this worker.
-    schema: &'static str,
-    // Store object whose manifest the builder checked.
-    release: StorePath,
-    // Exact commit and dependency lock of the approved request.
-    #[serde(flatten)]
-    source: SourceIdentity,
-    // Diagnostic receipt from cache publication.
-    build_publication: cache::PublicationRecord,
-}
-
-impl Outcome {
+impl OutcomeAdapters for Outcome {
     fn planned_mut(&mut self) -> Result<&mut PlannedDeployment<ControllerReport>> {
         match self {
             Self::Planned(plan) => Ok(plan),
@@ -265,32 +253,10 @@ impl Outcome {
     }
 }
 
-/// Transport measurements and controller observations sent back to the caller.
-#[derive(Deserialize, Serialize)]
-pub(super) struct ControllerReport {
-    /// Effects-independent evidence produced by dom0, plus the combined counters.
-    #[serde(flatten)]
-    transport: PlanReport,
-    /// Evidence that the guest build cache was published.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    build_publication: Option<cache::PublicationRecord>,
-    /// Original producer evidence for candidate preparation.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    candidate_preparation: Option<TransferredMachineAdmission>,
-    /// Elapsed time since candidate preparation began.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    elapsed_seconds: Option<f64>,
-    /// Transfer observations for each guest.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    guest_transfer: Option<BTreeMap<GuestName, GuestTransfer>>,
-    /// Root sizes grouped by content identity.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    root_inventory: Option<BTreeMap<String, RootSizes>>,
-}
-
 #[cfg(test)]
 mod report_tests {
     use super::*;
+    use airlock_nix_core::runtime::protocol::deployment::StartedDeployment;
     use serde_json::json;
 
     /// A detached reply keeps its unit, measurements, and controller observations flat on the wire.
@@ -336,59 +302,6 @@ mod report_tests {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-struct GuestTransfer {
-    /// Whether an existing guest generation was reused.
-    generation_reused: Option<bool>,
-    /// Number of objects in the closure.
-    objects_total: Option<usize>,
-    /// Number of objects reused from the receiver.
-    objects_reused: Option<usize>,
-    /// Number of objects sent by the controller.
-    objects_transferred: Option<usize>,
-    /// Number of payload bytes sent for objects.
-    payload_bytes_transferred: Option<u64>,
-    /// Identity of the admitted root image when present.
-    root_artifact: Option<RootDescriptor>,
-    /// Whether the receiver already had the root image.
-    root_reused: Option<bool>,
-    /// Number of payload bytes sent for the root image.
-    root_payload_bytes_transferred: Option<u64>,
-    /// Logical size of the root image when supplied.
-    root_logical_bytes: Option<u64>,
-    /// Allocated bytes recorded for the root image.
-    root_allocated_bytes: Option<u64>,
-    /// Receiver-specific timing diagnostics.
-    timings: Option<ArtifactTimings>,
-}
-
-impl From<&AdmissionReceipt> for GuestTransfer {
-    fn from(receipt: &AdmissionReceipt) -> Self {
-        let traffic = &receipt.traffic;
-        Self {
-            generation_reused: receipt.generation_reused,
-            objects_total: traffic.objects_total,
-            objects_reused: traffic.objects_reused,
-            objects_transferred: traffic.objects_transferred,
-            payload_bytes_transferred: traffic.payload_bytes_transferred,
-            root_artifact: receipt.root_artifact.clone(),
-            root_reused: traffic.root_reused,
-            root_payload_bytes_transferred: traffic.root_payload_bytes_transferred,
-            root_logical_bytes: traffic.root_logical_bytes.flatten(),
-            root_allocated_bytes: traffic.root_allocated_bytes,
-            timings: receipt.timings.clone().flatten(),
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-struct RootSizes {
-    /// Logical size of the root before sparse encoding.
-    logical_bytes: Option<u64>,
-    /// Bytes allocated for the retained root.
-    allocated_bytes: Option<u64>,
-}
-
 pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Result<Outcome> {
     grant.check(lock)?;
     if grant.header.action.is_machine() {
@@ -401,7 +314,7 @@ pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -
         if grant.header.action == Action::MachineBuild {
             let publication = cache::publish(store, grant, lock, &release)?;
             return Ok(Outcome::Built(BuiltRelease {
-                schema: MACHINE_SCHEMA,
+                schema: MachineDeploymentSchema::V2,
                 release,
                 source: grant.header.source(),
                 build_publication: publication,

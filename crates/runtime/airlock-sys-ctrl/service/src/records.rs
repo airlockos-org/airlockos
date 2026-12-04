@@ -2,7 +2,7 @@
 use super::{Result, now};
 use airlock_nix_core::{
     identity::JobId,
-    job::JobSnapshot,
+    job::JobSnapshot as Snapshot,
     state::{OperationKind, OperationOwner, RecordPermissions, ResourceKey, StateStore},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -68,6 +68,9 @@ pub(super) fn read_owned<T: DeserializeOwned>(name: &str) -> Result<T> {
 pub(super) fn job_key(id: &JobId) -> String {
     format!("job-{id}")
 }
+
+/// Controller snapshot persisted by the job worker.
+pub(super) type JobSnapshot = Snapshot<super::build::Outcome>;
 
 pub(super) fn job(id: &JobId) -> Result<JobSnapshot> {
     let job: JobSnapshot = read_owned(&job_key(id))?;

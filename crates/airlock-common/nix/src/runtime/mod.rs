@@ -144,6 +144,19 @@ pub fn now() -> f64 {
         .as_secs_f64()
 }
 
+/// Error reply emitted by a runtime command after it fails.
+#[derive(serde::Deserialize, Serialize)]
+pub struct RuntimeFailure<D = Value> {
+    /// Error protocol shared by runtime commands.
+    pub schema: String,
+    /// Busy versus other failure for the submitting client.
+    pub status: String,
+    /// Human-readable error explanation.
+    pub error: String,
+    /// Error-specific observations, including opaque remote diagnostics.
+    pub details: D,
+}
+
 /// Return a successful command status or emit structured failure feedback.
 ///
 /// Busy exclusion returns 24; stopped requests retain their feedback exit codes.
@@ -175,18 +188,6 @@ pub fn report(result: Result<u8>) -> ExitCode {
                 None,
             }
 
-            #[derive(Serialize)]
-            struct RuntimeFailure<'a> {
-                /// Error protocol shared by runtime commands.
-                schema: &'static str,
-                /// Busy versus other failure for the submitting client.
-                status: &'static str,
-                /// Human-readable error explanation.
-                error: String,
-                /// Error-specific observations.
-                details: FailureDetails<'a>,
-            }
-
             let details = match &error {
                 Error::Remote { details, .. } => FailureDetails::Remote(details),
                 Error::Command { program, source } => FailureDetails::Command {
@@ -200,8 +201,8 @@ pub fn report(result: Result<u8>) -> ExitCode {
                 _ => FailureDetails::None,
             };
             let _ = emit(&RuntimeFailure {
-                schema: "airlock.nix-runtime-error.v1",
-                status: if code == 24 { "busy" } else { "failed" },
+                schema: "airlock.nix-runtime-error.v1".into(),
+                status: if code == 24 { "busy" } else { "failed" }.into(),
                 error: error.to_string(),
                 details,
             });

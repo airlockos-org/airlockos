@@ -1,6 +1,18 @@
 //! Job freshness includes durable approval state and every retained observation without JSON comparison.
 
-use airlock_nix_core::job::JobSnapshot;
+use airlock_nix_core::job::{ApprovedStatus, JobOutcome, JobSnapshot as Snapshot};
+
+/// Outcome placeholder for these diagnostics-only records.
+#[derive(Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+struct NoOutput;
+
+impl JobOutcome for NoOutput {
+    fn completed_status(&self) -> ApprovedStatus {
+        ApprovedStatus::Built
+    }
+}
+
+type JobSnapshot = Snapshot<NoOutput>;
 use serde_json::{Value, json};
 
 /// A worker failure can still retain an earlier human approval and its protected review identity.

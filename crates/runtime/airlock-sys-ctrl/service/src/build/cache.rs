@@ -2,97 +2,13 @@
 //! Nix, and dom0 reauthenticates source approval before admitting and publishing them.
 
 use super::*;
-use airlock_nix_core::build_cache::{
-    BuildPreparation, PreparedBuild, PublicationSchema, PublishedBuild, Request, SCHEMA, Tools,
-    TransferredBuildPreparation,
+use airlock_machine_core::controller_job::{
+    CompletedLocalBuild, IncompletePublication, PreparedAdmission, PublicationDetails,
+    PublicationProgress, PublicationRecord, PublicationReport, UncertainAdmission,
 };
-
-/// Controller record written before transfer, after an uncertain reply, and on completion.
-#[derive(Deserialize, Serialize)]
-#[serde(untagged)]
-pub(super) enum PublicationRecord {
-    /// Both builder views were published and checked for this build.
-    Completed(Box<PublicationReport>),
-    /// A transfer is pending or its final outcome is uncertain.
-    Incomplete(IncompletePublication),
-}
-
-#[derive(Deserialize, Serialize)]
-pub(super) struct IncompletePublication {
-    // Wire version of the protected publication.
-    schema: PublicationSchema,
-    // Fingerprint of the build input request submitted to dom0.
-    request_hash: LockHash,
-    // The local compilation finished before publication started.
-    build: CompletedLocalBuild,
-    // Diagnostic stages observed by the controller.
-    #[serde(flatten)]
-    progress: PublicationProgress,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum CompletedLocalBuild {
-    Complete,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "publication", rename_all = "snake_case")]
-enum PublicationProgress {
-    Pending {
-        // Dom0 accepted the request for admission.
-        admission: PreparedAdmission,
-    },
-    Uncertain {
-        // The transfer error does not establish the admission outcome.
-        admission: UncertainAdmission,
-        // Transport error for diagnostics and operator follow-up.
-        error: String,
-    },
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum PreparedAdmission {
-    Prepared,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum UncertainAdmission {
-    Uncertain,
-}
-
-/// Completed publication with the transfer measurements reported to the caller.
-#[derive(Deserialize, Serialize)]
-pub(super) struct PublicationReport {
-    // Checked publication and the metadata traffic associated with it.
-    #[serde(flatten)]
-    details: PublicationDetails,
-    // Total object count, when reported by the admitting dom0 version.
-    objects_total: Option<usize>,
-    // Number of build input fragments sent, excluding metadata.
-    objects_transferred: Option<usize>,
-    // Bytes of build input fragments sent, excluding metadata.
-    payload_bytes_transferred: Option<u64>,
-    // Controller time spent checking or publishing the build inputs.
-    elapsed_seconds: f64,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(untagged)]
-enum PublicationDetails {
-    /// An existing publication was checked during metadata transfer.
-    Reused(TransferredBuildPreparation<PublishedBuild>),
-    /// Inputs were transferred following preparation of a new publication.
-    Published {
-        // Evidence that the prepared publication completed.
-        #[serde(flatten)]
-        published: PublishedBuild,
-        // Earlier metadata transfer and the corresponding prepared admission.
-        metadata_transfer: TransferredBuildPreparation<PreparedBuild>,
-    },
-}
+use airlock_nix_core::build_cache::{
+    BuildPreparation, PublicationSchema, Request, SCHEMA, Tools, TransferredBuildPreparation,
+};
 
 /// Send reusable inputs of this actual result; failure preserves the completed build for retry.
 pub(super) fn publish(

@@ -6,6 +6,9 @@
 
 pub mod model;
 
+#[cfg(feature = "controller-job")]
+pub mod controller_job;
+
 /// Shared storage observations captured from Qubes.
 pub mod qubes_snapshot;
 

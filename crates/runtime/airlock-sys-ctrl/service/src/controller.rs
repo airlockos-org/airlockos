@@ -1,20 +1,22 @@
+use super::records::JobSnapshot;
 use super::{
     Error, Result, build, decode, emit, now, process,
     protocol::{self, Header},
     records, report, require,
 };
+use airlock_machine_core::controller_job::{JobObservation, JobStatusReply};
 use airlock_machine_core::model::{
-    ApprovalRecord, ApprovalStatus, MachineFailureStatus, Phase, PreparationReply, ReviewControl,
-    ReviewFamily, ReviewProgress, ReviewStatus, ReviewTarget,
+    ApprovalRecord, ApprovalStatus, MachineFailureStatus, PreparationReply, ReviewControl,
+    ReviewFamily, ReviewStatus, ReviewTarget,
 };
 use airlock_nix_core::{
     identity::*,
-    job::{ApprovedStatus, JobSnapshot, JobStatus, JobStatusRequest, StopReason},
+    job::{JobStatus, JobStatusRequest, StopReason},
     review::{
         ApprovedChange, CandidateIdentity, Decision, DeploymentTarget, PendingReview,
         ReviewObservation, ReviewOutcome, ReviewRequest, ReviewResponse,
     },
-    state::{LockObservation, OperationKind, OperationLock, StateStore},
+    state::{OperationKind, OperationLock, StateStore},
 };
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -406,7 +408,7 @@ fn wait(id: &JobId) -> Result<u8> {
         {
             // Do not rewrite the interrupted worker's durable record.
             let latest = records::job(id)?;
-            if latest != job {
+            if !latest.same_active_snapshot(&job) {
                 continue;
             }
             observation.status = Some(FeedbackStatus::Job(
@@ -855,13 +857,7 @@ fn work(id: JobId) -> Result<u8> {
 
     match result {
         Ok(payload) => {
-            let phase = match &payload {
-                build::Outcome::Built(_) => ApprovedStatus::Built,
-                build::Outcome::Planned(_) => ApprovedStatus::Planned,
-                build::Outcome::Started(_) => ApprovedStatus::DeploymentStarted,
-            };
-
-            job.finish_with_result(phase, &payload)?;
+            let phase = job.finish_with_result(payload)?;
             records::save_job(&store, &mut job)?;
             lock.update_phase(phase.as_str().into())?;
             Ok(0)
@@ -894,42 +890,8 @@ fn work(id: JobId) -> Result<u8> {
     }
 }
 
-#[derive(Default, serde::Serialize)]
-struct JobObservation {
-    // Latest progress published by the controller worker.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    progress: Option<ReviewProgress>,
-    // Diagnostic from reading local progress.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    progress_error: Option<String>,
-    // Current local controller operation lock observation.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    controller_lock: Option<LockObservation>,
-    // Remote lock display details, including explicit null when idle.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lock: Option<Value>,
-    // Most recent deployment, build or preparation progress.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    deployment_progress: Option<ReviewProgress>,
-    // Phase observed on the coordinator when reported.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    deployment_phase: Option<Phase>,
-    // Complete remote observation retained for clients.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    deployment_observation: Option<ReviewStatus>,
-    // Failure to observe the coordinator or worker.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    observation_error: Option<String>,
-    // Observed interruption status independent of the durable job record.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    status: Option<JobStatus>,
-    // Explanation shown when the worker was interrupted.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<&'static str>,
-}
-
-fn status(id: &JobId, refresh: bool) -> Result<JobReply<JobSnapshot, JobObservation>> {
-    let job = records::job(id)?;
+fn status(id: &JobId, refresh: bool) -> Result<JobStatusReply> {
+    let mut job = records::job(id)?;
     let mut observation = JobObservation::default();
     let store = StateStore::open(&records::root()?)?;
     let directory = records::root()?.join("progress").join(id.as_str());
@@ -986,25 +948,26 @@ fn status(id: &JobId, refresh: bool) -> Result<JobReply<JobSnapshot, JobObservat
         match worker_alive(id) {
             Ok(false) => {
                 let current = records::job(id)?;
-                if current != job {
+                if !current.same_active_snapshot(&job) {
                     return status(id, false);
                 }
-                observation.status = Some(
+                let reason =
                     if job.decision().is_none() && job.status() == JobStatus::AwaitingApproval {
-                        JobStatus::Cancelled
+                        StopReason::Cancelled
                     } else {
-                        JobStatus::Failed
-                    },
-                );
-                observation.error =
-                    Some("Controller worker was interrupted; no approval granted by observation");
+                        StopReason::Failed
+                    };
+                job = job.observed_interruption(
+                    reason,
+                    "Controller worker was interrupted; no approval granted by observation".into(),
+                )?;
             }
             Err(error) => observation.observation_error = Some(error.to_string()),
             Ok(true) => (),
         }
     }
 
-    Ok(JobReply { job, observation })
+    Ok(JobStatusReply { job, observation })
 }
 
 fn observe() -> Result<u8> {

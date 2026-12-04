@@ -3,7 +3,7 @@
 use airlock_nix_core::{
     Error, Result,
     identity::{JobId, VmName},
-    job::{JobSnapshot, SubmissionFeedback},
+    job::{JobSnapshot as Snapshot, SubmissionFeedback},
     review::{DeploymentPlan, RebootRequirement, ReviewRequest, ReviewResponse},
     state::{LockObservation, ResourceKey, StateStore, read_json},
 };
@@ -16,6 +16,8 @@ use std::{
     path::PathBuf,
     process::ExitCode,
 };
+
+type JobSnapshot = Snapshot<airlock_machine_core::controller_job::Outcome>;
 
 #[derive(Parser)]
 #[command(

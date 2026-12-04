@@ -211,8 +211,15 @@ struct JobMetadata {
     details: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct JobWire {
+/// A typed successful worker result determines its own completed phase.
+pub trait JobOutcome {
+    /// Phase that corresponds to this result's wire shape.
+    fn completed_status(&self) -> ApprovedStatus;
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(bound(deserialize = "R: Deserialize<'de>"))]
+struct JobWire<R> {
     /// Correlation identity used to associate requests, decisions and status replies.
     request_id: JobId,
     /// Persisted worker phase, validated together with the approval decision.
@@ -238,7 +245,7 @@ struct JobWire {
         deserialize_with = "crate::wire::present",
         skip_serializing_if = "Option::is_none"
     )]
-    result: Option<serde_json::Value>,
+    result: Option<Option<R>>,
     /// Saved diagnostic and retry metadata, independent of the validated worker phase.
     #[serde(flatten)]
     metadata: JobMetadata,
@@ -275,9 +282,12 @@ enum JobState {
 ///
 /// Deserialize saved job JSON to inspect feedback; parsing does not grant authority
 /// or resume a worker. Invalid phase/decision combinations are rejected.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "JobWire", into = "JobWire")]
-pub struct JobSnapshot {
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(
+    try_from = "JobWire<R>",
+    bound(deserialize = "R: Deserialize<'de> + JobOutcome")
+)]
+pub struct JobSnapshot<R> {
     /// Correlation identity used to associate requests, decisions and status replies.
     request_id: JobId,
     /// Validated relationship between worker phase and recorded approval.
@@ -289,15 +299,23 @@ pub struct JobSnapshot {
     /// Last durable update time.
     updated_at: Option<serde_json::Number>,
     /// Encoded outcome owned by the worker, present only when recorded.
-    result: Option<serde_json::Value>,
+    result: Option<Option<R>>,
     /// Durable worker diagnostics and retry history.
     metadata: JobMetadata,
 }
 
-impl TryFrom<JobWire> for JobSnapshot {
+impl<R: JobOutcome> TryFrom<JobWire<R>> for JobSnapshot<R> {
     type Error = Error;
 
-    fn try_from(value: JobWire) -> Result<Self> {
+    fn try_from(value: JobWire<R>) -> Result<Self> {
+        if let Some(Some(outcome)) = &value.result
+            && value.status != JobStatus::from(outcome.completed_status())
+        {
+            return Err(Error::InvalidJob {
+                reason: "job outcome conflicts with completed phase",
+            });
+        }
+
         let state = match value.decision {
             Some(StoredDecision::Approved) => {
                 let authorization_id = value.authorization_id.ok_or(Error::InvalidJob {
@@ -370,9 +388,9 @@ impl TryFrom<JobWire> for JobSnapshot {
     }
 }
 
-impl From<JobSnapshot> for JobWire {
-    fn from(value: JobSnapshot) -> Self {
-        let (status, decision, authorization_id) = match value.state {
+impl<R: Serialize> Serialize for JobSnapshot<R> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let (status, decision, authorization_id) = match self.state.clone() {
             JobState::Queued { authorization_id } => (JobStatus::Queued, None, authorization_id),
             JobState::AwaitingApproval { authorization_id } => {
                 (JobStatus::AwaitingApproval, None, Some(authorization_id))
@@ -391,21 +409,22 @@ impl From<JobSnapshot> for JobWire {
             } => (reason.into(), None, authorization_id),
         };
 
-        Self {
-            request_id: value.request_id,
+        JobWire {
+            request_id: self.request_id.clone(),
             status,
             decision,
             authorization_id,
-            request: value.request,
-            created_at: value.created_at,
-            updated_at: value.updated_at,
-            result: value.result,
-            metadata: value.metadata,
+            request: self.request.clone(),
+            created_at: self.created_at.clone(),
+            updated_at: self.updated_at.clone(),
+            result: self.result.as_ref().map(|value| value.as_ref()),
+            metadata: self.metadata.clone(),
         }
+        .serialize(serializer)
     }
 }
 
-impl JobSnapshot {
+impl<R> JobSnapshot<R> {
     // Writers can construct and transition records without bypassing model
     // invariants. Protected dom0 authority must still be checked by the caller.
     /// Create a queued record without a review identity or approval decision.
@@ -477,6 +496,14 @@ impl JobSnapshot {
         Ok(())
     }
 
+    /// Consume a snapshot into an interrupted observation without updating the durable job.
+    #[cfg(feature = "job-writer")]
+    pub fn observed_interruption(mut self, reason: StopReason, message: String) -> Result<Self> {
+        self.stop(reason)?;
+        self.metadata.error = Some(message);
+        Ok(self)
+    }
+
     /// Record a terminal failure or pre-approval stop while preserving any durable approval.
     #[cfg(feature = "job-writer")]
     pub fn stop(&mut self, reason: StopReason) -> Result<()> {
@@ -546,20 +573,30 @@ impl JobSnapshot {
             .and_then(serde_json::Number::as_f64)
     }
 
-    /// Finish a job and encode its outcome for the durable job record.
+    /// Finish a job using the phase associated with its typed outcome.
     #[cfg(feature = "job-writer")]
-    pub fn finish_with_result(
-        &mut self,
-        status: ApprovedStatus,
-        result: &impl Serialize,
-    ) -> Result<()> {
-        let encoded = serde_json::to_value(result).map_err(|source| Error::Serialization {
-            path: "<job outcome>".into(),
-            source,
-        })?;
+    pub fn finish_with_result(&mut self, result: R) -> Result<ApprovedStatus>
+    where
+        R: JobOutcome,
+    {
+        let status = result.completed_status();
         self.finish(status)?;
-        self.result = Some(encoded);
-        Ok(())
+        self.result = Some(Some(result));
+        Ok(status)
+    }
+
+    /// Compare a worker observation with an earlier active snapshot.
+    /// Successful results only belong to completed jobs.
+    pub fn same_active_snapshot(&self, earlier: &Self) -> bool {
+        self.status().is_active()
+            && self.result.as_ref().map(Option::is_some)
+                == earlier.result.as_ref().map(Option::is_some)
+            && self.request_id == earlier.request_id
+            && self.state == earlier.state
+            && self.request == earlier.request
+            && self.created_at == earlier.created_at
+            && self.updated_at == earlier.updated_at
+            && self.metadata == earlier.metadata
     }
 
     /// Return the earlier job referenced by this retry, when recorded.

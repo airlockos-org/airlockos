@@ -25,8 +25,13 @@ pub(crate) fn review_status(request_id: JobId) -> Result<u8> {
         Some(Duration::from_secs(30)),
     )?;
     let code = result.status.code().unwrap_or(1) as u8;
-    let value: serde_json::Value = decode(&result.stdout)?;
-    emit(&value)?;
+    if result.status.success() {
+        let status: airlock_machine_core::controller_job::JobStatusReply = decode(&result.stdout)?;
+        emit(&status)?;
+    } else {
+        let failure: airlock_nix_core::runtime::RuntimeFailure = decode(&result.stdout)?;
+        emit(&failure)?;
+    }
     Ok(code)
 }
 

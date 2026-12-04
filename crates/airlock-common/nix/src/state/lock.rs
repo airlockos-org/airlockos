@@ -179,7 +179,7 @@ impl From<OperationOwner> for OwnerWire {
 }
 
 /// Descriptive observations only: never an authorization or a lease.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LockOwnerDetails {
     /// Validated named entity, purpose and optional job/review context.
     owner: OperationOwner,
@@ -215,7 +215,7 @@ impl LockOwnerDetails {
 }
 
 /// Owner information accompanying a contended kernel lock, never authority to proceed.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "verification", content = "details", rename_all = "snake_case")]
 pub enum LockHolder {
     /// Metadata matched the live holder, including its descriptor and acquisition nonce.
@@ -247,7 +247,7 @@ impl fmt::Display for LockHolder {
 }
 
 /// Read-only kernel exclusion state, distinguishing unavailable inspection from unlocked.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum LockObservation {
     /// No current kernel holder was observed, or the lock file does not exist.
