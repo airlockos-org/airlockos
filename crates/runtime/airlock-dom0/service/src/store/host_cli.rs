@@ -7,7 +7,6 @@ use airlock_nix_core::identity::LockHash;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use serde::Serialize;
-use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -226,7 +225,7 @@ enum Operation {
     Status,
 }
 
-pub(super) fn run(command: Request) -> Result<Value> {
+pub(super) fn run(command: Request) -> Result<String> {
     let pool = command.pool_root.as_path();
     let firmware = !command.offline;
     let storage = Path::new(host::HOST);
@@ -254,16 +253,16 @@ pub(super) fn run(command: Request) -> Result<Value> {
                     "boot menu publication failed"
                 );
             }
-            Ok(serde_json::to_value(HostReply::Labeled { labeled: true })?)
+            super::cli::reply(HostReply::Labeled { labeled: true })
         }
         Operation::BootSystem { cmdline } => {
             let cmdline = match cmdline {
                 Some(cmdline) => cmdline,
                 None => fs::read_to_string("/proc/cmdline")?,
             };
-            Ok(serde_json::to_value(HostReply::BootSystem {
+            super::cli::reply(HostReply::BootSystem {
                 system: host_boot::boot_system(&cmdline)?,
-            })?)
+            })
         }
         Operation::BootMenu {
             dry_run,
@@ -271,31 +270,31 @@ pub(super) fn run(command: Request) -> Result<Value> {
             store_root,
             recovery_profile,
             nix_env,
-        } => super::presentation::configure_menu(
+        } => super::cli::reply(super::presentation::configure_menu(
             &esp,
             &store_root,
             recovery_profile.as_deref(),
             &nix_env,
             firmware,
             dry_run,
-        ),
+        )?),
         Operation::Assemble { sysroot } => {
             let result = host_boot::assemble(&sysroot, &fs::read_to_string("/proc/cmdline")?);
             if let Err(error) = &result {
                 host_boot::report_failure(&sysroot, error);
             }
-            result
+            super::cli::reply(result?)
         }
         Operation::MountOverlay { sysroot } => {
             host_boot::mount_overlay(&sysroot)?;
-            Ok(serde_json::to_value(HostReply::Mounted { mounted: true })?)
+            super::cli::reply(HostReply::Mounted { mounted: true })
         }
         Operation::InstallBoot { system } => {
             entry(&system)?;
             command_process(&system, &command.expected, pool, esp, command.offline)?;
-            Ok(serde_json::to_value(HostReply::Installed {
+            super::cli::reply(HostReply::Installed {
                 installed: system.to_string(),
-            })?)
+            })
         }
         Operation::InstallBootIsolated {
             system,
@@ -320,18 +319,18 @@ pub(super) fn run(command: Request) -> Result<Value> {
                 &esp.join("loader"),
                 pool,
             )?;
-            Ok(serde_json::to_value(HostReply::Installed {
+            super::cli::reply(HostReply::Installed {
                 installed: system.to_string(),
-            })?)
+            })
         }
         Operation::Publish { system } => {
             ensure!(
                 pool == Path::new(host::POOL),
                 "live publication requires the installed pool"
             );
-            Ok(serde_json::to_value(host::publish_live(&system)?)?)
+            super::cli::reply(host::publish_live(&system)?)
         }
-        Operation::Status => Ok(serde_json::to_value(CapacityReport {
+        Operation::Status => super::cli::reply(CapacityReport {
             schema: "airlock.host-store.status.v1",
             pool_allocated_bytes: host::allocated(pool)?,
             upper_allocated_bytes: host::allocated(&storage.join("active/upper"))?,
@@ -339,51 +338,51 @@ pub(super) fn run(command: Request) -> Result<Value> {
             recovery_allocated_bytes: host::allocated(Path::new(
                 "/var/lib/airlock/recovery-store",
             ))?,
-        })?),
+        }),
         operation => {
             ensure_pool(pool)?;
             let _lock = PoolLock::acquire(&pool.join("admission.lock"))?;
             match operation {
-                Operation::Validate { system } => Ok(serde_json::to_value(host::validate(
+                Operation::Validate { system } => super::cli::reply(host::validate(
                     pool, pool, &system, false,
-                )?)?),
+                )?),
                 Operation::Select { system } => {
                     command.expected.check(pool, Some(&system))?;
-                    Ok(serde_json::to_value(host::select(
+                    super::cli::reply(host::select(
                         pool, esp, &system, firmware,
-                    )?)?)
+                    )?)
                 }
-                Operation::Retire { system } => host::retire(pool, esp, &system),
+                Operation::Retire { system } => super::cli::reply(host::retire(pool, esp, &system)?),
                 Operation::Recover { system } => {
                     ensure!(
                         Path::new("/etc/airlock/pool-recovery").is_file(),
                         "recover is available only in independent recovery"
                     );
-                    Ok(serde_json::to_value(host::select(
+                    super::cli::reply(host::select(
                         pool, esp, &system, firmware,
-                    )?)?)
+                    )?)
                 }
                 Operation::ProtectBoot => {
                     let running: HostReceipt = read(&pool.join("host/running.json"))?;
-                    Ok(serde_json::to_value(host::select(
+                    super::cli::reply(host::select(
                         pool,
                         esp,
                         running.system.as_str(),
                         firmware,
-                    )?)?)
+                    )?)
                 }
                 Operation::SealBoot { keep_default } => {
                     command.expected.check(pool, None)?;
                     boot_artifacts::seal(pool, esp, keep_default, firmware)?;
-                    Ok(serde_json::to_value(HostReply::Sealed { sealed: true })?)
+                    super::cli::reply(HostReply::Sealed { sealed: true })
                 }
                 Operation::BindMachine { system } => {
                     command.expected.check(pool, Some(&system))?;
                     let record = host::validate(pool, pool, &system, false)?;
                     host_machine::save(pool, storage, machine, &record)?;
-                    Ok(serde_json::to_value(HostReply::Bound {
+                    super::cli::reply(HostReply::Bound {
                         bound: system.to_string(),
-                    })?)
+                    })
                 }
                 Operation::CheckpointMachine => {
                     let raw: HostReceipt = read(&pool.join("host/running.json"))?;
@@ -395,21 +394,21 @@ pub(super) fn run(command: Request) -> Result<Value> {
                         let manifest: crate::model::Manifest =
                             read(&selection.release.as_path().join("release.json"))?;
                         if manifest.host != record.system {
-                            return Ok(serde_json::to_value(HostReply::Checkpoint {
+                            return super::cli::reply(HostReply::Checkpoint {
                                 checkpoint: "unchanged",
                                 system: record.system.clone(),
-                            })?);
+                            });
                         }
                     }
                     if !host_machine::checkpoint(pool, storage, machine, &checked)? {
-                        return Ok(serde_json::to_value(HostReply::Checkpoint {
+                        return super::cli::reply(HostReply::Checkpoint {
                             checkpoint: "unchanged",
                             system: record.system.clone(),
-                        })?);
+                        });
                     }
-                    Ok(serde_json::to_value(HostReply::Bound {
+                    super::cli::reply(HostReply::Bound {
                         bound: record.system.to_string(),
-                    })?)
+                    })
                 }
                 _ => unreachable!("handled before acquiring pool lock"),
             }

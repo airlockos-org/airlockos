@@ -7,7 +7,6 @@ use airlock_nix_core::admission::CheckStatus;
 use anyhow::{Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
 use std::{
     ffi::OsString,
     fs,
@@ -182,7 +181,7 @@ fn request<T: DeserializeOwned>(path: &Path) -> Result<T> {
     }
 }
 
-pub(super) fn run(command: Request) -> Result<Value> {
+pub(super) fn run(command: Request) -> Result<String> {
     let label = match &command.operation {
         Operation::PreparePool { .. } => "Guest store",
         Operation::PrepareHost { .. } => "Unified store",
@@ -214,7 +213,7 @@ struct GuestRequirements<'a> {
     volumes: Vec<String>,
 }
 
-fn execute(command: Request) -> Result<Value> {
+fn execute(command: Request) -> Result<String> {
     match command.operation {
         Operation::BootRequirements { topology } => {
             let inputs = airlock_machine_core::boot::BootInputs::new(crate::state::configuration(
@@ -233,11 +232,11 @@ fn execute(command: Request) -> Result<Value> {
                         .collect(),
                 })
                 .collect();
-            Ok(serde_json::to_value(BootRequirementsReport {
+            super::cli::reply(BootRequirementsReport {
                 schema: "airlock.boot-requirements.v1",
                 host_roots: requirements.host_roots(),
                 guests,
-            })?)
+            })
         }
         Operation::PreparePool {
             root,
@@ -245,25 +244,25 @@ fn execute(command: Request) -> Result<Value> {
             specs,
             runtime_root,
             cache,
-        } => super::image_cache::with(cache.as_deref(), || {
+        } => super::cli::reply(super::image_cache::with(cache.as_deref(), || {
             with_image_build(|| {
                 let specs: Vec<prepared::PreparedSpec> = read(&specs)?;
                 prepared::prepare_pool(&root, &descriptors, &specs, &runtime_root)
             })
         })?
-        .into_value(),
-        Operation::VerifyOutputs { root, descriptors } => Ok(serde_json::to_value(
+        .into_value()?),
+        Operation::VerifyOutputs { root, descriptors } => super::cli::reply(
             prepared::verify_outputs(&root, &descriptors)?,
-        )?),
+        ),
         Operation::VerifyHandoff {
             topology,
             pool,
             runtime_root,
-        } => Ok(serde_json::to_value(super::handoff::image(
+        } => super::cli::reply(super::handoff::image(
             crate::state::configuration(&topology)?,
             &pool,
             &runtime_root,
-        )?)?),
+        )?),
         Operation::VerifyTopology { topology } => {
             let inputs = airlock_machine_core::boot::BootInputs::new(crate::state::configuration(
                 &topology,
@@ -276,10 +275,10 @@ fn execute(command: Request) -> Result<Value> {
                 domains: usize,
             }
 
-            Ok(serde_json::to_value(TopologyCheck {
+            super::cli::reply(TopologyCheck {
                 status: CheckStatus::Passed,
                 domains: inputs.topology().domains.len(),
-            })?)
+            })
         }
         Operation::PrepareHost {
             seed,
@@ -289,7 +288,7 @@ fn execute(command: Request) -> Result<Value> {
             choices,
             cache,
             builder_closure,
-        } => super::image_cache::with(cache.as_deref(), || {
+        } => super::cli::reply(super::image_cache::with(cache.as_deref(), || {
             with_image_build(|| {
                 prepared::prepare_host(
                     &seed,
@@ -301,25 +300,25 @@ fn execute(command: Request) -> Result<Value> {
                 )
             })
         })?
-        .into_value(),
+        .into_value()?),
         Operation::InstallHost {
             root,
             recovery_paths,
             recovery_system,
         } => super::progress::phase("Installing recovery and sealing host boot", || {
-            Ok(serde_json::to_value(prepared::install_host(
+            super::cli::reply(prepared::install_host(
                 &root,
                 &recovery_paths,
                 &recovery_system,
-            )?)?)
+            )?)
         }),
         Operation::VerifyHost {
             seed,
             topology,
             selection,
-        } => Ok(serde_json::to_value(
+        } => super::cli::reply(
             super::VerifiedImageSeed::verify(&seed, selection.decode(&topology)?)?.report(),
-        )?),
+        ),
         Operation::AssembleHost {
             seed,
             topology,
@@ -327,9 +326,9 @@ fn execute(command: Request) -> Result<Value> {
             command,
         } => {
             let evidence = super::VerifiedImageSeed::verify(&seed, selection.decode(&topology)?)?;
-            Ok(serde_json::to_value(
+            super::cli::reply(
                 evidence.assemble(&command[0], &command[1..])?,
-            )?)
+            )
         }
         Operation::VerifyPrepared { request: path } => {
             #[derive(Deserialize)]
@@ -338,15 +337,15 @@ fn execute(command: Request) -> Result<Value> {
                 artifact: PathBuf,
             }
 
-            let value: Value = request(&path)?;
-            let location = ArtifactLocation::deserialize(&value)?;
+            let value: Box<serde_json::value::RawValue> = request(&path)?;
+            let location: ArtifactLocation = serde_json::from_str(value.get())?;
             if !location.artifact.join("prepared.json").try_exists()? {
-                return Ok(Value::Null);
+                return super::cli::reply(());
             }
-            let input: prepared::Verification = serde_json::from_value(value)?;
-            Ok(serde_json::to_value(
+            let input: prepared::Verification = serde_json::from_str(value.get())?;
+            super::cli::reply(
                 prepared::verify_prepared(&input)?.map(|g| g.number()),
-            )?)
+            )
         }
         Operation::InspectPrepared { request: path } => {
             let request: PreparedImageInspection = request(&path)?;
@@ -371,14 +370,14 @@ fn execute(command: Request) -> Result<Value> {
                 descriptor.closure_hash.as_str() == result.receipt.closure_hash,
                 "prepared closure differs from committed generation"
             );
-            Ok(serde_json::to_value(result)?)
+            super::cli::reply(result)
         }
         Operation::RootDescriptor { source, output } => {
             let descriptor = root::encode(&source, None)?;
             if let Some(output) = output {
                 write(&output, &descriptor, 0o644)?;
             }
-            Ok(serde_json::to_value(descriptor)?)
+            super::cli::reply(descriptor)
         }
         Operation::FormatBootEntry {
             entry,
@@ -400,7 +399,7 @@ fn execute(command: Request) -> Result<Value> {
                 formatted: PathBuf,
             }
 
-            Ok(serde_json::to_value(FormattedEntry { formatted: entry })?)
+            super::cli::reply(FormattedEntry { formatted: entry })
         }
     }
 }

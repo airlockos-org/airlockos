@@ -11,7 +11,6 @@ use airlock_nix_core::{
 use anyhow::{Result, ensure};
 use clap::{Args, Subcommand};
 use serde::Serialize;
-use serde_json::Value;
 use std::path::PathBuf;
 
 /// Guest storage lifecycle operation, independent of deployment admission.
@@ -131,7 +130,7 @@ enum Operation {
 }
 
 /// Execute a validated lifecycle request and return its machine-readable result.
-pub(super) fn run(request: Request) -> Result<Value> {
+pub(super) fn run(request: Request) -> Result<String> {
     match request.operation {
         Operation::VerifyNativeVolumes { domain: name } => {
             domain::verify_native(&name)?;
@@ -143,20 +142,20 @@ pub(super) fn run(request: Request) -> Result<Value> {
                 native_volume_isolation: CheckStatus,
             }
 
-            Ok(serde_json::to_value(NativeIsolationCheck {
+            super::cli::reply(NativeIsolationCheck {
                 domain: name,
                 native_volume_isolation: CheckStatus::Passed,
-            })?)
+            })
         }
         Operation::ImageVolumes {
             target,
             admission,
             metadata_size,
-        } => Ok(serde_json::to_value(domain::shared_configs(
+        } => super::cli::reply(domain::shared_configs(
             &target,
             &request_record(&admission)?,
             Some(metadata_size),
-        )?)?),
+        )?),
         Operation::VerifySnapshot { domain, request } => {
             domain::verify_snapshot(&domain, request_record(&request)?)?;
             #[derive(Serialize)]
@@ -167,10 +166,10 @@ pub(super) fn run(request: Request) -> Result<Value> {
                 status: CheckStatus,
             }
 
-            Ok(serde_json::to_value(SnapshotCheck {
+            super::cli::reply(SnapshotCheck {
                 domain,
                 status: CheckStatus::Passed,
-            })?)
+            })
         }
         Operation::EnsureStore(args) => {
             validate(&args.target)?;
@@ -190,7 +189,7 @@ pub(super) fn run(request: Request) -> Result<Value> {
                 )?,
             )?;
             domain::restore_daemon(&root)?;
-            Ok(serde_json::to_value(domain::ensure(&args)?)?)
+            super::cli::reply(domain::ensure(&args)?)
         }
         Operation::SwitchStore { target, generation } => {
             validate(&target)?;
@@ -211,7 +210,7 @@ pub(super) fn run(request: Request) -> Result<Value> {
                 )?,
             )?;
             domain::restore_daemon(&root)?;
-            Ok(serde_json::to_value(domain::switch(&target, generation)?)?)
+            super::cli::reply(domain::switch(&target, generation)?)
         }
     }
 }

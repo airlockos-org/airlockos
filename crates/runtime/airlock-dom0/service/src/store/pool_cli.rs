@@ -8,7 +8,6 @@ use super::{
 };
 use anyhow::{Result, ensure};
 use clap::{Args, Subcommand};
-use serde_json::Value;
 use std::path::PathBuf;
 
 /// Parsed store request, validated by the application's single command parser.
@@ -233,7 +232,7 @@ pub(super) fn target(value: Option<u64>) -> Result<u64> {
     Ok(value)
 }
 
-pub(super) fn run(command: Request) -> Result<Value> {
+pub(super) fn run(command: Request) -> Result<String> {
     let pool = match &command.operation {
         Operation::Admit(a) => &a.identity.pool,
         Operation::FindGeneration(a) => &a.pool,
@@ -269,7 +268,7 @@ pub(super) fn run(command: Request) -> Result<Value> {
             } else {
                 PathBuf::from(&id.closure_source)
             };
-            Ok(serde_json::to_value(generations::admit(&Admission {
+            super::cli::reply(generations::admit(&Admission {
                 pool: &root,
                 domain: &id.domain,
                 system: &id.system,
@@ -288,9 +287,9 @@ pub(super) fn run(command: Request) -> Result<Value> {
                 device: &args.store_device,
                 blob_device: &args.store_blob_device,
                 mountpoint: &args.store_mountpoint,
-            })?)?)
+            })?)
         }
-        Operation::FindGeneration(id) => Ok(serde_json::to_value(generations::find(
+        Operation::FindGeneration(id) => super::cli::reply(generations::find(
             &root,
             &id.domain,
             &id.system,
@@ -298,88 +297,88 @@ pub(super) fn run(command: Request) -> Result<Value> {
             &id.root_source,
             &id.kernel_name,
             &id.approved_by,
-        )?)?),
-        Operation::LoadGeneration(g) => Ok(serde_json::to_value(generations::load(
+        )?),
+        Operation::LoadGeneration(g) => super::cli::reply(generations::load(
             &root,
             &root,
             &g.domain,
             g.generation,
-        )?)?),
-        Operation::DescribeGeneration(g) => generations::describe(&root, &g.domain, g.generation),
-        Operation::Switch(g) => generations::switch(&root, &g.domain, g.generation, false),
-        Operation::Rollback(g) => generations::switch(&root, &g.domain, g.generation, true),
-        Operation::AttachBlobView(g) => Ok(serde_json::to_value(views::attach(
+        )?),
+        Operation::DescribeGeneration(g) => super::cli::reply(generations::describe(&root, &g.domain, g.generation)?),
+        Operation::Switch(g) => super::cli::reply(generations::switch(&root, &g.domain, g.generation, false)?),
+        Operation::Rollback(g) => super::cli::reply(generations::switch(&root, &g.domain, g.generation, true)?),
+        Operation::AttachBlobView(g) => super::cli::reply(views::attach(
             &root,
             &g.domain,
             g.generation,
-        )?)?),
-        Operation::DetachBlobView(g) => Ok(serde_json::to_value(views::detach_generation(
+        )?),
+        Operation::DetachBlobView(g) => super::cli::reply(views::detach_generation(
             &root,
             &g.domain,
             g.generation,
-        )?)?),
-        Operation::RetireGeneration(g) => generations::retire(&root, &g.domain, g.generation),
+        )?),
+        Operation::RetireGeneration(g) => super::cli::reply(generations::retire(&root, &g.domain, g.generation)?),
         Operation::ReleaseAutomatic {
             generation: g,
             protections,
-        } => Ok(serde_json::to_value(generations::release_automatic(
+        } => super::cli::reply(generations::release_automatic(
             &root,
             &g.domain,
             g.generation,
             protections.decode(),
-        )?)?),
+        )?),
         Operation::SetRetention {
             generation: g,
             retain,
-        } => Ok(serde_json::to_value(generations::retention(
+        } => super::cli::reply(generations::retention(
             &root,
             &g.domain,
             g.generation,
             retain,
-        )?)?),
+        )?),
         Operation::MarkRunning {
             generation: g,
             volume,
-        } => Ok(serde_json::to_value(records::running(
+        } => super::cli::reply(records::running(
             &root,
             &g.domain,
             g.generation,
             &volume,
             true,
-        )?)?),
+        )?),
         Operation::ClearRunning {
             generation: g,
             volume,
-        } => Ok(serde_json::to_value(records::running(
+        } => super::cli::reply(records::running(
             &root,
             &g.domain,
             g.generation,
             &volume,
             false,
-        )?)?),
+        )?),
         Operation::ResolveRoot {
             domain,
             root_source,
             generation,
             ..
-        } => Ok(serde_json::to_value(generations::resolve_root(
+        } => super::cli::reply(generations::resolve_root(
             &root,
             &domain,
             &root_source,
             generation,
-        )?)?),
-        Operation::Status(_) => Ok(serde_json::to_value(maintenance::status(&root)?)?),
+        )?),
+        Operation::Status(_) => super::cli::reply(maintenance::status(&root)?),
         Operation::Recover(_) => {
-            super::segments::with_verification(|| maintenance::recover(&root))?.into_value()
+            super::cli::reply(super::segments::with_verification(|| maintenance::recover(&root))?.into_value()?)
         }
         Operation::Gc {
             keep_generations,
             protections,
             ..
-        } => super::segments::with_verification(|| {
+        } => super::cli::reply(super::segments::with_verification(|| {
             maintenance::gc(&root, keep_generations, protections.decode())
         })?
-        .into_value(),
+        .into_value()?),
         Operation::Compact {
             dry_run,
             threshold_percent,
@@ -387,7 +386,7 @@ pub(super) fn run(command: Request) -> Result<Value> {
             keep_generations,
             segment_target_bytes,
             ..
-        } => super::segments::with_verification(|| {
+        } => super::cli::reply(super::segments::with_verification(|| {
             maintenance::compact(
                 &root,
                 keep_generations,
@@ -397,6 +396,6 @@ pub(super) fn run(command: Request) -> Result<Value> {
                 dry_run,
             )
         })?
-        .into_value(),
+        .into_value()?),
     }
 }

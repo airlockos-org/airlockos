@@ -50,16 +50,21 @@ pub(crate) enum Command {
     ),
 }
 
+/// Encode one typed store command result before writing it to the response stream.
+pub(super) fn reply(value: impl serde::Serialize) -> Result<String> {
+    Ok(serde_json::to_string(&value)?)
+}
+
 /// Execute one operation while keeping artifact protocol output owned by its receiver.
 pub(crate) fn execute(command: Command) -> Result<()> {
     let result = match command {
         Command::BuildProgress(request) => return super::progress::execute(request),
         #[cfg(feature = "qubes")]
-        Command::QubesObjects => serde_json::to_value(airlock_qubes::storage::execute(
+        Command::QubesObjects => reply(airlock_qubes::storage::execute(
             super::domain::objects_from_wire(crate::input_json("-")?)?,
             super::ObjectsPolicy,
         )?)?,
-        Command::QubesInspect => super::qubes_inspect::run()?,
+        Command::QubesInspect => reply(super::qubes_inspect::run()?)?,
         Command::Domain(request) => super::domain_cli::run(*request)?,
         Command::Builder(request) => super::builder_cli::run(request)?,
         Command::Image(request) => super::image_cli::run(request)?,
@@ -67,6 +72,6 @@ pub(crate) fn execute(command: Command) -> Result<()> {
         Command::Host(request) => super::host_cli::run(request)?,
         Command::Artifact(request) => return super::artifact_cli::run(request),
     };
-    println!("{}", serde_json::to_string(&result)?);
+    println!("{result}");
     Ok(())
 }

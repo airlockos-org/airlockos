@@ -6,7 +6,6 @@ use airlock_machine_core::model::BuilderVolumeDeclarations;
 use airlock_nix_core::build_cache::BuilderDescriptor;
 use anyhow::Result;
 use clap::{Args, Subcommand};
-use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// Authenticated builder-base inspection or completed attachment handoff.
@@ -46,7 +45,11 @@ enum Operation {
     },
 }
 
-pub(super) fn run(command: Request) -> Result<Value> {
+/// No retained builder base exists for the requested role.
+#[derive(serde::Serialize)]
+struct EmptyBuilderVolumes {}
+
+pub(super) fn run(command: Request) -> Result<String> {
     match command.operation {
         Operation::Volumes {
             pool_root,
@@ -61,12 +64,12 @@ pub(super) fn run(command: Request) -> Result<Value> {
                 &domain,
             )?;
             let Some(([metadata, data], _)) = definitions else {
-                return Ok(Value::Object(serde_json::Map::new()));
+                return super::cli::reply(EmptyBuilderVolumes {});
             };
-            Ok(serde_json::to_value(BuilderVolumeDeclarations {
+            super::cli::reply(BuilderVolumeDeclarations {
                 metadata,
                 data,
-            })?)
+            })
         }
         Operation::ReleasePredecessors {
             pool_root,
@@ -83,9 +86,9 @@ pub(super) fn run(command: Request) -> Result<Value> {
                 released: bool,
             }
 
-            Ok(serde_json::to_value(ReleaseConfirmation {
+            super::cli::reply(ReleaseConfirmation {
                 released: true,
-            })?)
+            })
         }
     }
 }
