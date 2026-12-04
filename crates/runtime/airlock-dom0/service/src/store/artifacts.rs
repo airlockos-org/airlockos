@@ -725,11 +725,8 @@ fn admit(
             provenance: Some(GenerationProvenance {
                 source_revision: revision.clone(),
                 lock_hash: source.lock_hash.clone(),
-                diagnostics: [(
-                    "artifact_schema".into(),
-                    serde_json::to_value(header.schema)?,
-                )]
-                .into(),
+                artifact_schema: Some(Some(header.schema)),
+                diagnostics: Default::default(),
             }),
             verification: Some(VerificationReport {
                 status: CheckOutcome::Passed,

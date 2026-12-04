@@ -11,27 +11,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Supported schema identifiers on the artifact transport.
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
-pub enum Schema {
-    /// Probe and negative reply for current generation reuse.
-    #[serde(rename = "airlock.pool-generation-probe.v1")]
-    Probe,
-    /// Incremental inventory and manifest with negotiated fragments.
-    #[serde(rename = "airlock.pool-artifact.v4")]
-    Incremental,
-    /// Full manifest delivered without preliminary negotiation.
-    #[serde(rename = "airlock.pool-artifact.full.v2")]
-    Full,
-    /// Receiver's selection of missing and reused fragments.
-    #[serde(rename = "airlock.pool-artifact-request.v2")]
-    Request,
-    /// Protocol error sent by the receiver instead of a reply.
-    #[serde(rename = "airlock.pool-artifact-error.v1")]
-    Error,
-    /// Other message types may be interpreted by a caller expecting a receipt.
-    #[serde(other)]
-    Other,
-}
+pub use crate::admission::ArtifactSchema as Schema;
 
 /// Schema discriminator used before reading a message for a specific protocol phase.
 #[derive(Deserialize)]

@@ -5,7 +5,6 @@ use airlock_deployment_core::attachment::{Definition, Slot};
 use airlock_nix_core::identity::{ClosureHash, StoreNamespace};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::num::NonZeroU64;
 
 /// Canonical driver identity; numeric rendering is kept at this wire boundary.
@@ -45,7 +44,7 @@ pub struct ImmutableVolumeDeclaration {
     // Qubes snapshot derivation, forbidden for immutable views.
     snap_on_start: bool,
     // Parent-volume derivation is forbidden at this boundary.
-    source: Option<Value>,
+    source: Option<()>,
     // Qubes-managed revisions are unsupported for these immutable views.
     revisions_to_keep: u64,
     // Storage namespace, distinct from the consuming VM for both runtime and build views.

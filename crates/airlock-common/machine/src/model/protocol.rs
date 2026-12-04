@@ -679,6 +679,13 @@ pub struct GenerationProvenance {
     pub source_revision: GitRevision,
     /// SHA-256 of flake.lock, binding the source to its dependency versions.
     pub lock_hash: LockHash,
+    /// Artifact transport format reported with the admitted source.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub artifact_schema: Option<Option<airlock_nix_core::admission::ArtifactSchema>>,
     /// Transport details retained alongside the source coordinates.
     #[serde(flatten)]
     pub diagnostics: BTreeMap<String, Value>,
