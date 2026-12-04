@@ -2,7 +2,7 @@
 //! Release only recognized platform devices after validating the complete handoff.
 
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde::Serialize;
 use std::{
     fs::{self, File},
     io::{Read, Write},
@@ -168,7 +168,58 @@ impl Control {
     }
 }
 
-pub(super) fn release(root: &Path, bdf: &str) -> Result<Value> {
+/// Result of a firmware framebuffer handoff or an update about its progress.
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub(super) enum Outcome {
+    /// The selected GPU is about to be inspected.
+    Preparing {
+        /// PCI address expected to own the boot framebuffer.
+        gpu: super::Bdf,
+    },
+    /// The GPU's firmware framebuffer was disconnected.
+    Released(ReleaseEvidence),
+    /// No firmware framebuffer needed to be disconnected.
+    NoFramebuffer(ReleaseEvidence),
+    /// The release failed and startup must report the diagnostic.
+    Failed {
+        /// Error chain from inventory, validation or release.
+        error: String,
+    },
+}
+
+/// The GPU and the firmware display devices encountered during release.
+#[derive(Serialize)]
+pub(super) struct ReleaseEvidence {
+    /// PCI address of the GPU inspected by the release.
+    gpu: String,
+    /// Names of the firmware platform devices found in sysfs.
+    devices: Vec<String>,
+    /// Names of the framebuffer consoles found in sysfs.
+    consoles: Vec<String>,
+}
+
+/// Versioned document published for each handoff state change.
+#[derive(Serialize)]
+pub(super) struct Report<'a> {
+    /// Version of the firmware framebuffer report.
+    schema: &'static str,
+    /// State and the evidence available for that state.
+    #[serde(flatten)]
+    outcome: &'a Outcome,
+}
+
+impl Outcome {
+    /// Borrow this outcome as a versioned report.
+    pub(super) fn report(&self) -> Report<'_> {
+        Report {
+            schema: "airlock.boot-framebuffer.v1",
+            outcome: self,
+        }
+    }
+}
+
+pub(super) fn release(root: &Path, bdf: &str) -> Result<Outcome> {
     release_with(root, bdf, |_, value, file| {
         file.write_all(value.as_bytes())?;
         Ok(())
@@ -179,7 +230,7 @@ pub(super) fn release_with(
     root: &Path,
     bdf: &str,
     mut write: impl FnMut(&Path, &str, &mut File) -> Result<()>,
-) -> Result<Value> {
+) -> Result<Outcome> {
     let devices = inventory(root, bdf)?;
     let mut consoles = Vec::new();
     for console in entries(&root.join("class/vtconsole"))? {
@@ -252,9 +303,22 @@ pub(super) fn release_with(
         inventory(root, bdf)?.iter().all(|d| d.driver.is_none()),
         "firmware framebuffer remained bound after handoff"
     );
-    Ok(
-        json!({"schema":"airlock.boot-framebuffer.v1","status":if devices.iter().any(|d|d.driver.is_some()) {"released"}else{"no-framebuffer"},"gpu":bdf,"devices":devices.iter().map(|d|name(&d.path)).collect::<Result<Vec<_>>>()?,"consoles":consoles.iter().map(|p|name(p)).collect::<Result<Vec<_>>>()?}),
-    )
+    let evidence = ReleaseEvidence {
+        gpu: bdf.to_owned(),
+        devices: devices
+            .iter()
+            .map(|device| name(&device.path).map(str::to_owned))
+            .collect::<Result<_>>()?,
+        consoles: consoles
+            .iter()
+            .map(|console| name(console).map(str::to_owned))
+            .collect::<Result<_>>()?,
+    };
+    if devices.iter().any(|device| device.driver.is_some()) {
+        Ok(Outcome::Released(evidence))
+    } else {
+        Ok(Outcome::NoFramebuffer(evidence))
+    }
 }
 
 #[cfg(test)]

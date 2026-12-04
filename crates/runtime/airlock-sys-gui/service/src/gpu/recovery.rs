@@ -9,7 +9,7 @@ use airlock_vm_service::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -77,9 +77,34 @@ struct RecoveryReport {
     /// Actual reset helper result checked before allowing a desktop restart.
     #[serde(skip_serializing_if = "Option::is_none")]
     reset: Option<Observation>,
-    /// Other bounded captures and diagnostic error details.
+    /// Linux release recorded during capture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kernel_release: Option<String>,
+    /// Kernel arguments recorded during capture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cmdline: Option<String>,
+    /// Failure of the requested recovery operation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    /// Other bounded captures retained alongside the required recovery evidence.
     #[serde(flatten)]
     diagnostics: BTreeMap<String, Value>,
+}
+
+#[derive(Serialize)]
+struct RecoveryReply<'a> {
+    /// Durable report file containing diagnostic evidence.
+    report: &'a Path,
+    /// Outcome of the requested action.
+    status: RecoveryStatus,
+    /// Whether physical graphics output was verified.
+    physical_recovery_verified: bool,
+}
+
+#[derive(Serialize)]
+struct CaptureFailure<'a> {
+    /// Reason the command result could not be retained.
+    error: &'a str,
 }
 
 /// Keep a capture failure distinct from an observed command exit.
@@ -246,7 +271,7 @@ fn capture_record(record: &Path, report: &mut RecoveryReport, key: &str) -> Resu
         } else {
             report
                 .diagnostics
-                .insert(key.into(), json!({"error":error}));
+                .insert(key.into(), serde_json::to_value(CaptureFailure { error })?);
         }
         support::save(record, report)?;
         anyhow::bail!("total GPU evidence limit exceeded");
@@ -256,14 +281,12 @@ fn capture_record(record: &Path, report: &mut RecoveryReport, key: &str) -> Resu
 
 fn capture(directory: &Path, report: &mut RecoveryReport, record: &Path) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(15);
-    report.diagnostics.insert(
-        "kernel_release".into(),
-        json!(fs::read_to_string("/proc/sys/kernel/osrelease")?.trim()),
+    report.kernel_release = Some(
+        fs::read_to_string("/proc/sys/kernel/osrelease")?
+            .trim()
+            .into(),
     );
-    report.diagnostics.insert(
-        "cmdline".into(),
-        json!(fs::read_to_string("/proc/cmdline")?.trim()),
-    );
+    report.cmdline = Some(fs::read_to_string("/proc/cmdline")?.trim().into());
 
     fn diagnostic(program: &str, args: &[&str], deadline: Instant) -> Result<Observation> {
         let remaining = deadline
@@ -467,6 +490,9 @@ pub(super) fn execute(action: Action, confirmed: bool) -> Result<()> {
         recent_kernel: None,
         reset: None,
         psr: None,
+        kernel_release: None,
+        cmdline: None,
+        error: None,
         diagnostics: BTreeMap::new(),
     };
     support::save(&file, &report)?;
@@ -584,9 +610,7 @@ pub(super) fn execute(action: Action, confirmed: bool) -> Result<()> {
         Ok(())
     })();
     if let Err(error) = &result {
-        report
-            .diagnostics
-            .insert("error".into(), json!(format!("{error:#}")));
+        report.error = Some(format!("{error:#}"));
         if report.status != RecoveryStatus::Unknown {
             report.status = RecoveryStatus::Failed;
         }
@@ -594,7 +618,11 @@ pub(super) fn execute(action: Action, confirmed: bool) -> Result<()> {
     support::save(&file, &report)?;
     println!(
         "{}",
-        json!({"report":file,"status":report.status,"physical_recovery_verified":report.physical_recovery_verified})
+        serde_json::to_string(&RecoveryReply {
+            report: &file,
+            status: report.status,
+            physical_recovery_verified: report.physical_recovery_verified,
+        })?
     );
     result
 }

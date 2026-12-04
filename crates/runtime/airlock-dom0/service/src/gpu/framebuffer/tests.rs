@@ -86,7 +86,7 @@ fn handoff_is_ordered_repeatable_and_prevents_driver_reprobe() -> Result<()> {
             writes.push((path.to_owned(), value.to_owned()));
             tree.write(path, value)
         })?;
-        assert_eq!(result["status"], "released");
+        assert_eq!(serde_json::to_value(result.report())?["status"], "released");
         assert_eq!(
             writes,
             vec![
@@ -99,9 +99,12 @@ fn handoff_is_ordered_repeatable_and_prevents_driver_reprobe() -> Result<()> {
             ]
         );
         assert_eq!(
-            release_with(tree.temporary.path(), BDF, |_, _, _| panic!(
-                "repeat handoff must not write"
-            ))?["status"],
+            serde_json::to_value(
+                release_with(tree.temporary.path(), BDF, |_, _, _| panic!(
+                    "repeat handoff must not write"
+                ))?
+                .report()
+            )?["status"],
             "no-framebuffer"
         );
 

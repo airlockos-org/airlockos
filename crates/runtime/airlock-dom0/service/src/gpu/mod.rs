@@ -18,7 +18,7 @@ use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
@@ -189,7 +189,9 @@ fn execute_hook(request: Hook) -> Result<Value> {
             xml,
         } => {
             let report = report.context("AMD VFCT is not prepared; start the VM through Qubes")?;
-            Ok(json!(render_firmware(&vm, slot, &report, &xml)?))
+            Ok(serde_json::to_value(render_firmware(
+                &vm, slot, &report, &xml,
+            )?)?)
         }
         Hook::Verify {
             vm,
@@ -357,20 +359,23 @@ pub(crate) fn execute(request: Request) -> Result<()> {
                     .context("non-UTF-8 framebuffer report path")?,
             )?;
             crate::state::directory(report.parent().context("report needs a parent directory")?)?;
-            crate::state::save(
-                &report,
-                &json!({"schema":"airlock.boot-framebuffer.v1","status":"preparing","gpu":gpu}),
-            )?;
+            let address = gpu.to_string();
+            crate::state::save(&report, &framebuffer::Outcome::Preparing { gpu }.report())?;
 
-            let result = framebuffer::release(&path("AIRLOCK_GPU_SYSFS", "/sys"), &gpu.to_string());
-            let value = match &result {
-                Ok(value) => value.clone(),
+            let result = framebuffer::release(&path("AIRLOCK_GPU_SYSFS", "/sys"), &address);
+            let failure;
+            let outcome = match &result {
+                Ok(outcome) => outcome,
                 Err(error) => {
-                    json!({"schema":"airlock.boot-framebuffer.v1","status":"failed","error":format!("{error:#}")})
+                    failure = framebuffer::Outcome::Failed {
+                        error: format!("{error:#}"),
+                    };
+                    &failure
                 }
             };
-            crate::state::save(&report, &value)?;
-            println!("{}", serde_json::to_string(&value)?);
+            let document = outcome.report();
+            crate::state::save(&report, &document)?;
+            println!("{}", serde_json::to_string(&document)?);
             result?;
             return Ok(());
         }

@@ -3,7 +3,6 @@
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::{
     collections::BTreeSet,
     fs,
@@ -248,6 +247,54 @@ fn read(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().into())
 }
 
+#[derive(Serialize)]
+struct DisplayDevice {
+    /// PCI address from sysfs, when representable as UTF-8.
+    address: Option<String>,
+    /// PCI vendor identifier read from sysfs.
+    vendor: Option<String>,
+    /// PCI device identifier read from sysfs.
+    device: Option<String>,
+    /// PCI class identifier used to select display devices.
+    class: Option<String>,
+    /// Bound driver, when the driver symlink is present.
+    driver: Option<String>,
+}
+
+#[derive(Serialize)]
+struct GraphicsProbes {
+    /// Bounded output of Vulkan device enumeration.
+    vulkan: Observation,
+    /// Bounded output of the surfaceless EGL probe.
+    egl: Observation,
+}
+
+#[derive(Serialize)]
+struct ProbeReport {
+    /// Wire version of the GPU inventory.
+    schema: &'static str,
+    /// Hostname of the VM that ran the probes.
+    hostname: Option<String>,
+    /// Kernel release of the VM that ran the probes.
+    kernel: Option<String>,
+    /// Display-class devices visible in the guest's PCI topology.
+    pci_display_devices: Vec<DisplayDevice>,
+    /// Device nodes visible in the guest's DRM directory.
+    drm_nodes: Vec<PathBuf>,
+    /// Device classes reported by the Vulkan loader.
+    vulkan_device_types: BTreeSet<String>,
+    /// Whether Vulkan enumerated an integrated or discrete GPU.
+    hardware_api_initialized: bool,
+    /// Rendering is outside the scope of enumeration.
+    rendering_verified: bool,
+    /// PCI isolation is outside the scope of enumeration.
+    exclusive_ownership_verified: bool,
+    /// Cross-VM display output is outside the scope of enumeration.
+    cross_vm_graphics_verified: bool,
+    /// Raw process observations behind the API status.
+    probes: GraphicsProbes,
+}
+
 /// Print local display inventory and API results, optionally requiring a hardware Vulkan device.
 /// Enumeration alone never marks rendering, cross-VM graphics or exclusive ownership verified.
 pub fn inspect(require_hardware: bool) -> Result<()> {
@@ -268,7 +315,20 @@ pub fn inspect(require_hardware: bool) -> Result<()> {
             if !class.as_deref().is_some_and(|s| s.starts_with("0x03")) {
                 continue;
             }
-            devices.push(json!({"address":path.file_name().and_then(|s|s.to_str()),"vendor":read(&path.join("vendor")),"device":read(&path.join("device")),"class":class,"driver":fs::read_link(path.join("driver")).ok().and_then(|p|p.file_name().map(|s|s.to_string_lossy().into_owned()))}));
+            devices.push(DisplayDevice {
+                address: path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned),
+                vendor: read(&path.join("vendor")),
+                device: read(&path.join("device")),
+                class,
+                driver: fs::read_link(path.join("driver")).ok().and_then(|target| {
+                    target
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                }),
+            });
         }
     }
     let mut nodes = Vec::new();
@@ -300,12 +360,20 @@ pub fn inspect(require_hardware: bool) -> Result<()> {
         egl.args(["-B", "-p", "surfaceless"]),
         Duration::from_secs(30),
     )?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(
-            &json!({"schema":"airlock.gpu-probe.v1","hostname":read(Path::new("/proc/sys/kernel/hostname")),"kernel":read(Path::new("/proc/sys/kernel/osrelease")),"pci_display_devices":devices,"drm_nodes":nodes,"vulkan_device_types":types,"hardware_api_initialized":initialized,"rendering_verified":false,"exclusive_ownership_verified":false,"cross_vm_graphics_verified":false,"probes":{"vulkan":vulkan,"egl":egl}})
-        )?
-    );
+    let report = ProbeReport {
+        schema: "airlock.gpu-probe.v1",
+        hostname: read(Path::new("/proc/sys/kernel/hostname")),
+        kernel: read(Path::new("/proc/sys/kernel/osrelease")),
+        pci_display_devices: devices,
+        drm_nodes: nodes,
+        vulkan_device_types: types,
+        hardware_api_initialized: initialized,
+        rendering_verified: false,
+        exclusive_ownership_verified: false,
+        cross_vm_graphics_verified: false,
+        probes: GraphicsProbes { vulkan, egl },
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
     ensure!(
         !require_hardware || initialized,
         "no hardware Vulkan device initialized"
