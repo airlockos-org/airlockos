@@ -4,7 +4,6 @@ use super::{Path, PathBuf, Result, ensure, pool_path, read, running_path};
 use airlock_deployment_core::retention::tracing::Extent;
 use airlock_nix_core::identity::{ClosureHash, GenerationId};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 
 /// Running reference format, distinct from transient release requests.
 #[derive(Deserialize, Serialize)]
@@ -40,9 +39,6 @@ pub(in crate::store) struct SegmentReference {
     /// Position of the recorded range in the logical stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::store) logical_offset: Option<u64>,
-    /// Additional diagnostic fields retained for descriptor equality.
-    #[serde(flatten)]
-    pub(in crate::store) extra: Map<String, Value>,
 }
 
 impl From<SegmentReference> for Extent {
@@ -83,9 +79,6 @@ pub(in crate::store) struct RunningRef {
     /// Time the attachment was recorded, where available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::store) started_at: Option<String>,
-    /// Older observational metadata carried through status.
-    #[serde(flatten)]
-    extra: Map<String, Value>,
 }
 
 impl RunningRef {
@@ -120,7 +113,6 @@ impl RunningRef {
             blob_map: None,
             physical_references: Some(references),
             started_at: None,
-            extra: Map::new(),
         })
     }
 }

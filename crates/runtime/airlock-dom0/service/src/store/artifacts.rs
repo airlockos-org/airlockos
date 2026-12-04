@@ -710,11 +710,9 @@ fn admit(
             root: Some(GenerationRoot {
                 source: Some(source.root_source.to_string()),
                 artifact: Some(descriptor.clone()),
-                diagnostics: Default::default(),
             }),
             kernel: Some(GenerationKernel {
                 name: source.kernel_name.to_string(),
-                diagnostics: Default::default(),
             }),
             approval: Some(GenerationApproval {
                 approved_by: approved_by.to_owned(),
@@ -741,7 +739,6 @@ fn admit(
             build_seed: None,
             previous_generation: Some(previous.map(GenerationId::try_from).transpose()?),
             created_at: Some(Some(now())),
-            diagnostics: Default::default(),
         };
         let mut generation_manifest = GenerationManifest::prepared(
             &namespace,

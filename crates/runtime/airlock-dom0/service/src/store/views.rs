@@ -292,7 +292,6 @@ fn references_for_rows(
                 offset: item.segment_offset,
                 length: item.length,
                 logical_offset: Some(item.logical_offset),
-                extra: serde_json::Map::new(),
             })
         })
         .collect()
@@ -1579,7 +1578,6 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
             blob_volume: Some("store-data".into()),
             object_count: Some(u64::try_from(view.object_count)?),
             observations,
-            properties: Default::default(),
         },
         created,
         preparation,

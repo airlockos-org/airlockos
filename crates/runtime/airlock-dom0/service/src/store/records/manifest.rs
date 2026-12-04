@@ -15,8 +15,7 @@ use airlock_nix_core::{
 };
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::path::PathBuf;
 
 /// Supported persisted generation format.
 #[derive(Deserialize, Serialize)]
@@ -51,9 +50,6 @@ pub(in crate::store) struct Retention {
     /// Time at which the generation was retired from use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::store) retired_at: Option<String>,
-    /// Additional metadata preserved across recovery and retention changes.
-    #[serde(flatten)]
-    extra: Map<String, Value>,
 }
 
 impl Retention {
@@ -63,7 +59,6 @@ impl Retention {
             retain,
             updated_at: None,
             retired_at: None,
-            extra: Map::new(),
         }
     }
 }
@@ -125,9 +120,6 @@ pub(in crate::store) struct StoreView {
     /// Measurements and file coordinates published with the view.
     #[serde(flatten)]
     pub(in crate::store) observations: ViewObservations,
-    /// Remaining view properties interpreted by the Qubes and image adapters.
-    #[serde(flatten)]
-    pub(in crate::store) properties: Map<String, Value>,
 }
 
 /// Measurements and diagnostic coordinates supplied by the store view publisher.
@@ -239,9 +231,6 @@ pub(in crate::store) struct GenerationRoot {
         skip_serializing_if = "Option::is_none"
     )]
     pub(in crate::store) artifact: Option<Option<RootDescriptor>>,
-    /// Additional root metadata retained across manifest updates.
-    #[serde(flatten)]
-    pub(in crate::store) diagnostics: BTreeMap<String, Value>,
 }
 
 impl GenerationRoot {
@@ -256,9 +245,6 @@ impl GenerationRoot {
 pub(in crate::store) struct GenerationKernel {
     /// Kernel name in the Qubes kernel directory.
     pub(in crate::store) name: String,
-    /// Additional kernel metadata retained across manifest updates.
-    #[serde(flatten)]
-    pub(in crate::store) diagnostics: BTreeMap<String, Value>,
 }
 
 /// Boot and approval fields associated with a generation and its storage view.
@@ -299,9 +285,6 @@ pub(in crate::store) struct GenerationDetails {
         skip_serializing_if = "Option::is_none"
     )]
     pub(in crate::store) created_at: Option<Option<String>>,
-    /// Remaining generation metadata retained across recovery and retention updates.
-    #[serde(flatten)]
-    pub(in crate::store) diagnostics: BTreeMap<String, Value>,
 }
 
 impl GenerationDetails {
@@ -384,30 +367,6 @@ impl GenerationManifest {
     ) -> Result<Self> {
         super::component(domain)?;
         super::component(transaction)?;
-        ensure!(
-            [
-                "schema",
-                "status",
-                "domain",
-                "generation",
-                "transaction",
-                "system",
-                "store",
-                "retention",
-                "recovered_at",
-                "root",
-                "kernel",
-                "approval",
-                "provenance",
-                "verification",
-                "builder",
-                "build_seed",
-                "previous_generation",
-            ]
-            .iter()
-            .all(|key| !details.diagnostics.contains_key(*key)),
-            "generation metadata contains reserved fields"
-        );
         Ok(Self {
             schema: Schema::V1,
             status: Status::Prepared,

@@ -356,11 +356,9 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         root: Some(GenerationRoot {
             source: Some(args.root_source.into()),
             artifact: Some(artifact),
-            diagnostics: Default::default(),
         }),
         kernel: Some(GenerationKernel {
             name: args.kernel.into(),
-            diagnostics: Default::default(),
         }),
         approval: Some(GenerationApproval {
             approved_by: args.approved_by.into(),
@@ -374,7 +372,6 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         build_seed: None,
         previous_generation: Some(previous.map(TryInto::try_into).transpose()?),
         created_at: Some(Some(now())),
-        diagnostics: Default::default(),
     };
     let mut manifest = GenerationManifest::prepared(
         args.domain,
@@ -525,7 +522,6 @@ fn storage_diagnostics(view: &StoreView) -> Result<serde_json::Map<String, Value
         object_count: view.object_count,
         observations: &view.observations,
     })?;
-    diagnostics.extend(view.properties.clone());
     for key in [
         "schema",
         "domain",

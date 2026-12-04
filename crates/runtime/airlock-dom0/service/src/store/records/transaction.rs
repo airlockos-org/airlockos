@@ -5,7 +5,6 @@ use airlock_deployment_core::retention::relocation::Phase;
 use airlock_nix_core::identity::GenerationId;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 /// Wire format accepted for pool transactions.
@@ -82,9 +81,6 @@ pub(in crate::store) struct PoolTransaction {
     /// Observations from the admission or compaction protocol.
     #[serde(flatten)]
     observations: TransactionObservations,
-    /// Diagnostics kept when an older record is rewritten during recovery.
-    #[serde(flatten)]
-    details: Map<String, Value>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -166,7 +162,6 @@ impl PoolTransaction {
             committed_at: None,
             aborted_at: None,
             observations: TransactionObservations::default(),
-            details: Map::new(),
         }
     }
 

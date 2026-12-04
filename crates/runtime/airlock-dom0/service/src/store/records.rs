@@ -4,7 +4,6 @@
 use super::{fs::*, root, views};
 use airlock_nix_core::identity::GenerationId;
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
 use std::{
     fs,
     os::unix::fs::symlink,
@@ -191,9 +190,6 @@ pub(super) struct RetirementReceipt {
     /// Paths and observations recorded for retirement or discard.
     #[serde(flatten)]
     evidence: RetirementEvidence,
-    /// Informational paths and discard details, including older records without paths.
-    #[serde(flatten)]
-    details: serde_json::Map<String, Value>,
 }
 
 /// Diagnostic observations recorded alongside the durable retirement state.
@@ -243,7 +239,6 @@ impl RetirementReceipt {
             domain: component(domain)?.to_owned(),
             generation: generation.try_into()?,
             evidence,
-            details: Default::default(),
         })
     }
 }
