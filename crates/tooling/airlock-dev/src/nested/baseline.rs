@@ -94,20 +94,25 @@ enum BaselineStatus {
     Failed,
 }
 
+/// Complete helper report retained for diagnostics, with a typed outcome projection.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
-struct SetupEvidence {
-    // Version of the setup report.
-    schema: String,
-    // Outcome reported by setup.
-    status: String,
-    // Remaining setup evidence, copied into the baseline receipt.
-    #[serde(flatten)]
-    details: std::collections::BTreeMap<String, Value>,
-}
+#[serde(transparent)]
+struct SetupEvidence(
+    // Original serialized report, preserved when the baseline is reused.
+    Box<RawValue>,
+);
 
 impl SetupEvidence {
     fn passed(&self) -> bool {
-        self.schema == "airlock.setup-config.v1" && self.status == "passed"
+        #[derive(serde::Deserialize)]
+        struct Outcome<'a> {
+            /// Wire format of the supplied setup report.
+            schema: &'a str,
+            /// Outcome of the setup attempt.
+            status: &'a str,
+        }
+        serde_json::from_str::<Outcome<'_>>(self.0.get())
+            .is_ok_and(|outcome| outcome.schema == "airlock.setup-config.v1" && outcome.status == "passed")
     }
 }
 

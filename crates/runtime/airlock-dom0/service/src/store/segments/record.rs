@@ -148,7 +148,13 @@ pub(in crate::store) struct Details {
     /// Reason the seal was requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seal_reason: Option<String>,
-    /// Descriptive flags and other diagnostic extensions preserved on rewrite.
+    /// While open, bytes are published only by appending at the end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub append_only_while_open: Option<bool>,
+    /// Sealed segment data is never overwritten.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub immutable_after_seal: Option<bool>,
+    /// Additional wire descriptions retained across updates.
     #[serde(flatten)]
     pub extensions: BTreeMap<String, Value>,
 }

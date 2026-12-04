@@ -73,9 +73,6 @@ pub(super) struct Descriptor {
         skip_serializing_if = "Option::is_none"
     )]
     migration: Option<Vec<PresentationChange>>,
-    /// Descriptive fields preserved when rewriting existing descriptors.
-    #[serde(flatten)]
-    extra: BTreeMap<String, serde_json::Value>,
 }
 
 pub(super) fn xen_config(binary: &Path) -> Result<BTreeMap<String, String>> {
@@ -558,7 +555,6 @@ pub(super) fn seal(root: &Path, esp: &Path, keep_default: bool, firmware: bool) 
                 generation: record.generation,
                 entries: retained,
                 migration: None,
-                extra: BTreeMap::new(),
             };
             write(&descriptor, &retained, 0o644)?;
             let selected = verify(root, esp, &record.system, record.generation)?;

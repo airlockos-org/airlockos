@@ -157,11 +157,8 @@ fn create(root: &Path, target: u64, transaction: &str, oversized: bool) -> Resul
                 object_count: Some(0),
                 objects: Some(Vec::new()),
                 oversized: Some(oversized),
-                extensions: [
-                    ("append_only_while_open".into(), true.into()),
-                    ("immutable_after_seal".into(), true.into()),
-                ]
-                .into(),
+                append_only_while_open: Some(true),
+                immutable_after_seal: Some(true),
                 ..record::Details::default()
             },
         },
