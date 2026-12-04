@@ -162,6 +162,20 @@ pub struct JournalDetails {
         skip_serializing_if = "Option::is_none"
     )]
     pub administrative: Option<bool>,
+    /// Failure when saving the superseded journal after recovery.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub recovery_history_error: Option<Option<String>>,
+    /// Failure when queuing maintenance after a deployment.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub maintenance_error: Option<Option<String>>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,

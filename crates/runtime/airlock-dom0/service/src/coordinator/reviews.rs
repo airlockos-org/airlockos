@@ -305,7 +305,10 @@ impl Coordinator {
                     release: None,
                     started_at: None,
                     deployment_operation: None,
-                    extra: BTreeMap::from([("created_at".into(), json!(state::now()))]),
+                    created_at: Some(Some(state::now())),
+                    decided_at: None,
+                    plan: None,
+                    extra: BTreeMap::new(),
                 };
                 state::save(&self.review_path(&record.request_id), &record)?;
                 Ok(ReviewReply::Approval(Box::new(record)))
@@ -337,9 +340,7 @@ impl Coordinator {
                 };
                 record.scope = scope;
                 record.review_fingerprint = Some(review_fingerprint);
-                record
-                    .extra
-                    .insert("decided_at".into(), json!(state::now()));
+                record.decided_at = Some(Some(state::now()));
                 state::save(&path, &record)?;
                 Ok(ReviewReply::Approval(Box::new(record)))
             }
@@ -376,7 +377,7 @@ impl Coordinator {
         let plan = self.plan(&r)?;
         if let Err(error) = record.scope.check(&plan) {
             record.status = ApprovalStatus::ScopeExceeded;
-            record.extra.insert("plan".into(), json!(plan));
+            record.plan = Some(Some(plan));
             state::save(&self.review_path(id), &record)?;
             return Err(anyhow::anyhow!("scope_exceeded: {error}"));
         }

@@ -9,9 +9,11 @@ use crate::{
     state::{self, Release},
     store::Store,
 };
-use airlock_nix_core::identity::GuestName;
+use airlock_nix_core::identity::{GitRevision, GuestName, LockHash};
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -125,19 +127,52 @@ impl Coordinator {
 
     /// Progress may lag in the history copy; immutable intent must never disagree.
     fn same_intent(current: &Record, copy: &Record) -> Result<()> {
-        let identity = |r: &Record| {
-            json!({
-                "id": r.id, "boot_id": r.boot_id, "release": r.release,
-                "previous": r.previous, "revision": r.revision, "plan": r.plan,
-                "origin": r.metadata.origin, "operation": r.metadata.details.operation,
-                "recovery_of": r.metadata.details.recovery_of,
-                "gui_preserved": r.metadata.details.gui_preserved,
-                "guest_generations": r.metadata.details.guest_generations,
-                "administrative": r.metadata.details.administrative,
+        #[derive(serde::Serialize)]
+        struct JournalIntent<'a> {
+            /// Journal transaction identity.
+            id: &'a TransactionId,
+            /// Host boot captured for the operation.
+            boot_id: &'a BootId,
+            /// Release intended for deployment.
+            release: &'a ReleasePath,
+            /// Rollback reference at approval.
+            previous: &'a ReleasePath,
+            /// Source revision bound to the journal.
+            revision: &'a GitRevision,
+            /// Exact requested machine effects.
+            plan: &'a Plan,
+            /// Original source and execution bindings.
+            origin: &'a NativeJournal,
+            /// Durable authorization handoff.
+            operation: &'a Option<DeploymentOperation>,
+            /// Prior transaction addressed by recovery.
+            recovery_of: &'a Option<TransactionId>,
+            /// Pre-disruption guest and GUI identities.
+            gui_preserved: &'a Option<BTreeMap<GuestName, GuiSnapshot>>,
+            /// Retained guest generations selected for activation.
+            guest_generations: &'a Option<Vec<GuestGenerationSnapshot>>,
+            /// Administrative mode captured before activation.
+            administrative: &'a Option<bool>,
+        }
+
+        let identity = |record: &Record| {
+            serde_json::to_value(JournalIntent {
+                id: &record.id,
+                boot_id: &record.boot_id,
+                release: &record.release,
+                previous: &record.previous,
+                revision: &record.revision,
+                plan: &record.plan,
+                origin: &record.metadata.origin,
+                operation: &record.metadata.details.operation,
+                recovery_of: &record.metadata.details.recovery_of,
+                gui_preserved: &record.metadata.details.gui_preserved,
+                guest_generations: &record.metadata.details.guest_generations,
+                administrative: &record.metadata.details.administrative,
             })
         };
         ensure!(
-            identity(current) == identity(copy),
+            identity(current)? == identity(copy)?,
             "deployment journal identities disagree"
         );
         Ok(())
@@ -185,55 +220,88 @@ impl Coordinator {
                 .and_then(|record| record.host_selected.as_ref())
                 == Some(&current)
         });
-        details.insert("selection".into(), serde_json::to_value(&selection)?);
-        details.insert(
-            "lock".into(),
-            serde_json::to_value(lock::status(&self.state.join("lock"))?)?,
-        );
-        details.insert("host_running_now".into(), json!(current));
+        #[derive(serde::Serialize)]
+        struct StatusObservations<'a> {
+            /// Selected machine generation, or null on an unmodified image.
+            selection: Option<Selection>,
+            /// Current machine lock holder when a writer owns the lock.
+            lock: Option<lock::HeldLock>,
+            /// Host system currently observed by dom0.
+            host_running_now: StorePath,
+            /// Progress measured for the current deployment.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            progress: Option<ReviewProgress>,
+            /// Failure when reading the current deployment progress.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            progress_error: Option<String>,
+            /// Dependency lock reported by the image baseline.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            lock_hash: Option<&'a LockHash>,
+            /// Baseline host match, including null before initial setup.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            host_matches_baseline: Option<Option<bool>>,
+            /// Booted image information before any reviewed deployment.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            baseline: Option<baseline::ImageBaselineSummary<'a>>,
+            /// Current firewall parameter view, including null when unavailable by design.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            firewall_parameters: Option<
+                Option<
+                    BTreeMap<
+                        GuestName,
+                        airlock_nix_core::runtime::protocol::FirewallParameterStatus,
+                    >,
+                >,
+            >,
+            /// Failure when collecting the firewall parameter view.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            firewall_parameters_error: Option<String>,
+        }
 
+        let mut observation = StatusObservations {
+            selection,
+            lock: lock::status(&self.state.join("lock"))?,
+            host_running_now: current,
+            progress: None,
+            progress_error: None,
+            lock_hash: None,
+            host_matches_baseline: None,
+            baseline: None,
+            firewall_parameters: None,
+            firewall_parameters_error: None,
+        };
+        let baseline;
         let (phase, revision) = if let Some(record) = &latest {
             match airlock_nix_core::runtime::progress::status(
                 &self.state.join("progress").join(record.id.as_str()),
             ) {
-                Ok(Some(progress)) => {
-                    details.insert("progress".into(), serde_json::to_value(progress)?);
-                }
-                Ok(None) => (),
-                Err(error) => {
-                    details.insert("progress_error".into(), json!(error.to_string()));
-                }
+                Ok(progress) => observation.progress = progress,
+                Err(error) => observation.progress_error = Some(error.to_string()),
             }
             (
                 MachineStatusPhase::Deployment(record.phase),
                 record.revision.clone(),
             )
         } else {
-            let baseline = self.image_baseline()?;
+            baseline = self.image_baseline()?;
             let summary = baseline.summary();
-            details.insert("lock_hash".into(), json!(summary.lock_hash));
-            details.insert(
-                "host_matches_baseline".into(),
-                json!(summary.host_matches_baseline),
-            );
-            details.insert("baseline".into(), serde_json::to_value(&summary)?);
-            (
-                MachineStatusPhase::Other("image-baseline".into()),
-                summary.revision.clone(),
-            )
+            let revision = summary.revision.clone();
+            observation.lock_hash = Some(summary.lock_hash);
+            observation.host_matches_baseline = Some(summary.host_matches_baseline);
+            observation.baseline = Some(summary);
+            (MachineStatusPhase::Other("image-baseline".into()), revision)
         };
 
         match self.firewall_parameters_status() {
             Ok(parameters) => {
-                details.insert(
-                    "firewall_parameters".into(),
-                    serde_json::to_value(parameters.firewall_parameters)?,
-                );
+                observation.firewall_parameters = Some(parameters.firewall_parameters)
             }
-            Err(error) => {
-                details.insert("firewall_parameters_error".into(), json!(error.to_string()));
-            }
+            Err(error) => observation.firewall_parameters_error = Some(error.to_string()),
         }
+        let Value::Object(observation) = serde_json::to_value(observation)? else {
+            bail!("machine status did not serialize as an object");
+        };
+        details.extend(observation);
         Ok(serde_json::to_value(MachineStatus {
             phase,
             revision: Some(revision),
@@ -287,6 +355,7 @@ impl Coordinator {
             guest_provenance: BTreeMap::new(),
             guest_transport: None,
             source_release: None,
+            base_release: None,
             guest_admission: None,
             host_pool: None,
             host_repair: None,
@@ -613,13 +682,9 @@ impl Coordinator {
         })();
 
         if let Err(error) = maintenance {
-            record
-                .metadata
-                .details
-                .extra
-                .insert("maintenance_error".into(), json!(format!("{error:#}")));
+            record.metadata.details.maintenance_error = Some(Some(format!("{error:#}")));
         } else {
-            record.metadata.details.extra.remove("maintenance_error");
+            record.metadata.details.maintenance_error = None;
         }
 
         self.persist(record)
@@ -627,7 +692,18 @@ impl Coordinator {
 
     /// Observe retired VM records without taking a writer lock or repairing data.
     pub fn trash_list(&self) -> Result<Value> {
-        Ok(json!({"schema":"airlock.machine-trash.v1","records":self.trash()?}))
+        #[derive(serde::Serialize)]
+        struct TrashInventory {
+            /// Version of the retired VM inventory.
+            schema: TrashSchema,
+            /// Retained records reported without updating lifecycle state.
+            records: Vec<TrashRecord>,
+        }
+
+        Ok(serde_json::to_value(TrashInventory {
+            schema: TrashSchema::V1,
+            records: self.trash()?,
+        })?)
     }
 }
 

@@ -343,6 +343,27 @@ pub struct ApprovalRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub deployment_operation: Option<super::TransactionId>,
+    /// Unix timestamp when the review was requested.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub created_at: Option<Option<f64>>,
+    /// Unix timestamp when the decision was recorded.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decided_at: Option<Option<f64>>,
+    /// Plan that exceeded the approved scope, retained for diagnosis.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub plan: Option<Option<DeploymentPlan>>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -443,6 +464,20 @@ pub struct MachineBinding {
 pub struct GuestAdmission {
     /// Guest VM to which this stored generation or observation belongs.
     pub domain: GuestName,
+    /// Admitted guest storage generation.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub generation: Option<Option<super::GenerationId>>,
+    /// Retained storage manifest used to bind the candidate.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub manifest: Option<Option<PathBuf>>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,

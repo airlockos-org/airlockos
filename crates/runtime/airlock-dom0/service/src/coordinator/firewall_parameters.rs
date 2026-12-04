@@ -141,7 +141,7 @@ impl Coordinator {
         manifest.revision = request.candidate.revision.clone();
         manifest.retire_domains.clear();
         manifest.private_volume_copies.clear();
-        let path = self.publish_candidate(&manifest, &topology, BTreeMap::new())?;
+        let path = self.publish_candidate(&manifest, &topology, None)?;
         ReleasePath::from_path(&path)
     }
 }

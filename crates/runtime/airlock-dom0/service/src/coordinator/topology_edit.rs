@@ -4,7 +4,7 @@ use crate::model::{Domain, GenerationInfo, Topology};
 use airlock_firewall_parameters::Document;
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeSet;
 
 fn domain<'a>(raw: &'a mut Value, name: &GuestName) -> Result<&'a mut Value> {
@@ -23,9 +23,9 @@ pub(super) fn guest_sources(
 ) -> Result<Value> {
     let mut raw = raw.clone();
     let domain = domain(&mut raw, name)?;
-    domain["backend"]["system"]["source"] = json!(info.system);
-    domain["backend"]["root"]["source"] = json!(info.root_source);
-    domain["backend"]["store"]["source"] = json!(info.closure_source);
+    domain["backend"]["system"]["source"] = serde_json::to_value(&info.system)?;
+    domain["backend"]["root"]["source"] = serde_json::to_value(&info.root_source)?;
+    domain["backend"]["store"]["source"] = serde_json::to_value(&info.closure_source)?;
     if let Some(opts) = before.prefs.kernel_options()? {
         let mut tokens: Vec<_> = opts.split_whitespace().map(str::to_owned).collect();
         let matches: Vec<_> = tokens
@@ -41,7 +41,7 @@ pub(super) fn guest_sources(
                 *token = format!("airlock.system={system}", system = info.system);
             }
         }
-        domain["prefs"]["kernelopts"] = json!(tokens.join(" "));
+        domain["prefs"]["kernelopts"] = Value::from(tokens.join(" "));
     }
     Ok(raw)
 }
@@ -55,7 +55,8 @@ pub(super) fn firewall_settings(
     let encoded = airlock_firewall_parameters::encode(settings)
         .map_err(|error| anyhow::anyhow!("invalid firewall settings: {error:?}"))?;
     let mut raw = raw.clone();
-    domain(&mut raw, name)?["features"][airlock_firewall_parameters::FEATURE] = json!(encoded);
+    domain(&mut raw, name)?["features"][airlock_firewall_parameters::FEATURE] =
+        Value::from(encoded);
     Ok(raw)
 }
 

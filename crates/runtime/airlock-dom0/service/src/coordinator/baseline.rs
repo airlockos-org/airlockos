@@ -152,11 +152,47 @@ impl Coordinator {
                 && state::read::<Value>(topology_path)? == applied,
             "image baseline changed during verification"
         );
-        Ok(json!({
-            "schema":"airlock.machine-verification.v1", "status":"passed", "phase":"image-baseline",
-            "baseline":image.summary(), "selection":null, "revision":release.manifest.revision,
-            "lock_hash":release.manifest.lock_hash, "host_selected":release.manifest.host,
-            "host_running":image.host, "host_matches_baseline":true, "boot_id":boot, "observed":observed,
-        }))
+        #[derive(Serialize)]
+        struct BaselineVerification<'a> {
+            /// Wire format for machine verification.
+            schema: &'static str,
+            /// Outcome of the baseline verification.
+            status: CheckStatus,
+            /// Baseline phase reported before the first release.
+            phase: &'static str,
+            /// Image source and host identity checked in this call.
+            baseline: ImageBaselineSummary<'a>,
+            /// No deployment selection exists on an unmodified image.
+            selection: Option<Selection>,
+            /// Revision associated with the retained release.
+            revision: &'a GitRevision,
+            /// Dependency lock used to produce the retained release.
+            lock_hash: &'a LockHash,
+            /// Host system named by the retained release.
+            host_selected: &'a StorePath,
+            /// Host system observed on the running image.
+            host_running: &'a StorePath,
+            /// Whether the running host matched the retained release.
+            host_matches_baseline: bool,
+            /// Boot identity rechecked after inspecting the baseline.
+            boot_id: BootId,
+            /// Verified guest runtime observations.
+            observed: BTreeMap<GuestName, Observation>,
+        }
+
+        Ok(serde_json::to_value(BaselineVerification {
+            schema: "airlock.machine-verification.v1",
+            status: CheckStatus::Passed,
+            phase: "image-baseline",
+            baseline: image.summary(),
+            selection: None,
+            revision: &release.manifest.revision,
+            lock_hash: &release.manifest.lock_hash,
+            host_selected: &release.manifest.host,
+            host_running: &image.host,
+            host_matches_baseline: true,
+            boot_id: boot,
+            observed,
+        })?)
     }
 }

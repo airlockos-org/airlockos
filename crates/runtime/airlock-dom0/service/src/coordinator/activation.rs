@@ -380,11 +380,7 @@ impl Coordinator {
                     .join("status.json"),
                 &old,
             ) {
-                record
-                    .metadata
-                    .details
-                    .extra
-                    .insert("recovery_history_error".into(), json!(format!("{error:#}")));
+                record.metadata.details.recovery_history_error = Some(Some(format!("{error:#}")));
                 self.persist(&record)?;
             }
         }

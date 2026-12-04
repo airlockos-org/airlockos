@@ -12,7 +12,7 @@ use airlock_nix_core::{
     identity::BaselineFingerprint,
     root_artifact::RootDescriptor,
 };
-use receipt::CheckedAdmission;
+use receipt::{CheckedAdmission, GenerationBinding};
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -28,7 +28,7 @@ impl Coordinator {
     pub(super) fn local_candidate(&self, path: &Path) -> Result<PathBuf> {
         let r = Release::load(path)?;
         r.trust()?;
-        self.publish_candidate(&r.manifest, r.topology_document(), BTreeMap::new())
+        self.publish_candidate(&r.manifest, r.topology_document(), None)
     }
 
     pub(super) fn pin(&self, name: &str, path: &Path) -> Result<()> {
@@ -80,7 +80,7 @@ impl Coordinator {
         &self,
         manifest: &Manifest,
         topology: &Value,
-        mut files: BTreeMap<&str, Value>,
+        admissions: Option<BTreeMap<GuestName, GenerationBinding>>,
     ) -> Result<PathBuf> {
         // Previous candidates included transport receipts with per-attempt observations.
         // Their immutable records and outstanding approvals keep their original names.
@@ -102,6 +102,10 @@ impl Coordinator {
         let parent = self.state.join("candidates");
         state::directory(&parent)?;
         let path = parent.join(&id);
+        let mut files = BTreeMap::new();
+        if let Some(admissions) = admissions {
+            files.insert("admissions.json", serde_json::to_value(admissions)?);
+        }
         files.insert("release.json", serde_json::to_value(manifest)?);
         files.insert("topology.json", topology.clone());
         files.insert(
@@ -264,11 +268,8 @@ impl Coordinator {
                 .context("non-UTF-8 source release")?
                 .parse()?,
         );
-        let path = self.publish_candidate(
-            &manifest,
-            r.topology_document(),
-            BTreeMap::from([("admissions.json", json!(checked_receipts))]),
-        )?;
+        let path =
+            self.publish_candidate(&manifest, r.topology_document(), Some(checked_receipts))?;
         Ok(MachineBinding {
             candidate: ReleasePath::from_path(&path)?,
             timings,
@@ -317,9 +318,7 @@ impl Coordinator {
         }
         manifest.revision = revision.clone();
         manifest.lock_hash = lock_hash.clone();
-        manifest
-            .extra
-            .insert("baseRelease".into(), json!(baseline.path));
+        manifest.base_release = Some(Some(baseline.path.clone()));
         manifest.retire_domains.clear();
         manifest.private_volume_copies.clear();
         manifest.staged_generations.insert(name.clone(), generation);
@@ -339,10 +338,9 @@ impl Coordinator {
         );
         manifest.guest_admission = Some(GuestAdmission {
             domain: name.clone(),
-            extra: BTreeMap::from([
-                ("generation".into(), json!(generation)),
-                ("manifest".into(), json!(info.manifest)),
-            ]),
+            generation: Some(Some(generation)),
+            manifest: Some(Some(info.manifest.clone())),
+            extra: BTreeMap::new(),
         });
         let mut prepared = Release::load(&baseline.path)?;
         prepared.manifest = manifest.clone();
@@ -352,10 +350,10 @@ impl Coordinator {
         self.publish_candidate(
             &manifest,
             &topology,
-            BTreeMap::from([(
-                "admissions.json",
-                json!({name.as_str(): checked.generation_binding()}),
-            )]),
+            Some(BTreeMap::from([(
+                name.clone(),
+                checked.generation_binding(),
+            )])),
         )
     }
 

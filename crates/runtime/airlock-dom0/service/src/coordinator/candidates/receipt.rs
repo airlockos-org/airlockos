@@ -19,7 +19,7 @@ pub(super) struct CheckedAdmission {
 
 /// Immutable storage identity retained alongside the candidate's typed artifacts and provenance.
 #[derive(serde::Serialize)]
-pub(super) struct GenerationBinding {
+pub(in crate::coordinator) struct GenerationBinding {
     /// Positive generation in this guest's independently inspected namespace.
     generation: crate::model::GenerationId,
     /// Committed pool record that owns the system, root and closure.

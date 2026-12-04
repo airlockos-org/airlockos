@@ -628,6 +628,13 @@ pub struct Manifest {
     /// Storage admission protocol used for guest system artifacts.
     #[serde(default)]
     pub guest_transport: Option<GuestTransport>,
+    /// Baseline release used to assemble a guest-only candidate.
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub base_release: Option<Option<std::path::PathBuf>>,
     /// Whole-machine source release from which a guest update was derived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_release: Option<StorePath>,

@@ -86,12 +86,14 @@ impl Node {
     fn value(&self) -> Value {
         let mut children: Vec<_> = self.children.iter().map(Node::value).collect();
         children.sort_by_cached_key(Value::to_string);
-        json!([
-            self.tag,
+        // This tuple preserves the canonical four-element XML projection.
+        serde_json::to_value((
+            &self.tag,
             self.attrs.iter().collect::<Vec<_>>(),
             self.text.trim(),
-            children
-        ])
+            children,
+        ))
+        .expect("XML snapshot consists of serializable strings and arrays")
     }
 }
 
