@@ -44,11 +44,8 @@ impl Selection {
             Profile::Normal => Checked::Normal,
             Profile::Recovery => Checked::Recovery,
         };
-        airlock_machine_core::boot::artifacts::SelectedBoot::new(
-            profile,
-            self.host,
-            crate::state::configuration(topology)?,
-        )
+        let inputs = airlock_machine_core::boot::BootInputs::new(crate::state::configuration(topology)?)?;
+        Ok(airlock_machine_core::boot::artifacts::SelectedBoot::new(profile, self.host, inputs))
     }
 }
 

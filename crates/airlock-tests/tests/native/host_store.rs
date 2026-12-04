@@ -296,8 +296,8 @@ fn mixed_image_assembly_requires_checked_seed_and_complete_host_artifacts() -> R
         let selection = SelectedBoot::new(
             Profile::Normal,
             host.store.system.parse()?,
-            topology.clone(),
-        )?;
+            airlock_machine_core::boot::BootInputs::new(topology.clone())?,
+        );
         let evidence = airlock_dom0_service::VerifiedImageSeed::verify(&seed, selection)?;
         fs::write(&disk, b"changed disk")?;
         let arguments = ["image-assembly".into(), marker.clone().into_os_string()];

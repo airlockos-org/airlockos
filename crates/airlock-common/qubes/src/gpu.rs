@@ -112,7 +112,7 @@ pub fn observe(app: &Bound<'_, PyAny>, port: &str) -> Result<Inventory> {
                             optional(&mode, "value")?.extract()?
                         },
                         device_id: optional(&item, "device_id")?.extract()?,
-                        options: plain(&item.getattr("options")?)?,
+                        options: serde_json::from_value(plain(&item.getattr("options")?)?)?,
                     })
                 })
                 .collect()

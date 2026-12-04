@@ -159,7 +159,8 @@ pub fn foreground_guests(topology: &Topology) -> Result<Vec<GuestName>> {
 /// while retaining an earlier successful validation.
 #[derive(Clone)]
 pub struct BootInputs {
-    // Original settings, including omitted, null and explicit overrides.
+    // Keep the original wire fields for boot fingerprints and for forwarding
+    // declarations whose omitted defaults must remain omitted.
     raw: Value,
     // Runtime identities decoded from these exact settings.
     topology: Topology,

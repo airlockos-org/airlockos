@@ -175,5 +175,56 @@ pub struct InventoryAssignment {
     /// Wildcard matching is required for the declared persistent port assignment.
     pub device_id: Option<String>,
     /// Any custom option is a conflict, not something to silently erase.
-    pub options: Value,
+    pub options: AssignmentOptions,
+}
+
+/// Upstream PCI options classified by whether the exclusive assignment may use them.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum AssignmentOptions {
+    /// Qubes reported the empty options object required for an exclusive assignment.
+    Empty(
+        /// Structural check for the empty object.
+        EmptyOptions,
+    ),
+    /// Upstream supplied a custom or malformed option value.
+    Other(
+        /// Original upstream observation, preserved in diagnostics.
+        Value,
+    ),
+}
+
+impl AssignmentOptions {
+    /// Report whether Qubes supplied the exact empty options object.
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Empty(_))
+    }
+}
+
+/// Required shape of an assignment with no custom options.
+#[derive(Serialize)]
+pub struct EmptyOptions {}
+
+impl<'de> Deserialize<'de> for EmptyOptions {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct EmptyObject;
+
+        impl<'de> serde::de::Visitor<'de> for EmptyObject {
+            type Value = EmptyOptions;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an empty PCI options object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::custom("custom PCI options"));
+                }
+
+                Ok(EmptyOptions {})
+            }
+        }
+
+        decoder.deserialize_map(EmptyObject)
+    }
 }

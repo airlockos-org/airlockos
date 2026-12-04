@@ -6,7 +6,6 @@ use crate::model::{GuestBackend, kernel_bundle_source};
 use airlock_deployment_core::boot::artifacts::{self as verified, Guest, Requirements};
 use airlock_nix_core::{identity::GuestName, store_path::StorePath};
 use anyhow::{Context, Result};
-use serde_json::Value;
 
 /// Complete requirements borrowed from one immutable, validated topology.
 ///
@@ -111,13 +110,13 @@ pub struct SelectedBoot {
 }
 
 impl SelectedBoot {
-    /// Validate the complete declaration and bind it to an explicit host and profile.
-    pub fn new(profile: verified::Profile, system: StorePath, topology: Value) -> Result<Self> {
-        Ok(Self {
+    /// Bind a validated declaration to an explicit host and profile.
+    pub fn new(profile: verified::Profile, system: StorePath, inputs: BootInputs) -> Self {
+        Self {
             profile,
             system,
-            inputs: BootInputs::new(topology)?,
-        })
+            inputs,
+        }
     }
 
     /// Borrow the validated topology and its original wire representation.

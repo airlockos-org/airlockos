@@ -300,7 +300,7 @@ pub fn check(
         ensure!(
             vm.attached.iter().all(|i| i.backend == "dom0"
                 && i.port == *port
-                && i.options.as_object().is_some_and(serde_json::Map::is_empty)),
+                && i.options.is_default()),
             "sys-gui has conflicting attached PCI devices/options"
         );
         ensure!(
@@ -308,7 +308,7 @@ pub fn check(
                 && i.port == *port
                 && i.mode.as_deref() == Some("required")
                 && i.device_id.as_deref() == Some("*")
-                && i.options.as_object().is_some_and(serde_json::Map::is_empty)),
+                && i.options.is_default()),
             "sys-gui has a conflicting PCI assignment; refusing to replace it automatically"
         );
         ensure!(
