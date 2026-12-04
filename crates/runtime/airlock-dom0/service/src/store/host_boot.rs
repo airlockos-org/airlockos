@@ -3,7 +3,8 @@
 
 use super::{builder, database, fs::*, host, host_machine, records, segments, views};
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::{
     collections::BTreeSet,
     ffi::CString,
@@ -55,11 +56,29 @@ pub(super) fn boot_system(cmdline: &str) -> Result<String> {
 }
 
 pub(super) fn report_failure(sysroot: &Path, error: &anyhow::Error) {
+    #[derive(Serialize)]
+    struct BootFailure {
+        /// Assembly error including context.
+        error: String,
+        /// Mount table at the time of failure.
+        #[serde(rename = "/proc/self/mountinfo")]
+        mounts: String,
+        /// Filesystems known to the boot kernel.
+        #[serde(rename = "/proc/filesystems")]
+        filesystems: String,
+        /// Command line selecting the host system.
+        #[serde(rename = "/proc/cmdline")]
+        command_line: String,
+    }
+
     let report = (|| -> Result<()> {
-        let mut value = json!({"error":format!("{error:#}")});
-        for name in ["/proc/self/mountinfo", "/proc/filesystems", "/proc/cmdline"] {
-            value[name] = json!(fs::read_to_string(name).unwrap_or_else(|error| error.to_string()));
-        }
+        let observe = |name| fs::read_to_string(name).unwrap_or_else(|error| error.to_string());
+        let value = BootFailure {
+            error: format!("{error:#}"),
+            mounts: observe("/proc/self/mountinfo"),
+            filesystems: observe("/proc/filesystems"),
+            command_line: observe("/proc/cmdline"),
+        };
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
         component(boot.trim())?;
         write(
@@ -86,6 +105,26 @@ fn bind(source: &Path, target: &Path) -> Result<()> {
         None,
     )?;
     Ok(())
+}
+
+#[derive(Serialize)]
+struct AssembledBase<'a> {
+    /// Host base record format.
+    schema: &'static str,
+    /// System installed in the newly assembled host store.
+    systems: [&'a str; 1],
+    /// Selected host generation.
+    generation: u64,
+    /// Identity of the retained host closure.
+    closure_hash: &'a airlock_nix_core::identity::ClosureHash,
+}
+
+#[derive(Serialize)]
+struct AssembleReport<'a> {
+    /// System mounted by the host store assembly.
+    assembled: &'a str,
+    /// Selected host generation.
+    generation: u64,
 }
 
 pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<Value> {
@@ -289,7 +328,12 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<Value> {
         mounts.push(database);
         write(
             &storage.join("base.json"),
-            &json!({"schema":"airlock.host-base.v2","systems":[system],"generation":generation,"closure_hash":record.closure_hash}),
+            &AssembledBase {
+                schema: "airlock.host-base.v2",
+                systems: [&system],
+                generation,
+                closure_hash: &record.closure_hash,
+            },
             0o644,
         )?;
         remove(&trash)?;
@@ -319,7 +363,10 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<Value> {
                 records::running(&root, "dom0", old, "host-upper", false)?;
             }
         }
-        Ok(json!({"assembled":system,"generation":generation}))
+        Ok(serde_json::to_value(AssembleReport {
+            assembled: &system,
+            generation,
+        })?)
     })();
     if let Err(error) = &result {
         report_failure(sysroot, error);

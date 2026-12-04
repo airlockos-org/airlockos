@@ -6,11 +6,62 @@ use crate::model::{GenerationId, StorePath};
 use airlock_nix_core::identity::LockHash;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
 };
+
+/// Shape of simple host-store command acknowledgments.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum HostReply {
+    Labeled {
+        /// Whether host partition labeling finished.
+        labeled: bool,
+    },
+    BootSystem {
+        /// System referenced by the running kernel command line.
+        system: String,
+    },
+    Mounted {
+        /// Whether the selected writable overlay was attached.
+        mounted: bool,
+    },
+    Installed {
+        /// System for which the boot entry was installed.
+        installed: String,
+    },
+    Sealed {
+        /// Whether the boot selection was sealed.
+        sealed: bool,
+    },
+    Bound {
+        /// Host store system whose machine binding was published.
+        bound: String,
+    },
+    Checkpoint {
+        /// Outcome when the existing binding remains in place.
+        checkpoint: &'static str,
+        /// Current host store system.
+        system: StorePath,
+    },
+}
+
+#[derive(Serialize)]
+struct CapacityReport {
+    /// Host-store status protocol.
+    schema: &'static str,
+    /// Total allocated bytes under the pool.
+    pool_allocated_bytes: u64,
+    /// Bytes allocated in the writable overlay.
+    upper_allocated_bytes: u64,
+    /// Bytes retained with per-generation host state.
+    generation_state_allocated_bytes: u64,
+    /// Bytes allocated to the independent recovery store.
+    recovery_allocated_bytes: u64,
+}
 
 /// Parsed store request, validated by the application's single command parser.
 #[derive(Args)]
@@ -203,14 +254,16 @@ pub(super) fn run(command: Request) -> Result<Value> {
                     "boot menu publication failed"
                 );
             }
-            Ok(json!({"labeled": true}))
+            Ok(serde_json::to_value(HostReply::Labeled { labeled: true })?)
         }
         Operation::BootSystem { cmdline } => {
             let cmdline = match cmdline {
                 Some(cmdline) => cmdline,
                 None => fs::read_to_string("/proc/cmdline")?,
             };
-            Ok(json!({"system": host_boot::boot_system(&cmdline)?}))
+            Ok(serde_json::to_value(HostReply::BootSystem {
+                system: host_boot::boot_system(&cmdline)?,
+            })?)
         }
         Operation::BootMenu {
             dry_run,
@@ -235,12 +288,14 @@ pub(super) fn run(command: Request) -> Result<Value> {
         }
         Operation::MountOverlay { sysroot } => {
             host_boot::mount_overlay(&sysroot)?;
-            Ok(json!({"mounted":true}))
+            Ok(serde_json::to_value(HostReply::Mounted { mounted: true })?)
         }
         Operation::InstallBoot { system } => {
             entry(&system)?;
             command_process(&system, &command.expected, pool, esp, command.offline)?;
-            Ok(json!({"installed":system}))
+            Ok(serde_json::to_value(HostReply::Installed {
+                installed: system.to_string(),
+            })?)
         }
         Operation::InstallBootIsolated {
             system,
@@ -265,7 +320,9 @@ pub(super) fn run(command: Request) -> Result<Value> {
                 &esp.join("loader"),
                 pool,
             )?;
-            Ok(json!({"installed":system}))
+            Ok(serde_json::to_value(HostReply::Installed {
+                installed: system.to_string(),
+            })?)
         }
         Operation::Publish { system } => {
             ensure!(
@@ -274,13 +331,15 @@ pub(super) fn run(command: Request) -> Result<Value> {
             );
             Ok(serde_json::to_value(host::publish_live(&system)?)?)
         }
-        Operation::Status => Ok(json!({
-            "schema": "airlock.host-store.status.v1",
-            "pool_allocated_bytes": host::allocated(pool)?,
-            "upper_allocated_bytes": host::allocated(&storage.join("active/upper"))?,
-            "generation_state_allocated_bytes": host::allocated(&storage.join("generations"))?,
-            "recovery_allocated_bytes": host::allocated(Path::new("/var/lib/airlock/recovery-store"))?,
-        })),
+        Operation::Status => Ok(serde_json::to_value(CapacityReport {
+            schema: "airlock.host-store.status.v1",
+            pool_allocated_bytes: host::allocated(pool)?,
+            upper_allocated_bytes: host::allocated(&storage.join("active/upper"))?,
+            generation_state_allocated_bytes: host::allocated(&storage.join("generations"))?,
+            recovery_allocated_bytes: host::allocated(Path::new(
+                "/var/lib/airlock/recovery-store",
+            ))?,
+        })?),
         operation => {
             ensure_pool(pool)?;
             let _lock = PoolLock::acquire(&pool.join("admission.lock"))?;
@@ -316,13 +375,15 @@ pub(super) fn run(command: Request) -> Result<Value> {
                 Operation::SealBoot { keep_default } => {
                     command.expected.check(pool, None)?;
                     boot_artifacts::seal(pool, esp, keep_default, firmware)?;
-                    Ok(json!({"sealed":true}))
+                    Ok(serde_json::to_value(HostReply::Sealed { sealed: true })?)
                 }
                 Operation::BindMachine { system } => {
                     command.expected.check(pool, Some(&system))?;
                     let record = host::validate(pool, pool, &system, false)?;
                     host_machine::save(pool, storage, machine, &record)?;
-                    Ok(json!({"bound":system}))
+                    Ok(serde_json::to_value(HostReply::Bound {
+                        bound: system.to_string(),
+                    })?)
                 }
                 Operation::CheckpointMachine => {
                     let raw: HostReceipt = read(&pool.join("host/running.json"))?;
@@ -334,13 +395,21 @@ pub(super) fn run(command: Request) -> Result<Value> {
                         let manifest: crate::model::Manifest =
                             read(&selection.release.as_path().join("release.json"))?;
                         if manifest.host != record.system {
-                            return Ok(json!({"checkpoint":"unchanged","system":record.system}));
+                            return Ok(serde_json::to_value(HostReply::Checkpoint {
+                                checkpoint: "unchanged",
+                                system: record.system.clone(),
+                            })?);
                         }
                     }
                     if !host_machine::checkpoint(pool, storage, machine, &checked)? {
-                        return Ok(json!({"checkpoint":"unchanged","system":record.system}));
+                        return Ok(serde_json::to_value(HostReply::Checkpoint {
+                            checkpoint: "unchanged",
+                            system: record.system.clone(),
+                        })?);
                     }
-                    Ok(json!({"bound":record.system}))
+                    Ok(serde_json::to_value(HostReply::Bound {
+                        bound: record.system.to_string(),
+                    })?)
                 }
                 _ => unreachable!("handled before acquiring pool lock"),
             }

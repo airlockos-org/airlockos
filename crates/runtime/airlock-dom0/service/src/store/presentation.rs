@@ -4,7 +4,8 @@
 use super::fs::*;
 use airlock_machine_core::development::BootSource;
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path};
 
 pub(super) fn fields(text: &str) -> BTreeMap<String, String> {
@@ -185,6 +186,7 @@ pub(super) fn clear_saved_default() -> Result<()> {
 }
 
 /// One menu choice with explicit VM-independent host boot identity.
+#[derive(Serialize)]
 struct MenuEntry {
     // Loader entry file selected for this generation and role.
     path: std::path::PathBuf,
@@ -272,6 +274,14 @@ fn classified(entries: &Path, store: &Path) -> Result<Vec<MenuEntry>> {
     Ok(output)
 }
 
+#[derive(Serialize)]
+struct BootMenuReport<'a, Name> {
+    /// File name selected by the boot loader.
+    default: Name,
+    /// Ordered boot menu entries and the systems they identify.
+    entries: &'a [MenuEntry],
+}
+
 pub(super) fn configure_menu(
     esp: &Path,
     store: &Path,
@@ -341,9 +351,11 @@ pub(super) fn configure_menu(
         )?;
         formatted.push((&entry.path, formatted_text));
     }
-    let receipt = json!({"default": current.path.file_name().context("invalid selected entry")?, "entries": selected.iter().map(|e|json!({"path":e.path,"generation":e.generation,"role":e.role,"system":e.system})).collect::<Vec<_>>()});
     if dry_run {
-        return Ok(receipt);
+        return Ok(serde_json::to_value(BootMenuReport {
+            default: current.path.file_name().context("invalid selected entry")?,
+            entries: &selected,
+        })?);
     }
     if let Some(profile) = recovery_profile.filter(|_| {
         !recovery
@@ -407,7 +419,8 @@ pub(super) fn configure_menu(
         lines.push(format!("preferred {name}"));
     }
     atomic(&loader, format!("{}\n", lines.join("\n")).as_bytes(), 0o644)?;
-    Ok(
-        json!({"default":name,"entries":selected.iter().map(|e|json!({"path":e.path,"generation":e.generation,"role":e.role,"system":e.system})).collect::<Vec<_>>()}),
-    )
+    Ok(serde_json::to_value(BootMenuReport {
+        default: name,
+        entries: &selected,
+    })?)
 }
