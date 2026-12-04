@@ -22,7 +22,6 @@ use airlock_nix_core::{
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
@@ -244,7 +243,51 @@ pub(super) struct DeploymentReport {
     artifacts: BTreeMap<String, String>,
     /// Optional copies of diagnostic evidence.
     #[serde(flatten)]
-    details: BTreeMap<String, Value>,
+    details: DeploymentDetails,
+}
+
+/// Diagnostic receipts embedded in the deployment archive under their artifact names.
+#[derive(Deserialize, Serialize)]
+struct DeploymentDetails {
+    /// Result of validating and archiving the candidate.
+    archive: Option<ArchiveEvidence>,
+    /// Result of setting up the evaluated machine topology.
+    setup: Option<SetupEvidence>,
+    /// Result of applying the resolved host configuration.
+    system_apply: Option<ApplyReceipt>,
+    /// Systemd operations attempted during host configuration.
+    systemd_actions: Option<ServiceActions>,
+    /// Builds attempted for Linux guests.
+    nix_domain_builds: Option<build::BuildReport>,
+    /// Resolved guest artifact references.
+    nix_domain_materializations: Option<DomainMaterializations>,
+    /// Unsupported backends seen by the resolver.
+    unsupported_domain_backends: Option<BackendReport>,
+    /// Result of checking references in the evaluated topology.
+    domain_references: Option<ReferenceReport>,
+}
+
+impl DeploymentDetails {
+    /// Read each local receipt using the same type as the apply result.
+    fn read(operation: &Operation) -> Self {
+        let file = |name| operation.file(name);
+        Self {
+            archive: crate::state::read(&file("config-archive.json")).ok(),
+            setup: crate::state::read(&file("setup-config.json")).ok(),
+            system_apply: crate::state::read(&file("config-system-apply.json")).ok(),
+            systemd_actions: crate::state::read(&file("config-system-systemd-actions.json")).ok(),
+            nix_domain_builds: crate::state::read(&file("config-apply-nix-domain-builds.json")).ok(),
+            nix_domain_materializations: crate::state::read(&file(
+                "config-apply-nix-domain-materializations.json",
+            ))
+            .ok(),
+            unsupported_domain_backends: crate::state::read(&file(
+                "config-apply-unsupported-domain-backends.json",
+            ))
+            .ok(),
+            domain_references: crate::state::read(&file("config-apply-domain-references.json")).ok(),
+        }
+    }
 }
 
 /// Candidate archival evidence can describe an authenticated archive or a failed attempt.
@@ -344,28 +387,16 @@ impl Apply {
     /// Publish the compatibility apply receipt with both paths and embedded observations.
     fn receipt(&self, status: CheckStatus, reason: &str) -> Result<ApplyReport> {
         let file = |name| self.operation.file(name);
+        let details = DeploymentDetails::read(&self.operation);
         let reports = ApplyReports {
-            archive: crate::state::read(&file("config-archive.json")).ok(),
-            setup: crate::state::read(&file("setup-config.json")).ok(),
-            system_apply_result: crate::state::read(&file("config-system-apply.json")).ok(),
-            systemd_actions_result: crate::state::read(&file("config-system-systemd-actions.json"))
-                .ok(),
-            nix_domain_builds_result: crate::state::read(&file(
-                "config-apply-nix-domain-builds.json",
-            ))
-            .ok(),
-            nix_domain_materializations_result: crate::state::read(&file(
-                "config-apply-nix-domain-materializations.json",
-            ))
-            .ok(),
-            unsupported_domain_backends_result: crate::state::read(&file(
-                "config-apply-unsupported-domain-backends.json",
-            ))
-            .ok(),
-            domain_references_result: crate::state::read(&file(
-                "config-apply-domain-references.json",
-            ))
-            .ok(),
+            archive: details.archive,
+            setup: details.setup,
+            system_apply_result: details.system_apply,
+            systemd_actions_result: details.systemd_actions,
+            nix_domain_builds_result: details.nix_domain_builds,
+            nix_domain_materializations_result: details.nix_domain_materializations,
+            unsupported_domain_backends_result: details.unsupported_domain_backends,
+            domain_references_result: details.domain_references,
             deployment: crate::state::read(&file("config-deployment.json")).ok(),
             deployment_archive: crate::state::read(&file("config-vault-deployment-archive.json"))
                 .ok(),
@@ -632,9 +663,9 @@ impl Apply {
             validator: self.request.validator.clone(),
             vault: self.request.vault.clone(),
             artifacts: BTreeMap::new(),
-            details: BTreeMap::new(),
+            details: DeploymentDetails::read(&self.operation),
         };
-        for (key, file, member) in ARTIFACTS {
+        for (key, _, member) in ARTIFACTS {
             let key = match *key {
                 "system" => "resolved_system",
                 "validated_system" => "system",
@@ -643,22 +674,6 @@ impl Apply {
             record
                 .artifacts
                 .insert(key.to_owned(), (*member).to_owned());
-            if [
-                "archive",
-                "setup",
-                "system_apply",
-                "systemd_actions",
-                "nix_domain_builds",
-                "nix_domain_materializations",
-                "unsupported_domain_backends",
-                "domain_references",
-            ]
-            .contains(&key)
-            {
-                record
-                    .details
-                    .insert(key.to_owned(), io::optional(&self.operation.file(file)));
-            }
         }
         record.artifacts.insert("apply".into(), "apply.json".into());
         io::save(&self.operation.file("config-deployment.json"), &record)?;

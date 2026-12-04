@@ -3,7 +3,6 @@
 use crate::process::{Files, Runner};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::Value;
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -37,11 +36,6 @@ pub(super) fn setting(key: &str, default: &str) -> String {
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| default.into())
-}
-
-/// Read an optional informational receipt; absence or invalid JSON remains visibly null.
-pub(super) fn optional(path: &Path) -> Value {
-    crate::state::read(path).unwrap_or(Value::Null)
 }
 
 /// Publish one complete informational JSON receipt, without claiming filesystem durability.
