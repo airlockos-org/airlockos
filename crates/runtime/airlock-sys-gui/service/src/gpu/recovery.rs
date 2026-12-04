@@ -71,6 +71,9 @@ struct RecoveryReport {
     /// Bounded kernel journal result checked before requesting a reset.
     #[serde(skip_serializing_if = "Option::is_none")]
     recent_kernel: Option<RecentKernel>,
+    /// Per-connector panel self-refresh observations or an evidence-budget error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    psr: Option<PsrCapture>,
     /// Actual reset helper result checked before allowing a desktop restart.
     #[serde(skip_serializing_if = "Option::is_none")]
     reset: Option<Observation>,
@@ -90,6 +93,37 @@ enum RecentKernel {
         /// Reason the capture could not be retained.
         error: String,
     },
+}
+
+/// Panel self-refresh observations are keyed by the inspected debugfs paths.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum PsrCapture {
+    /// Output omitted when the evidence budget was exceeded.
+    Omitted {
+        /// Reason the capture was omitted.
+        error: String,
+    },
+    /// Bounded command results for each available panel attribute.
+    Captured(BTreeMap<String, Observation>),
+}
+
+#[derive(Serialize)]
+struct ResetClaim<'a> {
+    /// Boot in which this one-use claim was written.
+    boot_id: Uuid,
+    /// Process that owns the reset attempt.
+    pid: u32,
+    /// Durable recovery report associated with the reset.
+    report: &'a Path,
+}
+
+#[derive(Serialize)]
+struct DesktopRestartClaim<'a> {
+    /// Boot in which desktop restart was claimed.
+    boot_id: Uuid,
+    /// Durable report for the restart attempt.
+    report: &'a Path,
 }
 
 fn path(key: &str, default: &str) -> PathBuf {
@@ -205,6 +239,10 @@ fn capture_record(record: &Path, report: &mut RecoveryReport, key: &str) -> Resu
             report.recent_kernel = Some(RecentKernel::Omitted {
                 error: error.into(),
             });
+        } else if key == "psr" {
+            report.psr = Some(PsrCapture::Omitted {
+                error: error.into(),
+            });
         } else {
             report
                 .diagnostics
@@ -282,7 +320,7 @@ fn capture(directory: &Path, report: &mut RecoveryReport, record: &Path) -> Resu
         );
         capture_record(record, report, key)?;
     }
-    report.diagnostics.insert("psr".into(), json!({}));
+    report.psr = Some(PsrCapture::Captured(BTreeMap::new()));
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         if !entry.file_name().to_string_lossy().starts_with("eDP-") {
@@ -292,13 +330,11 @@ fn capture(directory: &Path, report: &mut RecoveryReport, record: &Path) -> Resu
             let file = entry.path().join(name);
             if file.try_exists()? {
                 let key = file.to_str().context("non-UTF-8 PSR path")?;
-                let result = serde_json::to_value(diagnostic("cat", &[key], deadline)?)?;
-                report
-                    .diagnostics
-                    .get_mut("psr")
-                    .and_then(Value::as_object_mut)
-                    .context("missing PSR diagnostics")?
-                    .insert(key.into(), result);
+                let result = diagnostic("cat", &[key], deadline)?;
+                let Some(PsrCapture::Captured(observations)) = &mut report.psr else {
+                    anyhow::bail!("missing PSR diagnostics");
+                };
+                observations.insert(key.into(), result);
                 capture_record(record, report, "psr")?;
             }
         }
@@ -375,7 +411,11 @@ pub(super) fn reset() -> Result<()> {
     );
     support::save(
         &consumed,
-        &json!({"boot_id":boot()?,"report":marker.report,"pid":std::process::id()}),
+        &ResetClaim {
+            boot_id: boot()?,
+            pid: std::process::id(),
+            report: &marker.report,
+        },
     )?;
     let mut byte = [0u8; 1];
     let _ = file.read(&mut byte)?;
@@ -426,6 +466,7 @@ pub(super) fn execute(action: Action, confirmed: bool) -> Result<()> {
         status: RecoveryStatus::Capturing,
         recent_kernel: None,
         reset: None,
+        psr: None,
         diagnostics: BTreeMap::new(),
     };
     support::save(&file, &report)?;
@@ -515,7 +556,13 @@ pub(super) fn execute(action: Action, confirmed: bool) -> Result<()> {
                         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
                     "desktop restart already attempted this boot"
                 );
-                support::save(&claim, &json!({"report":file,"boot_id":boot()?}))?;
+                support::save(
+                    &claim,
+                    &DesktopRestartClaim {
+                        boot_id: boot()?,
+                        report: &file,
+                    },
+                )?;
                 let restart = command(
                     "systemctl",
                     &["restart", "display-manager"],

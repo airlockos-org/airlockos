@@ -120,10 +120,17 @@ fn namespace_capture_and_reset_authorization() -> Result<()> {
 #[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]
 fn namespace_reset_and_desktop_restart_cannot_replay() -> Result<()> {
     let recovery = Recovery::new()?;
+    let panel = recovery.peers.path(format!("debug/{GPU}/eDP-1"));
+    fs::create_dir(&panel)?;
+    fs::write(panel.join("psr_state"), "fixture state")?;
     let result: Value = serde_json::from_slice(&recovery.run("recover", true)?.checked()?)?;
     assert_eq!(result["physical_recovery_verified"], false);
     let (path, mut report) = recovery.report()?;
     assert_eq!(report["reset"]["returncode"], 0);
+    assert_eq!(
+        report["psr"][format!("/var/lib/airlock/debug/{GPU}/eDP-1/psr_state")]["returncode"],
+        0
+    );
     assert!(recovery.peers.path("run/reset-started.json").exists());
     recovery.rejects("recover", true, "already attempted")?;
     report["status"] = json!("reset-requested");
