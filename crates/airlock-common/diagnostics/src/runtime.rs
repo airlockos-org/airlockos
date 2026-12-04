@@ -6,7 +6,7 @@ mod process;
 use crate::{authority, *};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open, openat};
-use serde_json::{Value, json};
+use serde::Serialize;
 use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
@@ -331,8 +331,67 @@ fn reader_command(reader: &Reader, options: &ReadOptions, boot: &str) -> Result<
     Ok(command)
 }
 
+/// Journal record containing access metadata, with no command or query payload.
+#[derive(Serialize)]
+struct AuditEvent<'a> {
+    /// Audit contract version.
+    schema: &'static str,
+    /// Phase-specific evidence.
+    #[serde(flatten)]
+    kind: AuditKind<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+enum AuditKind<'a> {
+    Refused(AccessAudit<'a>),
+    AuthorizedAutomatic(AccessAudit<'a>),
+    Finished(AccessAudit<'a>),
+    Relay {
+        /// Client correlation identity for the relayed request.
+        request: &'a RequestId,
+        /// Authenticated Qubes caller.
+        caller: &'a CallerId,
+        /// Destination authorized by the self-relay gate.
+        target: &'a str,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AuditedOperation {
+    Catalog,
+    Read,
+}
+
+#[derive(Serialize)]
+struct AccessAudit<'a> {
+    /// Client correlation identity.
+    request: &'a RequestId,
+    /// Authenticated Qubes caller.
+    caller: &'a CallerId,
+    /// Configured target before reading any evidence.
+    target: &'a TargetId,
+    /// Named source when collecting evidence.
+    source: Option<&'a SourceId>,
+    /// Catalog or read, with request parameters excluded.
+    operation: &'a AuditedOperation,
+    /// Outcome observed at this phase.
+    outcome: Outcome,
+}
+
+impl<'a> AuditEvent<'a> {
+    fn new(kind: AuditKind<'a>) -> Self {
+        Self {
+            schema: "airlock.diagnostics-audit.v1",
+            kind,
+        }
+    }
+}
+
 /// Audit only access metadata; never duplicate evidence, reasons or query contents into logs.
-fn audit(event: &Value) -> Result<()> {
+fn audit(event: &AuditEvent<'_>) -> Result<()> {
+    let event = serde_json::to_string(event)?;
     let socket = UnixDatagram::unbound()?;
     socket.set_nonblocking(true)?;
     socket.connect("/run/systemd/journal/socket")?;
@@ -347,7 +406,7 @@ fn handle(
     config: &ServerConfig,
     caller: &CallerId,
     query: Query,
-    log: impl Fn(&Value) -> Result<()>,
+    log: impl Fn(&AuditEvent<'_>) -> Result<()>,
 ) -> Response {
     let mut response = Response {
         schema: RESPONSE_SCHEMA.into(),
@@ -365,28 +424,37 @@ fn handle(
         lossy: false,
     };
     let operation = match &query.action {
-        Operation::Catalog {} => "catalog",
-        Operation::Read { .. } => "read",
+        Operation::Catalog {} => AuditedOperation::Catalog,
+        Operation::Read { .. } => AuditedOperation::Read,
     };
     let source = match &query.action {
         Operation::Catalog {} => None,
         Operation::Read { source, .. } => Some(source.clone()),
     };
-    let event = |phase: &str, outcome: Outcome| {
-        json!({"schema":"airlock.diagnostics-audit.v1", "request":response.id,
-        "caller":caller,"target":config.target,"source":source,"operation":operation,"phase":phase,"outcome":outcome})
+    let query_id = query.id.clone();
+    let event = |outcome| AccessAudit {
+        request: &query_id,
+        caller,
+        target: &config.target,
+        source: source.as_ref(),
+        operation: &operation,
+        outcome,
     };
 
     let plan = match ReadPlan::check(config, caller, query) {
         Ok(plan) => plan,
         Err(_) => {
-            let _ = log(&event("refused", Outcome::Denied));
+            let _ = log(&AuditEvent::new(AuditKind::Refused(event(Outcome::Denied))));
             response.stderr = "diagnostic caller, target, source, parameters or approval policy refused the request".into();
             return response;
         }
     };
     // A full or unavailable audit channel prevents evidence access rather than silently bypassing it.
-    if log(&event("authorized_automatic", Outcome::Complete)).is_err() {
+    if log(&AuditEvent::new(AuditKind::AuthorizedAutomatic(event(
+        Outcome::Complete,
+    ))))
+    .is_err()
+    {
         response.outcome = Outcome::Unavailable;
         response.stderr = "diagnostic access audit is unavailable".into();
         return response;
@@ -420,10 +488,9 @@ fn handle(
     }
     response.finished_ms = now();
     // A failed completion acknowledgment cannot erase the already-recorded access.
-    let _ = log(
-        &json!({"schema":"airlock.diagnostics-audit.v1","phase":"finished","request":response.id,
-        "caller":caller,"target":config.target,"source":source,"operation":operation,"outcome":response.outcome}),
-    );
+    let _ = log(&AuditEvent::new(AuditKind::Finished(event(
+        response.outcome,
+    ))));
     response
 }
 
@@ -583,9 +650,11 @@ pub fn relay() -> Result<()> {
         query.target.as_str().to_owned(),
     )
     .context("diagnostic relay may only return to its authenticated observer")?;
-    audit(
-        &json!({"schema":"airlock.diagnostics-audit.v1","phase":"relay","request":query.id,"caller":caller,"target":permission.target()}),
-    )?;
+    audit(&AuditEvent::new(AuditKind::Relay {
+        request: &query.id,
+        caller: &caller,
+        target: permission.target(),
+    }))?;
     let mut command = Command::new("/run/current-system/sw/bin/qrexec-client");
     command
         .args([

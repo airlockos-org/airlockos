@@ -49,8 +49,8 @@ fn approval_precedes_reads_and_binds_full_request() {
     let caller: CallerId = "usr-assistant".parse().unwrap();
     let original = query(&config);
     let events = RefCell::new(Vec::new());
-    let log = |event: &Value| {
-        events.borrow_mut().push(event.clone());
+    let log = |event: &AuditEvent<'_>| {
+        events.borrow_mut().push(serde_json::to_value(event)?);
         Ok(())
     };
 
