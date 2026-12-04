@@ -1,6 +1,7 @@
 //! Stable source-image binding for immutable baselines and two-boot activation tests.
 
 use super::*;
+use serde_json::value::RawValue;
 use std::os::unix::fs::PermissionsExt;
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -378,8 +379,8 @@ pub(super) fn boot_flow(context: &Context) -> Result<()> {
     let attribute = setting("AIRLOCK_VM_IMAGE_ATTR", "airlock-vm-gui-config-dev-image");
     let directory = path("AIRLOCK_VM_DIR", airlock_dev_paths::root()?.join("vm"));
     fs::create_dir_all(&directory)?;
-    let mut stage = Value::Null;
-    let mut verify = Value::Null;
+    let mut stage: Option<Box<RawValue>> = None;
+    let mut verify: Option<Box<RawValue>> = None;
     let mut expected = String::new();
     let result: Result<()> = (|| {
         let source = super::image::resolve(
@@ -406,9 +407,9 @@ pub(super) fn boot_flow(context: &Context) -> Result<()> {
             ("AIRLOCK_CONFIG_DOM0_SYSTEM_SWITCH_ACTION", "boot".into()),
         ]);
         runner(context, &first)?;
-        stage = support::json(&context.logs.join("vm-gui-config-vms-smoke.json"))?;
-        context.save("vm-config-boot-activate-stage.json", &stage)?;
-        let evidence = <BootStage as serde::Deserialize>::deserialize(&stage)?;
+        let document = stage.insert(support::json(&context.logs.join("vm-gui-config-vms-smoke.json"))?);
+        context.save("vm-config-boot-activate-stage.json", &*document)?;
+        let evidence: BootStage = serde_json::from_str(document.get())?;
         let apply = evidence.dom0_system_apply;
         expected = apply.host_system_source;
         ensure!(!expected.is_empty(), "stage omitted host system source");
@@ -435,9 +436,9 @@ pub(super) fn boot_flow(context: &Context) -> Result<()> {
             ("AIRLOCK_EXPECTED_HOST_SYSTEM_SOURCE", expected.clone()),
         ]);
         runner(context, &second)?;
-        verify = support::json(&context.logs.join("vm-gui-config-boot-verify.json"))?;
-        context.save("vm-config-boot-activate-verify.json", &verify)?;
-        let evidence = <BootVerification as serde::Deserialize>::deserialize(&verify)?;
+        let document = verify.insert(support::json(&context.logs.join("vm-gui-config-boot-verify.json"))?);
+        context.save("vm-config-boot-activate-verify.json", &*document)?;
+        let evidence: BootVerification = serde_json::from_str(document.get())?;
         let host = evidence.status_json.host_generation;
         ensure!(
             evidence.schema == "airlock.config-boot-verify.v1"
@@ -464,9 +465,9 @@ pub(super) fn boot_flow(context: &Context) -> Result<()> {
         /// Staged NixOS generation expected to boot.
         expected_host_system_source: String,
         /// Full first-boot report, retained for failure diagnosis.
-        stage: Value,
+        stage: Option<Box<RawValue>>,
         /// Full second-boot report, retained for failure diagnosis.
-        verify: Value,
+        verify: Option<Box<RawValue>>,
     }
 
     let record = ActivationReport {

@@ -12,6 +12,7 @@ use airlock_nix_core::{
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+#[cfg(test)]
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -161,8 +162,8 @@ fn space(report: &str) -> Result<u64> {
 
 /// Original admission document whose shape was checked before transport.
 pub(super) struct ReceiptDocument(
-    /// Preserved optional fields and extensions from the sender.
-    Value,
+    /// Original bounded JSON bytes, including optional fields and sender extensions.
+    Vec<u8>,
 );
 
 pub(super) fn receipt(target: &str, path: &str) -> Result<ReceiptDocument> {
@@ -172,26 +173,22 @@ pub(super) fn receipt(target: &str, path: &str) -> Result<ReceiptDocument> {
     );
     let bytes =
         support::output(Command::new("ssh").args(["--", target, &join(&["cat", "--", path])]))?;
-    let value: Value = airlock_nix_core::runtime::decode(&bytes)?;
-    // Check the shared wire shape before uploading. Keep the original fields
-    // for transport so optional and extension fields reach dom0 as sent.
-    let _: AdmissionReceipt = serde::Deserialize::deserialize(&value)
+    ensure!(bytes.len() <= 4 * 1024 * 1024, "admission receipt exceeds limit");
+    let _: AdmissionReceipt = airlock_nix_core::runtime::decode(&bytes)
         .context("invalid usr-assistant admission receipt")?;
-    Ok(ReceiptDocument(value))
+    Ok(ReceiptDocument(bytes))
 }
 
 pub(super) fn install_receipt(session: &mut Session, receipt: &ReceiptDocument) -> Result<String> {
     upload_document(session, &receipt.0)
 }
 
-fn upload_document(session: &mut Session, value: &Value) -> Result<String> {
-    let mut bytes = serde_json::to_vec_pretty(value)?;
-    bytes.push(b'\n');
+fn upload_document(session: &mut Session, bytes: &[u8]) -> Result<String> {
     ensure!(
         bytes.len() <= 4 * 1024 * 1024,
         "admission receipt exceeds limit"
     );
-    let digest = support::digest(&bytes);
+    let digest = support::digest(bytes);
     let encoded = STANDARD.encode(bytes);
     let destination = format!("/var/lib/airlock/machine/receipts/{digest}.json");
     let temporary = format!("{destination}.new-{}", transport::nonce()?);

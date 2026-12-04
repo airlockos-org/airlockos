@@ -702,7 +702,7 @@ pub(super) fn execute(context: &Context) -> Result<()> {
                 &BTreeMap::new(),
             )?;
         } else if let Ok(record) =
-            support::json::<Value>(&context.logs.join("vm-gui-setup-config-boot.json"))
+            support::json::<Box<serde_json::value::RawValue>>(&context.logs.join("vm-gui-setup-config-boot.json"))
         {
             context.save("vm-gui-setup-config.json", &record)?;
         } else {

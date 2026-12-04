@@ -2,7 +2,6 @@
 
 use airlock_nix_core::{configuration::CandidateManifest, identity::GitRevision, runtime::process};
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
 use std::{
     collections::BTreeSet,
     fs::{self, File},
@@ -23,7 +22,7 @@ pub(super) fn path(key: &str, fallback: &Path) -> PathBuf {
 }
 
 /// Read bounded, duplicate-key-free JSON from a regular protocol artifact.
-pub(super) fn read(path: &Path) -> Result<Value> {
+pub(super) fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(airlock_nix_core::state::read_json(path, 16 * 1024 * 1024)?)
 }
 

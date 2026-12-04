@@ -265,7 +265,8 @@ pub(super) fn validate(config: &Config, contract: &std::path::Path) -> Result<()
     );
     if let Err(error) = result {
         if result_path.is_file() {
-            println!("{record}", record = io::read(&result_path)?);
+            let evidence: ValidationRecord = io::read(&result_path)?;
+            println!("{record}", record = serde_json::to_string(&evidence)?);
         }
         return Err(error);
     }
