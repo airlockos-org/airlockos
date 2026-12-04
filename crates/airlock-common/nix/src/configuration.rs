@@ -983,19 +983,99 @@ fn null_settings<'de, D: serde::Deserializer<'de>>(
 #[derive(Deserialize, Serialize)]
 pub struct MaterializedBackend {
     /// Immutable guest system source.
-    pub system: Option<Value>,
+    pub system: Option<MaterializedArtifact>,
     /// Kernel selection and its source.
-    pub kernel: Option<Value>,
+    pub kernel: Option<topology::BootComponent>,
     /// Optional initrd declaration.
-    pub initrd: Option<Value>,
+    pub initrd: Option<topology::BootComponent>,
     /// Optional kernel modules declaration.
-    pub modules: Option<Value>,
+    pub modules: Option<topology::BootComponent>,
     /// Root image declaration.
-    pub root: Option<Value>,
+    pub root: Option<MaterializedArtifact>,
     /// Immutable store declaration.
-    pub store: Option<Value>,
+    pub store: Option<MaterializedArtifact>,
     /// Persistent and volatile state declarations.
-    pub state: Option<Value>,
+    pub state: Option<topology::PrivateState>,
+}
+
+/// Source and layout metadata for a materialized system, root image, or store view.
+#[derive(Deserialize, Serialize)]
+pub struct MaterializedArtifact {
+    /// Resolved artifact path included in the report.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source: Option<Option<String>>,
+    /// Declared source reference before materialization.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_ref: Option<Option<topology::ArtifactReference>>,
+    /// Image or store layout selected by the evaluator.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mode: Option<Option<String>>,
+    /// Whether the backing device is mounted read-only.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub read_only: Option<Option<bool>>,
+    /// Guest mountpoint for the reported store view.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mountpoint: Option<Option<String>>,
+    /// Guest-facing block device backing the store view.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub device: Option<Option<String>>,
+    /// Guest-facing block device supplying store data.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub blob_device: Option<Option<String>>,
+    /// Device name emitted under the evaluator’s alternate key.
+    #[serde(
+        rename = "blobDevice",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub legacy_blob_device: Option<Option<String>>,
+    /// Driver selected for the store view.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub view_backend: Option<Option<String>>,
+    /// Driver name emitted under the evaluator’s alternate key.
+    #[serde(
+        rename = "viewBackend",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub legacy_view_backend: Option<Option<String>>,
+    /// Other evaluator fields retained in the descriptive report.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 impl MaterializedDomain {

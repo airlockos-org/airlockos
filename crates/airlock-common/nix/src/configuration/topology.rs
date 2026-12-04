@@ -2,7 +2,8 @@
 
 use super::system::SourceDescriptor;
 use crate::wire::string_enum;
-use serde::{Deserialize, de::IgnoredAny};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 string_enum! {
@@ -160,5 +161,125 @@ impl LinuxSources {
         ]
         .into_iter()
         .filter_map(|(component, source)| Some((component, source.as_ref()?)))
+    }
+}
+
+/// Deferred reference retained in an evaluated artifact declaration.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ArtifactReference {
+    #[serde(rename = "type")]
+    /// Protocol used to resolve the reference.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    kind: Option<Option<String>>,
+    /// Attribute selected from the reviewed source.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    attr: Option<Option<String>>,
+    /// Optional path below the resolved output.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    subpath: Option<Option<String>>,
+    /// Evaluator extensions carried into configuration comparison.
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+/// Optional initrd or modules declaration alongside a Linux kernel.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BootComponent {
+    /// Configured component name, when present.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    name: Option<Option<String>>,
+    /// Resolved path supplying the boot component.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    source: Option<Option<String>>,
+    /// Source to resolve before this artifact can be used.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    source_ref: Option<Option<ArtifactReference>>,
+    /// Additional fields supplied by the evaluator.
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+/// Declared private-volume identity and capacity for a Linux guest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateState {
+    /// Named private volume or explicit legacy boolean. Null and omission both select no name.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    persistent: Option<Option<PrivateVolumeSetting>>,
+    /// Optional minimum capacity in bytes. Preserve the evaluator's explicit null.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    persistent_size: Option<Option<u64>>,
+    /// Optional volatile-volume identity emitted by the evaluator.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    volatile: Option<Option<String>>,
+    /// Other state settings retained for exact comparison of complete declarations.
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+impl PrivateState {
+    /// Borrow the explicit persistent volume selection, when present.
+    pub fn private_volume(&self) -> Option<&PrivateVolumeSetting> {
+        self.persistent.as_ref()?.as_ref()
+    }
+
+    /// Return the requested minimum capacity in bytes, if the topology supplies it.
+    pub fn minimum_size(&self) -> Option<u64> {
+        self.persistent_size.flatten()
+    }
+}
+
+/// Persistent volume configuration accepted by current and historical topology readers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PrivateVolumeSetting {
+    /// Private backing identifier declared by the topology authoring code.
+    Named(String),
+    /// Older explicit enablement used before the topology supplied a volume name.
+    Enabled(bool),
+}
+
+impl PrivateVolumeSetting {
+    /// Whether the declaration selects persistent private storage.
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            Self::Named(_) => true,
+            Self::Enabled(enabled) => *enabled,
+        }
     }
 }
