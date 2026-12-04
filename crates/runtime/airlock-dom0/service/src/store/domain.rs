@@ -16,7 +16,7 @@ use super::{
 };
 use crate::model::{
     GenerationReceipt, ImmutableVolumeDeclaration, InstallationObservations, InstallationSchema,
-    InstalledStorageReceipt,
+    InstalledStorageReceipt, guest_store_layout,
 };
 use airlock_machine_core::qubes_snapshot::SnapshotCheck;
 use airlock_nix_core::{
@@ -131,11 +131,14 @@ pub(super) fn verify_snapshot(domain: &GuestName, request: SnapshotCheck) -> Res
     );
     ensure!(
         snapshot.feature("airlock-store-source") == source
-            && snapshot.feature("airlock-store-mode") == "shared-closure"
-            && snapshot.feature("airlock-store-view-backend") == "erofs-objectmap",
+            && snapshot.feature("airlock-store-mode") == guest_store_layout::MODE
+            && snapshot.feature("airlock-store-view-backend") == guest_store_layout::BACKEND,
         "prepared store feature mismatch"
     );
-    let mut expected = vec![("store", "xvde"), ("store-data", "xvdf")];
+    let mut expected = vec![
+        ("store", guest_store_layout::DEVICE),
+        ("store-data", guest_store_layout::BLOB_DEVICE),
+    ];
     if ["usr-assistant", "sys-ctrl"].contains(&domain.as_str()) {
         expected.extend([("builder-store", "xvdg"), ("builder-data", "xvdh")]);
     }
@@ -330,6 +333,17 @@ fn admit(args: &Ensure) -> Result<GenerationReceipt> {
 /// Reuse the exact current boot identity or attach an approved successor to a stopped VM.
 pub(super) fn ensure(args: &Ensure) -> Result<InstalledStorageReceipt> {
     let target = &args.target;
+    ensure!(
+        guest_store_layout::supported(
+            &args.mode,
+            &target.device,
+            &target.blob_device,
+            &target.mountpoint,
+            &args.view_backend,
+        ),
+        "unsupported Nix-native store layout for {domain}",
+        domain = target.domain
+    );
     // An explicit retained selection must validate before any Qubes observation or fallback decision.
     let staged = staged(args)?;
     let vm = snapshot(&target.domain)?;
@@ -357,7 +371,7 @@ pub(super) fn ensure(args: &Ensure) -> Result<InstalledStorageReceipt> {
     vm.frontends(projected, &frontends)?;
 
     let source_current = vm.feature("airlock-store-source") == args.source
-        && vm.feature("airlock-store-mode") == "shared-closure"
+        && vm.feature("airlock-store-mode") == guest_store_layout::MODE
         && vm.feature("airlock-store-view-backend") == args.view_backend;
     let current = if source_current {
         check_features(target, &vm)?

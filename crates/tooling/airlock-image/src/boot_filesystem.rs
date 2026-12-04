@@ -1,5 +1,6 @@
 //! Prepare reproducible VM boot filesystems and closure manifests inside the image builder.
 
+use airlock_machine_core::model::guest_store_layout;
 use airlock_nix_core::{
     builder_seed::{BuilderSeed, BuilderSeedInputs, BuilderSeedSchema},
     hermit_artifact::{Application, AuthorityMode, Descriptor, Schema},
@@ -267,14 +268,20 @@ pub(crate) fn main() -> Result<()> {
             fs::set_permissions(root.join("sbin/init"), Permissions::from_mode(0o555))?;
             fs::write(
                 out.join("MANAGED_BY_AIRLOCK"),
-                r#"schema=airlock.nix-closure-root.v1
+                format!(
+                    r#"schema=airlock.nix-closure-root.v1
 contains_store=false
 init=/sbin/init
-store_mountpoint=/nix/store
-store_device_default=/dev/xvde
-store_blob_device_default=/dev/xvdf
-store_formats=erofs
+store_mountpoint={mountpoint}
+store_device_default={device}
+store_blob_device_default={blob_device}
+store_formats={filesystem}
 "#,
+                    mountpoint = guest_store_layout::MOUNTPOINT,
+                    device = guest_store_layout::DEVICE,
+                    blob_device = guest_store_layout::BLOB_DEVICE,
+                    filesystem = guest_store_layout::FILESYSTEM,
+                ),
             )?;
             let mut paths = Vec::new();
             inventory(&root, &root, &mut paths)?;
@@ -366,10 +373,10 @@ store_formats=erofs
                     image: "root.img",
                     contains_store: false,
                     init: "/sbin/init",
-                    store_mountpoint: "/nix/store",
-                    store_device_default: "/dev/xvde",
-                    store_blob_device_default: "/dev/xvdf",
-                    store_formats: ["erofs"],
+                    store_mountpoint: guest_store_layout::MOUNTPOINT,
+                    store_device_default: guest_store_layout::DEVICE,
+                    store_blob_device_default: guest_store_layout::BLOB_DEVICE,
+                    store_formats: [guest_store_layout::FILESYSTEM],
                 })?,
             )
         }

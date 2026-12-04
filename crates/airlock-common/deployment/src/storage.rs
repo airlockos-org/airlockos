@@ -57,6 +57,8 @@
 //! theorem. Legacy full-batch
 //! helpers and global setup retain their separately documented trusted boundaries.
 
+pub mod layout;
+
 pub mod staging;
 
 use crate::{
@@ -396,22 +398,22 @@ impl<'a> StoreRequest<'a> {
         ensures self@.0.native.is_some() ==> out.len() == 23
             && out[0]@ == "storage"@ && out[1]@ == "domain"@ && out[2]@ == "ensure-store"@
             && out[3]@ == self@.0.name@ && out[4]@ == (if self@.1.is_some() { self@.0.native.unwrap().source@ } else { self@.0.native.unwrap().artifact@ }) && out[5]@ == self@.0.native.unwrap().source@
-            && out[6]@ == "--mode"@ && out[7]@ == "shared-closure"@
+            && out[6]@ == "--mode"@ && out[7]@ == layout::MODE@
             && out[8]@ == "--system"@ && out[9]@ == self@.0.native.unwrap().system@
             && out[10]@ == "--root"@ && out[11]@ == self@.0.native.unwrap().root@
             && out[12]@ == "--kernel"@ && out[13]@ == self@.0.native.unwrap().kernel@
-            && out[14]@ == "--device"@ && out[15]@ == "/dev/xvde"@
-            && out[16]@ == "--blob-device"@ && out[17]@ == "/dev/xvdf"@
-            && out[18]@ == "--mountpoint"@ && out[19]@ == "/nix/store"@
-            && out[20]@ == "--view-backend"@ && out[21]@ == "erofs-objectmap"@ && out[22]@ == "--require-retained"@,
+            && out[14]@ == "--device"@ && out[15]@ == layout::DEVICE@
+            && out[16]@ == "--blob-device"@ && out[17]@ == layout::BLOB_DEVICE@
+            && out[18]@ == "--mountpoint"@ && out[19]@ == layout::MOUNTPOINT@
+            && out[20]@ == "--view-backend"@ && out[21]@ == layout::BACKEND@ && out[22]@ == "--require-retained"@,
     {
         let n = match &self.definition.native { Some(n) => n, None => return Vec::new() };
         vec!["storage".to_string(), "domain".to_string(), "ensure-store".to_string(), self.definition.name.as_str().to_string(),
-            if self.generation.is_some() { n.source.as_str().to_string() } else { n.artifact.as_str().to_string() }, n.source.as_str().to_string(), "--mode".to_string(), "shared-closure".to_string(),
+            if self.generation.is_some() { n.source.as_str().to_string() } else { n.artifact.as_str().to_string() }, n.source.as_str().to_string(), "--mode".to_string(), layout::MODE.to_string(),
             "--system".to_string(), n.system.as_str().to_string(), "--root".to_string(), n.root.as_str().to_string(),
-            "--kernel".to_string(), n.kernel.as_str().to_string(), "--device".to_string(), "/dev/xvde".to_string(),
-            "--blob-device".to_string(), "/dev/xvdf".to_string(), "--mountpoint".to_string(), "/nix/store".to_string(),
-            "--view-backend".to_string(), "erofs-objectmap".to_string(), "--require-retained".to_string()]
+            "--kernel".to_string(), n.kernel.as_str().to_string(), "--device".to_string(), layout::DEVICE.to_string(),
+            "--blob-device".to_string(), layout::BLOB_DEVICE.to_string(), "--mountpoint".to_string(), layout::MOUNTPOINT.to_string(),
+            "--view-backend".to_string(), layout::BACKEND.to_string(), "--require-retained".to_string()]
     }
 }
 
@@ -425,9 +427,9 @@ pub open spec fn store_prefix(d: Definition, generation: Option<u64>) -> Seq<Seq
     let n = d.native.unwrap();
     seq!["storage"@, "domain"@, "ensure-store"@, d.name@,
         if generation.is_some() { n.source@ } else { n.artifact@ }, n.source@,
-        "--mode"@, "shared-closure"@, "--system"@, n.system@, "--root"@, n.root@,
-        "--kernel"@, n.kernel@, "--device"@, "/dev/xvde"@, "--blob-device"@, "/dev/xvdf"@,
-        "--mountpoint"@, "/nix/store"@, "--view-backend"@, "erofs-objectmap"@, "--require-retained"@]
+        "--mode"@, layout::MODE@, "--system"@, n.system@, "--root"@, n.root@,
+        "--kernel"@, n.kernel@, "--device"@, layout::DEVICE@, "--blob-device"@, layout::BLOB_DEVICE@,
+        "--mountpoint"@, layout::MOUNTPOINT@, "--view-backend"@, layout::BACKEND@, "--require-retained"@]
 }
 
 impl<'a> StoreRequest<'a> {
@@ -511,9 +513,9 @@ pub open spec fn boot_value(n: Native, field: BootField) -> Seq<char> {
         BootField::Kernel => n.kernel@, BootField::Kernelopts => n.kernelopts@,
         BootField::Backend => "nix-closure"@, BootField::System => n.system@,
         BootField::Root => n.root@, BootField::Source => n.source@,
-        BootField::Mode => "shared-closure"@, BootField::ViewBackend => "erofs-objectmap"@,
-        BootField::Filesystem => "erofs"@, BootField::Mountpoint => "/nix/store"@,
-        BootField::Device => "/dev/xvde"@, BootField::BlobDevice => "/dev/xvdf"@,
+        BootField::Mode => layout::MODE@, BootField::ViewBackend => layout::BACKEND@,
+        BootField::Filesystem => layout::FILESYSTEM@, BootField::Mountpoint => layout::MOUNTPOINT@,
+        BootField::Device => layout::DEVICE@, BootField::BlobDevice => layout::BLOB_DEVICE@,
         BootField::ReadOnly => "True"@,
     }
 }
@@ -574,9 +576,9 @@ impl<'a> Backend<'a> {
             BootField::Kernel => n.kernel.as_str(), BootField::Kernelopts => n.kernelopts.as_str(),
             BootField::Backend => "nix-closure", BootField::System => n.system.as_str(),
             BootField::Root => n.root.as_str(), BootField::Source => n.source.as_str(),
-            BootField::Mode => "shared-closure", BootField::ViewBackend => "erofs-objectmap",
-            BootField::Filesystem => "erofs", BootField::Mountpoint => "/nix/store",
-            BootField::Device => "/dev/xvde", BootField::BlobDevice => "/dev/xvdf",
+            BootField::Mode => layout::MODE, BootField::ViewBackend => layout::BACKEND,
+            BootField::Filesystem => layout::FILESYSTEM, BootField::Mountpoint => layout::MOUNTPOINT,
+            BootField::Device => layout::DEVICE, BootField::BlobDevice => layout::BLOB_DEVICE,
             BootField::ReadOnly => "True",
         };
         Some(BootRequest { name: self.definition.name.as_str(), key, value,

@@ -10,6 +10,7 @@ use super::{
     runtime_namespace, segments,
 };
 use airlock_machine_core::boot::PreparedIdentity;
+use airlock_machine_core::model::guest_store_layout;
 use airlock_nix_core::{build_cache::BuilderSeed, identity::ClosureHash, store_path::StorePath};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -259,9 +260,9 @@ pub(super) fn prepare_pool(
             activate: false,
             retain: true,
             previous_index: None,
-            device: "/dev/xvde",
-            blob_device: "/dev/xvdf",
-            mountpoint: "/nix/store",
+            device: guest_store_layout::DEVICE,
+            blob_device: guest_store_layout::BLOB_DEVICE,
+            mountpoint: guest_store_layout::MOUNTPOINT,
         })?;
 
         if spec.builder == Some(true) {

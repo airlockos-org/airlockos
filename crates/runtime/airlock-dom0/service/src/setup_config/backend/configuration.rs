@@ -1,7 +1,7 @@
 //! Decode the native boot identity and resolve its explicit or staged generation.
 
 use super::{Session, boot};
-use crate::model::{GenerationId, PrivateState, Source, StoreMode};
+use crate::model::{GenerationId, PrivateState, Source, StoreMode, guest_store_layout};
 use crate::setup_config::wire::SetupBackend;
 use airlock_deployment_core::storage as verified;
 use airlock_nix_core::{
@@ -112,23 +112,26 @@ impl<'a> NativeConfig<'a> {
     ) -> Result<Self> {
         let store = &declaration.store;
         let mode = store.mode.unwrap_or(StoreMode::SharedClosure).as_str();
-        let view = layout(
+        let view = compatible_setting(
             store.view_backend.as_deref(),
             store.view_backend_topology.as_deref(),
-            "erofs-objectmap",
+            guest_store_layout::BACKEND,
         )?;
-        let mount = store.mountpoint.as_deref().unwrap_or("/nix/store");
-        let device = store.device.as_deref().unwrap_or("/dev/xvde");
-        let blob_device = layout(
+        let mount = store
+            .mountpoint
+            .as_deref()
+            .unwrap_or(guest_store_layout::MOUNTPOINT);
+        let device = store
+            .device
+            .as_deref()
+            .unwrap_or(guest_store_layout::DEVICE);
+        let blob_device = compatible_setting(
             store.blob_device.as_deref(),
             store.blob_device_topology.as_deref(),
-            "/dev/xvdf",
+            guest_store_layout::BLOB_DEVICE,
         )?;
         ensure!(
-            view == "erofs-objectmap"
-                && mount == "/nix/store"
-                && device == "/dev/xvde"
-                && blob_device == "/dev/xvdf",
+            guest_store_layout::supported(mode, device, blob_device, mount, view),
             "unsupported Nix-native store layout for {domain}"
         );
 
@@ -195,7 +198,7 @@ impl<'a> NativeConfig<'a> {
             ("init", "/sbin/init"),
             ("airlock.system", self.system),
             ("airlock.storedev", self.device),
-            ("airlock.storefmt", "erofs"),
+            ("airlock.storefmt", guest_store_layout::FILESYSTEM),
             ("airlock.storeblobdev", self.blob_device),
         ] {
             boot::option(&mut options, key, value)?;
@@ -205,7 +208,7 @@ impl<'a> NativeConfig<'a> {
 }
 
 /// Normalize the compatible property spellings without hiding contradictory layouts.
-fn layout<'a>(
+fn compatible_setting<'a>(
     setup: Option<&'a str>,
     topology: Option<&'a str>,
     default: &'a str,

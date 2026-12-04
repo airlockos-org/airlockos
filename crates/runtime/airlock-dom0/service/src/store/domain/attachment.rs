@@ -7,7 +7,9 @@ use airlock_deployment_core::attachment::{
     self, AttachmentPlan, CheckedInstallation, Definition, Generation, Pool, Slot, StorePair,
     WritablePair,
 };
-use airlock_machine_core::model::{ImmutableVolumeDeclaration, immutable_volume_id};
+use airlock_machine_core::model::{
+    ImmutableVolumeDeclaration, guest_store_layout, immutable_volume_id,
+};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -44,13 +46,20 @@ pub(super) fn project(
     metadata_size: Option<u64>,
 ) -> Result<Vec<ImmutableVolumeDeclaration>> {
     ensure!(
-        receipt.identity.view_backend == "erofs-objectmap",
+        receipt.identity.view_backend == guest_store_layout::BACKEND,
         "unsupported store view backend"
     );
     ensure!(
         receipt.identity.device == target.device
             && receipt.identity.blob_device == target.blob_device
-            && receipt.identity.mountpoint == target.mountpoint,
+            && receipt.identity.mountpoint == target.mountpoint
+            && guest_store_layout::supported(
+                receipt.identity.mode.as_str(),
+                &receipt.identity.device,
+                &receipt.identity.blob_device,
+                &receipt.identity.mountpoint,
+                &receipt.identity.view_backend,
+            ),
         "store generation frontend binding mismatch"
     );
     let metadata = receipt
@@ -243,8 +252,8 @@ fn frontends(definitions: &[Definition]) -> Vec<(&str, &str)> {
         .iter()
         .map(|definition| {
             let frontend = match definition.slot {
-                Slot::Store => "xvde",
-                Slot::StoreData => "xvdf",
+                Slot::Store => guest_store_layout::DEVICE,
+                Slot::StoreData => guest_store_layout::BLOB_DEVICE,
                 Slot::BuilderStore => "xvdg",
                 Slot::BuilderData => "xvdh",
             };

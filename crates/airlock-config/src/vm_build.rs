@@ -2,6 +2,7 @@
 //! Package and module evaluation stays lazy so one VM can be built without evaluating the host.
 
 use airlock_build::{Workspace, overlays, vm::Images};
+use airlock_machine_core::model::guest_store_layout;
 use rusix::{
     interop::{
         NixExpression, NixPath, PackageFunction,
@@ -208,7 +209,7 @@ pub(crate) fn constructors() -> PackageFunction {
                                 |store| {
                                     (
                                         vec![
-                                            ("storeDevice", "/dev/xvde".into()),
+                                            ("storeDevice", guest_store_layout::DEVICE.into()),
                                             ("storeFormat", "ext4".into()),
                                             ("storeBlobDevice", NixValue::null()),
                                         ],
@@ -233,8 +234,8 @@ pub(crate) fn constructors() -> PackageFunction {
                             |request| {
                                 (
                                     vec![
-                                        ("device", "/dev/xvde".into()),
-                                        ("mountpoint", "/nix/store".into()),
+                                        ("device", guest_store_layout::DEVICE.into()),
+                                        ("mountpoint", guest_store_layout::MOUNTPOINT.into()),
                                     ],
                                     images
                                         .manifest(
@@ -386,8 +387,8 @@ fn domain_constructor(sources: &Sources, pkgs: &NixValue) -> NixValue {
                 ("devices", nix_record! {}),
                 ("state", nix_record! {}),
                 ("rootImageSizeMiB", 512_i64.into()),
-                ("storeDevice", "/dev/xvde".into()),
-                ("storeBlobDevice", "/dev/xvdf".into()),
+                ("storeDevice", guest_store_layout::DEVICE.into()),
+                ("storeBlobDevice", guest_store_layout::BLOB_DEVICE.into()),
             ];
             let configuration = sources.nixpkgs.clone().select("lib.nixosSystem").call(nix_record! {
                 "system": sources.system.clone(),
@@ -438,7 +439,7 @@ fn domain_constructor(sources: &Sources, pkgs: &NixValue) -> NixValue {
                 let options = kernel_options(
                     configuration.clone(),
                     &request.clone().merge_attrs(nix_record! {
-                        "storeFormat": "erofs",
+                        "storeFormat": guest_store_layout::FILESYSTEM,
                     }),
                 );
 
@@ -627,7 +628,7 @@ fn descriptor(
                 },
             },
             "store": nix_record! {
-                "mode": "shared-closure",
+                "mode": guest_store_layout::MODE,
                 "sourceRef": nix_record! {
                     "build": nix_text!(
                         "packages.{system}.{name}",
@@ -636,10 +637,10 @@ fn descriptor(
                     ),
                     "subpath": "",
                 },
-                "mountpoint": "/nix/store",
+                "mountpoint": guest_store_layout::MOUNTPOINT,
                 "device": get("storeDevice"),
                 "blobDevice": get("storeBlobDevice"),
-                "viewBackend": "erofs-objectmap",
+                "viewBackend": guest_store_layout::BACKEND,
                 "readOnly": true,
             },
             "state": nix_record! {

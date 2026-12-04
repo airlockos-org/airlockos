@@ -1,6 +1,7 @@
 //! Qubes gives each VM a label, a kernel bundle and storage volumes. Validate
 //! those declarations before its offline API writes the initial machine state.
 
+use airlock_machine_core::model::guest_store_layout;
 use airlock_machine_core::model::{KernelPreference, ProviderReference, VmReference};
 use airlock_nix_core::{configuration::topology::QubesScalar, identity::GuestName};
 use anyhow::{Result, ensure};
@@ -121,9 +122,9 @@ pub(crate) fn kernelopts(domain: &Domain) -> Result<String> {
     for (key, value) in [
         ("init", "/sbin/init"),
         ("airlock.system", domain.backend.system.source.as_str()),
-        ("airlock.storedev", "/dev/xvde"),
-        ("airlock.storefmt", "erofs"),
-        ("airlock.storeblobdev", "/dev/xvdf"),
+        ("airlock.storedev", guest_store_layout::DEVICE),
+        ("airlock.storefmt", guest_store_layout::FILESYSTEM),
+        ("airlock.storeblobdev", guest_store_layout::BLOB_DEVICE),
     ] {
         ensure!(
             !value.is_empty() && !value.chars().any(char::is_whitespace),

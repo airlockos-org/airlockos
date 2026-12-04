@@ -6,6 +6,7 @@ use super::{
     model::{Domain, custom_color, feature, kernelopts},
 };
 use crate::support::{input_json, output};
+use airlock_machine_core::model::guest_store_layout;
 use airlock_machine_core::model::{
     BuilderVolumeDeclarations, GenerationObservation, ImmutableVolumeDeclaration,
     PreparedImageInspection, VmReference,
@@ -204,13 +205,13 @@ pub(super) fn plan(name: &str, domain: &Domain, pool: &Path) -> Result<VmPlan> {
         ("airlock-root-source", backend.root.source.as_str()),
         ("airlock-system-source", system.as_str()),
         ("airlock-store-source", backend.store.source.as_str()),
-        ("airlock-store-mode", "shared-closure"),
-        ("airlock-store-view-backend", "erofs-objectmap"),
-        ("airlock-store-filesystem", "erofs"),
+        ("airlock-store-mode", guest_store_layout::MODE),
+        ("airlock-store-view-backend", guest_store_layout::BACKEND),
+        ("airlock-store-filesystem", guest_store_layout::FILESYSTEM),
         ("airlock-store-blob-volume", "store-data"),
-        ("airlock-store-mountpoint", "/nix/store"),
-        ("airlock-store-device", "/dev/xvde"),
-        ("airlock-store-blob-device", "/dev/xvdf"),
+        ("airlock-store-mountpoint", guest_store_layout::MOUNTPOINT),
+        ("airlock-store-device", guest_store_layout::DEVICE),
+        ("airlock-store-blob-device", guest_store_layout::BLOB_DEVICE),
         ("airlock-store-read-only", "True"),
     ] {
         add(key, value.into());

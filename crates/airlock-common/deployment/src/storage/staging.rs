@@ -3,7 +3,7 @@
 
 pub mod persistence;
 
-use super::{Backend, Definition, StoragePlan, StoreRequest};
+use super::{Backend, Definition, StoragePlan, StoreRequest, layout};
 use crate::{
     boot::{SelectedGeneration, Selection},
     operation::{DurableOperation, ExecutionContext},
@@ -44,8 +44,7 @@ pub open spec fn agrees(d: Definition, s: Selection) -> bool {
         let n = d.native.unwrap();
         s.domain@ == d.name@ && s.generation > 0
             && s.system@ == n.system@ && s.root@ == n.root@ && s.source@ == n.source@ && s.kernel@ == n.kernel@
-            && s.mode@ == "shared-closure"@ && s.device@ == "/dev/xvde"@ && s.blob_device@ == "/dev/xvdf"@
-            && s.mountpoint@ == "/nix/store"@ && s.backend@ == "erofs-objectmap"@
+            && layout::supported_spec(s.mode@, s.device@, s.blob_device@, s.mountpoint@, s.backend@)
             && (n.generation.is_some() ==> s.generation == n.generation.unwrap())
     }
 }
@@ -69,9 +68,11 @@ pub(crate) fn selection_matches(d: &Definition, s: &Selection) -> (yes: bool)
 {
     let n = match &d.native { Some(n) => n, None => return false };
     if s.domain != d.name || s.generation == 0 || s.system != n.system || s.root != n.root
-        || s.source != n.source || s.kernel != n.kernel || s.mode.as_str() != "shared-closure"
-        || s.device.as_str() != "/dev/xvde" || s.blob_device.as_str() != "/dev/xvdf"
-        || s.mountpoint.as_str() != "/nix/store" || s.backend.as_str() != "erofs-objectmap" { return false; }
+        || s.source != n.source || s.kernel != n.kernel
+        || !layout::supported(
+            s.mode.as_str(), s.device.as_str(), s.blob_device.as_str(),
+            s.mountpoint.as_str(), s.backend.as_str(),
+        ) { return false; }
     match n.generation { Some(g) => s.generation == g, None => true }
 }
 

@@ -44,7 +44,7 @@ impl StoreMode {
     /// Return the upstream spelling of the shared store protocol.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::SharedClosure => "shared-closure",
+            Self::SharedClosure => super::guest_store_layout::MODE,
         }
     }
 }

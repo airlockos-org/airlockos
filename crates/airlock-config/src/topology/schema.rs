@@ -1,5 +1,6 @@
 //! Describe the accepted machine topology once for module merging and exported configuration validation.
 
+use airlock_machine_core::model::guest_store_layout;
 use rusix::{interop::raw::NixValue, nix_record};
 
 /// Qubes VM classes supported by the existing materialization workflow.
@@ -260,28 +261,28 @@ impl Schema<'_> {
     fn store(&self) -> NixValue {
         self.record(self.source_fields().merge_attrs(nix_record! {
             "mode": self.option(
-                self.enumeration(&["shared-closure"]),
-                Some("shared-closure".into()),
+                self.enumeration(&[guest_store_layout::MODE]),
+                Some(guest_store_layout::MODE.into()),
                 "Shared closure protocol.",
             ),
             "mountpoint": self.option(
-                self.enumeration(&["/nix/store"]),
-                Some("/nix/store".into()),
+                self.enumeration(&[guest_store_layout::MOUNTPOINT]),
+                Some(guest_store_layout::MOUNTPOINT.into()),
                 "VM mountpoint for the immutable closure.",
             ),
             "device": self.option(
-                self.enumeration(&["/dev/xvde"]),
-                Some("/dev/xvde".into()),
+                self.enumeration(&[guest_store_layout::DEVICE]),
+                Some(guest_store_layout::DEVICE.into()),
                 "Block device exposing the closure view.",
             ),
             "blobDevice": self.option(
-                self.enumeration(&["/dev/xvdf"]),
-                Some("/dev/xvdf".into()),
+                self.enumeration(&[guest_store_layout::BLOB_DEVICE]),
+                Some(guest_store_layout::BLOB_DEVICE.into()),
                 "Block device exposing immutable data blobs.",
             ),
             "viewBackend": self.option(
-                self.enumeration(&["erofs-objectmap"]),
-                Some("erofs-objectmap".into()),
+                self.enumeration(&[guest_store_layout::BACKEND]),
+                Some(guest_store_layout::BACKEND.into()),
                 "Runtime store representation.",
             ),
             "readOnly": self.option(

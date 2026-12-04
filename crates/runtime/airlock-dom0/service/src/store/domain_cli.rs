@@ -3,6 +3,7 @@
 //! translates the final configuration into upstream Qubes storage objects.
 
 use super::{domain, fs::*};
+use airlock_machine_core::model::guest_store_layout;
 use airlock_nix_core::admission::CheckStatus;
 use airlock_nix_core::{
     identity::GuestName,
@@ -41,13 +42,13 @@ pub(super) struct Target {
     )]
     pub(super) pool_root: PathBuf,
     /// Guest-visible metadata frontend; checked against upstream volume order.
-    #[arg(long, default_value = "/dev/xvde")]
+    #[arg(long, default_value = guest_store_layout::DEVICE)]
     pub(super) device: String,
     /// Guest-visible external-data frontend.
-    #[arg(long, default_value = "/dev/xvdf")]
+    #[arg(long, default_value = guest_store_layout::BLOB_DEVICE)]
     pub(super) blob_device: String,
     /// Only the guest's canonical store mountpoint is supported.
-    #[arg(long, default_value = "/nix/store", value_parser = ["/nix/store"])]
+    #[arg(long, default_value = guest_store_layout::MOUNTPOINT, value_parser = [guest_store_layout::MOUNTPOINT])]
     pub(super) mountpoint: String,
 }
 
@@ -62,7 +63,7 @@ pub(super) struct Ensure {
     /// Source identity authenticated by the approved deployment.
     pub(super) source: String,
     // Only immutable shared closure views are supported.
-    #[arg(long, default_value = "shared-closure", value_parser = ["shared-closure"])]
+    #[arg(long, default_value = guest_store_layout::MODE, value_parser = [guest_store_layout::MODE])]
     pub(super) mode: String,
     /// Exact NixOS system whose root/kernel must match any reusable generation.
     #[arg(long)]
@@ -83,7 +84,7 @@ pub(super) struct Ensure {
     #[arg(long, env = "AIRLOCK_CLOSURE_STORE_VERIFY", default_value = "nix-store", value_parser = ["none", "tree", "nix-store", "nix-store-trust", "incremental"])]
     pub(super) verify_mode: String,
     /// Metadata/external-data layout understood by this runtime.
-    #[arg(long, default_value = "erofs-objectmap", value_parser = ["erofs-objectmap"])]
+    #[arg(long, default_value = guest_store_layout::BACKEND, value_parser = [guest_store_layout::BACKEND])]
     pub(super) view_backend: String,
 }
 

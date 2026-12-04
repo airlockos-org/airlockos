@@ -3,6 +3,7 @@
 use super::{NativeConfig, Requests, Session, feature, install_store, restart_daemon};
 use crate::{model::InstalledStorageReceipt, setup_config::selection};
 use airlock_deployment_core::storage as verified;
+use airlock_machine_core::model::guest_store_layout;
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 
@@ -43,7 +44,7 @@ pub(super) fn reconcile(
 
     let current_mode = feature(session, domain, "airlock-store-mode")
         .filter(|mode| !mode.is_empty())
-        .unwrap_or_else(|| "shared-closure".into());
+        .unwrap_or_else(|| guest_store_layout::MODE.into());
     let store_current = feature(session, domain, "airlock-store-source").as_deref() == Some(store)
         && current_mode == mode;
     let store_deferred = !store_current && session.running(domain)?;

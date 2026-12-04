@@ -31,6 +31,9 @@ mod storage;
 
 mod volume;
 
+/// Shared Linux guest store settings used by topology, boot, and attachment adapters.
+pub use airlock_deployment_core::storage::layout as guest_store_layout;
+
 pub use devices::*;
 pub use features::*;
 pub use identity::*;

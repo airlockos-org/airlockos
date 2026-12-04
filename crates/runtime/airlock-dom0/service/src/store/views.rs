@@ -4,7 +4,7 @@
 use super::{fs::*, records, records::manifest::StoreView, runtime, segments};
 use airlock_deployment_core::retention::runtime::{Context as ReleaseContext, Phase, Presence};
 pub(super) use airlock_machine_core::model::{IndexPreparation, MapSegment, ViewBinding};
-use airlock_machine_core::model::{StoreMode, ViewIntegrity, ViewObservations};
+use airlock_machine_core::model::{StoreMode, ViewIntegrity, ViewObservations, guest_store_layout};
 use airlock_nix_core::{
     artifact::cache::{self, LogicalExtent, LogicalLayout},
     identity::{ClosureHash, FileHash},
@@ -929,7 +929,7 @@ pub(super) fn attach<'a>(
         segments: view.segments,
         blob_map: path,
         read_only: true,
-        view_backend: "erofs-objectmap",
+        view_backend: guest_store_layout::BACKEND,
     })
 }
 
@@ -1231,7 +1231,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                 schema: Some(Some("airlock.closure-store.blob-map.v1".into())),
                 closure_hash: Some(Some(identity.clone())),
                 filesystem: Some(Some("erofs".into())),
-                view_backend: Some(Some("erofs-objectmap".into())),
+                view_backend: Some(Some(guest_store_layout::BACKEND.into())),
                 external_data_format: Some(Some("posix-tar-index".into())),
                 metadata_image: Some(Some(metadata.clone())),
                 logical_size: Some(Some(logical)),
@@ -1424,7 +1424,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                 schema: ViewSchema::V1,
                 closure_hash: identity.clone(),
                 filesystem: "erofs".into(),
-                view_backend: "erofs-objectmap".into(),
+                view_backend: guest_store_layout::BACKEND.into(),
                 external_data_format: "posix-tar-index".into(),
                 metadata_image: metadata.clone(),
                 blob_map: blob_path.clone(),
@@ -1455,7 +1455,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
             && view.read_only
             && !view.image_contains_materialized_store_copy
             && view.filesystem == "erofs"
-            && view.view_backend == "erofs-objectmap"
+            && view.view_backend == guest_store_layout::BACKEND
             && view.external_data_format == "posix-tar-index",
         "canonical view manifest does not describe the assembled view"
     );

@@ -1,5 +1,6 @@
 //! Lower validated topology declarations into the existing runtime wire format.
 
+use airlock_machine_core::model::guest_store_layout;
 use rusix::{
     interop::{NixExpression, raw::NixValue},
     nix_record, nix_text,
@@ -260,13 +261,13 @@ fn closure_backend(name: &NixValue, backend: &NixValue) -> NixValue {
         "A closure-backed VM requires an immutable store view.",
     )
     .merge_attrs(nix_record! {
-        "mode": store.clone().attr_or("mode", "shared-closure"),
-        "mountpoint": store.clone().attr_or("mountpoint", "/nix/store"),
-        "device": store.clone().attr_or("device", "/dev/xvde"),
-        "blobDevice": store.clone().attr_or("blobDevice", "/dev/xvdf"),
-        "viewBackend": store.clone().attr_or("viewBackend", "erofs-objectmap"),
-        "blob_device": store.clone().attr_or("blobDevice", "/dev/xvdf"),
-        "view_backend": store.clone().attr_or("viewBackend", "erofs-objectmap"),
+        "mode": store.clone().attr_or("mode", guest_store_layout::MODE),
+        "mountpoint": store.clone().attr_or("mountpoint", guest_store_layout::MOUNTPOINT),
+        "device": store.clone().attr_or("device", guest_store_layout::DEVICE),
+        "blobDevice": store.clone().attr_or("blobDevice", guest_store_layout::BLOB_DEVICE),
+        "viewBackend": store.clone().attr_or("viewBackend", guest_store_layout::BACKEND),
+        "blob_device": store.clone().attr_or("blobDevice", guest_store_layout::BLOB_DEVICE),
+        "view_backend": store.clone().attr_or("viewBackend", guest_store_layout::BACKEND),
         "read_only": store.clone().attr_or("readOnly", true),
     });
 

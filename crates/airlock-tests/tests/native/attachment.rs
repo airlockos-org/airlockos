@@ -322,10 +322,10 @@ fn attachment_rejects_invalid_state_before_qubes_mutation() -> Result<()> {
     }
     for option in ["--device", "--blob-device"] {
         let attachment = Attachment::new()?;
+        let output = common::run(&mut attachment.command(&[(option, "/dev/xvdz")])?, None)?;
+        assert!(!output.status.success());
         assert!(
-            !common::run(&mut attachment.command(&[(option, "/dev/xvdz")])?, None)?
-                .status
-                .success()
+            String::from_utf8_lossy(&output.stdout).contains("unsupported Nix-native store layout")
         );
         assert!(attachment.installs()?.is_empty());
     }

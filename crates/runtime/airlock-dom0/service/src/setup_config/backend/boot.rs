@@ -4,6 +4,7 @@ use super::{
     NativeConfig, Requests, Session, configuration::KernelPrefs, feature, power, root, store,
 };
 use airlock_deployment_core::storage as verified;
+use airlock_machine_core::model::guest_store_layout;
 use anyhow::{Context, Result, ensure};
 
 /// Preserve deferred boot identities and derive every deployment setting from its checked request.
@@ -87,7 +88,7 @@ pub(super) fn publish(
                 ("airlock-store-source", store),
                 ("airlock-store-mode", mode),
                 ("airlock-store-view-backend", view),
-                ("airlock-store-filesystem", "erofs"),
+                ("airlock-store-filesystem", guest_store_layout::FILESYSTEM),
                 ("airlock-store-mountpoint", mount),
                 ("airlock-store-device", device),
                 ("airlock-store-blob-device", blob_device),

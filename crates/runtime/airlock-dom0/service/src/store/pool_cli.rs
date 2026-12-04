@@ -6,6 +6,7 @@ use super::{
     generations::{self, Admission},
     maintenance, records, views,
 };
+use airlock_machine_core::model::guest_store_layout;
 use anyhow::{Result, ensure};
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
@@ -80,7 +81,7 @@ struct Identity {
     #[arg(long, default_value = "dom0")]
     approved_by: String,
     // Only the external-data EROFS format is supported.
-    #[arg(long,default_value="erofs-objectmap",value_parser=["erofs-objectmap"])]
+    #[arg(long,default_value=guest_store_layout::BACKEND,value_parser=[guest_store_layout::BACKEND])]
     view_backend: String,
 }
 
@@ -111,13 +112,13 @@ struct Admit {
     #[arg(long,default_value="true",action=clap::ArgAction::Set)]
     retain: bool,
     // Guest-visible metadata device.
-    #[arg(long, default_value = "/dev/xvde")]
+    #[arg(long, default_value = guest_store_layout::DEVICE)]
     store_device: String,
     // Guest-visible external-data device.
-    #[arg(long, default_value = "/dev/xvdf")]
+    #[arg(long, default_value = guest_store_layout::BLOB_DEVICE)]
     store_blob_device: String,
     // Guest mountpoint served by the read-only view.
-    #[arg(long, default_value = "/nix/store")]
+    #[arg(long, default_value = guest_store_layout::MOUNTPOINT)]
     store_mountpoint: String,
 }
 

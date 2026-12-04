@@ -12,6 +12,7 @@ use super::{
     records::transaction::{PoolTransaction, Status},
     root, segments, views,
 };
+use airlock_machine_core::model::guest_store_layout;
 use airlock_machine_core::model::{
     GenerationApproval, GenerationProvenance, VerificationEvidence, VerificationReport,
 };
@@ -699,9 +700,9 @@ fn admit(
                 trusted: &paths.iter().cloned().collect(),
                 previous: None,
                 source: source.closure_source.as_ref(),
-                device: "/dev/xvde",
-                blob_device: "/dev/xvdf",
-                mountpoint: "/nix/store",
+                device: guest_store_layout::DEVICE,
+                blob_device: guest_store_layout::BLOB_DEVICE,
+                mountpoint: guest_store_layout::MOUNTPOINT,
             })
         })?;
         view.observations.image_created = Some(Some(created));
