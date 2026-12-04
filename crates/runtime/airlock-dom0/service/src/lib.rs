@@ -296,7 +296,12 @@ enum Action {
     },
 }
 
-fn run(args: Args) -> Result<Value> {
+/// Serialize the result once, after the command has completed successfully.
+fn reply(value: impl serde::Serialize) -> Result<Option<Vec<u8>>> {
+    Ok(Some(serde_json::to_vec_pretty(&value)?))
+}
+
+fn run(args: Args) -> Result<Option<Vec<u8>>> {
     model::absolute(
         args.state
             .to_str()
@@ -304,95 +309,95 @@ fn run(args: Args) -> Result<Value> {
     )?;
 
     let c = Coordinator::new(args.state);
-    Ok(match args.command {
-        Action::ClipboardEndpoint { config, caller } => serde_json::to_value(match caller {
+    match args.command {
+        Action::ClipboardEndpoint { config, caller } => reply(match caller {
             Some(caller) => hermit::endpoint_for(&config, &caller)?,
             None => hermit::endpoint(&config)?,
-        })?,
+        }),
         Action::AdmissionAdapter(request) => {
             admission_adapter::execute(request)?;
-            Value::Null
+            Ok(None)
         }
         Action::Config(request) => {
             config::execute(request)?;
-            Value::Null
+            Ok(None)
         }
-        Action::BootCache(request) => store::boot_cache::execute(&c.state, request)?,
-        Action::DevelopmentSnapshot => serde_json::to_value(development::snapshot()?)?,
-        Action::PoolAdmissionSmoke => serde_json::to_value(development::pool_smoke()?)?,
+        Action::BootCache(request) => reply(store::boot_cache::execute(&c.state, request)?),
+        Action::DevelopmentSnapshot => reply(development::snapshot()?),
+        Action::PoolAdmissionSmoke => reply(development::pool_smoke()?),
         Action::Gpu(request) => {
             gpu::execute(request)?;
-            Value::Null
+            Ok(None)
         }
         Action::Input(request) => {
             input::execute(request)?;
-            Value::Null
+            Ok(None)
         }
         Action::Setup { action } => {
             setup::execute(action)?;
-            Value::Null
+            Ok(None)
         }
         Action::SetupConfig(request) => {
             setup_config::execute(request)?;
-            Value::Null
+            Ok(None)
         }
         Action::StartQubeReady(request) => {
             readiness::start(request)?;
-            Value::Null
+            Ok(None)
         }
         Action::StartNetworkProviders => {
             readiness::start_providers()?;
-            Value::Null
+            Ok(None)
         }
         Action::WaitDesktopReady(request) => {
             readiness::desktop(request)?;
-            Value::Null
+            Ok(None)
         }
-        Action::BootSupervisor(request) => serde_json::to_value(boot::execute(request, &c)?)?,
+        Action::BootSupervisor(request) => reply(boot::execute(request, &c)?),
         Action::Rpc(request) => {
             rpc::execute(&c.state, request)?;
-            Value::Null
+            Ok(None)
         }
         Action::Storage { command } => {
             store::execute(command)?;
-            Value::Null
+            Ok(None)
         }
         Action::BootSetup {
             setup,
             args,
             gui,
             background,
-        } => serde_json::to_value(c.boot_setup(setup, args, gui, background)?)?,
-        Action::BootForeground { topology } => serde_json::to_value(c.boot_foreground(&topology)?)?,
+        } => reply(c.boot_setup(setup, args, gui, background)?),
+        Action::BootForeground { topology } => reply(c.boot_foreground(&topology)?),
         Action::BootStart {
             topology,
             require_running,
-        } => serde_json::to_value(c.boot_start(&topology, &require_running)?)?,
-        Action::ReleaseList => serde_json::to_value(c.release_list()?)?,
+        } => reply(c.boot_start(&topology, &require_running)?),
+        Action::ReleaseList => reply(c.release_list()?),
         Action::ReleasePrunePlan { release, overrides } => {
-            serde_json::to_value(c.release_prune(&release, None, &overrides)?)?
+            reply(c.release_prune(&release, None, &overrides)?)
         }
         Action::ReleasePrune {
             release,
             confirm,
             overrides,
-        } => serde_json::to_value(c.release_prune(&release, Some(&confirm), &overrides)?)?,
-        Action::ReleaseRetain { release, retain } => serde_json::to_value(c.release_retain(&release, retain)?)?,
-        Action::TrashList => serde_json::to_value(c.trash_list()?)?,
+        } => reply(c.release_prune(&release, Some(&confirm), &overrides)?),
+        Action::ReleaseRetain { release, retain } => reply(c.release_retain(&release, retain)?),
+        Action::TrashList => reply(c.trash_list()?),
         Action::TrashPurge {
             identity,
             confirm,
             before_expiry,
-        } => serde_json::to_value(c.trash_purge(&identity, &confirm, before_expiry)?)?,
-        Action::GenerationMaintenance => serde_json::to_value(c.generation_maintenance()?)?,
+        } => reply(c.trash_purge(&identity, &confirm, before_expiry)?),
+        Action::GenerationMaintenance => reply(c.generation_maintenance()?),
         Action::AdmissionPrepare { release, caller } => {
-            serde_json::to_value(c.admission_prepare(&release, &caller)?)?
+            reply(c.admission_prepare(&release, &caller)?)
         }
-        Action::BuildPrepare => serde_json::to_value(c.prepare_build_cache()?)?,
+        Action::BuildPrepare => reply(c.prepare_build_cache()?),
         Action::BuildReceive { token, caller } => match c.receive_build_cache(&token, &caller) {
             Ok(value) => {
                 airlock_nix_core::artifact::write_message(&mut io::stdout().lock(), &value)?;
-                Value::Null
+                Ok(None)
             }
             Err(error) => {
                 crate::store::report_build_error(&error);
@@ -401,9 +406,9 @@ fn run(args: Args) -> Result<Value> {
         },
         Action::AdmissionReceive { argument, caller } => {
             c.admission_receive(&argument, &caller)?;
-            Value::Null
+            Ok(None)
         }
-        Action::Status => serde_json::to_value(c.status()?)?,
+        Action::Status => reply(c.status()?),
         Action::Plan {
             release,
             baseline,
@@ -415,7 +420,7 @@ fn run(args: Args) -> Result<Value> {
                 let old = state::Release::load(&path)?;
                 let running: BTreeSet<_> = running.into_iter().collect();
                 let host = host.map(Ok).unwrap_or_else(state::host)?;
-                serde_json::to_value(airlock_machine_core::inspection::inspect(
+                reply(airlock_machine_core::inspection::inspect(
                     airlock_machine_core::inspection::MachineView {
                         manifest: &old.manifest,
                         topology: &old.topology,
@@ -426,48 +431,48 @@ fn run(args: Args) -> Result<Value> {
                     },
                     &running,
                     &host,
-                )?)?
+                )?)
             } else {
-                serde_json::to_value(c.inspect(&r.path)?)?
+                reply(c.inspect(&r.path)?)
             }
         }
-        Action::ReviewControl => serde_json::to_value(c.review_control()?)?,
+        Action::ReviewControl => reply(c.review_control()?),
         Action::ReviewBind {
             request_id,
             release,
-        } => serde_json::to_value(c.review_bind(&request_id, &release)?)?,
+        } => reply(c.review_bind(&request_id, &release)?),
         Action::MachineBind { release, receipts } => {
-            serde_json::to_value(c.machine_bind(&release, input_json(&receipts)?)?)?
+            reply(c.machine_bind(&release, input_json(&receipts)?)?)
         }
-        Action::PreparedCheck { release } => serde_json::to_value(c.prepared_check(&release)?)?,
+        Action::PreparedCheck { release } => reply(c.prepared_check(&release)?),
         Action::GuestPlan { receipt } => {
             let path = c.guest_candidate(input_json(&receipt)?)?;
-            serde_json::to_value(
+            reply(
                 airlock_nix_core::runtime::protocol::deployment::PlannedDeployment::new(
                     c.inspect(&path)?,
                     airlock_nix_core::runtime::protocol::deployment::PlanReport::default(),
                 )
                 .for_candidate(path),
-            )?
+            )
         }
         Action::GuestApply { receipt } => {
             let path = c.guest_candidate(input_json(&receipt)?)?;
-            serde_json::to_value(c.apply(&path, ApplyMode::New, None, false)?)?
+            reply(c.apply(&path, ApplyMode::New, None, false)?)
         }
         Action::Apply {
             release,
             expected_state,
             administrative,
-        } => serde_json::to_value(c.apply(
+        } => reply(c.apply(
             &release,
             ApplyMode::New,
             expected_state.as_deref(),
             administrative,
-        )?)?,
-        Action::Verify => serde_json::to_value(c.verify()?)?,
-        Action::Resume => serde_json::to_value(c.recover(ApplyMode::Resume)?)?,
-        Action::Rollback => serde_json::to_value(c.recover(ApplyMode::Rollback)?)?,
-        Action::GenerationRetentionPlan => serde_json::to_value(c.generation_plan()?)?,
+        )?),
+        Action::Verify => reply(c.verify()?),
+        Action::Resume => reply(c.recover(ApplyMode::Resume)?),
+        Action::Rollback => reply(c.recover(ApplyMode::Rollback)?),
+        Action::GenerationRetentionPlan => reply(c.generation_plan()?),
         Action::InspectRelease { release } => {
             let r = state::Release::load(&release)?;
             #[derive(serde::Serialize)]
@@ -481,12 +486,12 @@ fn run(args: Args) -> Result<Value> {
                 /// Declared guests in the release topology.
                 domains: Vec<&'a airlock_nix_core::identity::GuestName>,
             }
-            serde_json::to_value(ReleaseInspection {
+            reply(ReleaseInspection {
                 authority: "local-inspection-only",
                 release: &r.path,
                 manifest: &r.manifest,
                 domains: r.topology.domains.keys().collect(),
-            })?
+            })
         }
         Action::InspectRecord { file } => {
             let record: Record = state::read(&file)?;
@@ -497,12 +502,12 @@ fn run(args: Args) -> Result<Value> {
                 /// Saved deployment journal being inspected.
                 record: Record,
             }
-            serde_json::to_value(JournalInspection {
+            reply(JournalInspection {
                 authority: "local-inspection-only",
                 record,
-            })?
+            })
         }
-    })
+    }
 }
 
 fn input_json<T: serde::de::DeserializeOwned>(path: &str) -> Result<T> {
@@ -575,7 +580,7 @@ pub fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     #[derive(serde::Serialize)]
-    struct CommandFailure {
+    struct CommandFailure<'a> {
         /// Error protocol for the selected command category.
         schema: &'static str,
         /// Whether a lock owner blocked the command.
@@ -584,21 +589,14 @@ pub fn main() -> ExitCode {
         error: String,
         /// Serialized lock evidence when an owner blocked the command.
         #[serde(skip_serializing_if = "Option::is_none")]
-        lock: Option<Value>,
-        /// Failure to serialize a lock observation.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        lock_error: Option<String>,
+        lock: Option<&'a lock::HeldLock>,
     }
 
-    #[derive(serde::Serialize)]
-    #[serde(untagged)]
-    enum CommandOutput {
-        Successful(Value),
-        Failed(CommandFailure),
-    }
-
-    let (value, code) = match result {
-        Ok(value) => (CommandOutput::Successful(value), ExitCode::SUCCESS),
+    let (bytes, code) = match result {
+        Ok(value) => (
+            Ok(value.unwrap_or_else(|| b"null".to_vec())),
+            ExitCode::SUCCESS,
+        ),
         Err(error) => {
             let busy = error.downcast_ref::<lock::Busy>();
             let status = if busy.is_some() {
@@ -613,27 +611,22 @@ pub fn main() -> ExitCode {
             } else {
                 "airlock.machine-error.v1"
             };
-            let mut failure = CommandFailure {
+            let failure = CommandFailure {
                 schema,
                 status,
                 error: format!("{error:#}"),
-                lock: None,
-                lock_error: None,
+                lock: busy.map(|busy| &busy.0),
             };
-            if let Some(busy) = busy {
-                match serde_json::to_value(&busy.0) {
-                    Ok(owner) => failure.lock = Some(owner),
-                    Err(error) => failure.lock_error = Some(error.to_string()),
-                }
-            }
-            (CommandOutput::Failed(failure), ExitCode::FAILURE)
+            (
+                serde_json::to_vec_pretty(&failure).map_err(io::Error::other),
+                ExitCode::FAILURE,
+            )
         }
     };
 
     let mut out = io::stdout().lock();
-    if let Err(error) = serde_json::to_writer_pretty(&mut out, &value)
-        .map_err(io::Error::other)
-        .and_then(|_| out.write_all(b"\n"))
+    if let Err(error) =
+        bytes.and_then(|bytes| out.write_all(&bytes).and_then(|_| out.write_all(b"\n")))
     {
         if error.kind() != io::ErrorKind::BrokenPipe {
             eprintln!("airlock-dom0-service: {error}");
@@ -647,11 +640,6 @@ pub fn main() -> ExitCode {
 /// Execute a storage plugin operation using the same validation and engine as the CLI.
 pub fn storage_request(request: Value) -> Result<Value> {
     store::qubes_request(request)
-}
-
-/// Execute a GPU lifecycle operation without spawning another process or granting RPC authority.
-pub fn gpu_request(request: Value) -> Result<Value> {
-    gpu::qubes_request(request)
 }
 
 /// Decode the isolated worker's serialized storage declarations without granting installation permission.
