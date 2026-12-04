@@ -1,9 +1,12 @@
 //! Build reviewed Hermit applications with one source, lock and artifact pipeline.
 //! Application selection changes capabilities explicitly; it cannot enable Linux services.
 
-use airlock_build::Workspace;
+use airlock_build::{Application, Workspace};
 use rusix::{
-    interop::{NixExpression, raw::NixValue},
+    interop::{
+        NixExpression,
+        raw::{NixRepresentation, NixValue},
+    },
     nix_record, nix_text,
 };
 
@@ -212,10 +215,28 @@ pub(crate) fn constructor(
                 image.clone().select("buildArtifacts"),
                 NixValue::list([]),
             );
+            let identity = pkgs.clone().select("writeText").call("airlock-hermit-identity.json")
+                .call(NixValue::builtin("toJSON").call(nix_record! {
+                    "source_revision": revision.clone(),
+                    "integration_revision": INTEGRATION_REVISION,
+                    "build_lock": NixValue::builtin("hashFile").call("sha256")
+                        .call(nix_text!("{integration}/flake.lock", integration=integration.clone())),
+                    "authority": authority,
+                    "application": application.clone(),
+                }));
+            let prepare_boot = Application::PrepareBoot
+                .build(pkgs, workspace)
+                .as_expression();
             let compiled_application = image.clone();
-            let image = image.bind(|image| pkgs.clone().select("runCommand").call("airlock-hermit-executable").call(nix_record! {
-            "allowedReferences": NixValue::list(["out".into()]),
-        }).call(nix_text!(r#"
+            let image = image.bind(|image| {
+                pkgs.clone()
+                    .select("runCommand")
+                    .call("airlock-hermit-executable")
+                    .call(nix_record! {
+                        "allowedReferences": NixValue::list(["out".into()]),
+                    })
+                    .call(nix_text!(
+                        r#"
             mkdir -p "$out"
             cp {image}/kernel.elf "$out/kernel.elf"
             chmod u+w "$out/kernel.elf"
@@ -234,18 +255,17 @@ pub(crate) fn constructor(
             encode_source_path sources {image}/provenance.json > "$out/provenance.json"
             encode_source_path source {image}/application.json > "$out/application.json"
             cp {image}/Cargo.lock "$out/"
-            digest=$(sha256sum "$out/kernel.elf" | cut -d' ' -f1)
-            bytes=$(stat -c %s "$out/kernel.elf")
-            {jq}/bin/jq -n --arg executable "$out/kernel.elf" --arg digest "$digest" --argjson bytes "$bytes" \
-              --arg revision {revision} --arg integration {integration_revision} --arg lock {lock} \
-              --arg authority {authority} --arg application {application} \
-              '{{schema:"airlock.hermit-pvh.v1",executable:$executable,sha256:$digest,bytes:$bytes,
-                source_revision:$revision,integration_revision:$integration,build_lock:$lock,
-                authority:$authority,application:$application}}' > "$out/artifact.json"
-        "#, image=image, binutils=pkgs.clone().select("binutils"), nuke_references=pkgs.clone().select("nukeReferences"), jq=pkgs.clone().select("jq"),
-            revision=pkgs.clone().select("lib.escapeShellArg").call(revision.clone()), integration_revision=INTEGRATION_REVISION,
-            lock=NixValue::builtin("hashFile").call("sha256").call(nix_text!("{integration}/flake.lock", integration=integration.clone())),
-            authority=authority, application=pkgs.clone().select("lib.escapeShellArg").call(application.clone()))));
+            {prepare_boot}/bin/airlock-prepare-boot hermit-artifact \
+              --executable "$out/kernel.elf" --identity {identity} --output "$out/artifact.json"
+        "#,
+                        image = image,
+                        binutils = pkgs.clone().select("binutils"),
+                        nuke_references = pkgs.clone().select("nukeReferences"),
+                        jq = pkgs.clone().select("jq"),
+                        prepare_boot = prepare_boot,
+                        identity = identity
+                    ))
+            });
             let output = image.bind(|image| {
             let artifact = NixValue::builtin("fromJSON").call(NixValue::builtin("unsafeDiscardStringContext").call(NixValue::builtin("readFile").call(nix_text!("{image}/artifact.json", image=image.clone()))))
                 .merge_attrs(nix_record! { "executable": nix_text!("{image}/kernel.elf", image=image.clone()) });

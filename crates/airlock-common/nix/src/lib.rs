@@ -41,6 +41,9 @@ pub mod artifact;
 #[cfg(feature = "artifacts")]
 pub mod build_cache;
 
+/// Shared metadata for builder closure inputs packaged in an image.
+pub mod builder_seed;
+
 pub mod builder_store;
 
 pub mod verification;

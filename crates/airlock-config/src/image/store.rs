@@ -228,7 +228,7 @@ pub(crate) fn prepared(
 }
 
 /// Freeze the selected build graph and its Nix registration independently of runtime closures.
-/// Nix computes reference closure and NAR size; jq serializes build-time observations only.
+/// Nix computes closure and NAR size. The native helper records them in the shared seed format.
 fn builder_manifest(
     pkgs: &NixValue,
     workspace: &Workspace,
@@ -265,27 +265,28 @@ fn builder_manifest(
             inputs = json(pkgs, "airlock-offline-inputs.json", offline)
         ),
     );
+    let prepare_boot = Application::PrepareBoot
+        .build(pkgs, workspace)
+        .as_expression();
     pkgs.clone()
         .select("runCommand")
         .call("airlock-builder-input-closure")
-        .call(nix_record! {"nativeBuildInputs":NixValue::list([pkgs.clone().select("jq")])})
+        .call(nix_record! {})
         .call(nix_text!(
             r#"
             mkdir -p "$out"
             cp {closure}/store-paths {closure}/registration "$out/"
             echo '{{}}' > "$out/manifest.json"
-            jq -n --slurpfile inputs {identity} \
-              --arg registration "$(sha256sum "$out/registration" | cut -d' ' -f1)" \
-              --argjson builder "$(cat {closure}/total-nar-size)" \
-              --argjson runtime "$(cat {runtime}/total-nar-size)" \
-              '{{schema:"airlock.build-seed.v1",inputs:$inputs[0],registration_sha256:$registration,
-                builder_nar_bytes:$builder,runtime_nar_bytes:$runtime,
-                build_only_nar_bytes:($builder-$runtime)}}' > "$out/build-seed.json"
+            {prepare_boot}/bin/airlock-prepare-boot builder-seed \
+              --inputs {identity} --registration "$out/registration" \
+              --builder-size {closure}/total-nar-size --runtime-size {runtime}/total-nar-size \
+              --output "$out/build-seed.json"
             {copy_inputs}
         "#,
             closure = closure,
             runtime = runtime,
             identity = identity,
+            prepare_boot = prepare_boot,
             copy_inputs = copy_inputs
         ))
 }
