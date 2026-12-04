@@ -111,7 +111,7 @@ fn device_dependencies(assignments: Option<&DeviceAssignments>) -> Vec<Reference
         return Vec::new();
     };
     let DeviceAssignments::Classes(classes) = assignments else {
-        if matches!(assignments, DeviceAssignments::Unsupported(document) if document.is_object()) {
+        if matches!(assignments, DeviceAssignments::MalformedClasses(_)) {
             return vec![Reference::InvalidAssignments];
         }
         return Vec::new();

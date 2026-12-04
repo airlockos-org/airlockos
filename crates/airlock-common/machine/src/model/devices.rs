@@ -146,8 +146,16 @@ pub struct DeviceClasses {
 pub enum DeviceAssignments {
     /// Recognized device classes.
     Classes(DeviceClasses),
-    /// Unsupported container, retained so validation can distinguish malformed maps from legacy input.
-    Unsupported(Value),
+    /// Named device classes whose declarations failed the typed decoder.
+    MalformedClasses(
+        /// Original rows for exact comparison and rejection by dependency planning.
+        BTreeMap<String, Value>,
+    ),
+    /// Older non-object declaration that contributes no device dependencies.
+    Unsupported(
+        /// Original container retained for equality and diagnostics.
+        Value,
+    ),
 }
 
 impl DeviceAssignments {
