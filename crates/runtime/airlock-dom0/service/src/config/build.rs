@@ -16,7 +16,7 @@ use airlock_nix_core::{
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -332,7 +332,7 @@ impl Resolver<'_> {
             validate(kind, &physical(&resolved), descriptor)?;
             resolved
         };
-        descriptor["source"] = json!(source);
+        descriptor["source"] = serde_json::to_value(source)?;
         descriptor["source_ref"] = Value::Null;
         Ok(())
     }

@@ -6,7 +6,7 @@ use airlock_nix_core::identity::{GuestName, LockHash};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 /// Families of events emitted when the common Rust VM reconciler changes a setting.
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -328,6 +328,29 @@ impl Counts {
     }
 }
 
+/// Diagnostic files published by one setup invocation.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct SetupPaths {
+    /// Log of changes requested against live VMs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_actions_log: Option<PathBuf>,
+    /// Log of work deferred until VMs can restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_actions_log: Option<PathBuf>,
+    /// Log explaining declared domains that setup could not prepare.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_domains_log: Option<PathBuf>,
+    /// Path selected for active Qubes RPC policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qrexec_policy_file: Option<PathBuf>,
+    /// Path holding the rendered rules for this invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qrexec_policy_rendered: Option<PathBuf>,
+    /// Transcript of the helper commands that setup ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_log: Option<PathBuf>,
+}
+
 /// Native report shared by producers, aggregation and completion consumers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SetupReport {
@@ -370,7 +393,10 @@ pub(crate) struct SetupReport {
     /// Topology file used by the helper, rechecked before finalization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<std::path::PathBuf>,
-    /// Paths and informational extensions retained for external diagnostic consumers.
+    /// Optional filesystem coordinates for this invocation's diagnostic evidence.
+    #[serde(flatten)]
+    pub paths: SetupPaths,
+    /// Informational extensions retained for external diagnostic consumers.
     #[serde(flatten)]
     pub diagnostics: BTreeMap<String, Value>,
 }

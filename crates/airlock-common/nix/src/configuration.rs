@@ -541,6 +541,13 @@ pub struct CandidateManifest {
     /// Origin that produced the inert candidate archive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_role: Option<crate::identity::GuestName>,
+    /// Provenance label supplied by the source that created the archive.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source: Option<Option<String>>,
     /// Additional provenance retained across candidate handling.
     #[serde(flatten)]
     pub details: BTreeMap<String, Value>,

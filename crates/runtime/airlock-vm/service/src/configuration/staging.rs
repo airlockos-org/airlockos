@@ -12,7 +12,6 @@ use airlock_nix_core::{
 use super::{Config, HistoricalValidation, HistoricalValidationSchema, io};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use serde_json::json;
 use std::{fs, path::Path, process::Command};
 
 /// Local validation display with the original validator evidence and staging paths.
@@ -62,6 +61,7 @@ pub(super) fn export(config: &Config) -> Result<()> {
             commit,
             branch: Some(branch),
             source_role: Some("sys-config-staging".parse()?),
+            source: None,
             details: Default::default(),
         },
     )?;
@@ -293,14 +293,13 @@ pub(super) fn validate(config: &Config, contract: &std::path::Path) -> Result<()
     fs::copy(unpack.path().join("topology.json"), &topology)?;
     fs::copy(unpack.path().join("system.json"), &system)?;
     for check in &mut evidence.checks {
-        let (field, path) = match check.name {
-            CheckKind::TopologyEval => ("output", &topology),
-            CheckKind::TopologySchema => ("path", &topology),
-            CheckKind::SystemEval => ("output", &system),
-            CheckKind::SystemSchema => ("path", &system),
-            _ => continue,
-        };
-        check.details.insert(field.into(), json!(path));
+        match check.name {
+            CheckKind::TopologyEval => check.evidence.output = Some(Some(topology.clone())),
+            CheckKind::TopologySchema => check.evidence.path = Some(Some(topology.clone())),
+            CheckKind::SystemEval => check.evidence.output = Some(Some(system.clone())),
+            CheckKind::SystemSchema => check.evidence.path = Some(Some(system.clone())),
+            _ => {}
+        }
     }
     let record = LocalValidation {
         evidence,

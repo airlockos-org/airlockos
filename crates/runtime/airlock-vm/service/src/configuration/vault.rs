@@ -22,7 +22,6 @@ use airlock_nix_core::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::{
     fs,
     os::unix::fs::symlink,
@@ -292,7 +291,8 @@ pub(super) fn init(config: &Config) -> Result<()> {
             commit: revision.clone(),
             branch: Some("main".into()),
             source_role: Some("sys-config-vault".parse()?),
-            details: [("source".into(), json!("initial-runtime-config"))].into(),
+            source: Some(Some("initial-runtime-config".into())),
+            details: Default::default(),
         },
     )?;
     // Archive committed files only; authoring outputs must not enter the vault snapshot.

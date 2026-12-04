@@ -2,12 +2,12 @@
 
 use super::{
     policy::Paths,
-    report::{Counts, Mode, Phase, Schema, Scope, SetupEvent, SetupReport},
+    report::{Counts, Mode, Phase, Schema, Scope, SetupEvent, SetupPaths, SetupReport},
 };
 use crate::model::CheckStatus;
 use crate::process::Runner;
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
@@ -98,9 +98,17 @@ impl Session {
             task_results: Vec::new(),
             reason: "setup interrupted".into(),
             topology: Some(topology.to_path_buf()),
-            diagnostics: serde_json::from_value(json!({
-                "live_actions_log":directory.join("setup-config-live-actions.jsonl"), "restart_actions_log":directory.join("setup-config-restart-actions.jsonl"), "unsupported_domains_log":directory.join("setup-config-unsupported-domains.jsonl"),
-                "qrexec_policy_file":policy_paths.target(), "qrexec_policy_rendered":policy_paths.rendered(), "command_log":command_log}))?,
+            paths: SetupPaths {
+                live_actions_log: Some(directory.join("setup-config-live-actions.jsonl")),
+                restart_actions_log: Some(directory.join("setup-config-restart-actions.jsonl")),
+                unsupported_domains_log: Some(
+                    directory.join("setup-config-unsupported-domains.jsonl"),
+                ),
+                qrexec_policy_file: Some(policy_paths.target().to_owned()),
+                qrexec_policy_rendered: Some(policy_paths.rendered().to_owned()),
+                command_log: Some(command_log),
+            },
+            diagnostics: Default::default(),
         };
         Ok(Self {
             topology: decoded,
@@ -313,13 +321,14 @@ mod tests {
             Phase::All,
             temporary.path().join("logs"),
         )?;
+        let report = serde_json::to_value(&session.result)?;
         assert_eq!(
-            session.result.diagnostics["qrexec_policy_file"],
-            json!(session.policy_paths.target())
+            report["qrexec_policy_file"],
+            serde_json::json!(session.policy_paths.target())
         );
         assert_eq!(
-            session.result.diagnostics["qrexec_policy_rendered"],
-            json!(session.policy_paths.rendered())
+            report["qrexec_policy_rendered"],
+            serde_json::json!(session.policy_paths.rendered())
         );
         Ok(())
     }

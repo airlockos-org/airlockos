@@ -20,7 +20,7 @@ use airlock_nix_core::{
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
@@ -245,6 +245,14 @@ pub(super) struct DeploymentReport {
     details: BTreeMap<String, Value>,
 }
 
+/// Compatibility receipt entries contain either a diagnostic path or an embedded helper reply.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum ApplyEvidence {
+    Path(PathBuf),
+    Report(Value),
+}
+
 #[derive(Deserialize, Serialize)]
 pub(super) struct ApplyReport {
     /// Identity and outcome that the vault checks against the deployment attempt.
@@ -264,7 +272,7 @@ pub(super) struct ApplyReport {
     deployment_archive_service: String,
     /// Artifact paths and embedded helper reports for diagnostics.
     #[serde(flatten)]
-    details: BTreeMap<String, Value>,
+    details: BTreeMap<String, ApplyEvidence>,
 }
 
 impl Apply {
@@ -272,7 +280,7 @@ impl Apply {
     fn receipt(&self, status: CheckStatus, reason: &str) -> Result<ApplyReport> {
         let mut details = BTreeMap::new();
         for (key, file, _) in ARTIFACTS.iter().chain(LOGS) {
-            details.insert(*key, json!(self.operation.file(file)));
+            details.insert(*key, ApplyEvidence::Path(self.operation.file(file)));
         }
         for (key, file) in [
             ("archive", "config-archive.json"),
@@ -301,7 +309,10 @@ impl Apply {
             ("deployment", "config-deployment.json"),
             ("deployment_archive", "config-vault-deployment-archive.json"),
         ] {
-            details.insert(key, io::optional(&self.operation.file(file)));
+            details.insert(
+                key,
+                ApplyEvidence::Report(io::optional(&self.operation.file(file))),
+            );
         }
         for (key, file) in [
             ("deployment_record", "config-deployment.json"),
@@ -316,7 +327,7 @@ impl Apply {
             ),
             ("validated_candidate_tar", "config-candidate-validated.tar"),
         ] {
-            details.insert(key, json!(self.operation.file(file)));
+            details.insert(key, ApplyEvidence::Path(self.operation.file(file)));
         }
         let receipt = ApplyReport {
             attempt: ApplyAttempt {
@@ -407,11 +418,22 @@ impl Apply {
             )?);
         }
         let worktree = candidate.worktree(&mut self.operation)?;
+        #[derive(Serialize)]
+        struct BackendReport {
+            /// Wire version of the unsupported backend inventory.
+            schema: &'static str,
+            /// Unsupported domains found after resolving the accepted configuration.
+            domains: [GuestName; 0],
+        }
+
         io::save(
             &self
                 .operation
                 .file("config-apply-unsupported-domain-backends.json"),
-            &json!({"schema":"airlock.unsupported-domain-backends.v1","domains":[]}),
+            &BackendReport {
+                schema: "airlock.unsupported-domain-backends.v1",
+                domains: [],
+            },
         )?;
         let (_directory, validated) = candidate.into_parts();
         build::validated(validated, &worktree)

@@ -8,7 +8,7 @@ pub(crate) use boot::{BootConfiguration, BootReport, BootScope};
 
 pub(crate) use airlock_nix_core::configuration::setup::SetupSchema as Schema;
 pub(super) use wire::{Action, ActionKind, VmAction};
-pub(crate) use wire::{Counts, Mode, Phase, Scope, SetupEvent, SetupReport};
+pub(crate) use wire::{Counts, Mode, Phase, Scope, SetupEvent, SetupPaths, SetupReport};
 
 use super::wire::{BootDomain, TopologyDomains};
 use crate::{model::CheckStatus, state::Release};
