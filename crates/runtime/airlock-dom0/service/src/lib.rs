@@ -51,7 +51,6 @@ use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use coordinator::Coordinator;
 use model::{ApplyMode, Record, StorePath};
-use serde_json::Value;
 use std::{
     collections::BTreeSet,
     io::{self, Write},
@@ -644,7 +643,7 @@ pub fn storage_request(request: &[u8]) -> Result<String> {
 
 /// Decode the isolated worker's serialized storage declarations without granting installation permission.
 #[cfg(feature = "qubes")]
-pub fn storage_objects_request(request: Value) -> Result<airlock_qubes::storage::Request> {
+pub fn storage_objects_request(request: &[u8]) -> Result<airlock_qubes::storage::Request> {
     store::objects_request(request)
 }
 

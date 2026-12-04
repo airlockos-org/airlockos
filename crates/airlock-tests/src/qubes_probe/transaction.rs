@@ -184,7 +184,7 @@ pub(super) fn observe(py: Python<'_>) -> Result<Value> {
     volume["size"] = json!(1048576);
     let request = json!({"operation":"install", "domain":"usr-home", "expected":before,
         "pool":{"name":"airlock-closure", "driver":"airlock-closure", "root_dir":root, "revisions_to_keep":0}, "volumes":[volume]});
-    let private_rejected = airlock_dom0_service::storage_objects_request(request.clone()).is_err();
+    let private_rejected = airlock_dom0_service::storage_objects_request(&serde_json::to_vec(&request)?).is_err();
     ensure!(
         private_rejected,
         "worker decoded a writable private-volume request"
@@ -249,7 +249,7 @@ pub(super) fn observe(py: Python<'_>) -> Result<Value> {
     let app = open(py, store, false)?;
     let result = storage::on_app(
         &app,
-        airlock_dom0_service::storage_objects_request(request.clone())?,
+        airlock_dom0_service::storage_objects_request(&serde_json::to_vec(&request)?)?,
         &guard,
         &runner,
     );
@@ -274,7 +274,7 @@ pub(super) fn observe(py: Python<'_>) -> Result<Value> {
     let app = open(py, store, false)?;
     let rejected = storage::on_app(
         &app,
-        airlock_dom0_service::storage_objects_request(stale)?,
+        airlock_dom0_service::storage_objects_request(&serde_json::to_vec(&stale)?)?,
         &guard,
         &runner,
     )

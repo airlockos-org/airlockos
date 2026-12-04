@@ -229,11 +229,13 @@ pub(super) struct MapGeometry {
     rows: MapRows,
 }
 
-pub(super) fn extents(map: &Value) -> Result<Vec<MapExtent>> {
+#[cfg(test)]
+fn extents(map: &Value) -> Result<Vec<MapExtent>> {
     Ok(MapRows::deserialize(map)?.extents)
 }
 
-/// Project the retained map to the same logical layout used by the build cache.
+/// Compare the typed projection against the independently decoded wire layout.
+#[cfg(test)]
 fn layout_hash(map: &Value) -> Result<String> {
     cache::layout_hash(&LogicalLayout::deserialize(map)?)
 }
@@ -321,10 +323,10 @@ struct ViewIntegrity {
 
 impl ViewIntegrity {
     /// Measure the metadata bytes and the mount-independent layout.
-    fn measure(metadata: &Path, map: &Value) -> Result<Self> {
+    fn measure(metadata: &Path, map: &BlobMap) -> Result<Self> {
         Ok(Self {
             metadata_sha256: hash(metadata)?.parse()?,
-            layout_sha256: layout_hash(map)?.parse()?,
+            layout_sha256: cache::layout_hash(&map.logical_layout()?)?.parse()?,
         })
     }
 }
@@ -433,7 +435,7 @@ fn checked_map(root: &Path, view: &ViewBinding) -> Result<(VerifiedMap, ViewInte
     for path in [metadata, view.canonical_blob_map.as_path()] {
         pool_path(root, path)?;
     }
-    let map: Value = read(&view.canonical_blob_map)?;
+    let map: BlobMap = read(&view.canonical_blob_map)?;
     let measured = ViewIntegrity::measure(metadata, &map)?;
     ensure!(
         view.integrity.as_ref() == Some(&measured),
@@ -441,7 +443,13 @@ fn checked_map(root: &Path, view: &ViewBinding) -> Result<(VerifiedMap, ViewInte
     );
     let mut backing = BTreeMap::new();
     let mut logical = 0;
-    let geometry = MapGeometry::deserialize(&map)?;
+    let geometry = MapGeometry {
+        logical_size: map.details.logical_size.flatten().context("missing logical map size")?,
+        rows: MapRows {
+            extents: map.extents,
+            _legacy_blob: (),
+        },
+    };
     for item in &geometry.rows.extents {
         let (path, size) = match backing.entry(item.segment_id.clone()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -475,7 +483,10 @@ fn checked_map(root: &Path, view: &ViewBinding) -> Result<(VerifiedMap, ViewInte
     );
     Ok((
         VerifiedMap {
-            labels: MapLabels::deserialize(&map)?,
+            labels: MapLabels {
+                closure_hash: map.details.closure_hash.flatten(),
+                segments: map.segments,
+            },
             geometry,
         },
         measured,
@@ -484,10 +495,6 @@ fn checked_map(root: &Path, view: &ViewBinding) -> Result<(VerifiedMap, ViewInte
 
 /// Bind placement independently of the physical pool mountpoint. Unlike the
 /// logical layout hash, this includes segment identities and physical offsets.
-fn placement_hash(map: &Value) -> Result<FileHash> {
-    placement_hash_for_rows(&extents(map)?)
-}
-
 fn placement_hash_for_rows(rows: &[MapExtent]) -> Result<FileHash> {
     use sha2::{Digest, Sha256};
 
@@ -533,15 +540,6 @@ pub(super) fn admission_path(map: &Path) -> PathBuf {
 
 /// Publish only after object admission or checked relocation has validated every row.
 /// Atomic publication fails closed after interruption: a changed map cannot use an old receipt.
-pub(super) fn certify_map(path: &Path, map: &Value) -> Result<()> {
-    let receipt = ViewAdmission {
-        schema: ViewAdmissionSchema::V1,
-        layout_sha256: layout_hash(map)?.parse()?,
-        placement_sha256: placement_hash(map)?,
-    };
-    save_admission(path, &receipt)
-}
-
 fn save_admission(path: &Path, receipt: &ViewAdmission) -> Result<()> {
     let path = admission_path(path);
     // Recovery and no-op maintenance preserve already published evidence.
@@ -1493,7 +1491,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
         created = true;
     }
 
-    let map: Value = read(&blob_path)?;
+    let map: BlobMap = read(&blob_path)?;
     let view: CanonicalView = read(&view_manifest)?;
     ensure!(
         view.closure_hash == identity
@@ -1509,23 +1507,9 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
         "canonical view manifest does not describe the assembled view"
     );
 
-    #[derive(Deserialize)]
-    struct MapMeasurements {
-        // Complete mapped length, including any tar trailer.
-        logical_size: u64,
-        // Number of physical segments reported by the map publisher.
-        segment_count: Option<usize>,
-        // Length of installed object data declared by the map, when recorded.
-        object_data_bytes: Option<u64>,
-        // Segment descriptions retained for diagnostics across map layouts.
-        segments: Option<Vec<MapSegment>>,
-    }
-
-    let measurements = MapMeasurements::deserialize(&map)?;
+    let object_data_bytes = map.details.object_data_bytes.flatten();
     ensure!(
-        measurements
-            .object_data_bytes
-            .is_none_or(|size| size == view.object_data_bytes),
+        object_data_bytes.is_none_or(|size| size == view.object_data_bytes),
         "view and map object lengths differ"
     );
     let binding = ViewBinding {
@@ -1534,7 +1518,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
         integrity: Some(ViewIntegrity::measure(&metadata, &map)?),
     };
     let extent_count = verify(root, &binding)?.len();
-    certify_map(&blob_path, &map)?;
+    map.certify(&blob_path)?;
     mkdir_all(generation_dir)?;
     for (name, source) in [
         ("store.erofs", &metadata),
@@ -1551,10 +1535,10 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
         filesystem: Some(Some(view.filesystem)),
         view_dir: Some(Some(directory)),
         object_refs: Some(Some(generation_dir.join("object-refs"))),
-        object_data_bytes: Some(measurements.object_data_bytes),
+        object_data_bytes: Some(object_data_bytes),
         object_extent_count: Some(Some(extent_count)),
-        segment_count: Some(measurements.segment_count),
-        segments: Some(measurements.segments),
+        segment_count: Some(map.segment_count),
+        segments: Some(map.segments),
         image_contains_materialized_store_copy: Some(Some(
             view.image_contains_materialized_store_copy,
         )),
@@ -1591,7 +1575,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
             ),
             canonical_object_refs: Some(object_refs),
             blob_map: Some(generation_dir.join("store.blob-map.json")),
-            blob_logical_size: Some(measurements.logical_size),
+            blob_logical_size: map.details.logical_size.flatten(),
             blob_volume: Some("store-data".into()),
             object_count: Some(u64::try_from(view.object_count)?),
             observations,
@@ -1633,7 +1617,7 @@ mod image_index_tests {
         let mut store = json!({"canonical_metadata_image":metadata,"canonical_blob_map":path});
         store["integrity"] = integrity(&store)?;
         verify(root, &ViewBinding::deserialize(&store)?)?;
-        certify_map(&path, &map)?;
+        BlobMap::deserialize(&map)?.certify(&path)?;
         Ok((store, map))
     }
 
@@ -1799,7 +1783,7 @@ mod image_index_tests {
         assert!(verified_attachment(&root, &binding).is_err());
         map["extents"][0]["segment_offset"] = json!(512);
         write(path, &map, 0o644)?;
-        certify_map(path, &map)?;
+        BlobMap::deserialize(&map)?.certify(path)?;
         assert!(verified_attachment(&root, &binding).is_ok());
 
         let mut typed = BlobMap::deserialize(&map)?;

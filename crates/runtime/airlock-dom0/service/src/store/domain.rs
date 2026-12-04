@@ -459,16 +459,39 @@ fn install(
     Ok(persisted)
 }
 
-/// Decode serialized worker declarations once; this never creates installation authority.
+/// Expected worker observation with all canonical fields present.
 #[cfg(feature = "qubes")]
-pub(crate) fn objects_request(value: Value) -> Result<airlock_qubes::storage::Request> {
-    objects_from_wire(WorkerRequest::deserialize(value)?)
+#[derive(Deserialize)]
+#[serde(try_from = "Value")]
+pub(super) struct ExactObservation(
+    // Canonical snapshot retained after comparing the complete wire shape.
+    airlock_machine_core::qubes_snapshot::Snapshot,
+);
+
+#[cfg(feature = "qubes")]
+impl TryFrom<Value> for ExactObservation {
+    type Error = anyhow::Error;
+
+    fn try_from(document: Value) -> Result<Self> {
+        let observation = airlock_machine_core::qubes_snapshot::Snapshot::deserialize(&document)?;
+        ensure!(
+            serde_json::to_value(&observation)? == document,
+            "incomplete or unknown fields in the expected Qubes observation"
+        );
+        Ok(Self(observation))
+    }
 }
 
-/// Translate decoded worker records to untrusted declarations for the locked policy.
+/// Decode serialized worker declarations once; this never creates installation authority.
+#[cfg(feature = "qubes")]
+pub(crate) fn objects_request(bytes: &[u8]) -> Result<airlock_qubes::storage::Request> {
+    objects_from_wire(airlock_nix_core::runtime::decode(bytes)?)
+}
+
+/// Map decoded worker inputs to untrusted declarations for the locked adapter.
 #[cfg(feature = "qubes")]
 pub(super) fn objects_from_wire(
-    wire: WorkerRequest<Value>,
+    wire: WorkerRequest<ExactObservation>,
 ) -> Result<airlock_qubes::storage::Request> {
     use airlock_qubes::storage::{InstallInput, Request};
     Ok(match wire {
@@ -480,23 +503,15 @@ pub(super) fn objects_from_wire(
             pool,
             volumes,
             expected,
-        } => {
-            let observation =
-                airlock_machine_core::qubes_snapshot::Snapshot::deserialize(&expected)?;
-            ensure!(
-                serde_json::to_value(&observation)? == expected,
-                "incomplete or unknown fields in the expected Qubes observation"
-            );
-            Request::Install(InstallInput {
-                target: domain.to_string(),
-                pool: pool.into_pool()?,
-                definitions: volumes
-                    .into_iter()
-                    .map(ImmutableVolumeDeclaration::into_definition)
-                    .collect::<Result<_>>()?,
-                expected: Box::new(observation),
-            })
-        }
+        } => Request::Install(InstallInput {
+            target: domain.to_string(),
+            pool: pool.into_pool()?,
+            definitions: volumes
+                .into_iter()
+                .map(ImmutableVolumeDeclaration::into_definition)
+                .collect::<Result<_>>()?,
+            expected: Box::new(expected.0),
+        }),
     })
 }
 

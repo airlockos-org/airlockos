@@ -325,7 +325,7 @@ fn qubes_installation_guard_uses_native_fresh_state() -> Result<()> {
     let mut worker = request.clone();
     worker["operation"] = json!("install");
     worker.as_object_mut().unwrap().remove("snapshot");
-    let Request::Install(input) = airlock_dom0_service::storage_objects_request(worker.clone())?
+    let Request::Install(input) = airlock_dom0_service::storage_objects_request(&serde_json::to_vec(&worker)?)?
     else {
         anyhow::bail!("installation decoded as a read-only request");
     };
@@ -397,14 +397,14 @@ fn qubes_installation_guard_uses_native_fresh_state() -> Result<()> {
 
     let mut stale = snapshot.clone();
     stale["features"]["external-change"] = json!("1");
-    let Request::Install(input) = airlock_dom0_service::storage_objects_request(worker.clone())?
+    let Request::Install(input) = airlock_dom0_service::storage_objects_request(&serde_json::to_vec(&worker)?)?
     else {
         unreachable!();
     };
     let stale = Snapshot::deserialize(&stale)?;
     assert!(policy.authorize(input, &stale).is_err());
     worker["unclassified-effect"] = json!(true);
-    assert!(airlock_dom0_service::storage_objects_request(worker).is_err());
+    assert!(airlock_dom0_service::storage_objects_request(&serde_json::to_vec(&worker)?).is_err());
 
     Ok(())
 }
