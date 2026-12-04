@@ -140,7 +140,6 @@ pub(crate) fn plan(root: &Path) -> Result<RetentionPlan> {
                     VerifiedGeneration {
                         release: record.release,
                         first_verified_at: stamp,
-                        extra: BTreeMap::new(),
                     },
                 );
             }

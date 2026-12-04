@@ -911,9 +911,6 @@ pub struct VerifiedGeneration {
     pub release: ReleasePath,
     /// First successful verification time, in seconds since the Unix epoch.
     pub first_verified_at: f64,
-    /// Additional protocol metadata retained without treating it as authority.
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
 }
 
 /// Whether host policy permits automatic retention proposals.

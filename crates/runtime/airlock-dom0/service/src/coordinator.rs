@@ -622,7 +622,6 @@ impl Coordinator {
                     first_verified_at: record
                         .generation_verified_at
                         .context("missing verification time")?,
-                    extra: BTreeMap::new(),
                 });
                 state::save(&path, &history)?;
 
