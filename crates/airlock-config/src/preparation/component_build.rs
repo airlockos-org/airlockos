@@ -19,7 +19,7 @@ use rusix::{
     nix_record,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -59,6 +59,38 @@ struct Recipe {
     derivation: StorePath,
     /// Named `out` of this derivation, confirmed by Nix's realization response.
     output: StorePath,
+}
+
+/// Arguments for the two machine-owned Nix component entry points.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Arguments<'a> {
+    Guest {
+        /// Installed profile whose component graph selects this guest.
+        profile: &'a str,
+        /// Guest whose descriptor Nix must construct.
+        name: &'a GuestName,
+        /// Hermit executable and kernel recipe when built independently.
+        native: Option<Recipe>,
+    },
+    Release {
+        /// Installed profile whose host and guests form the release.
+        profile: &'a str,
+        /// Successfully realized descriptor for each configured guest.
+        guests: BTreeMap<&'a GuestName, Recipe>,
+        /// Provenance and recipe observations carried in the release.
+        evidence: ComponentEvidence,
+    },
+}
+
+#[derive(Serialize)]
+struct ComponentEvidence {
+    /// Version of the recorded build evidence.
+    schema: &'static str,
+    /// Reviewed source from which the component graph was prepared.
+    source: SourceIdentity,
+    /// Realized stages indexed by their cache identity.
+    components: BTreeMap<String, Saved>,
 }
 
 /// One Nix CLI build reply. Timing and other upstream diagnostic fields are irrelevant.
@@ -365,8 +397,10 @@ fn expression(value: NixValue) -> Result<String> {
 }
 
 /// Keep the full dynamic request in the identity, including completed dependency pairs.
-fn select_recipe(arguments: Option<&Value>) -> Result<String> {
-    let arguments = arguments.map(serde_json::to_string).transpose()?;
+fn select_recipe(arguments: Option<&Arguments<'_>>) -> Result<String> {
+    // Keep the original sorted object encoding in the generated recipe identity.
+    let arguments = arguments.map(serde_json::to_value).transpose()?;
+    let arguments = arguments.as_ref().map(serde_json::to_string).transpose()?;
     expression(NixValue::function(|value| {
         let selected = match &arguments {
             Some(arguments) => value.call(NixValue::builtin("fromJSON").call(arguments.clone())),
@@ -388,7 +422,7 @@ fn stage(
     name: &str,
     root: &Root,
     attribute: &str,
-    args: Option<&Value>,
+    args: Option<&Arguments<'_>>,
 ) -> Result<Saved> {
     let apply = select_recipe(args)?;
     let input = digest(&(
@@ -546,7 +580,11 @@ pub fn build(request: Request<'_>) -> Result<StorePath> {
         };
         // Native compilation is independent; topology and release provenance are
         // still derived from the current full reviewed source by its constructor.
-        let args = json!({"profile":request.profile, "name":name, "native":native});
+        let args = Arguments::Guest {
+            profile: request.profile,
+            name,
+            native,
+        };
         let result = stage(
             &nix,
             &mut cache,
@@ -560,9 +598,15 @@ pub fn build(request: Request<'_>) -> Result<StorePath> {
     }
 
     operation.check_path()?;
-    let args = json!({"profile":request.profile, "guests":descriptors, "evidence":{
-        "schema":"airlock.component-builds.v1", "source":identity, "components":evidence,
-    }});
+    let args = Arguments::Release {
+        profile: request.profile,
+        guests: descriptors,
+        evidence: ComponentEvidence {
+            schema: "airlock.component-builds.v1",
+            source: identity,
+            components: evidence,
+        },
+    };
     let release = stage(
         &nix,
         &mut cache,
@@ -578,6 +622,44 @@ pub fn build(request: Request<'_>) -> Result<StorePath> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Changing Rust types must preserve the JSON embedded in cached Nix recipes.
+    #[test]
+    fn component_arguments_preserve_recipe_inputs() -> Result<()> {
+        let name: GuestName = "usr-home".parse()?;
+        let guest = Arguments::Guest {
+            profile: "usb-lab",
+            name: &name,
+            native: None,
+        };
+        let original = json!({"profile":"usb-lab", "name":name, "native":null});
+        assert_eq!(
+            serde_json::to_string(&serde_json::to_value(guest)?)?,
+            original.to_string()
+        );
+
+        let source = SourceIdentity {
+            revision: "a".repeat(40).parse()?,
+            lock_hash: "b".repeat(64).parse()?,
+        };
+        let original = json!({"profile":"usb-lab", "guests":{}, "evidence":{
+            "schema":"airlock.component-builds.v1", "source":source, "components":{},
+        }});
+        let release = Arguments::Release {
+            profile: "usb-lab",
+            guests: BTreeMap::new(),
+            evidence: ComponentEvidence {
+                schema: "airlock.component-builds.v1",
+                source,
+                components: BTreeMap::new(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&serde_json::to_value(release)?)?,
+            original.to_string()
+        );
+        Ok(())
+    }
 
     /// A partial previous build keeps its usable stages and releases retired slots.
     #[test]
