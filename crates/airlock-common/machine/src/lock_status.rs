@@ -150,14 +150,20 @@ impl From<HeldLockStatus> for HeldLockWire {
     fn from(value: HeldLockStatus) -> Self {
         match value {
             HeldLockStatus::Verified {
-                owner,
+                mut owner,
                 elapsed_seconds,
-            } => Self::Verified {
-                held: true,
-                verified: true,
-                owner,
-                elapsed_seconds,
-            },
+            } => {
+                // An extension in the saved owner record cannot replace kernel observations.
+                for name in ["held", "verified", "elapsed_seconds"] {
+                    owner.extra.remove(name);
+                }
+                Self::Verified {
+                    held: true,
+                    verified: true,
+                    owner,
+                    elapsed_seconds,
+                }
+            }
             HeldLockStatus::Unknown { owner, reason } => Self::Unknown(UnknownOwner {
                 held: true,
                 verified: false,
@@ -187,6 +193,12 @@ mod tests {
             "acquired_at": 1000.0, "acquired_monotonic": 10.0, "elapsed_seconds": 0.5,
             "future_diagnostic": "retained"
         });
+        let mut status: HeldLockStatus = serde_json::from_value(verified.clone())?;
+        let HeldLockStatus::Verified { owner, .. } = &mut status else {
+            panic!("expected verified owner");
+        };
+        owner.extra.insert("verified".into(), Value::Bool(false));
+        assert_eq!(serde_json::to_value(status)?, verified);
         for wire in [unverified, verified] {
             let value: HeldLockStatus = serde_json::from_value(wire.clone())?;
             assert_eq!(serde_json::to_value(value)?, wire);
