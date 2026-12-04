@@ -552,8 +552,7 @@ impl Topology {
                     );
                 }
                 ensure!(
-                    d.features.other().get("qrexec") == Some(&Value::from(""))
-                        && d.features.other().get("gui") == Some(&Value::from(""))
+                    d.features.linux_agents_disabled()
                         && d.services.is_empty(),
                     "{name}: Hermit has no Linux guest services"
                 );

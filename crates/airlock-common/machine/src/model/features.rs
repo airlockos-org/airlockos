@@ -72,6 +72,12 @@ pub struct GuestFeatures {
         skip_serializing_if = "Option::is_none"
     )]
     auto_network_pci: Option<Feature<String>>,
+    // Upstream enablement marker. Hermit requires an explicit empty string.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    qrexec: Option<Feature<String>>,
+    // Upstream GUI marker. Hermit requires an explicit empty string.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    gui: Option<Feature<String>>,
     // Other feature values belong to Qubes or separate Airlock protocols.
     #[serde(flatten)]
     other: BTreeMap<String, Value>,
@@ -175,6 +181,12 @@ impl GuestFeatures {
         matches!(&self.auto_network_pci, Some(Feature::Declared(value)) if value == "1")
     }
 
+    /// Check the explicit Qubes markers required for a guest without Linux agents.
+    pub(super) fn linux_agents_disabled(&self) -> bool {
+        matches!(&self.qrexec, Some(Feature::Declared(value)) if value.is_empty())
+            && matches!(&self.gui, Some(Feature::Declared(value)) if value.is_empty())
+    }
+
     /// Borrow features interpreted by Qubes or another protocol adapter.
     pub fn other(&self) -> &BTreeMap<String, Value> {
         &self.other
@@ -191,6 +203,8 @@ impl GuestFeatures {
             "airlock-clipboard-service" => self.clipboard_service.is_some(),
             "airlock-auto-network-pci" => self.auto_network_pci.is_some(),
             "internal" => self.internal.is_some(),
+            "qrexec" => self.qrexec.is_some(),
+            "gui" => self.gui.is_some(),
             _ => self.other.contains_key(key),
         }
     }
@@ -205,6 +219,8 @@ impl GuestFeatures {
             && (prior.clipboard_authority.is_none() || self.clipboard_authority.is_some())
             && (prior.clipboard_service.is_none() || self.clipboard_service.is_some())
             && (prior.auto_network_pci.is_none() || self.auto_network_pci.is_some())
+            && (prior.qrexec.is_none() || self.qrexec.is_some())
+            && (prior.gui.is_none() || self.gui.is_some())
             && prior.other.keys().all(|key| self.other.contains_key(key))
     }
 }
