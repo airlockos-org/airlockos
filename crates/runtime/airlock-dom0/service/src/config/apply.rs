@@ -257,6 +257,30 @@ enum ArchiveEvidence {
     Failed(Box<archive::ArchiveFailure>),
 }
 
+/// Setup can fail before publishing the complete runtime report.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum SetupEvidence {
+    /// Setup published its complete result.
+    Report(Box<SetupReport>),
+    /// Setup supplied only an outcome or was interrupted before publishing its result.
+    Summary(SetupSummaryEvidence),
+}
+
+/// The outcome and counts a setup helper can report without a full setup session.
+#[derive(Deserialize, Serialize)]
+struct SetupSummaryEvidence {
+    /// Outcome consumed by apply before continuing.
+    #[serde(flatten)]
+    summary: SetupSummary,
+    /// Domains changed, when the helper reported a count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    domains_changed: Option<u64>,
+    /// Templates changed, when the helper reported a count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    templates_changed: Option<u64>,
+}
+
 /// Domain backends the resolver could not prepare.
 #[derive(Deserialize, Serialize)]
 struct BackendReport {
@@ -272,7 +296,7 @@ struct ApplyReports {
     /// Candidate archive or the failure that stopped archival.
     archive: Option<ArchiveEvidence>,
     /// Result of applying the evaluated topology.
-    setup: Option<SetupReport>,
+    setup: Option<SetupEvidence>,
     /// Result of applying the resolved host configuration.
     system_apply_result: Option<ApplyReceipt>,
     /// Systemd operations attempted while configuring the host.
