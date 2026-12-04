@@ -455,7 +455,6 @@ impl FragmentOwner {
             Self::Terminator {} => Ok(".tar-eof"),
         }
     }
-
 }
 
 /// A decoded fragment, retaining its original document for relocation fingerprints.
@@ -479,7 +478,11 @@ impl FragmentRecord {
     pub(super) fn from_document(document: Value) -> Result<Self> {
         let owner = FragmentOwner::deserialize(&document)?;
         let history = History::decode(&document)?;
-        Ok(Self { document, owner, history })
+        Ok(Self {
+            document,
+            owner,
+            history,
+        })
     }
 
     /// Validate the owner and open the selected extent against the physical pool.
@@ -733,10 +736,13 @@ pub(super) fn admit_fragment(
                 "cached object extent mismatch"
             );
         }
-        (object::Placement {
-            document: value.document,
-            history: value.history,
-        }, false)
+        (
+            object::Placement {
+                document: value.document,
+                history: value.history,
+            },
+            false,
+        )
     } else {
         let location = append(root, fragment, name, transaction, target)?;
         if let Some(cached) = &cached {
@@ -1017,7 +1023,10 @@ mod tests {
             {"status":"current", "segment_id":claimed.segment_id, "segment_blob":"/installed/logical/pool/000001.blob",
                 "segment_offset":claimed.segment_offset, "size":claimed.size, "sha256":claimed.sha256},
         ]);
-        assert_eq!(resolve_extent(root, &History::decode(&record)?, true)?, claimed);
+        assert_eq!(
+            resolve_extent(root, &History::decode(&record)?, true)?,
+            claimed
+        );
         Ok(())
     }
 
@@ -1073,7 +1082,10 @@ mod tests {
             let second = admit(&root, &logical, &physical, "second", SEGMENT_TARGET)?;
             assert!(!second.admitted);
             assert_eq!(fs::metadata(&object)?.ino(), inode);
-            assert_eq!(first.object.tar_fragment.document, second.object.tar_fragment.document);
+            assert_eq!(
+                first.object.tar_fragment.document,
+                second.object.tar_fragment.document
+            );
 
             fs::write(source.join("payload"), b"changed package")?;
             assert!(admit(&root, &logical, &physical, "changed", SEGMENT_TARGET).is_err());

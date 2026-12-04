@@ -14,6 +14,7 @@ use airlock_nix_core::{
     },
 };
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -373,9 +374,8 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
         receipt.status = ApplyStatus::Failed;
         receipt.reason = Some(error.to_string());
     }
-    receipt.systemd_actions_result = Some(
-        crate::state::read(&operation.file("config-system-systemd-actions.json")).ok(),
-    );
+    receipt.systemd_actions_result =
+        Some(crate::state::read(&operation.file("config-system-systemd-actions.json")).ok());
     io::save(&operation.file("config-system-apply.json"), &receipt)?;
     io::save(&state.join("last-apply.json"), &receipt)?;
     io::save(&etc.join("system.json"), &document)?;

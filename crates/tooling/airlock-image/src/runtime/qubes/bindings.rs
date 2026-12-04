@@ -218,7 +218,11 @@ impl<'py> Session<'py> {
     }
 
     /// Set a VM's validated properties through upstream descriptors.
-    pub(super) fn vm_properties(&self, name: &str, values: &BTreeMap<String, QubesScalar>) -> Result<()> {
+    pub(super) fn vm_properties(
+        &self,
+        name: &str,
+        values: &BTreeMap<String, QubesScalar>,
+    ) -> Result<()> {
         properties(&self.vm(name)?, values).with_context(|| format!("set properties for {name}"))
     }
 

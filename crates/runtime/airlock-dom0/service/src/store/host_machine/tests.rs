@@ -1,7 +1,7 @@
 //! Exercise the real boot decoder, evidence loader and publication loop in a disposable root.
 
 use super::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// Exercise restoration after host authentication; public entry points require opaque evidence.
 fn restore_receipt(root: &Path, receipt: &HostReceipt) -> Result<()> {

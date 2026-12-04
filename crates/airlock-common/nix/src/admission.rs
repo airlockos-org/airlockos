@@ -120,7 +120,7 @@ pub enum GuestTransport {
 }
 
 /// Transport marker required before treating new storage admission as qrexec-bound.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum AdmissionTransport {
     #[serde(rename = "qrexec")]
     /// Use the existing Qubes RPC transport for admission.

@@ -270,10 +270,7 @@ pub(super) fn execute(context: &Context) -> Result<()> {
         )?;
         let inputs = ConfigurationInputs::from(evaluated);
         input_sources.extend(inputs.inputs.values().map(|path| path.object().clone()));
-        context.save(
-            "vm-gui-current-config-inputs-manifest.json",
-            &inputs,
-        )?;
+        context.save("vm-gui-current-config-inputs-manifest.json", &inputs)?;
         inputs.inputs
     } else {
         BTreeMap::new()

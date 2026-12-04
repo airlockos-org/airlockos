@@ -43,6 +43,16 @@ use airlock_deployment_core::{
 };
 use airlock_nix_core::identity::BaselineFingerprint;
 
+/// The typed records written during one durable authorization publication.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum IntentWrite<'a> {
+    /// Authoritative deployment intent or its history copy.
+    Journal(&'a Record),
+    /// Protected approval status projected from the recorded intent.
+    Approval(&'a ApprovalRecord),
+}
+
 pub(super) struct CheckedAuthorization {
     // Immutable evidence copied into the authoritative deployment journal.
     authority: OperationAuthority,
@@ -939,7 +949,7 @@ impl Coordinator {
         authorization: AuthorizedDeployment,
     ) -> Result<DurableAuthorization> {
         self.publish_intent_with(record, authorization, &mut |path, value| {
-            state::save(path, value)
+            state::save(path, &value)
         })
     }
 
@@ -947,7 +957,7 @@ impl Coordinator {
         &self,
         record: &Record,
         authorization: AuthorizedDeployment,
-        save: &mut impl FnMut(&Path, &Record) -> Result<()>,
+        save: &mut impl FnMut(&Path, IntentWrite<'_>) -> Result<()>,
     ) -> Result<DurableAuthorization> {
         super::staging::current_snapshot(record)?;
         let operation = record
@@ -974,8 +984,10 @@ impl Coordinator {
                 IntentBinding::new(state::digest(&serde_json::to_value(record)?)?),
             )
             .context("authorized operation or plan differs from intent")?;
-        self.persist_with(record, save)
-            .inspect_err(|_| durable.advance(Event::Interrupted))?;
+        self.persist_with(record, &mut |path, record| {
+            save(path, IntentWrite::Journal(record))
+        })
+        .inspect_err(|_| durable.advance(Event::Interrupted))?;
         durable.advance(Event::IntentSaved);
 
         if let Some(mut approval) = authorization.approval {
@@ -988,7 +1000,7 @@ impl Coordinator {
             approval.deployment_operation = Some(operation.id.clone());
             save(
                 &self.review_path(&approval.request_id),
-                &serde_json::to_value(approval)?,
+                IntentWrite::Approval(&approval),
             )
             .inspect_err(|_| durable.advance(Event::Interrupted))?;
         }

@@ -124,7 +124,10 @@ fn dependency<'a>(
 }
 
 /// Preserve setup's provider-first NetVM ordering and typed boot-scope selection.
-pub(super) fn selected(topology: &TopologyDomains<BootDomain>, scope: Scope) -> Result<Vec<String>> {
+pub(super) fn selected(
+    topology: &TopologyDomains<BootDomain>,
+    scope: Scope,
+) -> Result<Vec<String>> {
     selected_domains(&topology.domains, scope)
 }
 
@@ -701,7 +704,7 @@ mod tests {
             TopologyDomains::deserialize(&json!({"domains":{"a":{"netvm":"b"},"b":{"netvm":"a"}}}))
                 .map_err(Into::into)
                 .and_then(|topology| selected(&topology, Scope::All))
-            .is_err()
+                .is_err()
         );
     }
 }

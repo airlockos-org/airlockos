@@ -177,7 +177,7 @@ enum HookReply {
     /// Selected hardware has been checked.
     Selected(assignment::Selected),
     /// Firmware files prepared for one start.
-    Prepared(PreparedFirmware),
+    Prepared(Box<PreparedFirmware>),
     /// Native XML with its firmware reference.
     Rendered(String),
     /// Result of checking physical assignment.
@@ -194,7 +194,9 @@ fn execute_hook(request: Hook) -> Result<HookReply> {
             Ok(HookReply::Done)
         }
         Hook::Validate { vm, slot } => Ok(HookReply::Selected(assignment::selected(&vm, slot)?)),
-        Hook::Prepare { vm, slot } => Ok(HookReply::Prepared(prepare_firmware(&vm, slot)?)),
+        Hook::Prepare { vm, slot } => {
+            Ok(HookReply::Prepared(Box::new(prepare_firmware(&vm, slot)?)))
+        }
         Hook::Render {
             vm,
             slot,
@@ -202,7 +204,9 @@ fn execute_hook(request: Hook) -> Result<HookReply> {
             xml,
         } => {
             let report = report.context("AMD VFCT is not prepared; start the VM through Qubes")?;
-            Ok(HookReply::Rendered(render_firmware(&vm, slot, &report, &xml)?))
+            Ok(HookReply::Rendered(render_firmware(
+                &vm, slot, &report, &xml,
+            )?))
         }
         Hook::Verify {
             vm,
@@ -219,7 +223,10 @@ fn execute_hook(request: Hook) -> Result<HookReply> {
             inventory,
             phase,
         } => Ok(HookReply::Checked(check_assignment(
-            &selection, topology.as_ref(), &inventory, phase,
+            &selection,
+            topology.as_ref(),
+            &inventory,
+            phase,
         )?)),
     }
 }

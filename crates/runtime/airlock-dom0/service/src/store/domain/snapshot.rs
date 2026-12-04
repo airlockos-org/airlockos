@@ -238,8 +238,7 @@ fn matches_persisted_fields(actual: &Value, desired: &ImmutableVolumeDeclaration
             if name == "size" {
                 return true;
             }
-            ConfigScalar::deserialize(&actual[name])
-                .is_ok_and(|actual| expected.matches(&actual))
+            ConfigScalar::deserialize(&actual[name]).is_ok_and(|actual| expected.matches(&actual))
         })
     })
 }

@@ -276,7 +276,8 @@ impl DeploymentDetails {
             setup: crate::state::read(&file("setup-config.json")).ok(),
             system_apply: crate::state::read(&file("config-system-apply.json")).ok(),
             systemd_actions: crate::state::read(&file("config-system-systemd-actions.json")).ok(),
-            nix_domain_builds: crate::state::read(&file("config-apply-nix-domain-builds.json")).ok(),
+            nix_domain_builds: crate::state::read(&file("config-apply-nix-domain-builds.json"))
+                .ok(),
             nix_domain_materializations: crate::state::read(&file(
                 "config-apply-nix-domain-materializations.json",
             ))
@@ -285,7 +286,8 @@ impl DeploymentDetails {
                 "config-apply-unsupported-domain-backends.json",
             ))
             .ok(),
-            domain_references: crate::state::read(&file("config-apply-domain-references.json")).ok(),
+            domain_references: crate::state::read(&file("config-apply-domain-references.json"))
+                .ok(),
         }
     }
 }

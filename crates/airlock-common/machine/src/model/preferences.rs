@@ -317,7 +317,9 @@ impl ProviderReference {
         match &self.0 {
             None => Ok(&VmReference::Inherit),
             Some(DeclaredProvider::Reference(value)) => Ok(value),
-            Some(DeclaredProvider::UnrecognizedName(_) | DeclaredProvider::Invalid(_)) => anyhow::bail!("invalid VM provider reference"),
+            Some(DeclaredProvider::UnrecognizedName(_) | DeclaredProvider::Invalid(_)) => {
+                anyhow::bail!("invalid VM provider reference")
+            }
         }
     }
 

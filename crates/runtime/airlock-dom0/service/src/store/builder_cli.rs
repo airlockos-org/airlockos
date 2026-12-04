@@ -66,10 +66,7 @@ pub(super) fn run(command: Request) -> Result<String> {
             let Some(([metadata, data], _)) = definitions else {
                 return super::cli::reply(EmptyBuilderVolumes {});
             };
-            super::cli::reply(BuilderVolumeDeclarations {
-                metadata,
-                data,
-            })
+            super::cli::reply(BuilderVolumeDeclarations { metadata, data })
         }
         Operation::ReleasePredecessors {
             pool_root,
@@ -86,9 +83,7 @@ pub(super) fn run(command: Request) -> Result<String> {
                 released: bool,
             }
 
-            super::cli::reply(ReleaseConfirmation {
-                released: true,
-            })
+            super::cli::reply(ReleaseConfirmation { released: true })
         }
     }
 }

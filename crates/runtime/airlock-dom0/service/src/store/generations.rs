@@ -591,7 +591,11 @@ pub(super) struct Inspection<'a> {
     evidence: GenerationEvidence,
 }
 
-pub(super) fn describe<'a>(root: &Path, domain: &'a str, generation: u64) -> Result<Inspection<'a>> {
+pub(super) fn describe<'a>(
+    root: &Path,
+    domain: &'a str,
+    generation: u64,
+) -> Result<Inspection<'a>> {
     let manifest = records::load_generation(root, domain, generation)?;
     records::verified_root_image(root, manifest.details.root.as_ref())?;
     let selected = records::current(root, domain)?;

@@ -192,7 +192,8 @@ fn restore_with(
         ensure!(
             receipt.generation.get() == 1
                 && state::optional::<Selection>(&machine.join("selection.json"))?.is_none()
-                && state::optional::<serde::de::IgnoredAny>(&machine.join("latest.json"))?.is_none()
+                && state::optional::<serde::de::IgnoredAny>(&machine.join("latest.json"))?
+                    .is_none()
                 && state::optional::<Generations>(&storage.join("boot-staged.json"))?.is_none(),
             "host generation has no machine boot binding"
         );

@@ -343,33 +343,26 @@ pub(super) fn run(command: Request) -> Result<String> {
             ensure_pool(pool)?;
             let _lock = PoolLock::acquire(&pool.join("admission.lock"))?;
             match operation {
-                Operation::Validate { system } => super::cli::reply(host::validate(
-                    pool, pool, &system, false,
-                )?),
+                Operation::Validate { system } => {
+                    super::cli::reply(host::validate(pool, pool, &system, false)?)
+                }
                 Operation::Select { system } => {
                     command.expected.check(pool, Some(&system))?;
-                    super::cli::reply(host::select(
-                        pool, esp, &system, firmware,
-                    )?)
+                    super::cli::reply(host::select(pool, esp, &system, firmware)?)
                 }
-                Operation::Retire { system } => super::cli::reply(host::retire(pool, esp, &system)?),
+                Operation::Retire { system } => {
+                    super::cli::reply(host::retire(pool, esp, &system)?)
+                }
                 Operation::Recover { system } => {
                     ensure!(
                         Path::new("/etc/airlock/pool-recovery").is_file(),
                         "recover is available only in independent recovery"
                     );
-                    super::cli::reply(host::select(
-                        pool, esp, &system, firmware,
-                    )?)
+                    super::cli::reply(host::select(pool, esp, &system, firmware)?)
                 }
                 Operation::ProtectBoot => {
                     let running: HostReceipt = read(&pool.join("host/running.json"))?;
-                    super::cli::reply(host::select(
-                        pool,
-                        esp,
-                        running.system.as_str(),
-                        firmware,
-                    )?)
+                    super::cli::reply(host::select(pool, esp, running.system.as_str(), firmware)?)
                 }
                 Operation::SealBoot { keep_default } => {
                     command.expected.check(pool, None)?;

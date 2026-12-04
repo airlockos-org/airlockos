@@ -360,7 +360,11 @@ pub(super) fn configure_menu(
         formatted.push((&entry.path, formatted_text));
     }
     if dry_run {
-        let name = current.path.file_name().context("invalid selected entry")?.to_owned();
+        let name = current
+            .path
+            .file_name()
+            .context("invalid selected entry")?
+            .to_owned();
         return Ok(MenuReply::Preview(BootMenuReport {
             default: name,
             entries: selected,

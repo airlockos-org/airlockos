@@ -297,9 +297,9 @@ pub fn check(
         }
         running = vm.running;
         ensure!(
-            vm.attached.iter().all(|i| i.backend == "dom0"
-                && i.port == *port
-                && i.options.is_default()),
+            vm.attached
+                .iter()
+                .all(|i| i.backend == "dom0" && i.port == *port && i.options.is_default()),
             "sys-gui has conflicting attached PCI devices/options"
         );
         ensure!(

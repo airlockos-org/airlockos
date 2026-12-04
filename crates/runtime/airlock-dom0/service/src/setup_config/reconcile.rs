@@ -73,7 +73,11 @@ pub(crate) fn definitions<'de>(
     program: &str,
     path: &Path,
 ) -> Result<Vec<Definition>> {
-    resolve(TopologyDomains::<DeclaredDomain>::deserialize(topology)?, program, path)
+    resolve(
+        TopologyDomains::<DeclaredDomain>::deserialize(topology)?,
+        program,
+        path,
+    )
 }
 
 /// Read a bounded topology directly into the declaration needed by domain setup.
@@ -86,7 +90,8 @@ fn resolve(
     program: &str,
     path: &Path,
 ) -> Result<Vec<Definition>> {
-    topology.domains
+    topology
+        .domains
         .into_iter()
         .map(|(name, domain)| {
             let native = matches!(domain.backend, Some(SetupBackend::Native(_)));

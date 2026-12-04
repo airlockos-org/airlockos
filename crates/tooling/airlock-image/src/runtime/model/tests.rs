@@ -1,7 +1,7 @@
 //! Offline plans reject identity overrides before the Qubes adapter is invoked.
 
 use super::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// A complete standalone VM declaration with no filesystem prerequisites.
 fn topology() -> Value {

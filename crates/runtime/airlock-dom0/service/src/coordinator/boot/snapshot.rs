@@ -102,7 +102,12 @@ impl Node {
         children.sort_by_cached_key(|child| {
             serde_json::to_string(child).expect("XML snapshot consists of strings and arrays")
         });
-        CanonicalNode(&self.tag, self.attrs.iter().collect(), self.text.trim(), children)
+        CanonicalNode(
+            &self.tag,
+            self.attrs.iter().collect(),
+            self.text.trim(),
+            children,
+        )
     }
 }
 
@@ -709,7 +714,9 @@ mod tests {
         })?;
         assert_eq!(
             serde_json::to_vec(&domain)?,
-            serde_json::to_vec(&json!({"xml":original_xml,"artifacts":prior_artifacts,"disks":disks}))?,
+            serde_json::to_vec(
+                &json!({"xml":original_xml,"artifacts":prior_artifacts,"disks":disks})
+            )?,
         );
         let diagnostic = serde_json::to_value(DomainCategories {
             configuration: &xml,

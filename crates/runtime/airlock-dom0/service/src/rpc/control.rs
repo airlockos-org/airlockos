@@ -130,7 +130,11 @@ impl Receiver {
             Err(error) => return Err(error.into()),
         };
         if synchronous {
-            Ok(ControlReply::Forwarded(self.engine_json(&engine, &args, None::<&()>)?))
+            Ok(ControlReply::Forwarded(self.engine_json(
+                &engine,
+                &args,
+                None::<&()>,
+            )?))
         } else {
             Ok(ControlReply::Detached(DetachedControl {
                 schema: SCHEMA,

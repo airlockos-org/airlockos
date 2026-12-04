@@ -209,7 +209,9 @@ pub struct EmptyOptions {}
 impl TryFrom<std::collections::BTreeMap<String, serde::de::IgnoredAny>> for EmptyOptions {
     type Error = &'static str;
 
-    fn try_from(options: std::collections::BTreeMap<String, serde::de::IgnoredAny>) -> Result<Self, Self::Error> {
+    fn try_from(
+        options: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+    ) -> Result<Self, Self::Error> {
         if options.is_empty() {
             Ok(Self {})
         } else {

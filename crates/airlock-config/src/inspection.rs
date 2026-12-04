@@ -13,8 +13,10 @@ fn snapshot(input: &Path, directory: &Path) -> Result<String, Box<dyn std::error
     #[derive(serde::Deserialize)]
     struct Snapshot<'a> {
         // Original manifest retained for exact release identity.
+        #[serde(borrow)]
         manifest: &'a RawValue,
         // Original topology retained for exact release identity.
+        #[serde(borrow)]
         topology: &'a RawValue,
     }
 
@@ -24,14 +26,8 @@ fn snapshot(input: &Path, directory: &Path) -> Result<String, Box<dyn std::error
     let host = evaluated.manifest.host;
 
     std::fs::create_dir_all(directory)?;
-    std::fs::write(
-        directory.join("release.json"),
-        manifest.get(),
-    )?;
-    std::fs::write(
-        directory.join("topology.json"),
-        topology.get(),
-    )?;
+    std::fs::write(directory.join("release.json"), manifest.get())?;
+    std::fs::write(directory.join("topology.json"), topology.get())?;
 
     Ok(host.to_string())
 }

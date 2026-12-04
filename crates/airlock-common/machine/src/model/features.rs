@@ -73,10 +73,18 @@ pub struct GuestFeatures {
     )]
     auto_network_pci: Option<Feature<String>>,
     // Upstream enablement marker. Hermit requires an explicit empty string.
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     qrexec: Option<Feature<String>>,
     // Upstream GUI marker. Hermit requires an explicit empty string.
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     gui: Option<Feature<String>>,
     // Serialized native firewall parameters, validated only for a native firewall.
     #[serde(

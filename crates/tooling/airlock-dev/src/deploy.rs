@@ -4,13 +4,13 @@ mod transfer;
 
 mod smoke;
 
-use airlock_machine_core::model::PlannedDeployment;
 use crate::{
     repository, source,
     support::{self, git, quote},
     transport::{self, Session},
 };
 use airlock_machine_core::development::{DevelopmentSnapshot, ReleaseLaunch, RepairSnapshot};
+use airlock_machine_core::model::PlannedDeployment;
 use airlock_nix_core::{
     identity::{GitRevision, GuestName},
     runtime::nix_single_build_output,

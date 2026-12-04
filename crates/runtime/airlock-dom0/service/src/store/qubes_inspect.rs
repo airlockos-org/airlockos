@@ -288,16 +288,19 @@ fn execute_request(request: Request) -> Result<String> {
             config,
             has_source,
         )?),
-        Request::VolumeLifecycle { request } => super::cli::reply(
-            super::qubes_volume::execute(request)?,
-        ),
+        Request::VolumeLifecycle { request } => {
+            super::cli::reply(super::qubes_volume::execute(request)?)
+        }
         Request::AuthorizeInstall {
             domain,
             pool,
             volumes,
             observation,
         } => super::cli::reply(super::domain::authorize_install(
-            &domain, pool, &volumes, &observation.0,
+            &domain,
+            pool,
+            &volumes,
+            &observation.0,
         )?),
         Request::VerifyInstalled {
             domain,
@@ -328,10 +331,7 @@ fn execute_request(request: Request) -> Result<String> {
         Request::VolumeStats {
             definition,
             fallback_size,
-        } => super::cli::reply(volume_stats(
-            &definition,
-            fallback_size,
-        )?),
+        } => super::cli::reply(volume_stats(&definition, fallback_size)?),
     }
 }
 

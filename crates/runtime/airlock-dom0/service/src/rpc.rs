@@ -20,10 +20,7 @@ use crate::{
 use airlock_machine_core::model::{PlannedDeployment, StartedDeployment};
 use airlock_nix_core::{
     identity::{GitRevision, LockHash, ReviewId},
-    runtime::{
-        process,
-        protocol::deployment::DeploymentUnit,
-    },
+    runtime::{process, protocol::deployment::DeploymentUnit},
     state::{LockHolder, OperationKind, OperationLock, OperationOwner, StateStore},
 };
 use anyhow::{Context, Result, ensure};
@@ -229,9 +226,15 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
         };
         let mut input = transfer::input()?;
         match request.operation {
-            Operation::BuildPrepare => Ok(Response::Build(Box::new(receiver.build_cache(&mut input)?))),
-            Operation::MachineReceive { action } => Ok(Response::Deployment(receiver.machine(action, &mut input)?)),
-            Operation::GuestReceive { action } => Ok(Response::Deployment(receiver.guest(action, &mut input)?)),
+            Operation::BuildPrepare => {
+                Ok(Response::Build(Box::new(receiver.build_cache(&mut input)?)))
+            }
+            Operation::MachineReceive { action } => {
+                Ok(Response::Deployment(receiver.machine(action, &mut input)?))
+            }
+            Operation::GuestReceive { action } => {
+                Ok(Response::Deployment(receiver.guest(action, &mut input)?))
+            }
             Operation::MachineControl => Ok(Response::Control(receiver.control(&mut input)?)),
         }
     })();
@@ -280,9 +283,7 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
                 }));
             }
             if response.guest.is_some() {
-                response
-                    .lock
-                    .get_or_insert(FailureLock::Missing);
+                response.lock.get_or_insert(FailureLock::Missing);
             }
             eprintln!("airlock-dom0-service RPC: {detail}");
             let _ = emit(&airlock_nix_core::runtime::process::RpcFailure {
@@ -499,7 +500,10 @@ impl Receiver {
         self.bind(approval, &candidate)?;
         if action == GuestAction::Apply {
             let unit = self.detach(&self.engine, &["apply", candidate.as_str()])?;
-            return Ok(DeploymentReply::Started(Box::new(StartedDeployment { planned, unit })));
+            return Ok(DeploymentReply::Started(Box::new(StartedDeployment {
+                planned,
+                unit,
+            })));
         }
         Ok(DeploymentReply::Planned(Box::new(planned)))
     }

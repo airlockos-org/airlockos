@@ -320,6 +320,7 @@ impl Coordinator {
             guest_admission: None,
             host_pool: None,
             host_repair: None,
+            timestamp: None,
             extra: BTreeMap::new(),
         };
         let parent = self.state.join("baseline");

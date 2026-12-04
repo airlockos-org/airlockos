@@ -282,18 +282,22 @@ enum Capture {
 fn capture_record(record: &Path, report: &mut RecoveryReport, field: Capture) -> Result<()> {
     if serde_json::to_vec(report)?.len() > 8 * 1024 * 1024 {
         // Keep earlier evidence. A partial capture cannot authorize recovery.
-        let omitted = || Some(RecentKernel::Omitted {
-            error: "total GPU evidence limit exceeded".into(),
-        });
+        let omitted = || {
+            Some(RecentKernel::Omitted {
+                error: "total GPU evidence limit exceeded".into(),
+            })
+        };
         match field {
             Capture::Kernel => report.kernel = omitted(),
             Capture::RecentKernel => report.recent_kernel = omitted(),
             Capture::Desktop => report.desktop = omitted(),
             Capture::Fences => report.fences = omitted(),
             Capture::Firmware => report.firmware = omitted(),
-            Capture::Psr => report.psr = Some(PsrCapture::Omitted {
-                error: "total GPU evidence limit exceeded".into(),
-            }),
+            Capture::Psr => {
+                report.psr = Some(PsrCapture::Omitted {
+                    error: "total GPU evidence limit exceeded".into(),
+                })
+            }
         }
         support::save(record, report)?;
         anyhow::bail!("total GPU evidence limit exceeded");
@@ -345,7 +349,11 @@ fn capture(directory: &Path, report: &mut RecoveryReport, record: &Path) -> Resu
     let debugfs = |name: &str| -> Result<RecentKernel> {
         let path = directory.join(name);
         let path = path.to_str().context("non-UTF-8 GPU path")?;
-        Ok(RecentKernel::Captured(diagnostic("cat", &[path], deadline)?))
+        Ok(RecentKernel::Captured(diagnostic(
+            "cat",
+            &[path],
+            deadline,
+        )?))
     };
     report.fences = Some(debugfs("amdgpu_fence_info")?);
     capture_record(record, report, Capture::Fences)?;

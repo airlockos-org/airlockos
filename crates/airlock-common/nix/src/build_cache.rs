@@ -23,7 +23,9 @@ use std::{
     time::Duration,
 };
 
-pub use crate::builder_seed::{BuilderSeed, BuilderSeedInputs, BuilderSeedProvenance, BuilderSeedSchema};
+pub use crate::builder_seed::{
+    BuilderSeed, BuilderSeedInputs, BuilderSeedProvenance, BuilderSeedSchema,
+};
 pub use crate::configuration::{OfflineInputs, OfflineInputsSchema};
 
 /// Publication protocol, distinct from deployment and guest activation.

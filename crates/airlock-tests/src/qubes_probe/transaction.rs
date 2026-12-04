@@ -156,7 +156,10 @@ pub(super) fn observe(py: Python<'_>) -> Result<Value> {
     let empty_kernel =
         snapshot::capture(&app, &vm).context("observe a newly created kernel-free VM")?;
     ensure!(
-        empty_kernel.volumes.iter().all(|volume| volume.name != "kernel"),
+        empty_kernel
+            .volumes
+            .iter()
+            .all(|volume| volume.name != "kernel"),
         "unused kernel slot is not a backing resource"
     );
     let private = vm.getattr("volumes")?.get_item("private")?;
@@ -184,7 +187,8 @@ pub(super) fn observe(py: Python<'_>) -> Result<Value> {
     volume["size"] = json!(1048576);
     let request = json!({"operation":"install", "domain":"usr-home", "expected":before,
         "pool":{"name":"airlock-closure", "driver":"airlock-closure", "root_dir":root, "revisions_to_keep":0}, "volumes":[volume]});
-    let private_rejected = airlock_dom0_service::storage_objects_request(&serde_json::to_vec(&request)?).is_err();
+    let private_rejected =
+        airlock_dom0_service::storage_objects_request(&serde_json::to_vec(&request)?).is_err();
     ensure!(
         private_rejected,
         "worker decoded a writable private-volume request"

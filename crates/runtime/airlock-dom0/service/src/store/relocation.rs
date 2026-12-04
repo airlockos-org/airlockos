@@ -51,7 +51,10 @@ fn snapshot(
     record: &segments::FragmentRecord,
     extent: &segments::Extent,
 ) -> Result<Snapshot> {
-    ensure!(record.owner.name()? == name, "fragment owner identity mismatch");
+    ensure!(
+        record.owner.name()? == name,
+        "fragment owner identity mismatch"
+    );
     let identity = match &record.owner {
         segments::FragmentOwner::Terminator {} => Identity {
             name: name.to_owned(),
@@ -165,7 +168,11 @@ fn patch_record(document: &mut Value, update: impl serde::Serialize) -> Result<(
 
 /// Publish canonical authority only after the proposed contents also pass mirror-repair preflight.
 fn publish_checked(publication: Publication, record: segments::FragmentRecord) -> Result<()> {
-    let segments::FragmentRecord { mut document, history, .. } = record;
+    let segments::FragmentRecord {
+        mut document,
+        history,
+        ..
+    } = record;
     let request = publication.request();
     let source = request.source();
     let root = Path::new(&source.location.pool);
@@ -186,7 +193,11 @@ fn publish_checked(publication: Publication, record: segments::FragmentRecord) -
     let updated = segments::FragmentRecord::from_document(document)?;
     let repair = prepare_mirror(snapshot(root, name, &updated, &replacement)?)?;
 
-    write(&segments::object_metadata(root, name)?, &updated.document, 0o444)?;
+    write(
+        &segments::object_metadata(root, name)?,
+        &updated.document,
+        0o444,
+    )?;
     failpoint("compact-between-location-records")?;
     if let Some(repair) = repair {
         repair_mirror(repair)?;

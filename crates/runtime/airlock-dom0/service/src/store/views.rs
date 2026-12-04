@@ -443,7 +443,11 @@ fn checked_map(root: &Path, view: &ViewBinding) -> Result<(VerifiedMap, ViewInte
     let mut backing = BTreeMap::new();
     let mut logical = 0;
     let geometry = MapGeometry {
-        logical_size: map.details.logical_size.flatten().context("missing logical map size")?,
+        logical_size: map
+            .details
+            .logical_size
+            .flatten()
+            .context("missing logical map size")?,
         rows: MapRows {
             extents: map.extents,
             _legacy_blob: (),
@@ -790,7 +794,13 @@ fn runtime_reference(
     status: Phase,
 ) -> Result<()> {
     runtime_reference_for_rows(
-        root, name, domain, generation, path, (&map.labels, &map.rows.extents), status,
+        root,
+        name,
+        domain,
+        generation,
+        path,
+        (&map.labels, &map.rows.extents),
+        status,
     )
 }
 
@@ -1736,8 +1746,14 @@ mod image_index_tests {
         )?;
         assert!(verify(root, &binding).is_err());
         let attached = verified_attachment(root, &binding)?;
-        assert_eq!(serde_json::to_value(&attached.geometry.rows.extents)?, map["extents"]);
-        assert_eq!(serde_json::to_value(&attached.labels.segments)?, map["segments"]);
+        assert_eq!(
+            serde_json::to_value(&attached.geometry.rows.extents)?,
+            map["extents"]
+        );
+        assert_eq!(
+            serde_json::to_value(&attached.labels.segments)?,
+            map["segments"]
+        );
 
         let mut changed = map.clone();
         changed["extents"][0]["segment_offset"] = json!(512);

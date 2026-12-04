@@ -123,7 +123,7 @@ enum MaintenanceReply {
     /// No generation or build cache required maintenance.
     Idle(IdleMaintenance),
     /// Maintenance was limited to the build cache and pool.
-    Collection(IdleCollection),
+    Collection(Box<IdleCollection>),
     /// Generation pruning ran and wrote a durable journal.
     Generation(Box<MaintenanceJournal>),
 }
@@ -901,11 +901,11 @@ impl Coordinator {
             } else {
                 None
             };
-            return Ok(MaintenanceReply::Collection(IdleCollection {
+            return Ok(MaintenanceReply::Collection(Box::new(IdleCollection {
                 status: "passed",
                 build_cache: cache,
                 gc,
-            }));
+            })));
         };
         let selected = self
             .selection()?

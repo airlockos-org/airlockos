@@ -3,10 +3,10 @@
 
 use super::plan::VmPlan;
 use crate::support::run;
+use airlock_nix_core::configuration::topology::QubesScalar;
 use anyhow::{Context, Result, ensure};
 use pyo3::Python;
 use serde::{Deserialize, Serialize};
-use airlock_nix_core::configuration::topology::QubesScalar;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -188,7 +188,10 @@ fn assemble_objects(
     for vm in plans {
         let mut values = vm.prefs.clone();
         values.insert("kernel".into(), QubesScalar::Text(vm.kernel.clone()));
-        values.insert("kernelopts".into(), QubesScalar::Text(vm.kernelopts.clone()));
+        values.insert(
+            "kernelopts".into(),
+            QubesScalar::Text(vm.kernelopts.clone()),
+        );
         session.vm_properties(&vm.name, &values)?;
         session.features(vm)?;
 
@@ -228,12 +231,7 @@ fn assemble_objects(
         }
 
         for config in &vm.volumes {
-            session.volume(
-                &vm.name,
-                &config.name,
-                config,
-                false,
-            )?;
+            session.volume(&vm.name, &config.name, config, false)?;
         }
     }
 
@@ -245,15 +243,17 @@ fn assemble_objects(
         if vm.netvm.is_inherited() {
             session.inherit_netvm(&vm.name)?;
         } else {
-            let provider = vm.netvm.as_deref().map_or(QubesScalar::Clear, |name| {
-                QubesScalar::Text(name.into())
-            });
+            let provider = vm
+                .netvm
+                .as_deref()
+                .map_or(QubesScalar::Clear, |name| QubesScalar::Text(name.into()));
             providers.insert("netvm".into(), provider);
         }
         if !vm.guivm.is_inherited() {
-            let provider = vm.guivm.as_deref().map_or(QubesScalar::Clear, |name| {
-                QubesScalar::Text(name.into())
-            });
+            let provider = vm
+                .guivm
+                .as_deref()
+                .map_or(QubesScalar::Clear, |name| QubesScalar::Text(name.into()));
             providers.insert("guivm".into(), provider);
         }
         session.vm_properties(&vm.name, &providers)?;

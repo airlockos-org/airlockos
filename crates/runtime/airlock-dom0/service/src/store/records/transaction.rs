@@ -202,7 +202,6 @@ impl PoolTransaction {
         self.manifest = Some(path.to_owned());
         self.activated = Some(activated);
         self.created_at = None;
-        self.details.clear();
         self.observations = TransactionObservations::default();
         self.status = Status::Committed;
         self.committed_at = Some(now());
@@ -216,7 +215,6 @@ impl PoolTransaction {
             "no pending compaction transaction"
         );
         self.created_at = None;
-        self.details.clear();
         self.observations = TransactionObservations {
             objects_moved: Some(Some(moved)),
             bytes_copied: Some(Some(copied)),

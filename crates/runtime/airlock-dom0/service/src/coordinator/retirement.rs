@@ -401,7 +401,12 @@ impl Coordinator {
     }
 
     /// Permanently remove one confirmed, expired and unreferenced retired VM; retries resume its journal.
-    pub fn trash_purge(&self, id: &str, confirmation: &str, before_expiry: bool) -> Result<TrashRecord> {
+    pub fn trash_purge(
+        &self,
+        id: &str,
+        confirmation: &str,
+        before_expiry: bool,
+    ) -> Result<TrashRecord> {
         ensure!(
             id == confirmation,
             "trash purge confirmation does not match record ID"

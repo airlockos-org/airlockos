@@ -173,7 +173,10 @@ pub(super) fn receipt(target: &str, path: &str) -> Result<ReceiptDocument> {
     );
     let bytes =
         support::output(Command::new("ssh").args(["--", target, &join(&["cat", "--", path])]))?;
-    ensure!(bytes.len() <= 4 * 1024 * 1024, "admission receipt exceeds limit");
+    ensure!(
+        bytes.len() <= 4 * 1024 * 1024,
+        "admission receipt exceeds limit"
+    );
     let _: AdmissionReceipt = airlock_nix_core::runtime::decode(&bytes)
         .context("invalid usr-assistant admission receipt")?;
     Ok(ReceiptDocument(bytes))

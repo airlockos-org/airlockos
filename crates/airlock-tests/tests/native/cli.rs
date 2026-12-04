@@ -220,7 +220,16 @@ fn cli_control_uses_fixed_authority_and_typed_targets() -> Result<()> {
     }
     let identity = "a".repeat(32);
     common::run(
-        &mut cli.command(&["machine", "review-status", "--request-id", &identity]),
+        cli.command(&["machine", "review-status", "--request-id", &identity])
+            .env(
+                "AIRLOCK_TEST_SUBMISSION_REPLY",
+                format!(
+                    "{}\n",
+                    json!({
+                        "status": "queued", "request_id": identity,
+                    })
+                ),
+            ),
         None,
     )?
     .checked()?;

@@ -40,13 +40,21 @@ pub struct StorageIdentity {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct GenerationObjectCounts {
     /// Number of objects in the source closure, when counted by the view publisher.
-    #[serde(default, deserialize_with = "super::journal::present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub objects_total: Option<Option<u64>>,
     /// Number of objects newly admitted as part of the operation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objects_admitted: Option<u64>,
     /// Number of objects reused, when counted by the view publisher.
-    #[serde(default, deserialize_with = "super::journal::present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub objects_reused: Option<Option<u64>>,
 }
 

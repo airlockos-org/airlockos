@@ -2,7 +2,10 @@
 
 use airlock_nix_core::{
     admission::CheckStatus,
-    configuration::vault::{DeploymentArchiveReceipt, DeploymentArchiveSchema, DeploymentAttempt},
+    configuration::vault::{
+        CandidateArchiveReceipt, CandidateArchiveSchema, CandidateArchiveStatus,
+        DeploymentArchiveReceipt, DeploymentArchiveSchema, DeploymentAttempt,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -52,12 +55,20 @@ pub fn execute(root: &Path, name: &str, arguments: &[String]) -> Result<()> {
         "airlock-config-archive-candidate" => {
             let control = data["control"] == true;
             let failed = control && data["control_failure"] == true;
+            let receipt = CandidateArchiveReceipt {
+                schema: CandidateArchiveSchema::V1,
+                status: CheckStatus::Passed,
+                archive_status: CandidateArchiveStatus::Archived,
+                candidate_commit: candidate()?.parse()?,
+                vault_commit: candidate()?.parse()?,
+                archive_repo: root.join("vault"),
+            };
             let archive = json!({"schema": "airlock.config-archive.v1", "status": if failed { "failed" } else { "passed" },
                 "candidate_commit": candidate()?, "validation_commit": candidate()?,
                 "validation":serde_json::from_slice::<Value>(&fs::read(root.join("validation.json"))?)?,
                 "submitted":{"commit":candidate()?,"bundle":airlock_nix_core::configuration::file_hash(&root.join("config.bundle"))?,"manifest":airlock_nix_core::configuration::file_hash(&root.join("manifest.json"))?},
                 "validated_candidate_sha256":airlock_nix_core::configuration::file_hash(&root.join("candidate.tar"))?,
-                "vault_archive": {"schema": "airlock.config-vault-archive.v1", "status": "passed", "candidate_commit": candidate()?}});
+                "vault_archive": receipt});
             save(logs.join("config-archive.json"), &archive)?;
             if control {
                 let index = arguments

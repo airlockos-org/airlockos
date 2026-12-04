@@ -62,7 +62,10 @@ pub(super) fn locations(root: &Path, trace: &Trace) -> Result<Locations> {
 }
 
 /// Authenticate one canonical object record and require an unambiguous current location.
-pub(super) fn object(root: &Path, name: &str) -> Result<(segments::FragmentRecord, segments::Extent)> {
+pub(super) fn object(
+    root: &Path,
+    name: &str,
+) -> Result<(segments::FragmentRecord, segments::Extent)> {
     let record: segments::FragmentRecord = read(&segments::object_metadata(root, name)?)?;
     let extent = record.extent(root, name, true)?;
     Ok((record, extent))
@@ -259,7 +262,16 @@ mod tests {
         locations.insert(
             "other".into(),
             (
-                Value::Null,
+                segments::FragmentRecord::from_document(serde_json::json!({
+                    "schema": "airlock.closure-store.tar-eof.v1",
+                    "locations": [{
+                        "status": "current",
+                        "segment_id": "000001",
+                        "segment_offset": 0,
+                        "size": 512,
+                        "sha256": "0".repeat(64),
+                    }],
+                }))?,
                 segments::Extent {
                     segment_id: "000001".into(),
                     segment_blob: directory.path().join("unrelated"),

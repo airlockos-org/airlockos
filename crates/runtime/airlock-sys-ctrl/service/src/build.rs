@@ -13,8 +13,8 @@ use airlock_machine_core::controller_job::{
     BuiltRelease, ControllerReport, GuestTransfer, RootSizes,
 };
 use airlock_machine_core::model::{
-    GuestBackend, MANIFEST_SCHEMA, Manifest, NixosBackend, Plan as DeploymentPlan, PlannedDeployment, Topology,
-    TransferredMachineAdmission,
+    GuestBackend, MANIFEST_SCHEMA, Manifest, NixosBackend, Plan as DeploymentPlan,
+    PlannedDeployment, Topology, TransferredMachineAdmission,
 };
 use airlock_nix_core::{
     admission::{AdmissionReceipt, ExpectedAdmission, GuestDeploymentRequest},
@@ -24,8 +24,7 @@ use airlock_nix_core::{
     runtime::{
         progress,
         protocol::deployment::{
-            BuildSeconds, MachineDeploymentRequest, MachineDeploymentSchema,
-            ReleaseProfile,
+            BuildSeconds, MachineDeploymentRequest, MachineDeploymentSchema, ReleaseProfile,
         },
     },
     state::{OperationLock, StateStore},
@@ -378,7 +377,9 @@ fn native_guests(
         .domains
         .iter()
         .filter_map(|(name, domain)| match &domain.backend.guest {
-            GuestBackend::Nixos(backend) => Some((name, &domain.backend.system.source, backend)),
+            GuestBackend::Nixos(backend) => {
+                Some((name, &domain.backend.system.source, backend.as_ref()))
+            }
             GuestBackend::Hermit(_) => None,
         })
 }

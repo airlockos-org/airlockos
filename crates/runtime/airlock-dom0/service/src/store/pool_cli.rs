@@ -298,26 +298,23 @@ pub(super) fn run(command: Request) -> Result<String> {
             &id.kernel_name,
             &id.approved_by,
         )?),
-        Operation::LoadGeneration(g) => super::cli::reply(generations::load(
-            &root,
-            &root,
-            &g.domain,
-            g.generation,
-        )?),
-        Operation::DescribeGeneration(g) => super::cli::reply(generations::describe(&root, &g.domain, g.generation)?),
+        Operation::LoadGeneration(g) => {
+            super::cli::reply(generations::load(&root, &root, &g.domain, g.generation)?)
+        }
+        Operation::DescribeGeneration(g) => {
+            super::cli::reply(generations::describe(&root, &g.domain, g.generation)?)
+        }
         Operation::Switch(g) => generations::switch(&root, &g.domain, g.generation, false),
         Operation::Rollback(g) => generations::switch(&root, &g.domain, g.generation, true),
-        Operation::AttachBlobView(g) => super::cli::reply(views::attach(
-            &root,
-            &g.domain,
-            g.generation,
-        )?),
-        Operation::DetachBlobView(g) => super::cli::reply(views::detach_generation(
-            &root,
-            &g.domain,
-            g.generation,
-        )?),
-        Operation::RetireGeneration(g) => super::cli::reply(generations::retire(&root, &g.domain, g.generation)?),
+        Operation::AttachBlobView(g) => {
+            super::cli::reply(views::attach(&root, &g.domain, g.generation)?)
+        }
+        Operation::DetachBlobView(g) => {
+            super::cli::reply(views::detach_generation(&root, &g.domain, g.generation)?)
+        }
+        Operation::RetireGeneration(g) => {
+            super::cli::reply(generations::retire(&root, &g.domain, g.generation)?)
+        }
         Operation::ReleaseAutomatic {
             generation: g,
             protections,
@@ -368,9 +365,9 @@ pub(super) fn run(command: Request) -> Result<String> {
             generation,
         )?),
         Operation::Status(_) => super::cli::reply(maintenance::status(&root)?),
-        Operation::Recover(_) => {
-            super::cli::reply(super::segments::with_verification(|| maintenance::recover(&root))?)
-        }
+        Operation::Recover(_) => super::cli::reply(super::segments::with_verification(|| {
+            maintenance::recover(&root)
+        })?),
         Operation::Gc {
             keep_generations,
             protections,

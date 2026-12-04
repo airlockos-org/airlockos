@@ -45,7 +45,6 @@ pub(super) struct BaselineVerification {
     observed: BTreeMap<GuestName, Observation>,
 }
 
-
 /// Read the running image's source identity through NixOS's generation symlinks.
 pub(super) fn installed_source() -> Result<Provenance> {
     let source: InstalledMachineSource = state::configuration(Path::new(
@@ -62,10 +61,18 @@ impl ImageBaseline {
             kind: "image".into(),
             initialized: expected.is_some(),
             release: self.release.as_ref().map(|release| release.path.clone()),
-            revision: expected.map_or(&self.source.revision, |manifest| &manifest.revision).clone(),
-            lock_hash: expected.map_or(&self.source.lock_hash, |manifest| &manifest.lock_hash).clone(),
-            host: expected.map_or(&self.host, |manifest| &manifest.host).clone(),
-            profile: expected.map_or(&self.profile, |manifest| &manifest.profile).clone(),
+            revision: expected
+                .map_or(&self.source.revision, |manifest| &manifest.revision)
+                .clone(),
+            lock_hash: expected
+                .map_or(&self.source.lock_hash, |manifest| &manifest.lock_hash)
+                .clone(),
+            host: expected
+                .map_or(&self.host, |manifest| &manifest.host)
+                .clone(),
+            profile: expected
+                .map_or(&self.profile, |manifest| &manifest.profile)
+                .clone(),
             host_matches_baseline: expected.map(|manifest| manifest.host == self.host),
             source_matches_image: expected.map(|manifest| {
                 manifest.revision == self.source.revision

@@ -1,6 +1,6 @@
 //! Generation identity and retention fields shared by admission and pool recovery.
 
-use super::{Result, ensure};
+use super::Result;
 use crate::store::views::ViewBinding;
 use airlock_deployment_core::retention::{Candidate, Generation, Pin};
 use airlock_machine_core::model::{

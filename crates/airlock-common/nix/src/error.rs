@@ -52,7 +52,9 @@ impl RemoteDiagnostics {
     /// Decode the original process reply into the shape expected by its caller.
     pub fn process_reply<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
         match self {
-            Self::Process(process) => <T as serde::Deserialize>::deserialize(process.response.as_ref()?.as_ref()?).ok(),
+            Self::Process(process) => {
+                <T as serde::Deserialize>::deserialize(process.response.as_ref()?.as_ref()?).ok()
+            }
             Self::Rpc(_) => None,
         }
     }

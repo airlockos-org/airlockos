@@ -52,8 +52,11 @@ pub(super) struct PolicyInput {
 impl PolicyInput {
     /// Validate the declared rules with the planner's checked policy decoder.
     fn checked(self) -> Result<CheckedPolicy> {
-        CheckedPolicy::decode(self.qrexec_policy.map_or_else(Vec::new, |policy| policy.rules))
-            .context("unsupported or unsafe topology qrexec policy rule")
+        CheckedPolicy::decode(
+            self.qrexec_policy
+                .map_or_else(Vec::new, |policy| policy.rules),
+        )
+        .context("unsupported or unsafe topology qrexec policy rule")
     }
 }
 

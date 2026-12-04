@@ -400,7 +400,7 @@ fn run(args: Args) -> Result<Option<Vec<u8>>> {
             }
             Err(error) => {
                 crate::store::report_build_error(&error);
-                return Err(crate::process::ProtocolFailed.into());
+                Err(crate::process::ProtocolFailed.into())
             }
         },
         Action::AdmissionReceive { argument, caller } => {

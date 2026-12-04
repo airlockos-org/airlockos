@@ -325,7 +325,8 @@ fn qubes_installation_guard_uses_native_fresh_state() -> Result<()> {
     let mut worker = request.clone();
     worker["operation"] = json!("install");
     worker.as_object_mut().unwrap().remove("snapshot");
-    let Request::Install(input) = airlock_dom0_service::storage_objects_request(&serde_json::to_vec(&worker)?)?
+    let Request::Install(input) =
+        airlock_dom0_service::storage_objects_request(&serde_json::to_vec(&worker)?)?
     else {
         anyhow::bail!("installation decoded as a read-only request");
     };
@@ -397,7 +398,8 @@ fn qubes_installation_guard_uses_native_fresh_state() -> Result<()> {
 
     let mut stale = snapshot.clone();
     stale["features"]["external-change"] = json!("1");
-    let Request::Install(input) = airlock_dom0_service::storage_objects_request(&serde_json::to_vec(&worker)?)?
+    let Request::Install(input) =
+        airlock_dom0_service::storage_objects_request(&serde_json::to_vec(&worker)?)?
     else {
         unreachable!();
     };
@@ -466,7 +468,9 @@ fn image_plan_and_reloaded_snapshot_are_checked() -> Result<()> {
                         "pci": [
                             {
                                 "backend": "dom0",
-                                "id": "00_08.1"
+                                "id": "00_08.1",
+                                "mode": "required",
+                                "match": "port"
                             }
                         ]
                     },

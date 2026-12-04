@@ -51,7 +51,6 @@ pub type PlannedDeployment<Report = airlock_nix_core::runtime::protocol::deploym
 pub type StartedDeployment<Report = airlock_nix_core::runtime::protocol::deployment::PlanReport> =
     airlock_nix_core::runtime::protocol::deployment::StartedDeployment<Report, Domain>;
 
-
 pub use airlock_nix_core::store_path::{StoreArtifact, StoreFile, StorePath};
 
 /// Wire format accepted by runtime topology admission and native machine authoring.
@@ -201,7 +200,7 @@ pub struct Backend {
 pub enum GuestBackend {
     /// Existing NixOS shared-closure boot implementation.
     #[serde(rename = "nix-closure")]
-    Nixos(NixosBackend),
+    Nixos(Box<NixosBackend>),
     /// Native Hermit executable with no Linux storage layout.
     #[serde(rename = "hermit")]
     Hermit(HermitBackend),
@@ -413,7 +412,11 @@ impl Domain {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct KernelBundle {
     /// Resolved directory supplying the kernel files.
-    #[serde(default, deserialize_with = "journal::present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     source: Option<Option<String>>,
     /// Source to resolve before this artifact can be used.
     #[serde(
@@ -488,7 +491,9 @@ impl TemplateBundle {
 
     /// Whether setup must reject this declaration as still unresolved.
     pub fn has_reference(&self) -> bool {
-        self.source_ref.as_ref().and_then(Option::as_ref)
+        self.source_ref
+            .as_ref()
+            .and_then(Option::as_ref)
             .and_then(ArtifactReference::kind)
             .is_some_and(|kind| !kind.is_empty())
     }
@@ -662,8 +667,7 @@ impl Topology {
                     );
                 }
                 ensure!(
-                    d.features.linux_agents_disabled()
-                        && d.services.is_empty(),
+                    d.features.linux_agents_disabled() && d.services.is_empty(),
                     "{name}: Hermit has no Linux guest services"
                 );
                 ensure!(
@@ -704,7 +708,6 @@ pub struct HostRepair {
         deserialize_with = "journal::present"
     )]
     pub repair_revision: Option<GitRevision>,
-
 }
 
 /// Built release artifacts and source identities used to stage a machine or guest update.
@@ -780,7 +783,7 @@ pub struct Manifest {
         deserialize_with = "journal::present",
         skip_serializing_if = "Option::is_none"
     )]
-    timestamp: Option<Option<u64>>,
+    pub timestamp: Option<Option<u64>>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -886,7 +889,6 @@ pub struct Selection {
     pub transaction: TransactionId,
     /// Machine configuration name selected when building the release.
     pub profile: MachineProfile,
-
 }
 
 /// Recovery authority comes from a checked journal, never a JSON flag.
@@ -999,10 +1001,18 @@ pub struct ImageBaselineSummary {
 #[derive(Deserialize, Serialize)]
 pub struct MachineStatusObservations {
     /// Selected machine generation, or null on an unmodified image.
-    #[serde(default, deserialize_with = "journal::present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub selection: Option<Option<Selection>>,
     /// Current machine lock holder when a writer owns the lock.
-    #[serde(default, deserialize_with = "journal::present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub lock: Option<Option<crate::lock_status::HeldLockStatus>>,
     /// Host system currently observed by dom0.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1017,20 +1027,23 @@ pub struct MachineStatusObservations {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_hash: Option<LockHash>,
     /// Baseline host match, including null before initial setup.
-    #[serde(default, deserialize_with = "journal::present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub host_matches_baseline: Option<Option<bool>>,
     /// Booted image information before any reviewed deployment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<ImageBaselineSummary>,
     /// Current firewall parameter view, including null when unavailable by design.
-    #[serde(default, deserialize_with = "journal::present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub firewall_parameters: Option<
-        Option<
-            BTreeMap<
-                GuestName,
-                airlock_nix_core::runtime::protocol::FirewallParameterStatus,
-            >,
-        >,
+        Option<BTreeMap<GuestName, airlock_nix_core::runtime::protocol::FirewallParameterStatus>>,
     >,
     /// Failure when collecting the firewall parameter view.
     #[serde(default, skip_serializing_if = "Option::is_none")]

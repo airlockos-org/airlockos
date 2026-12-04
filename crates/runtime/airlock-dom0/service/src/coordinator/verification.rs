@@ -396,9 +396,13 @@ impl Coordinator {
             MachineOperation::Verify,
         )?;
         if self.selection()?.is_none() {
-            return Ok(VerificationReply::Image(Box::new(self.verify_image_baseline()?)));
+            return Ok(VerificationReply::Image(Box::new(
+                self.verify_image_baseline()?,
+            )));
         }
-        Ok(VerificationReply::Deployment(Box::new(self.verify_locked(&mut guard)?)))
+        Ok(VerificationReply::Deployment(Box::new(
+            self.verify_locked(&mut guard)?,
+        )))
     }
 
     pub(super) fn verify_locked(&self, guard: &mut MachineLock) -> Result<Record> {

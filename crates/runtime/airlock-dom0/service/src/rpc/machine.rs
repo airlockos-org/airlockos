@@ -111,11 +111,7 @@ impl Receiver {
         candidate: &ReleasePath,
     ) -> Result<crate::coordinator::PreparedCheck> {
         self.candidate_path(candidate)?;
-        self.engine_json(
-            engine,
-            &["prepared-check", candidate.as_str()],
-            None::<&()>,
-        )
+        self.engine_json(engine, &["prepared-check", candidate.as_str()], None::<&()>)
     }
 
     fn save_prepared(
@@ -198,7 +194,10 @@ impl Receiver {
                 saved.state.as_str(),
             ],
         )?;
-        Ok(DeploymentReply::Started(Box::new(StartedDeployment { planned, unit })))
+        Ok(DeploymentReply::Started(Box::new(StartedDeployment {
+            planned,
+            unit,
+        })))
     }
 
     pub(super) fn machine(
@@ -286,18 +285,20 @@ impl Receiver {
                 ],
                 None::<&()>,
             )?;
-            return Ok(DeploymentReply::Prepared(Box::new(TransferredMachineAdmission {
-                admission,
-                counts: TransferCounts {
-                    paths_transferred: missing.len(),
-                    nar_bytes: imported.nar_bytes,
-                    compressed_bytes: imported.compressed_bytes,
+            return Ok(DeploymentReply::Prepared(Box::new(
+                TransferredMachineAdmission {
+                    admission,
+                    counts: TransferCounts {
+                        paths_transferred: missing.len(),
+                        nar_bytes: imported.nar_bytes,
+                        compressed_bytes: imported.compressed_bytes,
+                    },
+                    timings: TransferTimings {
+                        inventory_validation_seconds: inventory_seconds,
+                        transfer_decompress_import_seconds: import_seconds,
+                    },
                 },
-                timings: TransferTimings {
-                    inventory_validation_seconds: inventory_seconds,
-                    transfer_decompress_import_seconds: import_seconds,
-                },
-            })));
+            )));
         }
         let engine = if self.review_required {
             self.engine.clone()
@@ -364,7 +365,10 @@ impl Receiver {
         }
         let planned = PlannedDeployment::new(plan, report).for_release(header.release, None);
         let unit = self.detach(&engine, &["apply", candidate.as_str()])?;
-        Ok(DeploymentReply::Started(Box::new(StartedDeployment { planned, unit })))
+        Ok(DeploymentReply::Started(Box::new(StartedDeployment {
+            planned,
+            unit,
+        })))
     }
 
     /// Run the same bind and detached apply checks against a candidate that reuses the baseline.
@@ -399,7 +403,10 @@ impl Receiver {
                     checked.state.as_str(),
                 ],
             )?;
-            return Ok(DeploymentReply::Started(Box::new(StartedDeployment { planned, unit })));
+            return Ok(DeploymentReply::Started(Box::new(StartedDeployment {
+                planned,
+                unit,
+            })));
         }
         Ok(DeploymentReply::Planned(Box::new(planned)))
     }

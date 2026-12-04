@@ -19,7 +19,7 @@ use airlock_nix_core::{
     state::{OperationKind, OperationLock, StateStore},
 };
 use clap::{Parser, Subcommand};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
     fs::File,

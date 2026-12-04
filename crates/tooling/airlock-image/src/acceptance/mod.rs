@@ -500,7 +500,11 @@ struct TrialEvidence {
     stderr: PathBuf,
 }
 
-fn valid_receipt(path: &Path, fingerprint: &str, identity: &AcceptanceIdentity) -> Option<AcceptanceReceipt> {
+fn valid_receipt(
+    path: &Path,
+    fingerprint: &str,
+    identity: &AcceptanceIdentity,
+) -> Option<AcceptanceReceipt> {
     let receipt: AcceptanceReceipt = json(path).ok()?;
     if receipt.schema != RECEIPT_SCHEMA
         || receipt.fingerprint != fingerprint
@@ -950,10 +954,10 @@ mod tests {
             "closure": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-closure",
             "nix_bin": "/nix/store/cccccccccccccccccccccccccccccccc-nix/bin/nix",
             "host_nix_version": "nix test version",
-            "target_system": "x86_64-linux".into(),
+            "target_system": "x86_64-linux",
             "trial_timeout_seconds": 360,
             "source_store_root": "/store with spaces",
-            "isolation": "bwrap-unshare-net-empty-store-no-substitutes-sandbox-v2".into(),
+            "isolation": "bwrap-unshare-net-empty-store-no-substitutes-sandbox-v2",
             "paths": 3,
             "hashes": {
                 "prepared_machine": "prepared",

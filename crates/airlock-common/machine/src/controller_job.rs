@@ -1,15 +1,16 @@
 //! Controller wire records shared by the worker and clients that display its results.
 
-use crate::model::{Phase, PlannedDeployment, ReviewProgress, ReviewStatus, StartedDeployment, TransferredMachineAdmission};
+use crate::model::{
+    Phase, PlannedDeployment, ReviewProgress, ReviewStatus, StartedDeployment,
+    TransferredMachineAdmission,
+};
 use airlock_nix_core::{
     admission::{AdmissionReceipt, ArtifactTimings},
     build_cache::{PreparedBuild, PublicationSchema, PublishedBuild, TransferredBuildPreparation},
     identity::{GuestName, LockHash, SourceIdentity},
     job::{ApprovedStatus, JobOutcome, JobSnapshot},
     root_artifact::RootDescriptor,
-    runtime::protocol::deployment::{
-        MachineDeploymentSchema, PlanReport,
-    },
+    runtime::protocol::deployment::{MachineDeploymentSchema, PlanReport},
     state::LockObservation,
     store_path::StorePath,
 };

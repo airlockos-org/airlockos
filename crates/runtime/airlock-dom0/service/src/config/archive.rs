@@ -205,9 +205,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
         domain_references_result: Some(
             crate::state::read(&operation.file("config-candidate-domain-references.json")).ok(),
         ),
-        vault_archive: Some(
-            crate::state::read(&operation.file("config-vault-archive.json")).ok(),
-        ),
+        vault_archive: Some(crate::state::read(&operation.file("config-vault-archive.json")).ok()),
     };
     let path = operation.file("config-archive.json");
     match result {
@@ -239,7 +237,8 @@ pub(super) fn execute(request: Request) -> Result<()> {
                 candidate_commit: commit.clone(),
                 submitted,
                 validated_candidate_sha256,
-                validation: crate::state::read(&operation.file("config-candidate-validation.json")).ok(),
+                validation: crate::state::read(&operation.file("config-candidate-validation.json"))
+                    .ok(),
                 details,
             };
             io::save(&path, &receipt)?;

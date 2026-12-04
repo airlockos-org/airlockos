@@ -10,9 +10,9 @@ use airlock_machine_core::model::{
     BuilderVolumeDeclarations, GenerationObservation, ImmutableVolumeDeclaration,
     PreparedImageInspection, VmReference,
 };
+use airlock_nix_core::configuration::topology::QubesScalar;
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
-use airlock_nix_core::configuration::topology::QubesScalar;
 use sha1::{Digest, Sha1};
 use std::{
     collections::BTreeMap,
@@ -190,7 +190,10 @@ pub(super) fn plan(name: &str, domain: &Domain, pool: &Path) -> Result<VmPlan> {
         features.insert(key.clone(), feature(value)?);
     }
     for (key, value) in &domain.services {
-        features.insert(format!("service.{key}"), feature(&QubesScalar::Flag(*value))?);
+        features.insert(
+            format!("service.{key}"),
+            feature(&QubesScalar::Flag(*value))?,
+        );
     }
 
     let mut add = |key: &str, value: String| {

@@ -48,7 +48,9 @@ impl Progress {
     /// Replace the observation for the corresponding completed step.
     pub(super) fn record(&mut self, observation: BuildPublicationObservation<'_>) {
         match observation {
-            BuildPublicationObservation::Admission(receipt) => self.admission = Some(receipt.clone()),
+            BuildPublicationObservation::Admission(receipt) => {
+                self.admission = Some(receipt.clone())
+            }
             BuildPublicationObservation::Controller(view) => self.controller = Some(view.clone()),
             BuildPublicationObservation::Assistant(view) => self.assistant = Some(view.clone()),
         }

@@ -520,7 +520,7 @@ fn configuration_domain_references_gate_archive_and_apply() -> Result<()> {
                 }
             );
             let references = &result["domain_references_result"];
-            assert_eq!(references["status"], result["status"]);
+            assert_eq!(references["status"], result["status"], "{result}");
             if reason.is_empty() {
                 assert!(
                     references["references"]

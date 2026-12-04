@@ -344,7 +344,7 @@ fn crash_worker(path: &Path) -> Result<()> {
                 if writes == boundary && !uncertain {
                     std::process::exit(86);
                 }
-                state::save(path, value)?;
+                state::save(path, &value)?;
                 if writes == boundary && uncertain {
                     bail!("injected post-publication I/O error");
                 }
@@ -1550,7 +1550,7 @@ fn recovery_publication() -> Result<()> {
             .coordinator
             .publish_intent_with(&next, checked, &mut |path, value| {
                 ensure!(writes != boundary, "interrupted recovery publication");
-                state::save(path, value)?;
+                state::save(path, &value)?;
                 writes += 1;
                 Ok(())
             });

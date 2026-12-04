@@ -621,7 +621,7 @@ fn review_status_exposes_progress_without_rewriting_the_job() -> Result<()> {
         "status": "failed",
         "error": "original failure",
         "retry_of": "b".repeat(32),
-        "control_error": {"reason": "remote diagnostic"},
+        "control_error": {"error": "remote diagnostic"},
         "extension": {"detail": "kept"}
     });
     let path = root.join("records").join(format!("job-{id}.json"));

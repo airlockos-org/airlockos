@@ -43,8 +43,11 @@ impl Selection {
             Profile::Normal => Checked::Normal,
             Profile::Recovery => Checked::Recovery,
         };
-        let inputs = airlock_machine_core::boot::BootInputs::new(crate::state::configuration(topology)?)?;
-        Ok(airlock_machine_core::boot::artifacts::SelectedBoot::new(profile, self.host, inputs))
+        let inputs =
+            airlock_machine_core::boot::BootInputs::new(crate::state::configuration(topology)?)?;
+        Ok(airlock_machine_core::boot::artifacts::SelectedBoot::new(
+            profile, self.host, inputs,
+        ))
     }
 }
 
@@ -250,17 +253,17 @@ fn execute(command: Request) -> Result<String> {
                 prepared::prepare_pool(&root, &descriptors, &specs, &runtime_root)
             })
         })?),
-        Operation::VerifyOutputs { root, descriptors } => super::cli::reply(
-            prepared::verify_outputs(&root, &descriptors)?,
-        ),
+        Operation::VerifyOutputs { root, descriptors } => {
+            super::cli::reply(prepared::verify_outputs(&root, &descriptors)?)
+        }
         Operation::VerifyHandoff {
             topology,
             pool,
             runtime_root,
         } => {
-            let inputs = airlock_machine_core::boot::BootInputs::new(
-                crate::state::configuration(&topology)?,
-            )?;
+            let inputs = airlock_machine_core::boot::BootInputs::new(crate::state::configuration(
+                &topology,
+            )?)?;
             super::cli::reply(super::handoff::image(inputs, &pool, &runtime_root)?)
         }
         Operation::VerifyTopology { topology } => {
@@ -325,9 +328,7 @@ fn execute(command: Request) -> Result<String> {
             command,
         } => {
             let evidence = super::VerifiedImageSeed::verify(&seed, selection.decode(&topology)?)?;
-            super::cli::reply(
-                evidence.assemble(&command[0], &command[1..])?,
-            )
+            super::cli::reply(evidence.assemble(&command[0], &command[1..])?)
         }
         Operation::VerifyPrepared { request: path } => {
             #[derive(Deserialize)]
@@ -342,9 +343,7 @@ fn execute(command: Request) -> Result<String> {
                 return super::cli::reply(());
             }
             let input: prepared::Verification = serde_json::from_str(value.get())?;
-            super::cli::reply(
-                prepared::verify_prepared(&input)?.map(|g| g.number()),
-            )
+            super::cli::reply(prepared::verify_prepared(&input)?.map(|g| g.number()))
         }
         Operation::InspectPrepared { request: path } => {
             let request: PreparedImageInspection = request(&path)?;

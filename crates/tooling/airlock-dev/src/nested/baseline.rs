@@ -111,8 +111,9 @@ impl SetupEvidence {
             /// Outcome of the setup attempt.
             status: &'a str,
         }
-        serde_json::from_str::<Outcome<'_>>(self.0.get())
-            .is_ok_and(|outcome| outcome.schema == "airlock.setup-config.v1" && outcome.status == "passed")
+        serde_json::from_str::<Outcome<'_>>(self.0.get()).is_ok_and(|outcome| {
+            outcome.schema == "airlock.setup-config.v1" && outcome.status == "passed"
+        })
     }
 }
 
@@ -408,7 +409,9 @@ pub(super) fn boot_flow(context: &Context) -> Result<()> {
             ("AIRLOCK_CONFIG_DOM0_SYSTEM_SWITCH_ACTION", "boot".into()),
         ]);
         runner(context, &first)?;
-        let document = stage.insert(support::json(&context.logs.join("vm-gui-config-vms-smoke.json"))?);
+        let document = stage.insert(support::json(
+            &context.logs.join("vm-gui-config-vms-smoke.json"),
+        )?);
         context.save("vm-config-boot-activate-stage.json", &*document)?;
         let evidence: BootStage = serde_json::from_str(document.get())?;
         let apply = evidence.dom0_system_apply;
@@ -437,7 +440,9 @@ pub(super) fn boot_flow(context: &Context) -> Result<()> {
             ("AIRLOCK_EXPECTED_HOST_SYSTEM_SOURCE", expected.clone()),
         ]);
         runner(context, &second)?;
-        let document = verify.insert(support::json(&context.logs.join("vm-gui-config-boot-verify.json"))?);
+        let document = verify.insert(support::json(
+            &context.logs.join("vm-gui-config-boot-verify.json"),
+        )?);
         context.save("vm-config-boot-activate-verify.json", &*document)?;
         let evidence: BootVerification = serde_json::from_str(document.get())?;
         let host = evidence.status_json.host_generation;
