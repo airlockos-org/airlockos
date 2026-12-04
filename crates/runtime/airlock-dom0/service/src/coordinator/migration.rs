@@ -25,14 +25,14 @@ pub(super) struct PrivateCopy {
 
 impl PrivateCopy {
     /// Carry the complete journal intent into a reviewer-readable plan record.
-    pub(super) fn reviewed(&self) -> Result<ReviewedCopy> {
-        Ok(ReviewedCopy::with_evidence(
+    pub(super) fn reviewed(&self) -> ReviewedCopy<Domain> {
+        ReviewedCopy::with_evidence(
             self.source.clone(),
             self.target_name.clone(),
-            serde_json::to_value(&self.target_config)?,
+            self.target_config.clone(),
             self.target.clone(),
             self.status,
-        ))
+        )
     }
 }
 
@@ -47,7 +47,7 @@ pub(super) fn copy_definitions(
             let copy = PrivateCopy {
                 source: evidence.source,
                 target_name: evidence.target_name,
-                target_config: Domain::deserialize(evidence.target_config)?,
+                target_config: evidence.target_config.clone(),
                 target: evidence.target,
                 status: evidence.status,
             };

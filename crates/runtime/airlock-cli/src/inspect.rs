@@ -1,10 +1,11 @@
 //! Read-only local inspection of saved jobs, reviews, deployment plans and locks.
 
+use airlock_machine_core::model::Plan as DeploymentPlan;
 use airlock_nix_core::{
     Error, Result,
     identity::{JobId, VmName},
     job::{JobSnapshot as Snapshot, SubmissionFeedback},
-    review::{DeploymentPlan, RebootRequirement, ReviewRequest, ReviewResponse},
+    review::{RebootRequirement, ReviewRequest, ReviewResponse},
     state::{LockObservation, ResourceKey, StateStore, read_json},
 };
 use clap::{Parser, Subcommand};

@@ -1,6 +1,6 @@
 //! Controller wire records shared by the worker and clients that display its results.
 
-use crate::model::{Phase, ReviewProgress, ReviewStatus, TransferredMachineAdmission};
+use crate::model::{Phase, PlannedDeployment, ReviewProgress, ReviewStatus, StartedDeployment, TransferredMachineAdmission};
 use airlock_nix_core::{
     admission::{AdmissionReceipt, ArtifactTimings},
     build_cache::{PreparedBuild, PublicationSchema, PublishedBuild, TransferredBuildPreparation},
@@ -8,7 +8,7 @@ use airlock_nix_core::{
     job::{ApprovedStatus, JobOutcome, JobSnapshot},
     root_artifact::RootDescriptor,
     runtime::protocol::deployment::{
-        MachineDeploymentSchema, PlanReport, PlannedDeployment, StartedDeployment,
+        MachineDeploymentSchema, PlanReport,
     },
     state::LockObservation,
     store_path::StorePath,
@@ -281,7 +281,7 @@ mod tests {
     #[test]
     fn controller_status_preserves_the_typed_result_and_null_remote_lock() -> serde_json::Result<()>
     {
-        let plan = airlock_nix_core::review::DeploymentPlan::default();
+        let plan = crate::model::Plan::default();
         let mut wire = json!({
             "request_id": "1".repeat(32),
             "authorization_id": "a".repeat(64),

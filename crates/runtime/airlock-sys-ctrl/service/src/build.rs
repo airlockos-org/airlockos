@@ -13,17 +13,18 @@ use airlock_machine_core::controller_job::{
     BuiltRelease, ControllerReport, GuestTransfer, RootSizes,
 };
 use airlock_machine_core::model::{
-    GuestBackend, MANIFEST_SCHEMA, Manifest, NixosBackend, Topology, TransferredMachineAdmission,
+    GuestBackend, MANIFEST_SCHEMA, Manifest, NixosBackend, Plan as DeploymentPlan, PlannedDeployment, Topology,
+    TransferredMachineAdmission,
 };
 use airlock_nix_core::{
     admission::{AdmissionReceipt, ExpectedAdmission, GuestDeploymentRequest},
     identity::*,
-    review::{DeploymentPlan, PreparedPlan},
+    review::PreparedPlan,
     root_artifact::RootDescriptor,
     runtime::{
         progress,
         protocol::deployment::{
-            BuildSeconds, MachineDeploymentRequest, MachineDeploymentSchema, PlannedDeployment,
+            BuildSeconds, MachineDeploymentRequest, MachineDeploymentSchema,
             ReleaseProfile,
         },
     },
@@ -256,7 +257,7 @@ impl OutcomeAdapters for Outcome {
 #[cfg(test)]
 mod report_tests {
     use super::*;
-    use airlock_nix_core::runtime::protocol::deployment::StartedDeployment;
+    use airlock_machine_core::model::StartedDeployment;
     use serde_json::json;
 
     /// A detached reply keeps its unit, measurements, and controller observations flat on the wire.

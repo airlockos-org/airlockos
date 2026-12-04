@@ -4,6 +4,7 @@ mod transfer;
 
 mod smoke;
 
+use airlock_machine_core::model::PlannedDeployment;
 use crate::{
     repository, source,
     support::{self, git, quote},
@@ -12,7 +13,7 @@ use crate::{
 use airlock_machine_core::development::{DevelopmentSnapshot, ReleaseLaunch, RepairSnapshot};
 use airlock_nix_core::{
     identity::{GitRevision, GuestName},
-    runtime::{nix_single_build_output, protocol::deployment::PlannedDeployment},
+    runtime::nix_single_build_output,
     store_path::StorePath,
 };
 use anyhow::{Context, Result, ensure};

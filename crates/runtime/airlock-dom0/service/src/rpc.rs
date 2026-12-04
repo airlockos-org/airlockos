@@ -17,11 +17,12 @@ use crate::{
     },
     process::ProtocolFailed,
 };
+use airlock_machine_core::model::{PlannedDeployment, StartedDeployment};
 use airlock_nix_core::{
     identity::{GitRevision, LockHash, ReviewId},
     runtime::{
         process,
-        protocol::deployment::{DeploymentUnit, PlannedDeployment, StartedDeployment},
+        protocol::deployment::DeploymentUnit,
     },
     state::{LockHolder, OperationKind, OperationLock, OperationOwner, StateStore},
 };

@@ -12,7 +12,7 @@ use airlock_nix_core::{
         BaselineFingerprint, CandidateAdmissionId, ClosureHash, GitRevision, GuestName, LockHash,
         ReviewFingerprint, ReviewId, StoreNamespace,
     },
-    review::{Decision, DeploymentPlan, Scope},
+    review::{Decision, Scope},
     root_artifact::RootDescriptor,
     runtime::protocol::deployment::PlanningTimings,
 };
@@ -363,7 +363,7 @@ pub struct ApprovalRecord {
         deserialize_with = "super::journal::present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub plan: Option<Option<DeploymentPlan>>,
+    pub plan: Option<Option<super::Plan>>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -432,7 +432,7 @@ pub struct MachineAdmission {
     /// Candidate whose artifacts may be admitted.
     pub release: ReleasePath,
     /// Informational effects of applying the prepared release.
-    pub plan: DeploymentPlan,
+    pub plan: super::Plan,
     /// Preparation must report false because it only permits inactive import.
     pub activated: bool,
 }

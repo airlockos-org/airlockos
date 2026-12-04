@@ -392,6 +392,7 @@ name = "airlock-sys-ctrl-gui"
 version = "0.1.0"
 dependencies = [
  "airlock-desktop",
+ "airlock-machine-core",
  "airlock-nix-core",
  "anyhow",
  "clap",

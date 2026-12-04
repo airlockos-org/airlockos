@@ -240,7 +240,7 @@ impl Coordinator {
         plan.private_copies = copies
             .iter()
             .map(super::migration::PrivateCopy::reviewed)
-            .collect::<Result<_>>()?;
+            .collect();
         let trash = self.active_trash()?;
         plan.restore = r
             .topology

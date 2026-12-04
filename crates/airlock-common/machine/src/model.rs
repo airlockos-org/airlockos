@@ -40,7 +40,17 @@ pub use protocol::*;
 pub use storage::*;
 pub use volume::*;
 
-pub use airlock_nix_core::review::DeploymentPlan as Plan;
+/// Machine deployment effects and typed target declarations for any private-volume copies.
+pub type Plan = airlock_nix_core::review::DeploymentPlan<Domain>;
+
+/// Deployment plan with the machine model's typed copy targets.
+pub type PlannedDeployment<Report = airlock_nix_core::runtime::protocol::deployment::PlanReport> =
+    airlock_nix_core::runtime::protocol::deployment::PlannedDeployment<Report, Domain>;
+
+/// Deployment start reply with the machine model's typed copy targets.
+pub type StartedDeployment<Report = airlock_nix_core::runtime::protocol::deployment::PlanReport> =
+    airlock_nix_core::runtime::protocol::deployment::StartedDeployment<Report, Domain>;
+
 
 pub use airlock_nix_core::store_path::{StoreArtifact, StoreFile, StorePath};
 

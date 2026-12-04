@@ -448,7 +448,7 @@ fn run(args: Args) -> Result<Option<Vec<u8>>> {
         Action::GuestPlan { receipt } => {
             let path = c.guest_candidate(input_json(&receipt)?)?;
             reply(
-                airlock_nix_core::runtime::protocol::deployment::PlannedDeployment::new(
+                airlock_machine_core::model::PlannedDeployment::new(
                     c.inspect(&path)?,
                     airlock_nix_core::runtime::protocol::deployment::PlanReport::default(),
                 )

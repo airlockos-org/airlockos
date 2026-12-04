@@ -538,7 +538,7 @@ impl Coordinator {
         p.private_copies = copies
             .iter()
             .map(migration::PrivateCopy::reviewed)
-            .collect::<Result<_>>()?;
+            .collect();
         p.host_reboot_required = Some(state::host()? != release.manifest.host);
         p.revision = Some(release.manifest.revision.clone());
         Ok(p)

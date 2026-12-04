@@ -63,7 +63,7 @@ impl Scope {
     }
 
     /// Reject effects outside the VM set or beyond the recorded reboot permission.
-    pub fn check(&self, plan: &DeploymentPlan) -> Result<()> {
+    pub fn check<C>(&self, plan: &DeploymentPlan<C>) -> Result<()> {
         let effects = plan.effects();
         let projection = effects.project().ok_or(Error::InvalidField {
             field: "deployment effects",
@@ -466,11 +466,11 @@ impl ApprovedChange {
     /// Consume this approval and reject a plan with different inputs or excess effects.
     ///
     /// The current deployed baseline is rechecked before producing the binding.
-    pub fn bind_plan(
+    pub fn bind_plan<C>(
         self,
         current: &ReviewObservation,
-        prepared: PreparedPlan,
-    ) -> Result<ApprovedDeployment> {
+        prepared: PreparedPlan<C>,
+    ) -> Result<ApprovedDeployment<C>> {
         self.recheck(current)?;
         if prepared.candidate != self.request.candidate {
             return Err(Error::BindingMismatch {
@@ -490,21 +490,21 @@ impl ApprovedChange {
 /// A checked source/scope/plan relationship. It grants no runtime authority and
 /// says nothing about build completion, activation, or reboot completion.
 #[derive(Debug)]
-pub struct ApprovedDeployment {
+pub struct ApprovedDeployment<C> {
     /// Checked source approval whose impact limits this deployment.
     approval: ApprovedChange,
     /// Candidate-bound plan checked against the approved scope.
-    prepared: PreparedPlan,
+    prepared: PreparedPlan<C>,
 }
 
-impl ApprovedDeployment {
+impl<C> ApprovedDeployment<C> {
     /// Borrow the source approval whose scope was checked against this plan.
     pub fn approval(&self) -> &ApprovedChange {
         &self.approval
     }
 
     /// Borrow the deployment effects that passed the approval scope checks.
-    pub fn plan(&self) -> &DeploymentPlan {
+    pub fn plan(&self) -> &DeploymentPlan<C> {
         &self.prepared.plan
     }
 
@@ -518,18 +518,18 @@ impl ApprovedDeployment {
 /// Runtime adapters must obtain that identity from the actual build manifest;
 /// this value does not authenticate the producer or grant deployment authority.
 #[derive(Debug)]
-pub struct PreparedPlan {
+pub struct PreparedPlan<C> {
     /// Source and target being reviewed or prepared for deployment.
     candidate: CandidateIdentity,
     /// VM impact and reboot requirements computed for this candidate.
-    plan: DeploymentPlan,
+    plan: DeploymentPlan<C>,
 }
 
-impl PreparedPlan {
+impl<C> PreparedPlan<C> {
     /// Reject a plan with a missing/different revision or a conflicting lock hash.
     ///
     /// An absent plan lock hash is accepted; the supplied candidate still records it.
-    pub fn new(candidate: CandidateIdentity, plan: DeploymentPlan) -> Result<Self> {
+    pub fn new(candidate: CandidateIdentity, plan: DeploymentPlan<C>) -> Result<Self> {
         if plan.revision.as_ref() != Some(&candidate.source.revision)
             || plan
                 .lock_hash
@@ -550,7 +550,7 @@ impl PreparedPlan {
     }
 
     /// Borrow the effects supplied by the plan producer; this does not authenticate them.
-    pub fn plan(&self) -> &DeploymentPlan {
+    pub fn plan(&self) -> &DeploymentPlan<C> {
         &self.plan
     }
 }
@@ -570,8 +570,8 @@ pub enum RebootRequirement {
 /// Complete classified deployment impact, including copy, GUI and PCI endpoints.
 /// Shared by planning, review, activation and the durable deployment journal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeploymentPlan {
+#[serde(deny_unknown_fields, bound(deserialize = "C: Deserialize<'de>"))]
+pub struct DeploymentPlan<C> {
     /// VMs explicitly reconciled by the configuration executor.
     #[serde(default)]
     pub configure: Vec<GuestName>,
@@ -601,7 +601,7 @@ pub struct DeploymentPlan {
     pub affected: Vec<GuestName>,
     /// Private-volume transfers whose source and destination both count as impact.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub private_copies: Vec<PrivateCopy>,
+    pub private_copies: Vec<PrivateCopy<C>>,
     /// GUI providers and surviving clients affected by a forced provider restart.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gui_reconnect: BTreeMap<GuestName, Vec<GuestName>>,
@@ -618,7 +618,7 @@ pub struct DeploymentPlan {
     pub firewall_parameters: BTreeMap<GuestName, FirewallParameterChange>,
 }
 
-impl Default for DeploymentPlan {
+impl<C> Default for DeploymentPlan<C> {
     fn default() -> Self {
         Self {
             configure: Vec::new(),
@@ -680,7 +680,8 @@ pub struct PciHandoff {
 
 /// Private-data transfer between VMs, counted at both ends during scope checking.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrivateCopy {
+#[serde(bound(deserialize = "C: Deserialize<'de>"))]
+pub struct PrivateCopy<C> {
     /// Private volume whose contents will seed the target VM.
     source: PrivateCopySource,
     /// Destination VM receiving the private-volume contents.
@@ -691,7 +692,7 @@ pub struct PrivateCopy {
         deserialize_with = "crate::wire::present",
         skip_serializing_if = "Option::is_none"
     )]
-    target_config: Option<serde_json::Value>,
+    target_config: Option<C>,
     /// Destination backing pinned during the copy. Explicit null keeps older wire forms readable.
     #[serde(
         default,
@@ -768,13 +769,13 @@ string_enum! {
 }
 
 /// Complete evidence decoded from a plan before constructing an authorized copy operation.
-pub struct PrivateCopyEvidence<'a> {
+pub struct PrivateCopyEvidence<'a, C> {
     /// Observed private source backing.
     pub source: PrivateVolumeIdentity,
     /// Intended receiving guest.
     pub target_name: GuestName,
     /// Full target configuration, still requiring the machine layer's validation.
-    pub target_config: &'a serde_json::Value,
+    pub target_config: &'a C,
     /// Destination backing pinned by the original copy, when already chosen.
     pub target: Option<PrivateVolumeIdentity>,
     /// Durable progress observed by planning.
@@ -788,12 +789,12 @@ fn missing_copy_evidence() -> Error {
     }
 }
 
-impl PrivateCopy {
+impl<C> PrivateCopy<C> {
     /// Package the complete plan written by the coordinator after local preflight.
     pub fn with_evidence(
         source: PrivateVolumeIdentity,
         target_name: GuestName,
-        target_config: serde_json::Value,
+        target_config: C,
         target: Option<PrivateVolumeIdentity>,
         status: PrivateCopyStatus,
     ) -> Self {
@@ -808,7 +809,7 @@ impl PrivateCopy {
     }
 
     /// Require all storage fields before passing a plan to the activation checker.
-    pub fn evidence(&self) -> Result<PrivateCopyEvidence<'_>> {
+    pub fn evidence(&self) -> Result<PrivateCopyEvidence<'_, C>> {
         Ok(PrivateCopyEvidence {
             source: self.source.identity()?,
             target_name: self.target_name.clone().try_into()?,
@@ -865,7 +866,7 @@ impl From<PrivateVolumeIdentity> for PrivateCopySource {
     }
 }
 
-impl DeploymentPlan {
+impl<C> DeploymentPlan<C> {
     /// Return the source revision reported by the producer, if supplied.
     pub fn revision(&self) -> Option<&GitRevision> {
         self.revision.as_ref()
@@ -912,7 +913,7 @@ impl DeploymentPlan {
     }
 
     /// Return private-volume transfers; both endpoints count as affected.
-    pub fn private_copies(&self) -> &[PrivateCopy] {
+    pub fn private_copies(&self) -> &[PrivateCopy<C>] {
         &self.private_copies
     }
 
@@ -1054,7 +1055,7 @@ mod tests {
     /// Both ends of a device transfer consume VM scope, even without lifecycle actions.
     #[test]
     fn pci_handoff_requires_both_endpoints() {
-        let plan: DeploymentPlan = serde_json::from_value(json!({
+        let plan: DeploymentPlan<serde_json::Value> = serde_json::from_value(json!({
             "changed": [], "stop": [], "start": [], "host_reboot_required": false,
             "pci_handoff": {"from": "usr-assistant", "to": "sys-net"}
         }))
@@ -1069,7 +1070,7 @@ mod tests {
     /// Wire interpretation supplies every field to the shared verified projection.
     #[test]
     fn complete_wire_projection_and_informational_metadata() {
-        let plan: DeploymentPlan = serde_json::from_value(json!({
+        let plan: DeploymentPlan<serde_json::Value> = serde_json::from_value(json!({
             "changed": ["usr-changed"], "stage": ["usr-stage"],
             "stop": ["usr-stop"], "start": ["usr-start"], "affected": ["usr-affected"],
             "retire": ["usr-retire"], "restore": ["usr-restore"],
@@ -1137,12 +1138,12 @@ mod tests {
         ] {
             let mut raw = base.clone();
             raw[field] = value;
-            let plan: DeploymentPlan = serde_json::from_value(raw).unwrap();
+            let plan: DeploymentPlan<serde_json::Value> = serde_json::from_value(raw).unwrap();
             assert!(scope.check(&plan).is_err(), "unclassified {field}");
         }
         let mut unknown = base.clone();
         unknown["future_effect"] = json!({"vm": "sys-net"});
-        assert!(serde_json::from_value::<DeploymentPlan>(unknown).is_err());
+        assert!(serde_json::from_value::<DeploymentPlan<serde_json::Value>>(unknown).is_err());
         for value in [
             json!({"from": "usr-home"}),
             json!({"from": null, "to": "usr-home"}),
@@ -1151,7 +1152,7 @@ mod tests {
         ] {
             let mut raw = base.clone();
             raw["pci_handoff"] = value;
-            assert!(serde_json::from_value::<DeploymentPlan>(raw).is_err());
+            assert!(serde_json::from_value::<DeploymentPlan<serde_json::Value>>(raw).is_err());
         }
     }
 }

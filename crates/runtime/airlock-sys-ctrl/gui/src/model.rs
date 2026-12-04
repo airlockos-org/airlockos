@@ -2,7 +2,7 @@ use crate::{
     Decision,
     effects::{self, PlannedEffects},
 };
-use airlock_nix_core::review::DeploymentPlan;
+use airlock_machine_core::model::Plan as DeploymentPlan;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, value::RawValue};

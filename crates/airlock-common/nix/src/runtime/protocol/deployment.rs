@@ -186,18 +186,18 @@ pub struct PlanReport {
 /// Effects returned by a completed planning request and its typed report.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(
-    try_from = "PlanFields<Report>",
-    bound(deserialize = "Report: Deserialize<'de>")
+    try_from = "PlanFields<Report, C>",
+    bound(deserialize = "Report: Deserialize<'de>, C: Deserialize<'de>")
 )]
-pub struct PlannedDeployment<Report = PlanReport>(
+pub struct PlannedDeployment<Report, C>(
     /// Required effects and transport report.
-    PlanFields<Report>,
+    PlanFields<Report, C>,
 );
 
 #[derive(Debug, Serialize, Deserialize)]
-struct PlanFields<Report> {
+struct PlanFields<Report, C> {
     /// Required on every successful plan, including a plan with no changes.
-    plan: DeploymentPlan,
+    plan: DeploymentPlan<C>,
     /// Transport artifact tied to this plan, when the request transferred a release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_release: Option<StorePath>,
@@ -224,10 +224,10 @@ struct PlanFields<Report> {
     report: Report,
 }
 
-impl<Report> TryFrom<PlanFields<Report>> for PlannedDeployment<Report> {
+impl<Report, C> TryFrom<PlanFields<Report, C>> for PlannedDeployment<Report, C> {
     type Error = Error;
 
-    fn try_from(fields: PlanFields<Report>) -> Result<Self> {
+    fn try_from(fields: PlanFields<Report, C>) -> Result<Self> {
         require(
             fields.prepared.is_none() || fields.source_release.is_some(),
             "prepared plan is missing its transport release",
@@ -243,9 +243,9 @@ fn unexpected_unit<'de, D: serde::Deserializer<'de>>(_: D) -> std::result::Resul
     ))
 }
 
-impl<Report> PlannedDeployment<Report> {
+impl<Report, C> PlannedDeployment<Report, C> {
     /// Assemble a planning result with its transport report.
-    pub fn new(plan: DeploymentPlan, report: Report) -> Self {
+    pub fn new(plan: DeploymentPlan<C>, report: Report) -> Self {
         Self(PlanFields {
             plan,
             source_release: None,
@@ -289,7 +289,7 @@ impl<Report> PlannedDeployment<Report> {
     }
 
     /// Borrow the effects for source binding and approval scope checks.
-    pub fn plan(&self) -> &DeploymentPlan {
+    pub fn plan(&self) -> &DeploymentPlan<C> {
         &self.0.plan
     }
 }
@@ -303,11 +303,11 @@ fn prepared_token<'de, D: serde::Deserializer<'de>>(
 
 /// Receipt for a detached activation. The unit identifies the accepted start request.
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(bound(deserialize = "Report: Deserialize<'de>"))]
-pub struct StartedDeployment<Report = PlanReport> {
+#[serde(bound(deserialize = "Report: Deserialize<'de>, C: Deserialize<'de>"))]
+pub struct StartedDeployment<Report, C> {
     /// Unit handed back only after systemd accepted the command.
     pub unit: DeploymentUnit,
     /// Candidate effects associated with this activation.
     #[serde(flatten)]
-    pub planned: PlannedDeployment<Report>,
+    pub planned: PlannedDeployment<Report, C>,
 }
