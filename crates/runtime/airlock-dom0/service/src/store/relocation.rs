@@ -22,7 +22,7 @@ use std::{
 };
 
 /// Fingerprint the complete decoded record, including identity, location history and transaction fields.
-fn revision(value: &Value) -> Result<String> {
+fn revision(value: &impl serde::Serialize) -> Result<String> {
     Ok(hex(&Sha256::digest(serde_json::to_vec(value)?)))
 }
 
@@ -66,7 +66,7 @@ fn snapshot(
     Ok(Snapshot {
         identity,
         location: location(root, extent)?,
-        revision: revision(&record.document)?,
+        revision: revision(record)?,
     })
 }
 
@@ -142,62 +142,22 @@ pub(super) fn publish(request: PublishRequest) -> Result<()> {
     publish_checked(publication, value)
 }
 
-/// Replacement fields derived from the checked relocation. Other fragment fields are retained.
-#[derive(serde::Serialize)]
-struct FragmentUpdate<'a> {
-    /// Complete location history after retiring the previous coordinates.
-    locations: Vec<segments::LocationEntry>,
-    /// Time the placement was replaced.
-    relocated_at: String,
-    /// Compaction operation that owns the new placement.
-    relocated_by_transaction: &'a str,
-    /// Current transaction in the published fragment metadata.
-    transaction: &'a str,
-}
-
-fn patch_record(document: &mut Value, update: impl serde::Serialize) -> Result<()> {
-    let Value::Object(fields) = serde_json::to_value(update)? else {
-        anyhow::bail!("record update is not an object");
-    };
-    document
-        .as_object_mut()
-        .context("updated record is not an object")?
-        .extend(fields);
-    Ok(())
-}
-
 /// Publish canonical authority only after the proposed contents also pass mirror-repair preflight.
 fn publish_checked(publication: Publication, record: segments::FragmentRecord) -> Result<()> {
-    let segments::FragmentRecord {
-        mut document,
-        history,
-        ..
-    } = record;
     let request = publication.request();
     let source = request.source();
     let root = Path::new(&source.location.pool);
     let name = &source.identity.name;
     ensure!(
-        revision(&document)? == source.revision,
+        revision(&record)? == source.revision,
         "publication record differs from checked source"
     );
     let replacement = extent(request.target())?;
     let transaction = request.transaction();
-    let update = FragmentUpdate {
-        locations: history.replace(&replacement, transaction),
-        relocated_at: now(),
-        relocated_by_transaction: transaction,
-        transaction,
-    };
-    patch_record(&mut document, update)?;
-    let updated = segments::FragmentRecord::from_document(document)?;
+    let updated = record.relocated(&replacement, transaction)?;
     let repair = prepare_mirror(snapshot(root, name, &updated, &replacement)?)?;
 
-    write(
-        &segments::object_metadata(root, name)?,
-        &updated.document,
-        0o444,
-    )?;
+    write(&segments::object_metadata(root, name)?, &updated, 0o444)?;
     failpoint("compact-between-location-records")?;
     if let Some(repair) = repair {
         repair_mirror(repair)?;
@@ -221,6 +181,19 @@ impl TryFrom<Value> for MirrorRecord {
     fn try_from(document: Value) -> Result<Self> {
         let object = segments::ObjectRecord::deserialize(&document)?;
         Ok(Self { document, object })
+    }
+}
+
+impl MirrorRecord {
+    /// Install the checked canonical placement while preserving the rest of the mirror.
+    fn with_placement(mut self, canonical: &segments::FragmentRecord) -> Result<Self> {
+        let fields = self
+            .document
+            .as_object_mut()
+            .context("mirror record is not an object")?;
+        fields.insert("tar_fragment".into(), serde_json::to_value(canonical)?);
+        fields.insert("tree_materialized".into(), Value::Bool(false));
+        Self::try_from(self.document)
     }
 }
 
@@ -277,37 +250,25 @@ fn repair_mirror(request: MirrorRequest) -> Result<bool> {
 fn write_mirror(
     publication: MirrorPublication,
     canonical: segments::FragmentRecord,
-    mut mirror: MirrorRecord,
+    mirror: MirrorRecord,
 ) -> Result<bool> {
     let request = publication.request();
     let authority = request.canonical();
     let root = Path::new(&authority.location.pool);
     let name = &authority.identity.name;
     ensure!(
-        revision(&canonical.document)? == authority.revision
+        revision(&canonical)? == authority.revision
             && revision(&mirror.document)? == request.mirror().revision,
         "mirror payload differs from confirmed records"
     );
-    if mirror.object.tar_fragment.document == canonical.document {
+    if canonical.matches_placement(&mirror.object.tar_fragment) {
         return Ok(false);
     }
 
-    #[derive(serde::Serialize)]
-    struct MirrorUpdate<'a> {
-        // Confirmed canonical fragment replacing this mirror's old placement.
-        tar_fragment: &'a Value,
-        // The updated object points at a segment rather than a materialized tree.
-        tree_materialized: bool,
-    }
-
-    let patch = MirrorUpdate {
-        tar_fragment: &canonical.document,
-        tree_materialized: false,
-    };
-    patch_record(&mut mirror.document, patch)?;
+    let updated = mirror.with_placement(&canonical)?;
     let path = root.join("objects/metadata").join(format!("{name}.json"));
     pool_path(root, &path)?;
-    write(&path, &mirror.document, 0o644)?;
+    write(&path, &updated.document, 0o644)?;
     Ok(true)
 }
 

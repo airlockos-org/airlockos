@@ -20,7 +20,7 @@ use std::{
 
 mod location;
 
-pub(super) use location::{Entry as LocationEntry, History};
+pub(super) use location::History;
 
 mod record;
 
@@ -460,11 +460,17 @@ impl FragmentOwner {
 /// A decoded fragment, retaining its original document for relocation fingerprints.
 pub(super) struct FragmentRecord {
     /// Original wire fields, including extensions covered by relocation fingerprints.
-    pub(super) document: Value,
+    document: Value,
     /// Fragment owner decoded before checking the expected filename.
     pub(super) owner: FragmentOwner,
     /// Checked selection of the current extent from the recorded location history.
     pub(super) history: History,
+}
+
+impl Serialize for FragmentRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.document.serialize(serializer)
+    }
 }
 
 impl<'de> Deserialize<'de> for FragmentRecord {
@@ -483,6 +489,27 @@ impl FragmentRecord {
             owner,
             history,
         })
+    }
+
+    /// Replace the placement while retaining every other field covered by the revision.
+    pub(super) fn relocated(mut self, replacement: &Extent, transaction: &str) -> Result<Self> {
+        let locations = self.history.replace(replacement, transaction);
+        let fields = self
+            .document
+            .as_object_mut()
+            .context("fragment record is not an object")?;
+        fields.insert("locations".into(), serde_json::to_value(locations)?);
+        fields.insert("relocated_at".into(), Value::String(now()));
+        for key in ["relocated_by_transaction", "transaction"] {
+            fields.insert(key.into(), Value::String(transaction.into()));
+        }
+        self.history = History::decode(&self.document)?;
+        Ok(self)
+    }
+
+    /// Compare complete placement documents, including fields excluded from extent checks.
+    pub(super) fn matches_placement(&self, placement: &object::Placement) -> bool {
+        self.document == placement.document
     }
 
     /// Validate the owner and open the selected extent against the physical pool.
