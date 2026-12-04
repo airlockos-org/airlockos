@@ -703,6 +703,7 @@ fn receipt(
         blob_map: Some(admission.blob_map.to_string_lossy().into_owned()),
         blob_volume: admission.blob_volume.clone(),
         observations,
+        measurements: admission.measurements.clone(),
         diagnostics,
     }
 }

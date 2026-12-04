@@ -203,6 +203,20 @@ pub(in crate::store) struct ViewObservations {
         skip_serializing_if = "Option::is_none"
     )]
     pub(in crate::store) segment_target_bytes: Option<Option<u64>>,
+    /// Whether transferred admission created a new view image.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::store) image_created: Option<Option<bool>>,
+    /// Index construction measurements recorded by transferred admission.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::store) preparation: Option<Option<crate::store::views::IndexPreparation>>,
     /// Segment descriptors preserved from the address map, including layout-specific extensions.
     #[serde(
         default,

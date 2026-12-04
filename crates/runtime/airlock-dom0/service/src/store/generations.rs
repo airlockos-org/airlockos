@@ -14,8 +14,8 @@ use super::{
     views,
 };
 use airlock_machine_core::model::{
-    GenerationApproval, GenerationEvidence, GenerationObservation, GenerationSchema,
-    GenerationStore, VerificationEvidence, VerificationReport,
+    GenerationApproval, GenerationEvidence, GenerationMeasurements, GenerationObservation,
+    GenerationSchema, GenerationStore, VerificationEvidence, VerificationReport,
 };
 use airlock_nix_core::{
     admission::CheckStatus, configuration::CheckOutcome, identity::GenerationId,
@@ -23,7 +23,7 @@ use airlock_nix_core::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -108,6 +108,7 @@ pub(super) fn guest_receipt(
         image: receipt.image,
         blob_volume: receipt.blob_volume,
         view_created: receipt.view_created,
+        measurements: receipt.measurements,
         diagnostics: receipt.diagnostics,
     })
 }
@@ -414,8 +415,6 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         activated: bool,
         /// Whether explicit retention was requested.
         retained: bool,
-        /// Root artifact of the committed generation, if present.
-        root_artifact: Option<&'a airlock_nix_core::root_artifact::RootDescriptor>,
         /// Verification performed for the source tree.
         verification: &'a Option<VerificationReport<CheckOutcome>>,
         /// The exact committed storage declaration.
@@ -432,8 +431,6 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         reused: &'a [T],
         /// Canonical metadata image measured for this receipt.
         canonical_view_image: &'a Path,
-        /// Observed size of the metadata image.
-        view_size: u64,
     }
     diagnostics.extend(diagnostic_fields(&AdmissionDiagnostics {
         status: CheckStatus::Passed,
@@ -443,11 +440,6 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         current_generation: records::current(root, args.domain)?,
         activated: args.activate,
         retained: args.retain,
-        root_artifact: manifest
-            .details
-            .root
-            .as_ref()
-            .and_then(GenerationRoot::artifact),
         verification: &manifest.details.verification,
         store: &manifest.store,
         objects_total: paths.len(),
@@ -456,7 +448,6 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         admitted: &admitted,
         reused: &reused,
         canonical_view_image: &canonical_view_image,
-        view_size,
     })?);
 
     Ok(crate::model::GenerationReceipt {
@@ -484,6 +475,18 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         image: Some(image),
         blob_volume,
         view_created,
+        measurements: GenerationMeasurements {
+            view_size: Some(view_size),
+            root_image: None,
+            root_artifact: Some(
+                manifest
+                    .details
+                    .root
+                    .as_ref()
+                    .and_then(GenerationRoot::artifact)
+                    .cloned(),
+            ),
+        },
         diagnostics: diagnostics.into_iter().collect(),
     })
 }
@@ -965,11 +968,14 @@ pub(super) fn load(
         root_image,
         root_artifact,
     } = observe_generation(root, logical, domain, generation)?;
-    receipt.diagnostics.extend([
-        ("root_artifact".into(), serde_json::to_value(root_artifact)?),
-        ("root_image".into(), json!(root_image)),
-        ("view_size".into(), json!(view_size)),
-    ]);
+    for key in ["view_size", "root_image", "root_artifact"] {
+        receipt.diagnostics.remove(key);
+    }
+    receipt.measurements = GenerationMeasurements {
+        view_size: Some(view_size),
+        root_image: Some(root_image),
+        root_artifact: Some(root_artifact),
+    };
     Ok(receipt)
 }
 
@@ -1065,6 +1071,7 @@ pub(super) fn observe_generation(
         image: view.image,
         blob_volume: view.blob_volume,
         view_created: false,
+        measurements: GenerationMeasurements::default(),
         diagnostics: diagnostics.into_iter().collect(),
     };
     Ok(GenerationObservation {

@@ -33,7 +33,6 @@ use airlock_nix_core::{
     store_path::StorePath,
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -512,10 +511,6 @@ fn reuse(
                 .transpose()?
                 .map(|metadata| metadata.blocks() * 512),
         };
-        let diagnostics = BTreeMap::from([(
-            "previous_generation".into(),
-            json!(manifest.details.previous_generation.flatten()),
-        )]);
         return Ok(Some((
             AdmissionReceipt {
                 schema: GenerationReceiptSchema::Admission,
@@ -526,6 +521,7 @@ fn reuse(
                 current_generation: records::current(root, &namespace)?
                     .map(GenerationId::try_from)
                     .transpose()?,
+                previous_generation: Some(manifest.details.previous_generation.flatten()),
                 activated: false,
                 retained: true,
                 manifest: path,
@@ -542,7 +538,7 @@ fn reuse(
                 generation_reused: Some(true),
                 traffic,
                 timings: None,
-                diagnostics,
+                diagnostics: Default::default(),
             },
             paths,
         )));
@@ -708,10 +704,8 @@ fn admit(
                 mountpoint: "/nix/store",
             })
         })?;
-        view.properties
-            .insert("image_created".into(), json!(created));
-        view.properties
-            .insert("preparation".into(), serde_json::to_value(preparation)?);
+        view.observations.image_created = Some(Some(created));
+        view.observations.preparation = Some(Some(preparation));
         let details = GenerationDetails {
             root: Some(GenerationRoot {
                 source: Some(source.root_source.to_string()),
@@ -731,7 +725,11 @@ fn admit(
             provenance: Some(GenerationProvenance {
                 source_revision: revision.clone(),
                 lock_hash: source.lock_hash.clone(),
-                diagnostics: [("artifact_schema".into(), json!(header.schema))].into(),
+                diagnostics: [(
+                    "artifact_schema".into(),
+                    serde_json::to_value(header.schema)?,
+                )]
+                .into(),
             }),
             verification: Some(VerificationReport {
                 status: CheckOutcome::Passed,
@@ -794,7 +792,6 @@ fn admit(
                 .transpose()?
                 .map(|metadata| metadata.blocks() * 512),
         };
-        let diagnostics = BTreeMap::from([("previous_generation".into(), json!(previous))]);
         Ok((
             AdmissionReceipt {
                 schema: GenerationReceiptSchema::Admission,
@@ -803,6 +800,7 @@ fn admit(
                 domain: source.domain.clone(),
                 generation: generation.try_into()?,
                 current_generation: previous.map(GenerationId::try_from).transpose()?,
+                previous_generation: Some(previous.map(GenerationId::try_from).transpose()?),
                 activated: false,
                 retained: true,
                 manifest: path.clone(),
@@ -816,7 +814,7 @@ fn admit(
                 generation_reused: None,
                 traffic,
                 timings: None,
-                diagnostics,
+                diagnostics: Default::default(),
             },
             Some(validation_seconds),
         ))

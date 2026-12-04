@@ -163,6 +163,13 @@ pub struct AdmissionReceipt {
     /// Observed selection at admission; an explicit null means no selected generation.
     #[serde(deserialize_with = "required_selection")]
     pub current_generation: Option<GenerationId>,
+    /// Previous selection recorded by the receiver when supplied, including an explicit absence.
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub previous_generation: Option<Option<GenerationId>>,
     /// Whether admission also activated the generation; candidates require false.
     pub activated: bool,
     /// Whether the admitted generation is retained; candidates require true.

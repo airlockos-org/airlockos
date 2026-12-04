@@ -951,7 +951,7 @@ pub(super) struct ViewRequest<'a> {
 }
 
 /// Preparation measurements shared by local admission and artifact transfer reports.
-#[derive(Default, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 pub(super) struct IndexPreparation {
     // Object headers reused from checked cached indexes.
     index_reused_objects: usize,
@@ -1466,6 +1466,8 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
         index_depth: Some(Some(view.index_depth)),
         read_only: Some(Some(view.read_only)),
         segment_target_bytes: Some(Some(target)),
+        image_created: None,
+        preparation: None,
     };
 
     Ok(MaterializedView {

@@ -36,6 +36,28 @@ pub struct StorageIdentity {
     pub view_backend: String,
 }
 
+/// Measurements carried forward from a generation into a guest installation report.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct GenerationMeasurements {
+    /// Length of the measured immutable metadata image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_size: Option<u64>,
+    /// A measured retained root path, including explicit absence for a store-only view.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub root_image: Option<Option<PathBuf>>,
+    /// Identity of the measured root, including explicit absence for a store-only view.
+    #[serde(
+        default,
+        deserialize_with = "super::journal::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub root_artifact: Option<Option<RootDescriptor>>,
+}
+
 /// Admission protocol marker shared with build and controller components.
 pub use airlock_nix_core::admission::GenerationReceiptSchema;
 
@@ -84,6 +106,9 @@ pub struct GenerationReceipt<Namespace = StoreNamespace> {
     /// Whether this invocation materialized a view.
     #[serde(default)]
     pub view_created: bool,
+    /// Optional measurements, supplied by the generation loader or local admission.
+    #[serde(flatten)]
+    pub measurements: GenerationMeasurements,
     /// Diagnostics preserved only when serializing a response; decisions use typed fields.
     #[serde(flatten)]
     pub diagnostics: BTreeMap<String, Value>,
@@ -236,6 +261,9 @@ pub struct InstalledStorageReceipt {
     /// Typed observations about the installation and any reused volumes.
     #[serde(flatten)]
     pub observations: InstallationObservations,
+    /// Measurements copied from the generation whose storage was installed.
+    #[serde(flatten)]
+    pub measurements: GenerationMeasurements,
     /// Diagnostics retained at serialization boundaries, never interpreted as decision fields.
     #[serde(flatten)]
     pub diagnostics: BTreeMap<String, Value>,
