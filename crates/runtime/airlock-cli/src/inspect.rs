@@ -2,15 +2,15 @@
 
 use airlock_nix_core::{
     Error, Result,
-    identity::JobId,
-    job::JobSnapshot,
-    review::{DeploymentPlan, ReviewRequest, ReviewResponse},
-    state::{ResourceKey, StateStore, read_json},
+    identity::{JobId, VmName},
+    job::{JobSnapshot, SubmissionFeedback},
+    review::{DeploymentPlan, RebootRequirement, ReviewRequest, ReviewResponse},
+    state::{LockObservation, ResourceKey, StateStore, read_json},
 };
 use clap::{Parser, Subcommand};
 use serde::Serialize;
-use serde_json::json;
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     io::{self, Write},
     path::PathBuf,
@@ -66,7 +66,50 @@ enum Command {
     },
 }
 
-fn inspect(command: Command) -> Result<serde_json::Value> {
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Inspection {
+    Job {
+        /// Saved controller snapshot.
+        record: Box<JobSnapshot>,
+        /// Operator-facing interpretation of the submission state.
+        submission_feedback: SubmissionFeedback,
+        /// Shell exit code associated with the submission state.
+        submission_exit_code: Option<u8>,
+    },
+    ReviewRequest {
+        /// Source-bound review request as saved.
+        record: Box<ReviewRequest>,
+    },
+    ReviewResponse {
+        /// Human review response as saved.
+        record: Box<ReviewResponse>,
+    },
+    Plan {
+        /// Deployment plan as saved.
+        record: Box<DeploymentPlan>,
+        /// All VMs affected by the plan.
+        affected_vms: BTreeSet<VmName>,
+        /// Whether the plan requires a host reboot.
+        reboot: RebootRequirement,
+    },
+    Lock {
+        /// Observed lock ownership without acquiring it.
+        observation: LockObservation,
+    },
+}
+
+#[derive(Serialize)]
+struct InspectionReport {
+    /// Established inspection protocol.
+    schema: &'static str,
+    /// Description of the local-only scope of the command.
+    authority: &'static str,
+    /// Typed observation from the selected subcommand.
+    inspection: Inspection,
+}
+
+fn inspect(command: Command) -> Result<Inspection> {
     match command {
         Command::Job { file, request_id } => {
             let job: JobSnapshot = read_json(&file, 4 * 1024 * 1024)?;
@@ -80,23 +123,31 @@ fn inspect(command: Command) -> Result<serde_json::Value> {
             }
 
             let feedback = job.submission_feedback();
-            Ok(
-                json!({"kind": "job", "record": job, "submission_feedback": feedback,
-                "submission_exit_code": feedback.exit_code()}),
-            )
+            Ok(Inspection::Job {
+                record: Box::new(job),
+                submission_feedback: feedback,
+                submission_exit_code: feedback.exit_code(),
+            })
         }
         Command::Review { file } => {
             let record: ReviewRequest = read_json(&file, 65536)?;
-            Ok(json!({"kind": "review_request", "record": record}))
+            Ok(Inspection::ReviewRequest {
+                record: Box::new(record),
+            })
         }
         Command::Response { file } => {
             let record: ReviewResponse = read_json(&file, 65536)?;
-            Ok(json!({"kind": "review_response", "record": record}))
+            Ok(Inspection::ReviewResponse {
+                record: Box::new(record),
+            })
         }
         Command::Plan { file } => {
             let record: DeploymentPlan = read_json(&file, 4 * 1024 * 1024)?;
-            Ok(json!({"kind": "plan", "record": record,
-                "affected_vms": record.affected_vms(), "reboot": record.reboot_requirement()}))
+            Ok(Inspection::Plan {
+                affected_vms: record.affected_vms().into_iter().cloned().collect(),
+                reboot: record.reboot_requirement(),
+                record: Box::new(record),
+            })
         }
         Command::Lock {
             store,
@@ -112,7 +163,7 @@ fn inspect(command: Command) -> Result<serde_json::Value> {
                 store.operation_status(&resource)?
             };
 
-            Ok(json!({"kind": "lock", "observation": observation}))
+            Ok(Inspection::Lock { observation })
         }
     }
 }
@@ -137,8 +188,12 @@ fn respond(output: impl Serialize, code: ExitCode) -> ExitCode {
 
 pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     match inspect(Args::parse_from(args).command) {
-        Ok(value) => respond(
-            json!({"schema": "airlock.nix-inspection.v1", "authority": "local-inspection-only", "inspection": value}),
+        Ok(inspection) => respond(
+            InspectionReport {
+                schema: "airlock.nix-inspection.v1",
+                authority: "local-inspection-only",
+                inspection,
+            },
             ExitCode::SUCCESS,
         ),
         Err(error) => respond(error.report(), ExitCode::FAILURE),
