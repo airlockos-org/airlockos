@@ -2,6 +2,8 @@
 
 use anyhow::{Context, Result, ensure};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, WaitOptions};
+use serde::Serialize;
+use std::borrow::Cow;
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
@@ -804,9 +806,37 @@ impl Runner {
             let id = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos();
+            #[derive(Serialize)]
+            struct CommandLog<'a> {
+                /// Executable supplied to the runner, displayed as text.
+                program: Cow<'a, str>,
+                /// Arguments passed without shell interpretation.
+                args: Vec<Cow<'a, str>>,
+                /// Exit code when the helper exited normally.
+                status: Option<i32>,
+                /// Whether output or runtime limits interrupted the helper.
+                limited: bool,
+                /// Captured standard output with lossy decoding for display.
+                stdout: Cow<'a, str>,
+                /// Captured standard error with lossy decoding for display.
+                stderr: Cow<'a, str>,
+                /// Observed wall time, capped at the configured timeout.
+                elapsed_seconds: f64,
+            }
+
             crate::state::save(
                 &directory.join(format!("command-{id}.json")),
-                &serde_json::json!({"program":program.to_string_lossy(),"args":args.iter().map(|s| s.to_string_lossy()).collect::<Vec<_>>(),"status":status.code(),"limited":limited,"stdout":String::from_utf8_lossy(&stdout),"stderr":String::from_utf8_lossy(&stderr),"elapsed_seconds":timeout.saturating_sub(deadline.saturating_duration_since(Instant::now())).as_secs_f64()}),
+                &CommandLog {
+                    program: program.to_string_lossy(),
+                    args: args.iter().map(|arg| arg.to_string_lossy()).collect(),
+                    status: status.code(),
+                    limited,
+                    stdout: String::from_utf8_lossy(&stdout),
+                    stderr: String::from_utf8_lossy(&stderr),
+                    elapsed_seconds: timeout
+                        .saturating_sub(deadline.saturating_duration_since(Instant::now()))
+                        .as_secs_f64(),
+                },
             )?;
         }
         Ok(Captured {

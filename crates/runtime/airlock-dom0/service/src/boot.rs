@@ -20,7 +20,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use model::{Attempt, AttemptId, Current};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -740,5 +740,16 @@ pub(crate) fn execute(request: Request, coordinator: &Coordinator) -> Result<Val
         Action::RecoveryAck => s.recovery_ack()?,
     }
 
-    Ok(json!({"boot_id":s.id,"status":"recorded"}))
+    #[derive(Serialize)]
+    struct RecordedAttempt<'a> {
+        /// Boot attempt updated by this invocation.
+        boot_id: &'a AttemptId,
+        /// Confirmation that the requested boot event was persisted.
+        status: &'static str,
+    }
+
+    Ok(serde_json::to_value(RecordedAttempt {
+        boot_id: &s.id,
+        status: "recorded",
+    })?)
 }

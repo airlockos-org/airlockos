@@ -112,7 +112,21 @@ impl Receiver {
         if synchronous {
             self.engine_json(&engine, &args, None::<&Value>)
         } else {
-            Ok(json!({"schema":SCHEMA,"unit":self.detach(&engine, &args)?,"action":action}))
+            #[derive(Serialize)]
+            struct DetachedControl {
+                /// Machine-control protocol version.
+                schema: &'static str,
+                /// Systemd unit carrying the machine action.
+                unit: DeploymentUnit,
+                /// Maintenance operation accepted by the receiver.
+                action: &'static str,
+            }
+
+            Ok(serde_json::to_value(DetachedControl {
+                schema: SCHEMA,
+                unit: self.detach(&engine, &args)?,
+                action,
+            })?)
         }
     }
 }

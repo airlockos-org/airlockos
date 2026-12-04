@@ -6,6 +6,7 @@ use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
 };
+use serde::Serialize;
 use std::{
     io::{self, Read, Write},
     os::fd::AsFd,
@@ -45,15 +46,32 @@ impl Output {
     /// Return stdout on successful exit, or preserve a bounded diagnostic and exit status.
     pub fn checked(self, operation: &str) -> Result<Vec<u8>> {
         if !self.status.success() {
-            return Err(Error::Remote {
-                operation: operation.to_owned(),
-                message: String::from_utf8_lossy(&self.stderr)
+            #[derive(Serialize)]
+            struct ExitEvidence {
+                /// Process exit code, absent after a signal.
+                exit_code: Option<i32>,
+                /// At most 4096 decoded characters from standard output.
+                stdout: String,
+                /// At most 4096 decoded characters from standard error.
+                stderr: String,
+            }
+
+            let evidence = ExitEvidence {
+                exit_code: self.status.code(),
+                stdout: String::from_utf8_lossy(&self.stdout)
                     .chars()
                     .take(4096)
                     .collect(),
-                details: Box::new(
-                    serde_json::json!({"exit_code":self.status.code(),"stdout":String::from_utf8_lossy(&self.stdout).chars().take(4096).collect::<String>(),"stderr":String::from_utf8_lossy(&self.stderr).chars().take(4096).collect::<String>()}),
-                ),
+                stderr: String::from_utf8_lossy(&self.stderr)
+                    .chars()
+                    .take(4096)
+                    .collect(),
+            };
+            let details = serde_json::to_value(&evidence)?;
+            return Err(Error::Remote {
+                operation: operation.to_owned(),
+                message: evidence.stderr,
+                details: Box::new(details),
             });
         }
 

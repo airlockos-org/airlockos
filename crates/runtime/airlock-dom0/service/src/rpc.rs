@@ -28,7 +28,7 @@ use airlock_nix_core::{
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     fs,
     io::{self, BufRead, Write},
@@ -120,17 +120,45 @@ struct Receiver {
 }
 
 #[derive(Serialize)]
-struct FailureMetadata {
+struct FailureMetadata<'a> {
     // Failure schema for the selected qrexec endpoint.
     schema: &'static str,
     // Outcome interpreted by the controller's failure reader.
     status: MachineFailureKind,
     // Diagnostic lock observation in its original helper format.
     #[serde(skip_serializing_if = "Option::is_none")]
-    lock: Option<Value>,
+    lock: Option<FailureLock<'a>>,
     // Additional fields required by the guest error wire format.
     #[serde(flatten)]
     guest: Option<GuestFailure>,
+}
+
+/// Lock metadata is either produced here or forwarded verbatim from the coordinator.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum FailureLock<'a> {
+    Local(LockObservation<'a>),
+    Relayed(Value),
+}
+
+#[derive(Serialize)]
+struct LockObservation<'a> {
+    /// The command encountered a contended kernel lock.
+    held: bool,
+    /// Whether the observed process metadata matched the live lock holder.
+    verified: bool,
+    /// Filesystem path of the lock the command attempted to acquire.
+    path: &'a Path,
+    /// Structured owner evidence, available only for verified holders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    holder: Option<&'a LockHolder>,
+    /// Owner display name or the unknown-owner placeholder.
+    owner: &'a str,
+    /// Reason string shown to the operator.
+    reason: &'a str,
+    /// Process identifier established by verification.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -192,7 +220,9 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
                 status: remote
                     .and_then(|remote| remote.response.status)
                     .unwrap_or(MachineFailureKind::Failed),
-                lock: remote.and_then(|remote| remote.response.lock.clone()),
+                lock: remote
+                    .and_then(|remote| remote.response.lock.clone())
+                    .map(FailureLock::Relayed),
                 guest: action.map(|operation| GuestFailure {
                     operation,
                     exit_code: remote.and_then(|remote| remote.code),
@@ -202,18 +232,31 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
                 error.downcast_ref::<airlock_nix_core::Error>()
             {
                 response.status = MachineFailureKind::Busy;
-                response.lock = Some(match holder {
-                    LockHolder::Verified(details) => json!({
-                        "held":true,"verified":true,"path":path,"holder":holder,
-                        "owner":details.owner().name(),"reason":details.owner().reason(),
-                        "pid":details.pid(),
-                    }),
-                    LockHolder::Unknown => json!({"held":true,"verified":false,"path":path,
-                        "owner":"Unknown operation","reason":"Current owner details could not be verified"}),
-                });
+                response.lock = Some(FailureLock::Local(match holder {
+                    LockHolder::Verified(details) => LockObservation {
+                        held: true,
+                        verified: true,
+                        path,
+                        holder: Some(holder),
+                        owner: details.owner().name(),
+                        reason: details.owner().reason(),
+                        pid: Some(details.pid()),
+                    },
+                    LockHolder::Unknown => LockObservation {
+                        held: true,
+                        verified: false,
+                        path,
+                        holder: None,
+                        owner: "Unknown operation",
+                        reason: "Current owner details could not be verified",
+                        pid: None,
+                    },
+                }));
             }
             if response.guest.is_some() {
-                response.lock.get_or_insert(Value::Null);
+                response
+                    .lock
+                    .get_or_insert(FailureLock::Relayed(Value::Null));
             }
             eprintln!("airlock-dom0-service RPC: {detail}");
             let _ = emit(&airlock_nix_core::runtime::process::RpcFailure {

@@ -1,8 +1,9 @@
 //! Administrative installation of existing upstream Qubes kernels and templates with RPM verification.
 
 use super::io::{self, Operation};
+use airlock_nix_core::admission::CheckStatus;
 use anyhow::{Result, ensure};
-use serde_json::json;
+use serde::Serialize;
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -204,10 +205,67 @@ pub(super) fn execute() -> Result<()> {
         operation.text("qvm-ls", &[])?;
         Ok(())
     })();
-    let receipt = json!({"schema":"airlock.qubes-bootstrap.v1","status":if result.is_ok() {"passed"} else {"failed"},"reason":match &result {Ok(())=>"Qubes kernel/template bootstrap succeeded".into(),Err(error)=>format!("{error:#}")},"template":template,"template_url":template_url,"template_rpm":template_rpm,"template_installed":template_installed,"kernel":kernel,"kernel_rpm":kernel_rpm,"kernel_modules_rpm":modules_rpm,"kernel_installed":kernel_installed,"rpm_signature_verification":verified,"default_dvm":disposable,"updatevm":update,"command_log":operation.file("qubes-bootstrap.commands.log")});
+    #[derive(Serialize)]
+    struct BootstrapReceipt {
+        /// Wire version of the Qubes asset installation result.
+        schema: &'static str,
+        /// Whether bootstrap finished successfully.
+        status: CheckStatus,
+        /// Completion message or the most useful failure detail.
+        reason: String,
+        /// Resulting Qubes template name.
+        template: String,
+        /// Remote source selected for the template RPM when required.
+        template_url: String,
+        /// Explicit local template RPM override, empty when unused.
+        template_rpm: String,
+        /// Whether this invocation installed the template.
+        template_installed: bool,
+        /// Version selected for the Qubes VM kernel.
+        kernel: String,
+        /// Explicit local kernel RPM override, empty when unused.
+        kernel_rpm: String,
+        /// Explicit local kernel modules RPM override, empty when unused.
+        kernel_modules_rpm: String,
+        /// Whether this invocation installed the kernel.
+        kernel_installed: bool,
+        /// Whether signatures were required for RPM installation.
+        rpm_signature_verification: bool,
+        /// Disposable VM template selected as the default.
+        default_dvm: String,
+        /// VM selected to fetch updates.
+        updatevm: String,
+        /// Bounded transcript for the bootstrap commands.
+        command_log: PathBuf,
+    }
+
+    let (status, reason) = match &result {
+        Ok(()) => (
+            CheckStatus::Passed,
+            "Qubes kernel/template bootstrap succeeded".into(),
+        ),
+        Err(error) => (CheckStatus::Failed, format!("{error:#}")),
+    };
+    let receipt = BootstrapReceipt {
+        schema: "airlock.qubes-bootstrap.v1",
+        status,
+        reason,
+        template,
+        template_url,
+        template_rpm,
+        template_installed,
+        kernel,
+        kernel_rpm,
+        kernel_modules_rpm: modules_rpm,
+        kernel_installed,
+        rpm_signature_verification: verified,
+        default_dvm: disposable,
+        updatevm: update,
+        command_log: operation.file("qubes-bootstrap.commands.log"),
+    };
     io::save(&operation.file("qubes-bootstrap.json"), &receipt)?;
     if result.is_ok() {
-        println!("{receipt}");
+        println!("{}", serde_json::to_string(&receipt)?);
     }
     result
 }
