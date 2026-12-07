@@ -556,7 +556,6 @@ impl Coordinator {
         let expected =
             crate::setup_config::report::ExpectedSetup::for_release(record.id.clone(), r)?;
         completed.require(&expected)?;
-        use airlock_deployment_core::host::Action as HostAction;
 
         if !copies.is_empty() {
             self.publish_phase(record, Phase::CopyingPrivate, lock)?;
@@ -605,8 +604,9 @@ impl Coordinator {
 
         self.publish_phase(record, Phase::HostBootSelection, lock)?;
         r.recheck()?;
-        self.host_effect(durable.host_checked(record, HostAction::Bind, host_generation)?)?;
-        self.host_effect(durable.host_checked(record, HostAction::Select, host_generation)?)?;
+        let saved =
+            durable.save_host_binding(&self.runner, record, r, host_generation, &verified)?;
+        self.runner.select_host_boot(saved)?;
 
         self.complete_deployment(r, record, lock, verified)
     }

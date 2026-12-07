@@ -18,6 +18,11 @@ pub(in crate::coordinator) struct VerifiedDeployment {
 }
 
 impl VerifiedDeployment {
+    /// Borrow the completed guest checks for binding this deployment's boot entry.
+    pub(in crate::coordinator) fn guests(&self) -> &VerifiedGuests {
+        &self.evidence
+    }
+
     /// Recheck original bindings and let verified Rust choose complete versus awaiting host reboot.
     pub(in crate::coordinator) fn phase(
         &self,

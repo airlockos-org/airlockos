@@ -20,7 +20,52 @@ use std::{
 
 mod wire;
 
+use serde::{Deserialize, Serialize};
 use wire::{BootBinding, Generations};
+
+/// The exact snapshot returned by the storage helper after the durable binding write.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PublishedHostBinding {
+    // Existing CLI response field identifying the host.
+    bound: crate::model::StorePath,
+    // Same value written to the generation’s machine.json.
+    binding: BootBinding,
+}
+
+impl PublishedHostBinding {
+    /// Check the saved host, transaction, release fingerprint and every pinned guest.
+    pub(crate) fn confirm(
+        self,
+        request: airlock_deployment_core::host::BindingRequest<'_>,
+    ) -> Result<airlock_deployment_core::host::BoundBoot<'_>> {
+        let BootBinding::Current {
+            system,
+            generation,
+            host_record,
+            selection,
+            release_fingerprint,
+            staged,
+        } = self.binding;
+        ensure!(self.bound == system, "binding response names another host");
+        let selection = selection.context("saved boot binding has no deployment")?;
+        let target = crate::model::deployment_target(
+            &selection.release,
+            &release_fingerprint.context("saved boot binding has no release fingerprint")?,
+        )?;
+        let host = airlock_deployment_core::host::Observation {
+            system: system.to_string(),
+            generation: generation.to_string(),
+            record: host_record.to_string(),
+        };
+        let guests = staged
+            .into_iter()
+            .map(|(name, generation)| (name.to_string(), generation.get()))
+            .collect::<Vec<_>>();
+        request
+            .saved(&host, selection.transaction.as_str(), &target, &guests)
+            .context("saved host or guest generations differ from verified deployment")
+    }
+}
 
 /// A host's positive generation selects its binding, never a field from that binding itself.
 fn binding_path(storage: &Path, receipt: &HostReceipt) -> PathBuf {
@@ -90,15 +135,19 @@ pub(super) fn save(
     storage: &Path,
     machine: &Path,
     checked: &super::ValidatedHost,
-) -> Result<()> {
-    publish_snapshot(
+) -> Result<PublishedHostBinding> {
+    let binding = publish_snapshot(
         root,
         storage,
         machine,
         checked.receipt(),
         Publication::Candidate,
-    )
-    .map(|_| ())
+    )?
+    .context("candidate binding was not saved")?;
+    Ok(PublishedHostBinding {
+        bound: checked.receipt().system.clone(),
+        binding,
+    })
 }
 
 /// Preserve an existing boot binding when the running host has an unfinished live selection.
@@ -115,6 +164,7 @@ pub(super) fn checkpoint(
         checked.receipt(),
         Publication::Checkpoint,
     )
+    .map(|binding| binding.is_some())
 }
 
 /// Capture one typed host identity; only the candidate path can snapshot the precommit phase.
@@ -124,7 +174,7 @@ fn publish_snapshot(
     machine: &Path,
     receipt: &HostReceipt,
     publication: Publication,
-) -> Result<bool> {
+) -> Result<Option<BootBinding>> {
     let boot = receipt.observation()?;
     let selection: Option<Selection> = state::optional(&machine.join("selection.json"))?;
     let (release, staged) = if let Some(selection) = &selection {
@@ -160,7 +210,7 @@ fn publish_snapshot(
     let checked = binding.verified()?;
     if matches!(publication, Publication::Checkpoint) {
         if Restoration::reconcile(&checked, &boot, release.as_ref()).is_none() {
-            return Ok(false);
+            return Ok(None);
         }
     } else {
         ensure!(
@@ -170,7 +220,7 @@ fn publish_snapshot(
     }
 
     write(&binding_path(storage, receipt), &binding, 0o600)?;
-    Ok(true)
+    Ok(Some(binding))
 }
 
 pub(super) fn restore(sysroot: &Path, checked: &super::ValidatedHost) -> Result<()> {

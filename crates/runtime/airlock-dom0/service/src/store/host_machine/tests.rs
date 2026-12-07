@@ -9,8 +9,14 @@ fn restore_receipt(root: &Path, receipt: &HostReceipt) -> Result<()> {
 }
 
 /// Exercise candidate snapshot persistence independently of the host-store authentication fixture.
-fn save_receipt(root: &Path, storage: &Path, machine: &Path, receipt: &HostReceipt) -> Result<()> {
-    publish_snapshot(root, storage, machine, receipt, Publication::Candidate).map(|_| ())
+fn save_receipt(
+    root: &Path,
+    storage: &Path,
+    machine: &Path,
+    receipt: &HostReceipt,
+) -> Result<BootBinding> {
+    publish_snapshot(root, storage, machine, receipt, Publication::Candidate)?
+        .context("candidate snapshot")
 }
 
 /// Exercise checkpoint policy after authentication, including interrupted selections.
@@ -20,7 +26,7 @@ fn checkpoint_receipt(
     machine: &Path,
     receipt: &HostReceipt,
 ) -> Result<bool> {
-    publish_snapshot(root, storage, machine, receipt, Publication::Checkpoint)
+    publish_snapshot(root, storage, machine, receipt, Publication::Checkpoint).map(|b| b.is_some())
 }
 
 /// Immutable host identity used without invoking live pool or bootloader operations.
@@ -378,13 +384,14 @@ fn save_captures_checked_identity_and_refuses_inconsistent_snapshot() -> Result<
     status["previous"] = json!(previous);
     status["phase"] = json!("host-boot-selection");
     write(&status_path, &status, 0o600)?;
-    save_receipt(
+    let saved = save_receipt(
         &fixture.root.path().join("pool"),
         &fixture.storage(),
         &machine,
         &fixture.receipt,
     )?;
     let bound: Value = state::read(&fixture.storage().join("generations/2/machine.json"))?;
+    assert_eq!(serde_json::to_value(saved)?, bound);
     assert_eq!(bound["schema"], "airlock.host-machine.v2");
     assert_eq!(bound["host_record"], fixture.binding["host_record"]);
     assert_eq!(

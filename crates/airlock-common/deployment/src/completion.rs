@@ -96,7 +96,10 @@ fn contains(definitions: &[Definition], name: &str) -> (yes: bool)
             forall|j: int| 0 <= j < i ==> #[trigger] definitions[j].name@ != name@,
         decreases definitions.len() - i,
     {
-        if definitions[i].name.as_str() == name { return true; }
+        if definitions[i].name.as_str() == name {
+            assert(definitions@[i as int].name@ == name@);
+            return true;
+        }
         i += 1;
     }
     false
@@ -210,6 +213,19 @@ pub enum Status {
     RebootRequired,
 }
 
+/// Declared generation pins in topology order. Legacy unpinned guests still undergo their usual checks.
+pub closed spec fn pins(definitions: Seq<Definition>) -> Seq<(Seq<char>, u64)>
+    decreases definitions.len(),
+{
+    if definitions.len() == 0 { seq![] } else {
+        let d = definitions.last();
+        let prior = pins(definitions.drop_last());
+        if d.native.is_some() && d.native.unwrap().generation.is_some() {
+            prior.push((d.name@, d.native.unwrap().generation.unwrap()))
+        } else { prior }
+    }
+}
+
 /// Opaque proof-carrying result of the production guest-completion decision.
 /// It grants no execution authority and does not promise health after the observations.
 ///
@@ -229,6 +245,10 @@ pub struct VerifiedGuests {
     boot: String,
     // Original admitted host, never resupplied by the completion publisher.
     host: String,
+    // Guest pins whose observed generations matched the immutable release.
+    pins: Vec<(String, u64)>,
+    // Guest names whose running systems were required in the checked observations.
+    running: Vec<String>,
     // Erased proof witness: no future constructor may create completion without ready evidence.
     _witness: Ghost<(Inputs, Seq<Observation>)>,
 }
@@ -246,17 +266,63 @@ pub open spec fn bound(v: VerifiedGuests, c: ExecutionContext, target: Seq<char>
 }
 
 impl VerifiedGuests {
+    /// Verified generation pins in the same guest order as the release definitions.
+    pub closed spec fn guest_pins(&self) -> Seq<(Seq<char>, u64)> { self.pins.deep_view() }
+
+    /// Names that were required to report their running system during verification.
+    pub closed spec fn required_running(&self) -> Seq<String> { self.running@ }
+
+    /// Every planned start had to pass its guest readiness check.
+    pub open spec fn covers_starts(&self, starts: Seq<String>) -> bool {
+        forall|i: int| 0 <= i < starts.len() ==> owned_member(self.required_running(), #[trigger] starts[i]@)
+    }
+
+    pub(crate) fn checked_starts(&self, starts: &[String]) -> (yes: bool)
+        ensures yes == self.covers_starts(starts@),
+    {
+        for start in cursor: starts.iter()
+            invariant forall|j:int| 0 <= j < cursor.index() ==> owned_member(self.running@, #[trigger] starts[j]@),
+        {
+            if !owned_contains(&self.running, start.as_str()) { return false; }
+        }
+        true
+    }
+
+    /// Compare every persisted guest name and generation, including an empty declaration.
+    pub(crate) fn matches_pins(&self, saved: &[(String, u64)]) -> (yes: bool)
+        ensures yes == (saved.deep_view() == self.guest_pins()),
+    {
+        if self.pins.len() != saved.len() { return false; }
+        let mut i = 0;
+        while i < saved.len()
+            invariant 0 <= i <= saved.len(), self.pins.len() == saved.len(),
+                forall|j:int| 0 <= j < i ==> self.pins.deep_view()[j] == saved.deep_view()[j],
+            decreases saved.len() - i,
+        {
+            if self.pins[i].0 != saved[i].0 || self.pins[i].1 != saved[i].1 {
+                assert(self.pins.deep_view()[i as int] != saved.deep_view()[i as int]);
+                return false;
+            }
+            i += 1;
+        }
+        assert(self.pins.deep_view() =~= saved.deep_view());
+        true
+    }
+
     /// Every constructible result retains complete original evidence, including future constructors.
     #[verifier::type_invariant]
     closed spec fn valid(&self) -> bool {
         ready(self._witness@.0, self._witness@.1)
+            && self.guest_pins() == pins(self._witness@.0.definitions@) && self.running@ == self._witness@.0.running@
             && self@ == (self._witness@.0.context, self._witness@.0.target@, self._witness@.0.boot@, self._witness@.0.host@)
     }
 
     /// Accept exactly complete matching observations, without trusting a caller's success flag.
     pub fn check(input: Inputs, observations: &[Observation]) -> (out: Option<Self>)
         ensures out.is_some() == ready(input, observations@),
-            out.is_some() ==> out.unwrap()@ == (input.context, input.target@, input.boot@, input.host@),
+            out.is_some() ==> out.unwrap()@ == (input.context, input.target@, input.boot@, input.host@)
+                && out.unwrap().guest_pins() == pins(input.definitions@)
+                && out.unwrap().required_running() == input.running@,
     {
         let ghost original = input;
         let ghost facts = observations@;
@@ -269,9 +335,11 @@ impl VerifiedGuests {
             || input.definitions.len() != input.snapshot.entries.len() || input.definitions.len() != observations.len()
             || !names_covered(&input.definitions, &input.stage) || !names_covered(&input.definitions, &input.running) { return None; }
 
+        let mut checked_pins = Vec::new();
         let mut i = 0;
         while i < input.definitions.len()
-            invariant 0 <= i <= input.definitions.len(), input.definitions.len() == input.snapshot.entries.len(),
+            invariant checked_pins.deep_view() == pins(input.definitions@.take(i as int)),
+                0 <= i <= input.definitions.len(), input.definitions.len() == input.snapshot.entries.len(),
                 input.definitions.len() == observations.len(),
                 forall|k: int| 0 <= k < i ==> input.definitions[k].name@.len() > 0
                     && recorded(#[trigger] input.definitions[k], input.stage@, input.snapshot.entries[k])
@@ -291,12 +359,36 @@ impl VerifiedGuests {
                 if input.definitions[i].name == input.definitions[j].name { return None; }
                 j += 1;
             }
+            proof {
+                let next = input.definitions@.take(i + 1);
+                assert(next.drop_last() =~= input.definitions@.take(i as int));
+                assert(next.last() == *d);
+            }
+            let pin = match &d.native { Some(native) => native.generation, None => None };
+            if let Some(generation) = pin {
+                checked_pins.push((d.name.clone(), generation));
+            }
             i += 1;
         }
 
-        Some(Self { context: input.context, target: input.target, boot: input.boot, host: input.host,
+        assert(input.definitions@.take(i as int) =~= input.definitions@);
+        Some(Self { pins: checked_pins, running: input.running, context: input.context, target: input.target, boot: input.boot, host: input.host,
             _witness: Ghost((original, facts)) })
     }
+
+    /// Check the journal, release and current host boot against the original observations.
+    pub(crate) fn matches_context(&self, c: &ExecutionContext, target: &str, boot: &str) -> (yes: bool)
+        ensures yes == bound(*self, *c, target@, boot@),
+    {
+        self.context.attempt.as_str() == c.attempt.as_str() && self.context.operation.as_str() == c.operation.as_str()
+            && self.context.authority.as_str() == c.authority.as_str() && self.context.plan.as_str() == c.plan.as_str()
+            && self.target.as_str() == target && self.boot.as_str() == boot
+    }
+
+    /// Host system belonging to the release whose guest observations passed.
+    pub(crate) fn admitted_host(&self) -> (host: &str)
+        ensures host@ == self@.3,
+    { self.host.as_str() }
 
     /// Choose completion only for the original context and admitted host; mismatches grant no result.
     pub fn status(&self, c: &ExecutionContext, target: &str, boot: &str, running_host: &str) -> (out: Option<Status>)
@@ -305,9 +397,7 @@ impl VerifiedGuests {
     {
         proof { use_type_invariant(self); }
 
-        if self.context.attempt.as_str() != c.attempt.as_str() || self.context.operation.as_str() != c.operation.as_str()
-            || self.context.authority.as_str() != c.authority.as_str() || self.context.plan.as_str() != c.plan.as_str()
-            || self.target.as_str() != target || self.boot.as_str() != boot || running_host.is_empty() { return None; }
+        if !self.matches_context(c, target, boot) || running_host.is_empty() { return None; }
 
         Some(if self.host.as_str() == running_host { Status::Complete } else { Status::RebootRequired })
     }

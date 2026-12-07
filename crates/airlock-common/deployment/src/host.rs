@@ -20,9 +20,10 @@
 //! Publication/validation returns a typed host record. `HostRequest::checked` verifies its
 //! immutable system, positive canonical generation and complete record digest against the
 //! retained prepared record, when present. The opaque `CheckedGeneration` also retains the
-//! attempt, operation, original approval and complete plan. Profile, installation, sealing,
-//! machine binding and selection requests require that result and the current executing gate;
-//! ordinary `request` cannot construct those actions. Prepared recovery revalidates the exact
+//! attempt, operation, original approval and complete plan. Profile changes, installation and sealing
+//! require that result and the executing gate. Binding requires verified guest observations covering
+//! the executing plan’s starts. Selection requires the exact host record, release, attempt and guest pins
+//! returned by the storage adapter after the binding write. Prepared recovery revalidates the exact
 //! original record; an old attempt's token cannot be reused by a new attempt. Publication-only
 //! releases without a prepared record capture the validated generation anew for each attempt.
 //!
@@ -60,6 +61,9 @@
 pub mod boot;
 
 mod receipt;
+mod selection;
+
+pub use selection::{BindingRequest, BoundBoot};
 
 pub use receipt::{CheckedGeneration, Observation, equal as same_observation, isolated_arguments};
 
@@ -109,10 +113,6 @@ pub enum Action {
     SealBoot,
     /// Save recovery state of the currently running machine.
     Checkpoint,
-    /// Bind machine recovery state to the exact candidate host.
-    Bind,
-    /// Select the exact installed host without rebooting.
-    Select,
 }
 
 /// An admitted host is validated; a transport-supplied view is published exactly once per request.
@@ -120,7 +120,7 @@ pub open spec fn allowed(d: Definition, action: Action) -> bool {
     match action { Action::Publish => d.expected.is_none(), Action::Validate => d.expected.is_some(),
         Action::PinHost | Action::PinTransport | Action::PinController | Action::InstallController
         | Action::ProtectBoot | Action::Profile | Action::InstallBoot | Action::SealBoot
-        | Action::Checkpoint | Action::Bind | Action::Select => true }
+        | Action::Checkpoint => true }
 }
 
 /// Original host definition bound to the complete approved candidate, baseline and plan.
@@ -173,7 +173,7 @@ pub struct HostRequest<'a> {
     authority: String,
     // Full candidate/baseline/plan binding.
     plan: String,
-    // Required for candidate profile, boot preparation, binding and selection.
+    // Required when setting the candidate profile or preparing its boot files.
     checked: Option<&'a CheckedGeneration>,
     // Keep the authorised durable context borrowed throughout execution.
     _durable: &'a DurableOperation,
@@ -193,7 +193,7 @@ pub open spec fn target(d: Definition, action: Action) -> Seq<char> {
         Action::PinController => d.controller_root@,
         Action::InstallController => d.controller@,
         Action::PinHost | Action::Publish | Action::Validate | Action::ProtectBoot | Action::Profile
-        | Action::InstallBoot | Action::SealBoot | Action::Checkpoint | Action::Bind | Action::Select => d.host@,
+        | Action::InstallBoot | Action::SealBoot | Action::Checkpoint => d.host@,
     }
 }
 
@@ -211,7 +211,7 @@ impl<'a> HostRequest<'a> {
             Action::PinController => self.definition.controller_root.as_str(),
             Action::InstallController => self.definition.controller.as_str(),
             Action::PinHost | Action::Publish | Action::Validate | Action::ProtectBoot | Action::Profile
-            | Action::InstallBoot | Action::SealBoot | Action::Checkpoint | Action::Bind | Action::Select => self.definition.host.as_str() }
+            | Action::InstallBoot | Action::SealBoot | Action::Checkpoint => self.definition.host.as_str() }
     }
 
     /// Borrow the fixed action for an external filesystem adapter.
@@ -225,14 +225,14 @@ impl<'a> HostRequest<'a> {
             Action::PinHost | Action::PinTransport | Action::PinController => "nix-store"@,
             Action::Profile => "nix-env"@,
             Action::InstallController | Action::Publish | Action::Validate | Action::ProtectBoot
-            | Action::InstallBoot | Action::SealBoot | Action::Checkpoint | Action::Bind | Action::Select => self@.0.service@,
+            | Action::InstallBoot | Action::SealBoot | Action::Checkpoint => self@.0.service@,
         },
     {
         match self.action {
             Action::PinHost | Action::PinTransport | Action::PinController => "nix-store",
             Action::Profile => "nix-env",
             Action::InstallController | Action::Publish | Action::Validate | Action::ProtectBoot
-            | Action::InstallBoot | Action::SealBoot | Action::Checkpoint | Action::Bind | Action::Select => self.definition.service.as_str(),
+            | Action::InstallBoot | Action::SealBoot | Action::Checkpoint => self.definition.service.as_str(),
         }
     }
 
@@ -245,13 +245,11 @@ impl<'a> HostRequest<'a> {
             self@.1 is Profile ==> args.len() == 4 && args[0]@ == "-p"@
                 && args[1]@ == "/nix/var/nix/profiles/system"@ && args[2]@ == "--set"@ && args[3]@ == self@.0.host@,
             self@.1 is InstallController ==> args.len() == 0,
-            (self@.1 is Publish || self@.1 is Validate || self@.1 is InstallBoot || self@.1 is Bind || self@.1 is Select) ==>
+            (self@.1 is Publish || self@.1 is Validate || self@.1 is InstallBoot) ==>
                 args.len() == 4 && args[0]@ == "storage"@ && args[1]@ == "host"@ && args[3]@ == self@.0.host@,
             self@.1 is Publish ==> args[2]@ == "publish"@,
             self@.1 is Validate ==> args[2]@ == "validate"@,
             self@.1 is InstallBoot ==> args[2]@ == "install-boot"@,
-            self@.1 is Bind ==> args[2]@ == "bind-machine"@,
-            self@.1 is Select ==> args[2]@ == "select"@,
             self@.1 is ProtectBoot ==> args.len() == 3 && args[0]@ == "storage"@ && args[1]@ == "host"@ && args[2]@ == "protect-boot"@,
             self@.1 is SealBoot ==> args.len() == 4 && args[0]@ == "storage"@ && args[1]@ == "host"@ && args[2]@ == "seal-boot"@ && args[3]@ == "--keep-default"@,
             self@.1 is Checkpoint ==> args.len() == 3 && args[0]@ == "storage"@ && args[1]@ == "host"@ && args[2]@ == "checkpoint-machine"@,
@@ -263,8 +261,6 @@ impl<'a> HostRequest<'a> {
             Action::Publish => vec!["storage".to_string(), "host".to_string(), "publish".to_string(), self.definition.host.as_str().to_string()],
             Action::Validate => vec!["storage".to_string(), "host".to_string(), "validate".to_string(), self.definition.host.as_str().to_string()],
             Action::InstallBoot => vec!["storage".to_string(), "host".to_string(), "install-boot".to_string(), self.definition.host.as_str().to_string()],
-            Action::Bind => vec!["storage".to_string(), "host".to_string(), "bind-machine".to_string(), self.definition.host.as_str().to_string()],
-            Action::Select => vec!["storage".to_string(), "host".to_string(), "select".to_string(), self.definition.host.as_str().to_string()],
             Action::ProtectBoot => vec!["storage".to_string(), "host".to_string(), "protect-boot".to_string()],
             Action::SealBoot => vec!["storage".to_string(), "host".to_string(), "seal-boot".to_string(), "--keep-default".to_string()],
             Action::Checkpoint => vec!["storage".to_string(), "host".to_string(), "checkpoint-machine".to_string()],
@@ -281,13 +277,11 @@ impl<'a> HostRequest<'a> {
             self@.1 is Profile ==> args.len() == 4 && args[0]@ == "-p"@
                 && args[1]@ == "/nix/var/nix/profiles/system"@ && args[2]@ == "--set"@ && args[3]@ == self@.0.host@,
             self@.1 is InstallController ==> args.len() == 0,
-            (self@.1 is Publish || self@.1 is Validate || self@.1 is InstallBoot || self@.1 is Bind || self@.1 is Select) ==>
+            (self@.1 is Publish || self@.1 is Validate || self@.1 is InstallBoot) ==>
                 args.len() == (if receipt::required(self@.1) && self@.6.is_some() { 10usize } else { 4usize }) && args[0]@ == "storage"@ && args[1]@ == "host"@ && args[3]@ == self@.0.host@,
             self@.1 is Publish ==> args[2]@ == "publish"@,
             self@.1 is Validate ==> args[2]@ == "validate"@,
             self@.1 is InstallBoot ==> args[2]@ == "install-boot"@,
-            self@.1 is Bind ==> args[2]@ == "bind-machine"@,
-            self@.1 is Select ==> args[2]@ == "select"@,
             self@.1 is ProtectBoot ==> args.len() == 3 && args[0]@ == "storage"@ && args[1]@ == "host"@ && args[2]@ == "protect-boot"@,
             self@.1 is SealBoot ==> args.len() == (if receipt::required(self@.1) && self@.6.is_some() { 10usize } else { 4usize }) && args[0]@ == "storage"@ && args[1]@ == "host"@ && args[2]@ == "seal-boot"@ && args[3]@ == "--keep-default"@,
             self@.1 is Checkpoint ==> args.len() == 3 && args[0]@ == "storage"@ && args[1]@ == "host"@ && args[2]@ == "checkpoint-machine"@,
@@ -295,11 +289,9 @@ impl<'a> HostRequest<'a> {
                 args.len() == 10 && args[4]@ == "--expected-system"@ && args[5]@ == self@.6.unwrap().system@
                 && args[6]@ == "--expected-generation"@ && args[7]@ == self@.6.unwrap().generation@
                 && args[8]@ == "--expected-record"@ && args[9]@ == self@.6.unwrap().record@,
-            (self@.1 is InstallBoot || self@.1 is Bind || self@.1 is Select) ==>
+            (self@.1 is InstallBoot) ==>
                 args[0]@ == "storage"@ && args[1]@ == "host"@ && args[3]@ == self@.0.host@,
             self@.1 is InstallBoot ==> args[2]@ == "install-boot"@,
-            self@.1 is Bind ==> args[2]@ == "bind-machine"@,
-            self@.1 is Select ==> args[2]@ == "select"@,
             self@.1 is Profile ==> args.len() == 4 && args[0]@ == "-p"@
                 && args[1]@ == "/nix/var/nix/profiles/system"@ && args[2]@ == "--set"@ && args[3]@ == self@.0.host@,
     {

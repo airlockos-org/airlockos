@@ -37,7 +37,7 @@ enum HostReply {
         sealed: bool,
     },
     Bound {
-        /// Host store system whose machine binding was published.
+        /// Running host whose baseline checkpoint was saved.
         bound: String,
     },
     Checkpoint {
@@ -372,10 +372,7 @@ pub(super) fn run(command: Request) -> Result<String> {
                 Operation::BindMachine { system } => {
                     command.expected.check(pool, Some(&system))?;
                     let record = host::validate(pool, pool, &system, false)?;
-                    host_machine::save(pool, storage, machine, &record)?;
-                    super::cli::reply(HostReply::Bound {
-                        bound: system.to_string(),
-                    })
+                    super::cli::reply(host_machine::save(pool, storage, machine, &record)?)
                 }
                 Operation::CheckpointMachine => {
                     let raw: HostReceipt = read(&pool.join("host/running.json"))?;

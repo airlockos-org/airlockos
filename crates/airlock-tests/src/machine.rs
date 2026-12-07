@@ -221,6 +221,11 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                 let mut receipt = data["generations"][format!("{name}:{generation}")].clone();
                 receipt["schema"] = json!("airlock.nix-domain-storage.v1");
                 receipt["domain"] = json!(name);
+                // Installation projects the generation's storage fields into the receipt.
+                let store = receipt
+                    .as_object_mut()
+                    .and_then(|fields| fields.remove("store"))
+                    .context("fixture generation storage")?;
                 for key in [
                     "mode",
                     "device",
@@ -228,7 +233,7 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                     "mountpoint",
                     "view_backend",
                 ] {
-                    receipt[key] = receipt["store"][key].clone();
+                    receipt[key] = store[key].clone();
                 }
                 data["selected"][name] = generation;
                 data["store_install_count"] =
@@ -240,7 +245,7 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                 };
                 receipt["qubesd_restart_required"] = json!(data["store_restart_required"] == true);
                 receipt["qubesd_restarted"] = json!(false);
-                receipt["closure_hash"] = receipt["store"]["closure_hash"].clone();
+                receipt["closure_hash"] = store["closure_hash"].clone();
                 receipt["view_image"] = json!("/var/lib/airlock/pool/metadata.img");
                 if data["lose_store_reply"] == true {
                     fs::write(&path, serde_json::to_vec(&data)?)?;
@@ -353,6 +358,26 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                     &data["host_pool"]
                 };
                 println!("{response}");
+            } else if arguments[0] == "bind-machine" {
+                let load = |path: &Path| -> Result<Value> {
+                    Ok(serde_json::from_slice(&fs::read(path)?)?)
+                };
+                let selection = load(&root.join("machine/selection.json"))?;
+                let status = load(&root.join("machine/latest.json"))?;
+                let release = Path::new(selection["release"].as_str().context("selected release")?);
+                let generations = load(&release.join("staged.json"))?;
+                let mut binding = json!({
+                    "schema":"airlock.host-machine.v2", "system":data["host_pool"]["system"],
+                    "generation":data["host_pool"]["generation"], "host_record":option(arguments, "--expected-record")?,
+                    "selection":selection, "release_fingerprint":status["release_fingerprint"], "staged":generations
+                });
+                if let Some(staged) = data.get("saved_guest_override") {
+                    binding["staged"] = staged.clone();
+                }
+                println!(
+                    "{}",
+                    json!({"bound":data["host_pool"]["system"], "binding":binding})
+                );
             }
         }
         "storage-artifact" => {

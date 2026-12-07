@@ -199,6 +199,9 @@ pub(crate) struct Files<'a> {
     pub limit: u64,
 }
 
+/// A host selection whose durable binding write this runner has observed.
+pub(crate) struct SavedHostBoot<'a>(airlock_deployment_core::host::BoundBoot<'a>);
+
 impl Runner {
     /// Run independent boot helpers together, bounding output and cleaning every group before return.
     /// Each helper is a separate process so its own Runner can retain sequential descendant ownership.
@@ -413,24 +416,50 @@ impl Runner {
     ) -> Result<String> {
         use airlock_deployment_core::host::Action;
         ensure!(
-            self.log.borrow().is_some(),
-            "deployment command journal is not configured"
-        );
-        ensure!(
             !matches!(request.action(), Action::InstallController),
             "controller publication requires the filesystem adapter"
         );
-        let args = request
-            .arguments(root)
-            .into_iter()
-            .map(OsString::from)
-            .collect::<Vec<_>>();
         let timeout = match request.action() {
             Action::Publish => crate::store::HOST_PUBLICATION_TIMEOUT,
             Action::InstallBoot => Duration::from_secs(600),
             _ => Duration::from_secs(60),
         };
-        let program = OsStr::new(request.program());
+        self.host_command(request.program(), request.arguments(root), timeout)
+    }
+
+    /// Save the binding and require the storage helper's matching durable-write response.
+    pub(crate) fn save_host_binding<'a>(
+        &self,
+        request: airlock_deployment_core::host::BindingRequest<'a>,
+    ) -> Result<SavedHostBoot<'a>> {
+        let output = self.host_command(
+            request.program(),
+            request.arguments(),
+            Duration::from_secs(60),
+        )?;
+        let saved: crate::store::PublishedHostBinding =
+            serde_json::from_str(&output).context("invalid host binding acknowledgement")?;
+        Ok(SavedHostBoot(saved.confirm(request)?))
+    }
+
+    /// Only the acknowledged write can supply the final deployment boot command.
+    pub(crate) fn select_host_boot(&self, saved: SavedHostBoot<'_>) -> Result<()> {
+        self.host_command(
+            saved.0.program(),
+            saved.0.arguments(),
+            Duration::from_secs(60),
+        )?;
+        Ok(())
+    }
+
+    /// Run a typed host request through the configured deployment journal.
+    fn host_command(&self, program: &str, args: Vec<String>, timeout: Duration) -> Result<String> {
+        ensure!(
+            self.log.borrow().is_some(),
+            "deployment command journal is not configured"
+        );
+        let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
+        let program = OsStr::new(program);
         let captured = self.capture_inner(program, &args, timeout, &[])?;
         Self::successful(program, captured)
     }

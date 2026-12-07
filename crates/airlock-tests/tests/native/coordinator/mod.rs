@@ -237,6 +237,24 @@ fn namespace_host_generation_handoff_rejects_changed_publication() -> Result<()>
             "accepted {field}"
         );
     }
+
+    let mut machine = Machine::new()?;
+    machine.approve(None)?;
+    machine.data["saved_guest_override"] = json!({"usr-home": 1});
+    machine.persist()?;
+    let rejected = machine.run(&["apply", &machine.candidate], None, false)?;
+    error(&rejected, "saved host or guest generations differ");
+    let calls = machine.calls()?;
+    assert!(
+        calls
+            .iter()
+            .any(|call| call[0] == "storage-host" && call[1] == "bind-machine")
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call[0] == "storage-host" && call[1] == "select")
+    );
     Ok(())
 }
 

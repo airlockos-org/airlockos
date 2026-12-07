@@ -398,6 +398,11 @@ impl<'a> View for StartRequest<'a> {
 }
 
 impl Execution {
+    /// Guest starts admitted by the original deployment plan.
+    pub(crate) fn start_targets(&self) -> (out: &[String])
+        ensures out@ == self@.scope.targets,
+    { self.starts.names() }
+
     /// Both lifecycle request kinds require this exact executing, acknowledged intent.
     pub(crate) fn permits(&self, publication: &Publication, attempt: &str, context: &str) -> (allowed: bool)
         ensures allowed == (publication@.stage is Executing && publication@.intent && publication@.approval

@@ -1,5 +1,7 @@
 //! Completion checks independent topology requirements and complete observed generation identities.
 
+mod support;
+
 use airlock_deployment_core::{
     boot::Selection,
     completion::{Inputs, NativeObservation, Observation, Status, VerifiedGuests},
@@ -290,5 +292,106 @@ fn hermit_completion_requires_exact_image_and_application_execution() {
     );
     assert!(
         VerifiedGuests::check(hermit_inputs(), &[Observation::NonNative("vm".into())]).is_none()
+    );
+}
+
+/// A different attempt, omitted readiness probe or mismatched durable write cannot select a boot entry.
+#[test]
+fn host_selection_requires_verified_guests_and_their_saved_generations() {
+    use airlock_deployment_core::host::{Action, Definition, Observation as Host};
+    let mut effects = support::effects();
+    effects.start = vec!["vm"];
+    let plan = support::approved(&effects, vec!["vm"]).unwrap();
+    let host = plan.host(Definition {
+        expected: None,
+        host: "/host".into(),
+        transport: "/transport".into(),
+        controller: "/controller".into(),
+        controller_root: String::new(),
+        service: "/storage".into(),
+    });
+    let gate = support::durable(plan, true);
+    let current = context();
+    let observed = || Host {
+        system: "/host".into(),
+        generation: "3".into(),
+        record: "host-record".into(),
+    };
+    let receipt = host
+        .request(&gate, &current, Action::Publish)
+        .unwrap()
+        .checked(observed())
+        .unwrap();
+    let check = |input| VerifiedGuests::check(input, &[observation(7)]).unwrap();
+    let pinned = || {
+        let mut input = inputs();
+        input.definitions[0].native.as_mut().unwrap().generation = Some(7);
+        input
+    };
+    let target = "candidate+fingerprint";
+    let boot = "host-boot";
+    let verified = check(pinned());
+    let bind = || {
+        host.bind_verified(&gate, &current, &receipt, &verified, target, boot)
+            .unwrap()
+    };
+    let args = bind().arguments();
+    assert_eq!(
+        args,
+        [
+            "storage",
+            "host",
+            "bind-machine",
+            "/host",
+            "--expected-system",
+            "/host",
+            "--expected-generation",
+            "3",
+            "--expected-record",
+            "host-record"
+        ]
+    );
+    let pins = vec![("vm".into(), 7)];
+    assert!(
+        bind()
+            .saved(&observed(), "previous-attempt", target, &pins)
+            .is_none()
+    );
+    assert!(
+        bind()
+            .saved(&observed(), "attempt", "previous-target", &pins)
+            .is_none()
+    );
+    assert!(bind().saved(&observed(), "attempt", target, &[]).is_none());
+    assert!(
+        bind()
+            .saved(&observed(), "attempt", target, &[("vm".into(), 8)])
+            .is_none()
+    );
+    let stale = Host {
+        generation: "2".into(),
+        ..observed()
+    };
+    assert!(bind().saved(&stale, "attempt", target, &pins).is_none());
+    let selected = bind().saved(&observed(), "attempt", target, &pins).unwrap();
+    let mut expected = args;
+    expected[2] = "select".into();
+    assert_eq!(selected.arguments(), expected);
+
+    let mut omitted = pinned();
+    omitted.running.clear();
+    assert!(
+        host.bind_verified(&gate, &current, &receipt, &check(omitted), target, boot)
+            .is_none()
+    );
+    let mut stale = pinned();
+    stale.context.attempt = AttemptId::new("previous-attempt".into());
+    assert!(
+        host.bind_verified(&gate, &current, &receipt, &check(stale), target, boot)
+            .is_none()
+    );
+    assert!(
+        host.bind_verified(&gate, &current, &receipt, &verified, target, "other-boot")
+            .is_none()
     );
 }

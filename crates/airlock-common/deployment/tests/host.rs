@@ -73,16 +73,6 @@ fn host_requests_fix_targets_programs_and_operations() {
             vec!["storage", "host", "install-boot", "/nix/store/host"],
         ),
         (
-            Action::Bind,
-            "/native/storage-adapter",
-            vec!["storage", "host", "bind-machine", "/nix/store/host"],
-        ),
-        (
-            Action::Select,
-            "/native/storage-adapter",
-            vec!["storage", "host", "select", "/nix/store/host"],
-        ),
-        (
             Action::ProtectBoot,
             "/native/storage-adapter",
             vec!["storage", "host", "protect-boot"],
@@ -100,11 +90,7 @@ fn host_requests_fix_targets_programs_and_operations() {
     ] {
         let checked = matches!(
             action,
-            Action::Profile
-                | Action::InstallBoot
-                | Action::SealBoot
-                | Action::Bind
-                | Action::Select
+            Action::Profile | Action::InstallBoot | Action::SealBoot
         );
         let request = if checked {
             assert!(host.request(&gate, &support::context(), action).is_none());
@@ -170,7 +156,7 @@ fn host_requests_require_unchanged_durable_authority() {
     let host = p.host(definition());
     let gate = support::durable(p, false);
     assert!(
-        host.request(&gate, &support::context(), Action::Select)
+        host.request(&gate, &support::context(), Action::InstallBoot)
             .is_none()
     );
     let p = support::approved(&support::effects(), vec![]).unwrap();
@@ -184,11 +170,14 @@ fn host_requests_require_unchanged_durable_authority() {
             "plan" => c.plan = PlanBinding::new("other".into()),
             _ => unreachable!(),
         }
-        assert!(host.request(&gate, &c, Action::Select).is_none(), "{field}");
+        assert!(
+            host.request(&gate, &c, Action::InstallBoot).is_none(),
+            "{field}"
+        );
     }
     gate.advance(Event::Interrupted);
     assert!(
-        host.request(&gate, &support::context(), Action::Select)
+        host.request(&gate, &support::context(), Action::InstallBoot)
             .is_none()
     );
 }
@@ -240,17 +229,17 @@ fn checked_host_generation_preserves_all_execution_identities() {
             _ => unreachable!(),
         }
         assert!(
-            host.request_checked(&gate, &context, Action::Select, &receipt)
+            host.request_checked(&gate, &context, Action::InstallBoot, &receipt)
                 .is_none()
         );
     }
     assert!(
-        host.request_checked(&gate, &support::context(), Action::Select, &receipt)
+        host.request_checked(&gate, &support::context(), Action::InstallBoot, &receipt)
             .is_some()
     );
     gate.advance(Event::Interrupted);
     assert!(
-        host.request_checked(&gate, &support::context(), Action::Select, &receipt)
+        host.request_checked(&gate, &support::context(), Action::InstallBoot, &receipt)
             .is_none()
     );
 }
@@ -296,7 +285,7 @@ fn checked_host_receipt_cannot_cross_valid_execution_attempts() {
     assert!(retry.allows_effect(&c));
     assert!(
         retry_host
-            .request_checked(&retry, &c, Action::Select, &receipt)
+            .request_checked(&retry, &c, Action::InstallBoot, &receipt)
             .is_none()
     );
     let current = retry_host
@@ -306,7 +295,7 @@ fn checked_host_receipt_cannot_cross_valid_execution_attempts() {
         .unwrap();
     assert!(
         retry_host
-            .request_checked(&retry, &c, Action::Select, &current)
+            .request_checked(&retry, &c, Action::InstallBoot, &current)
             .is_some()
     );
 }

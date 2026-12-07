@@ -350,6 +350,11 @@ impl View for DurableOperation {
 }
 
 impl DurableOperation {
+    /// Required running guests from the approved plan, independent of runtime observations.
+    pub(crate) fn start_targets(&self) -> (out: &[String])
+        ensures out@ == self@.authority.scope.targets,
+    { self.execution.start_targets() }
+
     /// Admit a new request family under the same exact executing context as lifecycle requests.
     pub fn allows_effect(&self, context: &ExecutionContext) -> (accepted: bool)
         ensures accepted == executing(self, context),

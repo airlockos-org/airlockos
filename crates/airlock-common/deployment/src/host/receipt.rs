@@ -46,12 +46,12 @@ fn accepts(d: &Definition, observation: &Observation) -> (yes: bool)
 
 /// Candidate profile/boot mutations require an observed, checked generation.
 pub open spec fn required(action: Action) -> bool {
-    matches!(action, Action::Profile | Action::InstallBoot | Action::SealBoot | Action::Bind | Action::Select)
+    matches!(action, Action::Profile | Action::InstallBoot | Action::SealBoot)
 }
 
 pub(super) fn needs_receipt(action: Action) -> (yes: bool)
     ensures yes == required(action),
-{ matches!(action, Action::Profile | Action::InstallBoot | Action::SealBoot | Action::Bind | Action::Select) }
+{ matches!(action, Action::Profile | Action::InstallBoot | Action::SealBoot) }
 
 /// An observation checked against the original host plan and one exact executing attempt.
 pub struct CheckedGeneration {
@@ -95,6 +95,20 @@ impl<'a> HostRequest<'a> {
 }
 
 impl HostPlan {
+    /// Match an observed generation to the executing deployment and its approved host.
+    pub(super) fn generation_matches(&self, durable: &DurableOperation, context: &ExecutionContext,
+        receipt: &CheckedGeneration) -> (yes: bool)
+        ensures yes == (self@.1 == context.plan@ && crate::operation::executing(durable, context)
+            && matches_context(*receipt, self@.0, *context)),
+    {
+        self.binding.as_str() == context.plan.as_str() && durable.allows_effect(context)
+            && accepts(&self.definition, &receipt.observation)
+            && receipt.attempt.as_str() == context.attempt.as_str()
+            && receipt.operation.as_str() == context.operation.as_str()
+            && receipt.authority.as_str() == context.authority.as_str()
+            && receipt.plan.as_str() == context.plan.as_str()
+    }
+
     /// Boot mutations consume a matching checked result and the current durable execution gate.
     pub fn request_checked<'a>(&'a self, durable: &'a DurableOperation, context: &ExecutionContext,
         action: Action, receipt: &'a CheckedGeneration) -> (out: Option<HostRequest<'a>>)
@@ -103,12 +117,7 @@ impl HostPlan {
             out.is_some() ==> out.unwrap()@ == (self@.0, action, context.attempt@, context.operation@,
                 context.authority@, context.plan@, Some(receipt@.0)),
     {
-        if self.binding.as_str() != context.plan.as_str() || !durable.allows_effect(context)
-            || !needs_receipt(action) || !accepts(&self.definition, &receipt.observation)
-            || receipt.attempt.as_str() != context.attempt.as_str()
-            || receipt.operation.as_str() != context.operation.as_str()
-            || receipt.authority.as_str() != context.authority.as_str()
-            || receipt.plan.as_str() != context.plan.as_str() { return None; }
+        if !needs_receipt(action) || !self.generation_matches(durable, context, receipt) { return None; }
         Some(HostRequest { definition: &self.definition, action,
             attempt: context.attempt.as_str().to_string(), operation: context.operation.as_str().to_string(),
             authority: context.authority.as_str().to_string(), plan: context.plan.as_str().to_string(),

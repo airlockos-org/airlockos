@@ -384,6 +384,32 @@ impl DurableAuthorization {
             .context("checked host generation or execution authority differs")
     }
 
+    /// Bind the verified guest generations to the host before it can be selected.
+    pub(super) fn save_host_binding<'a>(
+        &'a self,
+        runner: &crate::process::Runner,
+        record: &Record,
+        release: &Release,
+        host: &'a airlock_deployment_core::host::CheckedGeneration,
+        verified: &'a super::verification::VerifiedDeployment,
+    ) -> Result<crate::process::SavedHostBoot<'a>> {
+        let target = super::staging::target(&record.release, release.fingerprint())?;
+        let request = self
+            .host
+            .bind_verified(
+                &self.operation,
+                &effect_context(record)?,
+                host,
+                verified.guests(),
+                &target,
+                state::boot_id()?.as_str(),
+            )
+            .context(
+                "guest verification and host generation belong to different deployments or boots",
+            )?;
+        runner.save_host_binding(request)
+    }
+
     /// Select an exact approved private-copy pair; uncertainty never returns a clone request.
     pub(super) fn copy<'a>(
         &'a self,

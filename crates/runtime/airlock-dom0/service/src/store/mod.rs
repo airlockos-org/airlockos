@@ -60,6 +60,7 @@ pub(crate) mod boot_cache;
 mod presentation;
 
 mod host_machine;
+pub(crate) use host_machine::PublishedHostBinding;
 
 mod host_install;
 

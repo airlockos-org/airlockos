@@ -157,10 +157,7 @@ impl Coordinator {
     }
 }
 
-/// Fingerprint and path together identify the target independently of a rebuilt plan.
-pub(super) fn target(release: &ReleasePath, fingerprint: &ReleaseFingerprint) -> Result<String> {
-    Ok(serde_json::to_string(&(release, fingerprint))?)
-}
+pub(super) use crate::model::deployment_target as target;
 
 /// Retain both endpoint snapshots across rollback/resume, never an unrelated target or authority.
 pub(super) fn retained_snapshots(previous: &Record) -> Result<Vec<GuestGenerationSnapshot>> {
