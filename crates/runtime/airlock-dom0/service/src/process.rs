@@ -202,6 +202,13 @@ pub(crate) struct Files<'a> {
 /// A host selection whose durable binding write this runner has observed.
 pub(crate) struct SavedHostBoot<'a>(airlock_deployment_core::host::BoundBoot<'a>);
 
+impl SavedHostBoot<'_> {
+    /// Journal the same binding that the verified storage command will require on disk.
+    pub(crate) fn digest(&self) -> Result<airlock_nix_core::identity::LockHash> {
+        Ok(self.0.digest().parse()?)
+    }
+}
+
 impl Runner {
     /// Run independent boot helpers together, bounding output and cleaning every group before return.
     /// Each helper is a separate process so its own Runner can retain sequential descendant ownership.

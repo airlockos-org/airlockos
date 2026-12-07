@@ -1,7 +1,12 @@
 //! A host boot restores its own release, journal and guest-generation snapshot.
 //! All evidence is checked before publication. Stage one always replays these writes
 //! before handing control to runtime coordination; partial publication never attests completion.
-//! Pool/machine exclusion, filesystem truth, canonical decoding and SHA-256 remain trusted.
+//! A checked deployment syncs an inactive binding, then the journal containing its digest,
+//! then the active binding, and finally the loader default. Stage one reads the binding for
+//! the dom0 it actually booted. A cut during repair leaves either the same intent or the
+//! repaired journal. This assumes atomic replacement and ordered fsync on the pool and ESP,
+//! a retained bootable baseline, firmware loading either retained entry, pool/machine exclusion,
+//! faithful decoding and collision-resistant SHA-256.
 
 use crate::store::HostReceiptExt;
 
@@ -28,7 +33,7 @@ use wire::{BootBinding, Generations};
 pub(crate) struct PublishedHostBinding {
     // Existing CLI response field identifying the host.
     bound: crate::model::StorePath,
-    // Same value written to the generation’s machine.json.
+    // Same value written to the generation’s pending binding.
     binding: BootBinding,
 }
 
@@ -38,6 +43,7 @@ impl PublishedHostBinding {
         self,
         request: airlock_deployment_core::host::BindingRequest<'_>,
     ) -> Result<airlock_deployment_core::host::BoundBoot<'_>> {
+        let digest = state::digest_record(&self.binding)?;
         let BootBinding::Current {
             system,
             generation,
@@ -62,7 +68,13 @@ impl PublishedHostBinding {
             .map(|(name, generation)| (name.to_string(), generation.get()))
             .collect::<Vec<_>>();
         request
-            .saved(&host, selection.transaction.as_str(), &target, &guests)
+            .saved(
+                &host,
+                selection.transaction.as_str(),
+                &target,
+                &guests,
+                digest,
+            )
             .context("saved host or guest generations differ from verified deployment")
     }
 }
@@ -124,8 +136,10 @@ fn evidence(
 
 /// Candidate binding may precede final status; a baseline checkpoint must already be restorable.
 enum Publication {
-    /// Current authorised candidate, immediately before final boot selection.
-    Candidate,
+    /// Direct administrative save of an already restorable deployment or image.
+    Committed,
+    /// A checked deployment stages the binding without replacing a bootable snapshot.
+    Pending,
     /// Preserve the running host's completed baseline, never an interrupted selection.
     Checkpoint,
 }
@@ -135,13 +149,18 @@ pub(super) fn save(
     storage: &Path,
     machine: &Path,
     checked: &super::ValidatedHost,
+    pending: bool,
 ) -> Result<PublishedHostBinding> {
     let binding = publish_snapshot(
         root,
         storage,
         machine,
         checked.receipt(),
-        Publication::Candidate,
+        if pending {
+            Publication::Pending
+        } else {
+            Publication::Committed
+        },
     )?
     .context("candidate binding was not saved")?;
     Ok(PublishedHostBinding {
@@ -165,6 +184,36 @@ pub(super) fn checkpoint(
         Publication::Checkpoint,
     )
     .map(|binding| binding.is_some())
+}
+
+/// An unchanged checkpoint still has to boot once the live deployment files start changing.
+pub(super) fn require_baseline(
+    storage: &Path,
+    machine: &Path,
+    receipt: &HostReceipt,
+) -> Result<()> {
+    let binding: BootBinding = state::read(&binding_path(storage, receipt))?;
+    let release = bound_release(machine, &binding)?;
+    ensure!(
+        Restoration::reconcile(
+            &binding.verified()?,
+            &receipt.observation()?,
+            release.as_ref()
+        )
+        .is_some(),
+        "running dom0 has no restorable deployment checkpoint"
+    );
+    Ok(())
+}
+
+/// Load only the history and release selected by the saved generation, rooted at this machine.
+fn bound_release(machine: &Path, binding: &BootBinding) -> Result<Option<boot::Release>> {
+    binding
+        .selection()
+        .map(|selection| {
+            evidence(machine, Path::new(host::MACHINE), selection).map(|(release, _)| release)
+        })
+        .transpose()
 }
 
 /// Capture one typed host identity; only the candidate path can snapshot the precommit phase.
@@ -208,19 +257,64 @@ fn publish_snapshot(
         staged,
     };
     let checked = binding.verified()?;
-    if matches!(publication, Publication::Checkpoint) {
-        if Restoration::reconcile(&checked, &boot, release.as_ref()).is_none() {
-            return Ok(None);
-        }
-    } else {
+    if matches!(publication, Publication::Pending) {
         ensure!(
             boot::snapshot(&checked, &boot, release.as_ref()),
             "inconsistent machine boot snapshot"
         );
+    } else if Restoration::reconcile(&checked, &boot, release.as_ref()).is_none() {
+        ensure!(
+            matches!(publication, Publication::Checkpoint),
+            "an unfinished deployment requires a pending boot binding"
+        );
+        return Ok(None);
     }
 
-    write(&binding_path(storage, receipt), &binding, 0o600)?;
+    let path = binding_path(storage, receipt);
+    let path = if matches!(publication, Publication::Pending) {
+        path.with_file_name("machine.pending.json")
+    } else {
+        path
+    };
+    write(&path, &binding, 0o600)?;
     Ok(Some(binding))
+}
+
+/// Under the pool lock, publish only the acknowledged pending snapshot whose journal is armed.
+/// Replacing machine.json is the commit point when both releases reuse the same dom0 generation.
+pub(super) fn promote(
+    storage: &Path,
+    machine: &Path,
+    receipt: &HostReceipt,
+    expected: &airlock_nix_core::identity::LockHash,
+) -> Result<String> {
+    let active = binding_path(storage, receipt);
+    let pending: BootBinding = state::read(&active.with_file_name("machine.pending.json"))?;
+    let checked = pending.verified()?;
+    let selection = pending
+        .selection()
+        .context("pending binding has no deployment")?;
+    let (mut release, _) = evidence(machine, Path::new(host::MACHINE), selection)?;
+    let boot = receipt.observation()?;
+    let switch = boot::PendingSwitch::check(&checked, &boot, &release, expected.as_str())
+        .context("pending boot binding differs from the verified selection intent")?;
+    let repaired = wire::rebooted(&release, &receipt.system)?;
+    ensure!(
+        boot::finish_selection(&checked, &boot, &mut release, repaired),
+        "candidate would have no restorable journal"
+    );
+    if let Some(previous) = state::optional::<BootBinding>(&active)? {
+        ensure!(
+            airlock_deployment_core::host::same_observation(&previous.verified()?.host, &boot),
+            "dom0 generation already belongs to a different boot receipt"
+        );
+    }
+    write(&active, &pending, 0o600)?;
+    let published: BootBinding = state::read(&active)?;
+    let target = switch
+        .published(&state::digest_record(&published)?)
+        .context("active boot binding differs after publication")?;
+    Ok(target.to_owned())
 }
 
 pub(super) fn restore(sysroot: &Path, checked: &super::ValidatedHost) -> Result<()> {
@@ -250,17 +344,35 @@ fn restore_with(
         // Initial images may precede machine transactions. No restoration authority is created.
         return Ok(());
     };
-    let release = binding
-        .selection()
-        .map(|s| evidence(&machine, Path::new(host::MACHINE), s).map(|(release, _)| release))
-        .transpose()?;
+    let mut release = bound_release(&machine, &binding)?;
     let checked = binding.verified()?;
+    boundary(0)?;
+    let mut completed = 0;
+    if let Some(release) = release.as_mut()
+        && matches!(release.status.phase, boot::Phase::Selecting)
+    {
+        // Booting this exact snapshot is the observation needed after a lost select reply.
+        // Preserve extension fields and leave generation verification to the fresh guest probes.
+        let repaired = wire::rebooted(release, &receipt.system)?;
+        ensure!(
+            boot::finish_selection(&checked, &boot, release, repaired),
+            "booted selection has no matching verified intent"
+        );
+        let pool = sysroot.join(host::POOL.trim_start_matches('/'));
+        write(&pool.join("host/selected.json"), receipt, 0o644)?;
+        boundary(1)?;
+        let status = machine
+            .join("transactions")
+            .join(&release.status.attempt)
+            .join("status.json");
+        atomic(&status, release.status.document.as_bytes(), 0o600)?;
+        boundary(2)?;
+        completed = 2;
+    }
     let mut plan = Restoration::reconcile(&checked, &boot, release.as_ref())
         .context("inconsistent or incomplete machine boot binding; use independent recovery")?;
 
-    boundary(0)?;
     mkdir_all(&machine)?;
-    let mut completed = 0;
     while let Some(effect) = plan.next_effect() {
         apply(&machine, &storage, effect)?;
         completed += 1;

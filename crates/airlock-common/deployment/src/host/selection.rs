@@ -91,6 +91,8 @@ impl HostPlan {
 pub struct BoundBoot<'a> {
     // Exact verified deployment whose binding the storage helper acknowledged.
     request: BindingRequest<'a>,
+    // Canonical digest of the same acknowledged snapshot supplied by the storage adapter.
+    digest: String,
 }
 
 impl View for BoundBoot<'_> {
@@ -138,9 +140,11 @@ impl<'a> BindingRequest<'a> {
     /// Dispatch only the binding write before its result has been acknowledged.
     pub fn arguments(&self) -> (args: Vec<String>)
         ensures
-            args.deep_view() == command(self@.0, "bind-machine"@),
+            args.deep_view() == command(self@.0, "bind-machine"@).push("--pending"@),
     {
-        self.command_args("bind-machine")
+        let mut args = self.command_args("bind-machine");
+        args.push("--pending".to_string());
+        args
     }
 
     /// Match the actual saved snapshot to this request, including the full guest generation map.
@@ -150,21 +154,31 @@ impl<'a> BindingRequest<'a> {
         attempt: &str,
         target: &str,
         guests: &[(String, u64)],
+        digest: String,
     ) -> (out: Option<BoundBoot<'a>>)
         ensures
             out.is_some() == (receipt::same(self@.0, *host) && attempt@ == self@.1 && target@
-                == self@.2 && guests.deep_view() == self@.3),
-            out.is_some() ==> out.unwrap()@ == self@,
+                == self@.2 && guests.deep_view() == self@.3 && digest@.len() > 0),
+            out.is_some() ==> out.unwrap()@ == self@ && out.unwrap().binding_digest() == digest@,
     {
         if !receipt::equal(self.host, host) || self.attempt.as_str() != attempt
-            || self.target.as_str() != target || !self.verified.matches_pins(guests) {
+            || self.target.as_str() != target || !self.verified.matches_pins(guests) || digest.is_empty() {
             return None;
         }
-        Some(BoundBoot { request: self })
+        Some(BoundBoot { request: self, digest })
     }
 }
 
 impl BoundBoot<'_> {
+    /// Canonical identity shared by the journal and the storage command.
+    pub closed spec fn binding_digest(&self) -> Seq<char> { self.digest@ }
+
+    /// Record this exact digest before dispatching the switch.
+    pub fn digest(&self) -> (hash: &str)
+        ensures hash@ == self.binding_digest(),
+    { self.digest.as_str() }
+
+
     /// Return the same approved storage helper that acknowledged the binding.
     pub fn program(&self) -> (s: &str)
         ensures
@@ -176,9 +190,12 @@ impl BoundBoot<'_> {
     /// Select exactly the host entry whose binding was saved.
     pub fn arguments(&self) -> (args: Vec<String>)
         ensures
-            args.deep_view() == command(self@.0, "select"@),
+            args.deep_view() == command(self@.0, "select"@).push("--binding"@).push(self.binding_digest()),
     {
-        self.request.command_args("select")
+        let mut args = self.request.command_args("select");
+        args.push("--binding".to_string());
+        args.push(self.digest.clone());
+        args
     }
 }
 

@@ -123,6 +123,13 @@ pub struct GuiReconnectEvidence {
 /// Optional recovery links and diagnostics retained alongside an activation journal.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct JournalDetails {
+    /// Digest of the exact boot binding acknowledged after all guest checks, before selecting dom0.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub boot_binding: Option<airlock_nix_core::identity::LockHash>,
     /// Durable authorization-to-execution handoff required at publication.
     #[serde(
         default,

@@ -374,9 +374,28 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                 if let Some(staged) = data.get("saved_guest_override") {
                     binding["staged"] = staged.clone();
                 }
+                data["pending_boot_digest"] =
+                    json!(airlock_nix_core::configuration::record_digest(&binding)?);
                 println!(
                     "{}",
                     json!({"bound":data["host_pool"]["system"], "binding":binding})
+                );
+            } else if arguments[0] == "select" {
+                let digest = option(arguments, "--binding")?;
+                let latest: Value =
+                    serde_json::from_slice(&fs::read(root.join("machine/latest.json"))?)?;
+                let attempt = latest["id"].as_str().context("select attempt")?;
+                let history: Value = serde_json::from_slice(&fs::read(
+                    root.join("machine/transactions")
+                        .join(attempt)
+                        .join("status.json"),
+                )?)?;
+                ensure!(
+                    data["pending_boot_digest"] == digest
+                        && history["boot_binding"] == digest
+                        && history == latest
+                        && history["phase"] == "host-boot-selection",
+                    "switch preceded its durable verified intent"
                 );
             }
         }

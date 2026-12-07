@@ -1,6 +1,7 @@
 //! Decode boot snapshots at the filesystem edge; no untyped field grants restoration.
 
 use crate::model::{GenerationId, Phase, Record, ReleaseFingerprint, Selection, StorePath};
+use crate::state;
 use airlock_deployment_core::host::{Observation, boot};
 use airlock_nix_core::identity::{GuestName, LockHash};
 use anyhow::{Context, Result, ensure};
@@ -91,6 +92,7 @@ impl BootBinding {
             .transpose()?;
 
         Ok(boot::Binding {
+            digest: state::digest_record(self)?,
             host,
             selection,
             guests: guests(staged)?,
@@ -138,6 +140,7 @@ impl JournalEvidence {
             "boot journal fingerprint differs from the selected release"
         );
         Ok(boot::Status {
+            selected_host: record.host_selected.map(|system| system.to_string()),
             attempt: record.id.as_str().into(),
             release: record.release.to_string(),
             previous: record.previous.to_string(),
@@ -147,7 +150,28 @@ impl JournalEvidence {
                 Phase::RebootRequired => boot::Phase::RebootRequired,
                 _ => boot::Phase::Incomplete,
             },
+            superseded: record.metadata.details.recovered_by.is_some(),
+            verified: record.verified_at.is_some(),
+            approved_binding: record
+                .metadata
+                .details
+                .boot_binding
+                .map(|hash| hash.to_string()),
             document,
         })
     }
+}
+
+/// Preserve extension fields during repair and project the exact resulting document through
+/// the normal journal decoder. Check its on-disk size before a deployment promotes the binding.
+pub(super) fn rebooted(release: &boot::Release, host: &StorePath) -> Result<boot::Status> {
+    let mut document: Value = serde_json::from_str(&release.status.document)?;
+    document["phase"] = serde_json::to_value(Phase::RebootRequired)?;
+    document["host_selected"] = serde_json::to_value(host)?;
+    let journal: JournalEvidence = serde_json::from_value(document)?;
+    ensure!(
+        (journal.document.len() as u64) < state::LIMIT,
+        "recovered boot journal exceeds its read limit"
+    );
+    journal.checked(&release.fingerprint.parse()?)
 }

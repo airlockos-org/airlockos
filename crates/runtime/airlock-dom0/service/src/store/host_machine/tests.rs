@@ -15,7 +15,7 @@ fn save_receipt(
     machine: &Path,
     receipt: &HostReceipt,
 ) -> Result<BootBinding> {
-    publish_snapshot(root, storage, machine, receipt, Publication::Candidate)?
+    publish_snapshot(root, storage, machine, receipt, Publication::Pending)?
         .context("candidate snapshot")
 }
 
@@ -116,6 +116,19 @@ impl Fixture {
     /// Host-store state is independent of the machine selection files.
     fn storage(&self) -> PathBuf {
         self.root.path().join(host::HOST.trim_start_matches('/'))
+    }
+
+    /// First-party journal after the coordinator acknowledges the candidate's exact guest pins.
+    fn arm(&self) -> Result<airlock_nix_core::identity::LockHash> {
+        let digest =
+            state::digest(&self.binding)?.parse::<airlock_nix_core::identity::LockHash>()?;
+        let path = self.machine().join("transactions/1/status.json");
+        let mut journal: Value = state::read(&path)?;
+        journal["boot_binding"] = json!(digest);
+        journal["verified_at"] = json!(42);
+        journal["phase"] = json!("host-boot-selection");
+        write(&path, &journal, 0o600)?;
+        Ok(digest)
     }
 
     /// Publish a chosen binding to the location selected by the booted receipt.
@@ -390,7 +403,11 @@ fn save_captures_checked_identity_and_refuses_inconsistent_snapshot() -> Result<
         &machine,
         &fixture.receipt,
     )?;
-    let bound: Value = state::read(&fixture.storage().join("generations/2/machine.json"))?;
+    let bound: Value = state::read(&fixture.storage().join("generations/2/machine.pending.json"))?;
+    assert_eq!(
+        state::read::<Value>(&fixture.storage().join("generations/2/machine.json"))?,
+        fixture.binding
+    );
     assert_eq!(serde_json::to_value(saved)?, bound);
     assert_eq!(bound["schema"], "airlock.host-machine.v2");
     assert_eq!(bound["host_record"], fixture.binding["host_record"]);
@@ -457,5 +474,130 @@ fn changed_evidence_after_interruption_cannot_finish_the_snapshot() -> Result<()
     assert!(restore_receipt(fixture.root.path(), &fixture.receipt).is_err());
     assert!(!fixture.storage().join("boot-staged.json").exists());
     assert!(!fixture.machine().join("controller").is_symlink());
+    Ok(())
+}
+
+/// Interrupt a real loader-default replacement with distinct dom0 versions and with a reused one.
+/// Before promotion, even an acknowledged pending file must leave the previous guest map intact.
+#[test]
+fn selection_crash_prefixes_boot_the_previous_or_verified_guests() -> Result<()> {
+    for same_dom0 in [false, true] {
+        for cut in 0..=3 {
+            let fixture = Fixture::new()?;
+            let mut old = fixture.receipt.clone();
+            if !same_dom0 {
+                old.generation = 1.try_into()?;
+                old.system = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-host".parse()?;
+            }
+            let mut previous = fixture.binding.clone();
+            previous["generation"] = json!(old.generation);
+            previous["system"] = json!(old.system);
+            previous["host_record"] = json!(old.binding()?);
+            previous["selection"] = Value::Null;
+            previous["release_fingerprint"] = Value::Null;
+            previous["staged"] = json!({"usr-home":3});
+            write(&binding_path(&fixture.storage(), &old), &previous, 0o600)?;
+            require_baseline(&fixture.storage(), &fixture.machine(), &old)?;
+            let pending = binding_path(&fixture.storage(), &fixture.receipt)
+                .with_file_name("machine.pending.json");
+            write(&pending, &fixture.binding, 0o600)?;
+            let esp = fixture.root.path().join("boot");
+            mkdir_all(esp.join("loader/entries"))?;
+            for name in ["previous.conf", "candidate.conf"] {
+                fs::write(esp.join("loader/entries").join(name), "")?;
+            }
+            fs::write(esp.join("loader/loader.conf"), "default previous.conf\n")?;
+            if cut >= 1 {
+                let digest = fixture.arm()?;
+                if cut >= 2 {
+                    promote(
+                        &fixture.storage(),
+                        &fixture.machine(),
+                        &fixture.receipt,
+                        &digest,
+                    )?;
+                }
+                if cut == 3 {
+                    super::super::boot_artifacts::select_entry(&esp, "candidate.conf", false)?;
+                }
+            }
+            let selected = fs::read_to_string(esp.join("loader/loader.conf"))?;
+            let boot = if selected.starts_with("default candidate.conf") {
+                &fixture.receipt
+            } else {
+                &old
+            };
+            restore_receipt(fixture.root.path(), boot)?;
+            let candidate = cut == 3 || same_dom0 && cut >= 2;
+            let expected = if candidate {
+                &fixture.binding
+            } else {
+                &previous
+            };
+            assert_eq!(
+                state::read::<Value>(&fixture.storage().join("boot-staged.json"))?,
+                expected["staged"]
+            );
+            let selection = state::optional::<Value>(&fixture.machine().join("selection.json"))?;
+            assert_eq!(selection.unwrap_or(Value::Null), expected["selection"]);
+        }
+    }
+    Ok(())
+}
+
+/// Losing power during recovery cannot skip the journal repair or certify fresh guest checks.
+#[test]
+fn armed_selection_replays_after_each_interrupted_recovery_write() -> Result<()> {
+    for cut in 0..=6 {
+        let fixture = Fixture::new()?;
+        fixture.arm()?;
+        for interruption in [cut, 1] {
+            let failed = restore_with(fixture.root.path(), &fixture.receipt, |step| {
+                ensure!(
+                    step != interruption,
+                    "interrupted after {step} durable writes"
+                );
+                Ok(())
+            });
+            assert!(failed.is_err());
+        }
+        restore_receipt(fixture.root.path(), &fixture.receipt)?;
+        let history: Value = state::read(&fixture.machine().join("transactions/1/status.json"))?;
+        assert_eq!(
+            state::read::<Value>(&fixture.machine().join("latest.json"))?,
+            history
+        );
+        assert_eq!(history["phase"], "reboot-required");
+        assert!(history["generation_verified_at"].is_null());
+        assert_eq!(history["host_selected"], SYSTEM);
+        assert_eq!(history["diagnostic"], json!({"retained":true}));
+        assert_eq!(
+            state::read::<Value>(&fixture.storage().join("boot-staged.json"))?,
+            fixture.binding["staged"]
+        );
+    }
+    Ok(())
+}
+
+/// A missing, stale, or superseded acknowledgement never authorizes a partially selected boot.
+#[test]
+fn selecting_requires_the_exact_unsuperseded_acknowledgement() -> Result<()> {
+    for (field, change) in [
+        ("boot_binding", json!("e".repeat(64))),
+        ("recovered_by", json!("2")),
+        ("verified_at", Value::Null),
+        ("phase", json!("failed")),
+    ] {
+        let fixture = Fixture::new()?;
+        fixture.arm()?;
+        let path = fixture.machine().join("transactions/1/status.json");
+        let mut journal: Value = state::read(&path)?;
+        journal[field] = change;
+        write(&path, &journal, 0o600)?;
+        assert!(
+            require_baseline(&fixture.storage(), &fixture.machine(), &fixture.receipt).is_err()
+        );
+        fixture.refuses()?;
+    }
     Ok(())
 }

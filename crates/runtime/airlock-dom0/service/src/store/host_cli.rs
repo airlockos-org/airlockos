@@ -100,20 +100,28 @@ impl Expected {
     /// Revalidate under the pool lock before the first requested mutation.
     fn check(&self, pool: &Path, system: Option<&str>) -> Result<()> {
         if let Some(expected) = &self.expected_system {
+            self.target(pool, system.unwrap_or(expected.as_str()))?;
+        }
+        Ok(())
+    }
+
+    /// Return the authenticated target under the pool lock and preserve it through the write.
+    fn target(&self, pool: &Path, system: &str) -> Result<host::ValidatedHost> {
+        let expected = self.observation()?;
+        ensure!(
+            expected
+                .as_ref()
+                .is_none_or(|expected| expected.system == system),
+            "expected host target differs"
+        );
+        let target = host::validate(pool, pool, system, false)?;
+        if let Some(expected) = expected {
             ensure!(
-                system.is_none_or(|system| system == expected.as_str()),
-                "expected host target differs"
-            );
-            let record = host::validate(pool, pool, expected.as_str(), false)?;
-            let expected = self
-                .observation()?
-                .context("missing expected host identity")?;
-            ensure!(
-                airlock_deployment_core::host::same_observation(&expected, &record.observation()?),
+                airlock_deployment_core::host::same_observation(&expected, &target.observation()?),
                 "host generation changed after validation"
             );
         }
-        Ok(())
+        Ok(target)
     }
 
     /// Decode the complete checked handoff or retain explicit administrative absence.
@@ -151,6 +159,9 @@ enum Operation {
     Select {
         // Installed and verified boot choice to select without rebooting.
         system: String,
+        /// Promote only this checked deployment binding before switching the loader.
+        #[arg(long, requires = "expected_system")]
+        binding: Option<LockHash>,
     },
     Retire {
         // Inactive host boot choice whose retention may be released.
@@ -175,6 +186,9 @@ enum Operation {
     BindMachine {
         // Host system to bind to the current committed machine selection.
         system: String,
+        /// Leave the active boot binding intact until the coordinator acknowledges this snapshot.
+        #[arg(long, requires = "expected_system")]
+        pending: bool,
     },
     InstallBoot {
         // Host system whose upstream boot installation must be isolated.
@@ -346,9 +360,29 @@ pub(super) fn run(command: Request) -> Result<String> {
                 Operation::Validate { system } => {
                     super::cli::reply(host::validate(pool, pool, &system, false)?)
                 }
-                Operation::Select { system } => {
-                    command.expected.check(pool, Some(&system))?;
-                    super::cli::reply(host::select(pool, esp, &system, firmware)?)
+                Operation::Select { system, binding } => {
+                    let record = command.expected.target(pool, &system)?;
+                    super::cli::reply(host::select_record(
+                        pool,
+                        esp,
+                        record,
+                        firmware,
+                        |record| {
+                            if let Some(digest) = binding {
+                                let target = host_machine::promote(
+                                    storage,
+                                    machine,
+                                    record.receipt(),
+                                    &digest,
+                                )?;
+                                ensure!(
+                                    target == record.receipt().system.as_str(),
+                                    "published boot target differs"
+                                );
+                            }
+                            Ok(())
+                        },
+                    )?)
                 }
                 Operation::Retire { system } => {
                     super::cli::reply(host::retire(pool, esp, &system)?)
@@ -369,28 +403,28 @@ pub(super) fn run(command: Request) -> Result<String> {
                     boot_artifacts::seal(pool, esp, keep_default, firmware)?;
                     super::cli::reply(HostReply::Sealed { sealed: true })
                 }
-                Operation::BindMachine { system } => {
-                    command.expected.check(pool, Some(&system))?;
-                    let record = host::validate(pool, pool, &system, false)?;
-                    super::cli::reply(host_machine::save(pool, storage, machine, &record)?)
+                Operation::BindMachine { system, pending } => {
+                    let record = command.expected.target(pool, &system)?;
+                    super::cli::reply(host_machine::save(
+                        pool, storage, machine, &record, pending,
+                    )?)
                 }
                 Operation::CheckpointMachine => {
                     let raw: HostReceipt = read(&pool.join("host/running.json"))?;
                     let checked = host::validate(pool, pool, raw.system.as_str(), false)?;
                     let record = checked.receipt();
-                    let selection = machine.join("selection.json");
-                    if selection.try_exists()? {
-                        let selection: crate::model::Selection = read(&selection)?;
+                    let selection = crate::state::optional::<crate::model::Selection>(
+                        &machine.join("selection.json"),
+                    )?;
+                    let same_host = if let Some(selection) = selection {
                         let manifest: crate::model::Manifest =
                             read(&selection.release.as_path().join("release.json"))?;
-                        if manifest.host != record.system {
-                            return super::cli::reply(HostReply::Checkpoint {
-                                checkpoint: "unchanged",
-                                system: record.system.clone(),
-                            });
-                        }
-                    }
-                    if !host_machine::checkpoint(pool, storage, machine, &checked)? {
+                        manifest.host == record.system
+                    } else {
+                        true
+                    };
+                    if !same_host || !host_machine::checkpoint(pool, storage, machine, &checked)? {
+                        host_machine::require_baseline(storage, machine, record)?;
                         return super::cli::reply(HostReply::Checkpoint {
                             checkpoint: "unchanged",
                             system: record.system.clone(),

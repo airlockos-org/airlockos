@@ -42,6 +42,8 @@ pub struct Selection {
 
 /// Saved machine state belonging to a single host boot.
 pub struct Binding {
+    /// Canonical digest of the entire decoded binding, computed by the storage adapter.
+    pub digest: String,
     /// Host identity authenticated against the boot storage record.
     pub host: Observation,
     /// A selected deployment, or the initial image's guest snapshot.
@@ -65,6 +67,14 @@ pub enum Phase {
 
 /// Independently loaded transaction evidence, never inferred from selection alone.
 pub struct Status {
+    /// Exact binding acknowledged by the coordinator after verification; absent in older journals.
+    pub approved_binding: Option<String>,
+    /// A later recovery transaction has taken ownership of this attempt.
+    pub superseded: bool,
+    /// The journal includes the coordinator's guest verification timestamp.
+    pub verified: bool,
+    /// Selected dom0 as encoded in the journal, absent before selection.
+    pub selected_host: Option<String>,
     /// Attempt identified by the status content and its filename.
     pub attempt: String,
     /// Release this transaction actually selected.
@@ -203,6 +213,112 @@ pub fn snapshot(binding: &Binding, boot: &Observation, release: Option<&Release>
         _ => false,
     }
 }
+
+/// Recovery intent exists only for the exact acknowledged binding, while the journal is selecting.
+pub open spec fn armed(binding: Binding, release: Release) -> bool {
+    release.status.phase is Selecting && !release.status.superseded && release.status.verified
+        && binding.digest@.len() > 0
+        && release.status.approved_binding.is_some()
+        && release.status.approved_binding.unwrap()@ == binding.digest@
+}
+
+/// A boot that actually reached the authorized candidate may finish the interrupted selection.
+pub fn authorized_selection(binding: &Binding, boot: &Observation, release: &Release) -> (allowed: bool)
+    ensures allowed == (compatible(*binding, *boot, Some(*release)) && armed(*binding, *release)),
+{
+    let Some(hash) = &release.status.approved_binding else { return false; };
+    matches!(release.status.phase, Phase::Selecting) && !release.status.superseded && release.status.verified
+        && !binding.digest.is_empty()
+        && *hash == binding.digest && snapshot(binding, boot, Some(release))
+}
+
+/// A checked publication retains the exact immutable dom0 that may become the loader default.
+pub struct PendingSwitch<'a> {
+    // Complete acknowledged binding, rechecked against the journal and original request.
+    binding: &'a Binding,
+}
+
+impl View for PendingSwitch<'_> {
+    type V = Binding;
+
+    closed spec fn view(&self) -> Binding { *self.binding }
+}
+
+impl<'a> PendingSwitch<'a> {
+    /// Authorize publication under the pool lock while the previous snapshot remains intact.
+    pub fn check(binding: &'a Binding, boot: &Observation, release: &Release, requested: &str) -> (out: Option<Self>)
+        ensures out.is_some() == (requested@ == binding.digest@
+            && compatible(*binding, *boot, Some(*release)) && armed(*binding, *release)),
+            out.is_some() ==> out.unwrap()@ == *binding,
+    {
+        if binding.digest.as_str() != requested || !authorized_selection(binding, boot, release) {
+            return None;
+        }
+        Some(Self { binding })
+    }
+
+    /// The loader may be changed only after the active file identifies this exact binding.
+    pub fn published(self, active: &str) -> (target: Option<&'a str>)
+        ensures target.is_some() == (active@ == self@.digest@),
+            target.is_some() ==> target.unwrap()@ == self@.host.system@,
+    {
+        if self.binding.digest.as_str() != active { return None; }
+        Some(self.binding.host.system.as_str())
+    }
+}
+
+/// A repaired history must address the same attempt, release and rollback baseline,
+/// select the actually booted dom0, and still require fresh verification.
+pub open spec fn repaired(old: Status, next: Status, boot: Observation) -> bool {
+    next.phase is RebootRequired && next.document@.len() > 0
+        && next.selected_host.is_some() && next.selected_host.unwrap()@ == boot.system@
+        && next.attempt@ == old.attempt@ && next.release@ == old.release@ && next.previous@ == old.previous@
+}
+
+/// Use the proposed journal only after checking the decoded bytes that will be written.
+pub fn finish_selection(binding: &Binding, boot: &Observation, release: &mut Release, next: Status) -> (finished: bool)
+    ensures
+        finished == (compatible(*binding, *boot, Some(*old(release)))
+            && armed(*binding, *old(release)) && repaired(old(release).status, next, *boot)),
+        !finished ==> *final(release) == *old(release),
+        finished ==> compatible(*binding, *boot, Some(*final(release))) && final(release).status == next,
+{
+    let Some(host) = &next.selected_host else { return false; };
+    if !matches!(next.phase, Phase::RebootRequired) || next.document.is_empty()
+        || *host != boot.system || next.attempt != release.status.attempt
+        || next.release != release.status.release || next.previous != release.status.previous
+        || !authorized_selection(binding, boot, release) {
+        return false;
+    }
+    release.status = next;
+    true
+}
+
+/// A cut observes whole old or new files. A synced binding precedes the loader switch;
+/// the old and new receipts identify the same storage slot only when the whole receipt matches.
+/// Before promotion the old set is usable even when no candidate has been authorized yet.
+/// Afterwards the actually booted dom0 decides which binding is read, including a reused slot.
+pub proof fn selection_crash_prefix(
+    old: Binding, previous: Option<Release>, candidate: Binding, next: Release,
+    published: bool, switched: bool,
+)
+    requires
+        compatible(old, old.host, previous),
+        previous.is_some() ==> matches!(previous.unwrap().status.phase, Phase::Complete | Phase::RebootRequired),
+        switched ==> published,
+        old.host.generation@ == candidate.host.generation@ ==> super::receipt::same(old.host, candidate.host),
+        published ==> compatible(candidate, candidate.host, Some(next)) && armed(candidate, next),
+    ensures ({
+        let actual = if switched { candidate.host } else { old.host };
+        let reads_candidate = published && actual.generation@ == candidate.host.generation@;
+        if reads_candidate {
+            compatible(candidate, actual, Some(next)) && armed(candidate, next)
+        } else {
+            compatible(old, actual, previous) && (previous.is_some() ==>
+                matches!(previous.unwrap().status.phase, Phase::Complete | Phase::RebootRequired))
+        }
+    }),
+{}
 
 /// Exact writes selected by the checked plan; adapters receive no independent target identities.
 pub enum Effect {

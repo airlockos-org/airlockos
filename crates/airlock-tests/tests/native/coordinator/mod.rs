@@ -255,6 +255,17 @@ fn namespace_host_generation_handoff_rejects_changed_publication() -> Result<()>
             .iter()
             .any(|call| call[0] == "storage-host" && call[1] == "select")
     );
+
+    let mut machine = Machine::new()?;
+    machine.approve(None)?;
+    machine.data["fail_after"] = json!(["storage-host", "select"]);
+    machine.persist()?;
+    let failure = machine.run(&["apply", &machine.candidate], None, false)?;
+    error(&failure, "simulated uncertain helper outcome");
+    let intent = read(machine.path("machine/latest.json"))?;
+    assert_eq!(intent["phase"], "host-boot-selection");
+    assert!(intent["boot_binding"].is_string());
+    assert!(intent["host_selected"].is_null());
     Ok(())
 }
 

@@ -553,13 +553,31 @@ pub(super) fn select(
     system: &str,
     firmware: bool,
 ) -> Result<ValidatedHost> {
-    let record = validate(root, root, system, false)?;
+    select_record(
+        root,
+        esp,
+        validate(root, root, system, false)?,
+        firmware,
+        |_| Ok(()),
+    )
+}
+
+/// Verify the loader entry before publishing a candidate binding. Only a successful durable
+/// publication can release the default switch. Administrative calls select an already retained entry.
+pub(super) fn select_record(
+    root: &Path,
+    esp: &Path,
+    record: ValidatedHost,
+    firmware: bool,
+    before_switch: impl FnOnce(&ValidatedHost) -> Result<()>,
+) -> Result<ValidatedHost> {
     let entry = boot_artifacts::verify(
         root,
         esp,
         &record.receipt().system,
         record.receipt().generation,
     )?;
+    before_switch(&record)?;
     boot_artifacts::select_entry(esp, &entry, firmware)?;
     write(&root.join("host/selected.json"), &record, 0o644)?;
     Ok(record)

@@ -348,34 +348,28 @@ fn host_selection_requires_verified_guests_and_their_saved_generations() {
             "--expected-generation",
             "3",
             "--expected-record",
-            "host-record"
+            "host-record",
+            "--pending"
         ]
     );
     let pins = vec![("vm".into(), 7)];
-    assert!(
-        bind()
-            .saved(&observed(), "previous-attempt", target, &pins)
-            .is_none()
-    );
-    assert!(
-        bind()
-            .saved(&observed(), "attempt", "previous-target", &pins)
-            .is_none()
-    );
-    assert!(bind().saved(&observed(), "attempt", target, &[]).is_none());
-    assert!(
-        bind()
-            .saved(&observed(), "attempt", target, &[("vm".into(), 8)])
-            .is_none()
-    );
+    let saved = |host: &Host, attempt: &str, target: &str, guests: &[(String, u64)]| {
+        bind().saved(host, attempt, target, guests, "binding".into())
+    };
+    assert!(saved(&observed(), "previous-attempt", target, &pins).is_none());
+    assert!(saved(&observed(), "attempt", "previous-target", &pins).is_none());
+    assert!(saved(&observed(), "attempt", target, &[]).is_none());
+    assert!(saved(&observed(), "attempt", target, &[("vm".into(), 8)]).is_none());
     let stale = Host {
         generation: "2".into(),
         ..observed()
     };
-    assert!(bind().saved(&stale, "attempt", target, &pins).is_none());
-    let selected = bind().saved(&observed(), "attempt", target, &pins).unwrap();
+    assert!(saved(&stale, "attempt", target, &pins).is_none());
+    let selected = saved(&observed(), "attempt", target, &pins).unwrap();
     let mut expected = args;
+    expected.pop();
     expected[2] = "select".into();
+    expected.extend(["--binding".into(), "binding".into()]);
     assert_eq!(selected.arguments(), expected);
 
     let mut omitted = pinned();

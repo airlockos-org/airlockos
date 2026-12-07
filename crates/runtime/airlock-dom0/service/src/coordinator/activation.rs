@@ -360,6 +360,11 @@ impl Coordinator {
         });
         durable.finish(result.is_ok());
         if let Err(error) = result {
+            // Once armed, a helper or fsync error can follow publication. Keep the durable
+            // intent (or committed outcome) for stage one, even if the helper never replied.
+            if record.metadata.details.boot_binding.is_some() {
+                return Err(error);
+            }
             let failed = record.phase;
             record.metadata.details.error = Some(format!("{error:#}"));
             record.metadata.details.failed_phase = Some(failed);
@@ -606,6 +611,12 @@ impl Coordinator {
         r.recheck()?;
         let saved =
             durable.save_host_binding(&self.runner, record, r, host_generation, &verified)?;
+        let running = state::host()?;
+        verified.phase(self, r, record, &running)?;
+        record.host_running = Some(running);
+        record.verified_at = Some(state::now());
+        record.metadata.details.boot_binding = Some(saved.digest()?);
+        self.persist(record)?;
         self.runner.select_host_boot(saved)?;
 
         self.complete_deployment(r, record, lock, verified)
