@@ -378,16 +378,17 @@ impl Gui<'_> {
                 "defaultUnit": self.when(
                     hybrid.clone().equals(false),
                     self.force(NixValue::if_else(
-                        self.setting("physicalDesktopOnBoot"),
+                        physical_boot.clone().and(login_gate.clone().equals(false)),
                         "graphical.target",
                         "multi-user.target",
                     )),
                 ),
                 "packages": NixValue::list([agent]),
                 "targets": nix_record! {
-                    // GDM is activated only by dom0's fixed initialization handoff.
+                    // Upstream graphical.target itself wants GDM. Boot multi-user first and
+                    // release the entire graphical target from dom0's input-ready handoff.
                     "airlock-input-initialized": self.when(login_gate.clone(), nix_record! {
-                        "wants": strings(&["display-manager.service"]),
+                        "wants": strings(&["graphical.target", "display-manager.service"]),
                     }),
                 },
                 "services": nix_record! {
@@ -397,7 +398,7 @@ impl Gui<'_> {
                     },
                     "airlock-input-startup": self.when(login_gate.clone(), nix_record! {
                         "description": "Show startup while dom0 initializes input forwarding",
-                        "wantedBy": strings(&["graphical.target"]),
+                        "wantedBy": strings(&["multi-user.target"]),
                         "before": strings(&["display-manager.service"]),
                         "after": strings(&["systemd-udev-trigger.service"]),
                         "partOf": strings(&["display-manager.service"]),

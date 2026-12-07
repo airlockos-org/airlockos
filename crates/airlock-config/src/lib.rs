@@ -6,6 +6,8 @@
 
 mod assembly;
 
+mod boot_units;
+
 mod commands;
 
 pub mod components;

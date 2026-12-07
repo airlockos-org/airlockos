@@ -395,6 +395,8 @@ fn usb_startup_gates_are_acyclic_and_preserve_health_budgets() -> Result<()> {
         "usb_lab/startup_contract",
         json!({"root":nix.prepared}),
     )?;
+    assert_eq!(report["hostBootCheck"], true);
+    assert_eq!(report["guiBootCheck"], true);
     assert_eq!(
         report["readiness"],
         json!({
@@ -430,8 +432,10 @@ fn usb_startup_gates_are_acyclic_and_preserve_health_budgets() -> Result<()> {
     );
     includes(&startup["before"], "display-manager.service");
     includes(&startup["start"], "airlock-input-startup");
-    includes(&startup["wantedBy"], "graphical.target");
+    assert_eq!(report["guiDefaultTarget"], "multi-user.target");
+    includes(&startup["wantedBy"], "multi-user.target");
     assert_eq!(gui_units["display-manager.service"]["wantedBy"], json!([]));
+    includes(&report["inputInitializedTarget"], "graphical.target");
     includes(&report["inputInitializedTarget"], "display-manager.service");
     assert!(
         !startup["after"]

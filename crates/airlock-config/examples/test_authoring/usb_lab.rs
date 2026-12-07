@@ -56,7 +56,16 @@ pub(super) fn startup_contract(inputs: NixValue) -> NixValue {
                 .clone()
                 .select("nixosConfigurations.usb-dev.config.specialisation.usb-lab.configuration");
             let gui = flake.select("nixosConfigurations.airlock-domain-sys-gui-usb-lab.config");
+            let boot_check = |config: NixValue| {
+                NixValue::builtin("any")
+                    .call(NixValue::function(|check| {
+                        check.select("name").equals("airlock-boot-unit-check")
+                    }))
+                    .call(config.select("system.checks"))
+            };
             NixValue::record([
+                ("hostBootCheck", boot_check(host.clone())),
+                ("guiBootCheck", boot_check(gui.clone())),
                 (
                     "readiness",
                     NixValue::builtin("fromJSON").call(host.clone().select_segments([
@@ -96,6 +105,10 @@ pub(super) fn startup_contract(inputs: NixValue) -> NixValue {
                             "qubes-qrexec-agent",
                         ],
                     ),
+                ),
+                (
+                    "guiDefaultTarget",
+                    gui.clone().select("systemd.defaultUnit"),
                 ),
                 (
                     "inputInitializedTarget",

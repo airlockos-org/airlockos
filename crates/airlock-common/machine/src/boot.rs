@@ -186,3 +186,6 @@ impl BootInputs {
         &self.topology
     }
 }
+
+/// Build-time validation of the final systemd startup graph.
+pub mod units;

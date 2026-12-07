@@ -44,3 +44,5 @@ pub mod component_build;
 
 /// Bounded native firewall recovery after an upstream Xen incarnation changes.
 pub mod network_recovery;
+
+pub mod boot_units;

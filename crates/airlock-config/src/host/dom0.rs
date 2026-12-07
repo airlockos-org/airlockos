@@ -25,7 +25,10 @@ pub(crate) fn module(source: &NixPath, workspace: &Workspace) -> NixValue {
             source,
             workspace,
         };
-        let config = system.configuration();
+        let config = context.lib.clone().select("mkMerge").call(NixValue::list([
+            system.configuration(),
+            crate::boot_units::host(&context, workspace),
+        ]));
 
         ModuleBody::new(system.when(system.setting("enable"), config))
             .key("airlock.host.dom0")

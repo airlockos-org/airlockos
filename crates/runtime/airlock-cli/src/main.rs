@@ -1,6 +1,8 @@
 //! Thin command entry point. Backend authority stays behind existing qrexec policy.
 mod artifact;
 
+mod boot_units;
+
 mod builder_store;
 
 mod inspect;
@@ -16,6 +18,9 @@ fn main() -> ExitCode {
     let _program = args.next();
 
     match args.next() {
+        Some(command) if command == "check-boot-units" => {
+            boot_units::main_from(std::iter::once("airlock check-boot-units".into()).chain(args))
+        }
         Some(command) if command == "builder-store" => {
             builder_store::main_from(std::iter::once("airlock builder-store".into()).chain(args))
         }
@@ -57,6 +62,7 @@ fn help() {
 Usage: airlock <COMMAND>
 
 Commands:
+  check-boot-units Validate an installed systemd startup transaction offline
   builder-store Mount or stop the guest builder store
   artifact      Transfer a frozen Nix configuration through dom0 admission
   inspect       Read-only local record and lock inspection (see inspect --help)

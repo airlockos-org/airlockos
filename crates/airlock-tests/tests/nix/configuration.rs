@@ -356,7 +356,7 @@ fn package_physical_graphics_and_input_dependencies_preserve_boot_guards() -> Re
     assert_eq!(report["recoverySender"], json!(false));
     let guest = &report["guest"];
     assert_eq!(guest["failed"], json!([]));
-    assert_eq!(guest["defaultUnit"], json!("graphical.target"));
+    assert_eq!(guest["defaultUnit"], json!("multi-user.target"));
     assert_eq!(guest["displayWantedBy"], json!([]));
     assert_eq!(guest["session"], json!("gnome"));
     assert_eq!(guest["gdm"], json!(true));
