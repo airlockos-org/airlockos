@@ -28,6 +28,19 @@ pub open spec fn same_resources(r: Receipt, o: Observation) -> bool {
         && o.power@ is Halted
 }
 
+/// One registration in dom0's current Qubes inventory.
+pub struct Registration {
+    /// Current name used for Airlock storage.
+    pub name: String,
+    /// Persistent Qubes VM identity.
+    pub uuid: String,
+}
+
+/// Cleanup must preserve a replacement using the old name and the original VM under any name.
+pub open spec fn vacant(r: Receipt, rows: Seq<Registration>) -> bool {
+    forall |i: int| 0 <= i < rows.len() ==> (#[trigger] rows[i]).name@ != r.name@ && rows[i].uuid@ != r.uuid@
+}
+
 /// Exact local operator selection, including whether the retention deadline may be waived.
 pub struct AuthorizedPurge<'a> {
     // Identity confirmed at the local command boundary.
@@ -97,15 +110,30 @@ impl ConfirmedPurge {
         Some(PurgeIntent { confirmed: self })
     }
 
-    /// An absent VM permits only cleanup of an already published purge, never a new deletion.
-    pub fn absent<'a>(&'a self, registered: &[String]) -> (out: Option<PurgeCleanup<'a>>)
-        ensures out.is_some() ==> eligible(self@) && self@.status is Purging
-            && !airlock_machine_planning::names::owned_member(registered@, self@.name@),
+    /// A complete inventory is required even when dom0 received a successful removal reply.
+    fn cleanup<'a>(&'a self, rows: &[Registration]) -> (out: Option<PurgeCleanup<'a>>)
+        ensures out.is_some() == vacant(self@, rows@), out.is_some() ==> out.unwrap()@ == self@,
+    {
+        let mut i = 0;
+        while i < rows.len()
+            invariant i <= rows.len(), vacant(self@, rows@.take(i as int)),
+            decreases rows.len() - i,
+        {
+            if rows[i].name.as_str() == self.receipt.name.as_str()
+                || rows[i].uuid.as_str() == self.receipt.uuid.as_str() { return None; }
+            i += 1;
+        }
+        assert(rows@.take(i as int) == rows@);
+        Some(PurgeCleanup { confirmed: self })
+    }
+
+    /// Resume cleanup only for a previously published purge whose registration has disappeared.
+    pub fn absent<'a>(&'a self, rows: &[Registration]) -> (out: Option<PurgeCleanup<'a>>)
+        ensures out.is_some() ==> eligible(self@) && self@.status is Purging && vacant(self@, rows@),
             out.is_some() ==> out.unwrap()@ == self@,
     {
-        if !is_eligible(&self.receipt) || !matches!(self.receipt.status, Status::Purging)
-            || owned_contains(registered, self.receipt.name.as_str()) { return None; }
-        Some(PurgeCleanup { confirmed: self })
+        if !is_eligible(&self.receipt) || !matches!(self.receipt.status, Status::Purging) { return None; }
+        self.cleanup(rows)
     }
 }
 
@@ -147,14 +175,24 @@ impl<'a> View for RemoveRequest<'a> {
 }
 
 impl<'a> RemoveRequest<'a> {
-    /// A fixed remove command can only target the original confirmed VM name.
-    pub fn arguments(&self) -> (out: Vec<String>)
-        ensures out.len() == 2 && out[0]@ == "--force"@ && out[1]@ == self@.name@,
-    { vec!["--force".to_string(), self.confirmed.receipt.name.as_str().to_string()] }
+    /// UUID used by the local Qubes admin socket to resolve the approved VM object.
+    pub fn uuid(&self) -> (out: &str)
+        ensures out@ == self@.uuid@,
+    { self.confirmed.receipt.uuid.as_str() }
 
-    /// A faithful successful remove acknowledgment permits cleanup of these same resources only.
-    pub fn removed(self) -> (out: PurgeCleanup<'a>) ensures out@ == self@,
-    { PurgeCleanup { confirmed: self.confirmed } }
+    /// Bind the upstream removal method and UUID selector together through serialization.
+    pub fn header(&self) -> (out: String)
+        ensures out@ == "admin.vm.Remove+ dom0 name uuid:"@ + self@.uuid@,
+    {
+        let mut header = "admin.vm.Remove+ dom0 name uuid:".to_string();
+        header.push_str(self.uuid());
+        header
+    }
+
+    /// Permit cleanup after Qubes acknowledges removal and the checked name and UUID are vacant.
+    pub fn removed(self, rows: &[Registration]) -> (out: Option<PurgeCleanup<'a>>)
+        ensures out.is_some() == vacant(self@, rows@), out.is_some() ==> out.unwrap()@ == self@,
+    { self.confirmed.cleanup(rows) }
 }
 
 /// Cleanup cannot select a new VM, generation or trash retention root after removal.

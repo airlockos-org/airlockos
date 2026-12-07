@@ -46,8 +46,8 @@ fn deletion_and_cleanup_keep_the_same_explicitly_confirmed_identity() {
         .prepare(&observation(), &["airlock-retired".into()])
         .unwrap();
     let request = intent.published();
-    assert_eq!(request.arguments(), ["--force", "vm"]);
-    let cleanup = request.removed();
+    assert_eq!(request.uuid(), "original-uuid");
+    let cleanup = request.removed(&[]).unwrap();
     assert_eq!(cleanup.storage(), ("vm", "7"));
     assert_eq!(cleanup.identity(), "42-vm");
     assert!(confirmed.absent(&[]).is_none());
@@ -55,8 +55,24 @@ fn deletion_and_cleanup_keep_the_same_explicitly_confirmed_identity() {
         .unwrap()
         .bind(receipt(Status::Purging))
         .unwrap();
-    assert!(interrupted.absent(&["vm".into()]).is_none());
-    let cleanup = interrupted.absent(&["other".into()]).unwrap();
+    let registration = |name: &str, uuid: &str| Registration {
+        name: name.into(),
+        uuid: uuid.into(),
+    };
+    for row in [
+        registration("vm", "replacement"),
+        registration("renamed", "original-uuid"),
+    ] {
+        assert!(interrupted.absent(std::slice::from_ref(&row)).is_none());
+        let request = interrupted
+            .prepare(&observation(), &["airlock-retired".into()])
+            .unwrap()
+            .published();
+        assert!(request.removed(&[row]).is_none());
+    }
+    let cleanup = interrupted
+        .absent(&[registration("other", "unrelated")])
+        .unwrap();
     assert_eq!(cleanup.storage(), ("vm", "7"));
 }
 

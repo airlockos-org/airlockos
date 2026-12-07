@@ -9,6 +9,23 @@ use std::{
     process::Command,
 };
 
+/// Qubes command and socket peers must report the same registration for a fixture VM.
+pub fn registration_uuid(data: &Value, name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    if let Some(value) = data["uuids"][name].as_str() {
+        return value.to_owned();
+    }
+    let hex = format!("{digest:x}", digest = Sha256::digest(name.as_bytes()));
+    format!(
+        "{a}-{b}-{c}-{d}-{e}",
+        a = &hex[..8],
+        b = &hex[8..12],
+        c = &hex[12..16],
+        d = &hex[16..20],
+        e = &hex[20..32]
+    )
+}
+
 /// One private command namespace, its reply data and recorded process invocations.
 pub struct Peers {
     // Owns all mutable files until the scenario exits, including on assertion failure.

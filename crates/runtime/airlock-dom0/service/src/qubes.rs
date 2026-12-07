@@ -1,12 +1,13 @@
-//! Narrow calls to Qubes' existing local admin API for persistent-volume operations.
+//! Narrow calls to Qubes' local admin API for storage, devices, and retired VM removal.
 //! Dom0 remains the caller; this module introduces no RPC service or guest authority.
 
 pub(crate) mod pci;
 
-use airlock_nix_core::identity::{GuestName, VmName};
+use airlock_deployment_core::purge::{PurgeCleanup, Registration, RemoveRequest};
+use airlock_nix_core::identity::{BootId, GuestName, VmName};
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     net::Shutdown,
     os::unix::net::UnixStream,
@@ -23,10 +24,20 @@ fn call(domain: &VmName, method: &'static str, argument: &str, payload: &[u8]) -
             || argument.is_empty(),
         "invalid Qubes admin argument"
     );
+    exchange(
+        &format!("{method}+{argument} dom0 name {domain}"),
+        method,
+        payload,
+    )
+}
+
+/// Send a local admin request and accept only Qubes' explicit success response.
+fn exchange(header: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>> {
     let mut stream = UnixStream::connect("/var/run/qubesd.sock")?;
     stream.set_read_timeout(Some(Duration::from_secs(300)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    stream.write_all(format!("{method}+{argument} dom0 name {domain}\0").as_bytes())?;
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(&[0])?;
     stream.write_all(payload)?;
     stream.shutdown(Shutdown::Write)?;
     let mut response = Vec::new();
@@ -43,6 +54,44 @@ fn call(domain: &VmName, method: &'static str, argument: &str, payload: &[u8]) -
         String::from_utf8_lossy(&response).replace('\0', " ")
     );
     Ok(response[2..].to_vec())
+}
+
+/// Qubes resolves a uuid: destination to a VM object and holds its startup lock during removal.
+pub(crate) fn purge_remove<'a>(request: RemoveRequest<'a>) -> Result<PurgeCleanup<'a>> {
+    request.uuid().parse::<BootId>()?;
+    let reply = exchange(&request.header(), "admin.vm.Remove", &[])?;
+    ensure!(reply.is_empty(), "unexpected Qubes removal acknowledgement");
+    request
+        .removed(&registrations()?)
+        .context("purged name or UUID is still registered")
+}
+
+/// Read names and UUIDs together from a single local admin inventory for purge recovery.
+pub(crate) fn registrations() -> Result<Vec<Registration>> {
+    let reply = call(&"dom0".parse()?, "admin.vm.List", "", &[])?;
+    let mut rows = Vec::new();
+    let mut names = BTreeSet::new();
+    let mut uuids = BTreeSet::new();
+    for line in std::str::from_utf8(&reply)?.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let name: VmName = fields.next().context("missing Qubes VM name")?.parse()?;
+        let mut ids = fields.filter_map(|s| s.strip_prefix("uuid="));
+        let uuid: BootId = ids.next().context("missing Qubes VM UUID")?.parse()?;
+        let uuid = uuid.as_str().to_ascii_lowercase();
+        ensure!(
+            ids.next().is_none() && names.insert(name.clone()) && uuids.insert(uuid.clone()),
+            "ambiguous Qubes registration"
+        );
+        rows.push(Registration {
+            name: name.to_string(),
+            uuid,
+        });
+    }
+    ensure!(
+        names.iter().any(|name| name.as_str() == "dom0"),
+        "incomplete Qubes registration inventory"
+    );
+    Ok(rows)
 }
 
 /// Narrow local setup exception: labels and read-only dom0 PCI inventory, never volume cloning.

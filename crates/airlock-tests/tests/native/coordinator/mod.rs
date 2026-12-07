@@ -1558,7 +1558,28 @@ fn namespace_trash_purge_rechecks_references_and_is_idempotent() -> Result<()> {
     machine.reload()?;
     assert!(machine.data["selected"].get("usr-home").is_some());
     machine.data.as_object_mut().unwrap().remove("power_states");
-    machine.data["crash_after"] = json!("qvm-remove");
+    machine.data["registration_at_remove"] =
+        json!({"usr-home":"123e4567-e89b-12d3-a456-426614174009"});
+    machine.persist()?;
+    let purge = ["trash-purge", &identity, "--confirm", &identity];
+    error(&machine.run(&purge, None, false)?, "QubesVMNotFoundError");
+    machine.reload()?;
+    assert!(machine.data["selected"].get("usr-home").is_some());
+    assert_eq!(
+        read(machine.path(&format!("machine/trash/{identity}.json")))?["status"],
+        "purging"
+    );
+    error(
+        &machine.run(&purge, None, false)?,
+        "registered VM identity differs",
+    );
+    machine
+        .data
+        .as_object_mut()
+        .unwrap()
+        .remove("registration_at_remove");
+    machine.data.as_object_mut().unwrap().remove("uuids");
+    machine.data["remove_reply_lost"] = json!(true);
     machine.persist()?;
     let interrupted = common::run(
         &mut machine.command(&["trash-purge", &identity, "--confirm", &identity])?,
@@ -1571,7 +1592,19 @@ fn namespace_trash_purge_rechecks_references_and_is_idempotent() -> Result<()> {
         read(machine.path(&format!("machine/trash/{identity}.json")))?["status"],
         "purging"
     );
-    machine.data.as_object_mut().unwrap().remove("crash_after");
+    machine
+        .data
+        .as_object_mut()
+        .unwrap()
+        .remove("remove_reply_lost");
+    machine.data["selected"]["renamed"] = json!("1");
+    machine.data["uuids"] = json!({"renamed": record["uuid"]});
+    machine.persist()?;
+    error(&machine.run(&purge, None, false)?, "still registered");
+    machine.data["selected"]
+        .as_object_mut()
+        .unwrap()
+        .remove("renamed");
     machine.persist()?;
     for _ in 0..2 {
         assert_eq!(

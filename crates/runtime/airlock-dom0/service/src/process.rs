@@ -353,19 +353,7 @@ impl Runner {
         request: airlock_deployment_core::purge::RemoveRequest<'a>,
     ) -> Result<airlock_deployment_core::purge::PurgeCleanup<'a>> {
         self.require_manual_setup()?;
-        let args = request
-            .arguments()
-            .into_iter()
-            .map(OsString::from)
-            .collect::<Vec<_>>();
-        let output = self.capture_inner(
-            OsStr::new("qvm-remove"),
-            &args,
-            Duration::from_secs(60),
-            &[],
-        )?;
-        Self::successful(OsStr::new("qvm-remove"), output)?;
-        Ok(request.removed())
+        crate::qubes::purge_remove(request)
     }
 
     /// Keep a checked retirement baseline reachable under its transaction/VM identity.

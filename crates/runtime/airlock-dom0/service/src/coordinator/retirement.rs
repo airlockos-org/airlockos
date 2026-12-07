@@ -98,7 +98,7 @@ fn receipt(record: &TrashRecord, kind: verified::Kind) -> Result<verified::Recei
             .into(),
         transaction: record.source_transaction.as_str().into(),
         name: record.domain.as_str().into(),
-        uuid: record.uuid.to_string(),
+        uuid: record.uuid.as_str().to_ascii_lowercase(),
         configuration: configuration(&record.domain_config, kind)?,
         resources: resource_identity(&record.storage.volumes, kind)?,
         system: record.domain_config.backend.system.source.as_str().into(),
@@ -391,7 +391,7 @@ impl Coordinator {
         };
         Ok(verified::Observation {
             name: name.as_str().into(),
-            uuid: self.vm_uuid(name)?.to_string(),
+            uuid: self.vm_uuid(name)?.as_str().to_ascii_lowercase(),
             resources: resource_identity(&qubes::volumes(name)?, kind)?,
             generation,
             system,
@@ -537,14 +537,9 @@ impl Coordinator {
             state::save(&path, &record)?;
             self.runner.purge_remove(intent.published())?
         } else {
-            let registered = self
-                .registered()?
-                .into_iter()
-                .map(|n| n.to_string())
-                .collect::<Vec<_>>();
             confirmed
-                .absent(&registered)
-                .context("VM disappeared before purge began")?
+                .absent(&qubes::registrations()?)
+                .context("purge was not published or its VM name or UUID is still registered")?
         };
         let (name, generation) = cleanup.storage();
         self.store()

@@ -113,8 +113,18 @@ impl Machine {
             "tmp",
             "runtime",
             "view",
+            "vm-kernels/qubes-kernel",
         ] {
             fs::create_dir_all(temporary.path().join(name))?;
+        }
+        for artifact in ["vmlinuz", "initramfs", "modules.img"] {
+            fs::write(
+                temporary
+                    .path()
+                    .join("vm-kernels/qubes-kernel")
+                    .join(artifact),
+                artifact,
+            )?;
         }
         for name in ["current-system", "booted-system"] {
             symlink(HOST, temporary.path().join("runtime").join(name))?;
@@ -152,6 +162,7 @@ impl Machine {
         for name in [
             "qvm-ls",
             "qvm-check",
+            "qvm-create",
             "qvm-features",
             "qvm-start",
             "qvm-shutdown",
@@ -165,7 +176,6 @@ impl Machine {
             "qvm-prefs",
             "qvm-volume",
             "qvm-tags",
-            "qvm-remove",
             "machine-lock-race",
         ] {
             symlink("fixture-peer", temporary.path().join("bin").join(name))?;
@@ -349,6 +359,7 @@ impl Machine {
                 "AIRLOCK_FIXTURE_DOM0_BINARY",
                 "/var/lib/airlock/fixture-dom0",
             )
+            .env("AIRLOCK_QUBES_KERNEL_BASE", "/var/lib/airlock/vm-kernels")
             .env("AIRLOCK_LOG_DIR", "/var/lib/airlock/log")
             .env("AIRLOCK_STARTUP_STATE_DIR", "/var/lib/airlock/startup")
             .env("AIRLOCK_TEST_MACHINE_ROOT", "/var/lib/airlock");
@@ -635,6 +646,7 @@ impl Volumes {
                 let mut data = read(root.join("data.json"))?;
                 let reply = match method {
                     "admin.vm.List" => {
+                        ensure!(domain == "dom0", "expected global inventory");
                         let names = data["selected"]
                             .as_object()
                             .unwrap()
@@ -650,7 +662,12 @@ impl Volumes {
                             .collect::<std::collections::BTreeSet<_>>();
                         names
                             .into_iter()
-                            .map(|name| format!("{name} class=AppVM\n"))
+                            .map(|name| {
+                                format!(
+                                    "{name} class=AppVM state=Halted uuid={uuid}\n",
+                                    uuid = airlock_tests::peers::registration_uuid(&data, &name)
+                                )
+                            })
                             .collect()
                     }
                     "admin.vm.device.pci.Available" => data["pci_available"]
@@ -683,6 +700,41 @@ impl Volumes {
                         data["pci_unassign_count"] =
                             json!(data["pci_unassign_count"].as_u64().unwrap_or(0) + 1);
                         save(root.join("data.json"), &data)?;
+                        String::new()
+                    }
+                    "admin.vm.Remove" => {
+                        ensure!(
+                            header[1..3] == ["dom0", "name"]
+                                && volume.is_empty()
+                                && wire[boundary + 1..].is_empty(),
+                            "invalid removal request"
+                        );
+                        if let Some(replacement) =
+                            data["registration_at_remove"].as_object().cloned()
+                        {
+                            data["uuids"] = json!(replacement);
+                            save(root.join("data.json"), &data)?;
+                        }
+                        let uuid = domain
+                            .strip_prefix("uuid:")
+                            .context("removal requires a UUID")?;
+                        let target = data["selected"]
+                            .as_object()
+                            .unwrap()
+                            .keys()
+                            .find(|name| {
+                                airlock_tests::peers::registration_uuid(&data, name) == uuid
+                            })
+                            .cloned();
+                        let Some(target) = target else {
+                            peer.write_all(b"2\0QubesVMNotFoundError\0")?;
+                            continue;
+                        };
+                        data["selected"].as_object_mut().unwrap().remove(&target);
+                        save(root.join("data.json"), &data)?;
+                        if data["remove_reply_lost"] == true {
+                            continue;
+                        }
                         String::new()
                     }
                     "admin.vm.volume.List" => "root\nprivate\nstore\nstore-data\n".to_owned(),

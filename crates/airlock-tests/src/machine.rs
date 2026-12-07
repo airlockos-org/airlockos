@@ -68,6 +68,14 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
             .context("command target")
     };
     match program.as_str() {
+        "qvm-create" => {
+            let name = last()?;
+            ensure!(
+                data["selected"].get(name).is_none(),
+                "VM already registered"
+            );
+            data["selected"][name] = Value::Null;
+        }
         "qvm-check" => {
             ensure!(
                 data["running"]
@@ -447,12 +455,10 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
         }
         "qvm-prefs" => {
             if arguments.len() == 2 && arguments[1] == "uuid" {
-                let suffix = if arguments[0] == "usr-home" { "0" } else { "1" };
-                if let Some(uuid) = data["uuids"][&arguments[0]].as_str() {
-                    println!("{uuid}");
-                } else {
-                    println!("123e4567-e89b-12d3-a456-42661417400{suffix}");
-                }
+                println!(
+                    "{uuid}",
+                    uuid = airlock_tests::peers::registration_uuid(&data, &arguments[0])
+                );
             }
         }
         "qvm-tags" => {
@@ -479,9 +485,6 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                 }
                 _ => bail!("unexpected tag operation"),
             }
-        }
-        "qvm-remove" => {
-            data["selected"].as_object_mut().unwrap().remove(last()?);
         }
         "qrexec-client" => {
             let name = option(arguments, "-d")?;
