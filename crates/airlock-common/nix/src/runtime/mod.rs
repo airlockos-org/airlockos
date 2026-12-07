@@ -1,6 +1,7 @@
 //! Shared process transport, source identities and structured command diagnostics.
 //! Executable command parsing and orchestration belong to the CLI or VM service.
 
+pub mod kernel_bundle;
 pub mod process;
 
 /// Structured observational stages shared by workers, dom0 and request status.

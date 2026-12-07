@@ -205,6 +205,9 @@ fn globals(session: &mut Session, domain_backed: bool) -> Result<()> {
             continue;
         }
         let value = value.render();
+        if session.apply && key == "default_kernel" && !value.is_empty() {
+            backend::check_selection(&value)?;
+        }
         if session.apply
             && session
                 .command("qubes-prefs", &[&key])
@@ -285,10 +288,10 @@ fn prepare(session: &mut Session, domains: &[String]) -> Result<()> {
     let resources = session.topology.preparation()?;
     preflight(&resources)?;
     prepare_policy(session, policy::reconcile)?;
-    globals(session, false)?;
     for (name, kernel) in resources.kernels.unwrap_or_default() {
         backend::kernel(session, "", &name, &kernel.source)?;
     }
+    globals(session, false)?;
     for (name, template) in resources.templates.unwrap_or_default() {
         ensure!(
             !template.has_reference(),

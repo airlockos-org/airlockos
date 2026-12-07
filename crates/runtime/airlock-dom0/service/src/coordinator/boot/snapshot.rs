@@ -624,10 +624,8 @@ impl Coordinator {
                             .map_or("/var/lib/qubes/vm-kernels", String::as_str),
                     )
                     .join(id);
-                    ensure!(
-                        directory.join("vmlinuz").is_file(),
-                        "{name}: VM kernel missing; use recovery"
-                    );
+                    airlock_nix_core::runtime::kernel_bundle::check_required(&directory)
+                        .with_context(|| format!("{name}: incomplete VM kernel; use recovery"))?;
                     for entry in fs::read_dir(directory)? {
                         let p = entry?.path();
                         if p.is_file() {

@@ -76,7 +76,7 @@ pub(super) fn execute() -> Result<()> {
     let result: Result<()> = (|| {
         ensure!(rustix::process::geteuid().is_root(), "must run as root");
         ensure!(
-            !kernel.is_empty() && kernel != "." && kernel != ".." && !kernel.contains('/'),
+            airlock_nix_core::runtime::kernel_bundle::valid_name(&kernel),
             "invalid Qubes kernel name"
         );
         let _: airlock_nix_core::identity::GuestName = template.parse()?;
@@ -135,10 +135,8 @@ pub(super) fn execute() -> Result<()> {
         } else {
             None
         };
-        if !PathBuf::from("/var/lib/qubes/vm-kernels")
-            .join(&kernel)
-            .is_dir()
-        {
+        let selection = Path::new("/var/lib/qubes/vm-kernels").join(&kernel);
+        if !selection.is_dir() {
             if !kernel_rpm.is_empty() {
                 verify(&mut operation, &kernel_rpm, &key, verified)?;
                 verify(&mut operation, &modules_rpm, &key, verified)?;
@@ -159,6 +157,7 @@ pub(super) fn execute() -> Result<()> {
             }
             kernel_installed = true;
         }
+        airlock_nix_core::runtime::kernel_bundle::check_required(&selection)?;
         operation.text("qubes-prefs", &["default_kernel", &kernel])?;
         let names = operation.text(
             "qvm-ls",

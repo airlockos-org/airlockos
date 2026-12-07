@@ -95,13 +95,11 @@ impl Build {
 
     /// Keep the VM kernel identity identical in descriptors, Qubes setup and exported packages.
     fn kernel(&self, system: NixValue) -> NixValue {
-        nix_record! {
-            "name": crate::vm_build::KERNEL_NAME,
-            "package": NixValue::builtin("getAttr")
-                .call(system)
-                .call(self.output("packages"))
-                .select("airlock-qubes-vm-kernel"),
-        }
+        let package = NixValue::builtin("getAttr")
+            .call(system)
+            .call(self.output("packages"))
+            .select("airlock-qubes-vm-kernel");
+        nix_record! { "name": crate::vm_build::kernel_name(&package), "package": package }
     }
 
     /// Bind the native factories to a target platform without realizing their artifacts.
@@ -313,7 +311,7 @@ pub(super) fn outputs() -> NixValue {
                         let factory_inputs = nix_record! {
                             "lib": lib.clone(),
                             "mkAirlockQubeBuilders": builders.clone(),
-                            "airlockQubesVmKernelName": crate::vm_build::KERNEL_NAME,
+                            "airlockQubesVmKernelName": crate::vm_build::kernel_name(&inputs.clone().select("self.packages.x86_64-linux.airlock-qubes-vm-kernel")),
                             "airlockApps": workspace.root(),
                             "airlockSupport": source.clone(),
                         };

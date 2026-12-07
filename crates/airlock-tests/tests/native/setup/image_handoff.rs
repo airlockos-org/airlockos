@@ -167,7 +167,9 @@ fn namespace_image_handoff_and_first_boot() -> Result<()> {
     .context("prepare immutable pool")?;
     let kernel = store.temporary.path().join("kernel");
     fs::create_dir(&kernel)?;
-    fs::write(kernel.join("vmlinuz"), "kernel")?;
+    for name in ["vmlinuz", "initramfs", "modules.img"] {
+        fs::write(kernel.join(name), name)?;
+    }
     let mut desired = topology();
     desired["kernels"]["test"] = json!({"source":kernel});
     desired["domains"]["sys-gui"] = json!({

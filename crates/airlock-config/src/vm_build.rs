@@ -378,7 +378,7 @@ fn domain_constructor(sources: &Sources, pkgs: &NixValue) -> NixValue {
                     "storeArtifactName",
                     nix_text!("{name}-store-closure", name = name).into(),
                 ),
-                ("kernelName", "6.12.64-1.fc41".into()),
+                ("kernelName", kernel_name(&kernel(pkgs))),
                 ("label", "green".into()),
                 ("netvm", NixValue::null()),
                 ("prefs", nix_record! {}),
@@ -652,8 +652,12 @@ fn descriptor(
     }
 }
 
-/// Upstream kernel identity stored in the Qubes VM database.
-pub(crate) const KERNEL_NAME: &str = "6.12.64-1.fc41";
+/// Bind the Qubes directory name to the complete Nix output, including its modules dependency.
+/// The source field carries the store dependency. Attribute keys must be context-free.
+pub(crate) fn kernel_name(package: &NixValue) -> NixValue {
+    NixValue::builtin("baseNameOf")
+        .call(NixValue::builtin("unsafeDiscardStringContext").call(package.clone().to_text()))
+}
 
 /// Repack the pinned Qubes VM kernel and modules using the caller's upstream package recipe.
 pub(crate) fn kernel(pkgs: &NixValue) -> NixValue {

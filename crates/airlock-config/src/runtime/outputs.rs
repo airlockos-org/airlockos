@@ -21,7 +21,6 @@ pub(super) fn configuration(candidate: &Candidate, sources: &Sources) -> NixValu
     NixValue::function_attrs(arguments, |inputs| {
         let source = NixPath::from_source_text(sources.machine.clone());
         let workspace = Workspace::new(NixPath::from_source_text(sources.applications.clone()));
-        let kernel_name = crate::vm_build::KERNEL_NAME;
         let config_inputs = nix_record! {
             "nixpkgs": inputs.clone().select("nixpkgs").to_text(),
             "nixpkgsLibvirt105": sources.libvirt.clone(),
@@ -53,7 +52,7 @@ pub(super) fn configuration(candidate: &Candidate, sources: &Sources) -> NixValu
             .call(nix_record! {
                 "lib": inputs.clone().select("nixpkgs.lib"),
                 "mkAirlockQubeBuilders": builders.clone(),
-                "airlockQubesVmKernelName": kernel_name,
+                "airlockQubesVmKernelName": crate::vm_build::kernel_name(&crate::vm_build::kernel(&builders.clone().call("x86_64-linux").select("pkgs"))),
                 "airlockSupport": source.clone(),
                 "airlockApps": workspace.root(),
                 "modulesDirectory": NixPath::from_expression(inputs.clone().select("self"))
@@ -299,16 +298,10 @@ fn host(
             NixValue::function(|entry| crate::assembly::materialize(entry, &nix_record! {}, ""))
         }))
         .call(entries.clone());
-    let kernels = nix_record! {
-        "name": crate::vm_build::KERNEL_NAME,
-        "package": crate::vm_build::kernel(&target.clone().select("pkgs")),
-    };
-    let kernel_records = NixValue::record([(
-        crate::vm_build::KERNEL_NAME,
-        nix_record! {
-            "source": kernels.clone().select("package").to_text(),
-        },
-    )]);
+    let package = crate::vm_build::kernel(&target.clone().select("pkgs"));
+    let kernels =
+        nix_record! { "name": crate::vm_build::kernel_name(&package), "package": package };
+    let kernel_records = crate::host::nested::kernels(kernels.clone());
     let base = NixValue::builtin("import")
         .call(directory.join_relative("default.nix").unwrap())
         .select("hostModules")

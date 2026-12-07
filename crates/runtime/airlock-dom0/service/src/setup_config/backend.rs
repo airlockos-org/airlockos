@@ -22,7 +22,7 @@ use serde::Deserialize;
 
 use std::path::{Path, PathBuf};
 
-pub(super) use kernel::install as kernel;
+pub(super) use kernel::{check_selection, install as kernel};
 
 /// Borrowed opaque requests keep deployment and selected-boot dispatch tied to their original gates.
 /// Configuration and observations alone cannot construct any of these requests.
@@ -121,6 +121,8 @@ fn reconcile_with(
         } else {
             kernel(session, domain, config.kernel, config.kernel_source)?;
         }
+    } else if session.apply {
+        check_selection(config.kernel)?;
     }
 
     if let Some(authority) = authority {

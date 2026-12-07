@@ -821,6 +821,11 @@ fn native_vm(setup: &Setup, name: &str) -> Result<Value> {
             "schema":"airlock.store-closure-manifest.v1","name":"fixture-store","read_only":true
         }))?,
     )?;
+    let kernel = setup.peers.path("vm-kernels/6.12.64-1.fc41");
+    fs::create_dir_all(&kernel)?;
+    for name in ["vmlinuz", "initramfs", "modules.img"] {
+        fs::write(kernel.join(name), name)?;
+    }
     let mut vm = domain("green", Value::Null);
     vm["prefs"] = json!({"autostart":false,"memory":1024,"virt_mode":"pvh"});
     vm["features"] = json!({"airlock-managed":"1","airlock-role":name,"qrexec":"1"});
@@ -1170,6 +1175,11 @@ fn single_domain_setup_refuses_missing_declared_provider() -> Result<()> {
 #[test]
 fn split_setup_preserves_global_and_vm_results() -> Result<()> {
     let mut desired = topology();
+    let source = tempfile::tempdir()?;
+    for name in ["vmlinuz", "initramfs", "modules.img"] {
+        fs::write(source.path().join(name), name)?;
+    }
+    desired["kernels"] = json!({"test-kernel":{"source":source.path()}});
     desired["prefs"] = json!({"default_kernel":"test-kernel"});
     desired["domains"]["dev"] = domain("green", Value::Null);
     desired["domains"]["dev"]["prefs"]["memory"] = json!(1024);

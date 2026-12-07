@@ -680,11 +680,7 @@ impl Topology {
             } else {
                 let kernel = &d.backend.nixos()?.kernel.name;
                 ensure!(
-                    !kernel.is_empty()
-                        && kernel.len() <= 128
-                        && kernel
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b)),
+                    airlock_nix_core::runtime::kernel_bundle::valid_name(kernel),
                     "{name}: invalid kernel name"
                 );
             }

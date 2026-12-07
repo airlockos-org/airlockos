@@ -142,9 +142,33 @@ pub fn plan(
         }
     }
 
+    // An omitted kernel declaration never deletes the installed directory. Permit an
+    // upgrade or rollback to leave an old selection behind only when the candidate
+    // no longer uses it. A name shared by two releases must keep its source.
+    for (name, previous) in &old.kernels {
+        if let Some(next) = new.kernels.get(name) {
+            ensure!(
+                previous == next || previous.source()? == next.source()?,
+                "kernel {name} changed source under an existing name"
+            );
+        } else {
+            ensure!(
+                new.prefs.default_kernel_name() != Some(name.as_str())
+                    && new
+                        .domains
+                        .values()
+                        .all(|vm| vm.prefs.kernel_name() != Some(name.as_str())
+                            && !vm
+                                .backend
+                                .nixos()
+                                .is_ok_and(|backend| backend.kernel.name == *name)),
+                "removed kernel {name} is still selected"
+            );
+        }
+    }
+
     ensure!(
         new.prefs.retains(&old.prefs)
-            && old.kernels.keys().all(|key| new.kernels.contains_key(key))
             && old
                 .templates
                 .keys()

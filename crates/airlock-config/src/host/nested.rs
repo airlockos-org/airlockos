@@ -336,7 +336,7 @@ pub(crate) fn gui_minimal() -> NixValue {
 }
 
 /// Index a materialized upstream kernel by the identity stored in Qubes VM descriptors.
-fn kernels(kernel: NixValue) -> NixValue {
+pub(crate) fn kernels(kernel: NixValue) -> NixValue {
     NixValue::builtin("listToAttrs").call(NixValue::list([nix_record! {
         "name": kernel.clone().select("name"),
         "value": nix_record! {

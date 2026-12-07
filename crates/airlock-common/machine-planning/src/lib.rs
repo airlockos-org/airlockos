@@ -50,3 +50,5 @@ pub mod boot_units;
 pub mod qrexec;
 
 pub mod network_routes;
+
+pub mod kernel_bundle;

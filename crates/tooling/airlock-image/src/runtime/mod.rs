@@ -10,7 +10,7 @@ pub(crate) mod xml;
 
 use model::{Topology, validate};
 
-use crate::support::{atomic_json, json, read, run};
+use crate::support::{atomic_json, json, read};
 use airlock_machine_core::boot::{BootHandoff, PreparedRuntime};
 use airlock_machine_core::qubes_snapshot::SnapshotCheck;
 use anyhow::{Result, ensure};
@@ -18,8 +18,6 @@ use clap::Parser;
 use plan::{plan, storage};
 use std::{
     fs,
-    io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -85,25 +83,12 @@ pub(crate) fn main() -> Result<()> {
     let root = fs::canonicalize(&args.output)?.join("qubes");
     fs::create_dir_all(root.join("vm-kernels"))?;
     for (name, kernel) in &topology.kernels {
-        let target = root.join("vm-kernels").join(name);
-        ensure!(kernel.source.is_dir(), "kernel bundle is not a directory");
-        fs::create_dir(&target)?;
-        run(Command::new("cp")
-            .args(["-a", "--"])
-            .arg(kernel.source.join("."))
-            .arg(&target))?;
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
-        let mut marker = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(target.join("MANAGED_BY_AIRLOCK"))?;
-        marker.write_all(
-            format!(
-                "source={}\nschema=airlock.qubes-kernel.v1\n",
-                kernel.source.display()
-            )
-            .as_bytes(),
+        airlock_nix_core::runtime::kernel_bundle::install(
+            &root.join("vm-kernels"),
+            name,
+            &kernel.source,
+            Path::new("/nix/store"),
+            true,
         )?;
     }
 

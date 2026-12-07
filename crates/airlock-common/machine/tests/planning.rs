@@ -567,3 +567,24 @@ fn configuration_encoding_preserves_typed_equality_and_inherited_reference_disti
         vec!["client".parse::<GuestName>().unwrap()]
     );
 }
+
+/// Deployments and rollbacks may leave immutable directories behind; they cannot rebind
+/// a selected name or drop a bundle that the next topology still needs.
+#[test]
+fn kernel_upgrade_preserves_legacy_and_rollback_selections() {
+    let version = |name: &str, source: &str| {
+        let mut wire = serde_json::to_value(topology(&["usr-home"])).unwrap();
+        wire["kernels"] = json!({name: {"source": source}});
+        wire["domains"]["usr-home"]["backend"]["kernel"]["name"] = json!(name);
+        wire["domains"]["usr-home"]["prefs"]["kernel"] = json!(name);
+        serde_json::from_value::<Topology>(wire).unwrap()
+    };
+    let old = version("legacy", "/old");
+    let new = version("new-bundle", "/new");
+    assert!(planning::plan(&old, &new, &names(&[]), &[], false).is_ok());
+    assert!(planning::plan(&new, &old, &names(&[]), &[], true).is_ok());
+    assert!(planning::plan(&old, &version("legacy", "/new"), &names(&[]), &[], false).is_err());
+    let mut missing = new.clone();
+    missing.kernels.clear();
+    assert!(planning::plan(&new, &missing, &names(&[]), &[], false).is_err());
+}

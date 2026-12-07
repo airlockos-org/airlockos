@@ -951,7 +951,7 @@ fn external_tool_packaged_runtime_uses_upstream_qubes_offline_api() -> Result<()
         .checked()?;
         let kernel = root.join("kernel");
         fs::create_dir(&kernel)?;
-        for name in ["vmlinuz", "modules.img"] {
+        for name in ["vmlinuz", "initramfs", "modules.img"] {
             fs::write(kernel.join(name), "fixture")?;
         }
         let mut domain = json!({"class": "StandaloneVM", "label": label, "netvm": null,

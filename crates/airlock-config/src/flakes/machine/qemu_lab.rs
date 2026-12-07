@@ -66,9 +66,7 @@ fn host(
         let host = generated.clone().select("hostModules").call(nix_record! {
             "lib": build.lib.clone(),
             "airlockConfigDomains": domains,
-            "airlockKernels": NixValue::record([(crate::vm_build::KERNEL_NAME, nix_record! {
-                "source": kernel.clone().select("package").to_text(),
-            })]),
+            "airlockKernels": crate::host::nested::kernels(kernel.clone()),
             "airlockSupport": build.source.clone(),
             "airlockApps": build.workspace.root(),
         });
@@ -158,7 +156,7 @@ pub(super) fn entries_with(build: &Build, system: NixValue, extra: NixValue) -> 
     let factories = generated.clone().select("builders").call(nix_record! {
         "lib": build.lib.clone(),
         "mkAirlockQubeBuilders": build.shared.clone().select("builders"),
-        "airlockQubesVmKernelName": crate::vm_build::KERNEL_NAME,
+        "airlockQubesVmKernelName": build.kernel(system.clone()).select("name"),
         "airlockApps": build.workspace.root(),
         "airlockSupport": build.source.clone(),
         "modulesDirectory": directory,

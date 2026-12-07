@@ -436,6 +436,8 @@ fn image_plan_and_reloaded_snapshot_are_checked() -> Result<()> {
         let kernel = directory.join("kernel");
         fs::create_dir(&kernel)?;
         fs::write(kernel.join("vmlinuz"), b"kernel")?;
+        fs::write(kernel.join("initramfs"), b"initramfs")?;
+        fs::write(kernel.join("modules.img"), b"modules")?;
         let root_image = directory.join("root.img");
         fs::write(&root_image, b"fixture")?;
         let mut topology = json!({
