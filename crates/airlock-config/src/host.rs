@@ -127,7 +127,15 @@ pub(crate) fn modules(host: &HostSnapshot, machine: &MachineSnapshot) -> Package
             },
         };
 
-        let mut modules = vec![nested::vm(true), configuration];
+        let mut modules = vec![
+            nested::vm(true),
+            configuration,
+            crate::network_routes::module(
+                machine,
+                &airlock_build::Workspace::new(inputs.airlock_apps()),
+                Some(inputs.airlock_config_domains().as_expression()),
+            ),
+        ];
         modules.push(crate::components::preferences::host_module(
             crate::components::preferences::policy(machine.vms()),
         ));

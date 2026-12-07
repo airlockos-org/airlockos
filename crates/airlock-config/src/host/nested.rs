@@ -272,7 +272,7 @@ fn config_system(source: &NixPath, workspace: &Workspace) -> NixValue {
                     },
                     "templates": nix_record! {},
                     "kernels": kernels(kernel),
-                    "domains": domains,
+                    "domains": domains.clone(),
                     "qrexecPolicy": nix_record! {
                         "rules": NixValue::list([]),
                     },
@@ -283,6 +283,11 @@ fn config_system(source: &NixPath, workspace: &Workspace) -> NixValue {
             },
         })
         .key("airlock.host.controller-bootstrap")
+        .import_value(crate::network_routes::module(
+            &crate::profiles::bootstrap::machine().expect("valid bootstrap machine"),
+            workspace,
+            Some(domains),
+        ))
         .import_value(super::deployment::module(source, workspace))
     })
     .into_expression()

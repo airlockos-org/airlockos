@@ -146,7 +146,7 @@ pub(crate) fn module(
                     }),
                 "usb-lab": nix_record! {
                     "configuration": nix_record! {
-                        "imports": NixValue::list([graphics, normal]),
+                        "imports": NixValue::list([graphics, normal, crate::network_routes::module(machine, &build.workspace, None)]),
                         "airlock": nix_record! {
                             "machineDeployment": nix_record! {
                                 "profile": force("usb-lab".into()),

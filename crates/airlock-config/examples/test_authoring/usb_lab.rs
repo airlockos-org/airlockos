@@ -56,10 +56,10 @@ pub(super) fn startup_contract(inputs: NixValue) -> NixValue {
                 .clone()
                 .select("nixosConfigurations.usb-dev.config.specialisation.usb-lab.configuration");
             let gui = flake.select("nixosConfigurations.airlock-domain-sys-gui-usb-lab.config");
-            let boot_check = |config: NixValue| {
+            let has_check = |config: NixValue, name: &str| {
                 NixValue::builtin("any")
                     .call(NixValue::function(|check| {
-                        check.select("name").equals("airlock-boot-unit-check")
+                        check.select("name").equals(name)
                     }))
                     .call(config.select("system.checks"))
             };
@@ -81,8 +81,18 @@ pub(super) fn startup_contract(inputs: NixValue) -> NixValue {
                         }))
                         .call(host.clone().select("system.checks")),
                 ),
-                ("hostBootCheck", boot_check(host.clone())),
-                ("guiBootCheck", boot_check(gui.clone())),
+                (
+                    "networkRouteCheck",
+                    has_check(host.clone(), "airlock-network-route-check"),
+                ),
+                (
+                    "hostBootCheck",
+                    has_check(host.clone(), "airlock-boot-unit-check"),
+                ),
+                (
+                    "guiBootCheck",
+                    has_check(gui.clone(), "airlock-boot-unit-check"),
+                ),
                 (
                     "readiness",
                     NixValue::builtin("fromJSON").call(host.clone().select_segments([

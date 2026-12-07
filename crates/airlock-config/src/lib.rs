@@ -10,6 +10,8 @@ mod boot_units;
 
 mod qrexec_routes;
 
+mod network_routes;
+
 mod commands;
 
 pub mod components;
