@@ -87,6 +87,7 @@ version = "0.1.0"
 dependencies = [
  "airlock-diagnostics",
  "airlock-machine-core",
+ "airlock-machine-planning",
  "airlock-nix-core",
  "anyhow",
  "clap",

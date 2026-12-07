@@ -272,7 +272,10 @@ fn run(command: MachineCommand) -> Result<u8> {
     // observations. An `error` field is data, not a transport failure here.
     let mut child = OwnedChild(
         Command::new("qrexec-client-vm")
-            .args(["dom0", "airlock.Ctrl.MachineControl"])
+            .args([
+                "dom0",
+                airlock_machine_core::services::qrexec::Call::Assistant.service(),
+            ])
             .stdin(Stdio::piped())
             .spawn()?,
     );

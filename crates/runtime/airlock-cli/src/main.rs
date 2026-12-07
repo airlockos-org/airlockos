@@ -9,6 +9,8 @@ mod inspect;
 
 mod machine;
 
+mod qrexec_routes;
+
 mod submit;
 
 use std::{env, process::ExitCode};
@@ -18,6 +20,9 @@ fn main() -> ExitCode {
     let _program = args.next();
 
     match args.next() {
+        Some(command) if command == "check-qrexec-routes" => qrexec_routes::main_from(
+            std::iter::once("airlock check-qrexec-routes".into()).chain(args),
+        ),
         Some(command) if command == "check-boot-units" => {
             boot_units::main_from(std::iter::once("airlock check-boot-units".into()).chain(args))
         }
@@ -63,6 +68,7 @@ Usage: airlock <COMMAND>
 
 Commands:
   check-boot-units Validate an installed systemd startup transaction offline
+  check-qrexec-routes Validate required inter-VM calls against installed handlers and policy
   builder-store Mount or stop the guest builder store
   artifact      Transfer a frozen Nix configuration through dom0 admission
   inspect       Read-only local record and lock inspection (see inspect --help)

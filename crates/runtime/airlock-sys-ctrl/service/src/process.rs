@@ -12,7 +12,10 @@ pub(crate) fn machine_status() -> Result<MachineStatus> {
     bytes.push(b'\n');
 
     let result = run(
-        Command::new("qrexec-client-vm").args(["dom0", "airlock.Ctrl.MachineControl"]),
+        Command::new("qrexec-client-vm").args([
+            "dom0",
+            airlock_machine_core::services::qrexec::Call::Controller.service(),
+        ]),
         Some(bytes),
         Some(Duration::from_secs(20)),
     )?;

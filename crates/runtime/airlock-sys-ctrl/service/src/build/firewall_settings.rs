@@ -129,7 +129,7 @@ pub(super) fn execute(
         return Ok(None);
     }
     let status: MachineFirewallStatus = airlock_nix_core::runtime::process::rpc_decoded(
-        "airlock.Ctrl.MachineControl",
+        airlock_machine_core::services::qrexec::Call::Controller.service(),
         &STATUS_REQUEST,
         None,
     )?;

@@ -141,7 +141,7 @@ fn rpcs(context: &ModuleContext, engine: &NixValue) -> NixValue {
         ),
         ("airlock.Pool.AdmitBuild", "build-receive", true, false),
         (
-            "airlock.Ctrl.MachineControl",
+            airlock_machine_core::services::qrexec::Call::Controller.service(),
             "rpc machine-control",
             false,
             true,

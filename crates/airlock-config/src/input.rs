@@ -2,6 +2,7 @@
 //! Admission uses Qubes lifecycle events and explicit receiver readiness, never VM autostart.
 
 use airlock_build::{Application, Workspace, tools::Tool, upstream};
+use airlock_machine_core::services::qrexec::Call;
 use rusix::{
     interop::{
         NixExpression, NixPath,
@@ -176,22 +177,28 @@ fn receiver(context: &ModuleContext, proxy: NixValue, workspace: &Workspace) -> 
             },
         ),
         (
-            "qubes-rpc/airlock.InputReceiverReady".into(),
+            format!("qubes-rpc/{service}", service = Call::Receiver.service()),
             nix_record! {
                 "source": ready,
                 "mode": "symlink",
             },
         ),
         (
-            "qubes-rpc/airlock.InputInitialization".into(),
+            format!("qubes-rpc/{service}", service = Call::Ready.service()),
             nix_record! { "source": initialization, "mode": "symlink" },
         ),
         (
-            "qubes/rpc-config/airlock.InputInitialization".into(),
+            format!(
+                "qubes/rpc-config/{service}",
+                service = Call::Ready.service()
+            ),
             nix_record! { "text": root.clone(), "mode": "0444" },
         ),
         (
-            "qubes/rpc-config/airlock.InputReceiverReady".into(),
+            format!(
+                "qubes/rpc-config/{service}",
+                service = Call::Receiver.service()
+            ),
             nix_record! {
                 "text": root,
                 "mode": "0444",
@@ -421,8 +428,8 @@ fn policy(context: &ModuleContext, target: NixValue) -> NixValue {
             .into_iter()
             .chain([
                 "airlock.InputDevice",
-                "airlock.InputReceiverReady",
-                "airlock.InputInitialization",
+                Call::Receiver.service(),
+                Call::Ready.service(),
             ])
             .map(|service| {
                 nix_text!(

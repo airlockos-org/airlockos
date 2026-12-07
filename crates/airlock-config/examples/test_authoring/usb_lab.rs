@@ -64,6 +64,23 @@ pub(super) fn startup_contract(inputs: NixValue) -> NixValue {
                     .call(config.select("system.checks"))
             };
             NixValue::record([
+                (
+                    "inputRouteCheck",
+                    NixValue::builtin("any")
+                        .call(NixValue::function(|check| {
+                            check
+                                .clone()
+                                .select("name")
+                                .equals("airlock-qrexec-route-check")
+                                .and(check.clone().select("inputTarget").equals("sys-gui"))
+                                .and(
+                                    check.select("inputSystem").equals(
+                                        gui.clone().select("system.build.toplevel").to_text(),
+                                    ),
+                                )
+                        }))
+                        .call(host.clone().select("system.checks")),
+                ),
                 ("hostBootCheck", boot_check(host.clone())),
                 ("guiBootCheck", boot_check(gui.clone())),
                 (

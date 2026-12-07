@@ -10,6 +10,7 @@ description = "Airlock command line interface"
 [dependencies]
 airlock-diagnostics = { path = "../../airlock-common/diagnostics", features = ["runtime"] }
 airlock-machine-core = { path = "../../airlock-common/machine", features = ["controller-job"] }
+airlock-machine-planning = { path = "../../airlock-common/machine-planning", features = ["wire"] }
 airlock-nix-core = { path = "../../airlock-common/nix", features = ["runtime", "artifacts"] }
 anyhow = "1.0"
 rustix = { version = "1.1", features = ["fs", "process"] }

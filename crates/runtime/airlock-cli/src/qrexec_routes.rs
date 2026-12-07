@@ -1,0 +1,301 @@
+//! Check the selected guests and the policy which dom0 installs for their calls.
+
+use airlock_machine_core::{
+    model::QrexecPolicy,
+    services::{
+        policy_filename,
+        qrexec::{Call, CheckedRoutes},
+    },
+};
+use airlock_machine_planning::ipc_policy::CheckedPolicy;
+use airlock_nix_core::{identity::GuestName, store_path::StorePath};
+use anyhow::{Context, Result, ensure};
+use clap::Parser;
+use serde::Deserialize;
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs,
+    io::ErrorKind,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
+};
+
+#[derive(Parser)]
+struct Request {
+    /// Final dom0 /etc tree, including policy, handlers and installed topology.
+    etc: PathBuf,
+    /// Interpreter containing the same Qubes policy parser as the policy daemon.
+    python: PathBuf,
+    /// Guest selected by an enabled physical input sender.
+    #[arg(long, requires = "input_system")]
+    input_target: Option<GuestName>,
+    /// Guest system retained by the machine build even when topology paths are detached.
+    #[arg(long, requires = "input_target")]
+    input_system: Option<StorePath>,
+}
+
+#[derive(Deserialize)]
+struct Topology {
+    // Installed VM inventory, including backends without Linux artifacts.
+    domains: BTreeMap<GuestName, Domain>,
+    // Runtime-owned part of the daemon's policy directory.
+    qrexec_policy: Option<QrexecPolicy>,
+}
+
+#[derive(Deserialize)]
+struct Domain {
+    // Qubes class used for policy matching.
+    #[serde(rename = "class")]
+    class_name: String,
+    // Only a selected input receiver needs a concrete Linux system.
+    backend: Backend,
+}
+
+#[derive(Deserialize)]
+struct Backend {
+    // Normalized guest ABI.
+    #[serde(rename = "type")]
+    kind: String,
+    // Immutable system referenced by a configured closure-backed VM.
+    system: Option<System>,
+}
+
+#[derive(Deserialize)]
+struct System {
+    // A reference may be unresolved for an unrelated backend.
+    source: Option<StorePath>,
+}
+
+/// Qubes normalizes an omitted argument to "+", then tries the base service on ENOENT.
+fn executable_handler(etc: &Path, call: Call) -> Result<bool> {
+    let directory = etc.join("qubes-rpc");
+    let service = call.service();
+    let argument = call.argument();
+    let exact = directory.join(format!("{service}+{argument}"));
+    let (path, metadata) = match fs::metadata(&exact) {
+        Ok(metadata) => (exact, metadata),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let base = directory.join(service);
+            let metadata = fs::metadata(&base)
+                .with_context(|| format!("missing handler {}", base.display()))?;
+            (base, metadata)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    // In an unactivated NixOS etc tree a separate .mode overrides the store object's mode.
+    let mut installed_mode = path.into_os_string();
+    installed_mode.push(".mode");
+    let mode = match fs::read_to_string(installed_mode) {
+        Ok(mode) => u32::from_str_radix(mode.trim(), 8)?,
+        Err(error) if error.kind() == ErrorKind::NotFound => metadata.permissions().mode(),
+        Err(error) => return Err(error.into()),
+    };
+    let executable = if call.caller().is_some() {
+        mode & 0o001 != 0
+    } else {
+        mode & 0o111 != 0
+    };
+    Ok(metadata.is_file() && executable)
+}
+
+fn check(request: &Request) -> Result<()> {
+    let topology_path = request.etc.join("airlock/qubes-topology.json");
+    let topology: Topology = serde_json::from_slice(
+        &fs::read(&topology_path).context("reading installed Qubes topology")?,
+    )?;
+    let mut observed = CheckedRoutes::empty();
+    let classes: BTreeMap<_, _> = topology
+        .domains
+        .iter()
+        .map(|(name, domain)| (name, &domain.class_name))
+        .collect();
+    let declared = |call: Call| -> bool {
+        call.caller()
+            .is_some_and(|source| classes.keys().any(|name| name.as_str() == source))
+    };
+    let controller = declared(Call::Controller);
+    let assistant = declared(Call::Assistant);
+    if controller || assistant {
+        let runtime = tempfile::tempdir()?;
+        // The daemon reads one directory, including relative !include paths. The managed
+        // filename always belongs to the topology publisher even if shipped by a package.
+        for entry in fs::read_dir(request.etc.join("qubes/policy.d"))? {
+            let entry = entry?;
+            if entry.file_name() != policy_filename() {
+                symlink(
+                    fs::canonicalize(entry.path())?,
+                    runtime.path().join(entry.file_name()),
+                )?;
+            }
+        }
+        let managed =
+            CheckedPolicy::decode(topology.qrexec_policy.map_or_else(Vec::new, |p| p.rules))
+                .context("invalid managed topology policy")?;
+        fs::write(runtime.path().join(policy_filename()), managed.text())?;
+        let inventory = serde_json::to_string(&classes)?;
+        for call in [Call::Controller, Call::Assistant]
+            .into_iter()
+            .filter(|call| declared(*call))
+        {
+            let source = call.caller().context("machine control requires a caller")?;
+            let executable = executable_handler(&request.etc, call)?;
+            let output = Command::new(&request.python)
+                .args(["-I", "-c", include_str!("qrexec_policy.py")])
+                .arg(&request.etc)
+                .arg(runtime.path())
+                .args([&inventory, source, call.service(), call.argument()])
+                .output()?;
+            ensure!(
+                observed.observe(call, executable, Some(output.status.success())),
+                "{source} -> dom0 {}: executable handler={executable}, policy {}",
+                call.service(),
+                if output.status.success() {
+                    "allowed".into()
+                } else {
+                    String::from_utf8_lossy(&output.stderr)
+                }
+            );
+        }
+    }
+    if let Some(target) = &request.input_target {
+        let domain = topology
+            .domains
+            .get(target)
+            .with_context(|| format!("input target {target} absent from topology"))?;
+        ensure!(
+            domain.backend.kind == "nix-closure",
+            "input target {target} needs a Linux system"
+        );
+        let system = domain
+            .backend
+            .system
+            .as_ref()
+            .and_then(|s| s.source.as_ref())
+            .with_context(|| format!("input target {target} has no installed system"))?;
+        ensure!(
+            Some(system) == request.input_system.as_ref(),
+            "input target {target} differs between configured system and installed topology"
+        );
+        let guest = Path::new(system.as_str()).join("etc");
+        for call in [Call::Receiver, Call::Ready, Call::Retrying] {
+            let executable = executable_handler(&guest, call).with_context(|| {
+                format!("dom0 -> {target} {}+{}", call.service(), call.argument())
+            })?;
+            ensure!(
+                observed.observe(call, executable, None),
+                "input handler {} in {target} is not executable",
+                call.service()
+            );
+        }
+    }
+    ensure!(
+        observed.complete(controller, assistant, request.input_target.is_some()),
+        "required qrexec call was not checked"
+    );
+    Ok(())
+}
+
+pub(super) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    match check(&Request::parse_from(args)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("qrexec route check failed: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Qubes checks the exact descriptor even for an empty argument. NixOS applies copied-file
+    /// modes during activation, so an executable store source alone cannot establish dispatch.
+    #[test]
+    fn exact_descriptor_and_activation_mode_take_precedence() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let rpc = root.path().join("qubes-rpc");
+        fs::create_dir(&rpc)?;
+        for call in [Call::Receiver, Call::Ready, Call::Retrying] {
+            let base = rpc.join(call.service());
+            if !base.exists() {
+                fs::write(&base, "")?;
+            }
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o555))?;
+            assert!(executable_handler(root.path(), call)?);
+            let exact = format!("{}+{}", call.service(), call.argument());
+            fs::hard_link(&base, rpc.join(&exact))?;
+            fs::write(rpc.join(format!("{exact}.mode")), "0444\n")?;
+            assert!(!executable_handler(root.path(), call)?);
+        }
+        Ok(())
+    }
+
+    /// Run the installed policy parser on a full directory including an earlier !include.
+    #[test]
+    #[ignore = "requires AIRLOCK_QUBES_PYTHON from the machine package set"]
+    fn machine_control_requires_effective_permission_for_each_caller() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let etc = temp.path();
+        let policy = etc.join("qubes/policy.d");
+        fs::create_dir_all(policy.join("include"))?;
+        fs::create_dir(etc.join("qubes-rpc"))?;
+        fs::create_dir(etc.join("airlock"))?;
+        let handler = etc.join("qubes-rpc/airlock.Ctrl.MachineControl");
+        fs::write(&handler, "")?;
+        fs::set_permissions(&handler, fs::Permissions::from_mode(0o555))?;
+        fs::write(
+            etc.join("airlock/qubes-topology.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "domains": {
+                    "sys-ctrl": {"class":"StandaloneVM","backend":{"type":"nix-closure"}},
+                    "usr-assistant": {"class":"StandaloneVM","backend":{"type":"nix-closure"}}
+                }
+            }))?,
+        )?;
+        fs::write(
+            policy.join("43-control.policy"),
+            "airlock.Ctrl.MachineControl + sys-ctrl dom0 allow
+airlock.Ctrl.MachineControl + usr-assistant dom0 allow
+",
+        )?;
+        fs::write(
+            policy.join("10-override.policy"),
+            "!include include/override\n",
+        )?;
+        let entry = policy.join("include/override");
+        let request = Request {
+            etc: etc.to_owned(),
+            python: std::env::var_os("AIRLOCK_QUBES_PYTHON")
+                .context("missing Qubes Python")?
+                .into(),
+            input_target: None,
+            input_system: None,
+        };
+        fs::write(
+            &entry,
+            "airlock.Ctrl.MachineControl +different sys-ctrl dom0 deny\n",
+        )?;
+        check(&request)?;
+        fs::write(
+            &entry,
+            "airlock.Ctrl.MachineControl + sys-ctrl dom0 allow user=DEFAULT\n",
+        )?;
+        check(&request)?;
+        for (source, action) in [
+            ("sys-ctrl", "deny"),
+            ("usr-assistant", "ask"),
+            ("sys-ctrl", "allow target=usr-assistant"),
+        ] {
+            fs::write(
+                &entry,
+                format!("airlock.Ctrl.MachineControl + {source} dom0 {action}\n"),
+            )?;
+            let failure = check(&request).unwrap_err().to_string();
+            assert!(failure.contains(&format!("{source} -> dom0")), "{failure}");
+        }
+        Ok(())
+    }
+}

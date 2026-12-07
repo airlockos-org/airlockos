@@ -28,6 +28,7 @@ pub(crate) fn module(source: &NixPath, workspace: &Workspace) -> NixValue {
         let config = context.lib.clone().select("mkMerge").call(NixValue::list([
             system.configuration(),
             crate::boot_units::host(&context, workspace),
+            crate::qrexec_routes::host(&context, workspace),
         ]));
 
         ModuleBody::new(system.when(system.setting("enable"), config))

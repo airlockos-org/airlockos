@@ -8,6 +8,8 @@ mod assembly;
 
 mod boot_units;
 
+mod qrexec_routes;
+
 mod commands;
 
 pub mod components;

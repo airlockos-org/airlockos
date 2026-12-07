@@ -1,6 +1,7 @@
 //! Observe input receivers and accept dom0's explicit graphical startup handoff.
 
 use airlock_machine_core::input::{Device, Receiver, Schema};
+use airlock_machine_core::services::qrexec::Call;
 use airlock_nix_core::runtime::process;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
@@ -76,7 +77,7 @@ pub(crate) fn initialization(request: Initialization) -> Result<()> {
     );
     let argument = std::env::var("QREXEC_SERVICE_ARGUMENT").unwrap_or_default();
     ensure!(
-        matches!(argument.as_str(), "ready" | "retrying"),
+        argument == Call::Ready.argument() || argument == Call::Retrying.argument(),
         "invalid input initialization status"
     );
     let target = "airlock-input-initialized.target";
@@ -87,7 +88,7 @@ pub(crate) fn initialization(request: Initialization) -> Result<()> {
             Some(Duration::from_secs(10)),
         )
     };
-    if argument == "ready" {
+    if argument == Call::Ready.argument() {
         // GDM can require the startup message service. Never block its qrexec
         // caller on graphical startup, which may itself need further RPCs.
         run(&["--no-block", "start", target])?

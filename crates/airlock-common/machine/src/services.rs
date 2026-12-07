@@ -194,3 +194,6 @@ impl CaptureReceiverConfig {
         self.sources.iter().any(|source| source.as_str() == caller)
     }
 }
+
+/// Boot and management calls whose installed routes are checked during the machine build.
+pub use airlock_machine_planning::qrexec;

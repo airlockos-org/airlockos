@@ -46,3 +46,5 @@ pub mod component_build;
 pub mod network_recovery;
 
 pub mod boot_units;
+
+pub mod qrexec;

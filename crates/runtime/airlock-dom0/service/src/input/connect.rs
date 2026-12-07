@@ -2,7 +2,7 @@
 
 use super::tool;
 use crate::process::Runner;
-use airlock_machine_core::input::Receiver;
+use airlock_machine_core::{input::Receiver, services::qrexec::Call};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -115,16 +115,27 @@ pub(super) fn connect(target: &GuestName) -> Result<()> {
     let result = connect_instance(&runner, target, &before);
     if result.is_err() {
         // Reporting progress never authorizes initialization or masks the failure.
-        if let Err(error) = notify(&runner, &before, "retrying") {
+        if let Err(error) = notify(&runner, &before, Call::Retrying) {
             eprintln!("cannot report input retry: {error:#}");
         }
     }
     result
 }
 
+/// Construct the direct qrexec command addressed to a running input VM by dom0.
+fn input_rpc(call: Call) -> String {
+    let service = call.service();
+    let argument = call.argument();
+    if argument.is_empty() {
+        format!("DEFAULT:QUBESRPC {service} dom0")
+    } else {
+        format!("DEFAULT:QUBESRPC {service}+{argument} dom0")
+    }
+}
+
 /// Address the observed Xen instance's qrexec socket, never a name that could resolve to a replacement.
-fn notify(runner: &Runner, instance: &str, status: &str) -> Result<()> {
-    let rpc = format!("DEFAULT:QUBESRPC airlock.InputInitialization+{status} dom0");
+fn notify(runner: &Runner, instance: &str, status: Call) -> Result<()> {
+    let rpc = input_rpc(status);
     run(
         runner,
         "AIRLOCK_INPUT_QREXEC",
@@ -147,7 +158,7 @@ fn connect_instance(runner: &Runner, target: &GuestName, before: &str) -> Result
             "-T",
             "-w",
             "60",
-            "DEFAULT:QUBESRPC airlock.InputReceiverReady dom0",
+            &input_rpc(Call::Receiver),
         ],
         65,
     )?;
@@ -199,7 +210,7 @@ fn connect_instance(runner: &Runner, target: &GuestName, before: &str) -> Result
         instance(runner, target)? == before,
         "{target} restarted while connecting input"
     );
-    notify(runner, before, "ready")?;
+    notify(runner, before, Call::Ready)?;
     Ok(())
 }
 
@@ -227,7 +238,7 @@ pub(crate) fn check(runner: &Runner, target: &GuestName) -> Result<()> {
             "-T",
             "-w",
             "5",
-            "DEFAULT:QUBESRPC airlock.InputReceiverReady dom0",
+            &input_rpc(Call::Receiver),
         ],
         10,
     )?;
