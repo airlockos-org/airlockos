@@ -19,7 +19,7 @@ desktop-preferences = ["dep:gio", "dep:pango"]
 airlock-desktop-preferences = { path = "../../../airlock-common/desktop-preferences" }
 airlock-machine-core = { path = "../../../airlock-common/machine" }
 airlock-machine-planning = { path = "../../../airlock-common/machine-planning" }
-airlock-nix-core = { path = "../../../airlock-common/nix", features = ["runtime"] }
+airlock-nix-core = { path = "../../../airlock-common/nix", features = ["runtime", "artifacts"] }
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 gio = { version = "0.21", optional = true }
