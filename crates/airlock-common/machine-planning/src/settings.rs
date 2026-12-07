@@ -162,12 +162,16 @@ impl ReadRoute<'_> {
         ensures text@ == self.method@ + " "@ + self.argument@ + " "@ + self.reader@
             + " "@ + self.target@ + " allow target=dom0\n"@,
     {
+        proof {
+            reveal_strlit(" ");
+            assert(" "@ =~= seq![' ']);
+        }
         let mut text = self.method.to_string();
-        text.push_str(" ");
+        text.push(' ');
         text.push_str(self.argument.as_str());
-        text.push_str(" ");
+        text.push(' ');
         text.push_str(self.reader);
-        text.push_str(" ");
+        text.push(' ');
         text.push_str(self.target);
         text.push_str(" allow target=dom0\n");
         text
@@ -284,10 +288,10 @@ fn emit<'a>(declaration: &Declaration<'a>, names: &[&str], gui: Option<&'a str>,
     ensures (match out { Some(route) => Some(route@), None => None }) == declared(*declaration, names@, gui, i as int),
 {
     match declaration {
-        Declaration::Global => match gui {
-            Some(desktop) => Some(table_pattern(desktop, "dom0", GLOBAL[i])),
-            None => None,
-        },
+        Declaration::Global => {
+            let desktop = gui?;
+            Some(table_pattern(desktop, "dom0", GLOBAL[i]))
+        }
         Declaration::Display(target, provider) => match (gui, *provider) {
             (Some(desktop), Some(provider)) if desktop == provider => Some(table_pattern(desktop, target, DESKTOP[i])),
             _ => None,
@@ -382,7 +386,7 @@ pub fn compile<'a>(declarations: &[Declaration<'a>], names: &[&str], gui: Option
         decreases declarations.len() - j,
     {
         let declaration = &declarations[j];
-        let Some(n) = active_width(declaration, names, gui) else { return None; };
+        let n = active_width(declaration, names, gui)?;
         let ghost before = patterns(rows@);
         let mut i = 0;
         while i < n
