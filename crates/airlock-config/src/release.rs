@@ -263,6 +263,10 @@ fn artifacts(context: &ModuleContext, build: &Build, topology: NixValue) -> NixV
         );
 
     manifest(context, build).bind(|manifest| {
+        let inspect_release = nix_text!(
+            r#"{coordinator} inspect-release "$out""#,
+            coordinator = manifest.clone().select("coordinator"),
+        );
         let release_manifest = json("airlock-machine-release.json", manifest.clone());
         let transport_manifest = json(
             "airlock-machine-pool-release.json",
@@ -317,7 +321,9 @@ fn artifacts(context: &ModuleContext, build: &Build, topology: NixValue) -> NixV
             cp {roots} "$out/root-artifacts.json"
             {evidence}
             ln -s {transport} "$out/transport"
+            {inspect_release}
         "#,
+                        inspect_release = inspect_release.clone(),
                         hermit_links = hermit_links.clone(),
                         manifest = release_manifest,
                         topology = topology,
@@ -340,7 +346,9 @@ fn artifacts(context: &ModuleContext, build: &Build, topology: NixValue) -> NixV
             cp {manifest} "$out/release.json"
             cp {topology} "$out/topology.json"
             cp {roots} "$out/root-artifacts.json"
+            {inspect_release}
         "#,
+                        inspect_release = inspect_release,
                         hermit_links = hermit_links.clone(),
                         manifest = transport_manifest,
                         topology = detached.clone(),
