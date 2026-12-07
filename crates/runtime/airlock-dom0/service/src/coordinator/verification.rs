@@ -407,21 +407,16 @@ impl Coordinator {
 
     pub(super) fn verify_locked(&self, guard: &mut MachineLock) -> Result<Record> {
         let selected = self.selection()?.context("no selected deployment")?;
-        let mut record = self.record(&selected.transaction)?;
+        let mut record: Record = state::read(&self.state.join("latest.json"))?;
         ensure!(
-            record.phase.verified(),
-            "unfinished deployment; resume or rollback first"
+            record.id == selected.transaction
+                && record.phase.verified()
+                && record.release == selected.release
+                && record.previous == selected.previous,
+            "unfinished or inconsistent selected deployment; inspect recovery state"
         );
-        ensure!(
-            record.release == selected.release && record.previous == selected.previous,
-            "selected release differs from transaction"
-        );
-        if let Some(latest) = state::optional::<Record>(&self.state.join("latest.json"))? {
-            ensure!(
-                latest.id == record.id,
-                "a different transaction is current; inspect recovery state"
-            );
-        }
+        Self::same_intent(&self.record(&selected.transaction)?, &record)?;
+        let current = self.current()?.context("missing deployment journal")?;
 
         let r = Release::load(selected.release.as_path())?;
         r.trust()?;
@@ -440,7 +435,18 @@ impl Coordinator {
         self.enforce_trash(&r.topology)?;
         r.recheck()?;
 
-        self.complete_deployment(&r, &mut record, guard, verified)?;
+        if airlock_deployment_core::recovery::verifies_current(
+            current.id.as_str(),
+            record.id.as_str(),
+        ) {
+            self.complete_deployment(&r, &mut record, guard, verified)?;
+        } else {
+            ensure!(
+                verified.observe(self, &r, &mut record)? == Phase::Complete,
+                "booted deployment does not match running dom0"
+            );
+            record.phase = Phase::Complete;
+        }
 
         Ok(record)
     }

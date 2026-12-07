@@ -36,7 +36,7 @@ struct Admission {
 
 impl Coordinator {
     fn admission_state(&self) -> Result<AdmissionState> {
-        let latest: Option<Record> = state::optional(&self.state.join("latest.json"))?;
+        let latest: Option<Record> = self.current()?;
         if let Some(record) = &latest {
             ensure!(
                 record.phase == Phase::Complete,
@@ -172,7 +172,10 @@ impl Coordinator {
         );
         ensure!(
             record.boot_id == state::boot_id()?
-                && original.get("state") == Some(&serde_json::to_value(self.admission_state()?)?),
+                && original.get("state")
+                    == Some(&serde_json::to_value(self.admission_state().context(
+                        "candidate admission is stale; cannot verify its deployment state"
+                    )?)?),
             "candidate admission is stale; prepare the release again"
         );
         self.ensure_no_pruning()?;

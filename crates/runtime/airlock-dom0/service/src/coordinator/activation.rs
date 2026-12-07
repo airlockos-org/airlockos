@@ -137,10 +137,16 @@ impl Coordinator {
 
         let latest = self.current()?;
         if mode == ApplyMode::New
-            && latest
-                .as_ref()
-                .is_some_and(|record| record.phase.verified() && record.release.as_path() == r.path)
+            && let Some(record) = &latest
+            && record.phase.verified()
+            && record.release.as_path() == r.path
         {
+            ensure!(
+                self.selection()?
+                    .as_ref()
+                    .is_some_and(|s| record.id == s.transaction),
+                "older deployment is unfinished; resume or roll back the interrupted update"
+            );
             return self.verify_locked(lock);
         }
         if mode == ApplyMode::New
@@ -330,7 +336,7 @@ impl Coordinator {
             authorization.storage_plan(),
         )?;
         // Finish fallible observation before consuming approval. From publication
-        // onward, even an uncertain write failure is recovered through latest.json.
+        // onward, even an uncertain write failure is recovered through the protected deployment journal.
         r.recheck()?;
         baseline.recheck()?;
         lock.update(Phase::Preflight, Some(&record.id))?;

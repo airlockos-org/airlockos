@@ -361,7 +361,7 @@ fn crash_worker(path: &Path) -> Result<()> {
     let mut durable = result?;
     durable.begin(&record)?;
     durable.activate_pinned(&record, pinned)?;
-    if boundary == 3 {
+    if boundary == 4 {
         std::process::exit(86);
     }
     // An idempotent simulated external service records the requested target.
@@ -440,9 +440,11 @@ fn scenarios() -> Result<()> {
         (2, false),
         (3, false),
         (4, false),
+        (5, false),
         (0, true),
         (1, true),
         (2, true),
+        (3, true),
     ] {
         let fixture = Fixture::new()?;
         let mut child = Command::new(std::env::current_exe()?);
@@ -522,6 +524,19 @@ fn scenarios() -> Result<()> {
         );
     }
     invalid_authority()?;
+    let fixture = Fixture::new()?;
+    let (mut selecting, checked) = fixture.intent(None, "100")?;
+    fixture.coordinator.publish_intent(&selecting, checked)?;
+    selecting.phase = Phase::HostBootSelection;
+    selecting.verified_at = Some(42.0);
+    selecting.metadata.details.boot_binding = Some("a".repeat(64).parse()?);
+    fixture.coordinator.persist(&selecting)?;
+    let mut boot = selecting.clone();
+    boot.phase = Phase::RebootRequired;
+    state::save(&fixture.coordinator.state.join("latest.json"), &boot)?;
+    let current = fixture.coordinator.current()?.unwrap();
+    Coordinator::same_intent(&current, &selecting)?;
+    assert_eq!(current.phase, Phase::RebootRequired);
     damaged_records()?;
     recovery_publication()?;
     Ok(())
@@ -1540,7 +1555,7 @@ fn verified_adapter() -> Result<()> {
 
 /// An interrupted recovery publication preserves the operation even if its attempt changes.
 fn recovery_publication() -> Result<()> {
-    for boundary in 0..4 {
+    for boundary in 0..5 {
         let fixture = Fixture::new()?;
         let (old, checked) = fixture.intent(None, "100")?;
         fixture.coordinator.publish_intent(&old, checked)?;
@@ -1694,6 +1709,8 @@ fn damaged_records() -> Result<()> {
     state::save(&history, &record)?;
     let latest = fixture.coordinator.state.join("latest.json");
     state::unlink(&latest)?;
+    assert_eq!(fixture.coordinator.current()?.unwrap().id, record.id);
+    state::unlink(&fixture.coordinator.state.join(DEPLOYMENT_INTENT))?;
     assert!(fixture.coordinator.current().is_err());
     fs::write(&latest, b"{")?;
     assert!(fixture.coordinator.current().is_err());

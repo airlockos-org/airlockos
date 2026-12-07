@@ -1,10 +1,10 @@
 //! Validate authority without consuming it; publish intent before updating its status.
 //! The machine lock must span validation, publication and all external effects.
 //!
-//! `latest.json` is the authoritative current operation. Its preflight record
+//! `deployment-intent.json` holds the authoritative unfinished operation. Its preflight record
 //! binds both release fingerprints, the planned effects, the protected decision
 //! digest and a stable operation ID. Transaction history and `DeploymentStarted`
-//! are projections: publish current intent, then history, then approval status.
+//! are projections: publish current intent, then the live projection, history and approval status.
 //! Only successful completion of those writes yields `DurableAuthorization`.
 //! A crash at any later point leaves a discoverable operation to resume/rollback.
 //! Recovery creates a new attempt but preserves the operation and authority;
@@ -1015,7 +1015,7 @@ impl Coordinator {
     /// Publish the authoritative intent and repairable projections before effects.
     ///
     /// An error may follow a successful rename. Never infer non-publication from
-    /// an error: discard the in-memory attempt and recover from latest.json.
+    /// an error: discard the in-memory attempt and recover from the protected deployment journal.
     pub(super) fn publish_intent(
         &self,
         record: &Record,

@@ -177,6 +177,13 @@ fn namespace_failed_setup_has_durable_resume_and_rollback() -> Result<()> {
         )?;
         error(&refused, "older deployment");
 
+        // Stage one restores the image's empty selection and boot projection.
+        // The update must still be available to both recovery commands.
+        fs::remove_file(machine.path("machine/selection.json"))?;
+        fs::remove_file(machine.path("machine/latest.json"))?;
+        let status = machine.run(&["status"], None, true)?;
+        assert_eq!(status["id"], failed["id"]);
+        assert!(status["selection"].is_null());
         machine.reload()?;
         machine.data.as_object_mut().unwrap().remove("fail");
         machine.persist()?;
@@ -189,6 +196,22 @@ fn namespace_failed_setup_has_durable_resume_and_rollback() -> Result<()> {
             id = failed["id"].as_str().unwrap()
         )))?;
         assert_eq!(record["recovered_by"], result["id"]);
+        let (target, baseline) = if recovery == "resume" {
+            ("release", "previous")
+        } else {
+            ("previous", "release")
+        };
+        assert_eq!(result["release"], failed[target]);
+        assert_eq!(result["previous"], failed[baseline]);
+        assert_eq!(
+            result["release_fingerprint"],
+            failed[format!("{target}_fingerprint")]
+        );
+        assert_eq!(
+            result["previous_fingerprint"],
+            failed[format!("{baseline}_fingerprint")]
+        );
+        assert_eq!(result["operation"], failed["operation"]);
         if recovery == "rollback" {
             assert_eq!(result["release"], machine.baseline);
             assert_eq!(
@@ -197,6 +220,48 @@ fn namespace_failed_setup_has_durable_resume_and_rollback() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// Starting the last completed deployment must not complete a different update.
+#[test]
+#[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]
+fn namespace_verify_previous_dom0_preserves_interrupted_update() -> Result<()> {
+    let mut machine = Machine::new()?;
+    machine.approve(None)?;
+    let previous = machine.run(&["apply", &machine.candidate], None, true)?;
+    let selection = read(machine.path("machine/selection.json"))?;
+    machine.reload()?;
+    let previous_runtime = machine.data.clone();
+    machine.candidate = machine.release("candidates/next", 2)?;
+    let topology = machine.physical(&machine.candidate).join("topology.json");
+    let mut next = read(&topology)?;
+    next["domains"]["usr-home"]["prefs"]["memory"] = json!(4096);
+    save(topology, &next)?;
+    machine.approve(None)?;
+    machine.reload()?;
+    machine.data["fail"] = json!("airlock-setup-config");
+    machine.persist()?;
+    machine.run(&["apply", &machine.candidate], None, false)?;
+    let intent = read(machine.path("machine/deployment-intent.json"))?;
+    assert_eq!(intent["phase"], "failed");
+    save(machine.path("machine/selection.json"), &selection)?;
+    save(machine.path("machine/latest.json"), &previous)?;
+    machine.data = previous_runtime;
+    machine.persist()?;
+    let checked = machine.run(&["verify"], None, true)?;
+    assert_eq!(checked["id"], previous["id"]);
+    assert_eq!(checked["phase"], "complete");
+    let status = machine.run(&["status"], None, true)?;
+    assert_eq!(status["id"], intent["id"]);
+    assert_eq!(status["selection"]["transaction"], previous["id"]);
+    assert_eq!(
+        read(machine.path("machine/deployment-intent.json"))?,
+        intent
+    );
+    let resumed = machine.run(&["resume"], None, true)?;
+    assert_eq!(resumed["release"], intent["release"]);
+    assert_eq!(resumed["operation"], intent["operation"]);
     Ok(())
 }
 
@@ -1183,6 +1248,7 @@ fn namespace_maintenance_follows_verification_and_detects_wrong_runtime() -> Res
     ));
     let mut omitted = original.clone();
     omitted["guest_generations"][0]["entries"] = json!([]);
+    save(machine.path("machine/deployment-intent.json"), &omitted)?;
     save(&journal_path, &omitted)?;
     save(&history, &omitted)?;
     let before = machine.calls()?.len();
@@ -1196,6 +1262,7 @@ fn namespace_maintenance_follows_verification_and_detects_wrong_runtime() -> Res
             .any(|call| call[0] == "storage-pool" && call[1] == "gc")
     );
     assert!(machine.path("machine/maintenance/pending.json").exists());
+    save(machine.path("machine/deployment-intent.json"), &original)?;
     save(&journal_path, &original)?;
     save(&history, &original)?;
     assert_eq!(
@@ -1848,12 +1915,14 @@ fn namespace_native_backend_reconciles_lost_root_and_store_replies() -> Result<(
         .as_object_mut()
         .unwrap()
         .remove("guest_generations");
+    fs::remove_file(machine.path("machine/deployment-intent.json"))?;
     save(machine.path("machine/latest.json"), &historical)?;
     save(&history, &historical)?;
     error(
         &machine.run(&["resume"], None, false)?,
         "airlock-dom0-service-v2",
     );
+    save(machine.path("machine/deployment-intent.json"), &interrupted)?;
     save(machine.path("machine/latest.json"), &interrupted)?;
     save(&history, &interrupted)?;
 
@@ -1944,6 +2013,10 @@ fn namespace_native_backend_reconciles_lost_root_and_store_replies() -> Result<(
         .path("machine/transactions")
         .join(completed["id"].as_str().unwrap())
         .join("status.json");
+    save(
+        machine.path("machine/deployment-intent.json"),
+        &previous_boot,
+    )?;
     save(machine.path("machine/latest.json"), &previous_boot)?;
     save(&history, &previous_boot)?;
     machine.data["selected"]["usr-home"] = json!(3);

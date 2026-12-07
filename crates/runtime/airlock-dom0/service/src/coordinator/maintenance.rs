@@ -910,10 +910,11 @@ impl Coordinator {
         let selected = self
             .selection()?
             .context("no selected machine generation")?;
-        let status = self.record(&selected.transaction)?;
+        let status = self.current()?.context("missing deployment journal")?;
         let r = Release::load(selected.release.as_path())?;
         ensure!(
-            status.phase == Phase::Complete
+            status.id == selected.transaction
+                && status.phase == Phase::Complete
                 && status.release == selected.release
                 && state::host()? == r.manifest.host
                 && request.key.as_str() == state::release_key(&r)?,

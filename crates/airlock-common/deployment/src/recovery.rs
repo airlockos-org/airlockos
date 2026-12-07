@@ -9,7 +9,7 @@
 //!
 //! | Fact | Authoritative evidence |
 //! | --- | --- |
-//! | Current attempt, immutable release pair, plan and operation | `latest.json`; a retained history copy may lag in progress but must agree on immutable intent. |
+//! | Current attempt, immutable release pair, plan and operation | `deployment-intent.json` while unfinished, otherwise the boot projection in `latest.json`; a retained history copy may lag in progress but must agree on immutable intent. |
 //! | Original source approval and permitted effect scope | Protected review and candidate binding, rechecked before every new execution attempt. A started-status projection alone grants nothing. |
 //! | Intended machine/boot selection | `selection.json` and its referenced journal. Selection is published before VM shutdown/configuration and does not attest that either completed. |
 //! | Actual selected and running generations | Fresh Qubes, pool and guest observations plus host inspection; desired selection is not a substitute. |
@@ -29,7 +29,9 @@
 //! For reviewed V2 authority the original approved candidate and fingerprint must
 //! also be an endpoint; recovery cannot substitute an unrelated pair.
 //! A verified outcome requires selection of
-//! the current attempt; `Complete` cannot roll back, while `RebootRequired` can.
+//! the current attempt. When stage one restores an earlier selection, `after_fallback`
+//! rechecks both endpoints of a reboot-required update and requires reconciliation.
+//! A completed attempt cannot roll back.
 //!
 //! Every incomplete phase selects reconciliation, regardless of how far its external
 //! effects may have progressed. Resume uses the recorded release and predecessor;
@@ -83,6 +85,26 @@ use airlock_machine_planning::names::owned_contains;
 use vstd::prelude::*;
 
 verus! {
+
+/// Boot may replace its projection at any restoration boundary. Until completion
+/// the whole protected attempt, including its original release pair, wins.
+pub fn current_attempt<T>(deployment: Option<(bool, T)>, boot: Option<T>) -> (head: Option<T>)
+    ensures head == match deployment {
+        Some((false, record)) => Some(record),
+        _ => boot,
+    },
+{
+    match deployment {
+        Some((false, record)) => Some(record),
+        _ => boot,
+    }
+}
+
+
+/// Fresh guest observations may update the pending deployment only for its own boot selection.
+pub fn verifies_current(current: &str, boot: &str) -> (publish: bool)
+    ensures publish == (current@ == boot@),
+{ current == boot }
 
 /// Immutable release identity, including the fingerprint of its complete inputs.
 pub struct Release {
@@ -298,6 +320,14 @@ pub open spec fn compatible(j: Journal, selection: Option<Selection>, bootstrap:
         && selection.unwrap().attempt@ == j.attempt@)
 }
 
+/// After a fallback, earlier guest verification belongs to a different boot selection.
+pub open spec fn fallback_journal(j: Journal, selection: Option<Selection>) -> Journal {
+    if j.progress is RebootRequired && !match selection {
+        Some(s) => s.attempt@ == j.attempt@,
+        None => false,
+    } { Journal { progress: Progress::Interrupted, ..j } } else { j }
+}
+
 /// Accepted recovery context, unavailable through JSON decoding or public fields.
 /// It cannot directly execute effects: consuming it still requires freshly checked scopes
 /// and publication of the exact new intent through the existing durable gate.
@@ -403,6 +433,27 @@ impl RecoveryDecision {
             Action::Verify
         } else { Action::Reconcile };
         Some(Self { journal, mode, action })
+    }
+
+    /// When dom0 restored a different boot selection, previous guest verification
+    /// cannot finish a reboot-required update. Recheck the original recovery pair.
+    pub fn after_fallback(mut journal: Journal, selection: Option<&Selection>, bootstrap: &str, mode: Mode) -> (result: Option<Self>)
+        ensures ({
+            let selected = match selection { Some(s) => Some(*s), None => None };
+            let retained = fallback_journal(journal, selected);
+            &&& result.is_some() == compatible(retained, selected, bootstrap@, mode)
+            &&& result.is_some() ==> identical(result.unwrap()@.0, journal)
+                && result.unwrap()@.0.release == journal.release
+                && result.unwrap()@.0.previous == journal.previous && result.unwrap()@.1 == mode
+                && (result.unwrap()@.2 is Verify) == (mode is Resume && !(retained.progress is Interrupted))
+        }),
+    {
+        if matches!(journal.progress, Progress::RebootRequired)
+            && match selection { Some(s) => s.attempt != journal.attempt, None => true }
+        {
+            journal.progress = Progress::Interrupted;
+        }
+        Self::reconcile(journal, selection, bootstrap, mode)
     }
 
     /// Borrow the exact intended target and possible live baseline; selection never chooses them.

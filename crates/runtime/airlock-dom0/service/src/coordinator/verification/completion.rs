@@ -18,6 +18,22 @@ pub(in crate::coordinator) struct VerifiedDeployment {
 }
 
 impl VerifiedDeployment {
+    /// Bind the observations returned by verification to the booted release and dom0.
+    pub(super) fn observe(
+        &self,
+        coordinator: &Coordinator,
+        release: &Release,
+        record: &mut Record,
+    ) -> Result<Phase> {
+        let host = state::host()?;
+        let phase = self.phase(coordinator, release, record, &host)?;
+        record.observed = self.observed.clone();
+        record.host_running = Some(host);
+        record.host_selected = Some(release.manifest.host.clone());
+        record.verified_at = Some(state::now());
+        Ok(phase)
+    }
+
     /// Borrow the completed guest checks for binding this deployment's boot entry.
     pub(in crate::coordinator) fn guests(&self) -> &VerifiedGuests {
         &self.evidence
@@ -106,12 +122,7 @@ impl Coordinator {
         verified: VerifiedDeployment,
     ) -> Result<()> {
         release.recheck()?;
-        let host = state::host()?;
-        let phase = verified.phase(self, release, record, &host)?;
-        record.observed = verified.observed.clone();
-        record.host_running = Some(host);
-        record.host_selected = Some(release.manifest.host.clone());
-        record.verified_at = Some(state::now());
+        let phase = verified.observe(self, release, record)?;
         self.publish_phase(record, phase, lock)?;
         self.record_verified(release, record, &verified)
     }

@@ -418,7 +418,7 @@ impl Coordinator {
             MachineOperation::Purge,
         )?;
         self.ensure_no_pruning()?;
-        if let Some(latest) = state::optional::<Record>(&self.state.join("latest.json"))? {
+        if let Some(latest) = self.current()? {
             ensure!(
                 latest.phase.verified(),
                 "unfinished deployment; resume or rollback first"

@@ -365,6 +365,9 @@ impl Coordinator {
             selection: Option<Selection>,
             // Complete transaction wire document, including unknown fields.
             latest: Option<Value>,
+            // A fallback boot can project a different release over the unfinished attempt.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            deployment_intent: Option<Value>,
             // Guests observed running at preparation time.
             running: BTreeSet<GuestName>,
             // Sorted live host-store paths.
@@ -376,6 +379,7 @@ impl Coordinator {
         Ok(state::digest_record(&PreparationState {
             selection: self.selection()?,
             latest: state::optional(&self.state.join("latest.json"))?,
+            deployment_intent: state::optional(&self.state.join(DEPLOYMENT_INTENT))?,
             running: self.running()?,
             host_live_paths: live.lines().collect(),
             booted_host: state::host()?,

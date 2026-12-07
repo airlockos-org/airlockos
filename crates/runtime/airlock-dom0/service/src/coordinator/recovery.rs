@@ -111,7 +111,19 @@ impl Coordinator {
             })
             .transpose()?;
         let bootstrap = self.state.join("baseline");
-        RecoveryDecision::reconcile(
+        let boot: Option<Record> = state::optional(&self.state.join("latest.json"))?;
+        let reconcile = if state::optional::<Record>(&self.state.join(DEPLOYMENT_INTENT))?
+            .is_some_and(|pending| pending.id == record.id && pending.phase != Phase::Complete)
+            && boot.as_ref().map(|b| b.id.as_str()) == selected.as_ref().map(|s| s.attempt.as_str())
+            && boot
+                .as_ref()
+                .is_none_or(|b| b.id != record.id && b.phase.verified())
+        {
+            RecoveryDecision::after_fallback
+        } else {
+            RecoveryDecision::reconcile
+        };
+        reconcile(
             journal(record)?,
             selected.as_ref(),
             bootstrap.to_str().context("non-UTF8 baseline")?,

@@ -344,7 +344,8 @@ fn public_save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 
 impl Coordinator {
     fn boot_selection(&self, setup: StoreFile, topology: &Path) -> Result<BootSelection> {
-        if let Some(record) = state::optional::<Record>(&self.state.join("latest.json"))? {
+        let boot: Option<Record> = state::optional(&self.state.join("latest.json"))?;
+        if let Some(record) = &boot {
             ensure!(
                 record.phase.verified(),
                 "interrupted deployment; resume or rollback in recovery"
@@ -357,7 +358,8 @@ impl Coordinator {
                 selected.profile == state::profile()?,
                 "selected deployment belongs to another boot profile"
             );
-            let record = self.record(&selected.transaction)?;
+            let record = boot.context("selected deployment has no boot journal")?;
+            Self::same_intent(&self.record(&selected.transaction)?, &record)?;
             ensure!(
                 record.phase.verified() && record.release == selected.release,
                 "interrupted or inconsistent deployment selection"

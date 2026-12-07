@@ -24,6 +24,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+/// Protected update journal. Early boot publishes its own view in latest.json.
+pub(crate) const DEPLOYMENT_INTENT: &str = "deployment-intent.json";
+
 /// Dom0 state directory and helper runner for machine planning, activation and verification.
 pub struct Coordinator {
     /// Trusted dom0 directory holding selections, journal entries and lock metadata.
@@ -103,12 +106,36 @@ impl Coordinator {
 
     /// Read authoritative current intent, rejecting damage and conflicting identities.
     fn current(&self) -> Result<Option<Record>> {
-        let current: Option<Record> = state::optional(&self.state.join("latest.json"))?;
+        let boot: Option<Record> = state::optional(&self.state.join("latest.json"))?;
+        let mut intent: Option<Record> = state::optional(&self.state.join(DEPLOYMENT_INTENT))?;
+        if let (Some(pending), Some(selected)) = (&mut intent, &boot)
+            && pending.id == selected.id
+        {
+            Self::same_intent(pending, selected)?;
+            // Stage one can finish an armed host selection after a lost loader reply.
+            // Only that transition projects progress back onto the retained attempt.
+            if pending.phase == Phase::HostBootSelection
+                && selected.phase == Phase::RebootRequired
+                && pending.metadata.details.boot_binding.is_some()
+                && pending.metadata.details.boot_binding == selected.metadata.details.boot_binding
+                && pending.verified_at.is_some()
+                && pending.verified_at == selected.verified_at
+            {
+                pending.phase = Phase::RebootRequired;
+                pending.host_selected.clone_from(&selected.host_selected);
+            }
+        }
+        let saved = intent.is_some();
+        let current = airlock_deployment_core::recovery::current_attempt(
+            intent.map(|r| (r.phase == Phase::Complete, r)),
+            boot,
+        );
         let Some(record) = &current else {
             let transactions = self.state.join("transactions");
             ensure!(
                 self.selection()?.is_none()
-                    && (!transactions.try_exists()?
+                    && (saved
+                        || !transactions.try_exists()?
                         || fs::read_dir(transactions)?.next().is_none()),
                 "missing authoritative deployment journal; inspect retained history"
             );
@@ -126,7 +153,7 @@ impl Coordinator {
     }
 
     /// Progress may lag in the history copy; immutable intent must never disagree.
-    fn same_intent(current: &Record, copy: &Record) -> Result<()> {
+    pub(crate) fn same_intent(current: &Record, copy: &Record) -> Result<()> {
         #[derive(serde::Serialize)]
         struct JournalIntent<'a> {
             /// Journal transaction identity.
@@ -179,7 +206,7 @@ impl Coordinator {
     }
 
     fn record(&self, id: &TransactionId) -> Result<Record> {
-        // Current progress is authoritative in latest.json. Its history copy may
+        // Current progress is authoritative in the deployment journal. Its history copy may
         // lag if publication was interrupted; never recover from that stale copy.
         if let Some(current) = self.current()?
             && &current.id == id
@@ -202,12 +229,12 @@ impl Coordinator {
         let latest = self.current()?;
         let current = state::host()?;
         let selection = self.selection()?;
-        let matches_selection = selection.as_ref().map(|_| {
-            latest
-                .as_ref()
-                .and_then(|record| record.host_selected.as_ref())
-                == Some(&current)
-        });
+        let matches_selection = selection
+            .as_ref()
+            .map(|s| -> Result<_> {
+                Ok(self.record(&s.transaction)?.host_selected.as_ref() == Some(&current))
+            })
+            .transpose()?;
         let mut observation = MachineStatusObservations {
             selection: Some(selection),
             lock: Some(lock::status(&self.state.join("lock"))?.map(Into::into)),
@@ -561,8 +588,16 @@ impl Coordinator {
                 Self::same_intent(&previous, record)?;
             }
         }
+        let intent = self.state.join(DEPLOYMENT_INTENT);
+        if record.phase != Phase::Complete {
+            save(&intent, record)?;
+        }
         save(&latest, record)?;
-        save(&history(&record.id), record)
+        save(&history(&record.id), record)?;
+        if record.phase == Phase::Complete {
+            save(&intent, record)?;
+        }
+        Ok(())
     }
 
     fn record_verified(

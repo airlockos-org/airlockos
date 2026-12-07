@@ -191,6 +191,41 @@ fn interrupted_boot_publication_replays_the_complete_bound_snapshot() -> Result<
     Ok(())
 }
 
+/// A legacy unfinished attempt survives every partial restoration of a previous deployment.
+#[test]
+fn fallback_preserves_legacy_update_at_every_boot_write() -> Result<()> {
+    for boundary in 0..=4 {
+        let fixture = Fixture::new()?;
+        let machine = fixture.machine();
+        let previous: Value = state::read(&machine.join("transactions/1/status.json"))?;
+        let mut pending = previous.clone();
+        pending["id"] = json!("2");
+        pending["phase"] = json!("failed");
+        pending["previous"] = previous["release"].clone();
+        pending["previous_fingerprint"] = previous["release_fingerprint"].clone();
+        pending["release"] = json!(format!("{}/candidates/two", host::MACHINE));
+        write(&machine.join("latest.json"), &pending, 0o600)?;
+        assert!(
+            restore_with(fixture.root.path(), &fixture.receipt, |step| {
+                ensure!(step != boundary, "interrupted");
+                Ok(())
+            })
+            .is_err()
+        );
+        restore_receipt(fixture.root.path(), &fixture.receipt)?;
+        restore_receipt(fixture.root.path(), &fixture.receipt)?;
+        assert_eq!(
+            state::read::<Value>(&machine.join(crate::coordinator::DEPLOYMENT_INTENT))?,
+            pending
+        );
+        assert_eq!(
+            state::read::<Value>(&machine.join("latest.json"))?,
+            previous
+        );
+    }
+    Ok(())
+}
+
 /// Host receipt, full release, journal coordinates and complete guest maps all constrain restore.
 #[test]
 fn conflicting_boot_evidence_refuses_before_any_publication() -> Result<()> {
@@ -360,9 +395,21 @@ fn image_binding_and_bootstrap_exception_do_not_invent_a_transaction() -> Result
         &json!({"stale":true}),
         0o644,
     )?;
+    assert!(restore_receipt(fixture.root.path(), &fixture.receipt).is_err());
+    let mut pending: Value = state::read(&fixture.machine().join("transactions/1/status.json"))?;
+    pending["phase"] = json!("failed");
+    write(&fixture.machine().join("latest.json"), &pending, 0o600)?;
     for _ in 0..2 {
         restore_receipt(fixture.root.path(), &fixture.receipt)?;
         assert!(!fixture.machine().join("selection.json").exists());
+        assert_eq!(
+            state::read::<Value>(
+                &fixture
+                    .machine()
+                    .join(crate::coordinator::DEPLOYMENT_INTENT)
+            )?,
+            pending
+        );
         assert!(!fixture.machine().join("latest.json").exists());
     }
     fs::remove_file(fixture.storage().join("generations/2/machine.json"))?;
@@ -371,6 +418,12 @@ fn image_binding_and_bootstrap_exception_do_not_invent_a_transaction() -> Result
     initial.generation = 1.try_into()?;
     assert!(restore_receipt(fixture.root.path(), &initial).is_err());
     fs::remove_file(fixture.storage().join("boot-staged.json"))?;
+    assert!(restore_receipt(fixture.root.path(), &initial).is_err());
+    fs::remove_file(
+        fixture
+            .machine()
+            .join(crate::coordinator::DEPLOYMENT_INTENT),
+    )?;
     restore_receipt(fixture.root.path(), &initial)?;
     write(
         &fixture.machine().join("latest.json"),
@@ -378,6 +431,32 @@ fn image_binding_and_bootstrap_exception_do_not_invent_a_transaction() -> Result
         0o644,
     )?;
     assert!(restore_receipt(fixture.root.path(), &initial).is_err());
+    Ok(())
+}
+
+/// Before the first checkpoint, only the exact running image can release the boot projection.
+#[test]
+fn first_update_survives_a_cut_before_the_initial_checkpoint() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut initial = fixture.receipt.clone();
+    initial.generation = 1.try_into()?;
+    let machine = fixture.machine();
+    fs::rename(machine.join("candidates/one"), machine.join("baseline"))?;
+    let mut pending: Value = state::read(&machine.join("transactions/1/status.json"))?;
+    pending["id"] = json!("2");
+    pending["previous"] = json!(format!("{}/baseline", host::MACHINE));
+    pending["previous_fingerprint"] =
+        json!(state::Release::load(&machine.join("baseline"))?.fingerprint());
+    pending["phase"] = json!("preflight");
+    write(&machine.join("latest.json"), &pending, 0o600)?;
+    for _ in 0..2 {
+        restore_receipt(fixture.root.path(), &initial)?;
+        assert!(!machine.join("latest.json").exists());
+        assert_eq!(
+            state::read::<Value>(&machine.join(crate::coordinator::DEPLOYMENT_INTENT))?,
+            pending
+        );
+    }
     Ok(())
 }
 

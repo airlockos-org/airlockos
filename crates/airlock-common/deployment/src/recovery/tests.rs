@@ -123,6 +123,41 @@ fn interrupted_selection_and_rollback_preserve_both_endpoints() {
     assert!(decision(journal(), Some(&selection(previous)), Mode::Rollback).is_some());
 }
 
+/// Booting the predecessor after guest verification still permits either requested action.
+#[test]
+fn fallback_rechecks_reboot_required_endpoints() {
+    for mode in [Mode::Resume, Mode::Rollback] {
+        for boot in [None, Some("baseline"), Some("unrelated")] {
+            let selection = boot.map(|path| {
+                let mut old = journal();
+                old.attempt = "90".into();
+                old.operation = None;
+                old.candidate = None;
+                old.release = release(path);
+                old.previous = release("older");
+                old.progress = Progress::Complete;
+                selection(old)
+            });
+            let mut pending = journal();
+            pending.progress = Progress::RebootRequired;
+            let result =
+                RecoveryDecision::after_fallback(pending, selection.as_ref(), "baseline", mode);
+            if boot == Some("unrelated") {
+                assert!(result.is_none());
+            } else {
+                let accepted = result.unwrap();
+                assert!(matches!(accepted.action(), Action::Reconcile));
+                let (target, previous) = accepted.releases();
+                let expected = match mode {
+                    Mode::Resume => ("candidate", "baseline"),
+                    Mode::Rollback => ("baseline", "candidate"),
+                };
+                assert_eq!((target.path(), previous.path()), expected);
+            }
+        }
+    }
+}
+
 /// Conflicting selection identity, contents, scope or current plan cannot mint recovery authority.
 #[test]
 fn contradictory_evidence_fails_closed() {

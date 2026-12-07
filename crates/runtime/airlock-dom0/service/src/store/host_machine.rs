@@ -12,7 +12,7 @@ use crate::store::HostReceiptExt;
 
 use super::{HostReceipt, fs::*, host, records};
 use crate::{
-    model::{ReleaseFingerprint, Selection},
+    model::{Phase, Record, ReleaseFingerprint, Selection},
     state,
 };
 use airlock_deployment_core::host::boot::{self, Effect, Restoration, RestoreRequest};
@@ -321,6 +321,34 @@ pub(super) fn restore(sysroot: &Path, checked: &super::ValidatedHost) -> Result<
     restore_with(sysroot, checked.receipt(), |_| Ok(()))
 }
 
+/// Adopt the existing journal before a boot can replace its projection. Keep the
+/// complete wire document so older installations retain extension fields too.
+fn preserve_deployment(machine: &Path) -> Result<Option<Record>> {
+    let intent = machine.join(crate::coordinator::DEPLOYMENT_INTENT);
+    let saved: Option<Record> = state::optional(&intent)?;
+    let Some(document) = state::optional::<serde_json::Value>(&machine.join("latest.json"))? else {
+        return Ok(saved);
+    };
+    let record: Record = serde_json::from_value(document.clone())?;
+    if let Some(previous) = &saved {
+        if previous.id == record.id {
+            crate::coordinator::Coordinator::same_intent(previous, &record)?;
+        }
+        if previous.phase != Phase::Complete || record.phase == Phase::Complete {
+            return Ok(saved);
+        }
+    }
+    let history = machine
+        .join("transactions")
+        .join(record.id.as_str())
+        .join("status.json");
+    if let Some(copy) = state::optional(&history)? {
+        crate::coordinator::Coordinator::same_intent(&record, &copy)?;
+    }
+    write(&intent, &document, 0o600)?;
+    Ok(Some(record))
+}
+
 /// The hook represents interruption before publication or immediately after a durable effect.
 /// Production supplies a no-op; tests replay the same production loop after each interruption.
 fn restore_with(
@@ -336,11 +364,31 @@ fn restore_with(
         ensure!(
             receipt.generation.get() == 1
                 && state::optional::<Selection>(&machine.join("selection.json"))?.is_none()
-                && state::optional::<serde::de::IgnoredAny>(&machine.join("latest.json"))?
-                    .is_none()
                 && state::optional::<Generations>(&storage.join("boot-staged.json"))?.is_none(),
             "host generation has no machine boot binding"
         );
+        if let Some(record) = preserve_deployment(&machine)? {
+            let baseline = state::Release::load(&machine.join("baseline"))?;
+            let image = Path::new(host::MACHINE).join("baseline");
+            let phase = if record.phase == Phase::Failed {
+                record.metadata.details.failed_phase
+            } else {
+                Some(record.phase)
+            };
+            ensure!(
+                matches!(
+                    phase,
+                    Some(Phase::Preflight | Phase::Staging | Phase::HostBootPreparation)
+                ) && baseline.manifest.host == receipt.system
+                    && ((record.previous.as_path() == image
+                        && record.metadata.origin.previous_fingerprint == *baseline.fingerprint())
+                        || (record.release.as_path() == image
+                            && record.metadata.origin.release_fingerprint
+                                == *baseline.fingerprint())),
+                "unbound initial dom0 differs from the deployment baseline"
+            );
+            publish(&machine.join("latest.json"), None)?;
+        }
         // Initial images may precede machine transactions. No restoration authority is created.
         return Ok(());
     };
@@ -373,6 +421,7 @@ fn restore_with(
         .context("inconsistent or incomplete machine boot binding; use independent recovery")?;
 
     mkdir_all(&machine)?;
+    preserve_deployment(&machine)?;
     while let Some(effect) = plan.next_effect() {
         apply(&machine, &storage, effect)?;
         completed += 1;
