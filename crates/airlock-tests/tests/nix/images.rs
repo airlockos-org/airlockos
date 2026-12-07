@@ -676,7 +676,19 @@ fn package_usb_lab_keeps_network_dependencies_and_development_authority_explicit
     assert_eq!(supervisor["tty1"], false);
     assert_eq!(supervisor["autoTty1"], false);
     assert_eq!(supervisor["failureConsole"]["TTYPath"], "/dev/tty1");
-    for (service, timeout) in [("network", 4080), ("gui", 780), ("autostart", 4080)] {
+    use airlock_machine_core::boot::{BOOT_UNIT_OVERHEAD_SECONDS, GUEST_HELPER_SECONDS};
+
+    let guests = report["domains"]
+        .as_array()
+        .context("declared USB lab VMs")?
+        .len() as u64;
+    let sequential = BOOT_UNIT_OVERHEAD_SECONDS + guests * GUEST_HELPER_SECONDS;
+    let single = BOOT_UNIT_OVERHEAD_SECONDS + GUEST_HELPER_SECONDS;
+    for (service, timeout) in [
+        ("network", sequential),
+        ("gui", single),
+        ("autostart", sequential),
+    ] {
         assert_eq!(
             supervisor[service]["serviceConfig"]["TimeoutStartSec"],
             timeout
@@ -694,8 +706,11 @@ fn package_usb_lab_keeps_network_dependencies_and_development_authority_explicit
             }])
         );
     }
-    for key in ["default_netvm", "devNetvm", "ctrlNetvm", "homeNetvm"] {
+    for key in ["default_netvm", "homeNetvm"] {
         assert_eq!(report[key], "sys-firewall");
+    }
+    for key in ["devNetvm", "ctrlNetvm"] {
+        assert_eq!(report[key], "sys-firewall-old");
     }
     assert_eq!(report["firewallNetvm"], "sys-net");
     assert!(report["netNetvm"].is_null());
