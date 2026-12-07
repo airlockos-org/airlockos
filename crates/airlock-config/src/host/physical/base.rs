@@ -38,9 +38,6 @@ pub(super) fn module(inputs: &ModuleContext) -> ModuleBody {
                 },
             },
             "devDom0Terminal": nix_record! {
-                "host": nix_record! {
-                    "enable": true,
-                },
                 "user": "user",
             },
         },

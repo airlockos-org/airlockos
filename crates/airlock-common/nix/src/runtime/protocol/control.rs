@@ -1,5 +1,6 @@
 //! Machine control requests shared by the CLI, sys-ctrl, and dom0.
 
+use airlock_machine_planning::qrexec::{GuestControl, Observation};
 use serde::{Deserialize, Serialize};
 
 /// Schema label also used by the acknowledgement for asynchronous control operations.
@@ -74,6 +75,25 @@ pub enum MachineControlAction<Release, Trash> {
         /// Requested value for the explicit retention marker.
         retain: ReleaseRetention,
     },
+}
+
+impl<R, T> MachineControlAction<R, T> {
+    /// Classify every wire action before dispatch. Mutation arguments never reach a guest handler.
+    pub fn guest_control(self) -> GuestControl<R, T> {
+        match self {
+            Self::Status {} => GuestControl::Observe(Observation::Status),
+            Self::TrashList {} => GuestControl::Observe(Observation::TrashList),
+            Self::ReleaseList {} => GuestControl::Observe(Observation::ReleaseList),
+            Self::ReleasePrunePlan {
+                release,
+                allow_unexpired_trash,
+            } => GuestControl::Observe(Observation::PrunePlan(release, allow_unexpired_trash)),
+            Self::Verify {} | Self::Resume {} | Self::Rollback {} => GuestControl::Recovery,
+            Self::TrashPurge { .. } | Self::ReleasePrune { .. } | Self::ReleaseRetain { .. } => {
+                GuestControl::Maintenance
+            }
+        }
+    }
 }
 
 use crate::wire::string_enum;

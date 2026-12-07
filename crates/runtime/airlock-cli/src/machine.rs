@@ -261,10 +261,23 @@ fn run(command: MachineCommand) -> Result<u8> {
         },
     };
 
-    let mut request = serde_json::to_vec(&MachineControlRequest::V1(action))?;
-    request.push(b'\n');
+    let request = MachineControlRequest::V1(action);
+    let mut bytes = serde_json::to_vec(&request)?;
+    let MachineControlRequest::V1(action) = request;
+    let control = action.guest_control();
     require(
-        request.len() <= 65536,
+        matches!(
+            control,
+            airlock_machine_core::services::qrexec::GuestControl::Observe(_)
+        ),
+        "run this operation locally in dom0 with airlock-dom0-service",
+    )?;
+    let scope = control.argument();
+    let service = airlock_machine_core::services::qrexec::Call::Assistant.service();
+    let route = format!("{service}+{scope}");
+    bytes.push(b'\n');
+    require(
+        bytes.len() <= 65536,
         "machine control request exceeds 64 KiB",
     )?;
 
@@ -272,19 +285,11 @@ fn run(command: MachineCommand) -> Result<u8> {
     // observations. An `error` field is data, not a transport failure here.
     let mut child = OwnedChild(
         Command::new("qrexec-client-vm")
-            .args([
-                "dom0",
-                airlock_machine_core::services::qrexec::Call::Assistant.service(),
-            ])
+            .args(["dom0", &route])
             .stdin(Stdio::piped())
             .spawn()?,
     );
-    let sent = child
-        .0
-        .stdin
-        .take()
-        .expect("piped stdin")
-        .write_all(&request);
+    let sent = child.0.stdin.take().expect("piped stdin").write_all(&bytes);
     let status = child.0.wait()?;
     if status.success() {
         sent?;

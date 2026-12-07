@@ -128,11 +128,10 @@ pub(super) fn execute(
     if !matches!(profile, "usb-lab" | "qemu-lab") {
         return Ok(None);
     }
-    let status: MachineFirewallStatus = airlock_nix_core::runtime::process::rpc_decoded(
-        airlock_machine_core::services::qrexec::Call::Controller.service(),
-        &STATUS_REQUEST,
-        None,
-    )?;
+    let call = airlock_machine_core::services::qrexec::Call::Controller;
+    let route = format!("{}+{}", call.service(), call.argument());
+    let status: MachineFirewallStatus =
+        airlock_nix_core::runtime::process::rpc_decoded(&route, &STATUS_REQUEST, None)?;
     let firewall = "sys-firewall".parse()?;
     let Some(baseline) = status
         .firewall_parameters

@@ -31,10 +31,10 @@ fn configuration(packages: &Packages) -> Result<(Value, Value)> {
 fn package_terminal_keeps_development_and_caller_boundaries() -> Result<()> {
     let packages = Packages::new("terminal-scope")?;
     let (report, _) = configuration(&packages)?;
-    for field in ["labHost", "guest", "hybridGuest", "sudoPassword"] {
+    for field in ["labHost", "guest", "sudoPassword"] {
         assert_eq!(report[field], true, "{field}");
     }
-    for field in ["normalHost", "normalHandler", "normalGuest"] {
+    for field in ["normalHost", "normalHandler", "normalGuest", "hybridGuest"] {
         assert_eq!(report[field], false, "{field}");
     }
     assert!(

@@ -1,15 +1,13 @@
-//! Maintenance requests select a fixed operation and its exact recorded target.
-//! The installed or previously selected coordinator remains responsible for
-//! reference checks, confirmation, locking and the resulting machine changes.
+//! Dispatch guest observations through the selected coordinator after checking the qrexec route.
 
 use super::*;
 use crate::model::StorePath;
-use airlock_nix_core::runtime::protocol::control::{
-    MachineControlAction as Control, MachineControlRequest,
-};
+use airlock_machine_core::services::qrexec::Observation;
+use airlock_nix_core::runtime::protocol::control::MachineControlRequest;
 
 pub(super) use airlock_nix_core::runtime::protocol::control::SCHEMA;
 
+/// Restrict each prune-plan exception to a single trash record name.
 fn record_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
@@ -24,27 +22,8 @@ fn record_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Maintenance request result from the coordinator or a detached launch.
-#[derive(Serialize)]
-#[serde(untagged)]
-pub(super) enum ControlReply {
-    /// Forward a synchronous result from the installed coordinator.
-    Forwarded(Value),
-    /// Report the systemd unit accepting an asynchronous maintenance request.
-    Detached(DetachedControl),
-}
-
-#[derive(Serialize)]
-pub(super) struct DetachedControl {
-    /// Machine-control protocol version.
-    schema: &'static str,
-    /// Systemd unit carrying the machine action.
-    unit: DeploymentUnit,
-    /// Maintenance operation accepted by the receiver.
-    action: &'static str,
-}
-
 impl Receiver {
+    /// Resolve only canonical store releases, candidate directories and the protected baseline.
     fn recorded_release(&self, release: &ReleasePath) -> Result<()> {
         let path = release.as_path();
         ensure!(
@@ -60,67 +39,30 @@ impl Receiver {
         Ok(())
     }
 
-    pub(super) fn control(&self, input: &mut impl BufRead) -> Result<ControlReply> {
+    /// The installed helper supplies caller and service argument independently of the request body.
+    pub(super) fn control(
+        &self,
+        caller: &str,
+        argument: &str,
+        input: &mut impl BufRead,
+    ) -> Result<Value> {
         let MachineControlRequest::V1(request): MachineControlRequest<ReleasePath, String> =
             message(input, 65536)?;
-        let mut args = Vec::<String>::new();
-        let (action, synchronous) = match request {
-            Control::Status {} => ("status", true),
-            Control::Verify {} => ("verify", true),
-            Control::Resume {} => ("resume", false),
-            Control::Rollback {} => ("rollback", false),
-            Control::TrashList {} => ("trash-list", true),
-            Control::ReleaseList {} => ("release-list", true),
-            Control::TrashPurge {
-                identity,
-                confirm,
-                before_expiry,
-            } => {
-                record_name(&identity)?;
-                ensure!(
-                    identity == confirm,
-                    "confirmation must equal the exact target"
-                );
-                args.extend([identity, "--confirm".into(), confirm]);
-                if before_expiry {
-                    args.push("--before-expiry".into());
-                }
-                ("trash-purge", false)
-            }
-            Control::ReleasePrunePlan {
-                release,
-                allow_unexpired_trash,
-            } => {
+        let observation = request
+            .guest_control()
+            .authorize(caller, argument)
+            .context("guest machine control permits observations only")?;
+        let args = match observation {
+            Observation::Status => vec!["status".into()],
+            Observation::TrashList => vec!["trash-list".into()],
+            Observation::ReleaseList => vec!["release-list".into()],
+            Observation::PrunePlan(release, identities) => {
                 self.recorded_release(&release)?;
-                args.push(release.to_string());
-                exceptions(&mut args, allow_unexpired_trash)?;
-                ("release-prune-plan", true)
-            }
-            Control::ReleasePrune {
-                release,
-                confirm,
-                allow_unexpired_trash,
-            } => {
-                self.recorded_release(&release)?;
-                ensure!(
-                    release == confirm,
-                    "confirmation must equal the exact target"
-                );
-                args.extend([release.to_string(), "--confirm".into(), confirm.to_string()]);
-                exceptions(&mut args, allow_unexpired_trash)?;
-                ("release-prune", false)
-            }
-            Control::ReleaseRetain { release, retain } => {
-                self.recorded_release(&release)?;
-                args.extend([
-                    release.to_string(),
-                    "--retain".into(),
-                    retain.as_str().into(),
-                ]);
-                ("release-retain", true)
+                let mut args = vec!["release-prune-plan".into(), release.to_string()];
+                exceptions(&mut args, identities)?;
+                args
             }
         };
-        args.insert(0, action.into());
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
 
         let selected = self.state.join("controller");
@@ -129,22 +71,11 @@ impl Receiver {
             Err(error) if error.kind() == io::ErrorKind::NotFound => self.engine.clone(),
             Err(error) => return Err(error.into()),
         };
-        if synchronous {
-            Ok(ControlReply::Forwarded(self.engine_json(
-                &engine,
-                &args,
-                None::<&()>,
-            )?))
-        } else {
-            Ok(ControlReply::Detached(DetachedControl {
-                schema: SCHEMA,
-                unit: self.detach(&engine, &args)?,
-                action,
-            }))
-        }
+        self.engine_json(&engine, &args, None::<&()>)
     }
 }
 
+/// Encode bounded, individually validated exception identities for the coordinator.
 fn exceptions(args: &mut Vec<String>, identities: Vec<String>) -> Result<()> {
     ensure!(identities.len() <= 100, "too many early purge identities");
     for identity in identities {

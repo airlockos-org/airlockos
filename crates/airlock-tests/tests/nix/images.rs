@@ -719,12 +719,7 @@ fn package_usb_lab_keeps_network_dependencies_and_development_authority_explicit
     assert_eq!(report["netAutoPci"], "1");
     assert_eq!(report["devPci"], json!([]));
     assert_eq!(report["netPci"], json!([]));
-    assert_eq!(report["callers"], json!(["usr-assistant"]));
-    includes(
-        &report["policy"],
-        "airlock.DevDom0Shell + usr-assistant dom0 allow",
-    );
-    assert!(!text(&report["policy"]).contains("airlock.DevDom0Shell + sys-gui dom0 allow"));
+    assert_eq!(report["dom0ShellHandler"], false);
     for service in ["airlock.CaptureImport", "airlock.CaptureOpen"] {
         includes(
             &report["capturePolicy"],
@@ -845,7 +840,7 @@ fn package_usb_lab_keeps_network_dependencies_and_development_authority_explicit
     );
     assert_eq!(report["dev"]["providesNetwork"], false);
     assert_eq!(report["dev"]["networkManager"], false);
-    assert_eq!(report["dev"]["dom0Shell"], true);
+    assert_eq!(report["dev"]["dom0Shell"], false);
     assert_eq!(report["dev"]["tailscaleSsh"], json!(["--ssh"]));
     Ok(())
 }

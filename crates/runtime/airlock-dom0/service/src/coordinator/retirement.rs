@@ -403,14 +403,10 @@ impl Coordinator {
     /// Permanently remove one confirmed, expired and unreferenced retired VM; retries resume its journal.
     pub fn trash_purge(
         &self,
-        id: &str,
-        confirmation: &str,
-        before_expiry: bool,
+        selected: airlock_deployment_core::purge::AuthorizedPurge<'_>,
     ) -> Result<TrashRecord> {
-        ensure!(
-            id == confirmation,
-            "trash purge confirmation does not match record ID"
-        );
+        let id = selected.identity();
+        let before_expiry = selected.early();
         let _guard = MachineLock::acquire(
             &self.state,
             "VM trash purge",
@@ -445,12 +441,9 @@ impl Coordinator {
             !early || before_expiry || resuming_early_purge,
             "trash retention window has not expired"
         );
-        let confirmed = airlock_deployment_core::purge::ConfirmedPurge::new(
-            id,
-            confirmation,
-            receipt(&record, verified::Kind::Retire)?,
-        )
-        .context("invalid confirmed purge identity")?;
+        let confirmed = selected
+            .bind(receipt(&record, verified::Kind::Retire)?)
+            .context("invalid confirmed purge identity")?;
         let name = &record.domain;
         for release in self.release_inventory()?.keys() {
             if self.prune_path(release)?.try_exists()? {

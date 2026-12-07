@@ -28,6 +28,9 @@ struct Request {
     etc: PathBuf,
     /// Interpreter containing the same Qubes policy parser as the policy daemon.
     python: PathBuf,
+    /// Enforce deployment-only administration for every declared guest.
+    #[arg(long)]
+    deployment: bool,
     /// Guest selected by an enabled physical input sender.
     #[arg(long, requires = "input_system")]
     input_target: Option<GuestName>,
@@ -117,7 +120,9 @@ fn check(request: &Request) -> Result<()> {
     };
     let controller = declared(Call::Controller);
     let assistant = declared(Call::Assistant);
-    if controller || assistant {
+    let protected =
+        request.deployment || request.etc.join("airlock/machine-profile").try_exists()?;
+    if controller || assistant || protected {
         let runtime = tempfile::tempdir()?;
         // The daemon reads one directory, including relative !include paths. The managed
         // filename always belongs to the topology publisher even if shipped by a package.
@@ -135,27 +140,31 @@ fn check(request: &Request) -> Result<()> {
                 .context("invalid managed topology policy")?;
         fs::write(runtime.path().join(policy_filename()), managed.text())?;
         let inventory = serde_json::to_string(&classes)?;
+        let call = Call::Controller;
+        let output = Command::new(&request.python)
+            .args(["-I", "-c", include_str!("qrexec_policy.py")])
+            .arg(&request.etc)
+            .arg(runtime.path())
+            .args([
+                inventory.as_str(),
+                if protected { "deployment" } else { "guest" },
+                call.service(),
+                call.argument(),
+            ])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "installed qrexec policy: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         for call in [Call::Controller, Call::Assistant]
             .into_iter()
             .filter(|call| declared(*call))
         {
-            let source = call.caller().context("machine control requires a caller")?;
             let executable = executable_handler(&request.etc, call)?;
-            let output = Command::new(&request.python)
-                .args(["-I", "-c", include_str!("qrexec_policy.py")])
-                .arg(&request.etc)
-                .arg(runtime.path())
-                .args([&inventory, source, call.service(), call.argument()])
-                .output()?;
             ensure!(
-                observed.observe(call, executable, Some(output.status.success())),
-                "{source} -> dom0 {}: executable handler={executable}, policy {}",
-                call.service(),
-                if output.status.success() {
-                    "allowed".into()
-                } else {
-                    String::from_utf8_lossy(&output.stderr)
-                }
+                observed.observe(call, executable, Some(true)),
+                "missing executable handler for {call:?}"
             );
         }
     }
@@ -243,6 +252,7 @@ mod tests {
         fs::create_dir_all(policy.join("include"))?;
         fs::create_dir(etc.join("qubes-rpc"))?;
         fs::create_dir(etc.join("airlock"))?;
+        fs::write(etc.join("airlock/machine-profile"), "test")?;
         let handler = etc.join("qubes-rpc/airlock.Ctrl.MachineControl");
         fs::write(&handler, "")?;
         fs::set_permissions(&handler, fs::Permissions::from_mode(0o555))?;
@@ -256,9 +266,22 @@ mod tests {
             }))?,
         )?;
         fs::write(
+            policy.join("05-retired.policy"),
+            "* * @tag:airlock-retired * deny\n",
+        )?;
+        fs::write(
             policy.join("43-control.policy"),
-            "airlock.Ctrl.MachineControl + sys-ctrl dom0 allow
-airlock.Ctrl.MachineControl + usr-assistant dom0 allow
+            "airlock.Ctrl.MachineControl +status sys-ctrl dom0 allow
+airlock.Ctrl.MachineControl +status usr-assistant dom0 allow
+airlock.Ctrl.ReviewControl + sys-ctrl dom0 allow
+airlock.Ctrl.GuestPlan * sys-ctrl dom0 allow
+airlock.Ctrl.GuestApply * sys-ctrl dom0 allow
+airlock.Ctrl.MachinePlan * sys-ctrl dom0 allow
+airlock.Ctrl.MachineApply * sys-ctrl dom0 allow
+airlock.Ctrl.MachinePrepare + sys-ctrl dom0 allow
+airlock.Ctrl.BuildPrepare + sys-ctrl dom0 allow
+airlock.Pool.AdmitCandidate * sys-ctrl dom0 allow
+airlock.Pool.AdmitBuild * sys-ctrl dom0 allow
 ",
         )?;
         fs::write(
@@ -268,6 +291,7 @@ airlock.Ctrl.MachineControl + usr-assistant dom0 allow
         let entry = policy.join("include/override");
         let request = Request {
             etc: etc.to_owned(),
+            deployment: true,
             python: std::env::var_os("AIRLOCK_QUBES_PYTHON")
                 .context("missing Qubes Python")?
                 .into(),
@@ -281,7 +305,7 @@ airlock.Ctrl.MachineControl + usr-assistant dom0 allow
         check(&request)?;
         fs::write(
             &entry,
-            "airlock.Ctrl.MachineControl + sys-ctrl dom0 allow user=DEFAULT\n",
+            "airlock.Ctrl.MachineControl +status sys-ctrl dom0 allow user=DEFAULT\n",
         )?;
         check(&request)?;
         for (source, action) in [
@@ -291,10 +315,44 @@ airlock.Ctrl.MachineControl + usr-assistant dom0 allow
         ] {
             fs::write(
                 &entry,
-                format!("airlock.Ctrl.MachineControl + {source} dom0 {action}\n"),
+                format!("airlock.Ctrl.MachineControl +status {source} dom0 {action}\n"),
             )?;
             let failure = check(&request).unwrap_err().to_string();
             assert!(failure.contains(&format!("{source} -> dom0")), "{failure}");
+        }
+        for action in ["allow", "ask"] {
+            fs::write(
+                &entry,
+                format!("admin.vm.property.Set +future-setting usr-assistant sys-ctrl {action}\n"),
+            )?;
+            assert!(
+                check(&request)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("+future-setting")
+            );
+            fs::write(
+                &entry,
+                format!(
+                    "admin.vm.device.pci.Assign +future-device usr-assistant sys-ctrl {action}\n"
+                ),
+            )?;
+            assert!(
+                check(&request)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("+future-device")
+            );
+            fs::write(
+                &entry,
+                format!("airlock.Ctrl.MachineControl +maintenance sys-ctrl dom0 {action}\n"),
+            )?;
+            assert!(
+                check(&request)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("+maintenance")
+            );
         }
         Ok(())
     }

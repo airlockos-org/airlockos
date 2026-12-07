@@ -50,7 +50,7 @@ System changes still use the existing reviewed deployment workflow below.
 ## Check for older undeployed changes
 
 Before editing deployable system configuration for a live target, use read-only
-`airlock machine status` and `verify` and inspect the recorded
+`airlock machine status` and inspect the recorded
 deployed-source provenance. Compare the deployed source tree with the checkout,
 including committed and uncommitted changes. Record the baseline identity and
 starting checkout revision. A clean working tree or successful build is not proof
@@ -61,7 +61,7 @@ checkout is active on the host and every VM.
 A fresh USB uses `phase: image-baseline` with `selection: null` until its first
 deployment. Read the image's `baseline.revision` and `baseline.lock_hash` from
 `status`; require `baseline.initialized`, matching host/source observations, and
-a successful `verify` before editing. If initialization is incomplete, let
+a successful local dom0 verification before editing. If initialization is incomplete, let
 startup finish and retry. Image verification does not create deployment history.
 
 If older deployable changes or an unfinished/failed current deployment remain,
@@ -129,7 +129,6 @@ airlock machine review-status --request-id PLAN_REQUEST_ID
 airlock machine apply
 airlock machine review-status --request-id APPLY_REQUEST_ID
 airlock machine status
-airlock machine verify
 ```
 
 Submission commands wait for the human decision, then exit so you can resume
@@ -155,7 +154,6 @@ airlock machine review-status --request-id PLAN_REQUEST_ID
 airlock machine guest-apply --target usr-home
 airlock machine review-status --request-id APPLY_REQUEST_ID
 airlock machine status
-airlock machine verify
 ```
 
 Replace `usr-home` with the changed guest. A usr-assistant update terminates this
@@ -171,18 +169,15 @@ Installing or updating usr-assistant itself still requires a guest restart.
 
 ## Observe and recover
 
-- `airlock machine status` reads the journal even when the
-  controller is unavailable; `verify` checks running generations.
+- `airlock machine status` reads the journal even when sys-ctrl is unavailable.
+  The operator runs `sudo airlock-dom0-service verify` locally in dom0 to
+  check running generations and record completion.
 - `~/.local/share/airlock/machine-deploy/` contains agent deployment state.
   The controller keeps source candidates and observations under
   `~/.local/share/airlock/controller/` inside sys-ctrl.
-- If an interrupted transaction needs continuation, inspect status first,
-  then use `airlock machine resume` when appropriate.
-  `airlock machine rollback` restores the previous selection;
-  assess its restart effects and the user's authorized scope first.
-- The development-only `airlock-dom0-shell` provides diagnostics if needed.
-  Use read-only observation first; normal deployment uses typed controller
-  commands. Record and remove unavoidable diagnostic mutations before verify.
+- For an interrupted deployment, report the recorded operation and its restart
+  effects. The operator chooses `sudo airlock-dom0-service resume` or
+  `sudo airlock-dom0-service rollback` at the local dom0 console.
 - The installed `nix` wrapper selects the approved pool-backed private builder
   at `/rw/airlock-builder/merged`. Do not bypass it or garbage-collect the
   shared pool, dom0's store, or the builder's approved base. Repository GC

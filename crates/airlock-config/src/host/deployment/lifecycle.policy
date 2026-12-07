@@ -1,0 +1,6 @@
+# The preceding clipboard policy grants Start and Kill for each declared GUI/service pair.
+admin.vm.Start * @anyvm * deny
+admin.vm.Shutdown * @anyvm * deny
+admin.vm.Kill * @anyvm * deny
+admin.vm.Pause * @anyvm * deny
+admin.vm.Unpause * @anyvm * deny

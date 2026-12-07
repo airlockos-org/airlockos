@@ -387,7 +387,15 @@ fn run(args: Args) -> Result<Option<Vec<u8>>> {
             identity,
             confirm,
             before_expiry,
-        } => reply(c.trash_purge(&identity, &confirm, before_expiry)?),
+        } => {
+            let selected = airlock_deployment_core::purge::AuthorizedPurge::select(
+                &identity,
+                &confirm,
+                before_expiry,
+            )
+            .ok_or_else(|| anyhow::anyhow!("trash purge confirmation does not match record ID"))?;
+            reply(c.trash_purge(selected)?)
+        }
         Action::GenerationMaintenance => reply(c.generation_maintenance()?),
         Action::AdmissionPrepare { release, caller } => {
             reply(c.admission_prepare(&release, &caller)?)

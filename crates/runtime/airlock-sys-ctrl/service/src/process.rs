@@ -11,11 +11,10 @@ pub(crate) fn machine_status() -> Result<MachineStatus> {
     let mut bytes = serde_json::to_vec(&STATUS_REQUEST)?;
     bytes.push(b'\n');
 
+    let call = airlock_machine_core::services::qrexec::Call::Controller;
+    let route = format!("{}+{}", call.service(), call.argument());
     let result = run(
-        Command::new("qrexec-client-vm").args([
-            "dom0",
-            airlock_machine_core::services::qrexec::Call::Controller.service(),
-        ]),
+        Command::new("qrexec-client-vm").args(["dom0", &route]),
         Some(bytes),
         Some(Duration::from_secs(20)),
     )?;

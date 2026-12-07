@@ -2,7 +2,14 @@
 
 use super::*;
 
-/// Inspect evaluated configuration for terminal config.
+/// Extend a disposable module fixture with explicitly selected development options.
+fn extend(system: NixValue, options: NixValue) -> NixValue {
+    system
+        .select("extendModules")
+        .call(field(["modules"], NixValue::list([options])))
+}
+
+/// Inspect an isolated development terminal and the shipping deployment profiles.
 pub(super) fn terminal_configuration(inputs: NixValue) -> NixValue {
     NixValue::builtin("getFlake")
         .call(NixValue::concat_text([inputs
@@ -17,10 +24,33 @@ pub(super) fn terminal_configuration(inputs: NixValue) -> NixValue {
                         .select_segments([
                             "nixosConfigurations",
                             "airlock-domain-sys-gui-usb-gui-lab",
-                            "config",
                         ])
                         .bind(|vm| {
-                            dev_dom0_terminal_terminal_configuration_3(vm, f.clone(), usb.clone())
+                            let vm = extend(
+                                vm,
+                                field(["airlock", "devDom0Terminal", "guest", "enable"], true),
+                            )
+                            .select("config");
+                            let fixture = extend(
+                                usb.clone(),
+                                NixValue::function_attrs_open(["lib"], |args| {
+                                    let disabled = args.select("lib.mkForce").call(false);
+                                    (
+                                        Vec::<(&str, NixValue)>::new(),
+                                        field(
+                                            ["airlock"],
+                                            NixValue::record([
+                                                ("machineDeployment", field(["enable"], disabled)),
+                                                (
+                                                    "devDom0Terminal",
+                                                    field(["host", "enable"], true),
+                                                ),
+                                            ]),
+                                        ),
+                                    )
+                                }),
+                            );
+                            dev_dom0_terminal_terminal_configuration_3(vm, f.clone(), fixture)
                         })
                 })
         })

@@ -1,15 +1,67 @@
-//! Required calls between the controller, dom0 and the physical input receiver.
+//! Authorize machine observations and check installed routes between guests and dom0.
 
 use vstd::prelude::*;
 
 verus! {
 
+/// Operations that a guest may ask dom0 to inspect. Only a prune plan carries a target.
+pub enum Observation<R, T> {
+    /// Current deployment state.
+    Status,
+    /// Retired data and expiry dates.
+    TrashList,
+    /// Recorded releases and their retention state.
+    ReleaseList,
+    /// References that would block pruning this release under the supplied expiry exceptions.
+    PrunePlan(R, Vec<T>),
+}
+
+/// Classification of a decoded machine-control request before the guest transport can use it.
+pub enum GuestControl<R, T> {
+    /// The original observation, including any release and exception identities.
+    Observe(Observation<R, T>),
+    /// Complete verification, resume or roll back the current operation.
+    Recovery,
+    /// Change release retention or destroy recorded data.
+    Maintenance,
+}
+
+impl<R, T> GuestControl<R, T> {
+    /// Select the qrexec argument a client must request.
+    pub fn argument(&self) -> (arg: &'static str)
+        ensures arg@ == match self {
+            Self::Observe(_) => "status"@, Self::Recovery => "recovery"@,
+            Self::Maintenance => "maintenance"@,
+        },
+    {
+        match self {
+            Self::Observe(_) => "status", Self::Recovery => "recovery",
+            Self::Maintenance => "maintenance",
+        }
+    }
+
+    /// Guests have observation authority only. Bind the original target to the authenticated route.
+    pub fn authorize(self, caller: &str, argument: &str) -> (result: Option<Observation<R, T>>)
+        ensures result == match self {
+            Self::Observe(obs) if (caller@ == "sys-ctrl"@ || caller@ == "usr-assistant"@)
+                && argument@ == "status"@ => Some(obs),
+            _ => None,
+        },
+    {
+        match self {
+            Self::Observe(obs) if (caller == "sys-ctrl" || caller == "usr-assistant")
+                && argument == "status" => Some(obs),
+            _ => None,
+        }
+    }
+}
+
 /// A required call identifies both the protocol and which endpoint initiates it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Call {
-    /// The controller manages the machine through dom0.
+    /// The controller observes dom0 deployment state.
     Controller,
-    /// The development CLI manages the machine through dom0.
+    /// The development CLI observes dom0 deployment state.
     Assistant,
     /// Dom0 polls the configured input receiver.
     Receiver,
@@ -37,9 +89,10 @@ impl Call {
 
     /// Service argument without the Qubes separator.
     pub fn argument(self) -> (arg: &'static str)
-        ensures arg@ == match self { Self::Ready => "ready"@, Self::Retrying => "retrying"@, _ => ""@ },
+        ensures arg@ == match self { Self::Controller | Self::Assistant => "status"@, Self::Ready => "ready"@, Self::Retrying => "retrying"@, _ => ""@ },
     {
         match self {
+            Self::Controller | Self::Assistant => "status",
             Self::Ready => "ready",
             Self::Retrying => "retrying",
             _ => "",

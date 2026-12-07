@@ -62,8 +62,13 @@ enum Operation {
         #[arg(value_enum)]
         action: GuestAction,
     },
-    /// Read state or invoke an allowlisted maintenance/recovery operation.
-    MachineControl,
+    /// Observe machine state on an authenticated qrexec route.
+    MachineControl {
+        /// Source VM reported by qrexec to the installed handler.
+        caller: String,
+        /// Service argument supplied by qrexec independently of the JSON request.
+        argument: String,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -189,7 +194,7 @@ enum Response {
     /// Guest or machine deployment completed the requested stage.
     Deployment(DeploymentReply),
     /// Maintenance operation or forwarded coordinator output.
-    Control(control::ControlReply),
+    Control(Value),
 }
 
 /// Own the response stream, preserving structured failures without a second reply.
@@ -198,7 +203,7 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
         Operation::BuildPrepare => airlock_nix_core::build_cache::SCHEMA,
         Operation::MachineReceive { .. } => machine::SCHEMA,
         Operation::GuestReceive { .. } => "airlock.guest-deploy-error.v1",
-        Operation::MachineControl => control::SCHEMA,
+        Operation::MachineControl { .. } => control::SCHEMA,
     };
     let action = match request.operation {
         Operation::GuestReceive {
@@ -235,7 +240,9 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
             Operation::GuestReceive { action } => {
                 Ok(Response::Deployment(receiver.guest(action, &mut input)?))
             }
-            Operation::MachineControl => Ok(Response::Control(receiver.control(&mut input)?)),
+            Operation::MachineControl { caller, argument } => Ok(Response::Control(
+                receiver.control(&caller, &argument, &mut input)?,
+            )),
         }
     })();
 

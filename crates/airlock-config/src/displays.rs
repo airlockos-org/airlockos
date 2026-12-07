@@ -166,18 +166,6 @@ fn configuration(display: Display) -> NixValue {
             "users": users,
         });
 
-        if !matches!(display, Display::Minimal) {
-            config = config.clone().merge_attrs(nix_record! {
-                "airlock": config.select("airlock").merge_attrs(nix_record! {
-                    "devDom0Terminal": nix_record! {
-                        "guest": nix_record! {
-                            "enable": true,
-                        },
-                    },
-                }),
-            });
-        }
-
         if matches!(display, Display::Standalone) {
             let airlock = config.clone().select("airlock");
             config = config.merge_attrs(nix_record! {

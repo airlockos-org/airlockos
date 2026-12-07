@@ -28,6 +28,48 @@ pub open spec fn same_resources(r: Receipt, o: Observation) -> bool {
         && o.power@ is Halted
 }
 
+/// Exact local operator selection, including whether the retention deadline may be waived.
+pub struct AuthorizedPurge<'a> {
+    // Identity confirmed at the local command boundary.
+    id: &'a str,
+    // Early deletion is scoped to this identity.
+    before_expiry: bool,
+}
+
+impl<'a> AuthorizedPurge<'a> {
+    /// Confirmed identifier and expiry choice observed by the coordinator.
+    pub closed spec fn selection(&self) -> (Seq<char>, bool) {
+        (self.id@, self.before_expiry)
+    }
+
+    /// Require the same nonempty identity in both local command arguments.
+    pub fn select(id: &'a str, confirm: &str, before_expiry: bool) -> (out: Option<Self>)
+        ensures out.is_some() == (id@.len() > 0 && id@ == confirm@),
+            out.is_some() ==> out.unwrap().selection() == (id@, before_expiry),
+    {
+        if id.is_empty() || id != confirm { return None; }
+        Some(Self { id, before_expiry })
+    }
+
+    /// Record selected under the machine lock.
+    pub fn identity(&self) -> (id: &'a str)
+        ensures id@ == self.selection().0,
+    { self.id }
+
+    /// Whether this specific record may be removed before expiry.
+    pub fn early(&self) -> (early: bool)
+        ensures early == self.selection().1,
+    { self.before_expiry }
+
+    /// Bind this operator selection to the protected original retirement record.
+    pub fn bind(self, receipt: Receipt) -> (out: Option<ConfirmedPurge>)
+        ensures out.is_some() ==> out.unwrap()@ == receipt && eligible(receipt) && receipt.id@ == self.selection().0,
+    {
+        if self.id != receipt.id.as_str() || !is_eligible(&receipt) { return None; }
+        Some(ConfirmedPurge { receipt })
+    }
+}
+
 /// Confirmation owns the protected original trash identity; no deployment request can become this type.
 pub struct ConfirmedPurge {
     // Original confirmed record, retained unchanged through publication and cleanup.
@@ -41,15 +83,6 @@ impl View for ConfirmedPurge {
 }
 
 impl ConfirmedPurge {
-    /// Capture only a canonical protected record whose full ID was explicitly confirmed.
-    pub fn new(id: &str, confirmation: &str, receipt: Receipt) -> (out: Option<Self>)
-        ensures out.is_some() ==> out.unwrap()@ == receipt && eligible(receipt)
-            && receipt.id@ == id@ && id@ == confirmation@,
-    {
-        if id != confirmation || id != receipt.id.as_str() || !is_eligible(&receipt) { return None; }
-        Some(Self { receipt })
-    }
-
     /// A remove intent additionally requires the original UUID/volumes/generation, halted state and retired tag.
     pub fn prepare<'a>(&'a self, observed: &Observation, tags: &[String]) -> (out: Option<PurgeIntent<'a>>)
         ensures out.is_some() ==> eligible(self@) && same_resources(self@, *observed)

@@ -67,11 +67,6 @@ pub(super) fn module() -> NixValue {
                     // This privileged development VM is the Tailnet route to the lab host.
                     "allowQrexecUserSelection": true,
                 },
-                "devDom0Terminal": nix_record! {
-                    "guest": nix_record! {
-                        "enable": true,
-                    },
-                },
             },
             "networking": nix_record! {
                 "firewall": nix_record! {

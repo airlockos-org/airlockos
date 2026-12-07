@@ -38,7 +38,10 @@ fn observation() -> Observation {
 
 #[test]
 fn deletion_and_cleanup_keep_the_same_explicitly_confirmed_identity() {
-    let confirmed = ConfirmedPurge::new("42-vm", "42-vm", receipt(Status::Trashed)).unwrap();
+    let confirmed = AuthorizedPurge::select("42-vm", "42-vm", false)
+        .unwrap()
+        .bind(receipt(Status::Trashed))
+        .unwrap();
     let intent = confirmed
         .prepare(&observation(), &["airlock-retired".into()])
         .unwrap();
@@ -48,7 +51,10 @@ fn deletion_and_cleanup_keep_the_same_explicitly_confirmed_identity() {
     assert_eq!(cleanup.storage(), ("vm", "7"));
     assert_eq!(cleanup.identity(), "42-vm");
     assert!(confirmed.absent(&[]).is_none());
-    let interrupted = ConfirmedPurge::new("42-vm", "42-vm", receipt(Status::Purging)).unwrap();
+    let interrupted = AuthorizedPurge::select("42-vm", "42-vm", false)
+        .unwrap()
+        .bind(receipt(Status::Purging))
+        .unwrap();
     assert!(interrupted.absent(&["vm".into()]).is_none());
     let cleanup = interrupted.absent(&["other".into()]).unwrap();
     assert_eq!(cleanup.storage(), ("vm", "7"));
@@ -56,26 +62,44 @@ fn deletion_and_cleanup_keep_the_same_explicitly_confirmed_identity() {
 
 #[test]
 fn confirmation_canonical_identity_and_lifecycle_cannot_be_substituted() {
-    assert!(ConfirmedPurge::new("42-vm", "different", receipt(Status::Trashed)).is_none());
+    assert!(AuthorizedPurge::select("42-vm", "different", true).is_none());
     let mut other = receipt(Status::Trashed);
     other.name = "other".into();
-    assert!(ConfirmedPurge::new("42-vm", "42-vm", other).is_none());
+    assert!(
+        AuthorizedPurge::select("42-vm", "42-vm", false)
+            .unwrap()
+            .bind(other)
+            .is_none()
+    );
     let mut other = receipt(Status::Trashed);
     other.transaction = "43".into();
-    assert!(ConfirmedPurge::new("42-vm", "42-vm", other).is_none());
+    assert!(
+        AuthorizedPurge::select("42-vm", "42-vm", false)
+            .unwrap()
+            .bind(other)
+            .is_none()
+    );
     for status in [
         Status::Planned,
         Status::Retiring,
         Status::Restored,
         Status::Purged,
     ] {
-        assert!(ConfirmedPurge::new("42-vm", "42-vm", receipt(status)).is_none());
+        assert!(
+            AuthorizedPurge::select("42-vm", "42-vm", false)
+                .unwrap()
+                .bind(receipt(status))
+                .is_none()
+        );
     }
 }
 
 #[test]
 fn registered_resource_replacement_active_or_unknown_state_and_missing_tag_refuse_deletion() {
-    let confirmed = ConfirmedPurge::new("42-vm", "42-vm", receipt(Status::Purging)).unwrap();
+    let confirmed = AuthorizedPurge::select("42-vm", "42-vm", false)
+        .unwrap()
+        .bind(receipt(Status::Purging))
+        .unwrap();
     let tags = ["airlock-retired".into()];
     assert!(confirmed.prepare(&observation(), &[]).is_none());
     for substituted in 0..6 {

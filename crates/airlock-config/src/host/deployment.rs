@@ -85,6 +85,13 @@ fn metadata(context: &ModuleContext, cfg: &NixValue, engine: &NixValue) -> NixVa
                 },
             },
         },
+        "assertions": NixValue::list([nix_record! {
+            "assertion": context.config.clone().select("airlock.devDom0Terminal.host.enable").equals(false),
+            "message": "Machine deployment requires the guest-accessible dom0 terminal to be disabled.",
+        }, nix_record! {
+            "assertion": context.config.clone().select("airlock.qubes.configAccessPolicy.enable").equals(false),
+            "message": "Machine deployment requires the legacy configuration access policy to be disabled.",
+        }]),
         "system": nix_record! {
             "build": nix_record! {
                 "machineDeploymentCoordinator": engine.clone(),
@@ -129,66 +136,75 @@ fn metadata(context: &ModuleContext, cfg: &NixValue, engine: &NixValue) -> NixVa
 
 /// Install exact sudo helpers paired with Qubes caller checks for each coordinator operation.
 fn rpcs(context: &ModuleContext, engine: &NixValue) -> NixValue {
+    use Handler::{Admission, Controller, Observation};
+
+    /// Inputs accepted from qrexec by the privileged helper for a service.
+    enum Handler {
+        /// A fixed operation on the source-reviewed deployment path.
+        Controller,
+        /// A sys-ctrl admission with an explicit service argument.
+        Admission,
+        /// A machine observation carrying both transport identity and requested scope.
+        Observation,
+    }
+
     let mut files = Vec::new();
     let mut commands = Vec::new();
-    for (name, operation, accepts_argument, developer) in [
-        ("airlock.Ctrl.ReviewControl", "review-control", false, false),
-        (
-            "airlock.Ctrl.BuildPrepare",
-            "rpc build-prepare",
-            false,
-            false,
-        ),
-        ("airlock.Pool.AdmitBuild", "build-receive", true, false),
+    for (name, operation, handler) in [
+        ("airlock.Ctrl.ReviewControl", "review-control", Controller),
+        ("airlock.Ctrl.BuildPrepare", "rpc build-prepare", Controller),
+        ("airlock.Pool.AdmitBuild", "build-receive", Admission),
         (
             airlock_machine_core::services::qrexec::Call::Controller.service(),
             "rpc machine-control",
-            false,
-            true,
+            Observation,
         ),
         (
             "airlock.Ctrl.GuestPlan",
             "rpc guest-receive plan",
-            false,
-            false,
+            Controller,
         ),
         (
             "airlock.Ctrl.GuestApply",
             "rpc guest-receive apply",
-            false,
-            false,
+            Controller,
         ),
         (
             "airlock.Ctrl.MachinePlan",
             "rpc machine-receive plan",
-            false,
-            false,
+            Controller,
         ),
         (
             "airlock.Ctrl.MachineApply",
             "rpc machine-receive apply",
-            false,
-            false,
+            Controller,
         ),
         (
             "airlock.Ctrl.MachinePrepare",
             "rpc machine-receive prepare",
-            false,
-            false,
+            Controller,
         ),
         (
             "airlock.Pool.AdmitCandidate",
             "admission-receive",
-            true,
-            false,
+            Admission,
         ),
     ] {
-        let arguments = if accepts_argument {
-            r#" "$1" --caller sys-ctrl"#
-        } else {
-            ""
+        let (count, arguments, allowed, forwarded) = match handler {
+            Controller => (0_i64, "", "sys-ctrl", ""),
+            Admission => (
+                1,
+                r#" "$1" --caller sys-ctrl"#,
+                "sys-ctrl",
+                r#" "${QREXEC_SERVICE_ARGUMENT:-}""#,
+            ),
+            Observation => (
+                2,
+                r#" "$1" "$2""#,
+                "usr-assistant|sys-ctrl",
+                r#" "$QREXEC_REMOTE_DOMAIN" "${QREXEC_SERVICE_ARGUMENT:-}""#,
+            ),
         };
-        let count = if accepts_argument { 1_i64 } else { 0_i64 };
         let helper = context
             .pkgs
             .clone()
@@ -205,16 +221,6 @@ fn rpcs(context: &ModuleContext, engine: &NixValue) -> NixValue {
                 operation = operation,
                 arguments = arguments,
             ));
-        let allowed = if developer {
-            "usr-assistant|sys-ctrl"
-        } else {
-            "sys-ctrl"
-        };
-        let forwarded = if accepts_argument {
-            r#" "${QREXEC_SERVICE_ARGUMENT:-}""#
-        } else {
-            ""
-        };
         let handler = context
             .pkgs
             .clone()
@@ -267,8 +273,16 @@ fn rpcs(context: &ModuleContext, engine: &NixValue) -> NixValue {
             "qubes": nix_record! {
                 "packages": NixValue::list([
                     policy(
+                        "etc/qubes/policy.d/06-airlock-configuration.policy",
+                        include_str!("deployment/configuration.policy"),
+                    ),
+                    policy(
                         "etc/qubes/policy.d/05-airlock-retired.policy",
                         include_str!("deployment/retired.policy"),
+                    ),
+                    policy(
+                        "etc/qubes/policy.d/45-airlock-lifecycle.policy",
+                        include_str!("deployment/lifecycle.policy"),
                     ),
                     policy(
                         "etc/qubes/policy.d/43-airlock-ctrl-guest.policy",

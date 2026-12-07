@@ -35,7 +35,6 @@ admin.Events * sys-gui @tag:guivm-sys-gui allow target=dom0
 @systemDomains@
 admin.label.Get * sys-gui dom0 allow
 admin.label.Index * sys-gui dom0 allow
-admin.vm.feature.Set +keyboard-layout sys-gui sys-gui allow target=dom0
 admin.vm.property.Get * sys-gui dom0 allow
 admin.vm.volume.List * sys-gui dom0 allow
 admin.vm.device.pci.Available * sys-gui dom0 allow
@@ -62,8 +61,6 @@ admin.vmclass.List * sys-gui dom0 allow
 # Qubes Manager's domain widget consumes the global read-only CPU and
 # memory event stream. Without it, the widget retries once per second.
 admin.vm.Stats * sys-gui dom0 allow
-# Creation is a global API call, but only these VM classes are permitted.
-@classes@
 * * sys-gui dom0 deny
 
 # VM Manager and per-VM settings. In particular there is no wildcard

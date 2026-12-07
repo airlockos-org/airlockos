@@ -149,7 +149,9 @@ impl Rpc {
             .arg(common::binary("AIRLOCK_DOM0_BIN", "airlock-dom0-service"))
             .args(["rpc", "--engine", "/var/lib/airlock/bin/engine", operation])
             .env("AIRLOCK_TEST_RPC_ROOT", "/var/lib/airlock");
-        if let Some(action) = action {
+        if operation == "machine-control" {
+            command.args(["sys-ctrl", action.unwrap_or("status")]);
+        } else if let Some(action) = action {
             command.arg(action);
         }
         Ok(command)
@@ -618,80 +620,45 @@ fn namespace_guest_receiver_rejects_invalid_wire_before_authority() -> Result<()
     Ok(())
 }
 
-/// Recovery stays available without sys-ctrl; destructive maintenance requires an exact recorded target.
+/// Only observations reach the coordinator, including when privileged payloads arrive on the status route.
 #[test]
 #[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]
-fn namespace_machine_recovery_uses_fixed_actions_and_exact_confirmations() -> Result<()> {
+fn namespace_machine_control_checks_scope_before_dispatch() -> Result<()> {
     let rpc = Rpc::new()?;
-    for action in ["status", "verify", "resume", "rollback", "release-list"] {
+    for action in ["status", "trash-list", "release-list"] {
         let reply = rpc.request(
             "machine-control",
             None,
             json!({"schema":"airlock.machine-control.v1","action":action}),
             true,
         )?;
-        let calls = rpc.peers.calls()?;
-        if matches!(action, "resume" | "rollback") {
-            assert!(
-                reply["unit"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("airlock-machine-deploy-")
-            );
-            assert_eq!(calls.last().unwrap()["program"], "systemd-run");
-            assert_eq!(
-                calls.last().unwrap()["args"].as_array().unwrap().last(),
-                Some(&json!(action))
-            );
-        } else {
-            assert_eq!(reply["status"], "ready");
-            assert_eq!(calls.last().unwrap()["args"], json!([action]));
-        }
+        assert_eq!(reply["status"], "ready");
+        assert_eq!(rpc.peers.calls()?.last().unwrap()["args"], json!([action]));
     }
-    rpc.request(
-        "machine-control",
-        None,
-        json!({"schema":"airlock.machine-control.v1","action":"release-prune",
-        "release":CANDIDATE,"confirm":CANDIDATE,"allow_unexpired_trash":["123-usr-home"]}),
-        true,
-    )?;
-    assert!(
-        rpc.peers.calls()?.last().unwrap()["args"]
-            .as_array()
-            .unwrap()
-            .ends_with(&[
-                json!("release-prune"),
-                json!(CANDIDATE),
-                json!("--confirm"),
-                json!(CANDIDATE),
-                json!("--allow-unexpired-trash"),
-                json!("123-usr-home")
-            ])
-    );
-    for alias in [
-        "/var/lib/airlock/machine/candidates/./abc",
-        "/var/lib/airlock/machine/candidates//abc",
+    let before = rpc.peers.calls()?.len();
+    for (scope, body) in [
+        ("status", json!({"action":"verify"})),
+        ("status", json!({"action":"rollback"})),
+        ("recovery", json!({"action":"resume"})),
+        ("maintenance", json!({"action":"status"})),
+        (
+            "status",
+            json!({"action":"release-retain","release":CANDIDATE,"retain":"true"}),
+        ),
+        (
+            "status",
+            json!({"action":"release-prune","release":CANDIDATE,"confirm":CANDIDATE}),
+        ),
+        (
+            "status",
+            json!({"action":"trash-purge","identity":"123-vm","confirm":"123-vm","before_expiry":true}),
+        ),
     ] {
-        let before = rpc.peers.calls()?.len();
-        rpc.request("machine-control",None,json!({"schema":"airlock.machine-control.v1","action":"release-prune","release":alias,"confirm":alias}),false)?;
+        let mut request = body;
+        request["schema"] = json!("airlock.machine-control.v1");
+        rpc.request("machine-control", Some(scope), request, false)?;
         assert_eq!(rpc.peers.calls()?.len(), before);
     }
-    symlink(
-        "/var/lib/airlock/bin/engine",
-        rpc.peers.path("machine/controller"),
-    )?;
-    rpc.request(
-        "machine-control",
-        None,
-        json!({"schema":"airlock.machine-control.v1","action":"rollback"}),
-        true,
-    )?;
-    assert!(
-        rpc.peers.calls()?.last().unwrap()["args"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("/var/lib/airlock/machine/controller"))
-    );
     Ok(())
 }
 

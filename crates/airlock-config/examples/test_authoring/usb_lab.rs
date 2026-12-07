@@ -276,7 +276,6 @@ fn usb_lab_network_and_development_access_body(captures: Bindings) -> NixValue {
     let gui = captures.get("gui");
     let host = captures.get("host");
     let lab_gui = captures.get("lab_gui");
-    let policy = captures.get("policy");
     let retired_policy = captures.get("retired_policy");
 
     {
@@ -881,16 +880,10 @@ fn usb_lab_network_and_development_access_body(captures: Bindings) -> NixValue {
                 ]),
             ),
             (
-                "callers",
+                "dom0ShellHandler",
                 host.clone()
-                    .select_segments(["airlock", "devDom0Terminal", "callers"]),
-            ),
-            (
-                "policy",
-                NixValue::builtin("readFile").call(NixValue::concat_text([
-                    policy.clone().to_text(),
-                    NixValue::from("/etc/qubes/policy.d/40-airlock-dev-dom0-terminal.policy"),
-                ])),
+                    .select_segments(["environment", "etc"])
+                    .has_attr("qubes-rpc/airlock.DevDom0Shell"),
             ),
             (
                 "capturePolicy",
@@ -951,7 +944,7 @@ fn usb_lab_network_and_development_access_body(captures: Bindings) -> NixValue {
 
 /// Build the usb lab test usb lab routes usr assistant through firewall and retains development
 /// access contribution using the caller supplied deferred values.
-fn usb_lab_network_and_development_access_2(policy: NixValue, captures: Bindings) -> NixValue {
+fn usb_lab_network_and_development_access_2(captures: Bindings) -> NixValue {
     let ctrl = captures.get("ctrl");
     let dev = captures.get("dev");
     let gui = captures.get("gui");
@@ -980,7 +973,6 @@ fn usb_lab_network_and_development_access_2(policy: NixValue, captures: Bindings
                 ("gui", gui.clone()),
                 ("host", host.clone()),
                 ("lab_gui", lab_gui.clone()),
-                ("policy", policy.clone()),
                 ("retired_policy", retired_policy.clone()),
             ]))
         })
@@ -995,31 +987,13 @@ fn usb_lab_network_and_development_access_3(
     host: NixValue,
     lab_gui: NixValue,
 ) -> NixValue {
-    NixValue::builtin("head")
-        .call(
-            NixValue::builtin("filter")
-                .call(NixValue::function(|package| {
-                    package
-                        .attr_or("name", "")
-                        .equals("airlock-dev-dom0-terminal-policy")
-                }))
-                .call(
-                    host.clone()
-                        .select_segments(["virtualisation", "qubes", "packages"]),
-                ),
-        )
-        .bind(|policy| {
-            usb_lab_network_and_development_access_2(
-                policy,
-                Bindings::new([
-                    ("ctrl", ctrl.clone()),
-                    ("dev", dev.clone()),
-                    ("gui", gui.clone()),
-                    ("host", host.clone()),
-                    ("lab_gui", lab_gui.clone()),
-                ]),
-            )
-        })
+    usb_lab_network_and_development_access_2(Bindings::new([
+        ("ctrl", ctrl),
+        ("dev", dev),
+        ("gui", gui),
+        ("host", host),
+        ("lab_gui", lab_gui),
+    ]))
 }
 
 /// Bind the lab GUI configuration for the shared network and development report.

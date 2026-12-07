@@ -65,7 +65,6 @@ compare it with the checkout, including committed and uncommitted changes:
 
 ```sh
 make machine-status DEPLOY_TARGET=user@TARGET
-make machine-verify DEPLOY_TARGET=user@TARGET
 ```
 
 Before the first deployment, a freshly flashed machine reports `image-baseline`
@@ -99,17 +98,18 @@ before applying:
 ```sh
 make machine-apply DEPLOY_TARGET=user@TARGET
 make machine-status DEPLOY_TARGET=user@TARGET
-make machine-verify DEPLOY_TARGET=user@TARGET
 ```
 
 Activation uses a detached dom0 worker. Restarting usr-assistant can disconnect
 the client while deployment continues. Reconnect and check the worker outcome.
-If dom0 requires a reboot, verify again after restarting the machine. A build,
-approval, or accepted submission does not establish a verified deployment.
-
-For recovery, inspect status before `make machine-resume` or
-`make machine-rollback`, using the same `DEPLOY_TARGET`. Rollback changes system
-software and configuration; it does not reverse private application data.
+If dom0 requires a reboot, check status again after restarting the machine.
+From the local dom0 console, run `sudo airlock-dom0-service verify` to record
+completion. For an interrupted deployment, inspect its status and choose
+`sudo airlock-dom0-service resume` or `sudo airlock-dom0-service rollback`.
+Rollback restores system software and configuration. Private application data
+keeps its current contents. Release retention, pruning and trash purge also
+require the local dom0 console. Guests can list releases and trash and inspect
+a release prune plan.
 
 ## QEMU lab and nested-VM checks
 

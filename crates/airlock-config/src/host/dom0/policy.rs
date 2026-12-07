@@ -33,15 +33,6 @@ pub(super) fn gui(context: &ModuleContext) -> NixValue {
             .into()
         }))
         .call(domains);
-    let classes = ["AppVM", "StandaloneVM", "TemplateVM"]
-        .map(|class| {
-            format!(
-                r#"admin.vm.Create.{class} * sys-gui dom0 allow
-admin.vm.CreateInPool.{class} * sys-gui dom0 allow
-"#
-            )
-        })
-        .join("\n");
     let methods = methods::METHODS
         .iter()
         .map(|method| format!("{method} * sys-gui @anyvm allow target=dom0"))
@@ -51,7 +42,6 @@ admin.vm.CreateInPool.{class} * sys-gui dom0 allow
         include_str!("gui.policy"),
         [
             ("systemDomains", system_domains),
-            ("classes", classes.into()),
             ("methods", methods.into()),
         ],
     );

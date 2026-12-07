@@ -587,7 +587,7 @@ impl Machine {
         fs::create_dir_all(self.path("qubes-policy.d"))?;
         fs::write(
             self.path("qubes-policy.d/05-airlock-retired.policy"),
-            "* * @tag:airlock-retired @anyvm deny\n",
+            "* * @tag:airlock-retired * deny\n",
         )?;
         Ok(topology)
     }

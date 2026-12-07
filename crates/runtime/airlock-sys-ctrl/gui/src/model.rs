@@ -741,7 +741,7 @@ pub fn memory() -> Memory {
 
 /// Return the policy lines installed by the host component.
 pub fn rules() -> &'static [&'static str] {
-    &["airlock.Ctrl.MachineControl + sys-ctrl dom0 allow"]
+    &["airlock.Ctrl.MachineControl +status sys-ctrl dom0 allow"]
 }
 "#,
                 r#"//! Declare explicit Qubes permissions for controller operations.
@@ -749,7 +749,7 @@ pub fn rules() -> &'static [&'static str] {
 /// Return the policy lines installed by the host component.
 pub fn rules() -> &'static [&'static str] {
     &[
-        "airlock.Ctrl.MachineControl + sys-ctrl dom0 allow",
+        "airlock.Ctrl.MachineControl +status sys-ctrl dom0 allow",
         "qubes.OpenURL * usr-home @dispvm ask",
     ]
 }

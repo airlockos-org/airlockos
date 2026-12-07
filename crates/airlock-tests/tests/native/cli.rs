@@ -156,22 +156,15 @@ fn cli_help_and_invalid_requests_have_no_runtime_side_effects() -> Result<()> {
     Ok(())
 }
 
-/// Machine observation and recovery use the fixed dom0 RPC; maintenance preserves exact target and field types.
+/// Observations preserve exact targets. Recovery and destructive maintenance require local dom0.
 #[test]
 fn cli_control_uses_fixed_authority_and_typed_targets() -> Result<()> {
     let cli = Cli::new()?;
-    for action in [
-        "status",
-        "verify",
-        "resume",
-        "rollback",
-        "trash-list",
-        "release-list",
-    ] {
+    for action in ["status", "trash-list", "release-list"] {
         common::run(&mut cli.command(&["machine", action]), None)?.checked()?;
         assert_eq!(
             cli.request()?,
-            json!({"args": ["dom0", "airlock.Ctrl.MachineControl"],
+            json!({"args": ["dom0", "airlock.Ctrl.MachineControl+status"],
             "request": {"schema": "airlock.machine-control.v1", "action": action}})
         );
     }
@@ -205,11 +198,17 @@ fn cli_control_uses_fixed_authority_and_typed_targets() -> Result<()> {
     ] {
         let mut arguments = vec!["machine", action];
         arguments.extend(options);
+        if action != "release-prune-plan" {
+            fs::remove_file(cli.path("rpc.json")).ok();
+            let output = common::run(&mut cli.command(&arguments), None)?;
+            assert!(!output.status.success() && !cli.path("rpc.json").exists());
+            continue;
+        }
         common::run(&mut cli.command(&arguments), None)?.checked()?;
         let record = cli.request()?;
         assert_eq!(
             record["args"],
-            json!(["dom0", "airlock.Ctrl.MachineControl"])
+            json!(["dom0", "airlock.Ctrl.MachineControl+status"])
         );
         let mut expected = json!({"schema": "airlock.machine-control.v1", "action": action});
         expected
@@ -217,6 +216,10 @@ fn cli_control_uses_fixed_authority_and_typed_targets() -> Result<()> {
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
         assert_eq!(record["request"], expected);
+    }
+    for action in ["verify", "resume", "rollback"] {
+        let output = common::run(&mut cli.command(&["machine", action]), None)?;
+        assert!(!output.status.success() && !cli.path("rpc.json").exists());
     }
     let identity = "a".repeat(32);
     common::run(
@@ -257,7 +260,7 @@ fn cli_streams_control_output_and_preserves_controller_exit() -> Result<()> {
     assert_eq!(output.stderr, b"diagnostic\n");
     let started = std::time::Instant::now();
     let mut process = Dialogue::spawn(
-        cli.command(&["machine", "verify"])
+        cli.command(&["machine", "status"])
             .env("AIRLOCK_TEST_SUBMISSION_DELAY", "2000"),
     )?;
     assert_eq!(

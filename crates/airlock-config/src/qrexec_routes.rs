@@ -10,6 +10,12 @@ use rusix::{
 pub(crate) fn host(context: &ModuleContext, workspace: &Workspace) -> NixValue {
     let domains = context.config.clone().select("airlock.qubes.domains");
     let qubes = context.config.clone().select("airlock.qubes.enable");
+    let deployment = context
+        .config
+        .clone()
+        .select("airlock")
+        .attr_or("machineDeployment", nix_record! {})
+        .attr_or("enable", false);
     let sender = context.config.clone().select("airlock.inputProxy.sender");
     let enabled = sender.clone().select("enable");
     let target = sender.select("target");
@@ -20,14 +26,16 @@ pub(crate) fn host(context: &ModuleContext, workspace: &Workspace) -> NixValue {
         "checker": Application::Cli.build(&context.pkgs, workspace).as_expression(),
         "python": context.pkgs.clone().select("python3.withPackages").call(NixValue::function(|pkgs| NixValue::list([pkgs.select("qubes-core-qrexec")]))),
         "hostEtc": context.config.clone().select("system.build.etc"),
+        "deployment": deployment.clone(),
         "inputTarget": NixValue::if_else(enabled.clone(), target, ""),
         "inputSystem": NixValue::if_else(enabled.clone(), guest.select("backend.system.source"), ""),
     }).call(r#"
         args=()
+        if [ -n "$deployment" ]; then args+=(--deployment); fi
         if [ -n "$inputTarget" ]; then args+=(--input-target "$inputTarget" --input-system "$inputSystem"); fi
         "$checker/bin/airlock" check-qrexec-routes "$hostEtc/etc" "$python/bin/python3" "${args[@]}"
         touch "$out"
     "#);
     nix_record! { "system": nix_record! { "checks": context.lib.clone().select("optional")
-    .call(enabled.or(qubes)).call(check) } }
+    .call(enabled.or(qubes).or(deployment)).call(check) } }
 }

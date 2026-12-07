@@ -322,12 +322,6 @@ fn normal(
                     "target": host.updates_proxy.as_ref().map_or("", |vm| vm.as_str()),
                 },
             },
-            "devDom0Terminal": nix_record! {
-                "host": nix_record! {
-                    "enable": true,
-                },
-                "callers": force(NixValue::list([assistant.into()])),
-            },
             "poolAdmission": nix_record! {
                 "enable": true,
                 "caller": host.controller.as_str(),
@@ -367,7 +361,7 @@ fn normal(
                         r#"
                 experimental general USB lab
                 sys-net owns physical networking; {route}
-                run: tailscale ssh user@{assistant}; then airlock-dom0-shell
+                Inspect deployment status with tailscale ssh user@{assistant} airlock machine status
             "#,
                         assistant = assistant,
                         route = route,
