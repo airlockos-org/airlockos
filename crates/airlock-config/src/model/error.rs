@@ -15,6 +15,13 @@ pub enum AuthoringError {
         /// Explanation naming the invalid source or contract.
         reason: String,
     },
+    /// A settings grant contains a field that cannot be a literal Qubes argument.
+    InvalidSettingsRead {
+        /// Requesting VM.
+        reader: String,
+        /// VM whose settings were requested.
+        target: String,
+    },
     /// A custom feature name is invalid or would replace a role-owned invariant.
     InvalidFeature {
         /// VM whose additional feature was rejected.
@@ -102,6 +109,10 @@ impl fmt::Display for AuthoringError {
             Self::InvalidDiagnostics { reason } => {
                 write!(formatter, "invalid diagnostics: {reason}")
             }
+            Self::InvalidSettingsRead { reader, target } => write!(
+                formatter,
+                "{reader} -> {target}: settings field must be a literal Qubes key"
+            ),
             Self::InvalidFeature { vm, name } => {
                 write!(formatter, "{vm}: invalid or role-owned feature {name}")
             }

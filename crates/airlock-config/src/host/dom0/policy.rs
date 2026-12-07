@@ -1,55 +1,66 @@
-//! Declare the GUI VM's explicit Qubes control rights without permitting host administration.
+//! Install the desktop RPCs and compile settings permissions from the selected machine.
 
-#[path = "policy_methods.rs"]
-mod methods;
+use airlock_build::{Application, Workspace};
+use rusix::{
+    interop::raw::{NixRepresentation, NixValue},
+    nix_record,
+    nixos::ModuleContext,
+};
 
-use airlock_build::script::substitute;
-use rusix::{interop::raw::NixValue, nix_text, nixos::ModuleContext};
-
-/// Build Qubes Manager policy from explicit API methods and the declared system VM identities.
+/// Install desktop services independently of the settings-read policy.
 pub(super) fn gui(context: &ModuleContext) -> NixValue {
-    let domains = context
-        .lib
-        .clone()
-        .select("filter")
-        .call(context.lib.clone().select("hasPrefix").call("sys-"))
-        .call(
-            NixValue::builtin("attrNames")
-                .call(context.config.clone().select("airlock.qubes.domains")),
-        );
-    let system_domains = context
-        .lib
-        .clone()
-        .select("concatMapStringsSep")
-        .call("\n")
-        .call(NixValue::function(|domain| {
-            nix_text!(
-                r#"
-            admin.vm.List * sys-gui {domain} allow target=dom0
-            admin.Events * sys-gui {domain} allow target=dom0
-        "#,
-                domain = domain,
-            )
-            .into()
-        }))
-        .call(domains);
-    let methods = methods::METHODS
-        .iter()
-        .map(|method| format!("{method} * sys-gui @anyvm allow target=dom0"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let text = substitute(
-        include_str!("gui.policy"),
-        [
-            ("systemDomains", system_domains),
-            ("methods", methods.into()),
-        ],
-    );
-
     context
         .pkgs
         .clone()
         .select("writeTextDir")
         .call("etc/qubes/policy.d/50-airlock-sys-gui.policy")
-        .call(text)
+        .call(include_str!("gui.policy"))
+}
+
+/// The same immutable declarations are installed for conformance checking and compiled for Qubes.
+pub(super) fn settings(context: &ModuleContext, workspace: &Workspace) -> NixValue {
+    let cfg = context.config.clone().select("airlock");
+    let qubes = cfg.clone().select("qubes");
+    let domains = qubes.clone().select("domains");
+    let default_gui = qubes
+        .select("prefs")
+        .attr_or("default_guivm", NixValue::null());
+    let assignments = context
+        .lib
+        .clone()
+        .select("mapAttrs")
+        .call(NixValue::function(|_| {
+            NixValue::function(|domain| {
+                let gui = domain
+                    .attr_or("prefs", nix_record! {})
+                    .attr_or("guivm", default_gui.clone());
+                NixValue::if_else(gui.clone().equals(""), NixValue::null(), gui)
+            })
+        }))
+        .call(domains.clone());
+    let clips = context
+        .config
+        .clone()
+        .select("environment.etc")
+        .attr_or("airlock/clipboards.json", nix_record! {})
+        .attr_or("text", "[]");
+    let contract = context.pkgs.clone().select("writeText").call("airlock-settings-reads.json")
+        .call(NixValue::builtin("toJSON").call(nix_record! {
+            "domains": assignments,
+            "gui": NixValue::if_else(cfg.clone().select("dom0.gui.enable").and(domains.has_attr("sys-gui")), "sys-gui", NixValue::null()),
+            "clipboards": NixValue::builtin("fromJSON").call(clips),
+            "grants": cfg.select("dom0.settingsReads"),
+        }));
+    let package = context.pkgs.clone().select("runCommand").call("airlock-settings-policy")
+        .call(nix_record! {
+            "compiler": Application::Cli.build(&context.pkgs, workspace).as_expression(),
+            "contract": contract.clone(),
+        }).call(r#"
+            mkdir -p "$out/etc/qubes/policy.d"
+            "$compiler/bin/airlock" render-settings-policy "$contract" > "$out/etc/qubes/policy.d/07-airlock-settings.policy"
+        "#);
+    nix_record! {
+        "environment": nix_record! { "etc": nix_record! { "airlock/settings-reads.json": nix_record! { "source": contract } } },
+        "virtualisation": nix_record! { "qubes": nix_record! { "packages": NixValue::list([package]) } },
+    }
 }

@@ -14,3 +14,5 @@ pub mod screen_capture;
 
 /// Connect a designated diagnostic client to declared VM and host evidence.
 pub mod diagnostics;
+
+pub(crate) mod manager;

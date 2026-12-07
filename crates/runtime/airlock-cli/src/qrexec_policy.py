@@ -1,12 +1,14 @@
 """Evaluate the installed policy once for every checked route and policy-selected argument."""
+import copy
 import json
 import sys
 from pathlib import Path
+from functools import lru_cache
 
 from qrexec.exc import AccessDenied
 from qrexec.policy import parser, parser_compat
 
-etc, managed, inventory, protected, service, argument = sys.argv[1:]
+etc, managed, inventory, protected, service, argument, settings_path = sys.argv[1:]
 etc = Path(etc)
 
 
@@ -46,12 +48,20 @@ domains["dom0"]["uuid"] = "00000000-0000-0000-0000-000000000000"
 policy = InstalledPolicy(policy_path=Path(managed))
 
 
+@lru_cache(maxsize=None)
+def service_policy(method):
+    # Preserve the daemon's first-match order and matcher while skipping unrelated services.
+    selected = copy.copy(policy)
+    selected.rules = list(policy.find_rules_for_service(method))
+    return selected
+
+
 def check_route(source, target, method, arg, allow):
     request = parser.Request(method, arg, source, target, system_info={"domains": domains})
     # Only an explicit deny or absence of a matching rule establishes denial. An ask,
     # broken redirect or unknown runtime attribute cannot establish it.
     try:
-        rule = policy.find_matching_rule(request)
+        rule = service_policy(method).find_matching_rule(request)
     except AccessDenied:
         rule = None
     if allow:
@@ -66,9 +76,10 @@ def check_route(source, target, method, arg, allow):
     sys.exit(f"{source} -> {target} {method}{arg}: expected {expected}, got {actual}")
 
 
-def policy_arguments(method):
+def policy_arguments(method, declared=()):
     # Literal arguments and one value matching only wildcards cover the Qubes argument grammar.
     args = {rule.argument for rule in policy.find_rules_for_service(method) if rule.argument}
+    args.update(declared)
     args.add("+")
     if method == service:
         args.update(("+" + argument, "+recovery", "+maintenance"))
@@ -76,6 +87,55 @@ def policy_arguments(method):
     while other in args:
         other += "x"
     return args | {other}
+
+
+reads = {"admin.Events", "admin.vm.Stats", "admin.vm.List", "admin.vm.CurrentState",
+         "admin.vmclass.List", "admin.vm.device.pci.Available", "admin.vm.device.mic.Available"}
+for prefix, names in {
+    "admin.vm.property": ("List", "Get", "GetAll", "Help", "GetDefault"),
+    "admin.property": ("List", "Get", "GetAll", "GetDefault"),
+    "admin.vm.feature": ("List", "Get", "CheckWithTemplate", "CheckWithNetvm", "CheckWithAdminVM"),
+    "admin.vm.volume": ("List", "Info", "ListSnapshots"),
+    "admin.vm.tag": ("List",), "admin.vm.firewall": ("Get",),
+    "admin.pool": ("List", "Info", "UsageDetails", "ListDrivers"),
+    "admin.label": ("List", "Index", "Get"),
+}.items():
+    reads.update(f"{prefix}.{name}" for name in names)
+
+expected = {}
+for route in json.loads(Path(settings_path).read_text()):
+    expected.setdefault(route["method"], {}).setdefault(
+        (route["reader"], route["target"]), set()
+    ).add(route["argument"])
+
+for method in sorted(reads | expected.keys()):
+    pairs = expected.get(method, {})
+    args = policy_arguments(method, {a for fields in pairs.values() for a in fields if a != "*"})
+    # No positive rule for a future VM, tag, class or disposable target may precede
+    # the catch-all denial. Only dom0 itself is outside guest permission checks.
+    for rule in service_policy(method).rules:
+        if isinstance(rule.action, parser.Deny):
+            if rule.argument is None and str(rule.source) == "@anyvm" and str(rule.target) == "*":
+                break
+            continue
+        if parser.is_dom0(str(rule.source)):
+            continue
+        if str(rule.source) not in classes or not (
+            parser.is_dom0(str(rule.target)) or str(rule.target) in classes
+        ):
+            sys.exit(f"{method}: unbounded settings rule at {rule.filepath}:{rule.lineno}")
+    for source in classes.keys() - {"dom0"}:
+        for target in [*classes, "@default", "@dispvm"]:
+            grants = pairs.get((source, target), set())
+            for arg in args:
+                check_route(source, target, method, arg, "*" in grants or arg in grants)
+    if protected == "deployment":
+        for (reader, target), fields in pairs.items():
+            for endpoint in {reader, target} - {"dom0"}:
+                domains[endpoint]["tags"].retired = True
+                for arg in args if "*" in fields else fields:
+                    check_route(reader, target, method, arg, False)
+                domains[endpoint]["tags"].retired = False
 
 
 observers = {"sys-ctrl", "usr-assistant"}
@@ -98,18 +158,6 @@ if protected == "deployment":
                      for kind in ("AppVM", "StandaloneVM", "TemplateVM", "DispVM"))
     # Unrecognized Admin API grants must fail the build even if Qubes introduces a
     # new method. A service mentioned only in an empty !include has no effective rule.
-    reads = {"admin.Events", "admin.vm.Stats", "admin.vm.List", "admin.vm.CurrentState",
-             "admin.vmclass.List", "admin.vm.device.pci.Available", "admin.vm.device.mic.Available"}
-    for prefix, names in {
-        "admin.vm.property": ("List", "Get", "GetAll", "Help", "GetDefault"),
-        "admin.property": ("List", "Get", "GetAll", "GetDefault"),
-        "admin.vm.feature": ("List", "Get", "CheckWithTemplate", "CheckWithNetvm", "CheckWithAdminVM"),
-        "admin.vm.volume": ("List", "Info", "ListSnapshots"),
-        "admin.vm.tag": ("List",), "admin.vm.firewall": ("Get",),
-        "admin.pool": ("List", "Info", "UsageDetails", "ListDrivers"),
-        "admin.label": ("List", "Index", "Get"),
-    }.items():
-        reads.update(f"{prefix}.{name}" for name in names)
     mutations.update(rule.service for rule in policy.rules
                      if rule.service and rule.service.startswith("admin.") and rule.service not in reads)
     unknown = "admin.AirlockCheck"
@@ -122,10 +170,6 @@ if protected == "deployment":
     if "sys-ctrl" in classes:
         for method in reviewed:
             check_route("sys-ctrl", "dom0", method, "+", True)
-    if "sys-gui" in classes and (Path(managed) / "50-airlock-sys-gui.policy").exists():
-        for target in classes:
-            check_route("sys-gui", target, "admin.vm.CurrentState", "+", True)
-            check_route("sys-gui", target, "admin.vm.property.Get", "+netvm", True)
     local.update(reviewed)
     for method in sorted(local | mutations):
         args = policy_arguments(method)

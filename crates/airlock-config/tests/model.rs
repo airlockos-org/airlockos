@@ -775,6 +775,15 @@ fn capture_contribution_retains_declaration_identity() {
     for scenario in ["missing", "foreign", "same-name", "valid"] {
         let mut f = fixture();
         f.gui.add_module(desktop::gnome());
+        let base_modules = f
+            .machine
+            .finish()
+            .unwrap()
+            .vms()
+            .find(|vm| vm.name == *f.gui.name())
+            .unwrap()
+            .modules
+            .len();
 
         match scenario {
             "missing" | "valid" => {
@@ -787,7 +796,7 @@ fn capture_contribution_retains_declaration_identity() {
                         .vms()
                         .find(|vm| vm.name.as_str() == "sys-gui")
                         .unwrap();
-                    assert_eq!(gui.modules.len(), 2);
+                    assert_eq!(gui.modules.len(), base_modules + 1);
                 } else {
                     dependency_error(
                         f.machine.finish().err().expect("invalid machine"),
@@ -1159,4 +1168,34 @@ fn hermit_scratch_capacity_is_explicit_and_bounded() {
         }
     ));
     assert_eq!(vm.settings.root_image.0, 0);
+}
+
+/// A settings permission binds two registered identities and a literal field in this machine.
+#[test]
+fn settings_read_requires_owned_endpoints_and_a_literal_field() {
+    use model::SettingsRead;
+    let mut f = fixture();
+    let foreign = fixture();
+    let unregistered = declarations();
+    let xid = SettingsRead::Property("xid".into());
+    assert!(
+        f.machine
+            .allow_settings_read(&f.gui, &f.home, xid.clone())
+            .is_ok()
+    );
+    assert!(matches!(
+        f.machine
+            .allow_settings_read(&foreign.gui, &f.home, xid.clone()),
+        Err(Error::ForeignMachine { .. })
+    ));
+    assert!(matches!(
+        f.machine
+            .allow_settings_read(&f.gui, &unregistered.home, xid),
+        Err(Error::MissingDependency { .. })
+    ));
+    assert!(
+        f.machine
+            .allow_settings_read(&f.gui, &f.home, SettingsRead::Feature("*".into()))
+            .is_err()
+    );
 }

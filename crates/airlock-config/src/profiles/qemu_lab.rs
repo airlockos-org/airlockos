@@ -2,7 +2,7 @@
 //! The virtual display uses the existing Qubes relay; VM services and policy use normal components.
 
 use crate::model::{
-    AuthoringError, GiB, HermitApplication, Machine, MachineSnapshot, Memory, MiB, Vm,
+    AuthoringError, GiB, HermitApplication, Machine, MachineSnapshot, Memory, MiB, SettingsRead, Vm,
 };
 use rusix::{
     nix_record,
@@ -45,6 +45,7 @@ pub(crate) fn with_firewall_settings(
         )?;
     }
     machine.add(&native_firewall)?;
+    let mut clients = Vec::new();
     for name in ["usr-firewall-a", "usr-firewall-b"] {
         let client = Vm::command(name, &native_firewall, GiB(1))?;
         client.set_memory(Memory::Fixed(MiB(512)));
@@ -52,6 +53,7 @@ pub(crate) fn with_firewall_settings(
         client.set_feature("ipv6", "1")?;
         client.add_module(network_diagnostics());
         machine.add(&client)?;
+        clients.push(client);
     }
 
     let home = Vm::personal("usr-home", &native_firewall, GiB(4))?;
@@ -105,6 +107,18 @@ pub(crate) fn with_firewall_settings(
     machine.add(&clipboard)?;
     crate::components::clipboard::connect(&gui, &clipboard);
     crate::components::diagnostics::enable(&mut machine, &assistant);
+    for client in &clients {
+        machine.allow_settings_read(&gui, client, SettingsRead::Manager)?;
+    }
+    machine.allow_settings_read(&gui, &network, SettingsRead::Manager)?;
+    machine.allow_settings_read(&gui, &firewall, SettingsRead::Manager)?;
+    machine.allow_settings_read(&gui, &native_firewall, SettingsRead::Manager)?;
+    machine.allow_settings_read(&gui, &home, SettingsRead::Manager)?;
+    machine.allow_settings_read(&gui, &work, SettingsRead::Manager)?;
+    machine.allow_settings_read(&gui, &gui, SettingsRead::Manager)?;
+    machine.allow_settings_read(&gui, &controller, SettingsRead::Manager)?;
+    machine.allow_settings_read(&gui, &assistant, SettingsRead::Manager)?;
+    machine.allow_settings_read(&gui, &clipboard, SettingsRead::Manager)?;
     machine.set_host(&gui, &native_firewall, &controller);
     machine.set_updates_proxy(&firewall);
     machine.finish()

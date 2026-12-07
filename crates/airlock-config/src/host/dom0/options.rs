@@ -81,6 +81,11 @@ pub(super) fn declarations(context: &ModuleContext) -> NixValue {
                 },
                 "dom0": nix_record! {
                     "enable": enable("the Airlock Qubes-on-NixOS control domain"),
+                    "settingsReads": option(
+                        lib.clone().select("types.listOf").call(lib.clone().select("types.attrs")),
+                        NixValue::list([]),
+                        "Reviewed settings reads for exact guest pairs, decoded by the settings policy compiler.",
+                    ),
                     "user": option(
                         string.clone(),
                         "airlock".into(),

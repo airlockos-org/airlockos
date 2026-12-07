@@ -9,13 +9,15 @@ use airlock_machine_core::{
 };
 use airlock_nix_core::identity::GuestName as VmName;
 use rusix::{IntoRusixValue, nixos::NixosModule};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod error;
 
 #[cfg(doctest)]
 mod type_constraints;
 
+use airlock_machine_core::settings::Grant;
+pub use airlock_machine_core::settings::SettingsRead;
 pub use error::AuthoringError;
 
 /// Editable native firewall resource settings, validated before topology generation.
@@ -1061,6 +1063,8 @@ pub enum HostPlatform {
 /// A validated machine configuration detached from all editable handles.
 /// Only `Machine::finish` can construct it; consumers receive shared read-only views.
 pub struct MachineSnapshot {
+    /// Reviewed settings permissions for named readers and targets.
+    settings_reads: BTreeSet<Grant>,
     /// Identity of the builder that registered the captured declarations.
     owner: Rc<()>,
     /// Complete VM configurations captured in registration order.
@@ -1076,6 +1080,34 @@ pub struct MachineSnapshot {
 }
 
 impl MachineSnapshot {
+    /// Supply permissions only for endpoints selected by this boot profile.
+    pub(crate) fn settings_module(&self) -> rusix::interop::raw::NixValue {
+        use rusix::{
+            interop::raw::NixValue,
+            nix_record,
+            nixos::{ContextualModule, ModuleBody},
+        };
+        ContextualModule::new(|ctx| {
+            let domains = ctx.config.clone().select("airlock.qubes.domains");
+            let grants = self.settings_reads.iter().map(|grant| {
+                let selected = domains
+                    .clone()
+                    .has_attr(grant.reader.as_str())
+                    .and(domains.clone().has_attr(grant.target.as_str()));
+                let json = serde_json::to_string(grant).expect("settings grant serializes");
+                ctx.lib
+                    .clone()
+                    .select("optional")
+                    .call(selected)
+                    .call(NixValue::builtin("fromJSON").call(json))
+            });
+            ModuleBody::new(nix_record! { "airlock": nix_record! { "dom0": nix_record! {
+                "settingsReads": NixValue::concat_lists(grants.collect::<Vec<_>>()),
+            } } })
+        })
+        .into_expression()
+    }
+
     /// Borrow configured GUI clipboards with their exact admitted participants.
     pub fn clipboard_connections(&self) -> &[ClipboardConnection] {
         &self.clipboards
@@ -1167,6 +1199,8 @@ impl MachineSnapshot {
 /// own application without confusing that reference with a network startup cycle.
 #[derive(Default)]
 pub struct Machine {
+    /// Reviewed settings permissions for named readers and targets.
+    settings_reads: BTreeSet<Grant>,
     /// Unique identity retained by registered declarations, even after this builder drops.
     owner: Rc<()>,
     /// Registered declarations, never exposed for mutation or unchecked export.
@@ -1182,6 +1216,37 @@ pub struct Machine {
 }
 
 impl Machine {
+    /// Grant one reader a setting or the Manager view of one registered VM.
+    pub fn allow_settings_read<R, B, T, U>(
+        &mut self,
+        reader: &VmHandle<R, B>,
+        target: &VmHandle<T, U>,
+        read: SettingsRead,
+    ) -> Result<(), AuthoringError> {
+        self.check_reference(
+            reader.name().as_str(),
+            "settings reader",
+            &reader.reference.definition,
+        )?;
+        self.check_reference(
+            reader.name().as_str(),
+            "settings target",
+            &target.reference.definition,
+        )?;
+        if !read.valid() {
+            return Err(AuthoringError::InvalidSettingsRead {
+                reader: reader.name().to_string(),
+                target: target.name().to_string(),
+            });
+        }
+        self.settings_reads.insert(Grant {
+            reader: reader.name().clone(),
+            target: target.name().clone(),
+            read,
+        });
+        Ok(())
+    }
+
     /// Designate the diagnostic client without granting permissions until finalization and deployment.
     pub(crate) fn set_diagnostic_observer<R>(&mut self, observer: &VmHandle<R>) {
         self.diagnostic_observer = Some(observer.reference.clone());
@@ -1435,7 +1500,21 @@ impl Machine {
                 });
             }
             let guivm = self.resolve_gui(vm, host.as_ref())?;
-            vms.push(vm.snapshot(guivm));
+            let mut snapshot = vm.snapshot(guivm);
+            if matches!(snapshot.role, Role::Gui { .. }) {
+                let targets = self
+                    .settings_reads
+                    .iter()
+                    .filter(|grant| {
+                        grant.reader == snapshot.name && grant.read == SettingsRead::Manager
+                    })
+                    .map(|grant| grant.target.to_string())
+                    .collect();
+                snapshot
+                    .modules
+                    .push(crate::components::manager::widget(targets));
+            }
+            vms.push(snapshot);
         }
 
         let publishers = self
@@ -1465,6 +1544,7 @@ impl Machine {
         )?;
 
         let snapshot = MachineSnapshot {
+            settings_reads: self.settings_reads.clone(),
             owner: Rc::clone(&self.owner),
             vms,
             host,

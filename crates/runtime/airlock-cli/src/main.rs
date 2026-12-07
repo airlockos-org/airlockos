@@ -22,6 +22,9 @@ fn main() -> ExitCode {
     let _program = args.next();
 
     match args.next() {
+        Some(command) if command == "render-settings-policy" => qrexec_routes::render_from(
+            std::iter::once("airlock render-settings-policy".into()).chain(args),
+        ),
         Some(command) if command == "check-network-routes" => network_routes::main_from(
             std::iter::once("airlock check-network-routes".into()).chain(args),
         ),
@@ -72,6 +75,7 @@ fn help() {
 Usage: airlock <COMMAND>
 
 Commands:
+  render-settings-policy Compile the selected machine’s settings read permissions
   check-boot-units Validate an installed systemd startup transaction offline
   check-network-routes Validate installed NetVM paths and provider systems
   check-qrexec-routes Validate required inter-VM calls against installed handlers and policy

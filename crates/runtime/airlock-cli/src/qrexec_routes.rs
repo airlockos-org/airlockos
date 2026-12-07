@@ -1,11 +1,12 @@
 //! Check the selected guests and the policy which dom0 installs for their calls.
 
 use airlock_machine_core::{
-    model::QrexecPolicy,
+    model::{QrexecPolicy, VmReference},
     services::{
         policy_filename,
         qrexec::{Call, CheckedRoutes},
     },
+    settings::SettingsPolicy,
 };
 use airlock_machine_planning::ipc_policy::CheckedPolicy;
 use airlock_nix_core::{identity::GuestName, store_path::StorePath};
@@ -39,12 +40,55 @@ struct Request {
     input_system: Option<StorePath>,
 }
 
+#[derive(Parser)]
+struct Render {
+    /// Frozen machine settings declarations selected by dom0.
+    contract: PathBuf,
+}
+
+/// Read the same typed declarations for the policy compiler and installed-directory check.
+fn settings(path: &Path) -> Result<SettingsPolicy> {
+    Ok(serde_json::from_slice(
+        &fs::read(path).with_context(|| format!("reading {}", path.display()))?,
+    )?)
+}
+
+/// Render the closed settings policy to the Qubes package during the build.
+pub(super) fn render_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let request = Render::parse_from(args);
+    match settings(&request.contract).and_then(|policy| policy.render()) {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("invalid machine settings policy: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Topology {
     // Installed VM inventory, including backends without Linux artifacts.
     domains: BTreeMap<GuestName, Domain>,
+    // A guest without an override inherits the machine's display provider.
+    #[serde(default)]
+    prefs: DisplayDefaults,
     // Runtime-owned part of the daemon's policy directory.
     qrexec_policy: Option<QrexecPolicy>,
+}
+
+#[derive(Default, Deserialize)]
+struct DisplayDefaults {
+    #[serde(default)]
+    default_guivm: VmReference,
+}
+
+#[derive(Default, Deserialize)]
+struct DisplayPreference {
+    #[serde(default)]
+    guivm: VmReference,
 }
 
 #[derive(Deserialize)]
@@ -52,6 +96,8 @@ struct Domain {
     // Qubes class used for policy matching.
     #[serde(rename = "class")]
     class_name: String,
+    #[serde(default)]
+    prefs: DisplayPreference,
     // Only a selected input receiver needs a concrete Linux system.
     backend: Backend,
 }
@@ -122,7 +168,45 @@ fn check(request: &Request) -> Result<()> {
     let assistant = declared(Call::Assistant);
     let protected =
         request.deployment || request.etc.join("airlock/machine-profile").try_exists()?;
-    if controller || assistant || protected {
+    {
+        let settings = settings(&request.etc.join("airlock/settings-reads.json"))?;
+        ensure!(
+            settings.domains.keys().eq(classes.keys().copied()),
+            "settings permission inventory differs from installed topology"
+        );
+        for (name, domain) in &topology.domains {
+            let display = match &domain.prefs.guivm {
+                VmReference::Inherit => &topology.prefs.default_guivm,
+                setting => setting,
+            };
+            let provider = match display {
+                VmReference::Named(provider) => Some(provider),
+                _ => None,
+            };
+            ensure!(
+                settings.domains[name].as_ref() == provider,
+                "settings display assignment differs from installed topology for {name}"
+            );
+        }
+        let clipboard_path = request.etc.join("airlock/clipboards.json");
+        let clipboards = match fs::read(&clipboard_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(
+            settings.clipboards == clipboards,
+            "settings clipboard assignments differ from installed clipboard configuration"
+        );
+        ensure!(
+            settings.gui.is_some()
+                == request
+                    .etc
+                    .join("qubes/policy.d/50-airlock-sys-gui.policy")
+                    .try_exists()?
+                || !topology.domains.keys().any(|vm| vm.as_str() == "sys-gui"),
+            "settings desktop differs from installed GUI policy"
+        );
         let runtime = tempfile::tempdir()?;
         // The daemon reads one directory, including relative !include paths. The managed
         // filename always belongs to the topology publisher even if shipped by a package.
@@ -141,6 +225,8 @@ fn check(request: &Request) -> Result<()> {
         fs::write(runtime.path().join(policy_filename()), managed.text())?;
         let inventory = serde_json::to_string(&classes)?;
         let call = Call::Controller;
+        let expected = tempfile::NamedTempFile::new()?;
+        serde_json::to_writer(expected.as_file(), &settings.routes()?)?;
         let output = Command::new(&request.python)
             .args(["-I", "-c", include_str!("qrexec_policy.py")])
             .arg(&request.etc)
@@ -151,6 +237,7 @@ fn check(request: &Request) -> Result<()> {
                 call.service(),
                 call.argument(),
             ])
+            .arg(expected.path())
             .output()?;
         ensure!(
             output.status.success(),
@@ -253,6 +340,14 @@ mod tests {
         fs::create_dir(etc.join("qubes-rpc"))?;
         fs::create_dir(etc.join("airlock"))?;
         fs::write(etc.join("airlock/machine-profile"), "test")?;
+        fs::write(
+            etc.join("airlock/settings-reads.json"),
+            r#"{"gui":null,"domains":{"sys-ctrl":null,"usr-assistant":null},"grants":[{"reader":"usr-assistant","target":"sys-ctrl","read":{"property":"xid"}}],"clipboards":[]}"#,
+        )?;
+        fs::write(
+            policy.join("07-settings.policy"),
+            "admin.vm.property.Get +xid usr-assistant sys-ctrl allow target=dom0\nadmin.vm.property.Get * @anyvm * deny\n",
+        )?;
         let handler = etc.join("qubes-rpc/airlock.Ctrl.MachineControl");
         fs::write(&handler, "")?;
         fs::set_permissions(&handler, fs::Permissions::from_mode(0o555))?;
@@ -267,7 +362,7 @@ mod tests {
         )?;
         fs::write(
             policy.join("05-retired.policy"),
-            "* * @tag:airlock-retired * deny\n",
+            "* * @tag:airlock-retired * deny\n* * @anyvm @tag:airlock-retired deny\n",
         )?;
         fs::write(
             policy.join("43-control.policy"),
@@ -308,6 +403,26 @@ airlock.Pool.AdmitBuild * sys-ctrl dom0 allow
             "airlock.Ctrl.MachineControl +status sys-ctrl dom0 allow user=DEFAULT\n",
         )?;
         check(&request)?;
+        // Earlier policy must neither shadow a required field nor expand it to another
+        // field, source, bulk read, event stream or VM outside the selected inventory.
+        let override_path = policy.join("06-read-override.policy");
+        for rule in [
+            "admin.vm.property.Get +xid usr-assistant sys-ctrl deny",
+            "admin.vm.property.Get +netvm usr-assistant sys-ctrl ask",
+            "admin.vm.property.Get +xid sys-ctrl usr-assistant allow target=dom0",
+            "admin.vm.property.GetAll + usr-assistant sys-ctrl allow target=dom0",
+            "admin.Events * usr-assistant sys-ctrl allow target=dom0",
+            "admin.vm.property.Get +xid future-reader sys-ctrl allow target=dom0",
+        ] {
+            fs::write(&override_path, format!("{rule}\n"))?;
+            assert!(
+                check(&request)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(rule.split_whitespace().next().unwrap())
+            );
+        }
+        fs::remove_file(override_path)?;
         for (source, action) in [
             ("sys-ctrl", "deny"),
             ("usr-assistant", "ask"),

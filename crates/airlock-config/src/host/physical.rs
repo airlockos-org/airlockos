@@ -162,6 +162,7 @@ pub(crate) fn module(
         };
 
         let mut body = ModuleBody::empty()
+            .import_value(machine.settings_module())
             .import_value(crate::components::clipboard::host_module(
                 machine.clipboard_connections(),
                 build.workspace.clone(),

@@ -2,7 +2,8 @@
 //! Network, storage and resources follow the machine's Nix definition.
 
 use crate::model::{
-    AuthoringError, GiB, HermitApplication, HostPlatform, Machine, MachineSnapshot, MiB, Vm,
+    AuthoringError, GiB, HermitApplication, HostPlatform, Machine, MachineSnapshot, MiB,
+    SettingsRead, Vm,
 };
 
 /// Captures the USB lab VM definitions and their shared host relationships.
@@ -37,6 +38,13 @@ pub fn machine(firewall_diagnostics: bool) -> Result<MachineSnapshot, AuthoringE
     machine.add(&clipboard)?;
     crate::components::clipboard::connect(&gui, &clipboard);
 
+    machine.allow_settings_read(&gui, &network, SettingsRead::Manager)?;
+    machine.allow_settings_read(&gui, &firewall, SettingsRead::Manager)?;
+    machine.allow_settings_read(&gui, &home, SettingsRead::Manager)?;
+    machine.allow_settings_read(&gui, &gui, SettingsRead::Manager)?;
+    machine.allow_settings_read(&gui, &controller, SettingsRead::Manager)?;
+    machine.allow_settings_read(&gui, &assistant, SettingsRead::Manager)?;
+    machine.allow_settings_read(&gui, &clipboard, SettingsRead::Manager)?;
     machine.set_host(&gui, &firewall, &controller);
     crate::components::diagnostics::enable(&mut machine, &assistant);
     machine.finish()

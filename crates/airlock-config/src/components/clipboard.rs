@@ -116,18 +116,12 @@ pub fn policy(connections: &[ClipboardConnection]) -> String {
                     "airlock.ClipboardConnect + {participant} {gui} allow user=root\n"
                 ));
             }
-            policy.push_str(&format!(
-                "admin.vm.property.Get +xid {gui} {participant} allow target=dom0\n"
-            ));
         }
-        for operation in ["Start", "Kill", "CurrentState"] {
+        for operation in ["Start", "Kill"] {
             policy.push_str(&format!(
                 "admin.vm.{operation} + {gui} {service} allow target=dom0\n"
             ));
         }
-        policy.push_str(&format!(
-            "admin.vm.property.Get +xid {gui} {service} allow target=dom0\n"
-        ));
         // The old secure clipboard shortcut must not bypass shared generation state.
         for participant in &connection.participants {
             for operation in ["Copy", "Paste"] {

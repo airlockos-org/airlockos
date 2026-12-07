@@ -229,6 +229,7 @@ fn boot(lib: &NixValue) -> NixValue {
 /// Configure the controller workflow after the assembly has materialized its VM descriptors.
 fn config_system(source: &NixPath, workspace: &Workspace) -> NixValue {
     ContextualModule::with_arguments(["airlockConfigDomains", "airlockQubeKernel"], |context| {
+        let machine = crate::profiles::bootstrap::machine().expect("valid bootstrap machine");
         let domains: NixValue = context.argument("airlockConfigDomains");
         let kernel: NixValue = context.argument("airlockQubeKernel");
         let default = |value: NixValue| context.lib.clone().select("mkDefault").call(value);
@@ -283,8 +284,9 @@ fn config_system(source: &NixPath, workspace: &Workspace) -> NixValue {
             },
         })
         .key("airlock.host.controller-bootstrap")
+        .import_value(machine.settings_module())
         .import_value(crate::network_routes::module(
-            &crate::profiles::bootstrap::machine().expect("valid bootstrap machine"),
+            &machine,
             workspace,
             Some(domains),
         ))

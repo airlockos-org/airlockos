@@ -26,47 +26,5 @@ qubes.WaitForSession * sys-gui @tag:guivm-sys-gui allow
 # guest handler proves its graphical user session can open X and D-Bus.
 airlock.AppSessionReady + sys-gui @tag:guivm-sys-gui allow
 airlock.AppSessionReady * @anyvm @anyvm deny
-admin.vm.List * sys-gui dom0 allow
-admin.vm.List * sys-gui @tag:guivm-sys-gui allow target=dom0
-admin.Events * sys-gui dom0 allow
-admin.Events * sys-gui @tag:guivm-sys-gui allow target=dom0
-# System domains do not carry the app-VM GUI tag. Make their presence and
-# state visible to Qubes Manager without exposing every domain globally.
-@systemDomains@
-admin.label.Get * sys-gui dom0 allow
-admin.label.Index * sys-gui dom0 allow
-admin.vm.property.Get * sys-gui dom0 allow
-admin.vm.volume.List * sys-gui dom0 allow
-admin.vm.device.pci.Available * sys-gui dom0 allow
-admin.vm.device.mic.Available * sys-gui dom0 allow
-admin.vm.feature.Get +internal sys-gui dom0 allow
-admin.vm.feature.Get +servicevm sys-gui dom0 allow
-admin.vm.CurrentState * sys-gui dom0 allow
-
-# Desktop management uses the Admin API, never a dom0 shell. Reads of
-# global metadata are explicit; host writes remain denied.
-admin.property.List * sys-gui dom0 allow
-admin.property.Get * sys-gui dom0 allow
-admin.property.GetAll * sys-gui dom0 allow
-admin.property.GetDefault * sys-gui dom0 allow
-admin.vm.property.List * sys-gui dom0 allow
-admin.vm.property.GetAll * sys-gui dom0 allow
-admin.vm.property.GetDefault * sys-gui dom0 allow
-admin.label.List * sys-gui dom0 allow
-admin.pool.List * sys-gui dom0 allow
-admin.pool.Info * sys-gui dom0 allow
-admin.pool.UsageDetails * sys-gui dom0 allow
-admin.pool.ListDrivers * sys-gui dom0 allow
-admin.vmclass.List * sys-gui dom0 allow
-# Qubes Manager's domain widget consumes the global read-only CPU and
-# memory event stream. Without it, the widget retries once per second.
-admin.vm.Stats * sys-gui dom0 allow
 * * sys-gui dom0 deny
-
-# VM Manager and per-VM settings. In particular there is no wildcard
-# admin permission, no policy editing, and no host device assignment.
-# Per-VM Admin API requests are addressed by their VM name, but qubesd
-# itself runs in dom0. Redirect each explicit operation there; without the
-# redirect Qubes Manager cannot read even a VM's qid and exits at startup.
-@methods@
 * * sys-gui @anyvm deny

@@ -129,6 +129,7 @@ pub(crate) fn modules(host: &HostSnapshot, machine: &MachineSnapshot) -> Package
 
         let mut modules = vec![
             nested::vm(true),
+            machine.settings_module(),
             configuration,
             crate::network_routes::module(
                 machine,
