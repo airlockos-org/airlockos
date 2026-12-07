@@ -225,8 +225,11 @@ fn check(request: &Request) -> Result<()> {
         fs::write(runtime.path().join(policy_filename()), managed.text())?;
         let inventory = serde_json::to_string(&classes)?;
         let call = Call::Controller;
-        let expected = tempfile::NamedTempFile::new()?;
-        serde_json::to_writer(expected.as_file(), &settings.routes()?)?;
+        // The installed-policy oracle reads the declarations directly. Only the fixed
+        // role vocabularies are shared with the compiler.
+        use airlock_machine_planning::settings::{DESKTOP, GLOBAL, MANAGER};
+        settings.validate()?;
+        let roles = serde_json::json!({"manager": MANAGER, "global": GLOBAL, "desktop": DESKTOP});
         let output = Command::new(&request.python)
             .args(["-I", "-c", include_str!("qrexec_policy.py")])
             .arg(&request.etc)
@@ -237,7 +240,7 @@ fn check(request: &Request) -> Result<()> {
                 call.service(),
                 call.argument(),
             ])
-            .arg(expected.path())
+            .arg(roles.to_string())
             .output()?;
         ensure!(
             output.status.success(),
@@ -409,6 +412,8 @@ airlock.Pool.AdmitBuild * sys-ctrl dom0 allow
         for rule in [
             "admin.vm.property.Get +xid usr-assistant sys-ctrl deny",
             "admin.vm.property.Get +netvm usr-assistant sys-ctrl ask",
+            "admin.vm.property.Get * usr-assistant sys-ctrl allow target=dom0",
+            "admin.vm.feature.Get +xid usr-assistant sys-ctrl allow target=dom0",
             "admin.vm.property.Get +xid sys-ctrl usr-assistant allow target=dom0",
             "admin.vm.property.GetAll + usr-assistant sys-ctrl allow target=dom0",
             "admin.Events * usr-assistant sys-ctrl allow target=dom0",

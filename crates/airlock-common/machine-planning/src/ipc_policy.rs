@@ -55,7 +55,7 @@ pub open spec fn literal(text: Seq<char>, argument: bool) -> bool {
         atom(#[trigger] text[i]) || (argument && (text[i] == ':' || text[i] == '+'))
 }
 
-fn literal_exec(text: &str, argument: bool) -> (yes: bool)
+pub(crate) fn literal_exec(text: &str, argument: bool) -> (yes: bool)
     ensures yes == literal(text@, argument),
 {
     let n = text.unicode_len();

@@ -52,3 +52,5 @@ pub mod qrexec;
 pub mod network_routes;
 
 pub mod kernel_bundle;
+
+pub mod settings;

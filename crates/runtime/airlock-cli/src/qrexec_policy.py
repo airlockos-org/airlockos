@@ -8,7 +8,7 @@ from functools import lru_cache
 from qrexec.exc import AccessDenied
 from qrexec.policy import parser, parser_compat
 
-etc, managed, inventory, protected, service, argument, settings_path = sys.argv[1:]
+etc, managed, inventory, protected, service, argument, roles_json = sys.argv[1:]
 etc = Path(etc)
 
 
@@ -102,11 +102,42 @@ for prefix, names in {
 }.items():
     reads.update(f"{prefix}.{name}" for name in names)
 
+def declared_patterns(contract, roles):
+    """Read the installed declarations independently of the Rust rule emitter."""
+    guests = contract["domains"]
+    gui = contract.get("gui")
+    if gui is not None:
+        for method, arg in roles["global"]:
+            yield gui, "dom0", method, arg
+        for target, provider in guests.items():
+            if provider == gui:
+                for method, arg in roles["desktop"]:
+                    yield gui, target, method, arg
+
+    for grant in contract["grants"]:
+        reader, target, read = grant["reader"], grant["target"], grant["read"]
+        if read == "manager":
+            for method, arg in roles["manager"]:
+                yield reader, target, method, arg
+        elif read == "current-state":
+            yield reader, target, "admin.vm.CurrentState", "+"
+        elif "property" in read:
+            yield reader, target, "admin.vm.property.Get", "+" + read["property"]
+        else:
+            yield reader, target, "admin.vm.feature.Get", "+" + read["feature"]
+
+    for connection in contract["clipboards"]:
+        reader, service = connection["gui"], connection["service"]
+        if reader in guests and service in guests:
+            for target in (set(connection["participants"]) | {service}).intersection(guests):
+                yield reader, target, "admin.vm.property.Get", "+xid"
+            yield reader, service, "admin.vm.CurrentState", "+"
+
+
 expected = {}
-for route in json.loads(Path(settings_path).read_text()):
-    expected.setdefault(route["method"], {}).setdefault(
-        (route["reader"], route["target"]), set()
-    ).add(route["argument"])
+contract = json.loads((etc / "airlock/settings-reads.json").read_text())
+for reader, target, method, arg in declared_patterns(contract, json.loads(roles_json)):
+    expected.setdefault(method, {}).setdefault((reader, target), set()).add(arg)
 
 for method in sorted(reads | expected.keys()):
     pairs = expected.get(method, {})

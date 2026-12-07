@@ -1,40 +1,13 @@
 //! Compile reviewed VM settings permissions to exact Qubes read routes.
 
 use crate::services::ClipboardConnection;
+use airlock_machine_planning::settings::{self as verified, DESKTOP, Declaration, GLOBAL, MANAGER};
 use airlock_nix_core::identity::{GuestName, VmName};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Read authority for one named guest target.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub enum SettingsRead {
-    /// One Qubes property by its literal name.
-    Property(String),
-    /// One Qubes feature by its literal name.
-    Feature(String),
-    /// Current power and runtime state.
-    CurrentState,
-    /// Qubes Manager's bulk read, inventory and event operations for this target.
-    Manager,
-}
-
-impl SettingsRead {
-    /// Field names must be single literal Qubes arguments, never wildcard or policy syntax.
-    pub fn valid(&self) -> bool {
-        match self {
-            Self::Property(key) | Self::Feature(key) => {
-                !key.is_empty()
-                    && key.len() <= 127
-                    && key
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-            }
-            Self::CurrentState | Self::Manager => true,
-        }
-    }
-}
+pub use airlock_machine_planning::settings::{ReadRoute, SettingsRead};
 
 /// A machine declaration binds the read operation to both endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -62,114 +35,14 @@ pub struct SettingsPolicy {
     pub clipboards: Vec<ClipboardConnection>,
 }
 
-/// One checked method and Qubes argument for an exact source and destination.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub struct ReadRoute<'a> {
-    /// Qubes source name.
-    pub reader: &'a str,
-    /// Named guest or dom0.
-    pub target: &'a str,
-    /// Read-only Qubes Admin API method.
-    pub method: &'static str,
-    /// Qubes argument pattern, including its '+' separator or a whole-method wildcard.
-    pub argument: String,
-}
-
-/// Operations for one explicitly managed VM. Qubes filters the global list and events by target.
-const MANAGER: &[(&str, &str)] = &[
-    ("admin.vm.List", "+"),
-    ("admin.Events", "*"),
-    ("admin.vm.Stats", "+"),
-    ("admin.vm.CurrentState", "+"),
-    ("admin.vm.property.List", "+"),
-    ("admin.vm.property.Get", "*"),
-    ("admin.vm.property.GetAll", "+"),
-    ("admin.vm.property.Help", "*"),
-    ("admin.vm.property.GetDefault", "*"),
-    ("admin.vm.feature.List", "+"),
-    ("admin.vm.feature.Get", "*"),
-    ("admin.vm.feature.CheckWithTemplate", "*"),
-    ("admin.vm.feature.CheckWithNetvm", "*"),
-    ("admin.vm.feature.CheckWithAdminVM", "*"),
-    ("admin.vm.tag.List", "+"),
-    ("admin.vm.volume.List", "+"),
-    ("admin.vm.volume.Info", "*"),
-    ("admin.vm.volume.ListSnapshots", "*"),
-    ("admin.vm.firewall.Get", "+"),
-];
-
-/// Desktop-wide Qubes Manager queries addressed to dom0, separate from guest targets.
-const GLOBAL: &[(&str, &str)] = &[
-    ("admin.vm.List", "+"),
-    ("admin.Events", "*"),
-    ("admin.label.Get", "*"),
-    ("admin.label.Index", "*"),
-    ("admin.label.List", "+"),
-    ("admin.vm.feature.Get", "+internal"),
-    ("admin.vm.feature.Get", "+servicevm"),
-    ("admin.vm.property.Get", "*"),
-    ("admin.vm.property.GetAll", "+"),
-    ("admin.vm.property.List", "+"),
-    ("admin.vm.property.GetDefault", "*"),
-    ("admin.vm.CurrentState", "+"),
-    ("admin.vm.volume.List", "+"),
-    ("admin.vm.device.pci.Available", "+"),
-    ("admin.vm.device.mic.Available", "+"),
-    ("admin.property.List", "+"),
-    ("admin.property.Get", "*"),
-    ("admin.property.GetAll", "+"),
-    ("admin.property.GetDefault", "*"),
-    ("admin.pool.List", "+"),
-    ("admin.pool.Info", "*"),
-    ("admin.pool.UsageDetails", "*"),
-    ("admin.pool.ListDrivers", "+"),
-    ("admin.vmclass.List", "+"),
-];
-
-/// Operations used by the Airlock app menu and session readiness for an assigned display.
-const DESKTOP: &[(&str, &str)] = &[
-    ("admin.vm.List", "+"),
-    ("admin.vm.CurrentState", "+"),
-    ("admin.vm.tag.List", "+"),
-    ("admin.vm.property.Get", "+guivm"),
-    ("admin.vm.property.Get", "+label"),
-    ("admin.vm.property.Get", "+uuid"),
-    ("admin.vm.property.Get", "+auto_cleanup"),
-    ("admin.vm.feature.Get", "+internal"),
-    ("admin.vm.feature.Get", "+menu-items"),
-    (
-        "admin.vm.feature.Get",
-        "+supported-rpc.airlock.AppSessionReady",
-    ),
-];
-
 impl SettingsPolicy {
-    /// Resolve every grant against this profile; no guest argument can select a new method or peer.
-    pub fn routes(&self) -> Result<BTreeSet<ReadRoute<'_>>> {
-        let mut routes = BTreeSet::new();
-        let mut add = |reader, target, method, argument: &str| {
-            routes.insert(ReadRoute {
-                reader,
-                target,
-                method,
-                argument: argument.to_owned(),
-            });
-        };
+    /// Reject invalid endpoints, argument syntax and clipboard memberships in the installed contract.
+    pub fn validate(&self) -> Result<()> {
         if let Some(gui) = &self.gui {
             ensure!(
                 self.domains.contains_key(gui),
                 "desktop reader {gui} absent"
             );
-            for &(method, arg) in GLOBAL {
-                add(gui.as_str(), "dom0", method, arg);
-            }
-            for (target, provider) in &self.domains {
-                if provider.as_ref() == Some(gui.as_vm_name()) {
-                    for &(method, arg) in DESKTOP {
-                        add(gui.as_str(), target.as_str(), method, arg);
-                    }
-                }
-            }
         }
         for Grant {
             reader,
@@ -185,70 +58,60 @@ impl SettingsPolicy {
                 read.valid(),
                 "invalid settings field for {reader} -> {target}"
             );
-            let (reader, target) = (reader.as_str(), target.as_str());
-            match read {
-                SettingsRead::Property(key) => {
-                    add(reader, target, "admin.vm.property.Get", &format!("+{key}"))
-                }
-                SettingsRead::Feature(key) => {
-                    add(reader, target, "admin.vm.feature.Get", &format!("+{key}"))
-                }
-                SettingsRead::CurrentState => add(reader, target, "admin.vm.CurrentState", "+"),
-                SettingsRead::Manager => {
-                    for &(method, arg) in MANAGER {
-                        add(reader, target, method, arg);
-                    }
-                }
-            }
         }
         for c in &self.clipboards {
             ensure!(c.validate(), "invalid clipboard connection for {}", c.gui);
-            if !self.domains.contains_key(&c.gui) || !self.domains.contains_key(&c.service) {
-                continue;
-            }
-            for target in c
-                .participants
-                .iter()
-                .chain([&c.service])
-                .filter(|t| self.domains.contains_key(*t))
-            {
-                add(
-                    c.gui.as_str(),
-                    target.as_str(),
-                    "admin.vm.property.Get",
-                    "+xid",
-                );
-            }
-            add(
+        }
+        Ok(())
+    }
+
+    /// Project decoded names and assignments into the verified compiler without expanding any grant.
+    pub fn routes(&self) -> Result<BTreeSet<ReadRoute<'_>>> {
+        self.validate()?;
+        let gui = self.gui.as_ref().map(GuestName::as_str);
+        let names = self
+            .domains
+            .keys()
+            .map(GuestName::as_str)
+            .collect::<Vec<_>>();
+        let mut declarations = vec![Declaration::Global];
+        for (target, provider) in &self.domains {
+            declarations.push(Declaration::Display(
+                target.as_str(),
+                provider.as_ref().map(VmName::as_str),
+            ));
+        }
+        for grant in &self.grants {
+            declarations.push(Declaration::Grant(
+                grant.reader.as_str(),
+                grant.target.as_str(),
+                &grant.read,
+            ));
+        }
+        for c in &self.clipboards {
+            declarations.push(Declaration::Clipboard(
                 c.gui.as_str(),
                 c.service.as_str(),
-                "admin.vm.CurrentState",
-                "+",
-            );
+                c.participants.iter().map(GuestName::as_str).collect(),
+            ));
         }
-        Ok(routes)
+        let routes = verified::compile(&declarations, &names, gui).ok_or_else(|| {
+            anyhow::anyhow!("invalid settings field or missing endpoint in installed profile")
+        })?;
+        Ok(routes.into_iter().collect())
     }
 
     /// Order all specific permissions before the default denial for each settings method.
     pub fn render(&self) -> Result<String> {
         use std::fmt::Write;
         let mut text = String::new();
-        for ReadRoute {
-            reader,
-            target,
-            method,
-            argument,
-        } in self.routes()?
-        {
-            writeln!(
-                text,
-                "{method} {argument} {reader} {target} allow target=dom0"
-            )?;
+        for route in self.routes()? {
+            text.push_str(&route.allow_line());
         }
         for method in MANAGER
             .iter()
-            .chain(GLOBAL)
-            .chain(DESKTOP)
+            .chain(GLOBAL.iter())
+            .chain(DESKTOP.iter())
             .map(|(method, _)| method)
             .collect::<BTreeSet<_>>()
         {
