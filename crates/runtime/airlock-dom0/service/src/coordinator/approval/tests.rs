@@ -1729,6 +1729,7 @@ fn configuration_requests() -> Result<()> {
     state::save(&fixture.release.path.join("topology.json"), &topology)?;
     fixture.release = Release::load(&fixture.release.path)?;
     let plan = Plan {
+        changed: vec!["usr-home".parse()?],
         configure: vec!["usr-home".parse()?],
         ..Plan::default()
     };
@@ -1773,12 +1774,16 @@ fn configuration_requests() -> Result<()> {
 
     let (record, checked) = fixture.intent_plan(None, "310", plan)?;
     let mut durable = fixture.coordinator.publish_intent(&record, checked)?;
-    assert!(durable.configuration_create(&record, 0, false).is_err());
-    durable.begin(&record)?;
     let helpers = Path::new("/var/lib/airlock/helpers");
     fs::create_dir_all(helpers)?;
     let peer = std::env::var_os("AIRLOCK_TEST_PEER_BIN").context("missing native command peer")?;
-    for program in ["qvm-create", "qvm-prefs", "qvm-features", "qvm-service"] {
+    for program in [
+        "qvm-ls",
+        "qvm-create",
+        "qvm-prefs",
+        "qvm-features",
+        "qvm-service",
+    ] {
         match fs::symlink_metadata(helpers.join(program)) {
             Ok(_) => fs::remove_file(helpers.join(program))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1786,21 +1791,38 @@ fn configuration_requests() -> Result<()> {
         }
         std::os::unix::fs::symlink(&peer, helpers.join(program))?;
     }
-    state::save(
-        &helpers.join("replies.json"),
-        &json!({"commands":{
-            "qvm-create":[{"args":["--class","StandaloneVM","--label","green","usr-home"]}],
-            "qvm-prefs":[{"args":["usr-home","memory","1024"]}],
-            "qvm-features":[{"args":["usr-home","role","home"]}],
-            "qvm-service":[{"args":["usr-home","qrexec","on"]}]
-        }}),
-    )?;
+    let mut replies = json!({"commands":{
+        "qvm-ls":[{"args":["--raw-data","--fields","NAME,STATE"],"stdout":"usr-home|Halted\n"}],
+        "qvm-create":[{"args":["--class","StandaloneVM","--label","green","usr-home"]}],
+        "qvm-prefs":[{"args":["usr-home","memory","1024"]}],
+        "qvm-features":[{"args":["usr-home","role","home"]}],
+        "qvm-service":[{"args":["usr-home","qrexec","on"]}]
+    }});
+    let replies_path = helpers.join("replies.json");
+    state::save(&replies_path, &replies)?;
+    assert!(
+        durable
+            .enter_configuration(&fixture.coordinator, &record)
+            .is_err()
+    );
+    durable.begin(&record)?;
+    durable.require_stopped_for_retirement(&fixture.coordinator)?;
+    replies["commands"]["qvm-ls"][0]["stdout"] = json!("usr-home|Running\n");
+    state::save(&replies_path, &replies)?;
+    assert!(
+        durable
+            .enter_configuration(&fixture.coordinator, &record)
+            .is_err_and(|error| error.to_string().contains("shutdown is incomplete"))
+    );
+    replies["commands"]["qvm-ls"][0]["stdout"] = json!("usr-home|Halted\n");
+    state::save(&replies_path, &replies)?;
+    let permission = durable.enter_configuration(&fixture.coordinator, &record)?;
     let commands = fixture.coordinator.state.join("commands");
     fixture.coordinator.runner.record_to(commands.clone())?;
     fixture
         .coordinator
         .runner
-        .create_deployment(durable.configuration_create(&record, 0, false)?.unwrap())?;
+        .create_deployment(permission.create(&record, 0, false)?.unwrap())?;
     for (kind, setting) in [
         (airlock_deployment_core::configuration::Kind::Property, 1),
         (airlock_deployment_core::configuration::Kind::Feature, 0),
@@ -1817,14 +1839,18 @@ fn configuration_requests() -> Result<()> {
             explicit: true,
             power: airlock_deployment_core::inventory::PowerState::classify("Halted"),
         };
-        let request = durable
-            .configuration_setting(&record, selection, &observation)?
+        let request = permission
+            .setting(&record, selection, &observation)?
             .unwrap();
         fixture.coordinator.runner.setting_deployment(request)?;
     }
     assert_eq!(fs::read_dir(commands)?.count(), 4);
     durable.finish(false);
-    assert!(durable.configuration_create(&record, 0, false).is_err());
+    assert!(
+        durable
+            .enter_configuration(&fixture.coordinator, &record)
+            .is_err()
+    );
     Ok(())
 }
 

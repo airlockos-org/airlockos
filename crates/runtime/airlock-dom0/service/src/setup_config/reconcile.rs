@@ -211,21 +211,36 @@ fn resolve(
 
 /// Retained authority is absent only for explicit local boot/manual setup.
 type Deployment<'a> = Option<(
-    &'a crate::coordinator::approval::DurableAuthorization,
+    &'a crate::coordinator::approval::Configuring<'a>,
     &'a Record,
     &'a airlock_deployment_core::storage::staging::StagedGenerations,
 )>;
 
-/// Normal observation/iteration shared by deployment and boot/manual callers.
-/// `only` restricts boot scopes without discarding the other declared identities.
-pub(crate) fn apply(
+/// Reconcile a reviewed deployment using only definitions from its checked configuration entry.
+pub(crate) fn apply_deployment(
+    runner: &Runner,
+    configuration: &crate::coordinator::approval::Configuring<'_>,
+    record: &Record,
+    staged: &airlock_deployment_core::storage::staging::StagedGenerations,
+) -> Result<()> {
+    apply_inner(
+        runner,
+        configuration.definitions(),
+        Some((configuration, record, staged)),
+        true,
+        None,
+        None,
+    )
+}
+
+/// Reconcile one domain selected by local setup using its own apply policy.
+pub(super) fn apply_domain(
     runner: &Runner,
     definitions: &[Definition],
-    deployment: Deployment<'_>,
     apply: bool,
-    only: Option<&str>,
+    domain: &str,
 ) -> Result<()> {
-    apply_inner(runner, definitions, deployment, apply, only, None)
+    apply_inner(runner, definitions, None, apply, Some(domain), None)
 }
 
 /// A checked boot backend is consumed directly, without invoking an optional-selection helper.
@@ -290,7 +305,7 @@ fn apply_inner(
         )?;
         let exists = registered.lines().any(|name| name == definition.name);
         if let Some((authority, record, _)) = deployment {
-            if let Some(request) = authority.configuration_create(record, index, exists)? {
+            if let Some(request) = authority.create(record, index, exists)? {
                 runner.create_deployment(request)?;
                 event(
                     &log,
@@ -638,7 +653,7 @@ fn reconcile_setting(
         ensure!(matching.next().is_none(), "duplicate VM power observation");
         let kind = selection.kind;
         if let Some(request) = authority
-            .configuration_setting(
+            .setting(
                 record,
                 selection,
                 &configuration::SettingObservation {

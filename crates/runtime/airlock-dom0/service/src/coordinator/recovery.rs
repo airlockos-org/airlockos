@@ -71,28 +71,13 @@ pub(super) fn journal(record: &Record) -> Result<recovery::Journal> {
 }
 
 impl Coordinator {
-    /// Fail closed if an affected VM was restarted after planning or a shutdown outcome was uncertain.
-    /// The union includes halted-at-planning targets removed from the explicit stop list.
-    pub(super) fn require_quiescent(&self, record: &Record) -> Result<()> {
-        let required: BTreeSet<_> = record
-            .plan
-            .changed
-            .iter()
-            .chain(&record.plan.affected)
-            .chain(&record.plan.retire)
-            .chain(&record.plan.stop)
-            .map(ToString::to_string)
-            .collect();
-        let active: Vec<_> = self
+    /// Take a new stable Qubes power inventory for one stop check.
+    pub(super) fn running_for_quiescence(&self) -> Result<Vec<String>> {
+        Ok(self
             .deployment_running()?
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        ensure!(
-            recovery::quiescent(&required.into_iter().collect::<Vec<_>>(), &active),
-            "deployment VM state changed or shutdown is incomplete; reconcile before configuration"
-        );
-        Ok(())
+            .into_iter()
+            .map(|name| name.to_string())
+            .collect())
     }
 
     /// Validate selected intent independently of progress; it cannot select the recovery baseline.

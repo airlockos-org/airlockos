@@ -138,23 +138,15 @@ pub(super) struct AuthorizedDeployment {
     approval: Option<ApprovalRecord>,
 }
 
-impl DurableAuthorization {
-    /// Enter storage execution only with selections captured before this intent was published.
-    pub(super) fn activate_pinned(
-        &self,
-        record: &Record,
-        pinned: airlock_deployment_core::storage::staging::persistence::PinnedGenerations,
-    ) -> Result<airlock_deployment_core::storage::staging::StagedGenerations> {
-        self.storage
-            .activate_pinned(
-                &self.operation,
-                &effect_context(record)?,
-                pinned,
-                &super::staging::current_snapshot(record)?,
-            )
-            .context("pinned generations differ from published execution intent")
-    }
+/// Configuration requests for an executing attempt whose required VMs were observed stopped.
+pub(crate) struct Configuring<'a> {
+    // Companion device, storage and PCI plans retained by this same attempt.
+    authority: &'a DurableAuthorization,
+    // Verified entry permission borrowing the operation and its retained VM configuration.
+    configuration: airlock_deployment_core::configuration::QuiescentConfiguration<'a>,
+}
 
+impl Configuring<'_> {
     /// Backend setup consumes the accepted in-memory staging result, never a raw map.
     pub(crate) fn staged_storage<'a>(
         &'a self,
@@ -163,6 +155,7 @@ impl DurableAuthorization {
         staged: &'a airlock_deployment_core::storage::staging::StagedGenerations,
     ) -> Result<Option<airlock_deployment_core::storage::staging::StagedBackend<'a>>> {
         let definition = self
+            .authority
             .storage
             .definitions()
             .get(index)
@@ -170,15 +163,21 @@ impl DurableAuthorization {
         if definition.native.is_none() {
             return Ok(None);
         }
-        self.storage
-            .select_staged(&self.operation, &effect_context(record)?, staged, index)
+        self.authority
+            .storage
+            .select_staged(
+                &self.authority.operation,
+                &effect_context(record)?,
+                staged,
+                index,
+            )
             .map(Some)
             .context("staged backend differs from executing deployment")
     }
 
     /// Observe exact retained device definitions without granting mutation permission.
     pub(crate) fn device_definitions(&self) -> &[airlock_deployment_core::devices::Definition] {
-        self.devices.definitions()
+        self.authority.devices.definitions()
     }
 
     /// Select a declaration from its checked VM/assignment indices and named hardware observations.
@@ -190,9 +189,10 @@ impl DurableAuthorization {
         hardware: &'a airlock_deployment_core::pci::Device,
         observed: &airlock_deployment_core::devices::Observation,
     ) -> Result<airlock_deployment_core::devices::AssignmentIntent<'a>> {
-        self.devices
+        self.authority
+            .devices
             .explicit(
-                &self.operation,
+                &self.authority.operation,
                 &effect_context(record)?,
                 vm,
                 assignment,
@@ -210,9 +210,10 @@ impl DurableAuthorization {
         hardware: &'a airlock_deployment_core::pci::Device,
         observed: &airlock_deployment_core::devices::Observation,
     ) -> Result<airlock_deployment_core::devices::AssignmentIntent<'a>> {
-        self.devices
+        self.authority
+            .devices
             .automatic(
-                &self.operation,
+                &self.authority.operation,
                 &effect_context(record)?,
                 vm,
                 hardware,
@@ -227,9 +228,102 @@ impl DurableAuthorization {
         record: &Record,
         observed: &'a airlock_deployment_core::pci::CheckedObservation,
     ) -> Result<airlock_deployment_core::pci::Handoff<'a>> {
-        self.pci
-            .execution(&self.operation, &effect_context(record)?, observed)
+        self.authority
+            .pci
+            .execution(
+                &self.authority.operation,
+                &effect_context(record)?,
+                observed,
+            )
             .context("PCI handoff differs from the checked plan or durable execution context")
+    }
+
+    /// Borrow immutable configuration inputs for observation, without mutation permission.
+    pub(crate) fn definitions(&self) -> &[airlock_deployment_core::configuration::Definition] {
+        self.authority.configuration.definitions()
+    }
+
+    /// Select VM creation from the retained definition and current durable operation.
+    pub(crate) fn create<'a>(
+        &'a self,
+        record: &Record,
+        index: usize,
+        exists: bool,
+    ) -> Result<Option<airlock_deployment_core::configuration::CreateRequest<'a>>> {
+        self.configuration
+            .create(&effect_context(record)?, index, exists)
+            .map_err(|denial| anyhow::anyhow!("configuration creation denied: {denial:?}"))
+    }
+
+    /// Admit only a declared key/value for the observed halted VM.
+    pub(crate) fn setting<'a>(
+        &'a self,
+        record: &Record,
+        selection: airlock_deployment_core::configuration::Selection,
+        observation: &airlock_deployment_core::configuration::SettingObservation,
+    ) -> Result<Option<airlock_deployment_core::configuration::SettingRequest<'a>>> {
+        self.configuration
+            .setting(&effect_context(record)?, selection, observation)
+            .map_err(|denial| anyhow::anyhow!("configuration setting denied: {denial:?}"))
+    }
+
+    /// Global preparation/finish and legacy compatibility retain the complete checked namespace.
+    pub(super) fn batch<'a>(
+        &'a self,
+        record: &Record,
+        phase: airlock_deployment_core::configuration::SetupPhase,
+    ) -> Result<airlock_deployment_core::configuration::BatchRequest<'a>> {
+        self.configuration
+            .batch(&effect_context(record)?, phase)
+            .map_err(|denial| anyhow::anyhow!("configuration batch denied: {denial:?}"))
+    }
+}
+
+impl DurableAuthorization {
+    /// Retirement samples independently and cannot supply the later configuration permission.
+    pub(super) fn require_stopped_for_retirement(&self, coordinator: &Coordinator) -> Result<()> {
+        ensure!(
+            self.configuration
+                .stopped(&coordinator.running_for_quiescence()?),
+            "deployment VM state changed or shutdown is incomplete; reconcile before retirement"
+        );
+        Ok(())
+    }
+
+    /// Sample Qubes now, including on resume or rollback. No journal record supplies this evidence.
+    pub(super) fn enter_configuration<'a>(
+        &'a self,
+        coordinator: &Coordinator,
+        record: &Record,
+    ) -> Result<Configuring<'a>> {
+        let running = coordinator.running_for_quiescence()?;
+        let configuration = self.configuration.enter(&self.operation, &effect_context(record)?, &running)
+            .map_err(|denial| match denial {
+                airlock_deployment_core::configuration::Denial::Running => anyhow::anyhow!(
+                    "deployment VM state changed or shutdown is incomplete; reconcile before configuration"
+                ),
+                other => anyhow::anyhow!("configuration entry denied: {other:?}"),
+            })?;
+        Ok(Configuring {
+            authority: self,
+            configuration,
+        })
+    }
+
+    /// Enter storage execution only with selections captured before this intent was published.
+    pub(super) fn activate_pinned(
+        &self,
+        record: &Record,
+        pinned: airlock_deployment_core::storage::staging::persistence::PinnedGenerations,
+    ) -> Result<airlock_deployment_core::storage::staging::StagedGenerations> {
+        self.storage
+            .activate_pinned(
+                &self.operation,
+                &effect_context(record)?,
+                pinned,
+                &super::staging::current_snapshot(record)?,
+            )
+            .context("pinned generations differ from published execution intent")
     }
 
     /// Pin only a baseline and transaction/VM root selected by the checked retirement plan.
@@ -300,53 +394,6 @@ impl DurableAuthorization {
     ) -> Result<Option<airlock_deployment_core::copy::CopyIntent<'a>>> {
         self.copies.prepare(&self.operation, &effect_context(record)?, index, receipt, observed)
             .map_err(|denial| anyhow::anyhow!("private copy denied: {denial:?}; uncertain copies require explicit reconciliation"))
-    }
-
-    /// Borrow immutable configuration inputs for observation, without mutation permission.
-    pub(crate) fn configuration_definitions(
-        &self,
-    ) -> &[airlock_deployment_core::configuration::Definition] {
-        self.configuration.definitions()
-    }
-
-    /// Select VM creation from the retained definition and current durable operation.
-    pub(crate) fn configuration_create<'a>(
-        &'a self,
-        record: &Record,
-        index: usize,
-        exists: bool,
-    ) -> Result<Option<airlock_deployment_core::configuration::CreateRequest<'a>>> {
-        self.configuration
-            .create(&self.operation, &effect_context(record)?, index, exists)
-            .map_err(|denial| anyhow::anyhow!("configuration creation denied: {denial:?}"))
-    }
-
-    /// Admit only a declared key/value for the observed halted VM.
-    pub(crate) fn configuration_setting<'a>(
-        &'a self,
-        record: &Record,
-        selection: airlock_deployment_core::configuration::Selection,
-        observation: &airlock_deployment_core::configuration::SettingObservation,
-    ) -> Result<Option<airlock_deployment_core::configuration::SettingRequest<'a>>> {
-        self.configuration
-            .setting(
-                &self.operation,
-                &effect_context(record)?,
-                selection,
-                observation,
-            )
-            .map_err(|denial| anyhow::anyhow!("configuration setting denied: {denial:?}"))
-    }
-
-    /// Global preparation/finish and legacy compatibility retain the complete checked namespace.
-    pub(super) fn configuration_batch<'a>(
-        &'a self,
-        record: &Record,
-        phase: airlock_deployment_core::configuration::SetupPhase,
-    ) -> Result<airlock_deployment_core::configuration::BatchRequest<'a>> {
-        self.configuration
-            .batch(&self.operation, &effect_context(record)?, phase)
-            .map_err(|denial| anyhow::anyhow!("configuration batch denied: {denial:?}"))
     }
 
     /// Request a shutdown mode selected from the immutable checked plan and fresh observations.

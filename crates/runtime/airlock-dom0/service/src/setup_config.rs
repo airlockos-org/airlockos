@@ -140,12 +140,11 @@ pub(crate) fn execute(request: Request) -> Result<()> {
                     .any(|definition| definition.name == domain.as_str()),
                 "VM is not declared by the topology"
             );
-            reconcile::apply(
+            reconcile::apply_domain(
                 &crate::process::Runner::default(),
                 &definitions,
-                None,
                 apply,
-                Some(domain.as_str()),
+                domain.as_str(),
             )?;
         }
         Action::PropertyExplicit {

@@ -20,6 +20,8 @@ pub ghost struct CheckedPlan {
     pub shutdowns: effects::ShutdownScope,
     /// Explicit configuration reconciliation targets under the original review.
     pub configuration: effects::Scope,
+    /// Names that must be observed stopped before entering VM configuration.
+    pub required_stopped: Seq<String>,
     /// Original VM namespace requiring generation staging.
     pub stage: effects::Scope,
     /// Original retirement namespace.
@@ -47,6 +49,8 @@ pub struct AuthorizedPlan {
     shutdowns: Shutdowns,
     // Configuration targets admitted by the complete projected plan.
     configuration: Targets,
+    // Shutdown prerequisites derived from the same classified plan as the authorized requests.
+    required_stopped: Vec<String>,
     // Exact original staging namespace, including dependency-generated work.
     stage: Targets,
     // Retirement targets captured from the classified plan.
@@ -69,7 +73,7 @@ impl View for AuthorizedPlan {
     type V = CheckedPlan;
 
     closed spec fn view(&self) -> CheckedPlan {
-        CheckedPlan { starts: self.starts@, shutdowns: self.shutdowns@, configuration: self.configuration@, stage: self.stage@, retire: self.retire@, restore: self.restore@, copy_sources: self.copy_sources@, copy_targets: self.copy_targets@, pci_sources: self.pci_sources@, pci_targets: self.pci_targets@, binding: self.binding@ }
+        CheckedPlan { starts: self.starts@, shutdowns: self.shutdowns@, configuration: self.configuration@, required_stopped: self.required_stopped@, stage: self.stage@, retire: self.retire@, restore: self.restore@, copy_sources: self.copy_sources@, copy_targets: self.copy_targets@, pci_sources: self.pci_sources@, pci_targets: self.pci_targets@, binding: self.binding@ }
     }
 }
 
@@ -77,6 +81,7 @@ impl View for AuthorizedPlan {
 fn targets(names: &[&str]) -> (out: Vec<String>)
     ensures out.len() == names.len(),
         forall|i: int| 0 <= i < names.len() ==> #[trigger] out[i]@ == names[i]@,
+        forall|name: Seq<char>| #[trigger] airlock_machine_planning::names::owned_member(out@, name) == airlock_machine_planning::effects::member(names@, name),
 {
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
@@ -90,6 +95,17 @@ fn targets(names: &[&str]) -> (out: Vec<String>)
         i += 1;
     }
 
+    proof {
+        assert forall|name: Seq<char>| #[trigger] airlock_machine_planning::names::owned_member(out@, name) == airlock_machine_planning::effects::member(names@, name) by {
+            if airlock_machine_planning::names::owned_member(out@, name) {
+                let i = choose|i: int| 0 <= i < out.len() && #[trigger] out[i]@ == name;
+                assert(names[i]@ == name);
+            } else if airlock_machine_planning::effects::member(names@, name) {
+                let i = choose|i: int| 0 <= i < names.len() && #[trigger] names[i]@ == name;
+                assert(out[i]@ == name);
+            }
+        }
+    }
     out
 }
 
@@ -104,6 +120,7 @@ impl AuthorizedPlan {
     ) -> (result: Result<Self, review::Denial>)
         ensures
             result.is_ok() ==> plan.unknown.len() == 0,
+            result.is_ok() ==> forall|name: Seq<char>| #[trigger] airlock_machine_planning::names::owned_member(result.unwrap()@.required_stopped, name) == plan.requires_stop(name),
             result.is_ok() ==> effects::valid(result.unwrap()@.pci_sources) && effects::valid(result.unwrap()@.pci_targets),
             result.is_ok() ==> result.unwrap()@.pci_sources.targets.len() == plan.pci_sources.len() && result.unwrap()@.pci_targets.targets.len() == plan.pci_targets.len(),
             result.is_ok() ==> forall|i: int| 0 <= i < plan.pci_sources.len() ==> #[trigger] result.unwrap()@.pci_sources.targets[i]@ == plan.pci_sources[i]@,
@@ -154,6 +171,7 @@ impl AuthorizedPlan {
             effects: projected, may_reboot: plan.requires_reboot_permission(),
         };
 
+        let required_stopped = targets(plan.required_stopped().as_slice());
         let retire = Targets::reviewed(r, b, &candidate, targets(plan.retire.as_slice()))?;
         let restore = Targets::reviewed(r, b, &candidate, targets(plan.restore.as_slice()))?;
         let copy_sources = Targets::reviewed(r, b, &candidate, targets(plan.copy_sources.as_slice()))?;
@@ -175,7 +193,7 @@ impl AuthorizedPlan {
             }
         }
 
-        Ok(Self { starts, shutdowns, configuration, stage, retire, restore, copy_sources, copy_targets, pci_sources, pci_targets, binding })
+        Ok(Self { starts, shutdowns, configuration, required_stopped, stage, retire, restore, copy_sources, copy_targets, pci_sources, pci_targets, binding })
     }
 
     /// Preserve explicit policy exceptions while still refusing unclassified effects.
@@ -183,6 +201,7 @@ impl AuthorizedPlan {
         gui: Vec<GuiPreservation>, binding: PlanBinding) -> (result: Option<Self>)
         ensures
             result.is_some() ==> plan.unknown.len() == 0,
+            result.is_some() ==> forall|name: Seq<char>| #[trigger] airlock_machine_planning::names::owned_member(result.unwrap()@.required_stopped, name) == plan.requires_stop(name),
             result.is_some() ==> effects::valid(result.unwrap()@.pci_sources) && effects::valid(result.unwrap()@.pci_targets),
             result.is_some() ==> result.unwrap()@.pci_sources.targets.len() == plan.pci_sources.len() && result.unwrap()@.pci_targets.targets.len() == plan.pci_targets.len(),
             result.is_some() ==> forall|i: int| 0 <= i < plan.pci_sources.len() ==> #[trigger] result.unwrap()@.pci_sources.targets[i]@ == plan.pci_sources[i]@,
@@ -206,6 +225,7 @@ impl AuthorizedPlan {
             result.is_some() ==> !result.unwrap()@.starts.reviewed,
     {
         plan.project()?;
+        let required_stopped = targets(plan.required_stopped().as_slice());
         let retire = Targets::policy_exempt(targets(plan.retire.as_slice()));
         let restore = Targets::policy_exempt(targets(plan.restore.as_slice()));
         let copy_sources = Targets::policy_exempt(targets(plan.copy_sources.as_slice()));
@@ -216,18 +236,19 @@ impl AuthorizedPlan {
         let configuration = Targets::policy_exempt(targets(plan.configure.as_slice()));
         let starts = Targets::policy_exempt(targets(plan.start.as_slice()));
         let shutdowns = Shutdowns::policy_exempt(targets(plan.stop.as_slice()), gui)?;
-        Some(Self { starts, shutdowns, configuration, stage, retire, restore, copy_sources, copy_targets, pci_sources, pci_targets, binding })
+        Some(Self { starts, shutdowns, configuration, required_stopped, stage, retire, restore, copy_sources, copy_targets, pci_sources, pci_targets, binding })
     }
 
     /// Bind decoded VM definitions to exactly the configuration targets in this plan.
     pub fn configuration(&self, definitions: Vec<crate::configuration::Definition>, setup: crate::configuration::Helper)
         -> (result: Option<crate::configuration::ConfigurationPlan>)
         ensures result.is_some() ==> result.unwrap()@.binding == self@.binding,
+            result.is_some() ==> result.unwrap()@.required_stopped == self@.required_stopped,
             result.is_some() && effects::valid(self@.configuration) ==>
                 crate::configuration::valid(result.unwrap()@),
     {
         crate::configuration::ConfigurationPlan::new(self.configuration.duplicate(),
-            PlanBinding::new(self.binding.as_str().to_string()), definitions, setup)
+            PlanBinding::new(self.binding.as_str().to_string()), self.required_stopped.clone(), definitions, setup)
     }
 
     /// Retain decoded device declarations under this exact checked configuration namespace.

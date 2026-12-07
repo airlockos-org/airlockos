@@ -14,6 +14,9 @@
 //! rejecting missing, extra and duplicate definitions and substituted helper paths.
 //! The authenticated release adapter decodes classes, labels, templates and declared
 //! settings. The plan retains those values immutably with the complete plan binding.
+//! Configuration entry checks a fresh stable running inventory against every changed, affected,
+//! retired and explicit shutdown target of the authorized plan. The resulting permission borrows
+//! the plan and executing operation. Recovery takes a new observation for its own attempt.
 //! Every create, property, feature and service request checks the actual executing
 //! `DurableOperation`, both publication acknowledgments and the journal's current attempt,
 //! operation, authority and plan binding. Requests borrow that gate through dispatch.
@@ -112,6 +115,8 @@ pub ghost struct ConfigurationState {
     pub definitions: Seq<Definition>,
     /// Admitted setup program and authenticated topology used by batch adapters.
     pub setup: Helper,
+    /// Required stopped VM names from the classified deployment plan.
+    pub required_stopped: Seq<String>,
     /// Complete original execution-plan digest.
     pub binding: Seq<char>,
 }
@@ -148,6 +153,8 @@ pub struct ConfigurationPlan {
     definitions: Vec<Definition>,
     // Exact admitted compatibility program and immutable topology input.
     setup: Helper,
+    // Captured shutdown prerequisites, including guests halted when the plan was made.
+    required_stopped: Vec<String>,
     // Cannot be exchanged for another plan when selecting a request.
     binding: PlanBinding,
 }
@@ -156,7 +163,7 @@ impl View for ConfigurationPlan {
     type V = ConfigurationState;
 
     closed spec fn view(&self) -> ConfigurationState {
-        ConfigurationState { scope: self.scope@, definitions: self.definitions@, setup: self.setup, binding: self.binding@ }
+        ConfigurationState { scope: self.scope@, definitions: self.definitions@, setup: self.setup, required_stopped: self.required_stopped@, binding: self.binding@ }
     }
 }
 
@@ -183,9 +190,10 @@ fn has_definition(defs: &[Definition], name: &str) -> (found: bool)
 
 impl ConfigurationPlan {
     /// Refuse extra, duplicate or missing definitions before any privileged execution.
-    pub(crate) fn new(scope: Targets, binding: PlanBinding, definitions: Vec<Definition>, setup: Helper) -> (result: Option<Self>)
+    pub(crate) fn new(scope: Targets, binding: PlanBinding, required_stopped: Vec<String>, definitions: Vec<Definition>, setup: Helper) -> (result: Option<Self>)
         ensures
             result.is_some() ==> result.unwrap()@.binding == binding@,
+            result.is_some() ==> result.unwrap()@.required_stopped == required_stopped@,
             result.is_some() ==> result.unwrap()@.scope == scope@,
             result.is_some() ==> result.unwrap()@.definitions == definitions@ && result.unwrap()@.setup == setup,
             result.is_some() && effects::valid(scope@) ==> valid(result.unwrap()@),
@@ -232,7 +240,7 @@ impl ConfigurationPlan {
             }
         }
 
-        Some(Self { scope, definitions, setup, binding })
+        Some(Self { scope, definitions, setup, required_stopped, binding })
     }
 
     /// Read a retained definition for observation; this grants no mutation permission.
@@ -240,60 +248,129 @@ impl ConfigurationPlan {
         ensures definitions@ == self@.definitions,
     { self.definitions.as_slice() }
 
-    /// Admit a fixed batch phase for the same complete, checked topology namespace.
-    pub fn batch<'a>(&'a self, durable: &'a DurableOperation, context: &ExecutionContext,
-        phase: SetupPhase) -> (result: Result<BatchRequest<'a>, Denial>)
-        ensures result.is_ok() ==> crate::operation::executing(durable, context) && context.plan@ == self@.binding,
-            result.is_ok() ==> result.unwrap()@ == (self@, phase),
+    /// Check the plan's stop requirement without granting configuration permission.
+    pub fn stopped(&self, active: &[String]) -> (safe: bool)
+        ensures safe == crate::recovery::quiescent_state(self@.required_stopped, active@),
+    { crate::recovery::quiescent(&self.required_stopped, active) }
+
+    /// Check the complete stop requirement against one fresh stable inventory for this executing attempt.
+    pub fn enter<'a>(&'a self, durable: &'a DurableOperation, context: &ExecutionContext, active: &[String])
+        -> (out: Result<QuiescentConfiguration<'a>, Denial>)
+        ensures
+            out.is_ok() == (crate::operation::executing(durable, context) && context.plan@ == self@.binding
+                && crate::recovery::quiescent_state(self@.required_stopped, active@)),
+            out.is_ok() ==> out.unwrap()@ == self@ && out.unwrap().gate() == durable && out.unwrap().observed() == active@,
     {
         if !durable.allows_effect(context) || context.plan.as_str() != self.binding.as_str() { return Err(Denial::Context); }
-        Ok(BatchRequest { plan: self, phase, _durable: durable })
+        if !self.stopped(active) { return Err(Denial::Running); }
+        Ok(QuiescentConfiguration { plan: self, durable, _active: Ghost(active@) })
+    }
+}
+
+/// Permission to configure after observing the required VMs stopped. Borrowing the executing
+/// operation keeps this permission within its attempt. The observation cannot fence external restarts.
+///
+/// A plan and a journal context alone cannot issue a configuration request.
+///
+/// ```compile_fail,E0599
+/// use airlock_deployment_core::{configuration::{ConfigurationPlan, SetupPhase}, operation::ExecutionContext};
+/// fn configure_without_observation(plan: &ConfigurationPlan, context: &ExecutionContext) {
+///     let _ = plan.batch(context, SetupPhase::Prepare);
+/// }
+/// ```
+pub struct QuiescentConfiguration<'a> {
+    // Exact configuration whose stop requirements passed.
+    plan: &'a ConfigurationPlan,
+    // Executing operation used to check each subsequent request against the current record.
+    durable: &'a DurableOperation,
+    // Verifier-only snapshot; the runtime need not store the inventory after checking it.
+    _active: Ghost<Seq<String>>,
+}
+
+impl View for QuiescentConfiguration<'_> {
+    type V = ConfigurationState;
+    closed spec fn view(&self) -> ConfigurationState { self.plan@ }
+}
+
+impl<'g> QuiescentConfiguration<'g> {
+    /// Original operation borrowed when the observation was accepted.
+    pub closed spec fn gate(&self) -> &DurableOperation { self.durable }
+
+    /// Running names supplied by the adapter at configuration entry.
+    pub closed spec fn observed(&self) -> Seq<String> { self._active@ }
+
+    #[verifier::type_invariant]
+    closed spec fn quiescent(&self) -> bool {
+        crate::recovery::quiescent_state(self@.required_stopped, self.observed())
+    }
+
+    /// Each request rechecks the journal identities against the operation borrowed at entry.
+    fn accepts(&self, context: &ExecutionContext) -> (ok: bool)
+        ensures ok == (crate::operation::executing(self.gate(), context) && context.plan@ == self@.binding),
+            crate::recovery::quiescent_state(self@.required_stopped, self.observed()),
+    {
+        proof { use_type_invariant(self); }
+        self.durable.allows_effect(context) && context.plan.as_str() == self.plan.binding.as_str()
+    }
+
+    /// Admit a fixed batch phase for the same complete, checked topology namespace.
+    pub fn batch<'a>(&'a self, context: &ExecutionContext,
+        phase: SetupPhase) -> (result: Result<BatchRequest<'a>, Denial>)
+        ensures result.is_ok() ==> crate::recovery::quiescent_state(self@.required_stopped, self.observed()),
+            result.is_ok() ==> crate::operation::executing(self.gate(), context) && context.plan@ == self@.binding,
+            result.is_ok() ==> result.unwrap()@ == (self@, phase),
+    {
+        if !self.accepts(context) { return Err(Denial::Context); }
+        Ok(BatchRequest { plan: self.plan, phase, _durable: self.durable })
     }
 
     /// VM creation requires a checked definition and the exact executing durable context.
-    pub fn create<'a>(&'a self, durable: &'a DurableOperation, context: &ExecutionContext,
+    pub fn create<'a>(&'a self, context: &ExecutionContext,
         index: usize, exists: bool) -> (result: Result<Option<CreateRequest<'a>>, Denial>)
         ensures
-            result.is_ok() ==> crate::operation::executing(durable, context) && context.plan@ == self@.binding,
+            result.is_ok() ==> crate::recovery::quiescent_state(self@.required_stopped, self.observed()),
+            result.is_ok() ==> crate::operation::executing(self.gate(), context) && context.plan@ == self@.binding,
             result.is_ok() ==> index < self@.definitions.len(),
             result.is_ok() ==> result.unwrap().is_some() == !exists,
             result.is_ok() && result.unwrap().is_some() ==> result.unwrap().unwrap()@ == self@.definitions[index as int],
             result.is_ok() && valid(self@) && self@.scope.reviewed ==>
                 self@.scope.allowed.contains(self@.definitions[index as int].name@),
     {
-        if !durable.allows_effect(context) || context.plan.as_str() != self.binding.as_str() {
+        if !self.accepts(context) {
             return Err(Denial::Context);
         }
-        if index >= self.definitions.len() { return Err(Denial::Index); }
+        if index >= self.plan.definitions.len() { return Err(Denial::Index); }
         proof { if valid(self@) && self@.scope.reviewed { planned_allowed(self@, index as int); } }
-        if !self.scope.contains(self.definitions[index].name.as_str()) { return Err(Denial::Context); }
+        if !self.plan.scope.contains(self.plan.definitions[index].name.as_str()) { return Err(Denial::Context); }
         if exists { return Ok(None); }
-        Ok(Some(CreateRequest { definition: &self.definitions[index], _durable: durable }))
+        Ok(Some(CreateRequest { definition: &self.plan.definitions[index], _durable: self.durable }))
     }
 
     /// Restrict the compatibility helper to one checked VM and a fixed operation mode.
-    pub fn helper<'a>(&'a self, durable: &'a DurableOperation, context: &ExecutionContext,
+    pub fn helper<'a>(&'a self, context: &ExecutionContext,
         index: usize, kind: HelperKind) -> (result: Result<HelperRequest<'a>, Denial>)
-        ensures result.is_ok() ==> crate::operation::executing(durable, context) && context.plan@ == self@.binding,
+        ensures result.is_ok() ==> crate::recovery::quiescent_state(self@.required_stopped, self.observed()),
+            result.is_ok() ==> crate::operation::executing(self.gate(), context) && context.plan@ == self@.binding,
             result.is_ok() ==> index < self@.definitions.len(),
             result.is_ok() ==> result.unwrap()@.0 == self@.definitions[index as int],
             result.is_ok() ==> result.unwrap()@.1 == kind,
             result.is_ok() && valid(self@) && self@.scope.reviewed ==>
                 self@.scope.allowed.contains(self@.definitions[index as int].name@),
     {
-        if !durable.allows_effect(context) || context.plan.as_str() != self.binding.as_str() { return Err(Denial::Context); }
-        if index >= self.definitions.len() || self.definitions[index].helper.is_none() { return Err(Denial::Index); }
+        if !self.accepts(context) { return Err(Denial::Context); }
+        if index >= self.plan.definitions.len() || self.plan.definitions[index].helper.is_none() { return Err(Denial::Index); }
         proof { if valid(self@) && self@.scope.reviewed { planned_allowed(self@, index as int); } }
-        if !self.scope.contains(self.definitions[index].name.as_str()) { return Err(Denial::Context); }
-        Ok(HelperRequest { definition: &self.definitions[index], kind, _durable: durable })
+        if !self.plan.scope.contains(self.plan.definitions[index].name.as_str()) { return Err(Denial::Context); }
+        Ok(HelperRequest { definition: &self.plan.definitions[index], kind, _durable: self.durable })
     }
 
     /// Compare observed values, retaining explicit NetVM/GuiVM overrides even when equal.
-    pub fn setting<'a>(&'a self, durable: &'a DurableOperation, context: &ExecutionContext,
+    pub fn setting<'a>(&'a self, context: &ExecutionContext,
         selection: Selection, observation: &SettingObservation)
         -> (result: Result<Option<SettingRequest<'a>>, Denial>)
         ensures
-            result.is_ok() ==> crate::operation::executing(durable, context) && context.plan@ == self@.binding,
+            result.is_ok() ==> crate::recovery::quiescent_state(self@.required_stopped, self.observed()),
+            result.is_ok() ==> crate::operation::executing(self.gate(), context) && context.plan@ == self@.binding,
             result.is_ok() ==> selection.domain < self@.definitions.len(),
             result.is_ok() ==> observation.name@ == self@.definitions[selection.domain as int].name@,
             result.is_ok() ==> selection.setting < settings(self@.definitions[selection.domain as int], selection.kind).len(),
@@ -304,13 +381,13 @@ impl ConfigurationPlan {
             result.is_ok() && valid(self@) && self@.scope.reviewed ==>
                 self@.scope.allowed.contains(self@.definitions[selection.domain as int].name@),
     {
-        if !durable.allows_effect(context) || context.plan.as_str() != self.binding.as_str() {
+        if !self.accepts(context) {
             return Err(Denial::Context);
         }
-        if selection.domain >= self.definitions.len() { return Err(Denial::Index); }
+        if selection.domain >= self.plan.definitions.len() { return Err(Denial::Index); }
         proof { if valid(self@) && self@.scope.reviewed { planned_allowed(self@, selection.domain as int); } }
-        let domain = &self.definitions[selection.domain];
-        if !self.scope.contains(domain.name.as_str()) { return Err(Denial::Context); }
+        let domain = &self.plan.definitions[selection.domain];
+        if !self.plan.scope.contains(domain.name.as_str()) { return Err(Denial::Context); }
         if observation.name != domain.name.as_str() { return Err(Denial::Observation); }
         let values = match selection.kind { Kind::Property => &domain.properties,
             Kind::Feature => &domain.features, Kind::Service => &domain.services };
@@ -320,7 +397,7 @@ impl ConfigurationPlan {
             && (setting.name.as_str() == "netvm" || setting.name.as_str() == "guivm") && !observation.explicit;
         if !inherited && value_matches(setting.value.as_str(), observation.current) { return Ok(None); }
         if !observation.power.is_halted() { return Err(Denial::Running); }
-        Ok(Some(SettingRequest { target: domain.name.as_str(), setting, kind: selection.kind, _durable: durable }))
+        Ok(Some(SettingRequest { target: domain.name.as_str(), setting, kind: selection.kind, _durable: self.durable }))
     }
 }
 

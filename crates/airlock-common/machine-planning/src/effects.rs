@@ -123,6 +123,24 @@ fn append<'a>(out: &mut Vec<&'a str>, names: &[&'a str])
 }
 
 impl<'a> PlanEffects<'a> {
+    /// VMs that must be absent from a stable running inventory before retirement or configuration.
+    pub open spec fn requires_stop(&self, name: Seq<char>) -> bool {
+        member(self.changed@, name) || member(self.affected@, name)
+            || member(self.retire@, name) || member(self.stop@, name)
+    }
+
+    /// Include halted-at-planning targets even when they have no scheduled shutdown.
+    pub fn required_stopped(&self) -> (out: Vec<&'a str>)
+        ensures forall|name: Seq<char>| #[trigger] member(out@, name) == self.requires_stop(name),
+    {
+        let mut out = Vec::new();
+        append(&mut out, self.changed.as_slice());
+        append(&mut out, self.affected.as_slice());
+        append(&mut out, self.retire.as_slice());
+        append(&mut out, self.stop.as_slice());
+        out
+    }
+
     /// Return exactly the classified VM impact, refusing unclassified extensions.
     /// The relation above, rather than an assumed caller-provided effect list,
     /// specifies both completeness and absence of invented VM authority.

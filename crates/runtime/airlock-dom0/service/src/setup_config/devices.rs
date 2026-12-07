@@ -306,7 +306,7 @@ pub(crate) fn definitions<'de>(
 /// Boot/manual setup keeps its existing compatibility policy and report format.
 pub(crate) fn apply_deployment(
     runner: &crate::process::Runner,
-    authority: &crate::coordinator::approval::DurableAuthorization,
+    authority: &crate::coordinator::approval::Configuring<'_>,
     record: &crate::model::Record,
     index: usize,
     log: &std::path::Path,

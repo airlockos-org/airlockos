@@ -58,8 +58,8 @@
 //!
 //! Before retirement and again before configuration, the coordinator obtains a
 //! fresh stable power snapshot. Verified `quiescent` accepts exactly when no required
-//! VM is active. The tested adapter supplies changed, affected, retired and explicit
-//! stop targets, including VMs halted when the plan was constructed. Thus an observed
+//! VM is active. The authorized plan supplies the changed, affected, retirement and explicit
+//! shutdown targets, including VMs halted when the plan was constructed. An observed
 //! restart after shutdown blocks configuration. The check cannot prevent a later
 //! independent restart: Qubes observation and mutation are not atomic.
 //!

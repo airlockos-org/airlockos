@@ -348,7 +348,7 @@ pub(crate) fn apply_boot(
 
 /// Run native deployment backend reconciliation inside the coordinator, with typed effect gates.
 pub(crate) fn apply_deployment(
-    authority: &crate::coordinator::approval::DurableAuthorization,
+    authority: &crate::coordinator::approval::Configuring<'_>,
     record: &crate::model::Record,
     staged: &verified::staging::StagedGenerations,
     index: usize,

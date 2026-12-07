@@ -285,7 +285,7 @@ impl Coordinator {
     /// Dispatch exact assignments from the original checked endpoints; never accept raw targets.
     pub(super) fn pci_handoff(
         &self,
-        authority: &super::approval::DurableAuthorization,
+        authority: &super::approval::Configuring<'_>,
         record: &Record,
         recovery: bool,
     ) -> Result<()> {

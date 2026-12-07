@@ -78,7 +78,7 @@ fn approved() -> AuthorizedPlan {
     };
     let effects = PlanEffects {
         configure: vec!["usr-home"],
-        changed: vec![],
+        changed: vec!["usr-home"],
         stage: vec![],
         stop: vec![],
         start: vec![],
@@ -168,10 +168,15 @@ fn missing_duplicate_extra_and_substituted_definitions_are_rejected() {
 fn missing_publication_wrong_context_and_interruption_block_effects() {
     let (p, not_ready) = authority(false);
     assert!(matches!(
-        p.create(&not_ready, &context(), 0, false),
+        p.enter(&not_ready, &context(), &[]),
         Err(Denial::Context)
     ));
     let (p, mut gate) = authority(true);
+    assert!(matches!(
+        p.enter(&gate, &context(), &["usr-home".into()]),
+        Err(Denial::Running)
+    ));
+    let permission = p.enter(&gate, &context(), &["unaffected".into()]).unwrap();
     for changed in 0..4 {
         let mut c = context();
         match changed {
@@ -181,28 +186,26 @@ fn missing_publication_wrong_context_and_interruption_block_effects() {
             _ => c.plan = PlanBinding::new("other-plan".into()),
         }
         assert!(matches!(
-            p.create(&gate, &c, 0, false),
+            permission.create(&c, 0, false),
             Err(Denial::Context)
         ));
         assert!(matches!(
-            p.batch(&gate, &c, SetupPhase::Finish),
+            permission.batch(&c, SetupPhase::Finish),
             Err(Denial::Context)
         ));
     }
-    assert!(p.create(&gate, &context(), 1, false).is_err());
+    assert!(permission.create(&context(), 1, false).is_err());
     gate.advance(Event::Interrupted);
-    assert!(p.helper(&gate, &context(), 0, HelperKind::Backend).is_err());
+    assert!(p.enter(&gate, &context(), &[]).is_err());
 }
 
 /// Creation and each setting family emit only the retained name and exact values.
 #[test]
 fn request_arguments_are_derived_from_the_retained_definition() {
-    let (p, gate) = authority(true);
+    let (plan, gate) = authority(true);
+    let p = plan.enter(&gate, &context(), &[]).unwrap();
     assert_eq!(
-        p.create(&gate, &context(), 0, false)
-            .unwrap()
-            .unwrap()
-            .arguments(),
+        p.create(&context(), 0, false).unwrap().unwrap().arguments(),
         [
             "--class",
             "AppVM",
@@ -213,7 +216,7 @@ fn request_arguments_are_derived_from_the_retained_definition() {
             "usr-home"
         ]
     );
-    assert!(p.create(&gate, &context(), 0, true).unwrap().is_none());
+    assert!(p.create(&context(), 0, true).unwrap().is_none());
     for (kind, program, key, value) in [
         (Kind::Property, "qvm-prefs", "guivm", "none"),
         (Kind::Feature, "qvm-features", "feature", "1"),
@@ -227,7 +230,6 @@ fn request_arguments_are_derived_from_the_retained_definition() {
         };
         let request = p
             .setting(
-                &gate,
                 &context(),
                 Selection {
                     domain: 0,
@@ -241,7 +243,7 @@ fn request_arguments_are_derived_from_the_retained_definition() {
         assert_eq!(request.program(), program);
         assert_eq!(request.arguments(), ["usr-home", key, value]);
     }
-    let request = p.helper(&gate, &context(), 0, HelperKind::Backend).unwrap();
+    let request = p.helper(&context(), 0, HelperKind::Backend).unwrap();
     assert_eq!(request.program(), Some(helper().program.as_str()));
     assert_eq!(
         request.arguments(),
@@ -258,7 +260,8 @@ fn request_arguments_are_derived_from_the_retained_definition() {
 /// A different VM's observation and every nonhalted/uncertain state fail before mutation.
 #[test]
 fn power_and_explicit_override_semantics_are_preserved() {
-    let (p, gate) = authority(true);
+    let (plan, gate) = authority(true);
+    let p = plan.enter(&gate, &context(), &[]).unwrap();
     for power in ["Running", "Paused", "Transient", "unknown", ""] {
         let observation = SettingObservation {
             name: "usr-home",
@@ -268,7 +271,6 @@ fn power_and_explicit_override_semantics_are_preserved() {
         };
         assert!(matches!(
             p.setting(
-                &gate,
                 &context(),
                 Selection {
                     domain: 0,
@@ -288,7 +290,6 @@ fn power_and_explicit_override_semantics_are_preserved() {
     };
     assert!(matches!(
         p.setting(
-            &gate,
             &context(),
             Selection {
                 domain: 0,
@@ -308,7 +309,6 @@ fn power_and_explicit_override_semantics_are_preserved() {
         };
         assert_eq!(
             p.setting(
-                &gate,
                 &context(),
                 Selection {
                     domain: 0,
@@ -330,7 +330,6 @@ fn power_and_explicit_override_semantics_are_preserved() {
     };
     assert!(
         p.setting(
-            &gate,
             &context(),
             Selection {
                 domain: 0,

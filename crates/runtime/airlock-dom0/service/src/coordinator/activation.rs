@@ -400,8 +400,6 @@ impl Coordinator {
         let Activation {
             release: r,
             baseline,
-            copies,
-            recovery,
             ..
         } = activation;
         let directory = self.state.join("transactions").join(record.id.as_str());
@@ -472,7 +470,7 @@ impl Coordinator {
             })?;
         }
 
-        self.require_quiescent(record)?;
+        durable.require_stopped_for_retirement(self)?;
         self.publish_phase(record, Phase::Retiring, lock)?;
         for (index, entry) in retirement.into_iter().enumerate() {
             self.retire(
@@ -485,34 +483,8 @@ impl Coordinator {
             )?;
         }
 
-        self.require_quiescent(record)?;
-        self.publish_phase(record, Phase::Configuring, lock)?;
-        let configuring = progress::Span::start("configuring_vms");
-        self.prepare_copies(copies)?;
-        if record.plan.pci_handoff.is_some() {
-            self.pci_handoff(durable, record, recovery)?;
-        }
-        use crate::setup_config::report::ExpectedSetup;
-        use airlock_deployment_core::configuration::SetupPhase;
-        let expected = ExpectedSetup::for_release(record.id.clone(), r)?;
-        let result_path = directory.join("setup/setup-config.json");
-        self.runner
-            .configuration_protocol(durable.configuration_batch(record, SetupPhase::Protocol)?)?;
-        crate::setup_config::report::clear_result(&result_path)?;
-        self.runner
-            .configuration_batch(durable.configuration_batch(record, SetupPhase::Prepare)?)?;
-        crate::setup_config::reconcile::apply(
-            &self.runner,
-            durable.configuration_definitions(),
-            Some((durable, record, &staged)),
-            true,
-            None,
-        )?;
-        self.runner
-            .configuration_batch(durable.configuration_batch(record, SetupPhase::Finish)?)?;
-
-        let completed = expected.complete(&result_path)?;
-        configuring.complete();
+        let configuration = durable.enter_configuration(self, record)?;
+        let completed = self.configure(&configuration, &activation, record, lock, &staged)?;
         self.finish_activation(
             activation,
             record,
@@ -521,6 +493,48 @@ impl Coordinator {
             &completed,
             &host_generation,
         )
+    }
+
+    /// Only the observation for this configuration entry permits publication and dispatch of this phase.
+    fn configure(
+        &self,
+        configuration: &super::approval::Configuring<'_>,
+        activation: &Activation<'_>,
+        record: &mut Record,
+        lock: &mut MachineLock,
+        staged: &airlock_deployment_core::storage::staging::StagedGenerations,
+    ) -> Result<crate::setup_config::report::CompletedSetup> {
+        self.publish_phase(record, Phase::Configuring, lock)?;
+        let configuring = progress::Span::start("configuring_vms");
+        self.prepare_copies(activation.copies)?;
+        if record.plan.pci_handoff.is_some() {
+            self.pci_handoff(configuration, record, activation.recovery)?;
+        }
+        use crate::setup_config::report::ExpectedSetup;
+        use airlock_deployment_core::configuration::SetupPhase;
+        let expected = ExpectedSetup::for_release(record.id.clone(), activation.release)?;
+        let result_path = self
+            .state
+            .join("transactions")
+            .join(record.id.as_str())
+            .join("setup/setup-config.json");
+        self.runner
+            .configuration_protocol(configuration.batch(record, SetupPhase::Protocol)?)?;
+        crate::setup_config::report::clear_result(&result_path)?;
+        self.runner
+            .configuration_batch(configuration.batch(record, SetupPhase::Prepare)?)?;
+        crate::setup_config::reconcile::apply_deployment(
+            &self.runner,
+            configuration,
+            record,
+            staged,
+        )?;
+        self.runner
+            .configuration_batch(configuration.batch(record, SetupPhase::Finish)?)?;
+
+        let completed = expected.complete(&result_path)?;
+        configuring.complete();
+        Ok(completed)
     }
 
     /// All post-configuration progress consumes a checked setup result for this attempt and topology.
