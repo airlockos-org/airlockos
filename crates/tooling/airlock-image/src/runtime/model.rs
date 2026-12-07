@@ -1,6 +1,7 @@
 //! Qubes gives each VM a label, a kernel bundle and storage volumes. Validate
 //! those declarations before its offline API writes the initial machine state.
 
+use airlock_boot_core::linux::Selection;
 use airlock_machine_core::model::guest_store_layout;
 use airlock_machine_core::model::{KernelPreference, ProviderReference, VmReference};
 use airlock_nix_core::{configuration::topology::QubesScalar, identity::GuestName};
@@ -117,34 +118,14 @@ pub(crate) fn kernelopts(domain: &Domain) -> Result<String> {
         .flatten()
         .filter(|text| !text.is_empty())
         .unwrap_or("console=hvc0 init=/sbin/init");
-    let mut words: Vec<String> = initial.split_whitespace().map(str::to_owned).collect();
-
-    for (key, value) in [
-        ("init", "/sbin/init"),
-        ("airlock.system", domain.backend.system.source.as_str()),
-        ("airlock.storedev", guest_store_layout::DEVICE),
-        ("airlock.storefmt", guest_store_layout::FILESYSTEM),
-        ("airlock.storeblobdev", guest_store_layout::BLOB_DEVICE),
-    ] {
-        ensure!(
-            !value.is_empty() && !value.chars().any(char::is_whitespace),
-            "invalid kernel option value: {key}"
-        );
-        let matches: Vec<_> = words
-            .iter()
-            .filter_map(|word| word.split_once('='))
-            .filter(|(k, _)| *k == key)
-            .collect();
-        ensure!(
-            matches.iter().all(|(_, v)| *v == value),
-            "conflicting kernel option: {key}"
-        );
-        if matches.is_empty() {
-            words.push(format!("{key}={value}"));
-        }
+    Selection {
+        system: domain.backend.system.source.as_str(),
+        device: guest_store_layout::DEVICE,
+        format: guest_store_layout::FILESYSTEM,
+        blob_device: guest_store_layout::BLOB_DEVICE,
     }
-
-    Ok(words.join(" "))
+    .encode(initial)
+    .map_err(|field| anyhow::anyhow!("invalid or conflicting kernel option {field}"))
 }
 
 /// Check offline Qubes property/storage mapping after `BootInputs` has validated

@@ -106,7 +106,7 @@ pub(crate) fn run(root: &Path, prepare: bool) -> Result<u8> {
             "-p",
             "airlock-boot-core",
             "--features",
-            "airlock-machine-planning/wire",
+            "airlock-machine-planning/wire,airlock-boot-core/linux",
             "--locked",
         ])
         .arg("--target-dir")

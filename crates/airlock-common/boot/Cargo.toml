@@ -5,7 +5,10 @@ edition = "2024"
 rust-version = "1.89"
 publish = false
 license = "MIT"
-description = "Validated startup challenges shared by Hermit services"
+description = "Boot contracts for Airlock services and Linux guests"
+
+[features]
+linux = []
 
 [dependencies]
 serde = { version = "1", default-features = false, features = ["derive"] }

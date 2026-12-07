@@ -28,6 +28,7 @@ default = ["qubes"]
 qubes = ["dep:pyo3", "dep:airlock-qubes"]
 
 [dependencies]
+airlock-boot-core = { path = "../../airlock-common/boot", features = ["linux"] }
 airlock-provisioning-core = { path = "../../airlock-common/provisioning" }
 airlock-machine-core = { path = "../../airlock-common/machine" }
 airlock-qubes = { path = "../../airlock-common/qubes", optional = true }

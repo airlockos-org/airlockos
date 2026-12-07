@@ -222,6 +222,15 @@ exec /sbin/init "$@"
     initramfs(&root, &ramdisk)?;
 
     let system_name = "00000000000000000000000000000000-vm-init-test";
+    let system = format!("/nix/store/{system_name}");
+    let cmdline = airlock_boot_core::linux::Selection {
+        system: &system,
+        device: "/dev/vda",
+        blob_device: "/dev/vdb",
+        format: "erofs",
+    }
+    .encode("console=ttyS0 panic=1 -- forwarded-init-argument")
+    .map_err(|field| anyhow::anyhow!("invalid test boot option {field}"))?;
     let mut outcomes = BTreeMap::new();
     for fail in [false, true] {
         let (metadata, blob) = store(directory, &mkfs, system_name, fail)?;
@@ -251,10 +260,7 @@ exec /sbin/init "$@"
             .arg("-initrd")
             .arg(&ramdisk)
             .arg("-append")
-            .arg(format!(
-                "console=ttyS0 panic=1 airlock.system=/nix/store/{system_name} \
-                 airlock.storedev=/dev/vda airlock.storeblobdev=/dev/vdb -- forwarded-init-argument"
-            ));
+            .arg(&cmdline);
         for disk in [metadata, blob] {
             command.arg("-drive").arg(format!(
                 "file={disk},format=raw,if=virtio,readonly=on",

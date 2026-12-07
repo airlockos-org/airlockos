@@ -1,6 +1,9 @@
 //! Locate the admitted EROFS store without depending on programs inside it.
 
-use crate::{config::BootConfig, executable, log, mkdir};
+use crate::{
+    config::{BootConfig, devices},
+    executable, log, mkdir,
+};
 use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
 use std::{ffi::CString, fs, io, path::Path, process::Command, time::Duration};
 
@@ -151,14 +154,14 @@ fn candidate(config: &BootConfig, device: &str, noisy: bool) -> bool {
         return false;
     }
 
-    if executable(&config.system.join("init")) {
+    if executable(&Path::new(&config.system).join("init")) {
         log(format_args!("mounted read-only Nix store from {device}"));
         return true;
     }
     if noisy {
         log(format_args!(
             "mounted {device}, but {system}/init is not present",
-            system = config.system.display()
+            system = config.system
         ));
     }
     if let Err(error) = unmount("/nix/store", UnmountFlags::empty())
@@ -178,7 +181,7 @@ fn discover(
     mut pause: impl FnMut(),
 ) -> bool {
     for round in 0..30 {
-        for device in config.devices() {
+        for device in devices(config) {
             let noisy = round == 29 && config.device.as_deref() == Some(device);
             if attempt(device, noisy) {
                 return true;
@@ -192,10 +195,10 @@ fn discover(
 /// Reuse a valid premounted store or locate the selected EROFS metadata/data pair.
 pub(super) fn store(config: &BootConfig) -> io::Result<()> {
     mkdir("/nix/store", 0o555)?;
-    if mounted("/nix/store") && executable(&config.system.join("init")) {
+    if mounted("/nix/store") && executable(&Path::new(&config.system).join("init")) {
         log(format_args!(
             "using pre-mounted /nix/store containing {system}/init",
-            system = config.system.display()
+            system = config.system
         ));
         return Ok(());
     }
@@ -217,14 +220,14 @@ pub(super) fn store(config: &BootConfig) -> io::Result<()> {
     }
     Err(io::Error::other(format!(
         "could not mount a Nix store containing {system}/init",
-        system = config.system.display()
+        system = config.system
     )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{discover, has_mount};
-    use crate::config::BootConfig;
+    use crate::config::{BootConfig, devices};
 
     /// Discovery retries rejected devices and never probes beyond a valid candidate.
     #[test]
@@ -259,7 +262,7 @@ mod tests {
             },
             || pauses += 1
         ));
-        assert_eq!(attempts, 30 * config.devices().count());
+        assert_eq!(attempts, 30 * devices(&config).count());
         assert_eq!(pauses, 30);
         assert_eq!(noisy, ["/dev/preferred"]);
     }

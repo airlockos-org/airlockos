@@ -1,9 +1,16 @@
-//! Startup correlation primitives shared by Hermit services. A challenge
+//! Boot contracts for Airlock services and Linux guests. A challenge
 //! associates diagnostics with the current admitted boot; it grants no control,
 //! peer, clipboard or network authority by itself.
 
 #![no_std]
 #![warn(missing_docs)]
+
+#[cfg(feature = "linux")]
+extern crate alloc;
+
+/// Linux guest kernel arguments shared with dom0 and the image builder.
+#[cfg(feature = "linux")]
+pub mod linux;
 
 use vstd::prelude::*;
 

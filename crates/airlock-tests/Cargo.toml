@@ -44,6 +44,7 @@ airlock-machine-core = { path = "../airlock-common/machine" }
 xen-transport = { git = "https://github.com/airlockos-org/hermit-xen", rev = "3e7fa593380e8044c73e2a3cadc8a9f58775e91e", features = ["linux"] }
 
 [dev-dependencies]
+airlock-boot-core = { path = "../airlock-common/boot", features = ["linux"] }
 png = "0.18"
 libloading = "0.8"
 x11rb = { version = "0.13", features = ["res"] }

@@ -12,6 +12,7 @@ name = "airlock-vm-init"
 path = "src/main.rs"
 
 [dependencies]
+airlock-boot-core = { path = "../../../airlock-common/boot", features = ["linux"] }
 rustix = { version = "1.1", features = ["fs", "mount"] }
 
 [dev-dependencies]

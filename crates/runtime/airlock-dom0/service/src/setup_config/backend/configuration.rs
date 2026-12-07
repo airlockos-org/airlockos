@@ -1,10 +1,11 @@
 //! Decode the native boot identity and resolve its explicit or staged generation.
 
-use super::{Session, boot};
+use super::Session;
 use crate::model::{
     GenerationId, PrivateState, Source, StorageIdentity, StoreMode, guest_store_layout,
 };
 use crate::setup_config::wire::SetupBackend;
+use airlock_boot_core::linux::Selection;
 use airlock_deployment_core::storage as verified;
 use airlock_nix_core::{
     identity::GuestName,
@@ -190,21 +191,23 @@ impl<'a> NativeConfig<'a> {
 
     /// Bind arguments identically for reviewed deployment and explicit setup.
     pub(super) fn kernel_options(&self, prefs: Option<&KernelPrefs>) -> Result<String> {
-        let mut options = prefs
+        let base = prefs
             .and_then(|prefs| prefs.kernelopts.as_deref())
             .filter(|value| !value.is_empty() && *value != "null")
-            .unwrap_or("console=hvc0 init=/sbin/init")
-            .to_owned();
-        for (key, value) in [
-            ("init", "/sbin/init"),
-            ("airlock.system", self.system),
-            ("airlock.storedev", self.device),
-            ("airlock.storefmt", guest_store_layout::FILESYSTEM),
-            ("airlock.storeblobdev", self.blob_device),
-        ] {
-            boot::option(&mut options, key, value)?;
+            .unwrap_or("console=hvc0 init=/sbin/init");
+        Selection {
+            system: self.system,
+            device: self.device,
+            format: guest_store_layout::FILESYSTEM,
+            blob_device: self.blob_device,
         }
-        Ok(options)
+        .encode(base)
+        .map_err(|field| {
+            anyhow::anyhow!(
+                "{domain}: invalid or conflicting kernel option {field}",
+                domain = self.domain
+            )
+        })
     }
 }
 
@@ -277,4 +280,45 @@ pub(super) fn generation(
         return Ok(Some(selected.try_into()?));
     }
     Ok(generation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use airlock_boot_core::linux::GuestBoot;
+    use serde_json::json;
+
+    /// Use the command line dom0 actually publishes and the decoder compiled into guest PID 1.
+    #[test]
+    fn boot_selection_survives_overrides_and_init_arguments() -> Result<()> {
+        let store_path = "/nix/store/00000000000000000000000000000000-system";
+        let declaration = serde_json::from_value(json!({
+            "system":{"source":store_path},
+            "root":{"source":format!("{store_path}/root.img")},
+            "store":{"source":store_path}
+        }))?;
+        let config = NativeConfig::decode("test-vm", &declaration, "kernel")?;
+        let encode = |options: &str| {
+            config.kernel_options(Some(&KernelPrefs {
+                kernelopts: Some(options.into()),
+            }))
+        };
+        let options = "quiet\tinit=/sbin/init init=/sbin/init -- forwarded airlock.system=/other";
+        let line = encode(options)?;
+        assert!(line.ends_with(options));
+        assert_eq!(encode(&line)?, line);
+        let boot = GuestBoot::parse(&line).map_err(anyhow::Error::msg)?;
+        assert_eq!(boot.system, config.system);
+        assert_eq!(boot.device.as_deref(), Some(config.device));
+        assert_eq!(boot.blob_device, config.blob_device);
+        assert_eq!(boot.format, guest_store_layout::FILESYSTEM);
+
+        for conflicting in [
+            "quiet\tairlock.storedev=/dev/other",
+            "init=/sbin/init init=/wrong",
+        ] {
+            assert!(encode(conflicting).is_err(), "{conflicting}");
+        }
+        Ok(())
+    }
 }

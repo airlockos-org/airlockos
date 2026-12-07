@@ -75,11 +75,13 @@ fn boot() -> io::Result<()> {
         ));
     }
 
-    let config = BootConfig::parse(&fs::read_to_string("/proc/cmdline")?)?;
+    let config =
+        BootConfig::parse(&fs::read_to_string("/proc/cmdline")?).map_err(io::Error::other)?;
     mounts::store(&config)?;
-    activate(&config.system)?;
+    let system = Path::new(&config.system);
+    activate(system)?;
 
-    let init = config.system.join("init");
+    let init = system.join("init");
     let error = Command::new(&init).args(std::env::args_os().skip(1)).exec();
     Err(io::Error::new(
         error.kind(),

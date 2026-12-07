@@ -193,6 +193,7 @@ dependencies = [
 name = "airlock-dom0-service"
 version = "0.1.0"
 dependencies = [
+ "airlock-boot-core",
  "airlock-deployment-core",
  "airlock-firewall-parameters",
  "airlock-machine-core",
@@ -256,6 +257,7 @@ dependencies = [
 name = "airlock-image"
 version = "0.1.0"
 dependencies = [
+ "airlock-boot-core",
  "airlock-machine-core",
  "airlock-nix-core",
  "airlock-provisioning-core",
@@ -481,6 +483,7 @@ dependencies = [
 name = "airlock-tests"
 version = "0.1.0"
 dependencies = [
+ "airlock-boot-core",
  "airlock-clipboard-core",
  "airlock-deployment-core",
  "airlock-dev-paths",
@@ -511,6 +514,7 @@ dependencies = [
 name = "airlock-vm-init"
 version = "0.1.0"
 dependencies = [
+ "airlock-boot-core",
  "rustix 1.1.5",
  "tempfile",
 ]
