@@ -1,13 +1,16 @@
 //! Reconcile root imports and private capacity while retaining running-VM deferral.
 
-use super::{
-    NativeConfig, Requests, Session, feature, import_root, import_selected_root, path, physical,
-    power, resize,
-};
+use super::{NativeConfig, Requests, Session, feature, path, physical, power, resize};
 use crate::{setup_config::selection, store::ResolvedRoot};
 use airlock_deployment_core::storage as verified;
+use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
+use std::{
+    fs::{self, File, OpenOptions},
+    os::unix::fs::OpenOptionsExt,
+};
+use verified::root_import;
 
 /// Root observations retained until shared-store reconciliation and boot metadata publication finish.
 pub(super) struct RootState {
@@ -15,8 +18,59 @@ pub(super) struct RootState {
     pub(super) image: PathBuf,
     /// Admitted root digest, empty when the legacy direct source supplies no digest.
     pub(super) hash: String,
+    /// Present only after this attempt received a successful import reply.
+    pub(super) installed: Option<root_import::Installed>,
     /// A running VM must keep its old root and boot identity until it stops.
     pub(super) deferred: bool,
+}
+
+/// Serialize backend writers from the metadata check through publication and release.
+pub(super) fn writer(name: &GuestName) -> Result<File> {
+    let directory =
+        path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system").join("root-import-locks");
+    fs::create_dir_all(&directory)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(directory.join(name.as_str()))?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() == 0,
+        "invalid root import lock for {name}"
+    );
+    file.try_lock()
+        .with_context(|| format!("root disk reconciliation already active for {name}"))?;
+    Ok(file)
+}
+
+impl root_import::RootIo for Session {
+    type Error = anyhow::Error;
+
+    fn prohibit(&mut self, domain: &str, attempt: &str) -> Result<()> {
+        // Repeat the save on retry. A lost reply can leave qubesd's in-memory value ahead of disk.
+        self.command("qvm-features", &[domain, root_import::BEGIN, attempt])?;
+        ensure!(
+            self.start_prohibition(domain)? == root_import::PENDING,
+            "Qubes did not acknowledge the root import prohibition for {domain}"
+        );
+        ensure!(
+            !self.running(domain)?,
+            "{domain} must be halted before root import"
+        );
+        Ok(())
+    }
+
+    fn import(&mut self, _domain: &str, args: &[String]) -> Result<()> {
+        self.command(
+            "qvm-volume",
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?;
+        Ok(())
+    }
 }
 
 /// Resolve and import only this VM's root, preserving the checked request at dispatch.
@@ -33,7 +87,6 @@ pub(super) fn reconcile(
 
     let mut root_image = PathBuf::new();
     let mut root_hash = String::new();
-    let mut resolved = None;
     if generation.is_some() || !Path::new(root).exists() {
         let namespace = crate::store::runtime_namespace(domain);
         let selected_args = checked.map(|request| selection::arguments(request.root_arguments()));
@@ -73,14 +126,20 @@ pub(super) fn reconcile(
         record.artifact.validate()?;
         root_image = record.image.clone();
         root_hash = record.artifact.sha256.clone();
-        resolved = Some(record);
     }
 
-    let root_current = feature(session, domain, "airlock-root-source").as_deref() == Some(root)
+    let reason = session.start_prohibition(domain)?;
+    let metadata_matches = feature(session, domain, "airlock-root-source").as_deref() == Some(root)
         && (root_hash.is_empty()
             || feature(session, domain, "airlock-root-artifact").as_deref() == Some(&root_hash));
+    let root_current = root_import::reusable(&reason, metadata_matches);
+    let mut installed = None;
     let root_deferred = !root_current && session.running(domain)?;
     if root_deferred {
+        ensure!(
+            reason != root_import::PENDING,
+            "{domain} must be halted to recover its pending root disk"
+        );
         session.defer(domain, "domain-root", "source", root)?;
     } else if !root_current {
         if root_hash.is_empty() {
@@ -98,43 +157,43 @@ pub(super) fn reconcile(
             service.to_str().context("service path")?,
             &["storage", "domain", "verify-native-volumes", domain],
         )?;
-        if let Some(authority) = authority {
-            let artifact = verified::RootArtifact {
-                name: domain.into(),
-                source: resolved
-                    .as_ref()
-                    .map_or(root, |r| r.root_source.as_str())
-                    .into(),
-                image: root_image.to_str().context("root image path")?.into(),
-                hash: root_hash.clone(),
-            };
-            let observed = power(session, domain)?;
-            import_root(
-                session,
-                authority
-                    .root(&artifact, &observed)
-                    .context("root import differs from checked source or halted target")?,
-            )?;
+        let image = root_image.to_str().context("root image path")?;
+        let artifact = verified::RootArtifact {
+            name: domain.into(),
+            source: root.into(),
+            image: image.into(),
+            hash: root_hash.clone(),
+        };
+        let args = if let Some(authority) = authority {
+            authority
+                .root(&artifact, &power(session, domain)?)
+                .context("root import differs from checked source or halted target")?
+                .arguments()
         } else if let Some(request) = checked {
-            let artifact = verified::RootArtifact {
-                name: domain.into(),
-                source: root.into(),
-                image: root_image.to_str().context("root image path")?.into(),
-                hash: root_hash.clone(),
-            };
-            let observed = power(session, domain)?;
-            let request = request
-                .root(&artifact, &observed)
-                .context("root import differs from selected generation or halted VM")?;
-            import_selected_root(session, request)?;
+            request
+                .root(&artifact, &power(session, domain)?)
+                .context("root import differs from selected generation or halted VM")?
+                .arguments()
+        } else {
+            vec!["import".into(), format!("{domain}:root"), image.into()]
+        };
+        if session.apply {
+            ensure!(
+                reason.is_empty() || reason == root_import::PENDING,
+                "{domain} already has a Qubes start prohibition: {reason}"
+            );
+            let nonce: airlock_nix_core::identity::BootId =
+                fs::read_to_string("/proc/sys/kernel/random/uuid")?
+                    .trim()
+                    .parse()?;
+            let attempt = format!("{boot}/{nonce}", boot = crate::state::boot_id()?);
+            let replacement = root_import::Replacement::new(domain, image, args, attempt)
+                .context("root import target differs from selected image or VM")?;
+            installed = Some(replacement.install(session)?);
         } else {
             session.change(
                 "qvm-volume",
-                &[
-                    "import",
-                    &format!("{domain}:root"),
-                    root_image.to_str().context("root image path")?,
-                ],
+                &args.iter().map(String::as_str).collect::<Vec<_>>(),
             )?;
         }
         session.count("root_images_changed")?;
@@ -145,6 +204,7 @@ pub(super) fn reconcile(
         image: root_image,
         hash: root_hash,
         deferred: root_deferred,
+        installed,
     })
 }
 

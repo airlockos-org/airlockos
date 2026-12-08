@@ -17,6 +17,8 @@ mod coordinator;
 mod config;
 
 pub mod gpu;
+/// Verified root-import admission used by the Qubes event adapter.
+pub use airlock_deployment_core::storage::root_import;
 
 mod input;
 

@@ -94,6 +94,20 @@ fn resolve(
         .domains
         .into_iter()
         .map(|(name, domain)| {
+            use airlock_deployment_core::storage::root_import;
+            ensure!(
+                ![root_import::BEGIN, root_import::FINISH]
+                    .iter()
+                    .any(|key| domain.features.contains_key(*key)),
+                "root import boot identity is owned by storage"
+            );
+            ensure!(
+                domain
+                    .features
+                    .get(root_import::FEATURE)
+                    .is_none_or(|value| value.render() != root_import::PENDING),
+                "reserved Airlock root import prohibition"
+            );
             let native = matches!(domain.backend, Some(SetupBackend::Native(_)));
             let class = domain.class_name.as_deref().unwrap_or(if native {
                 "StandaloneVM"
@@ -109,6 +123,16 @@ fn resolve(
                 "nix-closure requires StandaloneVM"
             );
             let mut features = settings(&domain.features, QubesScalar::render)?;
+            if native {
+                // Only the root installer publishes these observations. Older topologies can
+                // repeat them as features, including values left over from an earlier release.
+                features.retain(|s| {
+                    !matches!(
+                        s.name.as_str(),
+                        "airlock-root-source" | "airlock-root-artifact"
+                    )
+                });
+            }
             if let Some(SetupBackend::Hermit(backend)) = &domain.backend {
                 let artifact = &backend.guest.artifact;
                 artifact.validate(false)?;

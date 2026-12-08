@@ -10,6 +10,59 @@ use std::{
     process::Command,
 };
 
+/// Run the configured upstream interpreter with its own matching Nix store.
+fn upstream_python(python: &str) -> Command {
+    if let Some(store) = std::env::var_os("AIRLOCK_QUBES_STORE") {
+        let mut command = Command::new("bwrap");
+        command
+            .args(["--ro-bind", "/", "/", "--ro-bind"])
+            .arg(store)
+            .args([
+                "/nix/store",
+                "--dev-bind",
+                "/dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--tmpfs",
+                "/tmp",
+                "--tmpfs",
+                "/run",
+                "--unshare-net",
+                "--die-with-parent",
+            ]);
+        let module = common::binary("AIRLOCK_QUBES_MODULE", "libairlock_qubes_native.so");
+        if module.starts_with("/run") {
+            command.arg("--ro-bind").arg(&module).arg(&module);
+        }
+        command.arg(python);
+        command
+    } else {
+        Command::new(python)
+    }
+}
+
+/// Exercise Qubes' own startup lock, feature dispatcher and persisted VM startup check.
+#[test]
+#[ignore = "requires AIRLOCK_QUBES_PYTHON from a Qubes build"]
+fn root_import_uses_upstream_start_prohibition() -> Result<()> {
+    let mut command = upstream_python(&std::env::var("AIRLOCK_QUBES_PYTHON")?);
+    command.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/root_import_qubes.py"));
+    let request = json!({
+        "module": common::binary("AIRLOCK_QUBES_MODULE", "libairlock_qubes_native.so"),
+        "pending": airlock_deployment_core::storage::root_import::PENDING,
+        "begin": airlock_deployment_core::storage::root_import::BEGIN,
+        "finish": airlock_deployment_core::storage::root_import::FINISH,
+    });
+    let result = common::run(&mut command, Some(serde_json::to_vec(&request)?))?;
+    anyhow::ensure!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
 /// Exercise diskless and ephemeral-disk lifecycle with actual upstream Qubes objects.
 #[test]
 #[ignore = "requires AIRLOCK_QUBES_PYTHON and AIRLOCK_HERMIT_DOMAIN from a real Nix build"]
@@ -24,30 +77,7 @@ fn hermit_uses_upstream_qubes_objects() -> Result<()> {
         "nonce": nonce,
     });
     let observe = |request: &Value| -> Result<Value> {
-        let mut command = if let Some(store) = std::env::var_os("AIRLOCK_QUBES_STORE") {
-            let mut command = Command::new("bwrap");
-            command
-                .args(["--ro-bind", "/", "/", "--ro-bind"])
-                .arg(store)
-                .args([
-                    "/nix/store",
-                    "--dev-bind",
-                    "/dev",
-                    "/dev",
-                    "--proc",
-                    "/proc",
-                    "--tmpfs",
-                    "/tmp",
-                    "--tmpfs",
-                    "/run",
-                    "--unshare-net",
-                    "--die-with-parent",
-                ])
-                .arg(&python);
-            command
-        } else {
-            Command::new(&python)
-        };
+        let mut command = upstream_python(&python);
         command.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/hermit_qubes.py"));
         common::json(&mut command, Some(serde_json::to_vec(request)?))
     };

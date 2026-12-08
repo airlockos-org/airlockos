@@ -1873,6 +1873,53 @@ fn namespace_native_pci_assignment_rejects_foreign_ownership_and_reconciles_lost
     Ok(())
 }
 
+/// A lost import reply leaves old Qubes metadata on a replaced disk. Both recovery choices
+/// must reinstall their own image before Qubes can start the VM.
+#[test]
+#[ignore = "requires explicitly prepared native integration tools"]
+fn namespace_interrupted_root_replacement_recovers_selected_disk() -> Result<()> {
+    use airlock_deployment_core::storage::root_import::{FEATURE, PENDING};
+    for (recovery, generation) in [("rollback", 1), ("resume", 2)] {
+        let mut machine = Machine::new()?;
+        let old = machine.data["generations"]["usr-home:1"].clone();
+        machine.data["features"]["usr-home"] = json!({
+            "airlock-root-source": old["root_source"], "airlock-root-artifact": old["root_artifact"]["sha256"]
+        });
+        machine.data["lose_root_reply"] = json!(true);
+        machine.persist()?;
+        machine.approve(None)?;
+        error(
+            &machine.run(&["apply", &machine.candidate], None, false)?,
+            "root-import",
+        );
+        machine.reload()?;
+        assert_eq!(
+            machine.data["installed_root"]["usr-home"],
+            "/var/lib/airlock/pool/2/root.img"
+        );
+        assert_eq!(
+            machine.data["features"]["usr-home"]["airlock-root-source"],
+            old["root_source"]
+        );
+        assert_eq!(machine.data["features"]["usr-home"][FEATURE], PENDING);
+        let mut start =
+            machine.program(Path::new("/var/lib/airlock/bin/qvm-start"), &["usr-home"])?;
+        assert!(!common::run(&mut start, None)?.status.success());
+
+        machine.data["lose_root_reply"] = json!(false);
+        machine.persist()?;
+        assert_eq!(machine.run(&[recovery], None, true)?["phase"], "complete");
+        machine.reload()?;
+        assert_eq!(machine.data["root_import_count"], 2);
+        assert_eq!(
+            machine.data["installed_root"]["usr-home"],
+            format!("/var/lib/airlock/pool/{generation}/root.img")
+        );
+        assert!(machine.data["features"]["usr-home"].get(FEATURE).is_none());
+    }
+    Ok(())
+}
+
 /// Immutable root replay and capacity observation reconcile success before a lost external reply.
 #[test]
 #[ignore = "requires explicitly prepared native integration tools"]

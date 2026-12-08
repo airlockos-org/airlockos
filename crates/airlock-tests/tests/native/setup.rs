@@ -64,6 +64,7 @@ impl Setup {
         let mut features = Vec::new();
         let mut services = Vec::new();
         for (name, vm) in live.as_object().context("observed domains")? {
+            features.extend(root_features(name));
             names.push_str(&format!("{name}\n"));
             states.push_str(&format!(
                 "{name}|{state}\n",
@@ -858,11 +859,25 @@ fn native_root_reply(setup: &Setup) -> Value {
     })
 }
 
+/// Model the Qubes extension's start prohibition for both existing and newly created VMs.
+fn root_features(name: &str) -> [Value; 3] {
+    let marker = format!("root-import-{name}");
+    let pending = airlock_deployment_core::storage::root_import::PENDING;
+    [
+        json!({"prefix":[name,"airlock-root-import"],"argc":3,"write":{&marker:pending}}),
+        json!({"prefix":[name,"airlock-root-installed"],"argc":3,"write":{&marker:""}}),
+        json!({"args":[name,"prohibit-start"],"exists":marker,"stdout_file":marker}),
+    ]
+}
+
 /// New native VMs import one root, enlarge private state and delegate exactly one store materialization.
 #[test]
 fn native_vm_setup_coordinates_root_private_and_shared_store() -> Result<()> {
     let mut setup = Setup::new(topology(), json!({}), json!({}))?;
     setup.topology["domains"]["usr-home"] = native_vm(&setup, "usr-home")?;
+    let mut features = root_features("usr-home").to_vec();
+    features.extend([json!({"argc":2,"exit":1}), json!({"argc":3})]);
+    setup.peers.rules("qvm-features", json!(features))?;
     setup.peers.rules(
         "qvm-create",
         json!([
@@ -968,6 +983,41 @@ fn native_vm_setup_coordinates_root_private_and_shared_store() -> Result<()> {
             .count(),
         1
     );
+    // A killed backend can leave its Qubes helper alive. Recovery must wait until that
+    // helper relinquishes the writer, even after the coordinating process is gone.
+    use std::time::{Duration, Instant};
+    setup.peers.rules(
+        "qvm-volume",
+        json!([
+            {"prefix":["import"], "write":{"import-in-progress":"1"}, "delay_ms":1500}
+        ]),
+    )?;
+    let mut backend = setup
+        .command("--apply")?
+        .args(["--backend-only", "usr-home"])
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !setup.peers.path("import-in-progress").exists() {
+        anyhow::ensure!(
+            backend.try_wait()?.is_none() && Instant::now() < deadline,
+            "backend did not reach root import"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    backend.kill()?;
+    backend.wait()?;
+    let lock = fs::File::open(setup.peers.path("state/root-import-locks/usr-home"))?;
+    assert!(matches!(
+        lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    while matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "root import helper did not release its lock"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     Ok(())
 }
 

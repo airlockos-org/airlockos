@@ -507,6 +507,9 @@ impl Coordinator {
             }));
         }
         let snapshot = self.boot_snapshot(&selection.inputs.requirements()?, names)?;
+        if let Some(name) = &snapshot.pending_root {
+            return Ok(Some(format!("{name} requires root disk recovery")));
+        }
         let snapshots = &snapshot.domains;
         let fresh = snapshots
             .iter()
@@ -540,10 +543,15 @@ impl Coordinator {
 
     fn boot_record(&self, selection: &BootSelection, names: &[GuestName]) -> Result<()> {
         let snapshot::Snapshot {
+            pending_root,
             shared,
             mut domains,
             mut details,
         } = self.boot_snapshot(&selection.inputs.requirements()?, names)?;
+        ensure!(
+            pending_root.is_none(),
+            "cannot record boot readiness during root replacement"
+        );
         if let Some(previous) = self.boot_receipt()?
             && previous.identity == selection.identity
             && previous.shared == shared

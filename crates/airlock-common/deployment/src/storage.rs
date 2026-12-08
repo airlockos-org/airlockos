@@ -59,6 +59,8 @@
 
 pub mod layout;
 
+pub mod root_import;
+
 pub mod staging;
 
 use crate::{

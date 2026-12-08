@@ -103,6 +103,8 @@ impl SetupTopology {
 
 /// Runtime paths and informational evidence for one setup invocation.
 pub(super) struct Session {
+    /// Bounded command adapter, retaining the VM writer lock during native backend setup.
+    pub(super) runner: Runner,
     /// Decoded desired topology; never inferred from current Qubes settings.
     pub topology: SetupTopology,
     /// Apply external changes, or only record their intended requests.
@@ -200,6 +202,7 @@ impl Session {
             diagnostics: Default::default(),
         };
         Ok(Self {
+            runner: Runner::default(),
             topology: decoded,
             policy_paths,
             apply,
@@ -212,6 +215,34 @@ impl Session {
 
     /// Retain both helper streams, accepting output only after bounded successful completion.
     pub fn command(&mut self, program: &str, args: &[&str]) -> Result<String> {
+        let output = self.capture(program, args)?;
+        Self::output(program, output)
+    }
+
+    /// qvm-features reports a missing key with a silent exit 1. Transport and daemon errors
+    /// cannot be treated as permission to reuse an apparently current disk.
+    pub(super) fn start_prohibition(&mut self, domain: &str) -> Result<String> {
+        if !self.apply {
+            return Ok(String::new());
+        }
+        let output = self.capture(
+            "qvm-features",
+            &[
+                domain,
+                airlock_deployment_core::storage::root_import::FEATURE,
+            ],
+        )?;
+        if !output.limited
+            && output.status.code() == Some(1)
+            && output.stdout.is_empty()
+            && output.stderr.is_empty()
+        {
+            return Ok(String::new());
+        }
+        Self::output("qvm-features", output)
+    }
+
+    fn capture(&mut self, program: &str, args: &[&str]) -> Result<crate::process::Captured> {
         writeln!(self.log, "+ {program} {args:?}")?;
         let mut environment = vec![(
             "AIRLOCK_SETUP_RUN_ID".into(),
@@ -223,7 +254,7 @@ impl Session {
                 staged.as_os_str().to_owned(),
             ));
         }
-        let output = Runner::default().capture(
+        let output = self.runner.capture(
             program,
             &args.iter().map(OsString::from).collect::<Vec<_>>(),
             Duration::from_secs(600),
@@ -231,6 +262,10 @@ impl Session {
         )?;
         self.log.write_all(&output.stdout)?;
         self.log.write_all(&output.stderr)?;
+        Ok(output)
+    }
+
+    fn output(program: &str, output: crate::process::Captured) -> Result<String> {
         ensure!(
             !output.limited && output.status.success(),
             "{program} failed or exceeded its limits: {stdout}{stderr}",

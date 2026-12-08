@@ -171,6 +171,9 @@ fn drain_progress(
 /// Bounded helper runner owning each process group through exit and descendant cleanup.
 #[derive(Default)]
 pub struct Runner {
+    // Empty locked file inherited as stdin by backend helpers. If their parent dies, its
+    // replacement cannot race an already launched helper still issuing a Qubes command.
+    writer: Option<File>,
     // Optional transaction directory for durable helper stdout, stderr and timing evidence.
     log: std::cell::RefCell<Option<std::path::PathBuf>>,
 }
@@ -210,6 +213,14 @@ impl SavedHostBoot<'_> {
 }
 
 impl Runner {
+    /// Keep a backend writer's open-file-description lock until its last helper has exited.
+    pub(crate) fn holding_writer(writer: File) -> Self {
+        Self {
+            writer: Some(writer),
+            ..Self::default()
+        }
+    }
+
     /// Run independent boot helpers together, bounding output and cleaning every group before return.
     /// Each helper is a separate process so its own Runner can retain sequential descendant ownership.
     pub(crate) fn boot_workers(
@@ -781,7 +792,10 @@ impl Runner {
         let mut command = Command::new(program);
         command
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(match &self.writer {
+                Some(file) => Stdio::from(file.try_clone()?),
+                None => Stdio::null(),
+            })
             .stdout(Stdio::from(output.try_clone()?))
             .stderr(Stdio::from(errors.try_clone()?))
             .process_group(0);

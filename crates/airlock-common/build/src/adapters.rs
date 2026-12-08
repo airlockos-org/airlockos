@@ -41,6 +41,7 @@ pub fn qubes(pkgs: &NixValue, workspace: &Workspace) -> Package {
             [qubes.vm]
             HermitVM = airlock_qubes:HermitVM
             [qubes.ext]
+            airlock-root-import = airlock_qubes:RootImport
             airlock-hermit-network = airlock_qubes:HermitNetworking
             ENTRY_POINTS
         "#, site_packages = pkgs.clone().select("python3.sitePackages")),

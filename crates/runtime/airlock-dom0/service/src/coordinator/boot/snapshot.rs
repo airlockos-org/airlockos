@@ -317,6 +317,8 @@ impl Details {
 
 /// Fresh aggregate fingerprints accompanied by bounded diagnostic categories.
 pub(super) struct Snapshot {
+    /// First VM still requiring root installation, irrespective of any saved fingerprint.
+    pub(super) pending_root: Option<GuestName>,
     /// Complete global Qubes configuration and managed policy fingerprint.
     pub(super) shared: LockHash,
     /// Complete checked state of each requested VM.
@@ -473,6 +475,7 @@ impl Coordinator {
             shared: categories(&shared_fields)?,
             domains: BTreeMap::new(),
         };
+        let mut pending_root = None;
         let mut snapshots = BTreeMap::new();
         for name in names {
             let mut node = (*domains
@@ -491,6 +494,16 @@ impl Coordinator {
             node.children.retain(|n| n.tag != "tags");
             node.normalize(topology.domains[name].prefs.owns_keyboard_layout());
             if let Some(features) = node.children.iter_mut().find(|n| n.tag == "features") {
+                if features.children.iter().any(|f| {
+                    f.attrs.get("name").is_some_and(|key| {
+                        key == airlock_deployment_core::storage::root_import::FEATURE
+                    }) && f.text == airlock_deployment_core::storage::root_import::PENDING
+                }) {
+                    // The import can have changed the disk size or its backing file. Neither
+                    // reuse nor receipt publication may consume this partial snapshot.
+                    pending_root.get_or_insert_with(|| name.clone());
+                    continue;
+                }
                 features.children.retain(|n| {
                     n.attrs.get("name").is_some_and(|key| {
                         topology.domains[name].features.contains_key(key)
@@ -652,6 +665,7 @@ impl Coordinator {
             snapshots.insert(name.clone(), state::digest_record(&domain)?.parse()?);
         }
         Ok(Snapshot {
+            pending_root,
             shared,
             domains: snapshots,
             details,

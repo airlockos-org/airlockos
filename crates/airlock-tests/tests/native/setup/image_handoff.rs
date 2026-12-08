@@ -444,6 +444,40 @@ fn namespace_image_handoff_and_first_boot() -> Result<()> {
     assert!(source.starts_with(pool.join("root-artifacts")));
     assert_eq!(fs::read(source)?, before[0]);
 
+    // An interrupted replacement invalidates an otherwise reusable boot receipt. The
+    // selected root metadata still matches, so only the persistent prohibition drives repair.
+    let database = Path::new("/var/lib/qubes/qubes.xml");
+    let original = fs::read_to_string(database)?;
+    let pending = airlock_deployment_core::storage::root_import::PENDING;
+    let vm = original
+        .find("sys-gui")
+        .context("missing GUI VM in Qubes XML")?;
+    let features = original[vm..]
+        .find("<features>")
+        .context("missing GUI features")?
+        + vm
+        + "<features>".len();
+    let mut interrupted = original.clone();
+    interrupted.insert_str(
+        features,
+        &format!("<feature name=\"prohibit-start\">{pending}</feature>"),
+    );
+    fs::write(database, interrupted)?;
+    fs::write(setup.peers.path("root-import-sys-gui"), pending)?;
+    // This peer models qvm-features separately from the on-disk XML. Leaving the
+    // XML marker in place must also refuse to publish a successful boot receipt.
+    let previous_calls = setup.peers.calls()?.len();
+    let result = common::run(&mut boot()?, None)?;
+    assert!(!result.status.success());
+    let calls = setup.peers.calls()?;
+    assert!(
+        calls[previous_calls..]
+            .iter()
+            .any(|call| call["command"] == "qvm-volume"
+                && call["args"] == json!(["import", "sys-gui:root", source]))
+    );
+    fs::write(database, original)?;
+
     // Fixed invocation digest detects even a syntactically valid downgrade to manual admission.
     for (pointer, value) in [
         ("/domains/sys-gui", Value::Null),

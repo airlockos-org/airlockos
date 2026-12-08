@@ -183,6 +183,9 @@ fn reconcile_with(
         selected,
     };
     let generation_text = generation.map(|generation| generation.to_string());
+    if session.apply {
+        session.runner = crate::process::Runner::holding_writer(root::writer(&name)?);
+    }
     let root_state = root::reconcile(session, &config, generation_text.as_deref(), &requests)?;
     root::private(session, domain, config.private_size, authority)?;
     let store_state = store::reconcile(session, &config, &artifact, &requests)?;
@@ -195,7 +198,24 @@ fn reconcile_with(
         &root_state,
         &store_state,
         &requests,
-    )
+    )?;
+    if session.apply
+        && let Some(installed) = root_state.installed
+    {
+        let reason = session.start_prohibition(installed.domain())?;
+        let (domain, attempt) = installed
+            .release(!store_state.deferred, &reason)
+            .context("root import needs its own start prohibition and published boot settings")?;
+        session.change(
+            "qvm-features",
+            &[&domain, verified::root_import::FINISH, &attempt],
+        )?;
+        ensure!(
+            session.start_prohibition(&domain)? != verified::root_import::PENDING,
+            "Qubes did not release the root import prohibition for {domain}"
+        );
+    }
+    Ok(())
 }
 
 /// Decode every native backend from the admitted topology before authority publication.
@@ -279,27 +299,6 @@ fn power(session: &mut Session, name: &str) -> Result<verified::Power> {
 fn install_kernel(session: &mut Session, request: verified::KernelRequest<'_>) -> Result<()> {
     let (domain, name, source) = request.parameters();
     kernel(session, domain, name, source)
-}
-
-/// Forward only the verified root-volume target and admitted image.
-fn import_root(session: &mut Session, request: verified::RootRequest<'_>) -> Result<()> {
-    let args = request.arguments();
-    session.change(
-        "qvm-volume",
-        &args.iter().map(String::as_str).collect::<Vec<_>>(),
-    )
-}
-
-/// Consume the checked root request without accepting an independent VM or image path.
-fn import_selected_root(
-    session: &mut Session,
-    request: airlock_deployment_core::boot::RootRequest<'_>,
-) -> Result<()> {
-    let args = request.arguments();
-    session.change(
-        "qvm-volume",
-        &args.iter().map(String::as_str).collect::<Vec<_>>(),
-    )
 }
 
 /// Decimal rendering cannot substitute a different capacity or volume selector.

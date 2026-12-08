@@ -8,6 +8,8 @@ mod gpu;
 
 mod hermit;
 
+mod root_import;
+
 mod storage;
 
 use pyo3::{
@@ -62,6 +64,11 @@ fn airlock_qubes(module: &Bound<'_, PyModule>) -> PyResult<()> {
 /// Load GPU event registration only when Qubes requests that extension entry point.
 #[pyfunction]
 fn __getattr__(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+    if name == "RootImport" {
+        let module = py.import("airlock_qubes")?;
+        root_import::register(&module)?;
+        return Ok(module.getattr(name)?.unbind());
+    }
     if name == "HermitVM" {
         let module = py.import("airlock_qubes")?;
         hermit::register(&module)?;

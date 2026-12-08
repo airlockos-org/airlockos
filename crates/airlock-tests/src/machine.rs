@@ -136,6 +136,20 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                 if data["features"][name].is_null() {
                     data["features"][name] = json!({});
                 }
+                use airlock_deployment_core::storage::root_import::{
+                    BEGIN, FEATURE, FINISH, PENDING,
+                };
+                if key == BEGIN {
+                    data["features"][name][FEATURE] = json!(PENDING);
+                } else if key == FINISH {
+                    ensure!(
+                        data["features"][name][BEGIN] == arguments[2],
+                        "stale root import completion"
+                    );
+                    let features = data["features"][name].as_object_mut().unwrap();
+                    features.remove(FEATURE);
+                    features.remove(BEGIN);
+                }
                 data["features"][name][key] = json!(arguments[2]);
             } else if let Some(value) = data["features"][name][key].as_str() {
                 println!("{value}");
@@ -143,6 +157,7 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                 let generation = &data["selected"][name];
                 let info = &data["generations"][format!("{name}:{generation}")];
                 let value = match key.as_str() {
+                    "prohibit-start" => json!(""),
                     "airlock-store-generation" => generation.clone(),
                     "airlock-root-source" => info["root_source"].clone(),
                     "airlock-root-artifact" => info["root_artifact"]["sha256"].clone(),
@@ -174,6 +189,12 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                     data["resize_count"] = json!(data["resize_count"].as_u64().unwrap_or(0) + 1);
                 }
                 "import" => {
+                    ensure!(
+                        data["features"][name]["prohibit-start"]
+                            == airlock_deployment_core::storage::root_import::PENDING,
+                        "unprotected root import"
+                    );
+                    data["installed_root"][name] = json!(arguments[2]);
                     data["root_import_count"] =
                         json!(data["root_import_count"].as_u64().unwrap_or(0) + 1);
                     if data["lose_root_reply"] == true {
@@ -318,7 +339,7 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                 println!(
                     "{}",
                     json!({"domain":name, "root_source":source,
-                    "image":"/var/lib/airlock/pool/root.img", "artifact":generation["root_artifact"]})
+                    "image":format!("/var/lib/airlock/pool/{version}/root.img",version=generation["generation"]), "artifact":generation["root_artifact"]})
                 );
             }
             Some("gc") => {
@@ -447,6 +468,13 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
             }
         }
         "qvm-start" => {
+            ensure!(
+                data["features"][last()?]["prohibit-start"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .is_empty(),
+                "Qubes start prohibited"
+            );
             let name = json!(last()?);
             let running = data["running"].as_array_mut().unwrap();
             if !running.contains(&name) {
