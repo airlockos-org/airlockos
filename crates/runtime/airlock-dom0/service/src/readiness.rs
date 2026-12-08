@@ -1,6 +1,8 @@
 //! Boot-time VM readiness and declared network-provider startup through existing Qubes tools.
 //! These local boot commands retain their own policy, separate from reviewed deployment execution.
 
+pub(crate) mod poll;
+
 use crate::{
     boot::{self, GuestState},
     process::{Captured, Runner},
@@ -9,8 +11,9 @@ use crate::{
 use airlock_machine_core::boot::{GUEST_READY_SECONDS, GUEST_START_SECONDS};
 use airlock_machine_core::model::GuestFeatures;
 use airlock_nix_core::identity::GuestName;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Args;
+use poll::{Deadline, Probe};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
@@ -22,7 +25,6 @@ use std::{
     io::Write,
     num::NonZeroU32,
     path::PathBuf,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -141,19 +143,16 @@ pub(crate) fn desktop(request: Desktop) -> Result<()> {
         .get(&"sys-gui".parse()?)
         .context("desktop topology has no sys-gui")?;
     let expected = gui.backend.system.source.as_str();
-    let deadline = Instant::now() + Duration::from_secs(request.timeout);
     let runner = Runner::default();
     let mut error = "graphical login is not ready".to_owned();
     let mut instance = None;
-    while Instant::now() < deadline {
+    poll::wait(Duration::from_secs(request.timeout), |deadline| {
         let result = (|| -> Result<()> {
             let run = |program: &str, args: &[&str]| {
                 runner.run(
                     program,
                     &args.iter().map(OsString::from).collect::<Vec<_>>(),
-                    deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_secs(15)),
+                    deadline.command_timeout(Duration::from_secs(15))?,
                     &[],
                 )
             };
@@ -190,14 +189,14 @@ pub(crate) fn desktop(request: Desktop) -> Result<()> {
             Ok(())
         })();
         match result {
-            Ok(()) => return Ok(()),
-            Err(failure) => error = failure.to_string(),
+            Ok(()) => Ok(Probe::Ready(())),
+            Err(failure) => {
+                error = failure.to_string();
+                Ok(Probe::RetryAfter(Duration::from_millis(250)))
+            }
         }
-        thread::sleep(
-            Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now())),
-        );
-    }
-    bail!("desktop did not become ready: {error}")
+    })?
+    .with_context(|| format!("desktop did not become ready: {error}"))
 }
 
 /// Read a path override without requiring its bytes to be UTF-8.
@@ -278,13 +277,13 @@ pub(crate) fn running_xid(domain: &str, row: &str) -> Option<NonZeroU32> {
 }
 
 /// An unsuccessful query or an invalid row supplies no running instance.
-fn observe_xid(log: &mut File, domain: &str) -> Result<Option<NonZeroU32>> {
+fn observe_xid(log: &mut File, domain: &str, deadline: &Deadline) -> Result<Option<NonZeroU32>> {
     let output = capture(
         log,
         "AIRLOCK_QVM_LS",
         "qvm-ls",
         &["--raw-data", "--fields", "NAME,STATE,XID", domain],
-        Duration::from_secs(15),
+        deadline.command_timeout(Duration::from_secs(15))?,
     )?;
     if output.limited || !output.status.success() {
         return Ok(None);
@@ -301,13 +300,14 @@ fn linux_ready(
     before: NonZeroU32,
     expected: &str,
     health: &[String],
+    deadline: &Deadline,
 ) -> Result<bool> {
     let output = capture(
         log,
         "AIRLOCK_QREXEC_CLIENT",
         "qrexec-client",
         &["-d", domain, "user:readlink -f /run/current-system"],
-        Duration::from_secs(15),
+        deadline.command_timeout(Duration::from_secs(15))?,
     )?;
     if output.limited || !output.status.success() {
         return Ok(false);
@@ -320,7 +320,7 @@ fn linux_ready(
                 "AIRLOCK_QREXEC_CLIENT",
                 "qrexec-client",
                 &["-d", domain, command],
-                Duration::from_secs(15),
+                deadline.command_timeout(Duration::from_secs(15))?,
             )?;
             if result.limited || !result.status.success() {
                 writeln!(log, "Guest network or build-store services are not ready.")?;
@@ -328,7 +328,7 @@ fn linux_ready(
             }
         }
     }
-    if observe_xid(log, domain)? != Some(before) {
+    if observe_xid(log, domain, deadline)? != Some(before) {
         writeln!(
             log,
             "{domain}: could not confirm Xen instance {before} after readiness checks"
@@ -364,19 +364,18 @@ fn wait(
         "{domain} startup failed or timed out"
     );
 
-    let deadline = Instant::now() + ready;
     let mut attempt = 0;
-    while Instant::now() < deadline {
+    let detail = poll::wait(ready, |deadline| {
         attempt += 1;
         writeln!(log, "readiness attempt={attempt}")?;
-        let before = observe_xid(log, domain)?;
+        let before = observe_xid(log, domain, deadline)?;
         if let Some(artifact) = artifact {
             let _ = capture(
                 log,
                 "AIRLOCK_QVM_CHECK",
                 "qvm-check",
                 &["--running", domain],
-                Duration::from_secs(15),
+                deadline.command_timeout(Duration::from_secs(15))?,
             )?;
             let observation = (|| -> Result<()> {
                 let output = capture(
@@ -384,7 +383,7 @@ fn wait(
                     "AIRLOCK_QVM_LS",
                     "qvm-ls",
                     &["--raw-data", "--fields", "XID", domain],
-                    Duration::from_secs(10),
+                    deadline.command_timeout(Duration::from_secs(10))?,
                 )?;
                 ensure!(
                     !output.limited && output.status.success(),
@@ -397,7 +396,7 @@ fn wait(
                     "AIRLOCK_QVM_LS",
                     "qvm-ls",
                     &["--raw-data", "--fields", "XID", domain],
-                    Duration::from_secs(10),
+                    deadline.command_timeout(Duration::from_secs(10))?,
                 )?;
                 ensure!(
                     !after.limited && after.status.success() && output.stdout == after.stdout,
@@ -405,42 +404,31 @@ fn wait(
                 );
                 Ok(())
             })();
-            match observation {
-                Ok(()) => {
-                    return supervise(
-                        GuestState::Ready,
-                        &domain.parse()?,
-                        &format!(
-                            "{domain} executes {expected}; application {application:?}, authority {authority:?}",
-                            application = artifact.application,
-                            authority = artifact.authority
-                        ),
-                    );
+            return match observation {
+                Ok(()) => Ok(Probe::Ready(format!(
+                    "{domain} executes {expected}; application {application:?}, authority {authority:?}",
+                    application = artifact.application,
+                    authority = artifact.authority
+                ))),
+                Err(error) => {
+                    writeln!(log, "Hermit execution pending: {error}")?;
+                    Ok(Probe::RetryAfter(Duration::from_millis(250)))
                 }
-                Err(error) => writeln!(log, "Hermit execution pending: {error}")?,
-            }
-            thread::sleep(
-                Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now())),
-            );
-            continue;
+            };
         }
         if let Some(xid) = before
-            && linux_ready(log, domain, xid, expected, health)?
+            && linux_ready(log, domain, xid, expected, health, deadline)?
         {
-            return supervise(
-                GuestState::Ready,
-                &domain.parse()?,
-                &format!("{domain} is qrexec-ready on {expected} (Xen instance {xid})"),
-            );
+            return Ok(Probe::Ready(format!(
+                "{domain} is qrexec-ready on {expected} (Xen instance {xid})"
+            )));
         }
-        thread::sleep(
-            Duration::from_secs(3).min(deadline.saturating_duration_since(Instant::now())),
-        );
-    }
-    bail!(
+        Ok(Probe::RetryAfter(Duration::from_secs(3)))
+    })?.with_context(|| format!(
         "{domain} did not report its expected application readiness within {seconds}s",
         seconds = ready.as_secs()
-    )
+    ))?;
+    supervise(GuestState::Ready, &domain.parse()?, &detail)
 }
 
 /// Preserve per-VM boot evidence and report failures through the existing supervisor.

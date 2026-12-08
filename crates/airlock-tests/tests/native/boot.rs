@@ -452,7 +452,14 @@ fn namespace_boot_diagnostics_retain_failures_and_reject_path_escape() -> Result
 /// Startup checks generation and worker health on one instance, retrying after a restart.
 #[test]
 fn vm_startup_requires_qrexec_on_the_exact_declared_generation() -> Result<()> {
-    for (correct, restart) in [(true, false), (false, false), (true, true)] {
+    // Generation mismatch is fatal, a changed instance is retried, and a late worker reply expires.
+    for (correct, restart, delay_ms) in [
+        (true, false, 0),
+        (false, false, 0),
+        (true, true, 0),
+        (true, false, 2000),
+    ] {
+        let ready = correct && delay_ms == 0;
         let mut peers = Peers::new()?;
         for name in ["qvm-start", "qvm-check", "supervisor"] {
             peers.rules(name, json!([{}]))?;
@@ -463,7 +470,7 @@ fn vm_startup_requires_qrexec_on_the_exact_declared_generation() -> Result<()> {
         let worker = "root:/run/current-system/sw/bin/airlock-vm-service boot-health build-store --domain usr-assistant";
         peers.rules("qrexec-client",json!([
             {"args":["-d","usr-assistant",generation], "stdout":if correct {"/nix/store/expected-system\n"} else {"/nix/store/wrong-system\n"}},
-            {"args":["-d","usr-assistant",worker], "write":{"instance":if restart {"usr-assistant|Running|8\n"} else {"usr-assistant|Running|7\n"}}}
+            {"args":["-d","usr-assistant",worker], "delay_ms":delay_ms, "write":{"instance":if restart {"usr-assistant|Running|8\n"} else {"usr-assistant|Running|7\n"}}}
         ]))?;
         fs::write(
             peers.path("topology.json"),
@@ -490,7 +497,7 @@ fn vm_startup_requires_qrexec_on_the_exact_declared_generation() -> Result<()> {
         let output = common::run(&mut command, None)?;
         assert_eq!(
             output.status.success(),
-            correct,
+            ready,
             "{stderr}; {log}",
             stderr = String::from_utf8_lossy(&output.stderr),
             log = fs::read_to_string(peers.path("logs/start-usr-assistant.log"))?
@@ -516,13 +523,13 @@ fn vm_startup_requires_qrexec_on_the_exact_declared_generation() -> Result<()> {
                 .iter()
                 .filter(|call| call["command"] == "supervisor" && call["args"][3] == "ready")
                 .count(),
-            usize::from(correct)
+            usize::from(ready)
         );
         assert_eq!(
             calls
                 .iter()
                 .any(|call| call["command"] == "supervisor" && call["args"][3] == "failed"),
-            !correct
+            !ready
         );
     }
     Ok(())

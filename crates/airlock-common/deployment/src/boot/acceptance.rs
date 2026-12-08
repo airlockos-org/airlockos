@@ -5,6 +5,14 @@ use vstd::prelude::*;
 
 verus! {
 
+/// Retain the exact probe result only when it completed strictly within the monotonic budget.
+/// The dom0 adapter samples elapsed time after collecting the evidence.
+pub fn timely_observation<T>(evidence: T, elapsed_ns: u128, budget_ns: u128) -> (out: Option<T>)
+    ensures out == (if elapsed_ns < budget_ns { Some(evidence) } else { None }),
+{
+    if elapsed_ns < budget_ns { Some(evidence) } else { None }
+}
+
 /// One observed guest incarnation within a host boot; Xen identity zero is dom0.
 pub struct Instance {
     /// Host kernel boot identity, preventing evidence reuse across host restarts.

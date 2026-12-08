@@ -1,4 +1,5 @@
 use super::*;
+use crate::readiness::poll::{self, Deadline, Probe};
 
 mod completion;
 
@@ -165,7 +166,6 @@ impl Coordinator {
             domain.features.role(),
             domain.prefs.provides_network(),
         )?;
-        let deadline = Instant::now() + Duration::from_secs(180);
         let mut error = "guest is not running".to_owned();
         // Include the Xen ID in the existing running-state query when a second Linux
         // probe is required. Recheck that row before accepting the combined observations.
@@ -175,7 +175,7 @@ impl Coordinator {
         } else {
             "NAME,STATE"
         };
-        let state = || {
+        let state = |deadline: &Deadline| {
             self.runner.run(
                 "qvm-ls",
                 &[
@@ -184,9 +184,7 @@ impl Coordinator {
                     fields.into(),
                     name.as_str().into(),
                 ],
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_secs(10)),
+                deadline.command_timeout(Duration::from_secs(10))?,
                 &[],
             )
         };
@@ -198,98 +196,105 @@ impl Coordinator {
                 row == running
             }
         };
-        while Instant::now() < deadline {
-            match state() {
-                Ok(row) if is_running(&row) => {
-                    if let Some(artifact) = domain.backend.hermit() {
-                        let readiness = (|| -> Result<()> {
-                            let xid: u32 = self
-                                .runner
-                                .text("qvm-prefs", &[name.as_str(), "xid"])?
-                                .parse()?;
-                            crate::hermit::ready(name.as_str(), artifact, xid)?;
-                            if domain
-                                .features
-                                .contains_key(airlock_firewall_parameters::FEATURE)
-                            {
-                                ensure!(
-                                    crate::hermit::parameter_observation(name.as_str(), Some(xid))?
-                                        == domain.firewall_parameters()?,
-                                    "firewall effective parameters differ from the selected release"
-                                );
-                            }
-                            let after: u32 = self
-                                .runner
-                                .text("qvm-prefs", &[name.as_str(), "xid"])?
-                                .parse()?;
-                            ensure!(
-                                xid == after,
-                                "Hermit domain changed during readiness observation"
-                            );
-                            Ok(())
-                        })();
-                        match readiness {
-                            Ok(()) => return Ok(expected.clone()),
-                            Err(failure) => error = failure.to_string(),
-                        }
-                        thread::sleep(Duration::from_millis(100));
-                        continue;
+        let retry = Duration::from_secs(1);
+        poll::wait(
+            Duration::from_secs(airlock_machine_core::boot::GUEST_READY_SECONDS),
+            |deadline| {
+                let row = match state(deadline) {
+                    Ok(row) if is_running(&row) => row,
+                    Ok(_) => return Ok(Probe::RetryAfter(retry)),
+                    Err(failure) => {
+                        error = failure.to_string();
+                        return Ok(Probe::RetryAfter(retry));
                     }
-                    let args = [
-                        "-d".into(),
-                        name.as_str().into(),
-                        "user:readlink -f /run/current-system".into(),
-                    ];
-                    match self.runner.run(
-                        "qrexec-client",
-                        &args,
-                        deadline
-                            .saturating_duration_since(Instant::now())
-                            .min(Duration::from_secs(10)),
-                        &[],
-                    ) {
-                        Ok(s) => {
-                            let actual: StorePath = s.parse()?;
+                };
+
+                if let Some(artifact) = domain.backend.hermit() {
+                    let readiness = (|| -> Result<()> {
+                        let xid = || -> Result<u32> {
+                            Ok(self
+                                .runner
+                                .run(
+                                    "qvm-prefs",
+                                    &[name.as_str().into(), "xid".into()],
+                                    deadline.command_timeout(Duration::from_secs(60))?,
+                                    &[],
+                                )?
+                                .parse()?)
+                        };
+                        let before = xid()?;
+                        crate::hermit::ready(name.as_str(), artifact, before)?;
+                        if domain
+                            .features
+                            .contains_key(airlock_firewall_parameters::FEATURE)
+                        {
                             ensure!(
-                                &actual == expected,
-                                "{name}: running generation differs from selected release: {actual}"
+                                crate::hermit::parameter_observation(name.as_str(), Some(before))?
+                                    == domain.firewall_parameters()?,
+                                "firewall effective parameters differ from the selected release"
                             );
-                            let healthy = (|| -> Result<()> {
-                                for command in &health {
-                                    self.runner.run(
-                                        "qrexec-client",
-                                        &["-d".into(), name.as_str().into(), command.into()],
-                                        deadline
-                                            .saturating_duration_since(Instant::now())
-                                            .min(Duration::from_secs(15)),
-                                        &[],
-                                    )?;
-                                }
-                                ensure!(
-                                    !check_instance || state()? == row,
-                                    "{name} restarted or stopped during guest health checks"
-                                );
-                                Ok(())
-                            })();
-                            match healthy {
-                                Ok(()) => return Ok(actual),
-                                Err(failure) => error = failure.to_string(),
-                            }
                         }
-                        Err(e) => error = e.to_string(),
+                        ensure!(
+                            before == xid()?,
+                            "Hermit domain changed during readiness observation"
+                        );
+                        Ok(())
+                    })();
+                    return match readiness {
+                        Ok(()) => Ok(Probe::Ready(expected.clone())),
+                        Err(failure) => {
+                            error = failure.to_string();
+                            Ok(Probe::RetryAfter(Duration::from_millis(100)))
+                        }
+                    };
+                }
+
+                let args = [
+                    "-d".into(),
+                    name.as_str().into(),
+                    "user:readlink -f /run/current-system".into(),
+                ];
+                let actual: StorePath = match self.runner.run(
+                    "qrexec-client",
+                    &args,
+                    deadline.command_timeout(Duration::from_secs(10))?,
+                    &[],
+                ) {
+                    Ok(s) => s.parse()?,
+                    Err(failure) => {
+                        error = failure.to_string();
+                        return Ok(Probe::RetryAfter(retry));
+                    }
+                };
+                ensure!(
+                    &actual == expected,
+                    "{name}: running generation differs from selected release: {actual}"
+                );
+                let healthy = (|| -> Result<()> {
+                    for command in &health {
+                        self.runner.run(
+                            "qrexec-client",
+                            &["-d".into(), name.as_str().into(), command.into()],
+                            deadline.command_timeout(Duration::from_secs(15))?,
+                            &[],
+                        )?;
+                    }
+                    ensure!(
+                        !check_instance || state(deadline)? == row,
+                        "{name} restarted or stopped during guest health checks"
+                    );
+                    Ok(())
+                })();
+                match healthy {
+                    Ok(()) => Ok(Probe::Ready(actual)),
+                    Err(failure) => {
+                        error = failure.to_string();
+                        Ok(Probe::RetryAfter(retry))
                     }
                 }
-                Ok(_) => {}
-                Err(e) => error = e.to_string(),
-            }
-            thread::sleep(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_secs(1)),
-            );
-        }
-
-        bail!("{name}: readiness timed out: {error}")
+            },
+        )?
+        .with_context(|| format!("{name}: readiness timed out: {error}"))
     }
 
     pub(super) fn verify_topology(
