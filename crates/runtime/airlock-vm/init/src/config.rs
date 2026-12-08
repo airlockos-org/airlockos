@@ -2,7 +2,7 @@
 
 pub(super) use airlock_boot_core::linux::GuestBoot as BootConfig;
 
-/// Try the explicit metadata device first, retaining the established discovery order otherwise.
+/// Use only the selected device when supplied. Older boot lines retain ordered discovery.
 pub(super) fn devices(config: &BootConfig) -> impl Iterator<Item = &str> {
     const FALLBACK: &[&str] = &[
         "/dev/xvde",
@@ -23,12 +23,16 @@ pub(super) fn devices(config: &BootConfig) -> impl Iterator<Item = &str> {
         "/dev/sdh",
     ];
 
-    config.device.as_deref().into_iter().chain(
+    let fallback = if config.device.is_none() {
         FALLBACK
-            .iter()
-            .copied()
-            .filter(|device| Some(*device) != config.device.as_deref()),
-    )
+    } else {
+        &[]
+    };
+    config
+        .device
+        .as_deref()
+        .into_iter()
+        .chain(fallback.iter().copied())
 }
 
 #[cfg(test)]
@@ -52,14 +56,7 @@ mod tests {
         assert_eq!(explicit.blob_device, "/dev/vdh");
         assert_eq!(explicit.format, "other");
         let candidates: Vec<_> = devices(&explicit).collect();
-        assert_eq!(&candidates[..3], &["/dev/vdg", "/dev/xvde", "/dev/xvdf"]);
-        assert_eq!(
-            candidates
-                .iter()
-                .filter(|device| **device == "/dev/vdg")
-                .count(),
-            1
-        );
+        assert_eq!(candidates, ["/dev/vdg"]);
 
         let empty = BootConfig::parse(
             "airlock.system=/nix/store/system airlock.storedev= airlock.storeblobdev=",

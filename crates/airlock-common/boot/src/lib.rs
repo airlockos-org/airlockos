@@ -12,6 +12,10 @@ extern crate alloc;
 #[cfg(feature = "linux")]
 pub mod linux;
 
+/// Read-only store evidence for Linux guest startup.
+#[cfg(feature = "linux")]
+pub mod store;
+
 use vstd::prelude::*;
 
 /// Reviewed application capabilities shared by authoring, admission and startup.

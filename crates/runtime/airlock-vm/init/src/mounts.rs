@@ -4,8 +4,24 @@ use crate::{
     config::{BootConfig, devices},
     executable, log, mkdir,
 };
+use airlock_boot_core::store::{AcceptedStore, MountFacts, MountIo};
 use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
-use std::{ffi::CString, fs, io, path::Path, process::Command, time::Duration};
+use rustix::{
+    fs::{CWD, StatVfsMountFlags, statvfs},
+    mount::{
+        FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags, fsconfig_create_exclusive,
+        fsconfig_set_flag, fsconfig_set_string, fsmount, fsopen, move_mount,
+    },
+};
+use std::{
+    fs, io,
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::Path,
+    process::Command,
+    time::Duration,
+};
+
+const STORE: &str = "/nix/store";
 
 /// Create an early mountpoint and tolerate filesystems already mounted by the kernel or initrd.
 fn basic_mount(
@@ -111,161 +127,153 @@ fn erofs_module() {
     }
 }
 
-/// Accept a mounted metadata/data pair only when it contains the kernel-selected executable init.
-fn candidate(config: &BootConfig, device: &str, noisy: bool) -> bool {
-    if rustix::fs::access(device, rustix::fs::Access::READ_OK).is_err() {
-        return false;
-    }
-    if config.blob_device.is_empty() {
-        if noisy {
-            log("erofs store requires airlock.storeblobdev");
-        }
-        return false;
-    }
-    if let Err(error) = rustix::fs::access(&config.blob_device, rustix::fs::Access::READ_OK) {
-        if noisy {
-            log(format_args!(
-                "cannot access candidate store blob device {device}: {error}",
-                device = config.blob_device
-            ));
-        }
-        return false;
-    }
-
-    let data = match CString::new(format!("ro,device={device}", device = config.blob_device)) {
-        Ok(data) => data,
-        Err(error) => {
-            log(format_args!("invalid store blob device: {error}"));
-            return false;
-        }
-    };
-    if let Err(error) = mount(
-        device,
-        "/nix/store",
-        "erofs",
-        MountFlags::RDONLY | MountFlags::NODEV,
-        Some(data.as_c_str()),
-    ) {
-        if noisy {
-            log(format_args!(
-                "cannot mount erofs candidate store device {device}: {error}"
-            ));
-        }
-        return false;
-    }
-
-    if executable(&Path::new(&config.system).join("init")) {
-        log(format_args!("mounted read-only Nix store from {device}"));
-        return true;
-    }
-    if noisy {
-        log(format_args!(
-            "mounted {device}, but {system}/init is not present",
-            system = config.system
-        ));
-    }
-    if let Err(error) = unmount("/nix/store", UnmountFlags::empty())
-        && noisy
-    {
-        log(format_args!(
-            "cannot unmount rejected store device {device}: {error}"
-        ));
-    }
-    false
+/// Only this module can supply evidence to the guest's activation and PID 1 handoff.
+pub(super) struct VerifiedBootStore<'a> {
+    // Checked selection from the production Linux mount adapter.
+    accepted: AcceptedStore<'a>,
 }
 
-/// Repeat the established device search for thirty seconds, stopping on the first accepted store.
-fn discover(
-    config: &BootConfig,
-    mut attempt: impl FnMut(&str, bool) -> bool,
-    mut pause: impl FnMut(),
-) -> bool {
-    for round in 0..30 {
-        for device in devices(config) {
-            let noisy = round == 29 && config.device.as_deref() == Some(device);
-            if attempt(device, noisy) {
-                return true;
-            }
-        }
-        pause();
+impl VerifiedBootStore<'_> {
+    /// Both startup executables are relative to this single verified system.
+    pub(super) fn system(&self) -> &Path {
+        Path::new(self.accepted.system())
     }
-    false
 }
 
-/// Reuse a valid premounted store or locate the selected EROFS metadata/data pair.
-pub(super) fn store(config: &BootConfig) -> io::Result<()> {
-    mkdir("/nix/store", 0o555)?;
-    if mounted("/nix/store") && executable(&Path::new(&config.system).join("init")) {
-        log(format_args!(
-            "using pre-mounted /nix/store containing {system}/init",
-            system = config.system
-        ));
-        return Ok(());
-    }
-    if config.format != "erofs" {
+/// Ensure EROFS cannot interpret a regular file as one of the selected block devices.
+fn block_device(path: &str) -> io::Result<u64> {
+    let path = fs::canonicalize(path)?;
+    let device = fs::metadata(&path)?;
+    if !path.starts_with("/dev") || !device.file_type().is_block_device() {
         return Err(io::Error::other(format!(
-            "unsupported airlock.storefmt={format}",
-            format = config.format
+            "expected a block device under /dev: {path:?}"
         )));
+    }
+    Ok(device.rdev())
+}
+
+/// Follow Nix store symlinks, including links into other packages on the same store.
+fn executable_device(system: &str, program: &str) -> io::Result<u64> {
+    let path = fs::canonicalize(Path::new(system).join(program))?;
+    let file = fs::metadata(&path)?;
+    if !path.starts_with(STORE) || !file.is_file() || !executable(&path) {
+        return Err(io::Error::other(format!(
+            "expected executable in the boot store: {path:?}"
+        )));
+    }
+    Ok(file.dev())
+}
+
+/// Mount namespace and device paths belong to early PID 1 until trusted activation runs.
+/// Kernel success from exclusive creation binds the single EROFS device option to this
+/// new superblock. Ordinary mount can reuse an existing instance with different options.
+#[derive(Default)]
+struct LinuxMount {
+    // Set after publication so a rejected discovery attempt can be unmounted before retry.
+    attached: bool,
+}
+
+impl MountIo for LinuxMount {
+    type Error = io::Error;
+
+    fn mount(&mut self, metadata: &str, data: &str, system: &str) -> io::Result<MountFacts> {
+        let source = block_device(metadata)?;
+        let blob = block_device(data)?;
+        if source == blob {
+            return Err(io::Error::other(
+                "store metadata and data resolve to the same device",
+            ));
+        }
+
+        let context = fsopen("erofs", FsOpenFlags::FSOPEN_CLOEXEC)?;
+        fsconfig_set_string(&context, "source", metadata)?;
+        fsconfig_set_string(&context, "device", data)?;
+        fsconfig_set_flag(&context, "ro")?;
+        fsconfig_create_exclusive(&context)?;
+        let tree = fsmount(
+            &context,
+            FsMountFlags::FSMOUNT_CLOEXEC,
+            MountAttrFlags::MOUNT_ATTR_RDONLY | MountAttrFlags::MOUNT_ATTR_NODEV,
+        )?;
+        move_mount(
+            &tree,
+            "",
+            CWD,
+            STORE,
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+        )?;
+        self.attached = true;
+
+        Ok(MountFacts {
+            metadata: source,
+            data: blob,
+            mounted: fs::metadata(STORE)?.dev(),
+            activate: executable_device(system, "activate")?,
+            init: executable_device(system, "init")?,
+            read_only: statvfs(STORE)?.f_flag.contains(StatVfsMountFlags::RDONLY),
+        })
+    }
+}
+
+/// An inherited mount cannot identify its EROFS data device via mountinfo. Release it
+/// normally so exclusive creation can establish both devices, or stop if it is busy.
+pub(super) fn store(config: &BootConfig) -> io::Result<VerifiedBootStore<'_>> {
+    if config.format != "erofs" || config.blob_device.is_empty() {
+        return Err(io::Error::other(
+            "Linux boot requires EROFS and a data device",
+        ));
+    }
+    let system = Path::new(&config.system);
+    if system.parent() != Some(Path::new(STORE))
+        || system
+            .file_name()
+            .is_none_or(|name| Path::new(STORE).join(name).as_os_str() != system.as_os_str())
+    {
+        return Err(io::Error::other(
+            "expected a system directory directly under /nix/store",
+        ));
+    }
+    mkdir(STORE, 0o555)?;
+    if fs::canonicalize(STORE)? != Path::new(STORE) {
+        return Err(io::Error::other("store mountpoint is a symlink"));
+    }
+    if has_mount(&fs::read_to_string("/proc/self/mountinfo")?, STORE) {
+        unmount(STORE, UnmountFlags::empty())?;
+        if has_mount(&fs::read_to_string("/proc/self/mountinfo")?, STORE) {
+            return Err(io::Error::other("stacked pre-existing store mounts"));
+        }
     }
 
     kernel_modules();
     erofs_module();
-    if discover(
-        config,
-        |device, noisy| candidate(config, device, noisy),
-        || std::thread::sleep(Duration::from_secs(1)),
-    ) {
-        return Ok(());
+    let mut last = io::Error::other("no suitable store device");
+    for round in 0..30 {
+        for device in devices(config) {
+            let mut linux = LinuxMount::default();
+            match config.mount_store(device, &mut linux) {
+                Ok(Some(accepted)) => {
+                    log(format_args!("mounted read-only Nix store from {device}"));
+                    return Ok(VerifiedBootStore { accepted });
+                }
+                Ok(None) => last = io::Error::other("store did not match the selected boot system"),
+                Err(error) => last = error,
+            }
+            if linux.attached {
+                unmount(STORE, UnmountFlags::empty())?;
+            }
+        }
+        if round < 29 {
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
     Err(io::Error::other(format!(
-        "could not mount a Nix store containing {system}/init",
-        system = config.system
+        "could not mount selected store for {system:?}: {last}"
     )))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{discover, has_mount};
-    use crate::config::{BootConfig, devices};
-
-    /// Discovery retries rejected devices and never probes beyond a valid candidate.
-    #[test]
-    fn device_search_is_ordered_and_bounded() {
-        let config =
-            BootConfig::parse("airlock.system=/nix/store/system airlock.storedev=/dev/preferred")
-                .unwrap();
-        let mut seen = Vec::new();
-        let mut pauses = 0;
-        assert!(discover(
-            &config,
-            |device, _| {
-                seen.push(device.to_owned());
-                device == "/dev/vde"
-            },
-            || pauses += 1
-        ));
-        assert_eq!(seen.first().map(String::as_str), Some("/dev/preferred"));
-        assert_eq!(seen.last().map(String::as_str), Some("/dev/vde"));
-        assert_eq!(pauses, 0);
-
-        let mut attempts = 0;
-        let mut noisy = Vec::new();
-        assert!(!discover(
-            &config,
-            |device, report| {
-                attempts += 1;
-                if report {
-                    noisy.push(device.to_owned());
-                }
-                false
-            },
-            || pauses += 1
-        ));
-        assert_eq!(attempts, 30 * devices(&config).count());
-        assert_eq!(pauses, 30);
-        assert_eq!(noisy, ["/dev/preferred"]);
-    }
+    use super::has_mount;
 
     /// A device or nested directory mentioning the target is not itself that mountpoint.
     #[test]

@@ -215,6 +215,25 @@ set -eu
 /bin/busybox mount -t devtmpfs devtmpfs /dev
 /sbin/modprobe virtio_pci
 /sbin/modprobe virtio_blk
+case "$(/bin/busybox cat /proc/cmdline)" in
+    *airlock.test=writable*)
+        /bin/busybox mount -t tmpfs tmpfs /nix/store
+        bad=/nix/store/00000000000000000000000000000000-vm-init-test
+        /bin/busybox mkdir -p "$bad"
+        for file in activate init; do
+            printf '#!/bin/busybox sh\necho AIRLOCK_WRONG_STORE_RAN\n' > "$bad/$file"
+            /bin/busybox chmod 755 "$bad/$file"
+        done
+        echo AIRLOCK_WRITABLE_PREMOUNT
+        ;;
+    *airlock.test=retained*)
+        /sbin/modprobe erofs
+        /bin/busybox mkdir /stale
+        /bin/busybox mount -t erofs -o ro,device=/dev/vdc /dev/vda /stale
+        /bin/busybox mount --bind /stale /nix/store
+        echo AIRLOCK_OTHER_BLOB_PREMOUNT
+        ;;
+esac
 exec /sbin/init "$@"
 "#,
     )?;
@@ -231,14 +250,15 @@ exec /sbin/init "$@"
     }
     .encode("console=ttyS0 panic=1 -- forwarded-init-argument")
     .map_err(|field| anyhow::anyhow!("invalid test boot option {field}"))?;
+    let accepted = store(directory, &mkfs, system_name, false)?;
+    let rejected = store(directory, &mkfs, system_name, true)?;
     let mut outcomes = BTreeMap::new();
-    for fail in [false, true] {
-        let (metadata, blob) = store(directory, &mkfs, system_name, fail)?;
-        let log_name = if fail {
-            "activation-failure"
-        } else {
-            "handoff"
-        };
+    for (log_name, disks, marker) in [
+        ("handoff", &accepted, ""),
+        ("activation-failure", &rejected, ""),
+        ("writable", &accepted, "AIRLOCK_WRITABLE_PREMOUNT"),
+        ("retained", &accepted, "AIRLOCK_OTHER_BLOB_PREMOUNT"),
+    ] {
         let logs = packages.logs.join(log_name);
         let mut command = Command::new(common::tool("qemu-system-x86_64")?);
         command
@@ -260,19 +280,39 @@ exec /sbin/init "$@"
             .arg("-initrd")
             .arg(&ramdisk)
             .arg("-append")
-            .arg(&cmdline);
-        for disk in [metadata, blob] {
+            .arg(format!("airlock.test={log_name} {cmdline}"));
+        for disk in [&disks.0, &disks.1] {
             command.arg("-drive").arg(format!(
                 "file={disk},format=raw,if=virtio,readonly=on",
                 disk = disk.display()
             ));
         }
+        if log_name == "retained" {
+            command.arg("-drive").arg(format!(
+                "file={disk},format=raw,if=virtio,readonly=on",
+                disk = rejected.1.display()
+            ));
+        }
         system::run(&mut command, &logs, Duration::from_secs(120))?;
         let console = fs::read_to_string(logs.join("stdout.log"))?;
+        ensure!(
+            console.contains(marker) && !console.contains("AIRLOCK_WRONG_STORE_RAN"),
+            "unexpected premount outcome: {console}"
+        );
+        if log_name == "retained" {
+            ensure!(
+                console.contains("could not mount selected store")
+                    && !console.contains("AIRLOCK_VM_INIT_OK"),
+                "reused EROFS instance with an unselected data device: {console}"
+            );
+            outcomes.insert(log_name, json!({"store_mounted":false, "init_ran":false}));
+            continue;
+        }
         ensure!(
             console.contains("mounted read-only Nix store from /dev/vda"),
             "store was not mounted: {console}"
         );
+        let fail = log_name == "activation-failure";
         if fail {
             ensure!(
                 console.contains("activation failed with exit status: 7"),
