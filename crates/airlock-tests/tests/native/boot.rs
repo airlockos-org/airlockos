@@ -537,6 +537,7 @@ fn optional_packaged_startup_helper_has_complete_runtime_dependencies() -> Resul
             .context("prepare airlock-start-qube-ready explicitly")?,
     );
     let mut boot = Boot::new("packaged-boot")?;
+    boot.run(&["prepare"])?;
     for name in ["qvm-start", "qvm-check"] {
         boot.peers.rules(name, json!([{}]))?;
     }
