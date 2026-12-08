@@ -2,6 +2,7 @@
 
 use crate::inputs::args::{self, Inputs};
 use crate::model::{GuiDisplay, Label, MachineSnapshot, MiB, Role, Virtualization, VmSnapshot};
+use airlock_machine_planning::network_routes::FORWARDING_FLAG;
 use rusix::interop::raw::{NixRepresentation, NixValue};
 use rusix::interop::{NixAttrs, NixCallable, NixExpression, PackageFunction};
 use rusix::{Expr, IntoRusixValue, nix_record};
@@ -198,7 +199,7 @@ pub(crate) fn domain(inputs: &Inputs, vm: &VmSnapshot) -> DomainArguments {
                 ("airlock-auto-network-pci", "0"),
                 ("airlock-network-provider", "0"),
             ]);
-            services.extend([("qubes-firewall", false), ("qubes-network", false)]);
+            services.extend([("qubes-firewall", false), (FORWARDING_FLAG, false)]);
             ("usr-assistant", true.into(), Virtualization::Pvh)
         }
         Role::Command { .. } => {
@@ -217,7 +218,7 @@ pub(crate) fn domain(inputs: &Inputs, vm: &VmSnapshot) -> DomainArguments {
     if provider {
         services.extend([
             ("qubes-firewall", true),
-            ("qubes-network", true),
+            (FORWARDING_FLAG, true),
             ("qubes-updates-proxy", true),
         ]);
     }

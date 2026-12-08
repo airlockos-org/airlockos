@@ -14,6 +14,17 @@ use std::{collections::BTreeMap, path::Path};
 pub fn check(policy: &Policy, analyzer: &Path, directory: &Path) -> Result<()> {
     let boot = systemd::transaction(analyzer, directory, "default.target")?;
     validate(&boot, &policy.startup())?;
+    if let Some(name) = policy.forwarding_unit() {
+        let unit = boot
+            .get(name)
+            .or_else(|| {
+                boot.values()
+                    .find(|unit| unit.aliases.iter().any(|alias| alias == name))
+            })
+            .with_context(|| format!("missing boot job {name}"))?;
+        unit.check_forwarding_marker()
+            .with_context(|| format!("{name} forwarding condition"))?;
+    }
     if let Some(required) = policy.login_handoff() {
         ensure!(
             !boot.contains_key(LOGIN)

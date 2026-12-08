@@ -3,6 +3,17 @@
 
 use vstd::prelude::*;
 
+/// Qubes service switch published by dom0 for Linux guest forwarding.
+pub const FORWARDING_FLAG: &str = "qubes-network";
+
+/// Guest directory where Qubes materializes dom0's enabled service switches.
+pub const SERVICE_MARKERS: &str = "/run/qubes-service";
+
+/// Path tested by the guest forwarding unit for the switch enabled by dom0.
+pub fn forwarding_marker() -> String {
+    format!("{SERVICE_MARKERS}/{FORWARDING_FLAG}")
+}
+
 verus! {
 
 /// One machine guest, indexed in the same identity table for both configurations.

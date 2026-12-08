@@ -223,7 +223,7 @@ fn guest_system(required: &Required, domain: &Domain, clients: usize) -> Result<
             "guest kernel does not select the installed system"
         );
         if required.role != Role::Guest {
-            for flag in ["qubes-network", "qubes-firewall"] {
+            for flag in [network_routes::FORWARDING_FLAG, "qubes-firewall"] {
                 domain.service(flag)?;
             }
         }

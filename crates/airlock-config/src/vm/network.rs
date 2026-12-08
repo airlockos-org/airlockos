@@ -2,6 +2,7 @@
 //! Physical interfaces belong to NetworkManager; QubesDB supplies addressing on VM uplinks.
 
 use airlock_build::{Application, Workspace, script::substitute};
+use airlock_machine_planning::network_routes::forwarding_marker;
 use rusix::{
     interop::{
         NixExpression, NixPath, PackageFunction,
@@ -375,7 +376,7 @@ fn services(
                 "before": names(&["network.target"]),
                 "path": path.clone(),
                 "unitConfig": nix_record! {
-                    "ConditionPathExists": "/run/qubes-service/qubes-network",
+                    "ConditionPathExists": forwarding_marker(),
                 },
                 "serviceConfig": once(nix_record! {
                     "ExecStart": nix_text!(

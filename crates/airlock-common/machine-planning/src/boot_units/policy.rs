@@ -108,6 +108,13 @@ fn require<T>(items: &mut Vec<T>, enabled: bool, item: T)
 }
 
 impl Policy {
+    /// Linux provider whose installed forwarding unit must use dom0's service marker.
+    pub fn forwarding_unit(&self) -> (name: Option<UnitName>)
+        ensures name == (if matches!(*self, Self::Guest { provider: true, .. }) { Some("qubes-network.service") } else { None }),
+    {
+        if matches!(self, Self::Guest { provider: true, .. }) { Some(FORWARDING) } else { None }
+    }
+
     /// Required runtime jobs and hard ordering edges for this machine policy.
     pub closed spec fn satisfied(&self, r: Requirements) -> bool {
         match *self {

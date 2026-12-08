@@ -1,6 +1,7 @@
 //! Query the pinned target systemd offline. The first query plans a single start
 //! transaction. The second reads systemd's resolved unit records for exactly its jobs.
 
+use airlock_machine_planning::network_routes::{SERVICE_MARKERS, forwarding_marker};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,8 +17,43 @@ pub(super) struct Unit {
     pub after: Vec<String>,
     // Pull-in dependencies that propagate startup failure when paired with After.
     pub hard: Vec<String>,
+    // Effective ConditionPathExists arguments, including systemd's trigger and negation prefixes.
+    path_conditions: Vec<String>,
+    // A trigger of another condition type can satisfy a unit's shared OR group.
+    other_trigger: bool,
     // Refuse missing, masked, erroneous or undecoded units.
     loaded: bool,
+}
+
+impl Unit {
+    /// Dom0's positive marker must be required even after systemd merges all guest drop-ins.
+    pub(super) fn check_forwarding_marker(&self) -> Result<()> {
+        let marker = forwarding_marker();
+        let mut required = false;
+        let mut marker_trigger = false;
+        let mut other_trigger = self.other_trigger;
+        for condition in &self.path_conditions {
+            let trigger = condition.starts_with('|');
+            let argument = condition.strip_prefix('|').unwrap_or(condition);
+            if argument == marker {
+                required |= !trigger;
+                marker_trigger |= trigger;
+            } else {
+                let path = argument.strip_prefix('!').unwrap_or(argument);
+                ensure!(
+                    !Path::new(path).starts_with(SERVICE_MARKERS),
+                    "expected ConditionPathExists={marker}, found {condition}"
+                );
+                other_trigger |= trigger;
+            }
+        }
+        ensure!(
+            required || (marker_trigger && !other_trigger),
+            "expected ConditionPathExists={marker} to be required, found {:?}",
+            self.path_conditions
+        );
+        Ok(())
+    }
 }
 
 fn query<'a>(
@@ -54,6 +90,16 @@ fn records(dump: &[u8]) -> Result<BTreeMap<String, Unit>> {
             match field {
                 "Unit Load State" => unit.loaded = value == "loaded",
                 "Alias" => unit.aliases.push(value.to_owned()),
+                "ConditionPathExists" => {
+                    // The target systemd appends the evaluation result to the resolved argument.
+                    let (argument, _) = value
+                        .rsplit_once(' ')
+                        .context("invalid systemd path condition")?;
+                    unit.path_conditions.push(argument.to_owned());
+                }
+                field if field.starts_with("Condition") && value.starts_with('|') => {
+                    unit.other_trigger = true;
+                }
                 "After" | "Requires" | "BindsTo" => {
                     let name = value
                         .split_ascii_whitespace()
@@ -170,6 +216,36 @@ mod tests {
                     format!("{consumer} must require and start after {prerequisite}")
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// Exercise systemd's resolved condition records, including its shared trigger group.
+    #[test]
+    fn forwarding_requires_dom0_marker() -> Result<()> {
+        let marker = "/run/qubes-service/qubes-network";
+        let check = |conditions: &[(&str, &str)]| -> Result<()> {
+            let mut dump = String::from("\t-> Unit qubes-network.service:\n");
+            for (field, argument) in conditions {
+                use std::fmt::Write;
+                writeln!(dump, "\t\t{field}: {argument} untested")?;
+            }
+            records(dump.as_bytes())?["qubes-network.service"].check_forwarding_marker()
+        };
+        let path = "ConditionPathExists";
+        check(&[(path, marker), (path, "/etc/local configuration")])?;
+        let trigger = format!("|{marker}");
+        check(&[(path, &trigger)])?;
+        for conditions in [
+            vec![],
+            vec![(path, "/run/other-marker")],
+            vec![(path, "/run/qubes-service/other")],
+            vec![(path, "!/run/qubes-service/qubes-network")],
+            vec![(path, marker), (path, "/run/qubes-service/other")],
+            vec![(path, &trigger), ("ConditionKernelCommandLine", "|forward")],
+            vec![(path, &trigger), (path, "|/etc/alternative")],
+        ] {
+            assert!(check(&conditions).is_err(), "accepted {conditions:?}");
         }
         Ok(())
     }
