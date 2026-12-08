@@ -3,23 +3,13 @@
 use airlock_deployment_core::boot::acceptance::timely_observation;
 use anyhow::{Result, ensure};
 use std::{
+    task::Poll,
     thread,
     time::{Duration, Instant},
 };
 
-/// Outcome of one boot or deployment readiness check.
-pub(crate) enum Probe<T> {
-    /// Evidence collected by this attempt. The wait checks its completion time.
-    Ready(
-        /// Value to release to the waiter on timely completion.
-        T,
-    ),
-    /// Minimum delay before repeating this particular check.
-    RetryAfter(
-        /// Selected by the probe according to the guest and its observed state.
-        Duration,
-    ),
-}
+/// Pause after an unsuccessful guest readiness check in boot or deployment.
+const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// One readiness window, beginning immediately before the first attempt.
 pub(crate) struct Deadline {
@@ -45,7 +35,7 @@ impl Deadline {
 /// Return None on expiry. The caller can publish evidence only after it is returned here.
 pub(crate) fn wait<T>(
     budget: Duration,
-    mut probe: impl FnMut(&Deadline) -> Result<Probe<T>>,
+    mut probe: impl FnMut(&Deadline) -> Result<Poll<T>>,
 ) -> Result<Option<T>> {
     let deadline = Deadline {
         start: Instant::now(),
@@ -61,8 +51,8 @@ pub(crate) fn wait<T>(
             break;
         };
         match outcome? {
-            Probe::Ready(evidence) => return Ok(Some(evidence)),
-            Probe::RetryAfter(delay) => thread::sleep(delay.min(deadline.remaining())),
+            Poll::Ready(evidence) => return Ok(Some(evidence)),
+            Poll::Pending => thread::sleep(RETRY_INTERVAL.min(deadline.remaining())),
         }
     }
     Ok(None)
@@ -76,7 +66,7 @@ mod tests {
     fn late_success_cannot_release_a_waiter() -> Result<()> {
         let result = wait(Duration::from_millis(20), |deadline| {
             thread::sleep(deadline.remaining());
-            Ok(Probe::Ready(()))
+            Ok(Poll::Ready(()))
         })?;
         assert_eq!(result, None);
         Ok(())

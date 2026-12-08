@@ -1,5 +1,6 @@
 use super::*;
-use crate::readiness::poll::{self, Deadline, Probe};
+use crate::readiness::poll::{self, Deadline};
+use std::task::Poll;
 
 mod completion;
 
@@ -196,16 +197,15 @@ impl Coordinator {
                 row == running
             }
         };
-        let retry = Duration::from_secs(1);
         poll::wait(
             Duration::from_secs(airlock_machine_core::boot::GUEST_READY_SECONDS),
             |deadline| {
                 let row = match state(deadline) {
                     Ok(row) if is_running(&row) => row,
-                    Ok(_) => return Ok(Probe::RetryAfter(retry)),
+                    Ok(_) => return Ok(Poll::Pending),
                     Err(failure) => {
                         error = failure.to_string();
-                        return Ok(Probe::RetryAfter(retry));
+                        return Ok(Poll::Pending);
                     }
                 };
 
@@ -241,10 +241,10 @@ impl Coordinator {
                         Ok(())
                     })();
                     return match readiness {
-                        Ok(()) => Ok(Probe::Ready(expected.clone())),
+                        Ok(()) => Ok(Poll::Ready(expected.clone())),
                         Err(failure) => {
                             error = failure.to_string();
-                            Ok(Probe::RetryAfter(Duration::from_millis(100)))
+                            Ok(Poll::Pending)
                         }
                     };
                 }
@@ -263,7 +263,7 @@ impl Coordinator {
                     Ok(s) => s.parse()?,
                     Err(failure) => {
                         error = failure.to_string();
-                        return Ok(Probe::RetryAfter(retry));
+                        return Ok(Poll::Pending);
                     }
                 };
                 ensure!(
@@ -286,10 +286,10 @@ impl Coordinator {
                     Ok(())
                 })();
                 match healthy {
-                    Ok(()) => Ok(Probe::Ready(actual)),
+                    Ok(()) => Ok(Poll::Ready(actual)),
                     Err(failure) => {
                         error = failure.to_string();
-                        Ok(Probe::RetryAfter(retry))
+                        Ok(Poll::Pending)
                     }
                 }
             },

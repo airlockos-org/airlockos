@@ -13,7 +13,7 @@ use airlock_machine_core::model::GuestFeatures;
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use poll::{Deadline, Probe};
+use poll::Deadline;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
@@ -25,6 +25,7 @@ use std::{
     io::Write,
     num::NonZeroU32,
     path::PathBuf,
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -189,10 +190,10 @@ pub(crate) fn desktop(request: Desktop) -> Result<()> {
             Ok(())
         })();
         match result {
-            Ok(()) => Ok(Probe::Ready(())),
+            Ok(()) => Ok(Poll::Ready(())),
             Err(failure) => {
                 error = failure.to_string();
-                Ok(Probe::RetryAfter(Duration::from_millis(250)))
+                Ok(Poll::Pending)
             }
         }
     })?
@@ -405,25 +406,25 @@ fn wait(
                 Ok(())
             })();
             return match observation {
-                Ok(()) => Ok(Probe::Ready(format!(
+                Ok(()) => Ok(Poll::Ready(format!(
                     "{domain} executes {expected}; application {application:?}, authority {authority:?}",
                     application = artifact.application,
                     authority = artifact.authority
                 ))),
                 Err(error) => {
                     writeln!(log, "Hermit execution pending: {error}")?;
-                    Ok(Probe::RetryAfter(Duration::from_millis(250)))
+                    Ok(Poll::Pending)
                 }
             };
         }
         if let Some(xid) = before
             && linux_ready(log, domain, xid, expected, health, deadline)?
         {
-            return Ok(Probe::Ready(format!(
+            return Ok(Poll::Ready(format!(
                 "{domain} is qrexec-ready on {expected} (Xen instance {xid})"
             )));
         }
-        Ok(Probe::RetryAfter(Duration::from_secs(3)))
+        Ok(Poll::Pending)
     })?.with_context(|| format!(
         "{domain} did not report its expected application readiness within {seconds}s",
         seconds = ready.as_secs()
