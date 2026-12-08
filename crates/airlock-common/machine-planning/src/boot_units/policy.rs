@@ -4,6 +4,28 @@ use vstd::prelude::*;
 
 verus! {
 
+/// Build-worker capabilities selected by the machine's declared VM role.
+#[derive(Clone, Copy)]
+#[cfg_attr(all(feature = "wire", not(verus_keep_ghost)), derive(serde::Deserialize))]
+pub enum WorkerRole {
+    /// Interactive development VM with the Airlock CLI and persistent workspace.
+    #[cfg_attr(all(feature = "wire", not(verus_keep_ghost)), serde(rename = "usr-assistant"))]
+    Development,
+    /// Controller that reviews changes and records authoritative deployment outcomes.
+    #[cfg_attr(all(feature = "wire", not(verus_keep_ghost)), serde(rename = "sys-ctrl"))]
+    Controller,
+}
+
+impl WorkerRole {
+    /// Return the role identity used by the existing Qubes service and storage contracts.
+    pub fn identity(self) -> &'static str {
+        match self {
+            Self::Development => "usr-assistant",
+            Self::Controller => "sys-ctrl",
+        }
+    }
+}
+
 /// Machine options selected independently of the installed units being checked.
 #[cfg_attr(all(feature = "wire", not(verus_keep_ghost)), derive(serde::Deserialize))]
 #[cfg_attr(all(feature = "wire", not(verus_keep_ghost)), serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields))]
@@ -29,6 +51,8 @@ pub enum Policy {
     Guest {
         /// Provide networking for downstream guests using the Linux firewall services.
         provider: bool,
+        /// Build role whose persistent store must start with this guest.
+        worker: Option<WorkerRole>,
         /// Start the physical display manager.
         desktop: bool,
         /// Start login on dom0's input-initialized handoff.
@@ -66,6 +90,16 @@ const ANTI_SPOOFING: UnitName = "qubes-antispoof.service";
 
 const FORWARDING: UnitName = "qubes-network.service";
 
+const CONTROLLER_STORE: UnitName = "airlock-sys-ctrl-build-store.service";
+
+const DEVELOPMENT_STORE: UnitName = "airlock-usr-assistant-build-store.service";
+
+const RW_INIT: UnitName = "airlock-qubes-rw-init.service";
+
+const METADATA_DEVICE: UnitName = "dev-xvdg.device";
+
+const DATA_DEVICE: UnitName = "dev-xvdh.device";
+
 const INPUT_STARTUP: UnitName = "airlock-input-startup.service";
 
 /// Jobs and ordered hard edges required for one selected boot.
@@ -93,6 +127,12 @@ impl Requirements {
         ensures pairs@ == self.edges(),
     { self.gates.as_slice() }
 
+    /// The worker starts its store only after private storage and both attached disks are ready.
+    closed spec fn starts_store(&self, unit: UnitName) -> bool {
+        self.units@.contains(unit) && self.gates@.contains((unit, RW_INIT))
+            && self.gates@.contains((unit, METADATA_DEVICE)) && self.gates@.contains((unit, DATA_DEVICE))
+    }
+
     /// Required milestones for the transaction triggered by dom0's input-ready signal.
     pub closed spec fn releases_login(&self) -> bool {
         self.units@.contains("graphical.target") && self.gates@.contains((LOGIN, INPUT_STARTUP))
@@ -118,8 +158,13 @@ impl Policy {
     /// Required runtime jobs and hard ordering edges for this machine policy.
     pub closed spec fn satisfied(&self, r: Requirements) -> bool {
         match *self {
-            Policy::Guest { desktop, input, provider } =>
+            Policy::Guest { desktop, input, provider, worker } =>
                 r.units@.contains("qubes-qrexec-agent.service")
+                && match worker {
+                    Some(WorkerRole::Controller) => r.starts_store(CONTROLLER_STORE),
+                    Some(WorkerRole::Development) => r.starts_store(DEVELOPMENT_STORE),
+                    None => true,
+                }
                 && (desktop ==> r.units@.contains(if input { INPUT_STARTUP } else { LOGIN }))
                 && (provider ==> r.gates@.contains((BASE_FIREWALL, ANTI_SPOOFING))
                     && r.gates@.contains((FORWARDING, BASE_FIREWALL))),
@@ -150,7 +195,17 @@ impl Policy {
     {
         let mut required = Requirements { units: Vec::new(), gates: Vec::new() };
         match *self {
-            Self::Guest { desktop, input, provider } => {
+            Self::Guest { desktop, input, provider, worker } => {
+                if let Some(role) = worker {
+                    let store = match role {
+                        WorkerRole::Controller => CONTROLLER_STORE,
+                        WorkerRole::Development => DEVELOPMENT_STORE,
+                    };
+                    require(&mut required.units, true, store);
+                    require(&mut required.gates, true, (store, RW_INIT));
+                    require(&mut required.gates, true, (store, METADATA_DEVICE));
+                    require(&mut required.gates, true, (store, DATA_DEVICE));
+                }
                 require(&mut required.gates, provider, (BASE_FIREWALL, ANTI_SPOOFING));
                 require(&mut required.gates, provider, (FORWARDING, BASE_FIREWALL));
                 require(&mut required.units, true, "qubes-qrexec-agent.service");

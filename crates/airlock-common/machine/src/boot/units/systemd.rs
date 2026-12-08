@@ -189,6 +189,7 @@ mod tests {
     #[test]
     fn provider_waits_for_both_firewall_services() -> Result<()> {
         let required = Policy::Guest {
+            worker: None,
             provider: true,
             desktop: false,
             input: false,
@@ -215,6 +216,67 @@ mod tests {
                     error.to_string(),
                     format!("{consumer} must require and start after {prerequisite}")
                 );
+            }
+        }
+        Ok(())
+    }
+
+    /// A worker must schedule its own store and wait for all three storage prerequisites.
+    #[test]
+    fn worker_requires_its_store_and_storage() -> Result<()> {
+        use airlock_machine_planning::boot_units::policy::WorkerRole;
+
+        for (role, store) in [
+            (
+                WorkerRole::Controller,
+                "airlock-sys-ctrl-build-store.service",
+            ),
+            (
+                WorkerRole::Development,
+                "airlock-usr-assistant-build-store.service",
+            ),
+        ] {
+            let required = Policy::Guest {
+                worker: Some(role),
+                provider: false,
+                desktop: false,
+                input: false,
+            }
+            .startup();
+            let dump = format!(
+                "\t-> Unit qubes-qrexec-agent.service:
+\t-> Unit airlock-qubes-rw-init.service:
+\t-> Unit dev-xvdg.device:
+\t-> Unit dev-xvdh.device:
+\t-> Unit {store}:
+\t\tRequires: airlock-qubes-rw-init.service
+\t\tAfter: airlock-qubes-rw-init.service
+\t\tRequires: dev-xvdg.device
+\t\tAfter: dev-xvdg.device
+\t\tBindsTo: dev-xvdh.device
+\t\tAfter: dev-xvdh.device
+"
+            );
+            let mut jobs = records(dump.as_bytes())?;
+            validate(&jobs, &required)?;
+            jobs.remove(store);
+            assert_eq!(
+                validate(&jobs, &required).unwrap_err().to_string(),
+                format!("missing boot job {store}")
+            );
+            for (dependency, hard) in [
+                ("airlock-qubes-rw-init.service", "Requires"),
+                ("dev-xvdg.device", "Requires"),
+                ("dev-xvdh.device", "BindsTo"),
+            ] {
+                for field in [hard, "After"] {
+                    let missing = dump.replace(&format!("{field}: {dependency}"), "");
+                    let err = validate(&records(missing.as_bytes())?, &required).unwrap_err();
+                    assert_eq!(
+                        err.to_string(),
+                        format!("{store} must require and start after {dependency}")
+                    );
+                }
             }
         }
         Ok(())
@@ -264,6 +326,7 @@ mod tests {
 \t\tUnit Load State: loaded
 ";
         let required = Policy::Guest {
+            worker: None,
             provider: false,
             desktop: true,
             input: true,

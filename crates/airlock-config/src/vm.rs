@@ -29,6 +29,7 @@ mod system;
 
 mod gui;
 
+pub(crate) use airlock_machine_planning::boot_units::policy::WorkerRole;
 use rusix::{
     Config,
     interop::{NixPath, raw::NixValue},
@@ -39,25 +40,6 @@ pub(crate) fn network_provider(role: NixValue) -> NixValue {
     role.clone()
         .equals("sys-net")
         .or(role.equals("sys-firewall"))
-}
-
-/// Build-worker capabilities selected by the machine's declared VM role.
-#[derive(Clone, Copy)]
-pub(crate) enum WorkerRole {
-    /// Interactive development VM with the Airlock CLI and persistent workspace.
-    Development,
-    /// Controller that reviews changes and records authoritative deployment outcomes.
-    Controller,
-}
-
-impl WorkerRole {
-    /// Return the role identity used by the existing Qubes service and storage contracts.
-    fn identity(self) -> &'static str {
-        match self {
-            Self::Development => "usr-assistant",
-            Self::Controller => "sys-ctrl",
-        }
-    }
 }
 
 /// Export the machine's module entry points while Rust compositions call their constructors.

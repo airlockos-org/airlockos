@@ -1,6 +1,7 @@
 //! Rust-authored fixtures evaluated by the native integration suite.
 
 use super::*;
+use rusix::{nix_record, nix_text};
 
 /// Inspect merged ordering and deadlines without realizing service packages.
 fn startup_units(config: NixValue, names: &[&str]) -> NixValue {
@@ -47,7 +48,26 @@ fn startup_units(config: NixValue, names: &[&str]) -> NixValue {
     }))
 }
 
-/// Inspect both sides of the explicit input initialization and login handoff.
+/// Collect each worker policy and confirm dom0 checks the system it selected for that role.
+fn worker_checks(host: NixValue) -> NixValue {
+    let checks = NixValue::builtin("filter")
+        .call(NixValue::function(|check| {
+            check.select("name").equals("airlock-worker-store-check")
+        }))
+        .call(host.clone().select("system.checks"));
+    NixValue::builtin("map").call(NixValue::function(|check| {
+        let worker = NixValue::builtin("fromJSON").call(check.clone().select("policy.text")).select("worker");
+        let system = NixValue::builtin("getAttr").call(worker.clone())
+            .call(host.clone().select("airlock.qubes.domains")).select("backend.system.source");
+        nix_record! {
+            "worker": worker,
+            "selected": check.clone().select("units").equals(nix_text!("{system}/etc/systemd/system", system = system.clone()))
+                .and(check.select("systemd").equals(nix_text!("{system}/systemd", system = system))),
+        }
+    })).call(checks)
+}
+
+/// Inspect dom0 and guest startup obligations for the physical machine.
 pub(super) fn startup_contract(inputs: NixValue) -> NixValue {
     NixValue::builtin("getFlake")
         .call(inputs.select("root"))
@@ -72,6 +92,7 @@ pub(super) fn startup_contract(inputs: NixValue) -> NixValue {
             );
             let system = gui.clone().select("system.build.toplevel").to_text();
             NixValue::record([
+                ("workerChecks", worker_checks(host.clone())),
                 (
                     "loginChecksSelectedGui",
                     login

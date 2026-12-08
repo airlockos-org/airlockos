@@ -397,6 +397,13 @@ fn usb_startup_gates_are_acyclic_and_preserve_health_budgets() -> Result<()> {
     )?;
     assert_eq!(report["inputRouteCheck"], true);
     assert_eq!(report["networkRouteCheck"], true);
+    assert_eq!(
+        report["workerChecks"],
+        json!([
+            {"worker": "sys-ctrl", "selected": true},
+            {"worker": "usr-assistant", "selected": true},
+        ])
+    );
     assert_eq!(report["loginChecksSelectedGui"], true);
     assert_eq!(
         report["loginPolicy"],
