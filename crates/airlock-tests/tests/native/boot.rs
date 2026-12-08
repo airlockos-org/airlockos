@@ -449,19 +449,26 @@ fn namespace_boot_diagnostics_retain_failures_and_reject_path_escape() -> Result
     Ok(())
 }
 
-/// Startup waits for qrexec and refuses a VM running a different immutable system generation.
+/// Startup checks generation and worker health on one instance, retrying after a restart.
 #[test]
 fn vm_startup_requires_qrexec_on_the_exact_declared_generation() -> Result<()> {
-    for correct in [true, false] {
+    for (correct, restart) in [(true, false), (false, false), (true, true)] {
         let mut peers = Peers::new()?;
-        for name in ["qvm-start", "qvm-check", "qvm-ls", "supervisor"] {
+        for name in ["qvm-start", "qvm-check", "supervisor"] {
             peers.rules(name, json!([{}]))?;
         }
-        peers.rules("qrexec-client",json!([{"stdout":if correct {"/nix/store/expected-system\n"} else {"/nix/store/wrong-system\n"}}]))?;
+        fs::write(peers.path("instance"), "usr-assistant|Running|7\n")?;
+        peers.rules("qvm-ls", json!([{"stdout_file":"instance"}]))?;
+        let generation = "user:readlink -f /run/current-system";
+        let worker = "root:/run/current-system/sw/bin/airlock-vm-service boot-health build-store --domain usr-assistant";
+        peers.rules("qrexec-client",json!([
+            {"args":["-d","usr-assistant",generation], "stdout":if correct {"/nix/store/expected-system\n"} else {"/nix/store/wrong-system\n"}},
+            {"args":["-d","usr-assistant",worker], "write":{"instance":if restart {"usr-assistant|Running|8\n"} else {"usr-assistant|Running|7\n"}}}
+        ]))?;
         fs::write(
             peers.path("topology.json"),
             serde_json::to_vec(
-                &json!({"domains":{"usr-assistant":{"backend":{"system":{"source":"/nix/store/expected-system"}}}}}),
+                &json!({"domains":{"usr-assistant":{"features":{"airlock-role":"usr-assistant"},"backend":{"system":{"source":"/nix/store/expected-system"}}}}}),
             )?,
         )?;
         let mut command =
@@ -476,7 +483,10 @@ fn vm_startup_requires_qrexec_on_the_exact_declared_generation() -> Result<()> {
             .arg(peers.path("topology.json"))
             .env("AIRLOCK_BOOT_SERVICE", peers.path("bin/supervisor"))
             .env("AIRLOCK_BOOT_ATTEMPT_LOG_DIR", peers.path("logs"))
-            .env("AIRLOCK_QUBE_READY_TIMEOUT", "1");
+            .env(
+                "AIRLOCK_QUBE_READY_TIMEOUT",
+                if restart { "10" } else { "1" },
+            );
         let output = common::run(&mut command, None)?;
         assert_eq!(
             output.status.success(),
@@ -488,13 +498,26 @@ fn vm_startup_requires_qrexec_on_the_exact_declared_generation() -> Result<()> {
         let calls = peers.calls()?;
         assert!(calls.iter().any(|call| call["command"] == "qvm-start"
             && call["args"] == json!(["--skip-if-running", "--", "usr-assistant"])));
-        assert!(calls.iter().any(|call| call["command"] == "qrexec-client"
-            && call["args"]
-                == json!([
-                    "-d",
-                    "usr-assistant",
-                    "user:readlink -f /run/current-system"
-                ])));
+        let probes: Vec<_> = calls
+            .iter()
+            .filter(|call| call["command"] == "qrexec-client")
+            .map(|call| call["args"][2].as_str().unwrap())
+            .collect();
+        let expected = if restart {
+            vec![generation, worker, generation, worker]
+        } else if correct {
+            vec![generation, worker]
+        } else {
+            vec![generation]
+        };
+        assert_eq!(probes, expected);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call["command"] == "supervisor" && call["args"][3] == "ready")
+                .count(),
+            usize::from(correct)
+        );
         assert_eq!(
             calls
                 .iter()
@@ -514,9 +537,11 @@ fn optional_packaged_startup_helper_has_complete_runtime_dependencies() -> Resul
             .context("prepare airlock-start-qube-ready explicitly")?,
     );
     let mut boot = Boot::new("packaged-boot")?;
-    for name in ["qvm-start", "qvm-check", "qvm-ls"] {
+    for name in ["qvm-start", "qvm-check"] {
         boot.peers.rules(name, json!([{}]))?;
     }
+    boot.peers
+        .rules("qvm-ls", json!([{"stdout":"usr-assistant|Running|7\n"}]))?;
     boot.peers
         .rules("qrexec-client", json!([{"stdout":"/nix/store/expected\n"}]))?;
     fs::write(

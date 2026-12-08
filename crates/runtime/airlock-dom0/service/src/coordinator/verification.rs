@@ -193,9 +193,7 @@ impl Coordinator {
         let running = format!("{name}|Running");
         let is_running = |row: &str| {
             if check_instance {
-                row.rsplit_once('|').is_some_and(|(state, xid)| {
-                    state == running && xid.parse::<u32>().is_ok_and(|id| id > 0)
-                })
+                crate::readiness::running_xid(name.as_str(), row).is_some()
             } else {
                 row == running
             }

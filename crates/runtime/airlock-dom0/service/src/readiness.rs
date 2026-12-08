@@ -20,6 +20,7 @@ use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::Write,
+    num::NonZeroU32,
     path::PathBuf,
     thread,
     time::{Duration, Instant},
@@ -265,6 +266,82 @@ fn supervise(phase: GuestState, domain: &GuestName, detail: &str) -> Result<()> 
 /// Match the existing guest probe; each forwarding unit must independently be active.
 pub(crate) const PROVIDER_HEALTH: &str = r#"root:for unit in qubes-antispoof qubes-iptables qubes-firewall qubes-network; do systemctl is-active --quiet "$unit.service" || { echo "Network provider unhealthy: $unit.service" >&2; exit 1; }; done; if test -e /run/qubes-service/network-manager; then systemctl is-active --quiet NetworkManager.service; fi"#;
 
+/// Decode one qvm-ls NAME,STATE,XID row for the requested running guest.
+pub(crate) fn running_xid(domain: &str, row: &str) -> Option<NonZeroU32> {
+    let row = row.strip_suffix('\n').unwrap_or(row);
+    let (name, state) = row.split_once('|')?;
+    let xid = state.strip_prefix("Running|")?;
+    if name != domain || !xid.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    xid.parse().ok()
+}
+
+/// An unsuccessful query or an invalid row supplies no running instance.
+fn observe_xid(log: &mut File, domain: &str) -> Result<Option<NonZeroU32>> {
+    let output = capture(
+        log,
+        "AIRLOCK_QVM_LS",
+        "qvm-ls",
+        &["--raw-data", "--fields", "NAME,STATE,XID", domain],
+        Duration::from_secs(15),
+    )?;
+    if output.limited || !output.status.success() {
+        return Ok(None);
+    }
+    Ok(std::str::from_utf8(&output.stdout)
+        .ok()
+        .and_then(|row| running_xid(domain, row)))
+}
+
+/// Discard generation and service replies together if the observed Linux guest restarted.
+fn linux_ready(
+    log: &mut File,
+    domain: &str,
+    before: NonZeroU32,
+    expected: &str,
+    health: &[String],
+) -> Result<bool> {
+    let output = capture(
+        log,
+        "AIRLOCK_QREXEC_CLIENT",
+        "qrexec-client",
+        &["-d", domain, "user:readlink -f /run/current-system"],
+        Duration::from_secs(15),
+    )?;
+    if output.limited || !output.status.success() {
+        return Ok(false);
+    }
+    let actual = std::str::from_utf8(&output.stdout)?.trim_end_matches('\n');
+    if actual == expected {
+        for command in health {
+            let result = capture(
+                log,
+                "AIRLOCK_QREXEC_CLIENT",
+                "qrexec-client",
+                &["-d", domain, command],
+                Duration::from_secs(15),
+            )?;
+            if result.limited || !result.status.success() {
+                writeln!(log, "Guest network or build-store services are not ready.")?;
+                return Ok(false);
+            }
+        }
+    }
+    if observe_xid(log, domain)? != Some(before) {
+        writeln!(
+            log,
+            "{domain}: could not confirm Xen instance {before} after readiness checks"
+        )?;
+        return Ok(false);
+    }
+    ensure!(
+        actual == expected,
+        "{domain} reported {actual}; expected {expected}"
+    );
+    Ok(true)
+}
+
 /// Start and poll after the supervisor has recorded the expected generation.
 fn wait(
     log: &mut File,
@@ -292,21 +369,15 @@ fn wait(
     while Instant::now() < deadline {
         attempt += 1;
         writeln!(log, "readiness attempt={attempt}")?;
-        let _ = capture(
-            log,
-            "AIRLOCK_QVM_CHECK",
-            "qvm-check",
-            &["--running", domain],
-            Duration::from_secs(15),
-        )?;
-        let _ = capture(
-            log,
-            "AIRLOCK_QVM_LS",
-            "qvm-ls",
-            &["--raw-data", "--fields", "NAME,STATE,XID", domain],
-            Duration::from_secs(15),
-        )?;
+        let before = observe_xid(log, domain)?;
         if let Some(artifact) = artifact {
+            let _ = capture(
+                log,
+                "AIRLOCK_QVM_CHECK",
+                "qvm-check",
+                &["--running", domain],
+                Duration::from_secs(15),
+            )?;
             let observation = (|| -> Result<()> {
                 let output = capture(
                     log,
@@ -353,52 +424,14 @@ fn wait(
             );
             continue;
         }
-        let output = capture(
-            log,
-            "AIRLOCK_QREXEC_CLIENT",
-            "qrexec-client",
-            &["-d", domain, "user:readlink -f /run/current-system"],
-            Duration::from_secs(15),
-        )?;
-        if !output.limited && output.status.success() {
-            let actual = std::str::from_utf8(&output.stdout)?.trim_end_matches('\n');
-            ensure!(
-                actual == expected,
-                "{domain} reported {actual}; expected {expected}"
+        if let Some(xid) = before
+            && linux_ready(log, domain, xid, expected, health)?
+        {
+            return supervise(
+                GuestState::Ready,
+                &domain.parse()?,
+                &format!("{domain} is qrexec-ready on {expected} (Xen instance {xid})"),
             );
-            let mut healthy = true;
-            for command in health {
-                let output = capture(
-                    log,
-                    "AIRLOCK_QREXEC_CLIENT",
-                    "qrexec-client",
-                    &["-d", domain, command],
-                    Duration::from_secs(15),
-                )?;
-                if output.limited || !output.status.success() {
-                    healthy = false;
-                    break;
-                }
-            }
-            if healthy {
-                let output = capture(
-                    log,
-                    "AIRLOCK_QVM_CHECK",
-                    "qvm-check",
-                    &["--running", domain],
-                    Duration::from_secs(15),
-                )?;
-                ensure!(
-                    !output.limited && output.status.success(),
-                    "{domain} stopped during readiness checks"
-                );
-                return supervise(
-                    GuestState::Ready,
-                    &domain.parse()?,
-                    &format!("{domain} is qrexec-ready on {expected}"),
-                );
-            }
-            writeln!(log, "Guest network or build-store services are not ready.")?;
         }
         thread::sleep(
             Duration::from_secs(3).min(deadline.saturating_duration_since(Instant::now())),
@@ -601,6 +634,23 @@ pub(crate) fn start_providers() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only one running row for this guest can supply a positive Xen instance ID.
+    #[test]
+    fn running_instance_requires_one_matching_row() {
+        assert_eq!(running_xid("vm", "vm|Running|42\n"), NonZeroU32::new(42));
+        for row in [
+            "",
+            "other|Running|42",
+            "vm|Halted|42",
+            "vm|Running|0",
+            "vm|Running|-",
+            "vm|Running|42\nvm|Running|43",
+            "vm|Running|4294967296",
+        ] {
+            assert_eq!(running_xid("vm", row), None);
+        }
+    }
 
     /// Only selected providers participate in ordering; external and disabled peers stay excluded.
     #[test]

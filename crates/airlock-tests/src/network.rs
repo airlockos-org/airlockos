@@ -80,7 +80,11 @@ pub(crate) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
                 "firewall inactive"
             );
         }
-        "qvm-start" | "qvm-check" | "qvm-ls" | "supervisor" => {}
+        "qvm-ls" => {
+            let domain = args.last().context("qvm-ls target")?;
+            println!("{domain}|Running|7");
+        }
+        "qvm-start" | "qvm-check" | "supervisor" => {}
         _ => bail!("unexpected network peer: {name}"),
     }
     Ok(())
