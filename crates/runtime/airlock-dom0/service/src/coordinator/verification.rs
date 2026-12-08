@@ -158,26 +158,51 @@ impl Coordinator {
     pub(super) fn wait_guest(&self, name: &GuestName, domain: &Domain) -> Result<StorePath> {
         let expected = &domain.backend.system.source;
         domain.features.check_role(true)?;
-        let worker = crate::readiness::worker_probe(name.as_str(), domain.features.role())?;
+        domain.prefs.check_readiness()?;
+        let health = crate::readiness::guest_health(
+            name,
+            expected.as_str(),
+            domain.features.role(),
+            domain.prefs.provides_network(),
+        )?;
         let deadline = Instant::now() + Duration::from_secs(180);
         let mut error = "guest is not running".to_owned();
-        while Instant::now() < deadline {
-            let remaining = deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(10));
-            let probe = self.runner.run(
+        // Include the Xen ID in the existing running-state query when a second Linux
+        // probe is required. Recheck that row before accepting the combined observations.
+        let check_instance = domain.backend.hermit().is_none() && !health.is_empty();
+        let fields = if check_instance {
+            "NAME,STATE,XID"
+        } else {
+            "NAME,STATE"
+        };
+        let state = || {
+            self.runner.run(
                 "qvm-ls",
                 &[
                     "--raw-data".into(),
                     "--fields".into(),
-                    "NAME,STATE".into(),
+                    fields.into(),
                     name.as_str().into(),
                 ],
-                remaining,
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(10)),
                 &[],
-            );
-            match probe {
-                Ok(row) if row == format!("{name}|Running") => {
+            )
+        };
+        let running = format!("{name}|Running");
+        let is_running = |row: &str| {
+            if check_instance {
+                row.rsplit_once('|').is_some_and(|(state, xid)| {
+                    state == running && xid.parse::<u32>().is_ok_and(|id| id > 0)
+                })
+            } else {
+                row == running
+            }
+        };
+        while Instant::now() < deadline {
+            match state() {
+                Ok(row) if is_running(&row) => {
                     if let Some(artifact) = domain.backend.hermit() {
                         let readiness = (|| -> Result<()> {
                             let xid: u32 = self
@@ -231,21 +256,26 @@ impl Coordinator {
                                 &actual == expected,
                                 "{name}: running generation differs from selected release: {actual}"
                             );
-                            if let Some(command) = &worker {
-                                if let Err(failure) = self.runner.run(
-                                    "qrexec-client",
-                                    &["-d".into(), name.as_str().into(), command.into()],
-                                    deadline
-                                        .saturating_duration_since(Instant::now())
-                                        .min(Duration::from_secs(15)),
-                                    &[],
-                                ) {
-                                    error = failure.to_string();
-                                } else {
-                                    return Ok(actual);
+                            let healthy = (|| -> Result<()> {
+                                for command in &health {
+                                    self.runner.run(
+                                        "qrexec-client",
+                                        &["-d".into(), name.as_str().into(), command.into()],
+                                        deadline
+                                            .saturating_duration_since(Instant::now())
+                                            .min(Duration::from_secs(15)),
+                                        &[],
+                                    )?;
                                 }
-                            } else {
-                                return Ok(actual);
+                                ensure!(
+                                    !check_instance || state()? == row,
+                                    "{name} restarted or stopped during guest health checks"
+                                );
+                                Ok(())
+                            })();
+                            match healthy {
+                                Ok(()) => return Ok(actual),
+                                Err(failure) => error = failure.to_string(),
                             }
                         }
                         Err(e) => error = e.to_string(),

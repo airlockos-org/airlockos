@@ -106,8 +106,7 @@ fn service(
                 Service::Desktop => {
                     "root:/run/current-system/sw/bin/airlock-vm-service boot-health desktop".into()
                 }
-                Service::Worker => crate::readiness::worker_probe(name, Some(name))?
-                    .context("unsupported worker identity")?,
+                Service::Worker => crate::readiness::worker_command(name),
                 Service::Network => crate::readiness::PROVIDER_HEALTH.into(),
                 Service::Input => unreachable!(),
             };

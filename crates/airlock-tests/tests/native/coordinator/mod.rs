@@ -105,6 +105,33 @@ fn namespace_review_apply_and_verify_share_one_durable_approval() -> Result<()> 
     Ok(())
 }
 
+/// A matching Linux system may report ready only after forwarding works on that same instance.
+#[test]
+#[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]
+fn namespace_deployment_requires_live_provider_forwarding() -> Result<()> {
+    let mut machine = Machine::new()?;
+    let path = machine.physical(&machine.candidate).join("topology.json");
+    let mut topology = read(&path)?;
+    topology["domains"]["usr-home"]["prefs"]["provides_network"] = json!(true);
+    save(&path, &topology)?;
+    machine.approve(None)?;
+    machine.run(&["apply", &machine.candidate], None, true)?;
+
+    machine.reload()?;
+    machine.data["network_probes"] = json!(0);
+    machine.data["network_failures"] = json!(1);
+    // The first probe fails. The second succeeds across a restart. Only the third is admissible.
+    machine.data["xid_observations"] = json!({"usr-home":[1, 1, 2, 2, 2]});
+    machine.persist()?;
+    let result = machine.run(&["verify"], None, true)?;
+    assert_eq!(
+        result["observed"]["usr-home"]["running"],
+        store("usr-home-system", 2)
+    );
+    assert_eq!(read(machine.path("data.json"))?["network_probes"], 3);
+    Ok(())
+}
+
 /// Missing approval and a changed prepared snapshot both fail before publishing an activation transaction.
 #[test]
 #[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]

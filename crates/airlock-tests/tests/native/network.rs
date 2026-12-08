@@ -230,14 +230,19 @@ fn provider_readiness_checks_each_required_service() -> Result<()> {
 /// A worker answering qrexec on the right system is still unready until its build store passes.
 #[test]
 fn worker_readiness_checks_the_build_store_before_success() -> Result<()> {
-    for healthy in [false, true] {
-        let fixture = fixture(json!({"healthy":healthy}))?;
+    for (worker_healthy, provider, network_healthy) in [
+        (false, false, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let fixture =
+            fixture(json!({"worker_healthy": worker_healthy, "healthy": network_healthy}))?;
         let root = fixture.path();
         let topology = root.join("topology.json");
         fs::write(
             &topology,
             serde_json::to_vec(&json!({"domains":{"sys-ctrl":{
-                "features":{"airlock-role":"sys-ctrl"}, "backend":{"system":{"source":"/nix/store/expected"}}
+                "prefs":{"provides_network":provider}, "features":{"airlock-role":"sys-ctrl"}, "backend":{"system":{"source":"/nix/store/expected"}}
             }}}))?,
         )?;
         let output = common::run(
@@ -251,7 +256,7 @@ fn worker_readiness_checks_the_build_store_before_success() -> Result<()> {
         )?;
         assert_eq!(
             output.status.success(),
-            healthy,
+            worker_healthy && (!provider || network_healthy),
             "{errors}",
             errors = String::from_utf8_lossy(&output.stderr)
         );

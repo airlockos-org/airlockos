@@ -96,20 +96,38 @@ pub(crate) struct Desktop {
     timeout: u64,
 }
 
-/// Select an installed worker probe only for the guest that owns the role.
-pub(crate) fn worker_probe(domain: &str, role: Option<&str>) -> Result<Option<String>> {
-    match role {
-        Some(role @ ("sys-ctrl" | "usr-assistant")) => {
-            ensure!(
-                role == domain,
-                "worker role {role} differs from guest {domain}"
-            );
-            Ok(Some(format!(
-                "root:/run/current-system/sw/bin/airlock-vm-service boot-health build-store --domain {role}"
-            )))
-        }
-        _ => Ok(None),
+/// Build-store health command for a worker identity admitted by the typed readiness requirement.
+pub(crate) fn worker_command(domain: &str) -> String {
+    format!(
+        "root:/run/current-system/sw/bin/airlock-vm-service boot-health build-store --domain {domain}"
+    )
+}
+
+/// Guest startup and deployment both require every declared Linux worker and network capability.
+/// Desktop and input have separate handoff points during boot.
+pub(crate) fn guest_health(
+    domain: &GuestName,
+    expected: &str,
+    role: Option<&str>,
+    provider: bool,
+) -> Result<Vec<String>> {
+    let required = airlock_deployment_core::boot::acceptance::Requirement::new(
+        domain.to_string(),
+        expected.to_owned(),
+        false,
+        None,
+        role,
+        provider,
+    )
+    .context("invalid guest readiness requirement or worker role differs from guest identity")?;
+    let mut commands = Vec::new();
+    if required.worker {
+        commands.push(worker_command(domain.as_str()));
     }
+    if required.network {
+        commands.push(PROVIDER_HEALTH.to_owned());
+    }
+    Ok(commands)
 }
 
 /// Require a running GUI, its exact generation and a local graphical login on the same Xen instance.
@@ -252,7 +270,7 @@ fn wait(
     log: &mut File,
     domain: &str,
     expected: &str,
-    health: Option<&str>,
+    health: &[String],
     artifact: Option<&airlock_nix_core::hermit_artifact::Descriptor>,
     start: Duration,
     ready: Duration,
@@ -348,7 +366,8 @@ fn wait(
                 actual == expected,
                 "{domain} reported {actual}; expected {expected}"
             );
-            let healthy = if let Some(command) = health {
+            let mut healthy = true;
+            for command in health {
                 let output = capture(
                     log,
                     "AIRLOCK_QREXEC_CLIENT",
@@ -356,10 +375,11 @@ fn wait(
                     &["-d", domain, command],
                     Duration::from_secs(15),
                 )?;
-                !output.limited && output.status.success()
-            } else {
-                true
-            };
+                if output.limited || !output.status.success() {
+                    healthy = false;
+                    break;
+                }
+            }
             if healthy {
                 let output = capture(
                     log,
@@ -432,12 +452,12 @@ pub(crate) fn start(request: Ready) -> Result<()> {
         .filter(|source| !source.is_empty())
         .context("missing expected system generation")?;
     let role = definition.features.as_ref().and_then(GuestFeatures::role);
-    let health = worker_probe(request.domain.as_str(), role)?.or_else(|| {
-        definition
-            .boot
-            .provides_network()
-            .then(|| PROVIDER_HEALTH.to_owned())
-    });
+    let health = guest_health(
+        &request.domain,
+        expected,
+        role,
+        definition.boot.provides_network(),
+    )?;
     let start = seconds("AIRLOCK_QUBE_START_TIMEOUT", GUEST_START_SECONDS)?;
     let ready = seconds("AIRLOCK_QUBE_READY_TIMEOUT", GUEST_READY_SECONDS)?;
     let boot_id = fs::read_to_string(path(
@@ -468,7 +488,7 @@ pub(crate) fn start(request: Ready) -> Result<()> {
             &mut log,
             domain,
             expected,
-            health.as_deref(),
+            &health,
             hermit.as_ref(),
             start,
             ready,

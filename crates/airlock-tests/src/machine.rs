@@ -86,7 +86,10 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
             );
         }
         "qvm-ls" => {
-            if option(arguments, "--fields").ok() == Some("XID") {
+            let fields = option(arguments, "--fields").ok();
+            if fields == Some("XID")
+                || (fields == Some("NAME,STATE,XID") && data["selected"].get(last()?).is_some())
+            {
                 let name = last()?;
                 let xid = if let Some(values) = data["xid_observations"][name].as_array_mut() {
                     let value = values.first().context("fixture Xen identity")?.clone();
@@ -97,7 +100,16 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                 } else {
                     1
                 };
-                println!("{xid}");
+                if fields == Some("XID") {
+                    println!("{xid}");
+                } else {
+                    let state = if data["running"].as_array().unwrap().contains(&json!(name)) {
+                        "Running"
+                    } else {
+                        "Halted"
+                    };
+                    println!("{name}|{state}|{xid}");
+                }
             } else if arguments.iter().any(|value| value == "--raw-list") {
                 println!("dom0");
                 for name in data["selected"].as_object().unwrap().keys() {
@@ -516,15 +528,28 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
         }
         "qrexec-client" => {
             let name = option(arguments, "-d")?;
-            if arguments
-                .last()
-                .is_some_and(|command| command.contains("boot-health build-store"))
-            {
-                data["health_probes"] = json!(data["health_probes"].as_u64().unwrap_or(0) + 1);
-                let failures = data["health_failures"].as_u64().unwrap_or(0);
-                data["health_failures"] = json!(failures.saturating_sub(1));
+            let command = last()?;
+            let health = if command.contains("boot-health build-store") {
+                Some((
+                    "health_probes",
+                    "health_failures",
+                    "worker build store not ready",
+                ))
+            } else if command.contains("qubes-network") {
+                Some((
+                    "network_probes",
+                    "network_failures",
+                    "qubes-network.service is inactive",
+                ))
+            } else {
+                None
+            };
+            if let Some((probes, failures, message)) = health {
+                data[probes] = json!(data[probes].as_u64().unwrap_or(0) + 1);
+                let remaining = data[failures].as_u64().unwrap_or(0);
+                data[failures] = json!(remaining.saturating_sub(1));
                 fs::write(&path, serde_json::to_vec(&data)?)?;
-                ensure!(failures == 0, "worker build store not ready");
+                ensure!(remaining == 0, "{message}");
                 return Ok(());
             }
             let generation = &data["selected"][name];

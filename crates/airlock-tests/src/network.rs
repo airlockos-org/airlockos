@@ -53,7 +53,10 @@ pub(crate) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
                 println!("/nix/store/expected");
             } else {
                 if command.contains("boot-health build-store --domain sys-ctrl") {
-                    ensure!(config["healthy"] != false, "build store is not ready");
+                    ensure!(
+                        config["worker_healthy"] != false,
+                        "build store is not ready"
+                    );
                     return Ok(());
                 }
                 let script = command
