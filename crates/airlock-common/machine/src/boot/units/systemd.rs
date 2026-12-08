@@ -139,6 +139,41 @@ mod tests {
     use super::*;
     use crate::boot::units::{Policy, validate};
 
+    /// A provider needs both edges at each step even if all three services have start jobs.
+    #[test]
+    fn provider_waits_for_both_firewall_services() -> Result<()> {
+        let required = Policy::Guest {
+            provider: true,
+            desktop: false,
+            input: false,
+        }
+        .startup();
+        let dump = "\t-> Unit qubes-qrexec-agent.service:
+\t-> Unit qubes-antispoof.service:
+\t-> Unit qubes-iptables.service:
+\t\tAfter: qubes-antispoof.service
+\t\tRequires: qubes-antispoof.service
+\t-> Unit qubes-network.service:
+\t\tAfter: qubes-iptables.service
+\t\tRequires: qubes-iptables.service
+";
+        validate(&records(dump.as_bytes())?, &required)?;
+        for (consumer, prerequisite) in [
+            ("qubes-iptables.service", "qubes-antispoof.service"),
+            ("qubes-network.service", "qubes-iptables.service"),
+        ] {
+            for field in ["Requires", "After"] {
+                let missing = dump.replace(&format!("{field}: {prerequisite}"), "");
+                let error = validate(&records(missing.as_bytes())?, &required).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!("{consumer} must require and start after {prerequisite}")
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Verify the two independent systemd edges, resolving a provider through its installed alias.
     #[test]
     fn login_requires_and_waits_for_input() -> Result<()> {
@@ -153,6 +188,7 @@ mod tests {
 \t\tUnit Load State: loaded
 ";
         let required = Policy::Guest {
+            provider: false,
             desktop: true,
             input: true,
         }

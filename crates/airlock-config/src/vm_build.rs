@@ -410,6 +410,7 @@ fn domain_constructor(sources: &Sources, pkgs: &NixValue) -> NixValue {
                             .unwrap()
                             .as_expression(),
                         crate::vm::system(&sources.machine, &sources.apps),
+                        crate::boot_units::guest(&sources.apps, request.clone().select("guestRole")),
                         guest_artifacts(sources, pkgs, &request),
                         nix_record! {
                             "nixpkgs": nix_record! {

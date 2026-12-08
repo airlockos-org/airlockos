@@ -38,12 +38,7 @@ pub(super) fn module(source: &NixPath, workspace: &Workspace) -> NixValue {
             python: system.python(),
             provider_packages: system.network_packages(),
         };
-        let configuration = context.lib.clone().select("mkMerge").call(NixValue::list([
-            system.configuration(),
-            crate::boot_units::guest(&context, workspace),
-        ]));
-
-        ModuleBody::new(system.when(system.setting("enable"), configuration))
+        ModuleBody::new(system.when(system.setting("enable"), system.configuration()))
             .key("airlock.vm.system")
             .import_value(options::module())
             .import_value(network::module(&network))
@@ -150,7 +145,7 @@ impl System<'_> {
 
     /// Identify VMs providing Xen network backends and firewall services.
     fn network_provider(&self) -> NixValue {
-        self.roles(&["sys-net", "sys-firewall"])
+        super::network_provider(self.setting("role"))
     }
 
     /// Keep Qubes' startup tools on the same systemd package as the selected NixOS system.

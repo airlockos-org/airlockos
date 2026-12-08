@@ -27,6 +27,8 @@ pub enum Policy {
     },
     /// Linux guest, optionally running a local graphical login.
     Guest {
+        /// Provide networking for downstream guests using the Linux firewall services.
+        provider: bool,
         /// Start the physical display manager.
         desktop: bool,
         /// Start login on dom0's input-initialized handoff.
@@ -57,6 +59,12 @@ const DEFERRED: UnitName = "airlock-setup-config-deferred.service";
 
 /// Display manager held until the graphical handoff.
 pub const LOGIN: UnitName = "display-manager.service";
+
+const BASE_FIREWALL: UnitName = "qubes-iptables.service";
+
+const ANTI_SPOOFING: UnitName = "qubes-antispoof.service";
+
+const FORWARDING: UnitName = "qubes-network.service";
 
 const INPUT_STARTUP: UnitName = "airlock-input-startup.service";
 
@@ -103,9 +111,11 @@ impl Policy {
     /// Required runtime jobs and hard ordering edges for this machine policy.
     pub closed spec fn satisfied(&self, r: Requirements) -> bool {
         match *self {
-            Policy::Guest { desktop, input } =>
+            Policy::Guest { desktop, input, provider } =>
                 r.units@.contains("qubes-qrexec-agent.service")
-                && (desktop ==> r.units@.contains(if input { INPUT_STARTUP } else { LOGIN })),
+                && (desktop ==> r.units@.contains(if input { INPUT_STARTUP } else { LOGIN }))
+                && (provider ==> r.gates@.contains((BASE_FIREWALL, ANTI_SPOOFING))
+                    && r.gates@.contains((FORWARDING, BASE_FIREWALL))),
             Policy::Host { supervised, setup, deployment, desktop, input, network, deferred } =>
                 r.units@.contains("qubesd.service")
                 && r.units@.contains("qubes-qrexec-policy-daemon.service")
@@ -133,7 +143,9 @@ impl Policy {
     {
         let mut required = Requirements { units: Vec::new(), gates: Vec::new() };
         match *self {
-            Self::Guest { desktop, input } => {
+            Self::Guest { desktop, input, provider } => {
+                require(&mut required.gates, provider, (BASE_FIREWALL, ANTI_SPOOFING));
+                require(&mut required.gates, provider, (FORWARDING, BASE_FIREWALL));
                 require(&mut required.units, true, "qubes-qrexec-agent.service");
                 require(&mut required.units, desktop, if input { INPUT_STARTUP } else { LOGIN });
             }
@@ -169,10 +181,10 @@ impl Policy {
     /// A gated guest defers login until its input-ready transaction. That transaction
     /// must include graphical startup and the ordered login prerequisite.
     pub fn login_handoff(&self) -> (r: Option<Requirements>)
-        ensures r.is_some() == matches!(*self, Self::Guest { desktop: true, input: true }),
+        ensures r.is_some() == matches!(*self, Self::Guest { desktop: true, input: true, .. }),
             r.is_some() ==> r.unwrap().releases_login(),
     {
-        if matches!(self, Self::Guest { desktop: true, input: true }) {
+        if matches!(self, Self::Guest { desktop: true, input: true, .. }) {
             Some(Requirements { units: vec!["graphical.target"], gates: vec![(LOGIN, INPUT_STARTUP)] })
         } else { None }
     }

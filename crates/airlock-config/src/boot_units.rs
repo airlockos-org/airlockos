@@ -4,7 +4,7 @@ use airlock_build::{Application, Workspace};
 use rusix::{
     interop::raw::{NixRepresentation, NixValue},
     nix_record,
-    nixos::ModuleContext,
+    nixos::{ContextualModule, ModuleBody, ModuleContext},
 };
 
 /// Build against the final unit directory, after NixOS has resolved module overrides.
@@ -64,21 +64,26 @@ pub(crate) fn host(context: &ModuleContext, workspace: &Workspace) -> NixValue {
     )
 }
 
-/// A physical guest with input forwarding has a second transaction that releases graphical login.
-pub(crate) fn guest(context: &ModuleContext, workspace: &Workspace) -> NixValue {
-    let gui = context.config.clone().select("airlock.sysGuiGuest");
-    let desktop = gui
-        .clone()
-        .select("enable")
-        .and(gui.clone().select("physicalDesktopOnBoot"))
-        .and(gui.select("displayMode").equals("hybrid").equals(false));
-    check(
-        context,
-        workspace,
-        nix_record! {
-            "kind": "guest",
-            "desktop": desktop,
-            "input": context.config.clone().select("airlock.inputProxy.receiver.enable"),
-        },
-    )
+/// Select provider obligations from the requested machine role before guest modules are merged.
+pub(crate) fn guest(workspace: &Workspace, role: NixValue) -> NixValue {
+    ContextualModule::new(|context| {
+        let gui = context.config.clone().select("airlock.sysGuiGuest");
+        let desktop = gui
+            .clone()
+            .select("enable")
+            .and(gui.clone().select("physicalDesktopOnBoot"))
+            .and(gui.select("displayMode").equals("hybrid").equals(false));
+        ModuleBody::new(check(
+            &context,
+            workspace,
+            nix_record! {
+                "kind": "guest",
+                "provider": crate::vm::network_provider(role.clone()),
+                "desktop": desktop,
+                "input": context.config.clone().select("airlock.inputProxy.receiver.enable"),
+            },
+        ))
+        .key("airlock.vm.boot-unit-check")
+    })
+    .into_expression()
 }

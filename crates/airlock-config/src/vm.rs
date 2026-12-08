@@ -34,6 +34,13 @@ use rusix::{
     interop::{NixPath, raw::NixValue},
 };
 
+/// Linux guest roles responsible for the firewall and downstream forwarding.
+pub(crate) fn network_provider(role: NixValue) -> NixValue {
+    role.clone()
+        .equals("sys-net")
+        .or(role.equals("sys-firewall"))
+}
+
 /// Build-worker capabilities selected by the machine's declared VM role.
 #[derive(Clone, Copy)]
 pub(crate) enum WorkerRole {
