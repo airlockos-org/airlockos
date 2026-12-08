@@ -18,11 +18,7 @@ pub(super) fn configuration(
             .call(value)
     };
     let force = |value| context.lib.clone().select("mkForce").call(value);
-    let guarded = context
-        .config
-        .clone()
-        .select("airlock.guiGpu.enable")
-        .and(context.config.clone().select("airlock.guiGpu.startOnBoot"));
+    let guarded = crate::host::physical_desktop_on_boot(context);
     let networking = context
         .config
         .clone()

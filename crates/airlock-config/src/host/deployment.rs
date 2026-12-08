@@ -68,11 +68,7 @@ fn metadata(context: &ModuleContext, cfg: &NixValue, engine: &NixValue) -> NixVa
         v1
     "#),
     };
-    let guarded = context
-        .config
-        .clone()
-        .select("airlock.guiGpu.enable")
-        .and(context.config.clone().select("airlock.guiGpu.startOnBoot"));
+    let guarded = crate::host::physical_desktop_on_boot(context);
 
     nix_record! {
         "airlock": nix_record! {

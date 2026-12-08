@@ -88,11 +88,7 @@ fn configuration(context: &ModuleContext, service: NixValue, start_ready: NixVal
         topology = "/var/lib/airlock/system/current-topology.json",
     )
     .into();
-    let desktop = context
-        .config
-        .clone()
-        .select("airlock.guiGpu.enable")
-        .and(context.config.clone().select("airlock.guiGpu.startOnBoot"));
+    let desktop = crate::host::physical_desktop_on_boot(context);
     let split = desktop.clone().and(
         context
             .config

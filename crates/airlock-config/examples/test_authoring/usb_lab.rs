@@ -63,7 +63,35 @@ pub(super) fn startup_contract(inputs: NixValue) -> NixValue {
                     }))
                     .call(config.select("system.checks"))
             };
+            let login = NixValue::builtin("head").call(
+                NixValue::builtin("filter")
+                    .call(NixValue::function(|check| {
+                        check.select("name").equals("airlock-sys-gui-login-check")
+                    }))
+                    .call(host.clone().select("system.checks")),
+            );
+            let system = gui.clone().select("system.build.toplevel").to_text();
             NixValue::record([
+                (
+                    "loginChecksSelectedGui",
+                    login
+                        .clone()
+                        .select("units")
+                        .equals(NixValue::concat_text([
+                            system.clone(),
+                            "/etc/systemd/system".into(),
+                        ]))
+                        .and(
+                            login
+                                .clone()
+                                .select("systemd")
+                                .equals(NixValue::concat_text([system, "/systemd".into()])),
+                        ),
+                ),
+                (
+                    "loginPolicy",
+                    NixValue::builtin("fromJSON").call(login.select("policy.text")),
+                ),
                 (
                     "inputRouteCheck",
                     NixValue::builtin("any")

@@ -263,8 +263,7 @@ fn sender(
         .config
         .clone()
         .select("airlock.machineDeployment.enable")
-        .and(context.config.clone().select("airlock.guiGpu.enable"))
-        .and(context.config.clone().select("airlock.guiGpu.startOnBoot"));
+        .and(crate::host::physical_desktop_on_boot(context));
     let optional_network = NixValue::if_else(
         boot,
         NixValue::list([]),

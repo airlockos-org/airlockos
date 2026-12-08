@@ -30,6 +30,15 @@ pub(crate) mod dom0;
 
 pub(crate) mod deployment;
 
+/// Whether dom0 starts the physical GUI and expects graphical login during boot.
+pub(crate) fn physical_desktop_on_boot(context: &rusix::nixos::ModuleContext) -> NixValue {
+    context
+        .config
+        .clone()
+        .select("airlock.guiGpu.enable")
+        .and(context.config.clone().select("airlock.guiGpu.startOnBoot"))
+}
+
 /// Declares the named inputs needed to compose dom0 from evaluated VM descriptors.
 #[rusix::args]
 mod args {
