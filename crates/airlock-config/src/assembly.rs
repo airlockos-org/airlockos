@@ -108,6 +108,14 @@ pub(crate) fn entry_points(machine: &MachineSnapshot) -> Result<PackageFunction,
             let result = entries.bind(|entries| {
                 nix_record! {
                     "entries": entries.clone(),
+                    "linuxConfigurations": NixValue::function(|system| {
+                        entries.clone().call(system).call(nix_record! {}).bind(|selected| {
+                            NixValue::record(machine.vms().filter(|vm| matches!(vm.backend, crate::model::GuestBackend::Nixos)).map(|vm| {
+                                let name = vm.name.as_str();
+                                (name, selected.clone().select_segments([name, "configuration"]))
+                            }))
+                        })
+                    }),
                     "configuration": configuration(machine, &inputs, entries),
                 }
             });

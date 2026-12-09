@@ -75,6 +75,9 @@ pub(super) fn startup_contract(inputs: NixValue) -> NixValue {
             let host = flake
                 .clone()
                 .select("nixosConfigurations.usb-dev.config.specialisation.usb-lab.configuration");
+            let network = flake
+                .clone()
+                .select("nixosConfigurations.airlock-domain-sys-net.config");
             let gui = flake.select("nixosConfigurations.airlock-domain-sys-gui-usb-lab.config");
             let has_check = |config: NixValue, name: &str| {
                 NixValue::builtin("any")
@@ -129,6 +132,16 @@ pub(super) fn startup_contract(inputs: NixValue) -> NixValue {
                                 )
                         }))
                         .call(host.clone().select("system.checks")),
+                ),
+                (
+                    "selectedDriverChecksServices",
+                    has_check(network.clone(), "airlock-network-service-check").and(
+                        network.select("system.build.toplevel").to_text().equals(
+                            host.clone()
+                                .select("airlock.qubes.domains.sys-net.backend.system.source")
+                                .to_text(),
+                        ),
+                    ),
                 ),
                 (
                     "networkRouteCheck",

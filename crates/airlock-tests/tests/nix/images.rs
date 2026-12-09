@@ -397,6 +397,7 @@ fn usb_startup_gates_are_acyclic_and_preserve_health_budgets() -> Result<()> {
     )?;
     assert_eq!(report["inputRouteCheck"], true);
     assert_eq!(report["networkRouteCheck"], true);
+    assert_eq!(report["selectedDriverChecksServices"], true);
     assert_eq!(
         report["workerChecks"],
         json!([

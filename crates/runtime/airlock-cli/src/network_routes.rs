@@ -2,6 +2,7 @@
 
 use airlock_machine_core::model::{GuestPreferences, VmReference};
 use airlock_machine_planning::network_routes::{self, Failure, Node};
+use airlock_machine_planning::network_services::Role;
 use airlock_nix_core::{hermit_artifact::Descriptor, identity::GuestName, store_path::StorePath};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
@@ -22,13 +23,12 @@ struct Request {
     contract: PathBuf,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-enum Role {
-    Guest,
-    Driver,
-    LinuxFirewall,
-    HermitFirewall,
+#[derive(Parser)]
+struct GuestRequest {
+    /// Final guest /etc tree, after all guest modules have been merged.
+    etc: PathBuf,
+    /// Network role and upstream selected by the machine author.
+    contract: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -125,29 +125,31 @@ impl Domain {
     }
 }
 
-/// Check the actual unit and its activation link. A mask resolves to /dev/null or an empty file.
-fn installed_unit(system: &Path, unit: &str) -> Result<()> {
-    let units = system.join("etc/systemd/system");
-    let unit = format!("{unit}.service");
-    let installed = units.join(&unit);
-    let meta = installed
-        .metadata()
-        .with_context(|| format!("missing {unit}"))?;
-    ensure!(meta.is_file() && meta.len() > 0, "{unit} is masked");
-    Ok(())
-}
-
-fn boot_unit(system: &Path, target: &str, unit: &str) -> Result<()> {
-    installed_unit(system, unit)?;
-    let units = system.join("etc/systemd/system");
-    let unit = format!("{unit}.service");
-    let enabled = ["wants", "requires"].iter().any(|kind| {
-        units
-            .join(format!("{target}.target.{kind}"))
+/// Inspect the same final /etc layout in standalone guest and full-machine builds.
+fn linux_services(etc: &Path, required: &Required) -> Result<()> {
+    ensure!(
+        required.role != Role::HermitFirewall,
+        "expected a Linux network role"
+    );
+    let units = etc.join("systemd/system");
+    for service in required.role.services(required.netvm.is_some()) {
+        let (name, target) = service.installation();
+        let unit = format!("{name}.service");
+        let meta = units
             .join(&unit)
-            .is_file()
-    });
-    ensure!(enabled, "{unit} is disabled for {target}.target");
+            .metadata()
+            .with_context(|| format!("missing {unit}"))?;
+        ensure!(meta.is_file() && meta.len() > 0, "{unit} is masked");
+        if let Some(target) = target {
+            let enabled = ["wants", "requires"].iter().any(|kind| {
+                units
+                    .join(format!("{target}.target.{kind}"))
+                    .join(&unit)
+                    .is_file()
+            });
+            ensure!(enabled, "{unit} is disabled for {target}.target");
+        }
+    }
     Ok(())
 }
 
@@ -227,27 +229,10 @@ fn guest_system(required: &Required, domain: &Domain, clients: usize) -> Result<
                 domain.service(flag)?;
             }
         }
-        if required.netvm.is_some() {
-            installed_unit(root, "qubes-network-uplink@")?;
-            boot_unit(root, "multi-user", "qubes-network-uplink")?;
-        }
-        if required.role == Role::Guest {
-            return Ok(());
-        }
-        for (target, unit) in [
-            ("multi-user", "xendriverdomain"),
-            ("multi-user", "qubes-network"),
-            ("multi-user", "qubes-firewall"),
-            ("network-pre", "qubes-iptables"),
-            ("network-pre", "qubes-antispoof"),
-            ("sysinit", "qubes-sysinit"),
-        ] {
-            boot_unit(root, target, unit)?;
-        }
         if required.role == Role::Driver {
             domain.service("network-manager")?;
-            boot_unit(root, "multi-user", "NetworkManager")?;
         }
+        linux_services(&root.join("etc"), required)?;
     }
     Ok(())
 }
@@ -353,6 +338,19 @@ fn check(topology: &Topology, required: &BTreeMap<GuestName, Required>) -> Resul
     Ok(())
 }
 
+/// Validate the built guest without evaluating dom0's topology or starting the VM.
+pub(super) fn guest_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let request = GuestRequest::parse_from(args);
+    match read_json(&request.contract).and_then(|required| linux_services(&request.etc, &required))
+    {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("guest network service check failed: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 pub(super) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let request = Request::parse_from(args);
     let result = (|| {
@@ -414,25 +412,56 @@ mod tests {
         Ok(())
     }
 
-    /// A leftover target link cannot activate a masked unit.
+    /// Connected clients require a hotplug template and an active uplink. Only drivers require NetworkManager.
     #[test]
-    fn installed_mask_overrides_enablement() -> Result<()> {
-        let system = tempfile::tempdir()?;
-        let units = system.path().join("etc/systemd/system");
-        let wants = units.join("multi-user.target.wants");
-        fs::create_dir_all(&wants)?;
-        let name = "qubes-network.service";
-        fs::write(units.join(name), "[Service]\nExecStart=/bin/true\n")?;
-        assert!(boot_unit(system.path(), "multi-user", "qubes-network").is_err());
-        std::os::unix::fs::symlink(Path::new("..").join(name), wants.join(name))?;
-        boot_unit(system.path(), "multi-user", "qubes-network")?;
-        fs::remove_file(units.join(name))?;
-        std::os::unix::fs::symlink("/dev/null", units.join(name))?;
+    fn guest_network_services_follow_the_declared_role() -> Result<()> {
+        let etc = tempfile::tempdir()?;
+        let units = etc.path().join("systemd/system");
+        let driver: Required = serde_json::from_value(json!({"role":"driver"}))?;
+        let firewall: Required =
+            serde_json::from_value(json!({"role":"linux-firewall","netvm":"sys-net"}))?;
+        let client: Required = serde_json::from_value(json!({"role":"guest","netvm":"sys-net"}))?;
+        fs::create_dir_all(&units)?;
+        for service in firewall.role.services(true) {
+            let (name, target) = service.installation();
+            let unit = format!("{name}.service");
+            fs::write(units.join(&unit), "[Service]\nExecStart=/bin/true\n")?;
+            if let Some(target) = target {
+                let wants = units.join(format!("{target}.target.wants"));
+                fs::create_dir_all(&wants)?;
+                std::os::unix::fs::symlink(Path::new("..").join(&unit), wants.join(&unit))?;
+            }
+        }
+        linux_services(etc.path(), &firewall)?;
+        linux_services(etc.path(), &client)?;
+
+        let manager = "NetworkManager.service";
+        fs::write(units.join(manager), "[Service]\nExecStart=/bin/true\n")?;
+        let link = units.join("multi-user.target.requires").join(manager);
+        fs::create_dir_all(link.parent().unwrap())?;
         assert!(
-            boot_unit(system.path(), "multi-user", "qubes-network")
+            linux_services(etc.path(), &driver)
                 .unwrap_err()
                 .to_string()
-                .contains("masked")
+                .contains("NetworkManager.service is disabled")
+        );
+        std::os::unix::fs::symlink(Path::new("..").join(manager), link)?;
+        linux_services(etc.path(), &driver)?;
+        fs::remove_file(units.join(manager))?;
+        std::os::unix::fs::symlink("/dev/null", units.join(manager))?;
+        assert!(
+            linux_services(etc.path(), &driver)
+                .unwrap_err()
+                .to_string()
+                .contains("NetworkManager.service is masked")
+        );
+
+        fs::remove_file(units.join("qubes-network-uplink@.service"))?;
+        assert!(
+            linux_services(etc.path(), &client)
+                .unwrap_err()
+                .to_string()
+                .contains("missing qubes-network-uplink@.service")
         );
         Ok(())
     }

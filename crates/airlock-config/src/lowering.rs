@@ -261,6 +261,7 @@ pub(crate) fn domain(inputs: &Inputs, vm: &VmSnapshot) -> DomainArguments {
         );
     }
 
+    modules.extend(crate::network_routes::guest(vm, inputs));
     modules.extend(physical_settings);
     modules.push(user_configuration(inputs, &name));
 

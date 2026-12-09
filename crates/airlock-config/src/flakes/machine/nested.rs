@@ -4,7 +4,7 @@ use super::Build;
 use airlock_build::tools::Tool;
 use rusix::{
     interop::raw::{NixRepresentation, NixValue},
-    nix_record,
+    nix_record, nix_text,
     nixos::{ContextualModule, ModuleBody},
 };
 
@@ -195,23 +195,32 @@ pub(super) fn configurations(build: &Build, assembly: &NixValue) -> NixValue {
             .call("x86_64-linux")
             .select("configuration"),
     ));
-    for (name, identity) in [("sys-gui-usb-lab", "sys-gui"), ("usr-home", "usr-home")] {
-        configurations.push((
-            format!("airlock-domain-{name}"),
-            crate::qrexec_routes::for_deployment(
-                assembly
-                    .clone()
-                    .select("entries")
-                    .call("x86_64-linux")
-                    .call(nix_record! {})
-                    .select(identity)
-                    .select("configuration"),
-                usb_sender.clone(),
-            ),
-        ));
-    }
-
-    NixValue::record(configurations)
+    // The controller builds these names directly. Use the same declarations and user
+    // modules as the physical machine, including Linux firewalls with custom names.
+    let physical = build
+        .lib
+        .clone()
+        .select("mapAttrs'")
+        .call(NixValue::function(|name| {
+            let exported = NixValue::if_else(
+                name.clone().equals("sys-gui"),
+                "airlock-domain-sys-gui-usb-lab",
+                nix_text!("airlock-domain-{name}", name = name),
+            );
+            NixValue::function(|guest| {
+                nix_record! {
+                    "name": exported,
+                    "value": crate::qrexec_routes::for_deployment(guest, usb_sender.clone()),
+                }
+            })
+        }))
+        .call(
+            assembly
+                .clone()
+                .select("linuxConfigurations")
+                .call("x86_64-linux"),
+        );
+    NixValue::record(configurations).merge_attrs(physical)
 }
 
 /// Assemble scenario-specific domains and explicit module contributions around upstream Xen.
