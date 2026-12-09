@@ -7,16 +7,28 @@ use rusix::{
     nixos::{ContextualModule, ModuleBody, ModuleContext},
 };
 
-/// Pass the profile's sender decision separately from the guest's own receiver settings.
+/// Pass dom0's startup and input requirements to the guest-only deployment entry point.
 /// This is a lazy module argument. It contributes no dom0 artifact to the guest system.
-pub(crate) fn for_deployment(guest: NixValue, sender: NixValue) -> NixValue {
+pub(crate) fn for_deployment(guest: NixValue, airlock: NixValue, name: NixValue) -> NixValue {
+    let domains = airlock.clone().select("qubes.domains");
+    let domain = NixValue::builtin("getAttr")
+        .call(name.clone())
+        .call(domains.clone());
+    let policy = NixValue::if_else(
+        NixValue::builtin("hasAttr")
+            .call(name.clone())
+            .call(domains),
+        crate::boot_units::selected_policy(airlock.clone(), name, domain),
+        NixValue::null(),
+    );
+    let sender = airlock.select("inputProxy.sender");
     let target = NixValue::if_else(
         sender.clone().select("enable"),
         sender.select("target"),
         NixValue::null(),
     );
     guest.select("extendModules").call(nix_record! {
-        "specialArgs": nix_record! { "airlockPhysicalInputTarget": target },
+        "specialArgs": nix_record! { "airlockPhysicalInputTarget": target, "airlockStartupRequirement": policy },
     })
 }
 

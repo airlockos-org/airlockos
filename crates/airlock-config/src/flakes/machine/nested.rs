@@ -45,8 +45,9 @@ pub(super) fn configurations(build: &Build, assembly: &NixValue) -> NixValue {
             assembly.clone().select("configuration").call(nix_record! {}),
         ),
     ];
-    let qemu_sender = build.output("nixosConfigurations.qemu-lab.config.airlock.inputProxy.sender");
-    let usb_sender = build.output("nixosConfigurations.machine.config.specialisation.usb-lab.configuration.airlock.inputProxy.sender");
+    let qemu_airlock = build.output("nixosConfigurations.qemu-lab.config.airlock");
+    let usb_airlock = build
+        .output("nixosConfigurations.machine.config.specialisation.usb-lab.configuration.airlock");
     let qemu_lab = super::qemu_lab::entries(build, "x86_64-linux".into());
     for vm in crate::profiles::qemu_lab::machine()
         .expect("valid QEMU lab")
@@ -60,7 +61,8 @@ pub(super) fn configurations(build: &Build, assembly: &NixValue) -> NixValue {
                         .clone()
                         .select(vm.name.as_str())
                         .select("configuration"),
-                    qemu_sender.clone(),
+                    qemu_airlock.clone(),
+                    vm.name.as_str().into(),
                 ),
             ));
         }
@@ -182,7 +184,7 @@ pub(super) fn configurations(build: &Build, assembly: &NixValue) -> NixValue {
         let configuration = if name == "sys-gui" {
             guest
         } else {
-            crate::qrexec_routes::for_deployment(guest, usb_sender.clone())
+            crate::qrexec_routes::for_deployment(guest, usb_airlock.clone(), name.into())
         };
         configurations.push((format!("airlock-domain-{name}"), configuration));
     }
@@ -205,12 +207,12 @@ pub(super) fn configurations(build: &Build, assembly: &NixValue) -> NixValue {
             let exported = NixValue::if_else(
                 name.clone().equals("sys-gui"),
                 "airlock-domain-sys-gui-usb-lab",
-                nix_text!("airlock-domain-{name}", name = name),
+                nix_text!("airlock-domain-{name}", name = name.clone()),
             );
             NixValue::function(|guest| {
                 nix_record! {
                     "name": exported,
-                    "value": crate::qrexec_routes::for_deployment(guest, usb_sender.clone()),
+                    "value": crate::qrexec_routes::for_deployment(guest, usb_airlock.clone(), name.clone()),
                 }
             })
         }))

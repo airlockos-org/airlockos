@@ -1,5 +1,7 @@
 //! Attach the verified startup check to the NixOS toplevel for each host and Linux guest.
 
+pub(crate) mod initrd;
+
 use crate::vm::WorkerRole;
 use airlock_build::{Application, Workspace};
 use rusix::{
@@ -13,10 +15,11 @@ use rusix::{
 fn check(
     context: &ModuleContext,
     workspace: &Workspace,
-    name: &str,
+    name: NixValue,
     systemd: NixValue,
     units: NixValue,
     policy: NixValue,
+    bin: NixValue,
 ) -> NixValue {
     let policy = context
         .pkgs
@@ -37,29 +40,39 @@ fn check(
             "systemd": systemd,
             "units": units,
             "policy": policy,
+            "guestBin": bin,
         })
         .call(
             r#"
+        args=()
+        if [ -n "$guestBin" ]; then args+=(--guest-bin "$guestBin"); fi
         "$wrapper/bin/bwrap" --unshare-pid --ro-bind /nix/store /nix/store \
           --dev /dev --proc /proc --dir /etc --tmpfs /tmp --tmpfs /run \
-          "$checker/bin/airlock" check-boot-units "$systemd/bin/systemd-analyze" "$units" "$policy"
+          "$checker/bin/airlock" check-boot-units "$systemd/bin/systemd-analyze" "$units" "$policy" "${args[@]}"
         touch "$out"
     "#,
         )
 }
 
 /// Check the units being assembled by this NixOS module without depending on its own toplevel.
-fn local_check(context: &ModuleContext, workspace: &Workspace, policy: NixValue) -> NixValue {
+fn local_check(
+    context: &ModuleContext,
+    workspace: &Workspace,
+    policy: NixValue,
+    bin: NixValue,
+) -> NixValue {
     check(
         context,
         workspace,
-        "airlock-boot-unit-check",
+        "airlock-boot-unit-check".into(),
         context.config.clone().select("systemd.package"),
-        context
-            .config
-            .clone()
-            .select_segments(["environment", "etc", "systemd/system", "source"]),
+        nix_text!(
+            "{etc}/etc/systemd/system",
+            etc = context.config.clone().select("system.build.etc")
+        )
+        .into(),
         policy,
+        bin,
     )
 }
 
@@ -67,7 +80,7 @@ fn local_check(context: &ModuleContext, workspace: &Workspace, policy: NixValue)
 fn selected_check(
     context: &ModuleContext,
     workspace: &Workspace,
-    name: &str,
+    name: NixValue,
     system: NixValue,
     policy: NixValue,
 ) -> NixValue {
@@ -76,8 +89,9 @@ fn selected_check(
         workspace,
         name,
         nix_text!("{system}/systemd", system = system.clone()).into(),
-        nix_text!("{system}/etc/systemd/system", system = system).into(),
+        nix_text!("{system}/etc/systemd/system", system = system.clone()).into(),
         policy,
+        nix_text!("{system}/sw/bin", system = system).into(),
     )
 }
 
@@ -88,42 +102,92 @@ fn is_worker(role: NixValue) -> NixValue {
         .or(role.equals(WorkerRole::Development.identity()))
 }
 
-/// Match dom0's readiness requirement even when the machine selects a prebuilt guest.
-fn worker_checks(context: &ModuleContext, workspace: &Workspace) -> NixValue {
+/// Translate dom0's readiness requirements without consulting the guest's service settings.
+pub(crate) fn selected_policy(airlock: NixValue, name: NixValue, domain: NixValue) -> NixValue {
+    let gui = airlock.clone().select("guiGpu");
+    let desktop = name
+        .clone()
+        .equals("sys-gui")
+        .and(gui.clone().select("enable"))
+        .and(gui.select("startOnBoot"));
+    let sender = airlock.select("inputProxy.sender");
+    let role = domain
+        .clone()
+        .attr_or("features", nix_record! {})
+        .attr_or("airlock-role", NixValue::null());
+    let provider = domain
+        .attr_or("prefs", nix_record! {})
+        .attr_or("provides_network", false)
+        .equals(true);
+    let worker = NixValue::if_else(
+        is_worker(role.clone()),
+        NixValue::if_else(
+            name.clone().equals(role.clone()),
+            role,
+            NixValue::builtin("throw").call(nix_text!(
+                "Airlock build worker role must match the VM name {name}",
+                name = name.clone()
+            )),
+        ),
+        NixValue::null(),
+    );
+    nix_record! {
+        "kind": "guest", "worker": worker, "provider": provider, "desktop": desktop,
+        "input": sender.clone().select("enable").and(sender.select("target").equals(name)),
+    }
+}
+
+/// Inspect the exact Linux systems selected by dom0, including prebuilt guest systems.
+fn selected_checks(context: &ModuleContext, workspace: &Workspace) -> NixValue {
+    let airlock = context.config.clone().select("airlock");
     let checks = context
         .lib
         .clone()
         .select("mapAttrsToList")
         .call(NixValue::function(|name| {
             NixValue::function(|domain| {
-                let role = domain
+                let linux = domain
                     .clone()
-                    .select("features")
-                    .attr_or("airlock-role", NixValue::null());
+                    .attr_or("backend", nix_record! {})
+                    .attr_or("type", "")
+                    .equals("nix-closure");
+                let policy = selected_policy(airlock.clone(), name.clone(), domain.clone());
+                let label = NixValue::if_else(
+                    policy.clone().select("desktop"),
+                    "airlock-sys-gui-login-check",
+                    NixValue::if_else(
+                        policy.clone().select("worker").equals(NixValue::null()),
+                        "airlock-selected-guest-check",
+                        "airlock-worker-store-check",
+                    ),
+                );
+                let requires_linux = policy.clone().select("desktop").or(policy
+                    .clone()
+                    .select("worker")
+                    .equals(NixValue::null())
+                    .equals(false));
                 let check = selected_check(
                     context,
                     workspace,
-                    "airlock-worker-store-check",
+                    label,
                     domain.select("backend.system.source"),
-                    nix_record! { "kind": "guest", "worker": role.clone(),
-                    "input": false, "desktop": false, "provider": false },
+                    policy,
                 );
-                context
-                    .lib
-                    .clone()
-                    .select("optional")
-                    .call(is_worker(role.clone()))
-                    .call(NixValue::if_else(
-                        name.clone().equals(role),
-                        check,
+                NixValue::if_else(
+                    linux,
+                    NixValue::list([check]),
+                    NixValue::if_else(
+                        requires_linux,
                         NixValue::builtin("throw").call(nix_text!(
-                            "Airlock build worker role must match the VM name {name}",
+                            "Airlock startup requires a Linux system for {name}",
                             name = name.clone()
                         )),
-                    ))
+                        NixValue::list([]),
+                    ),
+                )
             })
         }))
-        .call(context.config.clone().select("airlock.qubes.domains"));
+        .call(airlock.select("qubes.domains"));
     NixValue::builtin("concatLists").call(checks)
 }
 
@@ -157,51 +221,41 @@ pub(crate) fn host(context: &ModuleContext, workspace: &Workspace) -> NixValue {
             "network": setting("qubes.startNetworkProvidersOnBoot.enable"),
             "deferred": setting("qubes.deferredSetupConfigOnBoot.enable"),
         },
+        "".into(),
     );
-
-    // Dom0 waits for sys-gui's login even if a guest override disables its own desktop policy.
-    let gui = setting("qubes.domains.sys-gui.backend.system.source");
-    let login = selected_check(
-        context,
-        workspace,
-        "airlock-sys-gui-login-check",
-        gui,
-        nix_record! {
-            "kind": "guest", "provider": false, "desktop": true,
-            "input": input.and(setting("inputProxy.sender.target").equals("sys-gui")),
-        },
-    );
-    let required_login = context
-        .lib
-        .clone()
-        .select("optional")
-        .call(desktop)
-        .call(login);
-    nix_record! { "system": nix_record! { "checks": NixValue::concat_lists([NixValue::list([dom0]), required_login, worker_checks(context, workspace)]) } }
+    let has_gui = NixValue::builtin("hasAttr")
+        .call("sys-gui")
+        .call(setting("qubes.domains"));
+    nix_record! {
+        "assertions": NixValue::list([nix_record! {
+            "assertion": desktop.equals(false).or(has_gui),
+            "message": "Physical desktop startup requires a sys-gui domain.",
+        }]),
+        "system": nix_record! { "checks": NixValue::concat_lists([NixValue::list([dom0]), selected_checks(context, workspace)]) },
+    }
 }
 
 /// Select storage and network obligations from the requested machine role before guest modules are merged.
 pub(crate) fn guest(workspace: &Workspace, role: NixValue) -> NixValue {
-    ContextualModule::new(|context| {
+    ContextualModule::with_arguments(["specialArgs"], |context| {
         let gui = context.config.clone().select("airlock.sysGuiGuest");
         let desktop = gui
             .clone()
             .select("enable")
             .and(gui.clone().select("physicalDesktopOnBoot"))
             .and(gui.select("displayMode").equals("hybrid").equals(false));
-        let units = local_check(
-            &context,
-            workspace,
-            nix_record! {
-                "kind": "guest",
-                "provider": crate::vm::network_provider(role.clone()),
-                "worker": NixValue::if_else(is_worker(role.clone()), role.clone(), NixValue::null()),
-                "desktop": desktop,
-                "input": context.config.clone().select("airlock.inputProxy.receiver.enable"),
-            },
-        );
-        ModuleBody::new(nix_record! { "system": nix_record! { "checks": NixValue::list([units]) } })
+        let policy = nix_record! {
+            "kind": "guest", "provider": crate::vm::network_provider(role.clone()),
+            "worker": NixValue::if_else(is_worker(role.clone()), role.clone(), NixValue::null()),
+            "desktop": desktop, "input": context.config.clone().select("airlock.inputProxy.receiver.enable"),
+        };
+        let bin: NixValue = nix_text!("{profile}/bin", profile=context.config.clone().select("system.path")).into();
+        let local = local_check(&context, workspace, policy.clone(), bin.clone());
+        let expected = context.argument::<NixValue>("specialArgs").attr_or("airlockStartupRequirement", NixValue::null());
+        let additional = context.lib.clone().select("optional")
+            .call(expected.clone().equals(NixValue::null()).equals(false).and(expected.clone().equals(policy).equals(false)))
+            .call(local_check(&context, workspace, expected, bin));
+        ModuleBody::new(nix_record! { "system": nix_record! { "checks": NixValue::concat_lists([NixValue::list([local]), additional]) } })
             .key("airlock.vm.boot-unit-check")
-    })
-    .into_expression()
+    }).into_expression()
 }

@@ -125,6 +125,7 @@ pub(super) fn module(workspace: &Workspace) -> NixValue {
             },
         })
         .key("airlock.host.store")
+        .import_value(crate::boot_units::initrd::module(workspace, false))
         .import_value(diagnostics::module(workspace))
     })
     .into_expression()

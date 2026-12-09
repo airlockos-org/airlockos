@@ -5,15 +5,26 @@
 mod systemd;
 
 pub use airlock_machine_planning::boot_units::policy::Policy;
-use airlock_machine_planning::boot_units::policy::{LOGIN, Requirements};
+use airlock_machine_planning::boot_units::policy::{
+    INPUT_HANDOFF, LOGIN, POOL, RECOVERY_STORE, Requirements,
+};
 use airlock_machine_planning::{boot_units, graph::Edge};
 use anyhow::{Context, Result, bail, ensure};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::Path};
 
 /// Inspect the default boot and, when enabled, the separate input-to-login transaction.
 pub fn check(policy: &Policy, analyzer: &Path, directory: &Path) -> Result<()> {
     let boot = systemd::transaction(analyzer, directory, "default.target")?;
     validate(&boot, &policy.startup())?;
+    if matches!(policy, Policy::Initrd { recovery: true, .. }) {
+        ensure!(
+            !scheduled(&boot, POOL),
+            "recovery boot depends on the normal dom0 pool"
+        );
+        boot.get(RECOVERY_STORE)
+            .context("missing recovery store mount")?
+            .check_recovery_store()?;
+    }
     if let Some(name) = policy.forwarding_unit() {
         let unit = boot
             .get(name)
@@ -27,14 +38,35 @@ pub fn check(policy: &Policy, analyzer: &Path, directory: &Path) -> Result<()> {
     }
     if let Some(required) = policy.login_handoff() {
         ensure!(
-            !boot.contains_key(LOGIN)
-                && !boot
-                    .values()
-                    .any(|unit| unit.aliases.iter().any(|name| name == LOGIN)),
+            !scheduled(&boot, LOGIN) && !scheduled(&boot, INPUT_HANDOFF),
             "graphical login starts before the input-initialized handoff"
         );
-        let login = systemd::transaction(analyzer, directory, "airlock-input-initialized.target")?;
+        let login = systemd::transaction(analyzer, directory, INPUT_HANDOFF)?;
         validate(&login, &required)?;
+    }
+    Ok(())
+}
+
+fn scheduled(jobs: &BTreeMap<String, systemd::Unit>, name: &str) -> bool {
+    jobs.contains_key(name)
+        || jobs
+            .values()
+            .any(|u| u.aliases.iter().any(|alias| alias == name))
+}
+
+/// Resolve dom0's guest probe commands in the exact system profile that supplies /run/current-system/sw.
+pub fn check_probe_programs(policy: &Policy, bin: &Path) -> Result<()> {
+    for name in policy.probe_programs() {
+        let path = bin.join(name);
+        let meta = fs::metadata(&path)
+            .with_context(|| format!("missing guest startup probe {}", path.display()))?;
+        // The generation probe runs as the default guest account. Health probes run as root.
+        let execute = if name == "readlink" { 0o001 } else { 0o111 };
+        ensure!(
+            meta.is_file() && meta.permissions().mode() & execute != 0,
+            "guest startup probe {} is not executable",
+            path.display()
+        );
     }
     Ok(())
 }

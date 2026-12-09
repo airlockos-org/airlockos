@@ -30,6 +30,13 @@ impl WorkerRole {
 #[cfg_attr(all(feature = "wire", not(verus_keep_ghost)), derive(serde::Deserialize))]
 #[cfg_attr(all(feature = "wire", not(verus_keep_ghost)), serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields))]
 pub enum Policy {
+    /// Physical dom0 starts from either the selected pool or the independent recovery store.
+    Initrd {
+        /// Recovery mounts its own read-only store instead of assembling a pool generation.
+        recovery: bool,
+        /// NixOS uses a separate closure lookup unit before switching root.
+        find_closure: bool,
+    },
     /// Dom0 boot services selected by the final machine configuration.
     Host {
         /// Prepare and recover boot attempts before starting Qubes.
@@ -62,6 +69,19 @@ pub enum Policy {
 
 /// Canonical installed name of a systemd unit in the boot policy.
 pub type UnitName = &'static str;
+
+/// Service that publishes the selected pool view into the real root.
+pub const POOL: UnitName = "airlock-host-store.service";
+
+/// Recovery store mount generated from the packaged initrd fstab.
+pub const RECOVERY_STORE: UnitName = "sysroot-nix-store.mount";
+
+const SYSROOT: UnitName = "sysroot.mount";
+
+const LOOKUP: UnitName = "initrd-find-nixos-closure.service";
+
+/// Dom0 releases the second guest transaction by starting this target.
+pub const INPUT_HANDOFF: UnitName = "airlock-input-initialized.target";
 
 const AUTOSTART: UnitName = "airlock-machine-autostart.service";
 
@@ -148,6 +168,21 @@ fn require<T>(items: &mut Vec<T>, enabled: bool, item: T)
 }
 
 impl Policy {
+    /// Programs invoked by dom0's generation and role-specific guest probes.
+    pub fn probe_programs(&self) -> (names: Vec<UnitName>)
+        ensures names@.contains("readlink") == matches!(self, Self::Guest { .. }),
+            names@.contains("airlock-vm-service") == matches!(self, Self::Guest { worker: Some(_), .. } | Self::Guest { desktop: true, .. }),
+            names@.contains("systemctl") == matches!(self, Self::Guest { provider: true, .. }),
+    {
+        let mut names = Vec::new();
+        if let Self::Guest { worker, desktop, provider, .. } = self {
+            require(&mut names, true, "readlink");
+            require(&mut names, worker.is_some() || *desktop, "airlock-vm-service");
+            require(&mut names, *provider, "systemctl");
+        }
+        names
+    }
+
     /// Linux provider whose installed forwarding unit must use dom0's service marker.
     pub fn forwarding_unit(&self) -> (name: Option<UnitName>)
         ensures name == (if matches!(*self, Self::Guest { provider: true, .. }) { Some("qubes-network.service") } else { None }),
@@ -158,6 +193,13 @@ impl Policy {
     /// Required runtime jobs and hard ordering edges for this machine policy.
     pub closed spec fn satisfied(&self, r: Requirements) -> bool {
         match *self {
+            Policy::Initrd { recovery, find_closure } => {
+                let store = if recovery { RECOVERY_STORE } else { POOL };
+                r.gates@.contains(("initrd.target", if find_closure { LOOKUP } else { store }))
+                    && r.gates@.contains((store, SYSROOT))
+                    && r.gates@.contains((if recovery { "initrd-fs.target" } else { "initrd-root-fs.target" }, store))
+                    && (find_closure ==> r.gates@.contains((LOOKUP, store)))
+            },
             Policy::Guest { desktop, input, provider, worker } =>
                 r.units@.contains("qubes-qrexec-agent.service")
                 && match worker {
@@ -166,11 +208,15 @@ impl Policy {
                     None => true,
                 }
                 && (desktop ==> r.units@.contains(if input { INPUT_STARTUP } else { LOGIN }))
-                && (provider ==> r.gates@.contains((BASE_FIREWALL, ANTI_SPOOFING))
+                && (provider ==> r.units@.contains("qubes-firewall.service") && r.gates@.contains((BASE_FIREWALL, ANTI_SPOOFING))
                     && r.gates@.contains((FORWARDING, BASE_FIREWALL))),
             Policy::Host { supervised, setup, deployment, desktop, input, network, deferred } =>
                 r.units@.contains("qubesd.service")
                 && r.units@.contains("qubes-qrexec-policy-daemon.service")
+                && r.gates@.contains(("qubesd.service", "airlock-qubes-store-init.service"))
+                && (setup ==> r.gates@.contains((SETUP, "qubesd.service")))
+                && (setup && network ==> r.gates@.contains((NETWORK, SETUP)))
+                && (setup && deferred ==> r.gates@.contains((DEFERRED, SETUP)))
                 && (setup ==> r.units@.contains(SETUP))
                 && (network ==> r.units@.contains(NETWORK))
                 && (deferred ==> r.units@.contains(DEFERRED))
@@ -185,7 +231,9 @@ impl Policy {
                     && r.gates@.contains((DESKTOP, GUI))
                     && r.gates@.contains((DESKTOP, FOREGROUND))
                     && r.gates@.contains((FOREGROUND, GUI))
-                    && (input ==> r.gates@.contains((DESKTOP, INPUT)))),
+                    && (input ==> r.gates@.contains((DESKTOP, INPUT)) && r.gates@.contains((INPUT, GUI)))
+                    && (deferred ==> r.gates@.contains((DEFERRED, DESKTOP)))
+                    && (deferred && network ==> r.gates@.contains((NETWORK, DEFERRED)))),
         }
     }
 
@@ -195,6 +243,13 @@ impl Policy {
     {
         let mut required = Requirements { units: Vec::new(), gates: Vec::new() };
         match *self {
+            Self::Initrd { recovery, find_closure } => {
+                let store = if recovery { RECOVERY_STORE } else { POOL };
+                require(&mut required.gates, true, ("initrd.target", if find_closure { LOOKUP } else { store }));
+                require(&mut required.gates, true, (store, SYSROOT));
+                require(&mut required.gates, true, (if recovery { "initrd-fs.target" } else { "initrd-root-fs.target" }, store));
+                require(&mut required.gates, find_closure, (LOOKUP, store));
+            }
             Self::Guest { desktop, input, provider, worker } => {
                 if let Some(role) = worker {
                     let store = match role {
@@ -206,6 +261,7 @@ impl Policy {
                     require(&mut required.gates, true, (store, METADATA_DEVICE));
                     require(&mut required.gates, true, (store, DATA_DEVICE));
                 }
+                require(&mut required.units, provider, "qubes-firewall.service");
                 require(&mut required.gates, provider, (BASE_FIREWALL, ANTI_SPOOFING));
                 require(&mut required.gates, provider, (FORWARDING, BASE_FIREWALL));
                 require(&mut required.units, true, "qubes-qrexec-agent.service");
@@ -219,6 +275,10 @@ impl Policy {
                 require(&mut required.units, deferred, DEFERRED);
 
                 let gates = &mut required.gates;
+                require(gates, true, ("qubesd.service", "airlock-qubes-store-init.service"));
+                require(gates, setup, (SETUP, "qubesd.service"));
+                require(gates, setup && network, (NETWORK, SETUP));
+                require(gates, setup && deferred, (DEFERRED, SETUP));
                 require(gates, supervised, ("qubesd.service", PREPARE));
                 require(gates, supervised, ("xenconsoled.service", PREPARE));
                 require(gates, desktop, (GUI, SETUP));
@@ -235,6 +295,9 @@ impl Policy {
                 require(gates, guarded, (DESKTOP, FOREGROUND));
                 require(gates, guarded, (FOREGROUND, GUI));
                 require(gates, guarded && input, (DESKTOP, INPUT));
+                require(gates, guarded && input, (INPUT, GUI));
+                require(gates, guarded && deferred, (DEFERRED, DESKTOP));
+                require(gates, guarded && deferred && network, (NETWORK, DEFERRED));
             }
         }
         required

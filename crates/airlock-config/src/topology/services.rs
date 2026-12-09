@@ -78,7 +78,7 @@ pub(super) fn configuration(context: &ModuleContext, cfg: &NixValue, tools: &Nix
                         systemd = context.pkgs.clone().select("systemd"),
                     ),
                 },
-            ),
+            ).merge_attrs(nix_record! { "requires": strings(&["qubesd.service"]) }),
         ),
         "airlock-start-network-providers": enabled(
             context,
@@ -96,7 +96,7 @@ pub(super) fn configuration(context: &ModuleContext, cfg: &NixValue, tools: &Nix
                 nix_record! {
                     "ExecStart": command(tools, Tool::StartProviders, ""),
                 },
-            ),
+            ).merge_attrs(nix_record! { "requires": optional(&setup, "airlock-setup-config.service") }),
         ),
         "airlock-setup-config-deferred": enabled(
             context,
@@ -111,7 +111,7 @@ pub(super) fn configuration(context: &ModuleContext, cfg: &NixValue, tools: &Nix
                 nix_record! {
                     "ExecStart": command(tools, Tool::Setup, " --apply --deferred"),
                 },
-            ),
+            ).merge_attrs(nix_record! { "requires": optional(&setup, "airlock-setup-config.service") }),
         ),
         "airlock-config-bootstrap-current": enabled(
             context,

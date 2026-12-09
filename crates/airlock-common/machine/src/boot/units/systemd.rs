@@ -21,11 +21,28 @@ pub(super) struct Unit {
     path_conditions: Vec<String>,
     // A trigger of another condition type can satisfy a unit's shared OR group.
     other_trigger: bool,
+    // Effective mount source and options reported by the target systemd.
+    mount_source: Option<String>,
+    // Bind and read-only options distinguish independent recovery from a writable pool.
+    mount_options: Option<String>,
     // Refuse missing, masked, erroneous or undecoded units.
     loaded: bool,
 }
 
 impl Unit {
+    /// Recovery must bind its independent store read-only inside the future root.
+    pub(super) fn check_recovery_store(&self) -> Result<()> {
+        let options = self.mount_options.as_deref().unwrap_or("").split(',');
+        ensure!(
+            self.mount_source.as_deref() == Some("/sysroot/var/lib/airlock/recovery-store")
+                && options.clone().any(|v| v == "bind")
+                && options.clone().any(|v| v == "ro")
+                && !options.clone().any(|v| v == "rw"),
+            "expected the independent read-only recovery store"
+        );
+        Ok(())
+    }
+
     /// Dom0's positive marker must be required even after systemd merges all guest drop-ins.
     pub(super) fn check_forwarding_marker(&self) -> Result<()> {
         let marker = forwarding_marker();
@@ -88,6 +105,8 @@ fn records(dump: &[u8]) -> Result<BTreeMap<String, Unit>> {
             && let Some((field, value)) = line.strip_prefix("\t\t").and_then(|s| s.split_once(": "))
         {
             match field {
+                "What" => unit.mount_source = Some(value.to_owned()),
+                "Options" => unit.mount_options = Some(value.to_owned()),
                 "Unit Load State" => unit.loaded = value == "loaded",
                 "Alias" => unit.aliases.push(value.to_owned()),
                 "ConditionPathExists" => {
@@ -185,6 +204,25 @@ mod tests {
     use super::*;
     use crate::boot::units::{Policy, validate};
 
+    /// A scheduled mount must still point at the independent store and preserve read-only access.
+    #[test]
+    fn recovery_mount_uses_the_independent_store() -> Result<()> {
+        let dump = "\t-> Unit sysroot-nix-store.mount:\n\t\tWhat: /sysroot/var/lib/airlock/recovery-store\n\t\tOptions: x-initrd.mount,bind,ro";
+        let check = |dump: &str| {
+            records(dump.as_bytes())?["sysroot-nix-store.mount"].check_recovery_store()
+        };
+        check(dump)?;
+        for broken in [
+            dump.replace("recovery-store", "pool"),
+            dump.replace(",bind", ""),
+            dump.replace(",ro", ",rw"),
+            dump.replace(",ro", ",ro,rw"),
+        ] {
+            assert!(check(&broken).is_err());
+        }
+        Ok(())
+    }
+
     /// A provider needs both edges at each step even if all three services have start jobs.
     #[test]
     fn provider_waits_for_both_firewall_services() -> Result<()> {
@@ -196,6 +234,7 @@ mod tests {
         }
         .startup();
         let dump = "\t-> Unit qubes-qrexec-agent.service:
+\t-> Unit qubes-firewall.service:
 \t-> Unit qubes-antispoof.service:
 \t-> Unit qubes-iptables.service:
 \t\tAfter: qubes-antispoof.service

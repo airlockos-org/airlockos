@@ -409,9 +409,11 @@ fn usb_startup_gates_are_acyclic_and_preserve_health_budgets() -> Result<()> {
     assert_eq!(
         report["loginPolicy"],
         json!({
-            "kind":"guest", "desktop":true, "input":true, "provider":false
+            "kind":"guest", "desktop":true, "input":true, "provider":false, "worker":null
         })
     );
+    assert_eq!(report["normalStoreCheck"], true);
+    assert_eq!(report["recoveryStoreCheck"], true);
     assert_eq!(report["hostBootCheck"], true);
     assert_eq!(report["guiBootCheck"], true);
     assert_eq!(

@@ -75,6 +75,9 @@ pub(super) fn startup_contract(inputs: NixValue) -> NixValue {
             let host = flake
                 .clone()
                 .select("nixosConfigurations.usb-dev.config.specialisation.usb-lab.configuration");
+            let recovery = flake.clone().select(
+                "nixosConfigurations.usb-dev.config.specialisation.usb-text-recovery.configuration",
+            );
             let network = flake
                 .clone()
                 .select("nixosConfigurations.airlock-domain-sys-net.config");
@@ -96,6 +99,14 @@ pub(super) fn startup_contract(inputs: NixValue) -> NixValue {
             let system = gui.clone().select("system.build.toplevel").to_text();
             NixValue::record([
                 ("workerChecks", worker_checks(host.clone())),
+                (
+                    "normalStoreCheck",
+                    has_check(host.clone(), "airlock-initrd-store-check"),
+                ),
+                (
+                    "recoveryStoreCheck",
+                    has_check(recovery, "airlock-initrd-store-check"),
+                ),
                 (
                     "loginChecksSelectedGui",
                     login

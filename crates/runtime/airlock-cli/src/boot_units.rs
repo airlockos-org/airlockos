@@ -13,12 +13,18 @@ pub(super) struct Request {
     units: PathBuf,
     /// Required boot capabilities selected by the machine configuration.
     policy: PathBuf,
+    /// Installed guest profile containing commands dom0 executes during readiness checks.
+    #[arg(long)]
+    guest_bin: Option<PathBuf>,
 }
 
 pub(super) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let request = Request::parse_from(args);
     let validate = || -> Result<()> {
         let policy: Policy = serde_json::from_slice(&fs::read(request.policy)?)?;
+        if let Some(bin) = &request.guest_bin {
+            airlock_machine_core::boot::units::check_probe_programs(&policy, bin)?;
+        }
         airlock_machine_core::boot::units::check(&policy, &request.analyzer, &request.units)
     };
     match validate() {

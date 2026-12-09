@@ -24,7 +24,7 @@ pub(super) fn module(inputs: &ModuleContext, build: &PhysicalBuild, source: NixV
         (
             Vec::<(&str, NixValue)>::new(),
             nix_record! {
-                "imports": NixValue::list([diagnostics]),
+                "imports": NixValue::list([diagnostics, crate::boot_units::initrd::module(&build.workspace, true)]),
                 "virtualisation": nix_record! {
                     "xen": nix_record! {
                         "enable": true,
