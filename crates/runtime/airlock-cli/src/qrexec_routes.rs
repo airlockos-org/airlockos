@@ -427,7 +427,11 @@ mod tests {
         fs::create_dir(&rpc)?;
         let mut readiness = CheckedRoutes::empty();
         for call in [Call::Receiver, Call::Ready, Call::Retrying] {
-            let path = rpc.join(call.service());
+            let path = rpc.join(format!(
+                "{service}+{argument}",
+                service = call.service(),
+                argument = call.argument()
+            ));
             fs::write(&path, "")?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o555))?;
             assert!(readiness.observe(call, executable_handler(root.path(), call)?, None));
