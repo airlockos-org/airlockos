@@ -2,6 +2,7 @@
 //! Deferred Nix values remain individual arguments; no command string is evaluated at runtime.
 
 use airlock_build::{Application, native};
+use airlock_machine_core::services::qrexec::Call;
 use rusix::interop::raw::{NixRepresentation, NixValue};
 use std::collections::BTreeMap;
 
@@ -60,10 +61,14 @@ pub(crate) fn contract<const N: usize>(
             .call(template)
     };
     // The dom0 observer inspects the same handlers used for physical forwarding.
+    let device_handler = format!(
+        "/etc/qubes-rpc/{service}",
+        service = Call::InputDevice.service()
+    );
     let receiver_arguments = [
         "input-receiver-ready",
         "--handler",
-        "/etc/qubes-rpc/airlock.InputDevice",
+        device_handler.as_str(),
         "--handler",
         "/etc/qubes-rpc/qubes.InputKeyboard",
         "--handler",

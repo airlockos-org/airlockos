@@ -123,7 +123,7 @@ pub(super) fn connect(target: &GuestName) -> Result<()> {
 }
 
 /// Construct the direct qrexec command addressed to a running input VM by dom0.
-fn input_rpc(call: Call) -> String {
+pub(super) fn input_rpc(call: Call) -> String {
     let service = call.service();
     let argument = call.argument();
     if argument.is_empty() {

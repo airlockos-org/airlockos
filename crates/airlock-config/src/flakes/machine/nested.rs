@@ -45,6 +45,8 @@ pub(super) fn configurations(build: &Build, assembly: &NixValue) -> NixValue {
             assembly.clone().select("configuration").call(nix_record! {}),
         ),
     ];
+    let qemu_sender = build.output("nixosConfigurations.qemu-lab.config.airlock.inputProxy.sender");
+    let usb_sender = build.output("nixosConfigurations.machine.config.specialisation.usb-lab.configuration.airlock.inputProxy.sender");
     let qemu_lab = super::qemu_lab::entries(build, "x86_64-linux".into());
     for vm in crate::profiles::qemu_lab::machine()
         .expect("valid QEMU lab")
@@ -53,10 +55,13 @@ pub(super) fn configurations(build: &Build, assembly: &NixValue) -> NixValue {
         if matches!(vm.backend, crate::model::GuestBackend::Nixos) {
             configurations.push((
                 format!("airlock-qemu-lab-domain-{name}", name = vm.name),
-                qemu_lab
-                    .clone()
-                    .select(vm.name.as_str())
-                    .select("configuration"),
+                crate::qrexec_routes::for_deployment(
+                    qemu_lab
+                        .clone()
+                        .select(vm.name.as_str())
+                        .select("configuration"),
+                    qemu_sender.clone(),
+                ),
             ));
         }
     }
@@ -166,16 +171,20 @@ pub(super) fn configurations(build: &Build, assembly: &NixValue) -> NixValue {
         "sys-ctrl",
         "sys-gui",
     ] {
-        configurations.push((
-            format!("airlock-domain-{name}"),
-            build
-                .shared
-                .clone()
-                .select("bootstrap")
-                .select(name)
-                .call("x86_64-linux")
-                .select("configuration"),
-        ));
+        let guest = build
+            .shared
+            .clone()
+            .select("bootstrap")
+            .select(name)
+            .call("x86_64-linux")
+            .select("configuration");
+        // The physical profile exports its selected sys-gui separately below.
+        let configuration = if name == "sys-gui" {
+            guest
+        } else {
+            crate::qrexec_routes::for_deployment(guest, usb_sender.clone())
+        };
+        configurations.push((format!("airlock-domain-{name}"), configuration));
     }
     configurations.push((
         "airlock-domain-sys-net-network-debug".into(),
@@ -189,13 +198,16 @@ pub(super) fn configurations(build: &Build, assembly: &NixValue) -> NixValue {
     for (name, identity) in [("sys-gui-usb-lab", "sys-gui"), ("usr-home", "usr-home")] {
         configurations.push((
             format!("airlock-domain-{name}"),
-            assembly
-                .clone()
-                .select("entries")
-                .call("x86_64-linux")
-                .call(nix_record! {})
-                .select(identity)
-                .select("configuration"),
+            crate::qrexec_routes::for_deployment(
+                assembly
+                    .clone()
+                    .select("entries")
+                    .call("x86_64-linux")
+                    .call(nix_record! {})
+                    .select(identity)
+                    .select("configuration"),
+                usb_sender.clone(),
+            ),
         ));
     }
 

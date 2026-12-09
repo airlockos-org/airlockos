@@ -63,6 +63,8 @@ pub enum Call {
     Controller,
     /// The development CLI observes dom0 deployment state.
     Assistant,
+    /// Dom0 streams physical device events to the configured input receiver.
+    InputDevice,
     /// Dom0 polls the configured input receiver.
     Receiver,
     /// Dom0 releases the receiver's graphical login.
@@ -76,12 +78,14 @@ impl Call {
     pub fn service(self) -> (name: &'static str)
         ensures name@ == match self {
             Self::Controller | Self::Assistant => "airlock.Ctrl.MachineControl"@,
+            Self::InputDevice => "airlock.InputDevice"@,
             Self::Receiver => "airlock.InputReceiverReady"@,
             Self::Ready | Self::Retrying => "airlock.InputInitialization"@,
         },
     {
         match self {
             Self::Controller | Self::Assistant => "airlock.Ctrl.MachineControl",
+            Self::InputDevice => "airlock.InputDevice",
             Self::Receiver => "airlock.InputReceiverReady",
             Self::Ready | Self::Retrying => "airlock.InputInitialization",
         }
@@ -166,11 +170,11 @@ impl CheckedRoutes {
     pub fn complete(&self, controller: bool, assistant: bool, input: bool) -> (ok: bool)
         ensures ok == ((controller ==> self.routes().contains(Call::Controller))
             && (assistant ==> self.routes().contains(Call::Assistant))
-            && (input ==> self.routes().contains(Call::Receiver) && self.routes().contains(Call::Ready)
+            && (input ==> self.routes().contains(Call::InputDevice) && self.routes().contains(Call::Receiver) && self.routes().contains(Call::Ready)
                 && self.routes().contains(Call::Retrying))),
     {
         (!controller || self.contains(Call::Controller)) && (!assistant || self.contains(Call::Assistant))
-        && (!input || (self.contains(Call::Receiver) && self.contains(Call::Ready) && self.contains(Call::Retrying)))
+        && (!input || (self.contains(Call::InputDevice) && self.contains(Call::Receiver) && self.contains(Call::Ready) && self.contains(Call::Retrying)))
     }
 }
 

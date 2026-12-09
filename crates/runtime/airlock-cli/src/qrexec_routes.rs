@@ -161,6 +161,53 @@ fn guest_account(domain: &Domain, system: &Path) -> Result<()> {
     domain.prefs.check_guest_account(&domain.features, &account)
 }
 
+const INPUT_CALLS: [Call; 4] = [
+    Call::InputDevice,
+    Call::Receiver,
+    Call::Ready,
+    Call::Retrying,
+];
+
+/// Inspect the effective Qubes handlers in the selected guest's final /etc.
+fn observe_input(observed: &mut CheckedRoutes, etc: &Path) -> Result<()> {
+    for call in INPUT_CALLS {
+        let executable = executable_handler(etc, call)?;
+        ensure!(
+            observed.observe(call, executable, None),
+            "input handler {service}+{argument} is not executable",
+            service = call.service(),
+            argument = call.argument()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Parser)]
+struct InputRoutes {
+    /// Final /etc directory of the guest receiving dom0's physical input.
+    etc: PathBuf,
+}
+
+/// Validate a guest independently of dom0's machine-control policy and handlers.
+pub(super) fn input_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let request = InputRoutes::parse_from(args);
+    let mut observed = CheckedRoutes::empty();
+    let result = observe_input(&mut observed, &request.etc).and_then(|()| {
+        ensure!(
+            observed.complete(false, false, true),
+            "required guest input call was not checked"
+        );
+        Ok(())
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("guest input route check failed: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn check(request: &Request) -> Result<()> {
     let topology_path = request.etc.join("airlock/qubes-topology.json");
     let topology: Topology = serde_json::from_slice(
@@ -301,17 +348,8 @@ fn check(request: &Request) -> Result<()> {
             Some(system) == request.input_system.as_ref(),
             "input target {target} differs between configured system and installed topology"
         );
-        let guest = Path::new(system.as_str()).join("etc");
-        for call in [Call::Receiver, Call::Ready, Call::Retrying] {
-            let executable = executable_handler(&guest, call).with_context(|| {
-                format!("dom0 -> {target} {}+{}", call.service(), call.argument())
-            })?;
-            ensure!(
-                observed.observe(call, executable, None),
-                "input handler {} in {target} is not executable",
-                call.service()
-            );
-        }
+        observe_input(&mut observed, &Path::new(system.as_str()).join("etc"))
+            .with_context(|| format!("dom0 input target {target}"))?;
     }
     ensure!(
         observed.complete(controller, assistant, request.input_target.is_some()),
@@ -366,7 +404,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let rpc = root.path().join("qubes-rpc");
         fs::create_dir(&rpc)?;
-        for call in [Call::Receiver, Call::Ready, Call::Retrying] {
+        for call in INPUT_CALLS {
             let base = rpc.join(call.service());
             if !base.exists() {
                 fs::write(&base, "")?;
@@ -378,6 +416,32 @@ mod tests {
             fs::write(rpc.join(format!("{exact}.mode")), "0444\n")?;
             assert!(!executable_handler(root.path(), call)?);
         }
+        Ok(())
+    }
+
+    /// Readiness can succeed even when the service carrying device events cannot execute.
+    #[test]
+    fn readiness_handlers_alone_cannot_satisfy_the_input_routes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let rpc = root.path().join("qubes-rpc");
+        fs::create_dir(&rpc)?;
+        let mut readiness = CheckedRoutes::empty();
+        for call in [Call::Receiver, Call::Ready, Call::Retrying] {
+            let path = rpc.join(call.service());
+            fs::write(&path, "")?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o555))?;
+            assert!(readiness.observe(call, executable_handler(root.path(), call)?, None));
+        }
+        assert!(!readiness.complete(false, false, true));
+
+        let device = rpc.join(Call::InputDevice.service());
+        fs::write(&device, "")?;
+        fs::set_permissions(&device, fs::Permissions::from_mode(0o444))?;
+        assert!(observe_input(&mut CheckedRoutes::empty(), root.path()).is_err());
+        fs::set_permissions(&device, fs::Permissions::from_mode(0o555))?;
+        let mut all = CheckedRoutes::empty();
+        observe_input(&mut all, root.path())?;
+        assert!(all.complete(false, false, true));
         Ok(())
     }
 

@@ -1,6 +1,7 @@
 //! Own each sender through cancellation and reaping without blocking unrelated hotplug work.
 
 use super::model::Node;
+use airlock_machine_core::services::qrexec::Call;
 use airlock_nix_core::identity::GuestName;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 use std::{
@@ -141,7 +142,7 @@ impl Forwarder {
                 self.target.as_str(),
                 "-l",
                 &command,
-                "DEFAULT:QUBESRPC airlock.InputDevice dom0",
+                &super::connect::input_rpc(Call::InputDevice),
             ])
             .stdin(Stdio::null())
             .process_group(0)

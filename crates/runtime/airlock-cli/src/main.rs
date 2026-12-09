@@ -28,6 +28,9 @@ fn main() -> ExitCode {
         Some(command) if command == "check-network-routes" => network_routes::main_from(
             std::iter::once("airlock check-network-routes".into()).chain(args),
         ),
+        Some(command) if command == "check-input-routes" => qrexec_routes::input_from(
+            std::iter::once("airlock check-input-routes".into()).chain(args),
+        ),
         Some(command) if command == "check-qrexec-routes" => qrexec_routes::main_from(
             std::iter::once("airlock check-qrexec-routes".into()).chain(args),
         ),
@@ -78,6 +81,7 @@ Commands:
   render-settings-policy Compile the selected machine’s settings read permissions
   check-boot-units Validate an installed systemd startup transaction offline
   check-network-routes Validate installed NetVM paths and provider systems
+  check-input-routes Validate the physical input handlers in a guest /etc tree
   check-qrexec-routes Validate required inter-VM calls against installed handlers and policy
   builder-store Mount or stop the guest builder store
   artifact      Transfer a frozen Nix configuration through dom0 admission

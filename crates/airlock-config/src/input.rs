@@ -164,14 +164,17 @@ fn receiver(context: &ModuleContext, proxy: NixValue, workspace: &Workspace) -> 
     );
     files.extend([
         (
-            "qubes-rpc/airlock.InputDevice".into(),
+            format!("qubes-rpc/{service}", service = Call::InputDevice.service()),
             nix_record! {
                 "source": device,
                 "mode": "symlink",
             },
         ),
         (
-            "qubes/rpc-config/airlock.InputDevice".into(),
+            format!(
+                "qubes/rpc-config/{service}",
+                service = Call::InputDevice.service()
+            ),
             nix_record! {
                 "text": root.clone(),
             },
@@ -426,7 +429,7 @@ fn policy(context: &ModuleContext, target: NixValue) -> NixValue {
         SERVICES
             .into_iter()
             .chain([
-                "airlock.InputDevice",
+                Call::InputDevice.service(),
                 Call::Receiver.service(),
                 Call::Ready.service(),
             ])

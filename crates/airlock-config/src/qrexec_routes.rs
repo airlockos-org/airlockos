@@ -4,8 +4,55 @@ use airlock_build::{Application, Workspace};
 use rusix::{
     interop::raw::{NixRepresentation, NixValue},
     nix_record,
-    nixos::ModuleContext,
+    nixos::{ContextualModule, ModuleBody, ModuleContext},
 };
+
+/// Pass the profile's sender decision separately from the guest's own receiver settings.
+/// This is a lazy module argument. It contributes no dom0 artifact to the guest system.
+pub(crate) fn for_deployment(guest: NixValue, sender: NixValue) -> NixValue {
+    let target = NixValue::if_else(
+        sender.clone().select("enable"),
+        sender.select("target"),
+        NixValue::null(),
+    );
+    guest.select("extendModules").call(nix_record! {
+        "specialArgs": nix_record! { "airlockPhysicalInputTarget": target },
+    })
+}
+
+/// Check the merged /etc without taking a dependency on the toplevel that requires this check.
+pub(crate) fn guest(workspace: &Workspace, name: NixValue) -> NixValue {
+    ContextualModule::with_arguments(["specialArgs"], |context| {
+        let receiver = context
+            .config
+            .clone()
+            .select("airlock.inputProxy.receiver.enable");
+        let selected = context
+            .argument::<NixValue>("specialArgs")
+            .attr_or("airlockPhysicalInputTarget", NixValue::null())
+            .equals(name);
+        let check = context
+            .pkgs
+            .clone()
+            .select("runCommand")
+            .call("airlock-input-route-check")
+            .call(nix_record! {
+                "checker": Application::Cli.build(&context.pkgs, workspace).as_expression(),
+                "guestEtc": context.config.clone().select("system.build.etc"),
+            })
+            .call(
+                r#"
+            "$checker/bin/airlock" check-input-routes "$guestEtc/etc"
+            touch "$out"
+        "#,
+            );
+        ModuleBody::new(nix_record! { "system": nix_record! {
+            "checks": context.lib.select("optional").call(receiver.or(selected)).call(check),
+        }})
+        .key("airlock.vm.input-route-check")
+    })
+    .into_expression()
+}
 
 pub(crate) fn host(context: &ModuleContext, workspace: &Workspace) -> NixValue {
     let domains = context.config.clone().select("airlock.qubes.domains");
