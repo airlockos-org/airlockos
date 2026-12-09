@@ -14,6 +14,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Construct the direct qrexec command addressed to a running input VM by dom0.
+pub(super) fn input_rpc(call: Call) -> String {
+    let service = call.service();
+    let argument = call.argument();
+    if argument.is_empty() {
+        format!("DEFAULT:QUBESRPC {service} dom0")
+    } else {
+        format!("DEFAULT:QUBESRPC {service}+{argument} dom0")
+    }
+}
+
 struct Sender {
     // Unreaped transport leader; cleared only after process-group cancellation and wait.
     child: Option<Child>,
@@ -142,7 +153,7 @@ impl Forwarder {
                 self.target.as_str(),
                 "-l",
                 &command,
-                &super::connect::input_rpc(Call::InputDevice),
+                &input_rpc(Call::InputDevice),
             ])
             .stdin(Stdio::null())
             .process_group(0)

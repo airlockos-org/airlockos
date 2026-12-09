@@ -1,6 +1,6 @@
 //! Enable physical forwarding only after the same running GUI VM answers readiness.
 
-use super::tool;
+use super::{forwarder::input_rpc, tool};
 use crate::process::Runner;
 use airlock_machine_core::{input::Receiver, services::qrexec::Call};
 use airlock_nix_core::identity::GuestName;
@@ -120,17 +120,6 @@ pub(super) fn connect(target: &GuestName) -> Result<()> {
         }
     }
     result
-}
-
-/// Construct the direct qrexec command addressed to a running input VM by dom0.
-pub(super) fn input_rpc(call: Call) -> String {
-    let service = call.service();
-    let argument = call.argument();
-    if argument.is_empty() {
-        format!("DEFAULT:QUBESRPC {service} dom0")
-    } else {
-        format!("DEFAULT:QUBESRPC {service}+{argument} dom0")
-    }
 }
 
 /// Address the observed Xen instance's qrexec socket, never a name that could resolve to a replacement.
