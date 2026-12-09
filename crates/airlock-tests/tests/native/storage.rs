@@ -39,6 +39,66 @@ fn manifests(store: &Store) -> Result<Vec<std::path::PathBuf>> {
     Ok(result)
 }
 
+/// Read the generation's account across actual pool objects after discarding the build tree.
+#[test]
+fn admitted_guest_account_uses_only_its_closure() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    for legacy in [false, true] {
+        let store = Store::new()?;
+        let package = store
+            .physical
+            .join(store.system.rsplit('/').next().unwrap());
+        let name = format!("{hash}-account", hash = "b".repeat(32));
+        let target = format!("/nix/store/{name}");
+        if legacy {
+            fs::create_dir_all(package.join("etc/qubes/rpc-config"))?;
+            symlink(&target, package.join("etc/qubes/rpc-config/qubes.StartApp"))?;
+        } else {
+            symlink(&target, package.join("airlock-primary-user"))?;
+        }
+        fs::write(
+            store.physical.join(name),
+            if legacy {
+                "force-user='alice'\n"
+            } else {
+                "alice"
+            },
+        )?;
+        let args = |generation| {
+            [
+                "pool",
+                "guest-account",
+                "--pool-root",
+                store.pool_text(),
+                "--domain",
+                "usr-home-runtime-store",
+                "--generation",
+                generation,
+                "--system",
+                store.system.as_str(),
+            ]
+        };
+        store.admit(false)?;
+        let rejected = store.command(&args("1")).output()?;
+        assert!(!rejected.status.success());
+        let failure: Value = serde_json::from_slice(&rejected.stdout)?;
+        assert!(
+            failure["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("outside the guest closure")),
+            "{failure}"
+        );
+        fs::write(
+            store.closure.join("store-paths"),
+            format!("{system}\n{target}\n", system = store.system),
+        )?;
+        store.admit(false)?;
+        fs::remove_dir_all(&store.physical)?;
+        assert_eq!(store.run(&args("2"))?, "alice");
+    }
+    Ok(())
+}
+
 /// Running references retain bytes until explicitly cleared; generation numbers remain monotonic.
 #[test]
 fn admission_selection_running_pins_and_gc() -> Result<()> {

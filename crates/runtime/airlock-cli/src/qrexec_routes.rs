@@ -1,7 +1,7 @@
 //! Check the selected guests and the policy which dom0 installs for their calls.
 
 use airlock_machine_core::{
-    model::{QrexecPolicy, VmReference},
+    model::{GuestFeatures, GuestPreferences, QrexecPolicy, VmReference, guest_primary_account},
     services::{
         policy_filename,
         qrexec::{Call, CheckedRoutes},
@@ -9,9 +9,7 @@ use airlock_machine_core::{
     settings::SettingsPolicy,
 };
 use airlock_machine_planning::ipc_policy::CheckedPolicy;
-use airlock_nix_core::{
-    configuration::topology::QubesScalar, identity::GuestName, store_path::StorePath,
-};
+use airlock_nix_core::{identity::GuestName, store_path::StorePath};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use serde::Deserialize;
@@ -87,16 +85,6 @@ struct DisplayDefaults {
     default_guivm: VmReference,
 }
 
-#[derive(Default, Deserialize)]
-struct GuestPreferences {
-    // Account dom0 installs as the Qubes default for this VM.
-    default_user: Option<String>,
-    // An explicit Qubes boot mode takes precedence over the feature-selected mode.
-    bootmode: Option<String>,
-    #[serde(default)]
-    guivm: VmReference,
-}
-
 #[derive(Deserialize)]
 struct Domain {
     // Qubes class used for policy matching.
@@ -106,7 +94,7 @@ struct Domain {
     prefs: GuestPreferences,
     // Qubes boot modes can override the daemon account for a standalone guest.
     #[serde(default)]
-    features: BTreeMap<String, QubesScalar>,
+    features: GuestFeatures,
     // Only a selected input receiver needs a concrete Linux system.
     backend: Backend,
 }
@@ -160,59 +148,17 @@ fn executable_handler(etc: &Path, call: Call) -> Result<bool> {
 
 /// Check the same account that Qubes passes to the guest's qrexec daemon.
 fn guest_account(domain: &Domain, system: &Path) -> Result<()> {
-    let user = domain
-        .prefs
-        .default_user
-        .as_deref()
-        .context("missing Qubes default_user")?;
-    ensure!(
-        !user.is_empty()
-            && user != "root"
-            && user
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-+,.".contains(&b)),
-        "invalid unprivileged Qubes default_user {user:?}"
-    );
-
-    let active = domain
-        .features
-        .get("boot-mode.active")
-        .map(QubesScalar::render);
-    let mode = domain.prefs.bootmode.as_deref().or_else(|| {
-        active.as_deref().filter(|m| {
-            domain
-                .features
-                .contains_key(&format!("boot-mode.kernelopts.{m}"))
-        })
-    });
-    if let Some(mode) = mode.filter(|m| *m != "default")
-        && let Some(account) = domain
-            .features
-            .get(&format!("boot-mode.default-user.{mode}"))
-    {
-        ensure!(
-            account.render() == user,
-            "Qubes boot mode {mode} overrides default_user {user}"
-        );
-    }
-
-    match fs::read_to_string(system.join("airlock-primary-user")) {
-        Ok(account) => ensure!(
-            account == user,
-            "Qubes default_user {user} differs from the guest's primary account {account:?}"
-        ),
-        // Earlier Airlock systems recorded the primary account in the installed StartApp handler configuration.
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            let config = fs::read_to_string(system.join("etc/qubes/rpc-config/qubes.StartApp"))
-                .context("cannot determine the selected guest's primary account")?;
-            ensure!(
-                config.trim() == format!("force-user='{user}'"),
-                "Qubes default_user {user} differs from the legacy guest's configured account"
-            );
+    let account = guest_primary_account(|relative| {
+        let path = system.join(relative);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Ok(Some(
+                fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?,
+            )),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
         }
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
+    })?;
+    domain.prefs.check_guest_account(&domain.features, &account)
 }
 
 fn check(request: &Request) -> Result<()> {
@@ -253,7 +199,7 @@ fn check(request: &Request) -> Result<()> {
             "settings permission inventory differs from installed topology"
         );
         for (name, domain) in &topology.domains {
-            let display = match &domain.prefs.guivm {
+            let display = match domain.prefs.references.guivm.reference()? {
                 VmReference::Inherit => &topology.prefs.default_guivm,
                 setting => setting,
             };
@@ -404,11 +350,11 @@ mod tests {
         assert!(guest_account(&domain, root.path()).is_err());
         fs::write(declaration, "alice")?;
         guest_account(&domain, root.path())?;
-        domain.prefs.bootmode = Some("rescue".into());
-        domain.features.insert(
-            "boot-mode.default-user.rescue".into(),
-            QubesScalar::Text("root".into()),
-        );
+        domain.prefs = serde_json::from_value(
+            serde_json::json!({"default_user":"alice", "bootmode":"rescue"}),
+        )?;
+        domain.features =
+            serde_json::from_value(serde_json::json!({"boot-mode.default-user.rescue":"root"}))?;
         assert!(guest_account(&domain, root.path()).is_err());
         Ok(())
     }

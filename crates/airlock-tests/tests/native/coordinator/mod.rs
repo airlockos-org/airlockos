@@ -808,13 +808,32 @@ fn namespace_candidate_binding_checks_pool_identity_and_baseline() -> Result<()>
     );
 
     fs::set_permissions(&host, fs::Permissions::from_mode(0o755))?;
-    let machine = Machine::new()?;
+    let mut machine = Machine::new()?;
+    let topology_path = machine.physical(&machine.baseline).join("topology.json");
+    let mut topology = read(&topology_path)?;
+    topology["domains"]["usr-home"]["prefs"]["default_user"] = json!("alice");
+    save(topology_path, &topology)?;
     let baseline_path = machine.physical(&machine.baseline).join("release.json");
     let mut baseline = read(&baseline_path)?;
     baseline["retireDomains"] = json!(["usr-old"]);
     baseline["privateVolumeCopies"] = json!({"usr-home": "usr-old"});
     save(baseline_path, &baseline)?;
     save(machine.path("receipt.json"), &machine.receipt())?;
+    machine.data["generations"]["usr-home:2"]["primary_account"] = json!("user");
+    machine.persist()?;
+    for action in ["guest-plan", "guest-apply"] {
+        let result = machine.run(&[action, "/var/lib/airlock/receipt.json"], None, false)?;
+        error(&result, "use a machine deployment");
+        error(&result, "Qubes default_user alice");
+    }
+    assert!(
+        !machine
+            .calls()?
+            .iter()
+            .any(|call| call[0] == "qvm-shutdown")
+    );
+    machine.data["generations"]["usr-home:2"]["primary_account"] = json!("alice");
+    machine.persist()?;
     let result = machine.run(&["guest-plan", "/var/lib/airlock/receipt.json"], None, true)?;
     let manifest = read(
         machine
@@ -825,6 +844,21 @@ fn namespace_candidate_binding_checks_pool_identity_and_baseline() -> Result<()>
     assert_eq!(manifest["retireDomains"], json!([]));
     assert_eq!(manifest["privateVolumeCopies"], json!({}));
     assert_eq!(result["plan"]["changed"], json!(["usr-home"]));
+    let path = result["candidate"].as_str().unwrap();
+    let manifest_path = machine.physical(path).join("release.json");
+    let mut legacy = read(&manifest_path)?;
+    assert_eq!(legacy["guestAdmission"]["primary_account"], "alice");
+    legacy["guestAdmission"]
+        .as_object_mut()
+        .unwrap()
+        .remove("primary_account");
+    save(manifest_path, &legacy)?;
+    machine.data["generations"]["usr-home:2"]["primary_account"] = json!("user");
+    machine.persist()?;
+    error(
+        &machine.run(&["prepared-check", path], None, false)?,
+        "use a machine deployment",
+    );
     Ok(())
 }
 

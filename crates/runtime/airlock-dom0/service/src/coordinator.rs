@@ -523,6 +523,9 @@ impl Coordinator {
             "release profiles differ"
         );
 
+        if !rollback {
+            self.check_saved_guest_account(baseline, release)?;
+        }
         let mut p = planning::plan(
             &baseline.topology,
             &release.topology,

@@ -129,6 +129,34 @@ pub enum ProviderClaim {
 }
 
 impl GuestFeatures {
+    pub(super) fn check_boot_account(&self, bootmode: Option<&str>, user: &str) -> Result<()> {
+        use airlock_nix_core::configuration::topology::QubesScalar;
+        let scalar = |key: &str| -> Result<Option<String>> {
+            Ok(self
+                .other
+                .get(key)
+                .map(QubesScalar::deserialize)
+                .transpose()?
+                .map(|v| v.render()))
+        };
+        let active = scalar("boot-mode.active")?;
+        let mode = bootmode.or_else(|| {
+            active.as_deref().filter(|m| {
+                self.other
+                    .contains_key(&format!("boot-mode.kernelopts.{m}"))
+            })
+        });
+        if let Some(mode) = mode.filter(|m| *m != "default")
+            && let Some(account) = scalar(&format!("boot-mode.default-user.{mode}"))?
+        {
+            ensure!(
+                account == user,
+                "Qubes boot mode {mode} overrides default_user {user}"
+            );
+        }
+        Ok(())
+    }
+
     /// Return the declared role string. Non-string values do not claim a role.
     pub fn role(&self) -> Option<&str> {
         match self.role.as_ref() {

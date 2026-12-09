@@ -24,6 +24,11 @@ pub(crate) struct PreparedCheck {
     pub(crate) state: BaselineFingerprint,
 }
 
+fn check_update_account(name: &GuestName, before: &Domain, account: &str) -> Result<()> {
+    before.prefs.check_guest_account(&before.features, account)
+        .with_context(|| format!("{name}: guest-only updates must keep the deployed account; use a machine deployment to change it"))
+}
+
 impl Coordinator {
     pub(super) fn local_candidate(&self, path: &Path) -> Result<PathBuf> {
         let r = Release::load(path)?;
@@ -308,6 +313,11 @@ impl Coordinator {
                 || before.backend.nixos()?.root.source != info.root_source,
             "admitted guest system is already selected"
         );
+        let account = self
+            .store()
+            .guest_account(name, generation, &info.system)
+            .with_context(|| format!("reading {name}'s admitted primary account"))?;
+        check_update_account(name, before, &account)?;
         let topology =
             super::topology_edit::guest_sources(baseline.topology_document(), name, before, info)?;
 
@@ -340,6 +350,7 @@ impl Coordinator {
             domain: name.clone(),
             generation: Some(Some(generation)),
             manifest: Some(Some(info.manifest.clone())),
+            primary_account: Some(account),
             extra: BTreeMap::new(),
         });
         let mut prepared = Release::load(&baseline.path)?;
@@ -355,6 +366,42 @@ impl Coordinator {
                 checked.generation_binding(),
             )])),
         )
+    }
+
+    /// Reuse the account bound to the immutable candidate, including after a separate plan
+    /// and apply. Candidates prepared by older coordinators need their first pool lookup here.
+    pub(super) fn check_saved_guest_account(
+        &self,
+        baseline: &Release,
+        candidate: &Release,
+    ) -> Result<()> {
+        let Some(admission) = &candidate.manifest.guest_admission else {
+            return Ok(());
+        };
+        let name = &admission.domain;
+        let before = baseline
+            .topology
+            .domains
+            .get(name)
+            .context("guest update target missing from baseline")?;
+        let account = match &admission.primary_account {
+            Some(account) => account.clone(),
+            None => {
+                let generation = candidate
+                    .manifest
+                    .staged_generations
+                    .get(name)
+                    .context("missing admitted guest generation")?;
+                let domain = candidate
+                    .topology
+                    .domains
+                    .get(name)
+                    .context("guest update target missing from candidate")?;
+                self.store()
+                    .guest_account(name, *generation, &domain.backend.system.source)?
+            }
+        };
+        check_update_account(name, before, &account)
     }
 
     pub(super) fn preparation_state(&self) -> Result<BaselineFingerprint> {

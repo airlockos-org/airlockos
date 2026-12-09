@@ -157,6 +157,40 @@ impl HermitBoot<'_> {
 }
 
 impl GuestPreferences {
+    /// Require the account selected by Qubes, including any boot-mode override, to agree
+    /// with the primary account read from the guest system.
+    pub fn check_guest_account(
+        &self,
+        features: &super::GuestFeatures,
+        account: &str,
+    ) -> Result<()> {
+        let user = self
+            .other
+            .get("default_user")
+            .and_then(Value::as_str)
+            .context("missing Qubes default_user")?;
+        ensure!(
+            !user.is_empty()
+                && user != "root"
+                && user
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-+,.".contains(&b)),
+            "invalid unprivileged Qubes default_user {user:?}"
+        );
+        let bootmode = self
+            .other
+            .get("bootmode")
+            .filter(|v| !v.is_null())
+            .map(|mode| mode.as_str().context("invalid Qubes bootmode"))
+            .transpose()?;
+        features.check_boot_account(bootmode, user)?;
+        ensure!(
+            account == user,
+            "Qubes default_user {user} differs from the guest's primary account {account:?}"
+        );
+        Ok(())
+    }
+
     /// Select a declared boolean for planning. A reset supplies no autostart decision.
     pub fn autostart(&self) -> Option<bool> {
         self.autostart.as_ref().and_then(BootFlag::boolean)

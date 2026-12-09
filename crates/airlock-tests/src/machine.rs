@@ -329,6 +329,19 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                 };
                 println!("{reply}");
             }
+            Some("guest-account") => {
+                let namespace = option(arguments, "--domain")?;
+                let name = namespace
+                    .strip_suffix("-runtime-store")
+                    .context("runtime namespace required")?;
+                let generation = option(arguments, "--generation")?;
+                let info = &data["generations"][format!("{name}:{generation}")];
+                ensure!(
+                    info["system"] == option(arguments, "--system")?,
+                    "unexpected account lookup"
+                );
+                println!("{}", info["primary_account"]);
+            }
             Some("describe-generation") => {
                 let namespace = option(arguments, "--domain")?;
                 let name = namespace

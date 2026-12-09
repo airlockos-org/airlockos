@@ -127,6 +127,15 @@ enum Operation {
     Admit(Admit),
     FindGeneration(Identity),
     DescribeGeneration(Generation),
+    /// Inspect the immutable account declaration during guest-only update preparation.
+    GuestAccount {
+        /// Committed generation whose closure contains the account declaration.
+        #[command(flatten)]
+        generation: Generation,
+        /// Exact guest system authenticated against the admission receipt.
+        #[arg(long)]
+        system: airlock_nix_core::store_path::StorePath,
+    },
     LoadGeneration(Generation),
     Switch(Generation),
     Rollback(Generation),
@@ -244,7 +253,8 @@ pub(super) fn run(command: Request) -> Result<String> {
         | Operation::AttachBlobView(g)
         | Operation::DetachBlobView(g)
         | Operation::RetireGeneration(g) => &g.pool,
-        Operation::ReleaseAutomatic { generation, .. }
+        Operation::GuestAccount { generation, .. }
+        | Operation::ReleaseAutomatic { generation, .. }
         | Operation::SetRetention { generation, .. }
         | Operation::MarkRunning { generation, .. }
         | Operation::ClearRunning { generation, .. } => &generation.pool,
@@ -304,6 +314,18 @@ pub(super) fn run(command: Request) -> Result<String> {
         }
         Operation::DescribeGeneration(g) => {
             super::cli::reply(generations::describe(&root, &g.domain, g.generation)?)
+        }
+        Operation::GuestAccount {
+            generation: g,
+            system,
+        } => {
+            let manifest = records::load_generation(&root, &g.domain, g.generation)?;
+            ensure!(
+                manifest.system == system,
+                "guest account generation system differs"
+            );
+            let view = views::verified_attachment(&root, &manifest.store.binding)?;
+            super::cli::reply(super::account::read(&root, &view, &system)?)
         }
         Operation::Switch(g) => generations::switch(&root, &g.domain, g.generation, false),
         Operation::Rollback(g) => generations::switch(&root, &g.domain, g.generation, true),

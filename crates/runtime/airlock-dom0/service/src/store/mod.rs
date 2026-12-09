@@ -6,6 +6,8 @@
 //! boundaries as distinct records. JSON is decoded at ingress and encoded at CLI
 //! egress; diagnostic extensions do not supply identity or daemon-restoration decisions.
 
+mod account;
+
 mod cli;
 
 mod response;
@@ -366,6 +368,24 @@ impl<'a> Store<'a> {
             &runtime_namespace(domain.as_str()),
             "--generation",
             &generation.to_string(),
+        ])
+    }
+
+    /// Read the primary account from the admitted guest system while its pool placement is locked.
+    pub(crate) fn guest_account(
+        &self,
+        domain: &GuestName,
+        generation: GenerationId,
+        system: &StorePath,
+    ) -> Result<String> {
+        self.pool(&[
+            "guest-account",
+            "--domain",
+            &runtime_namespace(domain.as_str()),
+            "--generation",
+            &generation.to_string(),
+            "--system",
+            system.as_str(),
         ])
     }
 

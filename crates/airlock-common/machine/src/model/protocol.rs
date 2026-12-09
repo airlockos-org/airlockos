@@ -479,6 +479,10 @@ pub struct GuestAdmission {
         skip_serializing_if = "Option::is_none"
     )]
     pub manifest: Option<Option<PathBuf>>,
+    /// Account dom0 read from this generation before publishing the immutable candidate.
+    /// Earlier guest candidates have no recorded account and require a storage lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_account: Option<String>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,

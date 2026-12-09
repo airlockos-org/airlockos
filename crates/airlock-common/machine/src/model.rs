@@ -13,6 +13,10 @@ use std::{
     path::{Component, Path},
 };
 
+mod account;
+
+pub use account::guest_primary_account;
+
 mod devices;
 
 mod features;

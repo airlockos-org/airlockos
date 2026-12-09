@@ -369,6 +369,20 @@ pub(super) struct VerifiedMap {
 }
 
 impl VerifiedMap {
+    /// Locate an object only within this generation's authenticated store view.
+    pub(super) fn object(&self, name: &str) -> Result<&MapExtent> {
+        self.geometry
+            .rows
+            .extents
+            .iter()
+            .find(|row| row.object == name)
+            .with_context(|| {
+                format!(
+                    "account declaration references an object outside the guest closure: {name}"
+                )
+            })
+    }
+
     /// Project physical pins without decoding the checked map a second time.
     pub(super) fn references(
         &self,
