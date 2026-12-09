@@ -49,7 +49,7 @@ pub(crate) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
         }
         "qrexec-client" => {
             let command = args.get(2).context("remote readiness command")?;
-            if command.starts_with("user:") {
+            if command == "DEFAULT:readlink -f /run/current-system" {
                 println!("/nix/store/expected");
             } else {
                 if command.contains("boot-health build-store --domain sys-ctrl") {
