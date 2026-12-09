@@ -189,7 +189,7 @@ pub(crate) fn observe(
             probe(
                 &runner,
                 "qrexec-client",
-                &["-d", name.as_str(), "user:readlink -f /run/current-system"],
+                &["-d", name.as_str(), crate::readiness::LINUX_GENERATION],
             )?
         };
         let mut checked_services = Vec::new();

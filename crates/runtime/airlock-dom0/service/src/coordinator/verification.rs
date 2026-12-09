@@ -252,7 +252,7 @@ impl Coordinator {
                 let args = [
                     "-d".into(),
                     name.as_str().into(),
-                    "user:readlink -f /run/current-system".into(),
+                    crate::readiness::LINUX_GENERATION.into(),
                 ];
                 let actual: StorePath = match self.runner.run(
                     "qrexec-client",

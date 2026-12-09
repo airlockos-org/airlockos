@@ -9,7 +9,9 @@ use airlock_machine_core::{
     settings::SettingsPolicy,
 };
 use airlock_machine_planning::ipc_policy::CheckedPolicy;
-use airlock_nix_core::{identity::GuestName, store_path::StorePath};
+use airlock_nix_core::{
+    configuration::topology::QubesScalar, identity::GuestName, store_path::StorePath,
+};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use serde::Deserialize;
@@ -86,7 +88,11 @@ struct DisplayDefaults {
 }
 
 #[derive(Default, Deserialize)]
-struct DisplayPreference {
+struct GuestPreferences {
+    // Account dom0 installs as the Qubes default for this VM.
+    default_user: Option<String>,
+    // An explicit Qubes boot mode takes precedence over the feature-selected mode.
+    bootmode: Option<String>,
     #[serde(default)]
     guivm: VmReference,
 }
@@ -97,7 +103,10 @@ struct Domain {
     #[serde(rename = "class")]
     class_name: String,
     #[serde(default)]
-    prefs: DisplayPreference,
+    prefs: GuestPreferences,
+    // Qubes boot modes can override the daemon account for a standalone guest.
+    #[serde(default)]
+    features: BTreeMap<String, QubesScalar>,
     // Only a selected input receiver needs a concrete Linux system.
     backend: Backend,
 }
@@ -149,11 +158,80 @@ fn executable_handler(etc: &Path, call: Call) -> Result<bool> {
     Ok(metadata.is_file() && executable)
 }
 
+/// Check the same account that Qubes passes to the guest's qrexec daemon.
+fn guest_account(domain: &Domain, system: &Path) -> Result<()> {
+    let user = domain
+        .prefs
+        .default_user
+        .as_deref()
+        .context("missing Qubes default_user")?;
+    ensure!(
+        !user.is_empty()
+            && user != "root"
+            && user
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-+,.".contains(&b)),
+        "invalid unprivileged Qubes default_user {user:?}"
+    );
+
+    let active = domain
+        .features
+        .get("boot-mode.active")
+        .map(QubesScalar::render);
+    let mode = domain.prefs.bootmode.as_deref().or_else(|| {
+        active.as_deref().filter(|m| {
+            domain
+                .features
+                .contains_key(&format!("boot-mode.kernelopts.{m}"))
+        })
+    });
+    if let Some(mode) = mode.filter(|m| *m != "default")
+        && let Some(account) = domain
+            .features
+            .get(&format!("boot-mode.default-user.{mode}"))
+    {
+        ensure!(
+            account.render() == user,
+            "Qubes boot mode {mode} overrides default_user {user}"
+        );
+    }
+
+    match fs::read_to_string(system.join("airlock-primary-user")) {
+        Ok(account) => ensure!(
+            account == user,
+            "Qubes default_user {user} differs from the guest's primary account {account:?}"
+        ),
+        // Earlier Airlock systems recorded the primary account in the installed StartApp handler configuration.
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let config = fs::read_to_string(system.join("etc/qubes/rpc-config/qubes.StartApp"))
+                .context("cannot determine the selected guest's primary account")?;
+            ensure!(
+                config.trim() == format!("force-user='{user}'"),
+                "Qubes default_user {user} differs from the legacy guest's configured account"
+            );
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 fn check(request: &Request) -> Result<()> {
     let topology_path = request.etc.join("airlock/qubes-topology.json");
     let topology: Topology = serde_json::from_slice(
         &fs::read(&topology_path).context("reading installed Qubes topology")?,
     )?;
+    for (name, domain) in &topology.domains {
+        if domain.backend.kind == "nix-closure" {
+            let system = domain
+                .backend
+                .system
+                .as_ref()
+                .and_then(|s| s.source.as_ref())
+                .with_context(|| format!("missing selected Linux system for {name}"))?;
+            guest_account(domain, Path::new(system.as_str()))
+                .with_context(|| format!("{name} account"))?;
+        }
+    }
     let mut observed = CheckedRoutes::empty();
     let classes: BTreeMap<_, _> = topology
         .domains
@@ -310,6 +388,31 @@ pub(super) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 mod tests {
     use super::*;
 
+    /// The selected account must match the system even when another account exists in the guest.
+    #[test]
+    fn selected_linux_account_agrees_with_qrexec() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut domain: Domain = serde_json::from_value(serde_json::json!({
+            "class": "StandaloneVM", "backend": {"type": "nix-closure"}, "prefs": {"default_user": "alice"}
+        }))?;
+        let legacy = root.path().join("etc/qubes/rpc-config");
+        fs::create_dir_all(&legacy)?;
+        fs::write(legacy.join("qubes.StartApp"), "force-user='alice'\n")?;
+        guest_account(&domain, root.path())?;
+        let declaration = root.path().join("airlock-primary-user");
+        fs::write(&declaration, "user")?;
+        assert!(guest_account(&domain, root.path()).is_err());
+        fs::write(declaration, "alice")?;
+        guest_account(&domain, root.path())?;
+        domain.prefs.bootmode = Some("rescue".into());
+        domain.features.insert(
+            "boot-mode.default-user.rescue".into(),
+            QubesScalar::Text("root".into()),
+        );
+        assert!(guest_account(&domain, root.path()).is_err());
+        Ok(())
+    }
+
     /// Qubes checks the exact descriptor even for an empty argument. NixOS applies copied-file
     /// modes during activation, so an executable store source alone cannot establish dispatch.
     #[test]
@@ -358,8 +461,8 @@ mod tests {
             etc.join("airlock/qubes-topology.json"),
             serde_json::to_vec(&serde_json::json!({
                 "domains": {
-                    "sys-ctrl": {"class":"StandaloneVM","backend":{"type":"nix-closure"}},
-                    "usr-assistant": {"class":"StandaloneVM","backend":{"type":"nix-closure"}}
+                    "sys-ctrl": {"class":"StandaloneVM","backend":{"type":"qubes-standalone"}},
+                    "usr-assistant": {"class":"StandaloneVM","backend":{"type":"qubes-standalone"}}
                 }
             }))?,
         )?;

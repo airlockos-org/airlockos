@@ -128,7 +128,7 @@ fn boot_desktop_wait_checks_health_generation_and_xen_instance() -> Result<()> {
             ]),
         )?;
         peers.rules("qrexec-client", json!([
-            {"args":["-d","sys-gui","user:readlink -f /run/current-system"], "stdout":store("sys-gui-system", if state == "wrong-generation" {2} else {1})},
+            {"args":["-d","sys-gui","DEFAULT:readlink -f /run/current-system"], "stdout":store("sys-gui-system", if state == "wrong-generation" {2} else {1})},
             {"args":["-d","sys-gui","root:/run/current-system/sw/bin/airlock-vm-service boot-health desktop"], "exit":if state == "failed-display" {1} else {0}}
         ]))?;
         let output = common::run(

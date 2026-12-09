@@ -14,7 +14,7 @@ use rusix::{
         NixExpression, NixPath,
         raw::{NixRepresentation, NixValue},
     },
-    nix_record,
+    nix_record, nix_text,
     nixos::{ContextualModule, ModuleBody, ModuleContext},
 };
 
@@ -295,9 +295,20 @@ impl System<'_> {
 
     /// Assert private-state boundaries and install the Xen boot and unprivileged user baseline.
     fn base(&self) -> NixValue {
+        let user = self.setting("user");
+        let account = self
+            .context
+            .config
+            .clone()
+            .select("users.users")
+            .attr_or(user.clone(), nix_record! {});
         let mut assertions = vec![nix_record! {
-            "assertion": self.setting("user").equals("").equals(false),
-            "message": "The primary VM user must not be empty.",
+            "assertion": account.clone().attr_or("enable", false)
+                .and(account.clone().attr_or("isNormalUser", false))
+                .and(account.clone().attr_or("name", "").equals(user.clone()))
+                .and(account.attr_or("uid", NixValue::null()).equals(0_i64).equals(false))
+                .and(user.clone().equals("root").equals(false)),
+            "message": "airlock.qubeGuest.user must identify an enabled, unprivileged normal account in this VM.",
         }];
         for (setting, prefix) in [
             ("configRepoPath", "/home/"),
@@ -405,6 +416,13 @@ impl System<'_> {
             },
             "system": nix_record! {
                 "stateVersion": "26.05",
+                // Dom0 checks this declaration in the selected guest closure at build time.
+                "systemBuilderCommands": nix_text!(
+                    r#"
+                    ln -s {account} "$out/airlock-primary-user"
+                    "#,
+                    account = self.context.pkgs.clone().select("writeText").call("airlock-primary-user").call(user),
+                ),
             },
         }
     }

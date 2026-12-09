@@ -100,6 +100,9 @@ pub(crate) struct Desktop {
     timeout: u64,
 }
 
+/// Qrexec resolves DEFAULT to the account configured for this VM when its daemon starts.
+pub(crate) const LINUX_GENERATION: &str = "DEFAULT:readlink -f /run/current-system";
+
 /// Build-store health command for a worker identity admitted by the typed readiness requirement.
 pub(crate) fn worker_command(domain: &str) -> String {
     format!(
@@ -168,10 +171,7 @@ pub(crate) fn desktop(request: Desktop) -> Result<()> {
             let initial = instance.get_or_insert_with(|| before.clone());
             ensure!(*initial == before, "GUI restarted during desktop readiness");
             ensure!(
-                run(
-                    "qrexec-client",
-                    &["-d", "sys-gui", "user:readlink -f /run/current-system"]
-                )? == expected,
+                run("qrexec-client", &["-d", "sys-gui", LINUX_GENERATION])? == expected,
                 "GUI running generation differs from topology"
             );
             run(
@@ -307,7 +307,7 @@ fn linux_ready(
         log,
         "AIRLOCK_QREXEC_CLIENT",
         "qrexec-client",
-        &["-d", domain, "user:readlink -f /run/current-system"],
+        &["-d", domain, LINUX_GENERATION],
         deadline.command_timeout(Duration::from_secs(15))?,
     )?;
     if output.limited || !output.status.success() {

@@ -567,7 +567,7 @@ fn descriptor(
     let system = &sources.system;
     let preferences = nix_record! {
         "autostart": false,
-        "default_user": "user",
+        "default_user": configuration.clone().select("config.airlock.qubeGuest.user"),
         "include_in_backups": true,
         "kernel": get("kernelName"),
         "kernelopts": options,

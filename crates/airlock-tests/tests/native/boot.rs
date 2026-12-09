@@ -24,7 +24,7 @@ impl Boot {
         peers.rules("qvm-check", json!([{}]))?;
         peers.rules("qvm-ls", json!([{"stdout":"7\n"}]))?;
         peers.rules("qrexec-client", json!([
-            {"args":["-d","sys-gui","user:readlink -f /run/current-system"], "stdout":crate::coordinator::fixture::store("sys-gui-system", 1)},
+            {"args":["-d","sys-gui","DEFAULT:readlink -f /run/current-system"], "stdout":crate::coordinator::fixture::store("sys-gui-system", 1)},
             {"contains":"DEFAULT:QUBESRPC airlock.InputReceiverReady dom0", "stdout":INPUT_REPLY},
             {"prefix":["-d","sys-gui"], "stdout":""}
         ]))?;
@@ -466,7 +466,7 @@ fn vm_startup_requires_qrexec_on_the_exact_declared_generation() -> Result<()> {
         }
         fs::write(peers.path("instance"), "usr-assistant|Running|7\n")?;
         peers.rules("qvm-ls", json!([{"stdout_file":"instance"}]))?;
-        let generation = "user:readlink -f /run/current-system";
+        let generation = "DEFAULT:readlink -f /run/current-system";
         let worker = "root:/run/current-system/sw/bin/airlock-vm-service boot-health build-store --domain usr-assistant";
         peers.rules("qrexec-client",json!([
             {"args":["-d","usr-assistant",generation], "stdout":if correct {"/nix/store/expected-system\n"} else {"/nix/store/wrong-system\n"}},
@@ -624,9 +624,9 @@ fn namespace_desktop_readiness_requires_home_and_network() -> Result<()> {
             ]),
         )?;
         boot.peers.rules("qrexec-client", json!([
-            {"args":["-d","sys-gui","user:readlink -f /run/current-system"],"stdout":store("sys-gui-system",1)},
-            {"args":["-d","usr-home","user:readlink -f /run/current-system"],"stdout":store("usr-home-system",1)},
-            {"args":["-d","sys-net","user:readlink -f /run/current-system"],"stdout":store("sys-net-system",1)},
+            {"args":["-d","sys-gui","DEFAULT:readlink -f /run/current-system"],"stdout":store("sys-gui-system",1)},
+            {"args":["-d","usr-home","DEFAULT:readlink -f /run/current-system"],"stdout":store("usr-home-system",1)},
+            {"args":["-d","sys-net","DEFAULT:readlink -f /run/current-system"],"stdout":store("sys-net-system",1)},
             {"contains":"DEFAULT:QUBESRPC airlock.InputReceiverReady dom0","stdout":INPUT_REPLY},
             {"prefix":["-d","sys-net"],"exit":if failure == "network" {1} else {0}},
             {"prefix":["-d","sys-gui"]}
@@ -698,8 +698,8 @@ fn namespace_boot_acceptance_requires_fresh_complete_evidence() -> Result<()> {
             }))?,
         )?;
         boot.peers.rules("qrexec-client", json!([
-            {"args":["-d","sys-gui","user:readlink -f /run/current-system"], "stdout":store("sys-gui-system", if failure == "generation" {2} else {1})},
-            {"args":["-d","sys-ctrl","user:readlink -f /run/current-system"], "stdout":store("sys-ctrl-system", 1)},
+            {"args":["-d","sys-gui","DEFAULT:readlink -f /run/current-system"], "stdout":store("sys-gui-system", if failure == "generation" {2} else {1})},
+            {"args":["-d","sys-ctrl","DEFAULT:readlink -f /run/current-system"], "stdout":store("sys-ctrl-system", 1)},
             {"contains":"root:/run/current-system/sw/bin/airlock-vm-service boot-health desktop", "exit":if failure == "desktop" {1} else {0}},
             {"contains":"DEFAULT:QUBESRPC airlock.InputReceiverReady dom0", "exit":if failure == "input" {1} else {0}, "stdout":if failure == "input-empty" {r#"{"schema":"airlock.input-receiver.v1","devices":[]}"#} else {INPUT_REPLY}},
             {"contains":"root:/run/current-system/sw/bin/airlock-vm-service boot-health build-store --domain sys-ctrl", "exit":if failure == "worker" {1} else {0}, "write":{"worker-observed":""}}
@@ -708,8 +708,8 @@ fn namespace_boot_acceptance_requires_fresh_complete_evidence() -> Result<()> {
         // so its earlier successful generation/worker observations are stale at final acceptance.
         if failure == "restart" {
             boot.peers.rules("qrexec-client", json!([
-                {"args":["-d","sys-gui","user:readlink -f /run/current-system"], "stdout":store("sys-gui-system", 1)},
-                {"args":["-d","sys-ctrl","user:readlink -f /run/current-system"], "stdout":store("sys-ctrl-system", 1)},
+                {"args":["-d","sys-gui","DEFAULT:readlink -f /run/current-system"], "stdout":store("sys-gui-system", 1)},
+                {"args":["-d","sys-ctrl","DEFAULT:readlink -f /run/current-system"], "stdout":store("sys-ctrl-system", 1)},
                 {"contains":"root:/run/current-system/sw/bin/airlock-vm-service boot-health desktop", "write":{"gui-observed":""}},
                 {"contains":"DEFAULT:QUBESRPC airlock.InputReceiverReady dom0", "stdout":INPUT_REPLY},
                 {"prefix":["-d"]}
@@ -724,8 +724,8 @@ fn namespace_boot_acceptance_requires_fresh_complete_evidence() -> Result<()> {
             let mut failed = boot.record("acceptance")?;
             failed["status"] = json!("failed");
             boot.peers.rules("qrexec-client", json!([
-                {"args":["-d","sys-gui","user:readlink -f /run/current-system"], "stdout":store("sys-gui-system", 1)},
-                {"args":["-d","sys-ctrl","user:readlink -f /run/current-system"], "stdout":store("sys-ctrl-system", 1)},
+                {"args":["-d","sys-gui","DEFAULT:readlink -f /run/current-system"], "stdout":store("sys-gui-system", 1)},
+                {"args":["-d","sys-ctrl","DEFAULT:readlink -f /run/current-system"], "stdout":store("sys-ctrl-system", 1)},
                 {"contains":"root:/run/current-system/sw/bin/airlock-vm-service boot-health build-store --domain sys-ctrl", "write":{"state/acceptance/state.json":serde_json::to_string(&failed)?}},
                 {"contains":"DEFAULT:QUBESRPC airlock.InputReceiverReady dom0", "stdout":INPUT_REPLY},
                 {"prefix":["-d"]}

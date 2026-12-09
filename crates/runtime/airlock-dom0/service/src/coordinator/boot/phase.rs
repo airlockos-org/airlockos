@@ -69,7 +69,7 @@ fn observe(runner: &Runner, expected: &StorePath) -> Result<u32> {
     let actual = query(
         runner,
         "qrexec-client",
-        &["-d", "sys-gui", "user:readlink -f /run/current-system"],
+        &["-d", "sys-gui", crate::readiness::LINUX_GENERATION],
     )?;
     ensure!(
         actual == expected.as_str(),

@@ -47,7 +47,9 @@ pub(super) fn module() -> NixValue {
             (
                 "user",
                 option(
-                    string.clone(),
+                    lib.clone()
+                        .select("types.strMatching")
+                        .call("[a-zA-Z0-9_+.,-]+"),
                     "user".into(),
                     "Primary unprivileged VM user.",
                 ),
