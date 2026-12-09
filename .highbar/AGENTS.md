@@ -1,16 +1,9 @@
-# Working with Highbar in Airlock
+# Highbar
 
-The [rule index](rules.jsonl) lists Airlock’s rules in review order. Each title
-points to a Markdown file under [rules/](rules/) containing the requirement
-and its examples. Use `highbar rule` to add, rename, reorder, or remove rules
-so their UUIDs and references stay intact. Edit the Markdown to clarify a rule.
+Highbar reviews this repository against its written rules. It records review coverage and violations in `.highbar/`.
 
-Run `highbar status` to check coverage. To review one rule, run
-`highbar review --rule <rule-id>` from the Airlock checkout. The parent review
-excludes the `airlock-machine` submodule’s working tree.
+Run these commands from the repository root.
 
-Use `highbar violation list` to find an issue and `highbar violation show <id>`
-to inspect its evidence. After a fix, use `highbar violation resolve <id>` to
-request a focused reassessment. Let Highbar write the review, violation, and
-exception records. Register a waiver only with explicit developer approval,
-and record the approving developer and the reason.
+- `highbar status` shows review coverage, and `highbar review` checks outstanding work.
+- `highbar violation list` lists findings. Use `highbar violation show <id>` to inspect the source and evidence for one finding.
+- After fixing a violation, run `highbar violation resolve <id>`. Highbar reviews the fix and marks the violation resolved if the review confirms it.
