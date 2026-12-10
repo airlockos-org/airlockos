@@ -80,6 +80,21 @@ pub(super) fn mkdir(path: impl AsRef<Path>) -> Result<()> {
 }
 
 pub(super) fn atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
+    sync_dir(publish_synced_file(path, data, mode)?)
+}
+
+/// Replace a record with its exact bytes and distinguish a failed directory sync after publication.
+pub(crate) fn replace_record(path: &Path, data: &[u8], mode: u32) -> Result<()> {
+    let parent = publish_synced_file(path, data, mode)?;
+    sync_dir(parent).with_context(|| {
+        format!(
+            "{} was replaced but directory durability is unconfirmed",
+            path.display()
+        )
+    })
+}
+
+fn publish_synced_file<'a>(path: &'a Path, data: &[u8], mode: u32) -> Result<&'a Path> {
     let parent = path.parent().context("file has no parent")?;
     mkdir_all(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
@@ -89,7 +104,7 @@ pub(super) fn atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
     temporary.write_all(data)?;
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
-    sync_dir(parent)
+    Ok(parent)
 }
 
 pub(super) fn write<T: Serialize>(path: &Path, value: &T, mode: u32) -> Result<()> {

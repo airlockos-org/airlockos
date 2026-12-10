@@ -334,6 +334,10 @@ fn configuration_activation_persists_live_boot_and_failed_outcomes() -> Result<(
             config.data["fail"] = json!("switch-to-configuration");
         }
         config.pack()?;
+        let saved_topology = "state/current-topology.json";
+        let previous_topology = json!({"previous": true});
+        config.write(saved_topology, &previous_topology)?;
+        let previous_file = fs::File::open(config.path(saved_topology))?;
         let result = config.apply(!fail)?;
         let status = if fail { "failed" } else { "passed" };
         assert_eq!(result["schema"], "airlock.config-apply.v1");
@@ -362,7 +366,11 @@ fn configuration_activation_persists_live_boot_and_failed_outcomes() -> Result<(
             config.read("state/last-config-apply.json")?["status"],
             status
         );
-        assert!(config.path("state/current-topology.json").is_file());
+        assert_eq!(
+            serde_json::from_reader::<_, Value>(previous_file)?,
+            previous_topology
+        );
+        assert!(config.read(saved_topology)?["domains"].is_object());
         let mut archived = Vec::new();
         for member in tar::Archive::new(fs::File::open(config.path("deployment.tar"))?).entries()? {
             archived.push(member?.path()?.into_owned());

@@ -26,7 +26,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Read,
-    os::unix::fs::FileTypeExt,
+    os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -550,7 +550,8 @@ impl Apply {
                 errors: &self.operation.file("config-apply-setup.stderr.log"),
                 limit: 16 * 1024 * 1024,
             },
-            &[],
+            // This caller publishes the checked topology after setup completes.
+            &[("AIRLOCK_SETUP_CONFIG_PERSIST_STATE".into(), "0".into())],
         );
         let receipt: SetupSummary = crate::state::read(&self.operation.file("setup-config.json"))?;
         ensure!(
@@ -558,21 +559,19 @@ impl Apply {
             "setup-config failed"
         );
         let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
-        fs::create_dir_all(&state)?;
+        crate::store::replace_record(
+            &state.join("current-topology.json"),
+            &candidate::bytes(&topology)?,
+            fs::metadata(&topology)?.permissions().mode() & 0o777,
+        )?;
         for (source, destination) in [
-            ("config-apply-topology.json", "current-topology.json"),
             (
                 "config-apply-topology-validated.json",
                 "current-validated-topology.json",
             ),
             ("setup-config.json", "current-setup.json"),
         ] {
-            let source = if source == "config-apply-topology.json" {
-                inputs.topology()
-            } else {
-                self.operation.file(source)
-            };
-            fs::copy(source, state.join(destination))?;
+            fs::copy(self.operation.file(source), state.join(destination))?;
         }
         Ok(())
     }

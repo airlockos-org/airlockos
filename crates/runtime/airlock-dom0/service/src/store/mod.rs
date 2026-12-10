@@ -81,6 +81,7 @@ mod image_cache;
 pub(crate) mod handoff;
 
 mod fs;
+pub(crate) use fs::replace_record;
 
 mod generations;
 
