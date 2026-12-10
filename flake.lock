@@ -4,17 +4,17 @@
       "flake": false,
       "locked": {
         "dir": "crates",
-        "lastModified": 1796915869,
-        "narHash": "sha256-RqqCCMQiBJZtJz26Lkek1+Aarl1BmEYOnGV06XhhfNA=",
+        "lastModified": 1796919440,
+        "narHash": "sha256-KIjcLtMeLA5wbY9U9ebGS1Vh8ZXAXgGhpUGUJ5zQGxA=",
         "ref": "refs/heads/main",
-        "rev": "97d9e599f588956bfad83b748b98b1457b864a18",
+        "rev": "c4f13ab08696a8d5d6e8f2fdab0ac308ce50229d",
         "type": "git",
         "url": "https://github.com/airlockos-org/airlockos.git"
       },
       "original": {
         "dir": "crates",
         "ref": "main",
-        "rev": "97d9e599f588956bfad83b748b98b1457b864a18",
+        "rev": "c4f13ab08696a8d5d6e8f2fdab0ac308ce50229d",
         "type": "git",
         "url": "https://github.com/airlockos-org/airlockos.git"
       }
@@ -74,17 +74,17 @@
       },
       "locked": {
         "dir": "crates/vendor/nixos-qubes",
-        "lastModified": 1796915869,
-        "narHash": "sha256-RqqCCMQiBJZtJz26Lkek1+Aarl1BmEYOnGV06XhhfNA=",
+        "lastModified": 1796919440,
+        "narHash": "sha256-KIjcLtMeLA5wbY9U9ebGS1Vh8ZXAXgGhpUGUJ5zQGxA=",
         "ref": "refs/heads/main",
-        "rev": "97d9e599f588956bfad83b748b98b1457b864a18",
+        "rev": "c4f13ab08696a8d5d6e8f2fdab0ac308ce50229d",
         "type": "git",
         "url": "https://github.com/airlockos-org/airlockos.git"
       },
       "original": {
         "dir": "crates/vendor/nixos-qubes",
         "ref": "main",
-        "rev": "97d9e599f588956bfad83b748b98b1457b864a18",
+        "rev": "c4f13ab08696a8d5d6e8f2fdab0ac308ce50229d",
         "type": "git",
         "url": "https://github.com/airlockos-org/airlockos.git"
       }
