@@ -27,14 +27,11 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(airlock_nix_core::state::read_json(path, 16 * 1024 * 1024)?)
 }
 
-/// Replace an informational receipt atomically within its existing parent directory.
+/// Durably replace a JSON receipt within its existing parent directory.
 pub(super) fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
-    let mut temporary =
-        tempfile::NamedTempFile::new_in(path.parent().context("receipt directory")?)?;
-    serde_json::to_writer_pretty(&mut temporary, value)?;
-    writeln!(temporary)?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    replace(path, &bytes, 0o600)
 }
 
 /// Durably replace one complete file in the caller's directory.
