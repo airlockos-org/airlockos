@@ -564,15 +564,14 @@ impl Apply {
             &candidate::bytes(&topology)?,
             fs::metadata(&topology)?.permissions().mode() & 0o777,
         )?;
-        for (source, destination) in [
-            (
-                "config-apply-topology-validated.json",
-                "current-validated-topology.json",
-            ),
-            ("setup-config.json", "current-setup.json"),
-        ] {
-            fs::copy(self.operation.file(source), state.join(destination))?;
-        }
+        fs::copy(
+            self.operation.file("config-apply-topology-validated.json"),
+            state.join("current-validated-topology.json"),
+        )?;
+        crate::store::copy_record(
+            &self.operation.file("setup-config.json"),
+            &state.join("current-setup.json"),
+        )?;
         Ok(())
     }
 

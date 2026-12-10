@@ -325,6 +325,11 @@ fn preference_order_and_restart_receipts_are_preserved() -> Result<()> {
         "services":{"network-manager":true}}}),
         json!({}),
     )?;
+    let saved_setup = setup.peers.path("state/current-setup.json");
+    fs::create_dir_all(saved_setup.parent().unwrap())?;
+    let previous_setup = json!({"status": "passed", "restart_required": false});
+    fs::write(&saved_setup, serde_json::to_vec(&previous_setup)?)?;
+    let previous_file = fs::File::open(&saved_setup)?;
     let result = setup.run("--apply")?;
     assert_eq!(result["restart_required"], true);
     let calls = setup.peers.calls()?;
@@ -341,6 +346,10 @@ fn preference_order_and_restart_receipts_are_preserved() -> Result<()> {
                 && action["state"] == "Running"
         ));
     }
+    assert_eq!(
+        serde_json::from_reader::<_, Value>(previous_file)?,
+        previous_setup
+    );
     assert_eq!(
         setup.peers.read("state/current-setup.json")?["restart_required"],
         true

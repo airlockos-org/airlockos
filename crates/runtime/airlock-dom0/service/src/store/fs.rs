@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufReader, Read, Write},
+    io::{self, BufReader, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
@@ -86,13 +86,31 @@ pub(super) fn atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
 
 /// Replace a record with its exact bytes and distinguish a failed directory sync after publication.
 pub(crate) fn replace_record(path: &Path, data: &[u8], mode: u32) -> Result<()> {
+    publish_record(path, mode, |file| file.write_all(data))
+}
+
+/// Durably replace the destination with a complete snapshot of the source file and its permissions.
+pub(crate) fn copy_record(source: &Path, destination: &Path) -> Result<()> {
+    let mut source = File::open(source)?;
+    let mode = source.metadata()?.permissions().mode() & 0o777;
+    publish_record(destination, mode, |destination| {
+        io::copy(&mut source, destination)?;
+        Ok(())
+    })
+}
+
+fn publish_record(
+    path: &Path,
+    mode: u32,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<()> {
     let parent = path.parent().context("file has no parent")?;
     mkdir_all(parent)?;
     airlock_fs::replace(
         path,
         ParentSymlinks::Follow,
         fs::Permissions::from_mode(mode),
-        |file| file.write_all(data),
+        write,
         || Ok(()),
     )?;
     Ok(())
