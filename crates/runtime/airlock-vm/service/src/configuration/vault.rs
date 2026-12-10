@@ -24,7 +24,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    os::unix::fs::symlink,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -107,6 +107,17 @@ fn identity(value: &str) -> Result<&str> {
         "invalid deployment id: {value}"
     );
     Ok(value)
+}
+
+/// Preserve the access mode when replacing a vault pointer.
+fn save_pointer(repo: &Path, name: &str, value: impl std::fmt::Display) -> Result<()> {
+    let path = repo.join(name);
+    let mode = match fs::metadata(&path) {
+        Ok(metadata) => metadata.permissions().mode() & 0o777,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0o644,
+        Err(error) => return Err(error.into()),
+    };
+    io::replace(&path, format!("{value}\n").as_bytes(), mode)
 }
 
 /// Replace the vault's current snapshot link and stage its informational pointer records.
@@ -605,7 +616,7 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
         ],
     )?;
     if status == CheckStatus::Passed {
-        fs::write(repo.join("latest-deployment"), format!("{id}\n"))?;
+        save_pointer(&repo, "latest-deployment", id)?;
         current(&repo, &revision)?;
         io::git(&repo, &["add", "latest-deployment"])?;
     }

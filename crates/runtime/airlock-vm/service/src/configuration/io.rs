@@ -6,6 +6,7 @@ use std::{
     collections::BTreeSet,
     fs::{self, File},
     io::{Read, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -33,6 +34,18 @@ pub(super) fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     serde_json::to_writer_pretty(&mut temporary, value)?;
     writeln!(temporary)?;
     temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Durably replace one complete file in the caller's directory.
+pub(super) fn replace(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    airlock_fs::replace(
+        path,
+        airlock_fs::ParentSymlinks::Follow,
+        fs::Permissions::from_mode(mode),
+        |file| file.write_all(bytes),
+        || Ok(()),
+    )?;
     Ok(())
 }
 

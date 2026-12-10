@@ -536,6 +536,7 @@ version = "0.1.0"
 dependencies = [
  "airlock-clipboard-core",
  "airlock-desktop-preferences",
+ "airlock-fs",
  "airlock-machine-core",
  "airlock-machine-planning",
  "airlock-nix-core",
