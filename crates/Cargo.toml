@@ -13,6 +13,7 @@ members = [
     "runtime/airlock-hermit-control",
     "airlock-config",
     "airlock-tests",
+    "airlock-common/fs",
     "airlock-common/nix",
     "airlock-common/machine",
     "airlock-common/deployment",

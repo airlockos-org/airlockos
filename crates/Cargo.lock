@@ -196,6 +196,7 @@ dependencies = [
  "airlock-boot-core",
  "airlock-deployment-core",
  "airlock-firewall-parameters",
+ "airlock-fs",
  "airlock-machine-core",
  "airlock-machine-planning",
  "airlock-nix-core",
@@ -242,6 +243,15 @@ dependencies = [
  "serde",
  "serde_json",
  "vstd",
+]
+
+[[package]]
+name = "airlock-fs"
+version = "0.1.0"
+dependencies = [
+ "rustix 1.1.5",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -305,6 +315,7 @@ version = "0.1.0"
 dependencies = [
  "airlock-boot-core",
  "airlock-firewall-parameters",
+ "airlock-fs",
  "airlock-machine-planning",
  "airlock-store-packer",
  "anyhow",

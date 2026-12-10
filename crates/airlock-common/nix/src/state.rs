@@ -21,6 +21,7 @@ use crate::{
     error::io_error,
     wire::{validate_json, validate_json_reader},
 };
+use airlock_fs::{ParentSymlinks, ReplaceError};
 use rustix::fs::{Mode, OFlags, open};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -150,19 +151,6 @@ fn publish_json<T: Serialize>(
     limit: u64,
     before_publish: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let directory = File::from(
-        open(
-            parent,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|error| io_error("open state directory", parent, error.into()))?,
-    );
-
     let existing = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => Some(metadata),
         Ok(_) => {
@@ -182,58 +170,49 @@ fn publish_json<T: Serialize>(
         }
     };
 
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|error| io_error("create temporary record", path, error))?;
-    {
-        let mut output = BoundedWriter {
-            file: temporary.as_file_mut(),
-            remaining: limit,
-            exceeded: false,
-        };
-        let result = serde_json::to_writer_pretty(&mut output, value)
-            .map_err(|source| serialization_error(path, source))
-            .and_then(|()| {
-                output
-                    .write_all(b"\n")
-                    .map_err(|error| io_error("write record", path, error))
-            });
-        if output.exceeded {
-            return Err(Error::RecordTooLarge {
-                path: path.to_owned(),
-                limit,
-            });
-        }
-
-        result?;
-    }
-
-    temporary
-        .as_file_mut()
-        .rewind()
-        .map_err(|error| io_error("rewind record", path, error))?;
-    validate_json_reader(temporary.as_file_mut())
-        .map_err(|source| serialization_error(path, source))?;
-
-    // Incomplete temporary files remain private, even for public destinations.
-    temporary
-        .as_file()
-        .set_permissions(Permissions::from_mode(mode))
-        .map_err(|error| io_error("set record permissions", path, error))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|error| io_error("sync record", path, error))?;
-
-    before_publish()?;
-    temporary
-        .persist(path)
-        .map_err(|error| io_error("publish record", path, error.error))?;
-    directory
-        .sync_all()
-        .map_err(|source| Error::PublishedButNotDurable {
-            path: path.to_owned(),
+    airlock_fs::replace(
+        path,
+        ParentSymlinks::Reject,
+        Permissions::from_mode(mode),
+        |file| prepare_json(file, path, value, limit),
+        before_publish,
+    )
+    .map_err(|error| match error {
+        ReplaceError::Preparation(error) => error,
+        ReplaceError::BeforeRename {
+            operation,
+            path,
             source,
-        })?;
+        } => io_error(operation, &path, source),
+        ReplaceError::PublishedButNotDurable { path, source } => {
+            Error::PublishedButNotDurable { path, source }
+        }
+    })
+}
+
+fn prepare_json<T: Serialize>(file: &mut File, path: &Path, value: &T, limit: u64) -> Result<()> {
+    let mut output = BoundedWriter {
+        file,
+        remaining: limit,
+        exceeded: false,
+    };
+    let result = serde_json::to_writer_pretty(&mut output, value)
+        .map_err(|source| serialization_error(path, source))
+        .and_then(|()| {
+            output
+                .write_all(b"\n")
+                .map_err(|error| io_error("write record", path, error))
+        });
+    if output.exceeded {
+        return Err(Error::RecordTooLarge {
+            path: path.to_owned(),
+            limit,
+        });
+    }
+    result?;
+    file.rewind()
+        .map_err(|error| io_error("rewind record", path, error))?;
+    validate_json_reader(file).map_err(|source| serialization_error(path, source))?;
 
     Ok(())
 }

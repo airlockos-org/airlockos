@@ -87,6 +87,7 @@ fn sources(root: &Path) -> Result<FileHash> {
         "crates/Cargo.lock",
         "crates/runtime/airlock-sys-ctrl/gui/Cargo.toml",
         "crates/airlock-common/nix/Cargo.toml",
+        "crates/airlock-common/fs/Cargo.toml",
         "crates/airlock-common/desktop/Cargo.toml",
     ]
     .into_iter()
@@ -99,6 +100,7 @@ fn sources(root: &Path) -> Result<FileHash> {
         )?;
     }
     collect(&root.join("crates/airlock-common/nix/src"), &mut files)?;
+    collect(&root.join("crates/airlock-common/fs/src"), &mut files)?;
     for name in ["src", "assets"] {
         collect(
             &root.join("crates/airlock-common/desktop").join(name),
@@ -249,9 +251,11 @@ mod regression {
             "crates/Cargo.lock",
             "crates/runtime/airlock-sys-ctrl/gui/Cargo.toml",
             "crates/airlock-common/nix/Cargo.toml",
+            "crates/airlock-common/fs/Cargo.toml",
             "crates/airlock-common/desktop/Cargo.toml",
             "crates/airlock-common/desktop/src/lib.rs",
             "crates/airlock-common/nix/src/lib.rs",
+            "crates/airlock-common/fs/src/lib.rs",
             "crates/runtime/airlock-sys-ctrl/gui/src/main.rs",
             "crates/airlock-common/desktop/assets/airlock.svg",
             "crates/airlock-common/desktop/assets/airlock.png",

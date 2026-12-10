@@ -41,6 +41,7 @@ const MANIFESTS: &[(&str, &str)] = manifests![
     "runtime/airlock-hermit-control",
     "airlock-config",
     "airlock-tests",
+    "airlock-common/fs",
     "airlock-common/nix",
     "tooling/airlock-store-packer",
     "airlock-common/machine",

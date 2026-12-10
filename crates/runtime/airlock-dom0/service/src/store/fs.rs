@@ -1,6 +1,7 @@
 //! Durable pool files and canonical object identities shared by store operations.
 //! Publication uses rename followed by directory fsync so a committed name survives power loss.
 
+use airlock_fs::ParentSymlinks;
 use airlock_nix_core::identity::FileHash;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -80,31 +81,21 @@ pub(super) fn mkdir(path: impl AsRef<Path>) -> Result<()> {
 }
 
 pub(super) fn atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
-    sync_dir(publish_synced_file(path, data, mode)?)
+    replace_record(path, data, mode)
 }
 
 /// Replace a record with its exact bytes and distinguish a failed directory sync after publication.
 pub(crate) fn replace_record(path: &Path, data: &[u8], mode: u32) -> Result<()> {
-    let parent = publish_synced_file(path, data, mode)?;
-    sync_dir(parent).with_context(|| {
-        format!(
-            "{} was replaced but directory durability is unconfirmed",
-            path.display()
-        )
-    })
-}
-
-fn publish_synced_file<'a>(path: &'a Path, data: &[u8], mode: u32) -> Result<&'a Path> {
     let parent = path.parent().context("file has no parent")?;
     mkdir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
-    temporary.write_all(data)?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    Ok(parent)
+    airlock_fs::replace(
+        path,
+        ParentSymlinks::Follow,
+        fs::Permissions::from_mode(mode),
+        |file| file.write_all(data),
+        || Ok(()),
+    )?;
+    Ok(())
 }
 
 pub(super) fn write<T: Serialize>(path: &Path, value: &T, mode: u32) -> Result<()> {
