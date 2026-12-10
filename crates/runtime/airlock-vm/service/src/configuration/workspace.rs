@@ -85,7 +85,8 @@ pub(super) fn relocate(config: &Config, repo: &Path, root: &Path) -> Result<()> 
         "/rw/home/{user}/.local/share/airlock/config-inputs",
         user = config.user
     );
-    let mut cargo = fs::read_to_string(repo.join(".cargo/config.toml"))?;
+    let cargo_path = repo.join(".cargo/config.toml");
+    let mut cargo = fs::read_to_string(&cargo_path)?;
     for previous in [
         old,
         "/etc/airlock/config-inputs",
@@ -98,7 +99,8 @@ pub(super) fn relocate(config: &Config, repo: &Path, root: &Path) -> Result<()> 
             &format!("{root}/", root = root.display()),
         );
     }
-    fs::write(repo.join(".cargo/config.toml"), cargo)?;
+    let mode = fs::metadata(&cargo_path)?.permissions().mode() & 0o777;
+    io::replace(&cargo_path, cargo.as_bytes(), mode)?;
     io::save(&input_file, &replacement)
 }
 
