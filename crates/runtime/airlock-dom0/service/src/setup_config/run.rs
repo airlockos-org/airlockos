@@ -579,8 +579,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
             && persist
         {
             let state = path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
-            fs::create_dir_all(&state)?;
-            fs::copy(&request.topology, state.join("current-topology.json"))?;
+            crate::store::copy_record(&request.topology, &state.join("current-topology.json"))?;
             crate::store::copy_record(
                 &session.directory.join("setup-config.json"),
                 &state.join("current-setup.json"),

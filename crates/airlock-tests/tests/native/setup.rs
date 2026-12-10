@@ -330,6 +330,10 @@ fn preference_order_and_restart_receipts_are_preserved() -> Result<()> {
     let previous_setup = json!({"status": "passed", "restart_required": false});
     fs::write(&saved_setup, serde_json::to_vec(&previous_setup)?)?;
     let previous_file = fs::File::open(&saved_setup)?;
+    let saved_topology = setup.peers.path("state/current-topology.json");
+    let previous_topology = json!({"domains": {}});
+    fs::write(&saved_topology, serde_json::to_vec(&previous_topology)?)?;
+    let previous_topology_file = fs::File::open(&saved_topology)?;
     let result = setup.run("--apply")?;
     assert_eq!(result["restart_required"], true);
     let calls = setup.peers.calls()?;
@@ -353,6 +357,14 @@ fn preference_order_and_restart_receipts_are_preserved() -> Result<()> {
     assert_eq!(
         setup.peers.read("state/current-setup.json")?["restart_required"],
         true
+    );
+    assert_eq!(
+        serde_json::from_reader::<_, Value>(previous_topology_file)?,
+        previous_topology
+    );
+    assert_eq!(
+        fs::read(&saved_topology)?,
+        fs::read(setup.peers.path("topology.json"))?
     );
     Ok(())
 }
