@@ -132,7 +132,7 @@ fn current(repo: &Path, revision: &GitRevision) -> Result<()> {
     let temporary = tempfile::tempdir_in(repo)?;
     symlink(&target, temporary.path().join("current"))?;
     fs::rename(temporary.path().join("current"), repo.join("current"))?;
-    fs::write(repo.join("latest-current"), format!("{revision}\n"))?;
+    save_pointer(repo, "latest-current", revision)?;
     io::git(repo, &["add", "latest-current", "current"])?;
     Ok(())
 }
