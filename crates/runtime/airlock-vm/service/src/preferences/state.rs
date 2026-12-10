@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Session-local status, with no claim of a transaction across toolkit adapters.
@@ -159,10 +159,13 @@ pub(super) fn read_json<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<
 
 /// Preserve a durable baseline/status before any observer can see an incomplete record.
 fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(path.parent().context("record parent")?)?;
-    file.write_all(&serde_json::to_vec(value)?)?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    File::open(path.parent().unwrap())?.sync_all()?;
+    let bytes = serde_json::to_vec(value)?;
+    airlock_fs::replace(
+        path,
+        airlock_fs::ParentSymlinks::Follow,
+        fs::Permissions::from_mode(0o600),
+        |file| file.write_all(&bytes),
+        || Ok(()),
+    )?;
     Ok(())
 }
