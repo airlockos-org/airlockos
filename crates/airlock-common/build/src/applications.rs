@@ -22,6 +22,8 @@ pub enum Application {
     Observation,
     /// Scoped diagnostic evidence endpoint without deployment authority.
     Diagnostics,
+    /// Durable file replacement for activation scripts.
+    CopyRecord,
     /// Fixed native argument and environment adapters.
     Launcher,
     /// Disposable NixOS test-VM systemd/udev regression, never installed in production VMs.
@@ -97,6 +99,7 @@ impl Application {
                     Self::StorePacker,
                     Self::Observation,
                     Self::Diagnostics,
+                    Self::CopyRecord,
                     Self::Launcher,
                     Self::UplinkTest,
                     Self::InputTest,
@@ -168,6 +171,12 @@ impl Application {
                 "airlock-diagnostics",
                 "Scoped read-only diagnostic evidence",
                 &["airlock-diagnostics", "airlock-diagnostics-relay"],
+            ),
+            Self::CopyRecord => (
+                "airlock-fs",
+                "airlock-copy-record",
+                "Durable file replacement",
+                &["airlock-copy-record"],
             ),
             Self::Launcher => (
                 "airlock-nix-core",
@@ -443,6 +452,7 @@ impl Application {
             | Self::StoreCache
             | Self::StorePacker
             | Self::Observation
+            | Self::CopyRecord
             | Self::Launcher
             | Self::Cli
             | Self::ControllerService

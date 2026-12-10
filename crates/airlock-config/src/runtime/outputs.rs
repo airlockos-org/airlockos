@@ -1,7 +1,7 @@
 //! Compile candidate machine intent into the existing topology, system plan and artifact exports.
 
 use super::{Candidate, Sources};
-use airlock_build::Workspace;
+use airlock_build::{Application, Workspace};
 use rusix::{
     interop::{
         NixExpression, NixPath,
@@ -121,7 +121,7 @@ pub(super) fn configuration(candidate: &Candidate, sources: &Sources) -> NixValu
 
                 packages.push((
                     "airlock-dom0-profile".into(),
-                    profile(&pkgs, &candidate.message),
+                    profile(&pkgs, &workspace, &candidate.message),
                 ));
 
                 let directory = NixPath::from_expression(inputs.clone().select("self"))
@@ -421,7 +421,7 @@ fn json_check(pkgs: &NixValue, name: &str, value: NixValue) -> NixValue {
 }
 
 /// Install host profile receipt handling without granting the candidate additional control authority.
-fn profile(pkgs: &NixValue, message: &str) -> NixValue {
+fn profile(pkgs: &NixValue, workspace: &Workspace, message: &str) -> NixValue {
     let data = pkgs
         .clone()
         .select("writeText")
@@ -448,13 +448,14 @@ fn profile(pkgs: &NixValue, message: &str) -> NixValue {
           {coreutils}/bin/cp "$AIRLOCK_SYSTEM_JSON" "$state_dir/current-system.json"
         fi
         if [ -n "${{AIRLOCK_SYSTEM_PLAN_JSON:-}}" ]; then
-          {coreutils}/bin/cp "$AIRLOCK_SYSTEM_PLAN_JSON" "$state_dir/current-plan.json"
+          {copy_record}/bin/airlock-copy-record "$AIRLOCK_SYSTEM_PLAN_JSON" "$state_dir/current-plan.json"
         fi
         if [ -n "${{AIRLOCK_SYSTEM_PROFILE:-}}" ]; then
           printf '%s\n' "$AIRLOCK_SYSTEM_PROFILE" > "$state_dir/current-profile-link"
         fi
     "#,
             coreutils = pkgs.clone().select("coreutils"),
+            copy_record = Application::CopyRecord.build(pkgs, workspace),
             data = data.clone(),
         ));
 
