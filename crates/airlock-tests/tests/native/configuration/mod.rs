@@ -342,6 +342,18 @@ fn configuration_activation_persists_live_boot_and_failed_outcomes() -> Result<(
         let previous_setup = json!({"status": "passed", "restart_required": true});
         config.write(saved_setup, &previous_setup)?;
         let previous_setup_file = fs::File::open(config.path(saved_setup))?;
+        let previous_report = json!({"status": "passed", "deployment_id": "previous"});
+        let mut previous_reports = Vec::new();
+        for prefix in ["last", "current"] {
+            if fail && prefix == "current" {
+                continue;
+            }
+            for report in ["deployment", "config-apply"] {
+                let path = format!("state/{prefix}-{report}.json");
+                config.write(&path, &previous_report)?;
+                previous_reports.push((fs::File::open(config.path(&path))?, path));
+            }
+        }
         let result = config.apply(!fail)?;
         let status = if fail { "failed" } else { "passed" };
         assert_eq!(result["schema"], "airlock.config-apply.v1");
@@ -365,11 +377,15 @@ fn configuration_activation_persists_live_boot_and_failed_outcomes() -> Result<(
         );
         assert_eq!(result["deployment"]["status"], status);
         assert_eq!(result["deployment_archive"]["status"], "passed");
-        assert_eq!(config.read("state/last-deployment.json")?["status"], status);
-        assert_eq!(
-            config.read("state/last-config-apply.json")?["status"],
-            status
-        );
+        for (previous_file, path) in previous_reports {
+            assert_eq!(
+                serde_json::from_reader::<_, Value>(previous_file)?,
+                previous_report
+            );
+            let saved = config.read(&path)?;
+            assert_eq!(saved["status"], status);
+            assert_eq!(saved["deployment_id"], result["deployment_id"]);
+        }
         assert_eq!(
             serde_json::from_reader::<_, Value>(previous_file)?,
             previous_topology
@@ -416,10 +432,6 @@ fn configuration_activation_persists_live_boot_and_failed_outcomes() -> Result<(
             assert!(!config.path("state/current-config-apply.json").exists());
             assert!(!config.path("current-system").exists());
         } else {
-            assert_eq!(
-                config.read("state/current-deployment.json")?["status"],
-                "passed"
-            );
             assert_eq!(applied["host_system_switch_action"], action);
             assert_eq!(applied["reboot_required"], action == "boot");
             assert_eq!(

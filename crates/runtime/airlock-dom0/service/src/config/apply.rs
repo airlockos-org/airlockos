@@ -739,18 +739,17 @@ impl Apply {
         );
         self.receipt(status, reason)?;
         let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
-        fs::create_dir_all(&state)?;
         for prefix in ["last", "current"] {
             if prefix == "current" && status != CheckStatus::Passed {
                 continue;
             }
-            fs::copy(
-                self.operation.file("config-deployment.json"),
-                state.join(format!("{prefix}-deployment.json")),
+            crate::store::copy_record(
+                &self.operation.file("config-deployment.json"),
+                &state.join(format!("{prefix}-deployment.json")),
             )?;
-            fs::copy(
-                self.operation.file("config-apply.json"),
-                state.join(format!("{prefix}-config-apply.json")),
+            crate::store::copy_record(
+                &self.operation.file("config-apply.json"),
+                &state.join(format!("{prefix}-config-apply.json")),
             )?;
             fs::write(
                 state.join(format!("{prefix}-deployment-id")),
