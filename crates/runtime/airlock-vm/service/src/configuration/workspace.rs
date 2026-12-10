@@ -134,7 +134,9 @@ pub(super) fn lock(config: &Config, repo: &Path) -> Result<()> {
             ])
             .arg(format!("path:{path}", path = temporary.path().display())),
     )?;
-    fs::copy(temporary.path().join("flake.lock"), repo.join("flake.lock"))?;
+    let generated = temporary.path().join("flake.lock");
+    let mode = fs::metadata(&generated)?.permissions().mode() & 0o777;
+    io::replace(&repo.join("flake.lock"), &fs::read(&generated)?, mode)?;
     Ok(())
 }
 
