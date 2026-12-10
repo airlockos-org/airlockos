@@ -8,6 +8,7 @@ license = "MIT"
 description = "Airlock command line interface"
 
 [dependencies]
+airlock-fs = { path = "../../airlock-common/fs" }
 airlock-diagnostics = { path = "../../airlock-common/diagnostics", features = ["runtime"] }
 airlock-machine-core = { path = "../../airlock-common/machine", features = ["controller-job"] }
 airlock-machine-planning = { path = "../../airlock-common/machine-planning", features = ["wire"] }

@@ -195,15 +195,15 @@ fn real_directory(path: &Path) -> Result<()> {
 }
 
 fn atomic(path: &Path, value: &impl Serialize) -> Result<()> {
-    let parent = path.parent().context("record has no parent")?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o644))?;
-    serde_json::to_writer(&mut file, value)?;
-    file.write_all(b"\n")?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
-    File::open(parent)?.sync_all()?;
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    airlock_fs::replace(
+        path,
+        airlock_fs::ParentSymlinks::Follow,
+        fs::Permissions::from_mode(0o644),
+        |file| file.write_all(&bytes),
+        || Ok(()),
+    )?;
     Ok(())
 }
 
