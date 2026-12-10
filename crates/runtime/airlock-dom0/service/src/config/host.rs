@@ -377,7 +377,9 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
     receipt.systemd_actions_result =
         Some(crate::state::read(&operation.file("config-system-systemd-actions.json")).ok());
     io::save(&operation.file("config-system-apply.json"), &receipt)?;
-    io::save(&state.join("last-apply.json"), &receipt)?;
+    let mut saved_receipt = serde_json::to_vec_pretty(&receipt)?;
+    saved_receipt.push(b'\n');
+    crate::store::replace_record(&state.join("last-apply.json"), &saved_receipt, 0o600)?;
     io::save(&etc.join("system.json"), &document)?;
     io::save(&etc.join("system-plan.json"), plan)?;
     for (source, destination) in [
