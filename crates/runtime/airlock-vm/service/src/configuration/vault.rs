@@ -326,7 +326,7 @@ pub(super) fn init(config: &Config) -> Result<()> {
             bundle: archive.join("config.bundle"),
         })?,
     )?;
-    fs::write(repo.join("latest-candidate"), format!("{revision}\n"))?;
+    save_pointer(&repo, "latest-candidate", &revision)?;
     current(&repo, &revision)?;
     io::git(
         &repo,
@@ -435,7 +435,7 @@ pub(super) fn candidate(config: &Config) -> Result<()> {
             archived_by: "dom0",
         })?,
     )?;
-    fs::write(repo.join("latest-candidate"), format!("{revision}\n"))?;
+    save_pointer(&repo, "latest-candidate", &revision)?;
     io::git(
         &repo,
         &["add", &format!("candidates/{revision}"), "latest-candidate"],
