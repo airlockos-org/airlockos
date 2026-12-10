@@ -225,7 +225,12 @@ fn atomic(
     checkpoint(Boundary::FileSynced)?;
     temporary.persist(target).map_err(|error| error.error)?;
     checkpoint(Boundary::Renamed)?;
-    File::open(parent)?.sync_all()?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| airlock_nix_core::Error::PublishedButNotDurable {
+            path: target.to_owned(),
+            source,
+        })?;
     checkpoint(Boundary::DirectorySynced)?;
     Ok(())
 }
