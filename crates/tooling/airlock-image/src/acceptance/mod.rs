@@ -9,7 +9,9 @@ use change::TrialChange;
 use crate::support::{atomic_json, digest, file_digest, json, output, read};
 use airlock_nix_core::{
     configuration::{AttemptStatus, OfflineInputs},
+    flake_lock::FlakeLock,
     identity::{GitRevision, LockHash},
+    path_info::{NarMetadata, PathInfo},
     store_path::{StoreArtifact, StorePath},
 };
 use anyhow::{Context, Result, ensure};
@@ -95,6 +97,13 @@ pub(crate) struct TrialResult {
     elapsed_seconds: f64,
 }
 
+struct TrialSource {
+    // Admitted source directory within the immutable store.
+    path: StoreArtifact,
+    // The Git revision paired with the archived bytes by the machine lock.
+    revision: Option<GitRevision>,
+}
+
 struct Inputs {
     // Keep the closure metadata and every builder input rooted until checks and publication finish.
     _roots: tempfile::TempDir,
@@ -107,7 +116,7 @@ struct Inputs {
     // Registered Nix metadata for the admitted closure.
     registration: String,
     // Pinned flake input spellings, preserving subdirectory identities.
-    sources: BTreeMap<String, StoreArtifact>,
+    sources: BTreeMap<String, TrialSource>,
     // Manifest bytes parsed above; later hashes must describe that same snapshot.
     manifest_hash: String,
     // Path-list bytes used to create the trial store, including their ordering.
@@ -130,9 +139,9 @@ pub(crate) fn store_root(path: &str) -> Result<String> {
     Ok(path.parse::<StoreArtifact>()?.object().to_string())
 }
 
-/// Select the actual source directory for both flake and raw-source inputs.
+/// Select the source directory and preserve any verified Git revision for Nix evaluation.
 /// A `dir` query changes flake lookup but leaves a raw input's source at the repository root.
-pub(crate) fn input_reference(path: &str) -> Result<String> {
+pub(crate) fn input_reference(path: &str, revision: Option<&GitRevision>) -> Result<String> {
     store_root(path)?;
     let mut encoded = String::new();
     for byte in path.bytes() {
@@ -143,6 +152,10 @@ pub(crate) fn input_reference(path: &str) -> Result<String> {
         }
     }
 
+    if let Some(revision) = revision {
+        encoded.push_str("?rev=");
+        encoded.push_str(revision.as_str());
+    }
     Ok(format!("path:{encoded}"))
 }
 
@@ -267,13 +280,76 @@ fn source_unchanged(args: &Args, inputs: &Inputs) -> Result<()> {
     Ok(())
 }
 
+fn trial_sources(
+    args: &Args,
+    lock: &FlakeLock,
+    archived: BTreeMap<String, StoreArtifact>,
+) -> Result<BTreeMap<String, TrialSource>> {
+    let mut sources = BTreeMap::new();
+    let mut git_hashes = BTreeMap::new();
+    let root_node = lock
+        .nodes
+        .get(&lock.root)
+        .context("missing flake lock root")?;
+    for (name, path) in archived {
+        let mut node_id = lock.root.as_str();
+        let mut node = root_node;
+        for input in name.split('/') {
+            (node_id, node) = lock.direct_input(node_id, input)?;
+        }
+        let locked = node.locked.as_ref().context("unlocked trial input")?;
+        let revision = if locked.kind.as_deref() == Some("git") {
+            let root = path.object();
+            let directory = Path::new(path.as_str()).strip_prefix(root.as_str())?;
+            ensure!(
+                directory == Path::new(locked.dir.as_deref().unwrap_or_default()),
+                "archived source directory differs from the locked input: {name}"
+            );
+            let hash = locked
+                .nar_hash
+                .clone()
+                .context("Git input lacks a NAR hash")?;
+            if let Some(previous) = git_hashes.insert(root, hash.clone()) {
+                ensure!(previous == hash, "conflicting Git source hashes: {name}");
+            }
+            Some(locked.git_revision()?)
+        } else {
+            None
+        };
+        sources.insert(name, TrialSource { path, revision });
+    }
+    if !git_hashes.is_empty() {
+        let listing = output(
+            Command::new("nix")
+                .args(["--extra-experimental-features", "nix-command", "path-info"])
+                .arg("--store")
+                .arg(&args.source_store_root)
+                .args(["--offline", "--json"])
+                .args(git_hashes.keys().map(StorePath::as_str)),
+        )?;
+        let paths = serde_json::from_str::<PathInfo<NarMetadata>>(&listing)?.into_paths()?;
+        for (root, expected) in git_hashes {
+            ensure!(
+                paths
+                    .get(&root)
+                    .is_some_and(|info| info.nar_hash == expected),
+                "archived Git source hash differs from the machine lock: {root}"
+            );
+        }
+    }
+    Ok(sources)
+}
+
 fn inputs(args: &Args) -> Result<Inputs> {
     ensure!(
         git(args, &["status", "--porcelain"])?.is_empty(),
         "machine source must be committed before the offline gate"
     );
     let revision = git(args, &["rev-parse", "HEAD"])?;
-    let lock_hash = file_digest(&args.machine.join("flake.lock"))?;
+    let lock_path = args.machine.join("flake.lock");
+    let lock_bytes = read(&lock_path, 32 * 1024 * 1024)?;
+    let lock_hash = digest(&lock_bytes);
+    let lock: FlakeLock = airlock_nix_core::state::parse_json(&lock_bytes, &lock_path)?;
     let manifest_bytes = read(&args.manifest, 32 * 1024 * 1024)?;
     let manifest: OfflineInputs =
         airlock_nix_core::state::parse_json(&manifest_bytes, &args.manifest)?;
@@ -346,7 +422,7 @@ fn inputs(args: &Args) -> Result<Inputs> {
         lock_hash,
         paths,
         registration,
-        sources: manifest.inputs,
+        sources: trial_sources(args, &lock, manifest.inputs)?,
         manifest_hash: digest(&manifest_bytes),
         paths_hash: digest(&path_bytes),
     })

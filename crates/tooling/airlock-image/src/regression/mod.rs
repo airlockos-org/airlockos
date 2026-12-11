@@ -184,21 +184,25 @@ fn personalization_firmware_rejects_corrupt_and_special_files() -> Result<()> {
 #[test]
 fn offline_source_references_encode_store_names_and_reject_traversal() -> Result<()> {
     let root = format!("/nix/store/{hash}-source", hash = "a".repeat(32));
-    assert_eq!(acceptance::input_reference(&root)?, format!("path:{root}"));
+    assert_eq!(
+        acceptance::input_reference(&root, None)?,
+        format!("path:{root}")
+    );
     for directory in ["apps", "crates", "crates/vendor/nixos-qubes"] {
         assert_eq!(
-            acceptance::input_reference(&format!("{root}/{directory}"))?,
+            acceptance::input_reference(&format!("{root}/{directory}"), None)?,
             format!("path:{root}/{directory}")
         );
     }
     for suffix in ["/../escape", "/a/./b", "/a//b", "/a\nb"] {
-        assert!(acceptance::input_reference(&format!("{root}{suffix}")).is_err());
+        assert!(acceptance::input_reference(&format!("{root}{suffix}"), None).is_err());
     }
     let root = format!("{root}?dir=evil");
+    let revision = "1".repeat(40).parse()?;
     assert_eq!(
-        acceptance::input_reference(&format!("{root}/apps"))?,
+        acceptance::input_reference(&format!("{root}/apps"), Some(&revision))?,
         format!(
-            "path:{root}/apps",
+            "path:{root}/apps?rev={revision}",
             root = root.replace('?', "%3F").replace('=', "%3D")
         )
     );

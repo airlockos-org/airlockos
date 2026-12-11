@@ -39,7 +39,16 @@ impl Gate {
             root.join("machine/source.rs"),
             "// committed declarations\n",
         )?;
-        fs::write(root.join("machine/flake.lock"), "{}\n")?;
+        fs::write(
+            root.join("machine/flake.lock"),
+            serde_json::to_vec(&json!({
+                "root": "root",
+                "nodes": {
+                    "root": {"inputs": {"nixpkgs": "nixpkgs"}},
+                    "nixpkgs": {"locked": {"type": "path"}}
+                }
+            }))?,
+        )?;
         let git = |args: &[&str]| -> Result<Vec<u8>> {
             run(
                 Command::new("git")

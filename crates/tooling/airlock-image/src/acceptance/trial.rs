@@ -227,7 +227,7 @@ pub(super) fn run(
     let store = trial.join("store");
     let flake_sources = sources
         .values()
-        .map(|source| source.object().to_string())
+        .map(|source| source.path.object().to_string())
         .collect();
     prepare_store(
         &store,
@@ -346,11 +346,14 @@ pub(super) fn run(
             "--offline",
             "--no-write-lock-file",
         ]);
-    for (key, path) in sources {
+    for (key, source) in sources {
         command
             .arg("--override-input")
             .arg(key)
-            .arg(input_reference(path.as_str())?);
+            .arg(input_reference(
+                source.path.as_str(),
+                source.revision.as_ref(),
+            )?);
     }
     command
         .arg(format!(
