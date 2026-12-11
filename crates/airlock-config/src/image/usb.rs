@@ -29,7 +29,8 @@ pub(crate) fn module(workspace: &Workspace) -> NixValue {
                         "efiSupport": true,
                     },
                     "virtualisation": nix_record! {
-                        "diskSize": 32768_i64,
+                        // Fit dom0, the unified store and Qubes state before expanding the USB root.
+                        "diskSize": 40960_i64,
                     },
                     "system": nix_record! {
                         "build": nix_record! {
