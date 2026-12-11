@@ -362,6 +362,10 @@ fn launcher_retries_readiness_but_submits_the_application_once() -> Result<()> {
                 .filter(|call| call["args"].as_array().unwrap().contains(&json!(argument)))
                 .count()
         };
+        assert_eq!(
+            count("airlock-app-launch-status"),
+            usize::from(matches!(failure, "timeout" | "workspace" | "application"))
+        );
         if failure == "timeout" {
             assert_eq!(output.status.code(), Some(124));
             assert_eq!(
@@ -624,6 +628,18 @@ fn guest_session_readiness_requires_the_current_graphical_session() -> Result<()
             "state={state}: {error}",
             error = String::from_utf8_lossy(&output.stderr)
         );
+        if let Some(check) = match state {
+            "missing-marker" => Some("startup-marker"),
+            "fake-bus" => Some("session-bus"),
+            "empty-display" => Some("display"),
+            "probe-failure" => Some("x-display"),
+            _ => None,
+        } {
+            assert_eq!(
+                airlock_vm_service::session::failed_readiness_check(&output.stderr),
+                Some(check)
+            );
+        }
         let calls = peers.calls()?;
         let probes = calls
             .iter()

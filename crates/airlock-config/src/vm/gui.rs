@@ -392,6 +392,17 @@ impl Gui<'_> {
                     }),
                 },
                 "services": nix_record! {
+                    "airlock-app-launch-console": nix_record! {
+                        "description": "Retain application launch failures in the Xen console log",
+                        "wantedBy": strings(&["multi-user.target"]),
+                        "serviceConfig": nix_record! {
+                            "ExecStart": nix_text!(
+                                "{systemd}/bin/journalctl --boot --follow --no-tail --no-pager --output=cat --identifier=airlock-app-launch-status",
+                                systemd = self.context.config.clone().select("systemd.package"),
+                            ),
+                            "StandardOutput": "journal+console",
+                        },
+                    },
                     // Reserve tty1 for startup progress and the greeter; other VTs keep recovery consoles.
                     "getty@tty1": nix_record! {
                         "enable": self.when(login_gate.clone(), false.into()),

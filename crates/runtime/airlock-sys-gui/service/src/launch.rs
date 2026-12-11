@@ -2,7 +2,10 @@
 
 use crate::{qubes, workspace};
 use airlock_nix_core::identity::GuestName;
-use airlock_vm_service::support::{self, Input, Output};
+use airlock_vm_service::{
+    session::failed_readiness_check,
+    support::{self, Input, Output},
+};
 use anyhow::Result;
 use clap::Args;
 use std::{
@@ -50,14 +53,30 @@ fn status(output: &Output) -> u8 {
         .unwrap_or_else(|| 128 + output.status.signal().unwrap_or(1)) as u8
 }
 
-/// Best-effort reporting must not replace the launch's original failure status.
-fn report(request: &Request, log: Vec<u8>, detail: &str) {
+/// Submit local journal evidence without changing the launch's original outcome.
+fn journal(identifier: &str, message: Vec<u8>) {
     let _ = support::run(
-        Command::new(support::tool("AIRLOCK_SYSTEMD_CAT", "systemd-cat"))
-            .args(["-t", "airlock-app-launch"]),
-        Some(Input::bytes(log)),
+        Command::new(support::tool("AIRLOCK_SYSTEMD_CAT", "systemd-cat")).args(["-t", identifier]),
+        Some(Input::bytes(message)),
         Duration::from_secs(5),
     );
+}
+
+/// Publish bounded launch outcomes for collection without including helper output.
+fn journal_status(request: &Request, stage: &str, detail: &str) {
+    journal(
+        "airlock-app-launch-status",
+        format!(
+            "AIRLOCK_APP_LAUNCH target={} stage={stage} {detail}\n",
+            request.target
+        )
+        .into_bytes(),
+    );
+}
+
+/// Best-effort reporting must not replace the launch's original failure status.
+fn report(request: &Request, log: Vec<u8>, detail: &str) {
+    journal("airlock-app-launch", log);
     // %c supplies the localized desktop name, which already has a trusted VM prefix.
     let prefix = format!("{target}: ", target = request.target);
     let label = request
@@ -79,12 +98,14 @@ fn report(request: &Request, log: Vec<u8>, detail: &str) {
 }
 
 /// Readiness alone is retried; the same deadline bounds discovery and the guest RPC.
-fn ready(request: &Request, log: &mut Vec<u8>) -> bool {
+fn ready(request: &Request, log: &mut Vec<u8>) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(request.readiness_timeout);
+    let mut failure = "check=deadline".to_owned();
+    let mut guest_check = None;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return false;
+            return Err(failure);
         }
 
         match qubes::readiness(&request.target, remaining.min(Duration::from_secs(15))) {
@@ -96,7 +117,7 @@ fn ready(request: &Request, log: &mut Vec<u8>) -> bool {
                 };
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return false;
+                    return Err(failure);
                 }
 
                 match support::run(
@@ -114,13 +135,25 @@ fn ready(request: &Request, log: &mut Vec<u8>) -> bool {
                     Ok(output) => {
                         record(log, &output);
                         if output.status.success() {
-                            return true;
+                            return Ok(());
                         }
+                        guest_check = failed_readiness_check(&output.stderr).or(guest_check);
+                        let check = guest_check.unwrap_or("guest-rpc");
+                        failure =
+                            format!("check={check} service={service} exit={}", status(&output));
                     }
-                    Err(error) => append(log, format!("{error:#}\n").as_bytes()),
+                    Err(error) => {
+                        let check = guest_check.unwrap_or("qvm-run");
+                        failure = format!("check={check} service={service} rpc=error");
+                        append(log, format!("{error:#}\n").as_bytes());
+                    }
                 }
             }
-            Err(error) => append(log, format!("{error:#}\n").as_bytes()),
+            Err(error) => {
+                let check = guest_check.unwrap_or("service-discovery");
+                failure = format!("check={check} discovery=error");
+                append(log, format!("{error:#}\n").as_bytes());
+            }
         }
 
         append(
@@ -159,7 +192,8 @@ fn application(request: &Request, service: &str) -> Result<Output> {
 /// Return the original submission status, cancelling a reserved workspace on every submission failure.
 pub(crate) fn execute(request: Request) -> Result<u8> {
     let mut log = Vec::new();
-    if !ready(&request, &mut log) {
+    if let Err(failure) = ready(&request, &mut log) {
+        journal_status(&request, "readiness", &failure);
         report(
             &request,
             log,
@@ -185,6 +219,7 @@ pub(crate) fn execute(request: Request) -> Result<u8> {
             Ok(token) => Some(token),
             Err(error) => {
                 append(&mut log, format!("{error:#}\n").as_bytes());
+                journal_status(&request, "workspace", "check=reservation");
                 report(
                     &request,
                     log,
@@ -227,6 +262,7 @@ pub(crate) fn execute(request: Request) -> Result<u8> {
         }
     };
     if code != 0 {
+        journal_status(&request, "application", &format!("exit={code}"));
         if let Some(token) = reservation
             && let Err(error) = workspace::cancel(token)
         {

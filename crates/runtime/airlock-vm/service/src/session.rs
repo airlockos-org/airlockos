@@ -13,17 +13,37 @@ use std::{
 };
 
 /// Return the budget still available to the complete readiness operation.
-fn remaining(deadline: Instant) -> Result<Duration> {
+fn remaining(deadline: Instant, check: &str) -> Result<Duration> {
     let budget = deadline.saturating_duration_since(Instant::now());
     if budget.is_zero() {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "graphical session did not become ready",
+            format!("graphical session did not become ready: readiness_check={check}"),
         )
         .into());
     }
 
     Ok(budget)
+}
+
+/// Extract only known readiness checks from the guest's diagnostic, without copying guest output.
+pub fn failed_readiness_check(stderr: &[u8]) -> Option<&'static str> {
+    std::str::from_utf8(stderr)
+        .ok()?
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let (_, check) = line.trim_end().rsplit_once("readiness_check=")?;
+            [
+                "user-manager",
+                "display",
+                "startup-marker",
+                "session-bus",
+                "x-display",
+            ]
+            .into_iter()
+            .find(|name| *name == check)
+        })
 }
 
 /// Wait for the user manager's display, the session bus, its startup marker, and a successful X probe.
@@ -56,22 +76,29 @@ pub fn environment(
         .checked_add(timeout)
         .context("session timeout is too large")?;
 
+    let mut pending = "user-manager";
     loop {
         let environment = support::text(
             Command::new(support::tool("AIRLOCK_SYSTEMCTL", "systemctl"))
                 .args(["--user", "show-environment"])
                 .env("XDG_RUNTIME_DIR", &runtime)
                 .env("DBUS_SESSION_BUS_ADDRESS", &address),
-            remaining(deadline)?.min(Duration::from_secs(2)),
+            remaining(deadline, pending)?.min(Duration::from_secs(2)),
         );
+        pending = "user-manager";
         if let Ok(environment) = environment {
             let display = environment
                 .lines()
-                .find_map(|line| line.strip_prefix("DISPLAY="));
-            if let Some(display) = display.filter(|display| !display.is_empty())
-                && runtime.join("airlock-app-session-ready").exists()
-                && fs::metadata(&bus).is_ok_and(|metadata| metadata.file_type().is_socket())
-            {
+                .find_map(|line| line.strip_prefix("DISPLAY="))
+                .filter(|display| !display.is_empty());
+            if display.is_none() {
+                pending = "display";
+            } else if !runtime.join("airlock-app-session-ready").exists() {
+                pending = "startup-marker";
+            } else if !fs::metadata(&bus).is_ok_and(|metadata| metadata.file_type().is_socket()) {
+                pending = "session-bus";
+            } else if let Some(display) = display {
+                pending = "x-display";
                 let mut variables = BTreeMap::from([
                     ("DISPLAY".to_owned(), display.to_owned()),
                     (
@@ -93,17 +120,17 @@ pub fn environment(
                         .arg(display)
                         .envs(&variables),
                     None,
-                    remaining(deadline)?.min(Duration::from_secs(2)),
+                    remaining(deadline, pending)?.min(Duration::from_secs(2)),
                 )
                 .is_ok_and(|output| output.status.success())
                 {
                     #[cfg(feature = "desktop-preferences")]
-                    crate::preferences::readiness(&runtime, remaining(deadline)?)?;
+                    crate::preferences::readiness(&runtime, remaining(deadline, pending)?)?;
                     return Ok(variables);
                 }
             }
         }
 
-        thread::sleep(remaining(deadline)?.min(Duration::from_millis(200)));
+        thread::sleep(remaining(deadline, pending)?.min(Duration::from_millis(200)));
     }
 }
