@@ -1372,16 +1372,38 @@ fn namespace_boot_start_verifies_declared_autostart() -> Result<()> {
     let mut machine = Machine::new()?;
     let path = machine.physical(&machine.baseline).join("topology.json");
     let mut topology = read(&path)?;
+    topology["domains"]["sys-net"] = declaration("sys-net", 1);
+    topology["domains"]["sys-net"]["prefs"]["provides_network"] = json!(true);
     let mut assistant = declaration("usr-assistant", 1);
+    assistant["netvm"] = json!("sys-net");
     assistant["features"]["airlock-role"] = json!("usr-assistant");
     topology["domains"]["usr-assistant"] = assistant;
     save(path, &topology)?;
     machine.configure_boot(false)?;
 
+    machine.data["running"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("sys-net"));
+    machine.data["network_failures"] = json!(1);
     machine.data["health_failures"] = json!(1);
     machine.persist()?;
     let result = machine.run(&["boot-start"], None, true)?;
     assert_eq!(result["started"], json!(["usr-assistant"]));
+
+    // The first forwarding check fails even though the provider is running.
+    let calls = machine.calls()?;
+    let before_start = calls.iter().take_while(|call| call[0] != "qvm-start");
+    assert_eq!(
+        before_start
+            .filter(|call| call[0] == "qrexec-client"
+                && call[2] == "sys-net"
+                && call[3]
+                    .as_str()
+                    .is_some_and(|command| command.contains("qubes-network")))
+            .count(),
+        2
+    );
     assert!(
         read(machine.path("data.json"))?["health_probes"]
             .as_u64()

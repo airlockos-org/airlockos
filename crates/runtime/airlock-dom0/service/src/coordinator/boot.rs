@@ -5,6 +5,8 @@ use super::*;
 use airlock_deployment_core::boot::{DomainState, Handoff, Reuse};
 use airlock_machine_core::boot::{BootInputs, startup::ParallelStart};
 
+mod background;
+
 mod phase;
 
 use airlock_nix_core::identity::LockHash;
@@ -50,42 +52,10 @@ fn order_background_workers(
     Ok(())
 }
 
-/// Group independent starts while preserving every declared provider relationship.
-fn start_batches(
-    starts: &[GuestName],
-    running: &BTreeSet<GuestName>,
-    dependencies: &BTreeMap<GuestName, BTreeSet<GuestName>>,
-) -> Result<Vec<Vec<GuestName>>> {
-    let mut pending = starts
-        .iter()
-        .filter(|name| !running.contains(*name))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let mut batches = Vec::new();
-    while !pending.is_empty() {
-        let batch = starts
-            .iter()
-            .filter(|name| {
-                pending.contains(*name)
-                    && dependencies
-                        .get(*name)
-                        .is_none_or(|parents| parents.is_disjoint(&pending))
-            })
-            .take(BOOT_START_CONCURRENCY)
-            .cloned()
-            .collect::<Vec<_>>();
-        ensure!(!batch.is_empty(), "autostart VM dependency cycle");
-        for name in &batch {
-            pending.remove(name);
-        }
-        batches.push(batch);
-    }
-    Ok(batches)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use background::start_batches;
 
     /// Ready network providers can precede two independent application boots in one batch.
     #[test]
@@ -118,8 +88,17 @@ mod tests {
             ]
         );
         assert_eq!(
-            start_batches(&starts, &BTreeSet::from([net, firewall]), &dependencies)?,
-            vec![vec![assistant, home], vec![controller]]
+            start_batches(
+                &starts,
+                &BTreeSet::from([net.clone(), firewall.clone()]),
+                &dependencies
+            )?,
+            vec![
+                vec![net],
+                vec![firewall],
+                vec![assistant, home],
+                vec![controller]
+            ]
         );
         Ok(())
     }
@@ -147,7 +126,7 @@ mod tests {
                 &BTreeSet::from([assistant.clone(), firewall.clone()]),
                 &dependencies
             )?,
-            vec![vec![controller.clone()]]
+            vec![vec![assistant.clone()], vec![controller.clone()]]
         );
 
         let mut disabled = original.clone();
@@ -978,40 +957,7 @@ impl Coordinator {
             false,
         )?
         .start;
-        let mut dependencies = planning::dependencies(selected.inputs.topology(), false)?;
-        order_background_workers(&starts, &mut dependencies)?;
-        let batches = start_batches(&starts, &running, &dependencies)?;
-        let topology_path = runtime()?.join("autostart-topology.json");
-        public_save(&topology_path, selected.inputs.raw())?;
-        let executable = std::env::current_exe()?;
-        let mut started = Vec::new();
-        for batch in batches {
-            let arguments = batch
-                .iter()
-                .map(|name| {
-                    vec![
-                        "start-qube-ready".into(),
-                        name.as_str().into(),
-                        topology_path.as_os_str().to_owned(),
-                    ]
-                })
-                .collect::<Vec<_>>();
-            let outputs = self.runner.boot_workers(
-                &executable,
-                &arguments,
-                Duration::from_secs(airlock_machine_core::boot::GUEST_HELPER_SECONDS),
-                &[],
-            )?;
-            for (name, output) in batch.into_iter().zip(outputs) {
-                ensure!(
-                    output.status.success() && !output.limited,
-                    "{name} failed to become ready: {status}; {error}",
-                    status = output.status,
-                    error = String::from_utf8_lossy(&output.stderr),
-                );
-                started.push(name);
-            }
-        }
+        let started = background::start(self, &selected.inputs, &starts, &running)?;
         let baseline = self.baseline()?;
         let observed =
             self.verify_topology(&baseline, &starts.iter().chain(required).cloned().collect())?;
