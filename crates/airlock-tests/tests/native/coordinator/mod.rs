@@ -1372,17 +1372,16 @@ fn namespace_boot_start_verifies_declared_autostart() -> Result<()> {
     let mut machine = Machine::new()?;
     let path = machine.physical(&machine.baseline).join("topology.json");
     let mut topology = read(&path)?;
-    topology["domains"]["usr-home"]["features"]["airlock-role"] = json!("usr-assistant");
-    save(&path, &topology)?;
-    save(
-        machine.path("etc/qubes-topology.json"),
-        &read(machine.physical(&machine.baseline).join("topology.json"))?,
-    )?;
-    machine.data["running"] = json!([]);
+    let mut assistant = declaration("usr-assistant", 1);
+    assistant["features"]["airlock-role"] = json!("usr-assistant");
+    topology["domains"]["usr-assistant"] = assistant;
+    save(path, &topology)?;
+    machine.configure_boot(false)?;
+
     machine.data["health_failures"] = json!(1);
     machine.persist()?;
     let result = machine.run(&["boot-start"], None, true)?;
-    assert_eq!(result["started"], json!(["usr-home"]));
+    assert_eq!(result["started"], json!(["usr-assistant"]));
     assert!(
         read(machine.path("data.json"))?["health_probes"]
             .as_u64()
@@ -1390,8 +1389,8 @@ fn namespace_boot_start_verifies_declared_autostart() -> Result<()> {
             >= 3
     );
     assert_eq!(
-        result["observed"]["usr-home"]["running"],
-        store("usr-home-system", 1)
+        result["observed"]["usr-assistant"]["running"],
+        store("usr-assistant-system", 1)
     );
     Ok(())
 }
