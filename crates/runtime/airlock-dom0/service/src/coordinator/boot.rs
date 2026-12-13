@@ -2,9 +2,8 @@
 //! Boot still checks saved storage identities and each started guest's readiness.
 
 use super::*;
-use airlock_deployment_core::boot::startup::Phase;
 use airlock_deployment_core::boot::{DomainState, Handoff, Reuse};
-use airlock_machine_core::boot::{BootInputs, startup::ForegroundPlan};
+use airlock_machine_core::boot::{BootInputs, startup::ParallelStart};
 
 mod phase;
 
@@ -15,25 +14,6 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 /// Bound simultaneous guest boots to avoid exhausting memory during startup.
 const BOOT_START_CONCURRENCY: usize = 2;
-
-/// Overlap the optional assistant only when this plan makes every hard provider ready before home.
-fn parallel_assistant(plan: &ForegroundPlan<'_>) -> Result<Option<GuestName>> {
-    let topology = plan.inputs().topology();
-    let home: GuestName = "usr-home".parse()?;
-    let assistant: GuestName = "usr-assistant".parse()?;
-    let Some(domain) = topology.domains.get(&assistant) else {
-        return Ok(None);
-    };
-    if plan.guests().contains(&assistant)
-        || domain.prefs.autostart() != Some(true)
-        || domain.features.role() != Some(assistant.as_str())
-    {
-        return Ok(None);
-    }
-    Ok((plan.can_overlap(Phase::BeforeGui, &assistant, &home)?
-        || plan.can_overlap(Phase::AfterGui, &assistant, &home)?)
-    .then_some(assistant))
-}
 
 /// Name the systemd-owned readiness helper; the validated guest name needs no instance escaping.
 fn guest_unit(name: &GuestName) -> String {
@@ -219,14 +199,17 @@ mod tests {
 
         let inputs = BootInputs::new(raw.clone())?;
         assert_eq!(
-            parallel_assistant(&inputs.foreground_plan()?)?,
-            Some("usr-assistant".parse()?)
+            inputs
+                .foreground_plan()?
+                .parallel_start()
+                .map(|pair| (pair.home().as_str(), pair.assistant().as_str())),
+            Some(("usr-home", "usr-assistant"))
         );
 
         let mut deferred_provider = raw.clone();
         deferred_provider["domains"]["usr-assistant"]["netvm"] = json!("sys-ctrl");
         let inputs = BootInputs::new(deferred_provider)?;
-        assert_eq!(parallel_assistant(&inputs.foreground_plan()?)?, None);
+        assert!(inputs.foreground_plan()?.parallel_start().is_none());
 
         let mut gui_provider = raw.clone();
         gui_provider["domains"]["sys-clipboard"] = json!({"class":"StandaloneVM", "backend":backend,
@@ -234,18 +217,15 @@ mod tests {
         gui_provider["domains"]["usr-assistant"]["features"]["airlock-clipboard-service"] =
             json!("sys-clipboard");
         let inputs = BootInputs::new(gui_provider.clone())?;
-        assert_eq!(parallel_assistant(&inputs.foreground_plan()?)?, None);
+        assert!(inputs.foreground_plan()?.parallel_start().is_none());
         gui_provider["domains"]["usr-home"]["features"]["airlock-clipboard-service"] =
             json!("sys-clipboard");
         let inputs = BootInputs::new(gui_provider)?;
-        assert_eq!(
-            parallel_assistant(&inputs.foreground_plan()?)?,
-            Some("usr-assistant".parse()?)
-        );
+        assert!(inputs.foreground_plan()?.parallel_start().is_some());
 
         raw["domains"]["usr-assistant"]["prefs"]["autostart"] = json!(false);
         let inputs = BootInputs::new(raw)?;
-        assert_eq!(parallel_assistant(&inputs.foreground_plan()?)?, None);
+        assert!(inputs.foreground_plan()?.parallel_start().is_none());
         Ok(())
     }
 }
@@ -670,10 +650,7 @@ impl Coordinator {
         );
         let started = Instant::now();
         let plan = selected.inputs.foreground_plan()?;
-        let gui_names = plan.guests().to_vec();
-        let assistant = parallel_assistant(&plan)?;
-        let mut configured = gui_names.clone();
-        configured.extend(assistant.iter().cloned());
+        let configured = plan.configured_guests();
         let names = if gui {
             configured.clone()
         } else {
@@ -743,7 +720,7 @@ impl Coordinator {
         };
         if gui {
             public_save(&runtime.join("gui-setup-result.json"), &result)?;
-            self.start_foreground_guests(&selected, ReadyPhase::early(&plan), assistant.as_ref())?;
+            self.start_foreground_guests(&selected, ReadyPhase::early(&plan))?;
         } else {
             self.boot_record(
                 &selected,
@@ -819,12 +796,36 @@ impl Coordinator {
         }
     }
 
+    /// Systemd owns both bounded helpers across the GPU handoff. Only home gates
+    /// this phase. Background autostart joins the same assistant job later.
+    fn start_parallel(&self, pair: &ParallelStart) -> Result<()> {
+        let home = pair.home();
+        let assistant = pair.assistant();
+        self.runner
+            .text("systemctl", &["start", "--no-block", &guest_unit(home)])?;
+        if let Err(error) = self.runner.text(
+            "systemctl",
+            &["start", "--no-block", &guest_unit(assistant)],
+        ) {
+            eprintln!("could not schedule early {assistant}: {error:#}");
+            crate::boot::guest_checkpoint(
+                assistant,
+                crate::boot::GuestState::Failed,
+                &format!("could not schedule startup: {error:#}"),
+            )?;
+        }
+        ensure!(
+            self.join_boot_guest(home)?,
+            "{home} startup was not scheduled"
+        );
+        Ok(())
+    }
+
     /// Start an ordered foreground phase, preserving the existing bounded home/assistant overlap.
     fn start_foreground_guests(
         &self,
         selected: &BootSelection,
         phase: ReadyPhase<'_, '_>,
-        assistant: Option<&GuestName>,
     ) -> Result<()> {
         ensure!(
             phase.plan().inputs().raw() == selected.inputs.raw(),
@@ -849,44 +850,23 @@ impl Coordinator {
                     ),
                 );
             }
-            if name.as_str() == "usr-home"
-                && let Some(assistant) = assistant
+            if let Some(pair) = phase
+                .plan()
+                .parallel_start()
+                .filter(|pair| pair.home() == name)
             {
-                ensure!(
-                    phase.can_overlap(assistant, name)?,
-                    "{assistant}: hard providers are not ready for overlapped startup"
-                );
-                // systemd owns both bounded helpers across the GPU handoff. Join only
-                // home here; background autostart joins the same assistant job later.
-                self.runner
-                    .text("systemctl", &["start", "--no-block", &guest_unit(name)])?;
-                if let Err(error) = self.runner.text(
-                    "systemctl",
-                    &["start", "--no-block", &guest_unit(assistant)],
-                ) {
-                    eprintln!("could not schedule early {assistant}: {error:#}");
-                    crate::boot::guest_checkpoint(
-                        assistant,
-                        crate::boot::GuestState::Failed,
-                        &format!("could not schedule startup: {error:#}"),
-                    )?;
-                }
-                ensure!(
-                    self.join_boot_guest(name)?,
-                    "{name} startup was not scheduled"
-                );
-                phase.recheck(&self.runner, &selected.identity)?;
-                continue;
+                self.start_parallel(pair)?;
+            } else {
+                self.runner.run(
+                    "airlock-start-qube-ready",
+                    &[
+                        name.as_str().into(),
+                        runtime.join("topology.json").into_os_string(),
+                    ],
+                    Duration::from_secs(airlock_machine_core::boot::GUEST_HELPER_SECONDS),
+                    &[],
+                )?;
             }
-            self.runner.run(
-                "airlock-start-qube-ready",
-                &[
-                    name.as_str().into(),
-                    runtime.join("topology.json").into_os_string(),
-                ],
-                Duration::from_secs(airlock_machine_core::boot::GUEST_HELPER_SECONDS),
-                &[],
-            )?;
             phase.recheck(&self.runner, &selected.identity)?;
         }
         Ok(())
@@ -911,9 +891,7 @@ impl Coordinator {
             "sys-gui must be running before GUI-dependent foreground startup"
         );
         let plan = selected.inputs.foreground_plan()?;
-        let assistant = parallel_assistant(&plan)?;
-        let mut configured = plan.guests().to_vec();
-        configured.extend(assistant.iter().cloned());
+        let configured = plan.configured_guests();
         if let Some(reason) = self.boot_cache_mismatch(&selected, &configured)? {
             bail!(
                 "foreground configuration changed before GUI handoff: {reason}; repair in recovery"
@@ -922,7 +900,7 @@ impl Coordinator {
 
         let phase = ReadyPhase::deferred(&plan, &self.runner, &selected.identity)?;
         let names = phase.guests();
-        self.start_foreground_guests(&selected, phase, assistant.as_ref())?;
+        self.start_foreground_guests(&selected, phase)?;
         let report = ForegroundBoot {
             schema: "airlock.foreground-boot.v1",
             status: CheckStatus::Passed,
@@ -981,9 +959,9 @@ impl Coordinator {
             .domains
             .keys()
             .any(|name| name.as_str() == "sys-gui")
-            && let Some(assistant) = parallel_assistant(&selected.inputs.foreground_plan()?)?
+            && let Some(pair) = selected.inputs.foreground_plan()?.parallel_start()
         {
-            self.join_boot_guest(&assistant)?;
+            self.join_boot_guest(pair.assistant())?;
         }
         let running = self.running()?;
         ensure!(

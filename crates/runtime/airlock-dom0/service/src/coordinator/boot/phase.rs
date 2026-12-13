@@ -132,11 +132,6 @@ impl<'plan, 'inputs> ReadyPhase<'plan, 'inputs> {
         self.plan.phase(self.stage())
     }
 
-    /// Require every hard provider of an optional overlapping guest to precede home in this phase.
-    pub(super) fn can_overlap(&self, guest: &GuestName, home: &GuestName) -> Result<bool> {
-        self.plan.can_overlap(self.stage(), guest, home)
-    }
-
     /// Revalidate process-local evidence around every deferred start; a restarted GUI needs a new observation.
     pub(super) fn recheck(&self, runner: &Runner, selection: &LockHash) -> Result<()> {
         if let Admission::Deferred(ready) = &self.admission {

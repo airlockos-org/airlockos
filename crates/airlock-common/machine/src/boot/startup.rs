@@ -6,7 +6,68 @@ use crate::planning;
 use airlock_deployment_core::boot::startup::{Phase, Plan};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A home and assistant pair whose hard providers precede the home slot.
+/// Only the foreground planner can authorize an overlap. Live readiness is still
+/// checked by the coordinator as it executes the phase in order.
+pub struct ParallelStart {
+    // Foreground guest whose readiness gates progress to the next slot.
+    home: GuestName,
+    // Optional guest whose readiness is joined later by background startup.
+    assistant: GuestName,
+}
+
+impl ParallelStart {
+    /// Admit the optional assistant only when all its hard providers run before home.
+    fn check(
+        inputs: &BootInputs,
+        indices: &BTreeMap<GuestName, usize>,
+        schedule: &Plan,
+        dependencies: &BTreeMap<GuestName, BTreeSet<GuestName>>,
+    ) -> Result<Option<Self>> {
+        let home: GuestName = "usr-home".parse()?;
+        let assistant: GuestName = "usr-assistant".parse()?;
+        let Some(&slot) = indices.get(&home) else {
+            return Ok(None);
+        };
+        let Some(domain) = inputs.topology().domains.get(&assistant) else {
+            return Ok(None);
+        };
+        if indices.contains_key(&assistant)
+            || domain.prefs.autostart() != Some(true)
+            || domain.features.role() != Some(assistant.as_str())
+        {
+            return Ok(None);
+        }
+
+        // A guest in an earlier phase runs first regardless of its canonical index.
+        let phase = schedule.phase(slot).context("missing home startup phase")?;
+        let precedes_home = |provider: &GuestName| {
+            indices
+                .get(provider)
+                .is_some_and(|&index| match schedule.phase(index) {
+                    Some(stage) if stage == phase => index < slot,
+                    Some(Phase::BeforeGui | Phase::Gui) => phase == Phase::AfterGui,
+                    _ => false,
+                })
+        };
+        Ok(dependencies
+            .get(&assistant)
+            .is_some_and(|providers| providers.iter().all(precedes_home))
+            .then_some(Self { home, assistant }))
+    }
+
+    /// Return the foreground guest that must finish before the phase continues.
+    pub fn home(&self) -> &GuestName {
+        &self.home
+    }
+
+    /// Return the guest that background startup must join.
+    pub fn assistant(&self) -> &GuestName {
+        &self.assistant
+    }
+}
 
 /// One canonical foreground set with checked phases and all resolved hard provider edges.
 /// The original boot inputs remain borrowed so neither phase can substitute another topology.
@@ -16,7 +77,7 @@ use std::collections::BTreeMap;
 /// use airlock_machine_core::boot::{BootInputs, startup::ForegroundPlan};
 /// /// A checked schedule cannot be rebound to a smaller guest table.
 /// fn bypass(inputs: &BootInputs, schedule: Plan) -> ForegroundPlan<'_> {
-///     ForegroundPlan { inputs, guests: vec![], schedule }
+///     ForegroundPlan { inputs, guests: vec![], schedule, parallel: None }
 /// }
 /// ```
 pub struct ForegroundPlan<'a> {
@@ -26,6 +87,8 @@ pub struct ForegroundPlan<'a> {
     guests: Vec<GuestName>,
     // Verified partition and hard-edge ordering for the entire canonical guest set.
     schedule: Plan,
+    // The only permitted overlap, derived from this schedule and its hard edges.
+    parallel: Option<ParallelStart>,
 }
 
 impl BootInputs {
@@ -66,10 +129,12 @@ impl BootInputs {
         }
         let schedule = Plan::check(&parents, gui, stages)
             .context("foreground schedule violates its hard dependency graph")?;
+        let parallel = ParallelStart::check(self, &indices, &schedule, &dependencies)?;
         Ok(ForegroundPlan {
             inputs: self,
             guests,
             schedule,
+            parallel,
         })
     }
 }
@@ -95,20 +160,17 @@ impl<'a> ForegroundPlan<'a> {
             .collect()
     }
 
-    /// Permit an optional overlapping guest only when all its hard providers precede home in this phase.
-    pub fn can_overlap(&self, phase: Phase, guest: &GuestName, home: &GuestName) -> Result<bool> {
-        let names = self.phase(phase);
-        let Some(position) = names.iter().position(|name| name == home) else {
-            return Ok(false);
-        };
-        let dependencies = planning::dependencies(self.inputs.topology(), true)?;
-        let early = self.phase(Phase::BeforeGui);
-        Ok(dependencies.get(guest).is_some_and(|providers| {
-            providers.iter().all(|provider| {
-                names[..position].contains(provider)
-                    || (phase == Phase::AfterGui && early.contains(provider))
-                    || (phase == Phase::AfterGui && provider.as_str() == "sys-gui")
-            })
-        }))
+    /// Borrow the pair approved for the home slot, if the assistant can start early.
+    pub fn parallel_start(&self) -> Option<&ParallelStart> {
+        self.parallel.as_ref()
+    }
+
+    /// Include any early assistant in both setup and cache validation.
+    pub fn configured_guests(&self) -> Vec<GuestName> {
+        let mut names = self.guests.clone();
+        if let Some(pair) = &self.parallel {
+            names.push(pair.assistant.clone());
+        }
+        names
     }
 }
