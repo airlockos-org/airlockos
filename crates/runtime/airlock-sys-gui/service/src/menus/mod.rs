@@ -1,6 +1,7 @@
 //! Coordinate Qubes inventory discovery and per-VM menu refreshes without starting VMs.
 //! Native validation and publication retain the existing Qubes transport and desktop identities.
 
+use self::store::{MenuStorage, VmMenuStorage};
 use crate::qubes::{self, Vm};
 use airlock_nix_core::identity::GuestName;
 use airlock_vm_service::support;
@@ -225,30 +226,6 @@ fn cached_directory(basedir: &Path, name: &GuestName) -> Result<PathBuf> {
     Ok(directory)
 }
 
-/// Remove upstream launchers and then their local catalog under the existing VM lock.
-fn remove_cached(basedir: &Path, name: &GuestName) -> Result<()> {
-    let directory = cached_directory(basedir, name)?;
-    store::remove(name)?;
-    if directory.try_exists()? {
-        fs::remove_dir_all(directory)?;
-    }
-    Ok(())
-}
-
-/// Move a stable UUID's catalog without overwriting another VM's cached applications.
-fn rename_cached(basedir: &Path, old: &GuestName, new: &GuestName) -> Result<()> {
-    let source = cached_directory(basedir, old)?;
-    let destination = cached_directory(basedir, new)?;
-    if source.try_exists()? {
-        ensure!(
-            !destination.try_exists()?,
-            "renamed VM catalog already exists"
-        );
-        fs::rename(source, destination)?;
-    }
-    Ok(())
-}
-
 /// On an incomplete scan retain cached membership, but never use it to schedule work.
 /// A rename or a reused name must wait until both sides can be reconciled together.
 fn merge_partial(
@@ -295,10 +272,6 @@ fn reconcile() -> Result<()> {
         "reconcile the complete GUI VM application inventory",
     )?;
     let mut inventory = qubes::inventory()?;
-    ensure!(
-        inventory.basedir.is_absolute(),
-        "menu cache must be an absolute path"
-    );
     let mut current = BTreeMap::new();
     let mut names = BTreeSet::new();
     for vm in inventory
@@ -321,12 +294,14 @@ fn reconcile() -> Result<()> {
         previous.iter().all(|(id, vm)| *id == vm.uuid),
         "cached menu inventory identity mismatch"
     );
+    let mut storage = MenuStorage::prepare()?;
+    let basedir = storage.catalog_root()?;
     if !inventory.unavailable.is_empty() {
         merge_partial(
             &mut previous,
             &mut current,
             &mut inventory.unavailable,
-            &inventory.basedir,
+            basedir,
         );
         support::save(&state.join("inventory.json"), &previous)?;
     } else {
@@ -362,33 +337,31 @@ fn reconcile() -> Result<()> {
             .map(|v| v.name.clone())
             .collect::<BTreeSet<_>>();
         let old_names = renamed.iter().map(|(old, _)| old).collect::<BTreeSet<_>>();
-        if inventory.basedir.try_exists()? {
-            for entry in fs::read_dir(&inventory.basedir)? {
-                let entry = entry?;
-                if !entry.file_type()?.is_dir() {
-                    continue;
-                }
-                if let Ok(name) = entry.file_name().to_string_lossy().parse::<GuestName>()
-                    && !wanted.contains(&name)
-                    && !old_names.contains(&name)
-                {
-                    removed.insert(name);
-                }
+        for entry in fs::read_dir(basedir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            if let Ok(name) = entry.file_name().to_string_lossy().parse::<GuestName>()
+                && !wanted.contains(&name)
+                && !old_names.contains(&name)
+            {
+                removed.insert(name);
             }
         }
         for name in removed {
-            remove_cached(&inventory.basedir, &name)?;
+            storage.remove(&name)?;
         }
         for (old, new) in renamed {
-            rename_cached(&inventory.basedir, &old, &new)?;
+            storage.rename_cached(&old, &new)?;
         }
         for (id, vm) in &current {
             if previous.get(id) != Some(vm)
-                && cached_directory(&inventory.basedir, &vm.name)?
+                && cached_directory(storage.catalog_root()?, &vm.name)?
                     .join("catalog.json")
                     .is_file()
             {
-                store::regenerate(vm)?;
+                storage.regenerate(vm)?;
             }
         }
         support::save(&state.join("inventory.json"), &current)?;
@@ -404,16 +377,28 @@ fn reconcile() -> Result<()> {
         crate::launch::journal_status(name, "menu", "check=inventory");
     }
 
-    let running = current.values().filter(|v| v.running).collect::<Vec<_>>();
+    // Partial discovery can defer a rename. Only dispatch the exact name and
+    // UUID admitted above, never a retained entry from the previous scan.
+    let running = inventory
+        .domains
+        .iter()
+        .filter(|vm| {
+            vm.running
+                && current
+                    .get(&vm.uuid)
+                    .is_some_and(|entry| entry.name == vm.name)
+        })
+        .collect::<Vec<_>>();
     // Each helper owns its Qubes client and deadline; refreshes hold separate VM locks.
     for batch in running.chunks(4) {
         std::thread::scope(|scope| {
-            for vm in batch {
+            for &vm in batch {
+                let target = storage.for_vm(vm);
                 let state = &state;
                 scope.spawn(move || {
                     // Keep helper cleanup in this process. Killing an outer worker
                     // would orphan an adapter that owns its own process group.
-                    let result = sync(vm.name.clone(), Some(vm.uuid), false, false);
+                    let result = refresh(target, false, false);
                     if let Err(error) = result {
                         eprintln!("menu refresh for {name}: {error:#}", name = vm.name);
                         let check = error
@@ -444,7 +429,7 @@ fn reconcile() -> Result<()> {
     Ok(())
 }
 
-/// Recheck identity around catalog collection and advance the receipt only after native publication.
+/// Authorize standalone refreshes and incoming catalogs before preparing any output.
 fn sync(name: GuestName, expected: Option<Uuid>, incoming: bool, force: bool) -> Result<()> {
     let before = qubes::describe(&name).context(MenuCheck("identity"))?;
     ensure!(
@@ -458,6 +443,14 @@ fn sync(name: GuestName, expected: Option<Uuid>, incoming: bool, force: bool) ->
         before.assigned(local_name.as_str()) && before.running,
         "VM is not a running application VM for this GUI VM"
     );
+    let storage = MenuStorage::prepare()?;
+    refresh(storage.for_vm(&before), incoming, force)
+}
+
+/// Both worker and standalone publication require a prepared, VM-bound target.
+fn refresh(target: VmMenuStorage<'_>, incoming: bool, force: bool) -> Result<()> {
+    let before = target.vm();
+    let name = &before.name;
     let state = root()?;
     let _guard = support::lock(
         &state,
@@ -466,9 +459,9 @@ fn sync(name: GuestName, expected: Option<Uuid>, incoming: bool, force: bool) ->
     )
     .context(MenuCheck("lock"))?;
 
-    let locked = qubes::describe(&name).context(MenuCheck("locked-identity"))?;
+    let locked = qubes::describe(name).context(MenuCheck("locked-identity"))?;
     ensure!(
-        before == locked,
+        *before == locked,
         "VM changed while waiting to refresh its menus"
     );
 
@@ -488,11 +481,11 @@ fn sync(name: GuestName, expected: Option<Uuid>, incoming: bool, force: bool) ->
     };
     let bytes = match input {
         Some(bytes) => bytes,
-        None => qubes::service(&name, "qubes.GetAppmenus", None).context(MenuCheck("fetch"))?,
+        None => qubes::service(name, "qubes.GetAppmenus", None).context(MenuCheck("fetch"))?,
     };
     let menus = catalog::parse(&bytes).context(MenuCheck("catalog"))?;
-    let after = qubes::describe(&name).context(MenuCheck("final-identity"))?;
-    ensure!(before == after, "VM changed during application refresh");
+    let after = qubes::describe(name).context(MenuCheck("final-identity"))?;
+    ensure!(*before == after, "VM changed during application refresh");
     let digest = format!(
         "{hash:x}",
         hash = Sha256::digest(serde_json::to_vec(&(before.description(), &menus))?)
@@ -501,9 +494,8 @@ fn sync(name: GuestName, expected: Option<Uuid>, incoming: bool, force: bool) ->
     let receipt: Option<Receipt> = support::read(&receipt_path)?;
     let timestamp = now();
     let current_boot = boot_id()?;
-    let cache = cached_directory(&qubes::cache_root()?, &name)?.join("catalog.json");
     if !force
-        && cache.is_file()
+        && target.has_catalog()?
         && receipt.is_some_and(|r| {
             r.boot_id == current_boot
                 && r.digest == digest
@@ -514,7 +506,7 @@ fn sync(name: GuestName, expected: Option<Uuid>, incoming: bool, force: bool) ->
         return Ok(());
     }
 
-    store::publish(&before, &menus).context(MenuCheck("publication"))?;
+    target.publish(&menus).context(MenuCheck("publication"))?;
     support::save(
         &receipt_path,
         &Receipt {

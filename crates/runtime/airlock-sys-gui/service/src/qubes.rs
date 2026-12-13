@@ -44,8 +44,6 @@ pub(crate) struct Vm {
 pub(crate) struct Inventory {
     /// QubesDB identity of the GUI VM running this service.
     pub(crate) local_name: GuestName,
-    /// Local cache root chosen by this user, never by a remote VM.
-    pub(crate) basedir: PathBuf,
     /// Observed VM metadata after filtering foreign GUI assignments.
     pub(crate) domains: Vec<Vm>,
     /// Listed VMs whose assignment or metadata could not be verified this cycle.
@@ -215,11 +213,6 @@ pub(crate) fn data_home() -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Keep cached catalogs in the user's established Qubes application-menu directory.
-pub(crate) fn cache_root() -> Result<PathBuf> {
-    Ok(data_home()?.join("qubes-appmenus"))
-}
-
 /// Parse a complete VM listing while rejecting duplicate identities and missing class data.
 fn list() -> Result<BTreeMap<GuestName, String>> {
     let text = admin("dom0", "admin.vm.List", None)?;
@@ -319,7 +312,6 @@ pub(crate) fn inventory() -> Result<Inventory> {
 
     Ok(Inventory {
         local_name,
-        basedir: cache_root()?,
         domains,
         unavailable,
     })
