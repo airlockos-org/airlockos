@@ -244,6 +244,7 @@ impl Menus {
         fs::create_dir_all(&cache)?;
         common::peer_link(temporary.path(), "menu-qrexec")?;
         common::peer_link(temporary.path(), "menu-qdb")?;
+        common::peer_link(temporary.path(), "menu-journal")?;
         Ok(Self {
             temporary,
             data: json!({
@@ -286,6 +287,10 @@ impl Menus {
             .arg("menus")
             .args(arguments)
             .env("XDG_STATE_HOME", self.temporary.path().join("state"))
+            .env(
+                "AIRLOCK_SYSTEMD_CAT",
+                self.temporary.path().join("menu-journal"),
+            )
             .env(
                 "AIRLOCK_QREXEC_CLIENT_VM",
                 self.temporary.path().join("menu-qrexec"),
@@ -381,6 +386,10 @@ fn startup_panel_waits_for_current_menu_publication() -> Result<()> {
     let failed = menus.startup()?;
     assert_eq!(failed["attention"], true);
     assert_eq!(failed["guests"][0]["phase"], "failed");
+    assert_eq!(
+        fs::read_to_string(menus.temporary.path().join("menu-status"))?,
+        "AIRLOCK_APP_LAUNCH target=usr-home stage=menu check=fetch\n"
+    );
     menus.data.as_object_mut().unwrap().remove("fail");
 
     menus.run(&["reconcile"], true)?;
@@ -414,6 +423,23 @@ fn startup_panel_waits_for_current_menu_publication() -> Result<()> {
     menus.data["menus"] = json!({});
     menus.run(&["reconcile"], true)?;
     assert_eq!(menus.startup()?["complete"], true);
+    Ok(())
+}
+
+/// Parallel refreshes share new desktop directories while retaining separate VM launchers.
+#[test]
+fn first_menu_refresh_publishes_all_running_guests() -> Result<()> {
+    let mut menus = Menus::new()?;
+    menus.data["domains"] = json!([vm("usr-home", HOME, true), vm("usr-work", WORK, true)]);
+    menus.run(&["reconcile"], true)?;
+    assert_eq!(menus.calls("fetch")?.len(), 2);
+    for id in [HOME, WORK] {
+        assert!(menus.state(&format!("{id}.json")).is_file());
+        let launcher = menus.temporary.path().join(format!(
+            "data/applications/org.qubes-os.vm.{id}.example.desktop"
+        ));
+        assert!(launcher.is_file());
+    }
     Ok(())
 }
 
@@ -463,6 +489,16 @@ fn menu_inventory_rejects_ineligible_or_ambiguous_members() -> Result<()> {
     let result = common::run(&mut menus.command(&["reconcile"]), None)?;
     assert!(String::from_utf8_lossy(&result.stderr).contains("duplicate VM name"));
     assert_eq!(fs::read(menus.state("inventory.json"))?, before);
+
+    // A broken property blocks membership changes, but must not block a
+    // separate refresh whose target still passes all identity checks.
+    let mut other = vm("usr-work", WORK, true);
+    other["uuid"] = json!("");
+    menus.data["domains"] = json!([vm("usr-home", HOME, true), other]);
+    menus.run(&["reconcile"], false)?;
+    assert_eq!(fs::read(menus.state("inventory.json"))?, before);
+    menus.run(&["sync", "usr-home", "--force"], true)?;
+    menus.run(&["sync", "usr-work"], false)?;
 
     for change in [
         json!({"guivm": "other-gui"}),

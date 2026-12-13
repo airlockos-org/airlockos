@@ -117,6 +117,19 @@ struct Failure {
     detail: String,
 }
 
+/// Only local step names may cross into the Xen console. Helper errors stay in sys-gui.
+#[derive(Debug)]
+struct MenuCheck(
+    // Fixed identifier for the operation that failed.
+    &'static str,
+);
+
+impl std::fmt::Display for MenuCheck {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
 /// Inspect existing inventory, receipts and launchers without creating directories or querying Qubes.
 pub(crate) fn publication(name: &GuestName) -> Result<Publication> {
     let state = root()?;
@@ -331,6 +344,10 @@ fn reconcile() -> Result<()> {
                     let result = sync(vm.name.clone(), Some(vm.uuid), false, false);
                     if let Err(error) = result {
                         eprintln!("menu refresh for {name}: {error:#}", name = vm.name);
+                        let check = error
+                            .downcast_ref::<MenuCheck>()
+                            .map_or("validation", |c| c.0);
+                        crate::launch::journal_status(&vm.name, "menu", &format!("check={check}"));
                         let failure = Failure {
                             boot_id: boot_id().unwrap_or_default(),
                             name: vm.name.clone(),
@@ -357,14 +374,16 @@ fn reconcile() -> Result<()> {
 
 /// Recheck identity around catalog collection and advance the receipt only after native publication.
 fn sync(name: GuestName, expected: Option<Uuid>, incoming: bool, force: bool) -> Result<()> {
-    let before = qubes::describe(&name)?;
+    let before = qubes::describe(&name).context(MenuCheck("identity"))?;
     ensure!(
         before.name == name && expected.is_none_or(|id| id == before.uuid),
         "VM identity changed during application refresh"
     );
-    let inventory = qubes::inventory()?;
+    // Only reconciliation needs every VM's properties. Repeating that scan in
+    // each parallel worker makes one bad reply break an unrelated VM's menu.
+    let local_name = qubes::local_name().context(MenuCheck("gui-identity"))?;
     ensure!(
-        before.assigned(inventory.local_name.as_str()) && before.running,
+        before.assigned(local_name.as_str()) && before.running,
         "VM is not a running application VM for this GUI VM"
     );
     let state = root()?;
@@ -372,9 +391,10 @@ fn sync(name: GuestName, expected: Option<Uuid>, incoming: bool, force: bool) ->
         &state,
         &before.uuid.to_string(),
         "refresh this VM's application menus",
-    )?;
+    )
+    .context(MenuCheck("lock"))?;
 
-    let locked = qubes::describe(&name)?;
+    let locked = qubes::describe(&name).context(MenuCheck("locked-identity"))?;
     ensure!(
         before == locked,
         "VM changed while waiting to refresh its menus"
@@ -396,10 +416,10 @@ fn sync(name: GuestName, expected: Option<Uuid>, incoming: bool, force: bool) ->
     };
     let bytes = match input {
         Some(bytes) => bytes,
-        None => qubes::service(&name, "qubes.GetAppmenus", None)?,
+        None => qubes::service(&name, "qubes.GetAppmenus", None).context(MenuCheck("fetch"))?,
     };
-    let menus = catalog::parse(&bytes)?;
-    let after = qubes::describe(&name)?;
+    let menus = catalog::parse(&bytes).context(MenuCheck("catalog"))?;
+    let after = qubes::describe(&name).context(MenuCheck("final-identity"))?;
     ensure!(before == after, "VM changed during application refresh");
     let digest = format!(
         "{hash:x}",
@@ -409,7 +429,7 @@ fn sync(name: GuestName, expected: Option<Uuid>, incoming: bool, force: bool) ->
     let receipt: Option<Receipt> = support::read(&receipt_path)?;
     let timestamp = now();
     let current_boot = boot_id()?;
-    let cache = cached_directory(&inventory.basedir, &name)?.join("catalog.json");
+    let cache = cached_directory(&qubes::cache_root()?, &name)?.join("catalog.json");
     if !force
         && cache.is_file()
         && receipt.is_some_and(|r| {
@@ -422,7 +442,7 @@ fn sync(name: GuestName, expected: Option<Uuid>, incoming: bool, force: bool) ->
         return Ok(());
     }
 
-    store::publish(&before, &menus)?;
+    store::publish(&before, &menus).context(MenuCheck("publication"))?;
     support::save(
         &receipt_path,
         &Receipt {

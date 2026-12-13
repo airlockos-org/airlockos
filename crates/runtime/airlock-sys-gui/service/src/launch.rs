@@ -63,14 +63,10 @@ fn journal(identifier: &str, message: Vec<u8>) {
 }
 
 /// Publish bounded launch outcomes for collection without including helper output.
-fn journal_status(request: &Request, stage: &str, detail: &str) {
+pub(super) fn journal_status(target: &GuestName, stage: &str, detail: &str) {
     journal(
         "airlock-app-launch-status",
-        format!(
-            "AIRLOCK_APP_LAUNCH target={} stage={stage} {detail}\n",
-            request.target
-        )
-        .into_bytes(),
+        format!("AIRLOCK_APP_LAUNCH target={target} stage={stage} {detail}\n").into_bytes(),
     );
 }
 
@@ -193,7 +189,7 @@ fn application(request: &Request, service: &str) -> Result<Output> {
 pub(crate) fn execute(request: Request) -> Result<u8> {
     let mut log = Vec::new();
     if let Err(failure) = ready(&request, &mut log) {
-        journal_status(&request, "readiness", &failure);
+        journal_status(&request.target, "readiness", &failure);
         report(
             &request,
             log,
@@ -219,7 +215,7 @@ pub(crate) fn execute(request: Request) -> Result<u8> {
             Ok(token) => Some(token),
             Err(error) => {
                 append(&mut log, format!("{error:#}\n").as_bytes());
-                journal_status(&request, "workspace", "check=reservation");
+                journal_status(&request.target, "workspace", "check=reservation");
                 report(
                     &request,
                     log,
@@ -262,7 +258,7 @@ pub(crate) fn execute(request: Request) -> Result<u8> {
         }
     };
     if code != 0 {
-        journal_status(&request, "application", &format!("exit={code}"));
+        journal_status(&request.target, "application", &format!("exit={code}"));
         if let Some(token) = reservation
             && let Err(error) = workspace::cancel(token)
         {

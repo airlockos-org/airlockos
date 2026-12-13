@@ -23,6 +23,22 @@ use uuid::Uuid;
 /// Icon filenames are local content hashes, not paths supplied by application VMs.
 type IconCache = BTreeMap<String, String>;
 
+/// Parallel first-boot workers share the icon and launcher parents. If another
+/// worker won the race, validate its entry without following a symlink.
+fn create_missing(path: &Path) -> Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            ensure!(
+                fs::symlink_metadata(path)?.is_dir(),
+                "desktop path must be a real directory: {path:?}"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Create a directory only through real directories, rejecting redirected cache or publication paths.
 fn directory(path: &Path) -> Result<()> {
     ensure!(path.is_absolute(), "desktop directory must be absolute");
@@ -39,7 +55,7 @@ fn directory(path: &Path) -> Result<()> {
                 metadata.is_dir(),
                 "desktop path must be a real directory: {current:?}"
             ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&current)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => create_missing(&current)?,
             Err(error) => return Err(error.into()),
         }
     }
@@ -390,4 +406,27 @@ pub(super) fn remove(name: &GuestName) -> Result<()> {
     prune_icons(&root, &IconCache::new())?;
     fs::remove_dir(root)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Force the collision after the missing-path observation without relying on thread timing.
+    #[test]
+    fn concurrent_creation_accepts_only_real_directories() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("applications");
+        fs::create_dir(&path)?;
+        create_missing(&path)?;
+
+        fs::remove_dir(&path)?;
+        std::os::unix::fs::symlink(root.path(), &path)?;
+        assert!(create_missing(&path).is_err());
+
+        fs::remove_file(&path)?;
+        fs::write(&path, b"existing file")?;
+        assert!(create_missing(&path).is_err());
+        Ok(())
+    }
 }

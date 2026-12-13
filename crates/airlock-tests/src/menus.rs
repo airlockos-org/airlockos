@@ -22,6 +22,14 @@ pub fn execute(configuration: &Path, program: &str, arguments: &[String]) -> Res
     let directory = configuration.parent().context("menu fixture directory")?;
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
+    if program == "menu-journal" {
+        ensure!(
+            arguments == ["-t", "airlock-app-launch-status"],
+            "unexpected journal tag"
+        );
+        fs::write(directory.join("menu-status"), input)?;
+        return Ok(());
+    }
     if program == "menu-qdb" {
         ensure!(arguments == ["/name"], "unexpected QubesDB key");
         println!(
@@ -46,11 +54,9 @@ pub fn execute(configuration: &Path, program: &str, arguments: &[String]) -> Res
         .create(true)
         .append(true)
         .open(directory.join("calls.jsonl"))?;
-    writeln!(
-        calls,
-        "{}",
-        json!({"operation": operation, "names": [name], "args": arguments, "input": String::from_utf8_lossy(&input)})
-    )?;
+    // Concurrent menu workers append to the same trace. Serialize before writing.
+    let call = json!({"operation": operation, "names": [name], "args": arguments, "input": String::from_utf8_lossy(&input)});
+    calls.write_all(format!("{call}\n").as_bytes())?;
     ensure!(data["fail"] != operation, "Qubes API unavailable");
     let rows = data["domains"].as_array().context("VM observations")?;
     let row = rows.iter().find(|row| row["name"] == *name);
