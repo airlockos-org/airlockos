@@ -294,6 +294,27 @@ pub fn sync(path: &Path) -> Result<()> {
 
 /// Wait briefly for a named user operation and preserve verified contention diagnostics.
 pub fn lock(root: &Path, key: &str, reason: &str) -> Result<OperationLock> {
+    lock_for(root, key, reason, Duration::from_secs(15))
+}
+
+/// Skip an operation already owned by a peer without delaying independent work.
+pub fn try_lock(root: &Path, key: &str, reason: &str) -> Result<Option<OperationLock>> {
+    match lock_for(root, key, reason, Duration::ZERO) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(error)
+            if matches!(
+                error.downcast_ref::<airlock_nix_core::Error>(),
+                Some(airlock_nix_core::Error::Busy { .. })
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Bound contention while preserving the original owner diagnostics.
+fn lock_for(root: &Path, key: &str, reason: &str, timeout: Duration) -> Result<OperationLock> {
     directory(root)?;
     let store = StateStore::initialize(root)?;
     let owner = OperationOwner::new(
@@ -302,7 +323,7 @@ pub fn lock(root: &Path, key: &str, reason: &str) -> Result<OperationLock> {
         OperationKind::Maintenance,
     )?;
     let key = key.parse()?;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + timeout;
     loop {
         match store.try_operation(&key, owner.clone()) {
             Ok(guard) => return Ok(guard),

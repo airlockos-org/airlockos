@@ -422,6 +422,16 @@ fn startup_panel_waits_for_current_menu_publication() -> Result<()> {
         false,
         "missing launchers cannot count as available"
     );
+    menus.run(&["reconcile"], true)?;
+    assert!(menus.launcher(HOME).is_file());
+    assert_eq!(menus.startup()?["complete"], true);
+
+    fs::write(&receipt_path, b"{")?;
+    let damaged = menus.startup()?;
+    assert_eq!(damaged["guests"][0]["phase"], "failed");
+    assert_eq!(damaged["guests"][1]["phase"], "ready");
+    menus.run(&["reconcile"], true)?;
+    assert_eq!(menus.startup()?["complete"], true);
 
     // A valid empty catalog is complete, rather than an endless spinner for a service-only VM.
     menus.data["menus"] = json!({});
@@ -475,6 +485,27 @@ fn menu_refresh_isolates_unavailable_guests() -> Result<()> {
     assert!(!menus.cache("usr-work").exists());
     assert!(!menus.launcher(OTHER).exists());
     assert!(!menus.cache("orphan").exists());
+
+    // A standalone refresh may still own home when the next scan begins.
+    let guard = airlock_vm_service::support::lock(&menus.state(""), HOME, "refresh home")?;
+    menus.data["domains"] = json!([home, vm("usr-work", WORK, true)]);
+    menus.data["menus"] = json!({"example.desktop": {"Name":"Example"}});
+    menus.run(&["reconcile"], true)?;
+    assert!(menus.launcher(WORK).is_file());
+    assert!(!menus.launcher(HOME).exists());
+    drop(guard);
+
+    // Stopped guests have no fresh catalog to replace a damaged cache.
+    fs::write(menus.cache("usr-home/catalog.json"), b"{")?;
+    menus.data["domains"][0]["running"] = json!(false);
+    menus.data["domains"][1] = vm("usr-other", OTHER, true);
+    menus.run(&["reconcile"], true)?;
+    assert!(menus.launcher(OTHER).is_file());
+    assert!(menus.state(&format!("{HOME}.error.json")).is_file());
+    menus.data["domains"][0]["running"] = json!(true);
+    menus.run(&["reconcile"], true)?;
+    assert!(menus.launcher(HOME).is_file());
+    assert_eq!(menus.startup()?["complete"], true);
     Ok(())
 }
 

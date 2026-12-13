@@ -7,8 +7,8 @@ use super::{
     icons,
 };
 use crate::qubes::{self, Vm};
-use airlock_nix_core::identity::GuestName;
-use airlock_vm_service::appmenus::valid_id;
+use airlock_nix_core::{identity::GuestName, state::OperationLock};
+use airlock_vm_service::{appmenus::valid_id, support};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -36,6 +36,34 @@ pub(super) struct MenuStorage {
     catalogs: Directory,
 }
 
+/// Keep the exact VM identity locked until its receipt has been saved.
+pub(super) struct LockedVm<'a> {
+    // Trusted assignment that determines the UUID lock and all output names.
+    vm: &'a Vm,
+    // Borrowed targets cannot outlive kernel exclusion for this UUID.
+    _guard: OperationLock,
+}
+
+impl<'a> LockedVm<'a> {
+    const REASON: &'static str = "refresh this VM's application menus";
+
+    /// Background reconciliation can defer a busy VM to the next pass.
+    pub(super) fn try_lock(state: &Path, vm: &'a Vm) -> Result<Option<Self>> {
+        Ok(
+            support::try_lock(state, &vm.uuid.to_string(), Self::REASON)?
+                .map(|guard| Self { vm, _guard: guard }),
+        )
+    }
+
+    /// An explicit request waits for its own VM or reports contention to the caller.
+    pub(super) fn lock(state: &Path, vm: &'a Vm) -> Result<Self> {
+        Ok(Self {
+            vm,
+            _guard: support::lock(state, &vm.uuid.to_string(), Self::REASON)?,
+        })
+    }
+}
+
 /// A worker can publish only for the VM selected before dispatch.
 pub(super) struct VmMenuStorage<'a> {
     // The exact inventory observation rechecked under the VM lock and before publication.
@@ -60,9 +88,12 @@ impl MenuStorage {
         self.catalogs.path()
     }
 
-    /// Bind a worker to one trusted guest without touching its private files before locking.
-    pub(super) fn for_vm<'a>(&'a self, vm: &'a Vm) -> VmMenuStorage<'a> {
-        VmMenuStorage { vm, storage: self }
+    /// The target borrows both the prepared storage and the guest lock.
+    pub(super) fn for_vm<'a>(&'a self, locked: &'a LockedVm<'_>) -> VmMenuStorage<'a> {
+        VmMenuStorage {
+            vm: locked.vm,
+            storage: self,
+        }
     }
 }
 
@@ -85,7 +116,7 @@ fn selected(description: &Description, id: &str) -> bool {
 }
 
 /// Require a matching cached VM identity and every selected launcher, including an intentionally empty catalog.
-pub(super) fn available(description: &Description) -> Result<bool> {
+pub(super) fn available(description: &Description, digest: &str) -> Result<bool> {
     let path = super::cached_directory(&qubes::data_home()?.join(CATALOGS), &description.name)?;
     let Some(bytes) = read(&path.join("vm.json"))? else {
         return Ok(false);
@@ -97,10 +128,13 @@ pub(super) fn available(description: &Description) -> Result<bool> {
     {
         return Ok(false);
     }
-    if read(&path.join("catalog.json"))?.is_none() {
+    let Some(bytes) = read(&path.join("catalog.json"))? else {
+        return Ok(false);
+    };
+    let menus = cached_catalog(&bytes)?;
+    if super::digest(&cached, &menus)? != digest {
         return Ok(false);
     }
-    let menus = cached_catalog(&path)?;
     let applications = qubes::data_home()?.join("applications");
     let prefix = prefix(description.uuid);
     for id in menus.keys().filter(|id| selected(description, id)) {
@@ -229,9 +263,8 @@ fn render(
 }
 
 /// Load a saved validated catalog without allowing user cache corruption to introduce new command syntax.
-fn cached_catalog(path: &Path) -> Result<Catalog> {
-    let bytes = read(&path.join("catalog.json"))?.context("missing cached application catalog")?;
-    let menus: Catalog = serde_json::from_slice(&bytes)?;
+fn cached_catalog(bytes: &[u8]) -> Result<Catalog> {
+    let menus: Catalog = serde_json::from_slice(bytes)?;
     let mut wire = String::new();
 
     for (id, fields) in &menus {
@@ -259,13 +292,41 @@ impl VmMenuStorage<'_> {
         self.vm
     }
 
-    /// Check cache freshness without creating this guest's catalog.
-    pub(super) fn has_catalog(&self) -> Result<bool> {
-        Ok(
-            super::cached_directory(self.storage.catalogs.path()?, &self.vm.name)?
-                .join("catalog.json")
-                .is_file(),
-        )
+    /// Retry a guest's rename or selection change until its own
+    /// cached metadata records success. Never render another UUID's catalog.
+    pub(super) fn regenerate(&self) -> Result<()> {
+        let description = self.vm.description();
+        let path = super::cached_directory(self.storage.catalog_root()?, &description.name)?;
+        let Some(bytes) = read(&path.join("vm.json"))? else {
+            return Ok(());
+        };
+        let previous: Description = serde_json::from_slice(&bytes)?;
+        ensure!(
+            previous.uuid == description.uuid,
+            "cached menu owner changed"
+        );
+        if previous == description {
+            return Ok(());
+        }
+
+        let bytes =
+            read(&path.join("catalog.json"))?.context("missing cached application catalog")?;
+        let menus = cached_catalog(&bytes)?;
+        let cache = self.storage.catalogs.child(description.name.as_str())?;
+        let icon_root = self.storage.icons.child(description.uuid.to_string())?;
+        let icons = cached_icons(cache.path()?, icon_root.path()?)?;
+        ensure!(
+            qubes::describe(&description.name)? == *self.vm,
+            "VM changed before menu regeneration"
+        );
+        render(
+            &self.storage.applications,
+            &icon_root,
+            &description,
+            &menus,
+            &icons,
+        )?;
+        cache.write("vm.json", &serde_json::to_vec(&description)?)
     }
 
     /// Refresh icons under a total time/byte budget, recheck trusted identity, then publish files and cache metadata.
@@ -274,7 +335,13 @@ impl VmMenuStorage<'_> {
         let description = vm.description();
         let cache = self.storage.catalogs.child(vm.name.as_str())?;
         let icon_root = self.storage.icons.child(vm.uuid.to_string())?;
-        let mut icons = cached_icons(cache.path()?, icon_root.path()?)?;
+        let mut icons = cached_icons(cache.path()?, icon_root.path()?).unwrap_or_else(|error| {
+            eprintln!(
+                "rebuilding icon cache for {name}: {error:#}",
+                name = vm.name
+            );
+            IconCache::new()
+        });
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut pending = BTreeMap::new();
         let mut bytes = 0;
@@ -363,27 +430,27 @@ impl MenuStorage {
         Ok(())
     }
 
-    /// Re-render cached applications for a rename or selection change, including when the VM is stopped.
-    pub(super) fn regenerate(&mut self, description: &Description) -> Result<()> {
-        let cache = self.catalogs.child(description.name.as_str())?;
-        let icon_root = self.icons.child(description.uuid.to_string())?;
-        let menus = cached_catalog(cache.path()?)?;
-        let icons = cached_icons(cache.path()?, icon_root.path()?)?;
-        ensure!(
-            qubes::describe(&description.name)?.description() == *description,
-            "VM changed before menu regeneration"
-        );
-
-        render(&self.applications, &icon_root, description, &menus, &icons)?;
-        cache.write("vm.json", &serde_json::to_vec(description)?)
+    /// Include standalone publications absent from the previous inventory
+    /// when locking retired identities.
+    pub(super) fn cached_owner(&self, name: &GuestName) -> Result<Option<Uuid>> {
+        let path = super::cached_directory(self.catalog_root()?, name)?;
+        read(&path.join("vm.json"))?
+            .map(|bytes| {
+                let description: Description = serde_json::from_slice(&bytes)?;
+                Ok(description.uuid)
+            })
+            .transpose()
     }
 
     /// Remove a retired catalog and withdraw only the launchers owned by its saved UUID.
-    pub(super) fn remove(&mut self, name: &GuestName) -> Result<()> {
+    pub(super) fn remove(&mut self, name: &GuestName, owner: Option<Uuid>) -> Result<()> {
         let path = super::cached_directory(self.catalogs.path()?, name)?;
-        if let Some(bytes) = read(&path.join("vm.json"))? {
-            let description: Description = serde_json::from_slice(&bytes)?;
-            self.withdraw(description.uuid)?;
+        ensure!(
+            self.cached_owner(name)? == owner,
+            "retired menu owner changed"
+        );
+        if let Some(owner) = owner {
+            self.withdraw(owner)?;
         }
         if path.try_exists()? {
             fs::remove_dir_all(path)?;

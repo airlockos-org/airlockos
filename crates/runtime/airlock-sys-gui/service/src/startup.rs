@@ -1,5 +1,6 @@
 //! Read dom0's existing boot-status RPC without starting guests or changing control policy.
 
+use crate::menus::Publication;
 use airlock_machine_core::boot::status::{BootStatus, DesktopStatus, GuestState};
 use airlock_nix_core::identity::GuestName;
 use airlock_vm_service::support;
@@ -111,14 +112,15 @@ pub(crate) fn panel_status() -> Result<()> {
         }
         .to_owned();
         if guest.applications && guest.phase == GuestState::Ready {
-            let publication = crate::menus::publication(&guest.name)?;
-            if !publication.available {
-                if let Some(error) = publication.error {
-                    phase = PanelPhase::Failed;
-                    detail = error;
-                } else {
+            match crate::menus::publication(&guest.name) {
+                Publication::Available => (),
+                Publication::Loading => {
                     phase = PanelPhase::Loading;
                     detail = "Loading applications".into();
+                }
+                Publication::Failed(error) => {
+                    phase = PanelPhase::Failed;
+                    detail = error;
                 }
             }
         }

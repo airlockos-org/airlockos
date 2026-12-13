@@ -1,7 +1,7 @@
 //! Coordinate Qubes inventory discovery and per-VM menu refreshes without starting VMs.
 //! Native validation and publication retain the existing Qubes transport and desktop identities.
 
-use self::store::{MenuStorage, VmMenuStorage};
+use self::store::{LockedVm, MenuStorage, VmMenuStorage};
 use crate::qubes::{self, Vm};
 use airlock_nix_core::identity::GuestName;
 use airlock_vm_service::support;
@@ -96,12 +96,41 @@ struct Receipt {
     updated: f64,
 }
 
-/// Read-only publication evidence used by the startup panel.
-pub(crate) struct Publication {
-    /// All selected launchers have been published for the current VM identity.
-    pub(crate) available: bool,
-    /// Latest failed refresh, retained only while applications remain unavailable.
-    pub(crate) error: Option<String>,
+impl Receipt {
+    /// A recent digest can skip publication only while all selected launchers
+    /// and the matching cached catalog still exist.
+    fn reusable(&self, path: &Path, description: &Description) -> Result<bool> {
+        let Some(previous) = support::read::<Self>(path)? else {
+            return Ok(false);
+        };
+        Ok(previous.boot_id == self.boot_id
+            && previous.digest == self.digest
+            && previous.updated <= self.updated
+            && self.updated - previous.updated < 300.0
+            && store::available(description, &self.digest)?)
+    }
+}
+
+/// Per-guest evidence for the startup panel. A failed local read cannot
+/// invalidate the host status or hide another guest.
+pub(crate) enum Publication {
+    /// Every selected launcher matches this boot's successful publication.
+    Available,
+    /// No complete publication or known failure yet.
+    Loading,
+    /// Local publication failed for this guest.
+    Failed(
+        // Bounded explanation for the startup panel.
+        String,
+    ),
+}
+
+/// Bind the receipt to both trusted metadata and the exact validated catalog.
+fn digest(description: &Description, menus: &catalog::Catalog) -> Result<String> {
+    Ok(format!(
+        "{hash:x}",
+        hash = Sha256::digest(serde_json::to_vec(&(description, menus))?)
+    ))
 }
 
 /// A failed lookup may have no trusted UUID yet. Names here are only for reporting.
@@ -141,7 +170,14 @@ impl std::fmt::Display for MenuCheck {
 }
 
 /// Inspect existing inventory, receipts and launchers without creating directories or querying Qubes.
-pub(crate) fn publication(name: &GuestName) -> Result<Publication> {
+pub(crate) fn publication(name: &GuestName) -> Publication {
+    inspect(name).unwrap_or_else(|error| {
+        eprintln!("reading application menu state for {name}: {error:#}");
+        Publication::Failed("Could not verify cached applications. Retrying automatically.".into())
+    })
+}
+
+fn inspect(name: &GuestName) -> Result<Publication> {
     let state = root()?;
     let current_boot = boot_id()?;
     if let Some(failures) =
@@ -149,36 +185,35 @@ pub(crate) fn publication(name: &GuestName) -> Result<Publication> {
         && failures.boot_id == current_boot
         && failures.names.contains(name)
     {
-        return Ok(Publication {
-            available: false,
-            error: Some(
-                "Could not verify application menu details. Retrying automatically.".into(),
-            ),
-        });
+        return Ok(Publication::Failed(
+            "Could not verify application menu details. Retrying automatically.".into(),
+        ));
     }
     let inventory: BTreeMap<Uuid, Description> =
         support::read(&state.join("inventory.json"))?.unwrap_or_default();
     let Some(vm) = inventory.values().find(|vm| vm.name == *name) else {
-        return Ok(Publication {
-            available: false,
-            error: None,
-        });
+        return Ok(Publication::Loading);
     };
-    let receipt: Option<Receipt> =
-        support::read(&state.join(format!("{uuid}.json", uuid = vm.uuid)))?;
-    let available =
-        receipt.is_some_and(|receipt| receipt.boot_id == current_boot) && store::available(vm)?;
+    if let Some(receipt) =
+        support::read::<Receipt>(&state.join(format!("{uuid}.json", uuid = vm.uuid)))?
+        && receipt.boot_id == current_boot
+        && store::available(vm, &receipt.digest)?
+    {
+        return Ok(Publication::Available);
+    }
+
     let failure: Option<Failure> =
         support::read(&state.join(format!("{uuid}.error.json", uuid = vm.uuid)))?;
-    let error = failure
-        .filter(|failure| {
-            !available
-                && failure.boot_id == current_boot
+    Ok(match failure {
+        Some(failure)
+            if failure.boot_id == current_boot
                 && failure.name == *name
-                && failure.uuid == vm.uuid
-        })
-        .map(|failure| failure.detail);
-    Ok(Publication { available, error })
+                && failure.uuid == vm.uuid =>
+        {
+            Publication::Failed(failure.detail)
+        }
+        _ => Publication::Loading,
+    })
 }
 
 /// Locate the user-owned coordinator state and operation locks.
@@ -261,6 +296,80 @@ fn merge_partial(
     }
 }
 
+/// Only moves and withdrawals need locks across identities. If one is busy,
+/// defer the membership changes together and refresh compatible guests now.
+fn reconcile_membership(
+    state: &Path,
+    storage: &mut MenuStorage,
+    previous: &BTreeMap<Uuid, Description>,
+    current: &BTreeMap<Uuid, Description>,
+) -> Result<bool> {
+    let basedir = storage.catalog_root()?;
+    let mut removed = previous
+        .iter()
+        .filter(|(id, _)| !current.contains_key(*id))
+        .map(|(_, v)| v.name.clone())
+        .collect::<BTreeSet<_>>();
+    let renamed = current
+        .iter()
+        .filter_map(|(id, v)| {
+            previous
+                .get(id)
+                .filter(|old| old.name != v.name)
+                .map(|old| (old.name.clone(), v.name.clone()))
+        })
+        .collect::<Vec<_>>();
+    let wanted = current
+        .values()
+        .map(|v| v.name.clone())
+        .collect::<BTreeSet<_>>();
+    let old_names = renamed.iter().map(|(old, _)| old).collect::<BTreeSet<_>>();
+    for entry in fs::read_dir(basedir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if let Ok(name) = entry.file_name().to_string_lossy().parse::<GuestName>()
+            && !wanted.contains(&name)
+            && !old_names.contains(&name)
+        {
+            removed.insert(name);
+        }
+    }
+
+    // The old and new occupants of a reused name must both be excluded.
+    let mut affected = previous
+        .values()
+        .chain(current.values())
+        .filter(|vm| removed.contains(&vm.name) || old_names.contains(&vm.name))
+        .map(|vm| vm.uuid)
+        .collect::<BTreeSet<_>>();
+    let mut retirements = Vec::new();
+    for name in removed {
+        let owner = storage.cached_owner(&name)?;
+        if let Some(owner) = owner {
+            affected.insert(owner);
+        }
+        retirements.push((name, owner));
+    }
+    let mut guards = Vec::new();
+    for id in affected {
+        let Some(guard) =
+            support::try_lock(state, &id.to_string(), "reconcile one VM's menu membership")?
+        else {
+            return Ok(false);
+        };
+        guards.push(guard);
+    }
+    for (name, owner) in retirements {
+        storage.remove(&name, owner)?;
+    }
+    for (old, new) in renamed {
+        storage.rename_cached(&old, &new)?;
+    }
+    Ok(true)
+}
+
 /// Reconcile membership under the inventory lock, then refresh verified running VMs independently.
 fn reconcile() -> Result<()> {
     let state = root()?;
@@ -295,76 +404,24 @@ fn reconcile() -> Result<()> {
         "cached menu inventory identity mismatch"
     );
     let mut storage = MenuStorage::prepare()?;
-    let basedir = storage.catalog_root()?;
-    if !inventory.unavailable.is_empty() {
+    // A conflict or unreadable retired cache must still be reported, but
+    // compatible guests can refresh before the coordinator returns the error.
+    let membership = if inventory.unavailable.is_empty() {
+        reconcile_membership(&state, &mut storage, &previous, &current)
+    } else {
+        Ok(false)
+    };
+    let complete = matches!(membership, Ok(true));
+    if complete {
+        support::save(&state.join("inventory.json"), &current)?;
+    } else {
         merge_partial(
             &mut previous,
             &mut current,
             &mut inventory.unavailable,
-            basedir,
+            storage.catalog_root()?,
         );
         support::save(&state.join("inventory.json"), &previous)?;
-    } else {
-        let identities = previous
-            .keys()
-            .chain(current.keys())
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let mut guards = Vec::new();
-        for id in identities {
-            guards.push(support::lock(
-                &state,
-                &id.to_string(),
-                "reconcile one VM's menu membership",
-            )?);
-        }
-        let mut removed = previous
-            .iter()
-            .filter(|(id, _)| !current.contains_key(*id))
-            .map(|(_, v)| v.name.clone())
-            .collect::<BTreeSet<_>>();
-        let renamed = current
-            .iter()
-            .filter_map(|(id, v)| {
-                previous
-                    .get(id)
-                    .filter(|old| old.name != v.name)
-                    .map(|old| (old.name.clone(), v.name.clone()))
-            })
-            .collect::<Vec<_>>();
-        let wanted = current
-            .values()
-            .map(|v| v.name.clone())
-            .collect::<BTreeSet<_>>();
-        let old_names = renamed.iter().map(|(old, _)| old).collect::<BTreeSet<_>>();
-        for entry in fs::read_dir(basedir)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            if let Ok(name) = entry.file_name().to_string_lossy().parse::<GuestName>()
-                && !wanted.contains(&name)
-                && !old_names.contains(&name)
-            {
-                removed.insert(name);
-            }
-        }
-        for name in removed {
-            storage.remove(&name)?;
-        }
-        for (old, new) in renamed {
-            storage.rename_cached(&old, &new)?;
-        }
-        for (id, vm) in &current {
-            if previous.get(id) != Some(vm)
-                && cached_directory(storage.catalog_root()?, &vm.name)?
-                    .join("catalog.json")
-                    .is_file()
-            {
-                storage.regenerate(vm)?;
-            }
-        }
-        support::save(&state.join("inventory.json"), &current)?;
     }
 
     let failures = DiscoveryFailures {
@@ -379,26 +436,26 @@ fn reconcile() -> Result<()> {
 
     // Partial discovery can defer a rename. Only dispatch the exact name and
     // UUID admitted above, never a retained entry from the previous scan.
-    let running = inventory
+    let targets = inventory
         .domains
         .iter()
         .filter(|vm| {
-            vm.running
+            (vm.running || complete)
                 && current
                     .get(&vm.uuid)
                     .is_some_and(|entry| entry.name == vm.name)
         })
         .collect::<Vec<_>>();
     // Each helper owns its Qubes client and deadline; refreshes hold separate VM locks.
-    for batch in running.chunks(4) {
+    for batch in targets.chunks(4) {
         std::thread::scope(|scope| {
             for &vm in batch {
-                let target = storage.for_vm(vm);
+                let storage = &storage;
                 let state = &state;
                 scope.spawn(move || {
                     // Keep helper cleanup in this process. Killing an outer worker
                     // would orphan an adapter that owns its own process group.
-                    let result = refresh(target, false, false);
+                    let result = reconcile_vm(state, storage, vm);
                     if let Err(error) = result {
                         eprintln!("menu refresh for {name}: {error:#}", name = vm.name);
                         let check = error
@@ -426,7 +483,29 @@ fn reconcile() -> Result<()> {
             }
         });
     }
-    Ok(())
+    membership.map(|_| ())
+}
+
+/// A periodic pass never waits behind a peer. A stopped VM can only
+/// re-render its own existing cache and cannot trigger an application RPC.
+fn reconcile_vm(state: &Path, storage: &MenuStorage, vm: &Vm) -> Result<()> {
+    let Some(locked) = LockedVm::try_lock(state, vm).context(MenuCheck("lock"))? else {
+        return Ok(());
+    };
+    let target = storage.for_vm(&locked);
+    // Preserve a rename or changed selection even when the live fetch fails.
+    // A running guest can repair a broken cache with a fresh catalog.
+    let cached = target.regenerate().context(MenuCheck("cached-catalog"));
+    if !vm.running {
+        return cached;
+    }
+    if let Err(error) = cached {
+        eprintln!(
+            "rebuilding cached menu for {name}: {error:#}",
+            name = vm.name
+        );
+    }
+    refresh(target, false, false)
 }
 
 /// Authorize standalone refreshes and incoming catalogs before preparing any output.
@@ -444,7 +523,8 @@ fn sync(name: GuestName, expected: Option<Uuid>, incoming: bool, force: bool) ->
         "VM is not a running application VM for this GUI VM"
     );
     let storage = MenuStorage::prepare()?;
-    refresh(storage.for_vm(&before), incoming, force)
+    let locked = LockedVm::lock(&root()?, &before).context(MenuCheck("lock"))?;
+    refresh(storage.for_vm(&locked), incoming, force)
 }
 
 /// Both worker and standalone publication require a prepared, VM-bound target.
@@ -452,13 +532,6 @@ fn refresh(target: VmMenuStorage<'_>, incoming: bool, force: bool) -> Result<()>
     let before = target.vm();
     let name = &before.name;
     let state = root()?;
-    let _guard = support::lock(
-        &state,
-        &before.uuid.to_string(),
-        "refresh this VM's application menus",
-    )
-    .context(MenuCheck("lock"))?;
-
     let locked = qubes::describe(name).context(MenuCheck("locked-identity"))?;
     ensure!(
         *before == locked,
@@ -486,35 +559,24 @@ fn refresh(target: VmMenuStorage<'_>, incoming: bool, force: bool) -> Result<()>
     let menus = catalog::parse(&bytes).context(MenuCheck("catalog"))?;
     let after = qubes::describe(name).context(MenuCheck("final-identity"))?;
     ensure!(*before == after, "VM changed during application refresh");
-    let digest = format!(
-        "{hash:x}",
-        hash = Sha256::digest(serde_json::to_vec(&(before.description(), &menus))?)
-    );
+    let description = before.description();
+    let digest = digest(&description, &menus)?;
     let receipt_path = state.join(format!("{uuid}.json", uuid = before.uuid));
-    let receipt: Option<Receipt> = support::read(&receipt_path)?;
-    let timestamp = now();
-    let current_boot = boot_id()?;
-    if !force
-        && target.has_catalog()?
-        && receipt.is_some_and(|r| {
-            r.boot_id == current_boot
-                && r.digest == digest
-                && r.updated <= timestamp
-                && timestamp - r.updated < 300.0
-        })
-    {
-        return Ok(());
+    let receipt = Receipt {
+        boot_id: boot_id()?,
+        digest,
+        updated: now(),
+    };
+    if !force {
+        match receipt.reusable(&receipt_path, &description) {
+            Ok(true) => return Ok(()),
+            Ok(false) => (),
+            Err(error) => eprintln!("rebuilding menu cache for {name}: {error:#}"),
+        }
     }
 
     target.publish(&menus).context(MenuCheck("publication"))?;
-    support::save(
-        &receipt_path,
-        &Receipt {
-            boot_id: current_boot,
-            digest,
-            updated: timestamp,
-        },
-    )
+    support::save(&receipt_path, &receipt)
 }
 
 /// Dispatch local operations or consume a catalog from its authenticated Qubes RPC caller.
