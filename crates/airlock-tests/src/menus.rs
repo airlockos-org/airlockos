@@ -61,6 +61,7 @@ pub fn execute(configuration: &Path, program: &str, arguments: &[String]) -> Res
     let rows = data["domains"].as_array().context("VM observations")?;
     let row = rows.iter().find(|row| row["name"] == *name);
     let payload = match service {
+        "admin.vm.List" if data["fail"] == "empty-inventory" => String::new(),
         "admin.vm.List" => {
             let guests = rows
                 .iter()

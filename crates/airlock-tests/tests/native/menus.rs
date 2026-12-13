@@ -480,9 +480,12 @@ fn menu_inventory_rejects_ineligible_or_ambiguous_members() -> Result<()> {
     let mut menus = Menus::new()?;
     menus.run(&["reconcile"], true)?;
     let before = fs::read(menus.state("inventory.json"))?;
-    menus.data["fail"] = json!("inventory");
-    menus.run(&["reconcile"], false)?;
-    assert_eq!(fs::read(menus.state("inventory.json"))?, before);
+    for failure in ["inventory", "empty-inventory"] {
+        menus.data["fail"] = json!(failure);
+        menus.run(&["reconcile"], false)?;
+        assert_eq!(fs::read(menus.state("inventory.json"))?, before);
+        assert!(menus.cache("usr-home/catalog.json").is_file());
+    }
     menus.data.as_object_mut().unwrap().remove("fail");
     menus.data["domains"] = json!([vm("usr-home", HOME, true), vm("usr-home", WORK, true)]);
     menus.persist()?;
@@ -490,13 +493,18 @@ fn menu_inventory_rejects_ineligible_or_ambiguous_members() -> Result<()> {
     assert!(String::from_utf8_lossy(&result.stderr).contains("duplicate VM name"));
     assert_eq!(fs::read(menus.state("inventory.json"))?, before);
 
-    // A broken property blocks membership changes, but must not block a
-    // separate refresh whose target still passes all identity checks.
+    menus.data["domains"] = json!([vm("usr-home", HOME, true), vm("usr-work", HOME, true)]);
+    menus.run(&["reconcile"], false)?;
+    assert_eq!(fs::read(menus.state("inventory.json"))?, before);
+
+    // A broken property must not block automatic or explicit refresh of a
+    // separate target that still passes all identity checks.
     let mut other = vm("usr-work", WORK, true);
     other["uuid"] = json!("");
     menus.data["domains"] = json!([vm("usr-home", HOME, true), other]);
-    menus.run(&["reconcile"], false)?;
+    menus.run(&["reconcile"], true)?;
     assert_eq!(fs::read(menus.state("inventory.json"))?, before);
+    assert_eq!(menus.calls("fetch")?.len(), 2);
     menus.run(&["sync", "usr-home", "--force"], true)?;
     menus.run(&["sync", "usr-work"], false)?;
 
@@ -518,6 +526,82 @@ fn menu_inventory_rejects_ineligible_or_ambiguous_members() -> Result<()> {
         assert_eq!(menus.read("inventory.json")?, json!({}));
         assert!(menus.calls("fetch")?.is_empty());
     }
+    Ok(())
+}
+
+/// A failed first lookup cannot starve new menus or authorize later cleanup of cached ones.
+#[test]
+fn partial_inventory_refreshes_only_verified_guests_until_recovery() -> Result<()> {
+    let mut menus = Menus::new()?;
+    let home = vm("usr-home", HOME, true);
+    let work = vm("usr-work", WORK, true);
+    menus.data["domains"] = json!([home, work]);
+    menus.data["domains"][0]["uuid"] = json!("");
+    menus.run(&["reconcile"], true)?;
+    assert_eq!(menus.calls("fetch")?[0]["names"], json!(["usr-work"]));
+    assert_eq!(menus.read("inventory.json")?[WORK]["name"], "usr-work");
+    assert!(menus.state(&format!("{WORK}.json")).exists());
+    assert_eq!(menus.startup()?["guests"][0]["phase"], "failed");
+    assert_eq!(
+        fs::read_to_string(menus.temporary.path().join("menu-status"))?,
+        "AIRLOCK_APP_LAUNCH target=usr-home stage=menu check=inventory\n"
+    );
+
+    menus.data["domains"] = json!([home, work]);
+    menus.run(&["reconcile"], true)?;
+    assert_eq!(menus.startup()?["complete"], true);
+    let cached = menus.cache("usr-work/catalog.json");
+    let old = fs::read(&cached)?;
+    let launcher = menus.temporary.path().join(format!(
+        "data/applications/org.qubes-os.vm.{WORK}.example.desktop"
+    ));
+    let old_launcher = fs::read(&launcher)?;
+    let receipt = menus.state(&format!("{WORK}.json"));
+    let previous = fs::read(&receipt)?;
+    fs::create_dir(menus.cache("orphan"))?;
+
+    menus.data["domains"][1]["guivm"] = json!("invalid\nassignment");
+    menus.data["menus"] = json!({"new.desktop": {"Name":"New"}});
+    menus.run(&["reconcile"], true)?;
+    assert_eq!(menus.read("inventory.json")?[WORK]["name"], "usr-work");
+    assert_eq!(fs::read(&cached)?, old);
+    assert_eq!(fs::read(&receipt)?, previous);
+    assert_eq!(fs::read(&launcher)?, old_launcher);
+    assert!(menus.cache("orphan").exists());
+    assert_eq!(menus.calls("fetch")?.len(), 4);
+    assert_eq!(menus.calls("fetch")?[3]["names"], json!(["usr-home"]));
+    assert_ne!(fs::read(menus.cache("usr-home/catalog.json"))?, old);
+    assert_eq!(menus.startup()?["complete"], true);
+
+    menus.data["domains"] = json!([home]);
+    menus.run(&["reconcile"], true)?;
+    assert!(!cached.exists());
+    assert!(!launcher.exists());
+    assert!(!menus.cache("orphan").exists());
+    Ok(())
+}
+
+/// A partial scan cannot hand cached applications to a different VM reusing a name.
+#[test]
+fn partial_inventory_defers_renames_and_name_reuse() -> Result<()> {
+    let mut menus = Menus::new()?;
+    menus.run(&["reconcile"], true)?;
+    let previous = menus.read("inventory.json")?;
+    let renamed = vm("usr-personal", HOME, true);
+    let replacement = vm("usr-home", WORK, true);
+    menus.data["domains"] = json!([renamed, replacement, vm("usr-other", "", true)]);
+    menus.run(&["reconcile"], true)?;
+    assert_eq!(menus.read("inventory.json")?, previous);
+    assert_eq!(menus.calls("fetch")?.len(), 1);
+    assert!(!menus.cache("usr-personal").exists());
+    assert_eq!(menus.startup()?["guests"][0]["phase"], "failed");
+
+    menus.data["domains"] = json!([renamed, replacement]);
+    menus.run(&["reconcile"], true)?;
+    let inventory = menus.read("inventory.json")?;
+    assert_eq!(inventory[HOME]["name"], "usr-personal");
+    assert_eq!(inventory[WORK]["name"], "usr-home");
+    assert_eq!(menus.startup()?["complete"], true);
     Ok(())
 }
 

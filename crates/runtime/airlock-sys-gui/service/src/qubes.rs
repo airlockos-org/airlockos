@@ -5,7 +5,12 @@ use airlock_nix_core::identity::GuestName;
 use airlock_vm_service::support;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf, process::Command, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    process::Command,
+    time::Duration,
+};
 use uuid::Uuid;
 
 /// Trusted metadata used to decide GUI membership and detect concurrent VM changes.
@@ -35,7 +40,7 @@ pub(crate) struct Vm {
     pub(crate) menu_items: Option<String>,
 }
 
-/// Complete assigned-VM observation; failure to collect it must preserve cached membership.
+/// A complete name listing with independently observed GUI assignments and metadata.
 pub(crate) struct Inventory {
     /// QubesDB identity of the GUI VM running this service.
     pub(crate) local_name: GuestName,
@@ -43,6 +48,8 @@ pub(crate) struct Inventory {
     pub(crate) basedir: PathBuf,
     /// Observed VM metadata after filtering foreign GUI assignments.
     pub(crate) domains: Vec<Vm>,
+    /// Listed VMs whose assignment or metadata could not be verified this cycle.
+    pub(crate) unavailable: BTreeSet<GuestName>,
 }
 
 /// Protocol rejection whose exact class distinguishes absent features from denied or failed queries.
@@ -216,6 +223,9 @@ pub(crate) fn cache_root() -> Result<PathBuf> {
 /// Parse a complete VM listing while rejecting duplicate identities and missing class data.
 fn list() -> Result<BTreeMap<GuestName, String>> {
     let text = admin("dom0", "admin.vm.List", None)?;
+    // Even a machine with no application VMs lists the AdminVM. An empty
+    // payload is insufficient evidence to withdraw every cached application.
+    ensure!(!text.is_empty(), "empty Qubes VM listing");
     let mut result = BTreeMap::new();
 
     for line in text.lines() {
@@ -284,14 +294,26 @@ fn snapshot(name: &GuestName, class: &str, guivm: String) -> Result<Vm> {
 pub(crate) fn inventory() -> Result<Inventory> {
     let local_name = local_name()?;
     let mut domains = Vec::new();
+    let mut unavailable = BTreeSet::new();
 
     for (name, class) in list()? {
         if name == local_name || name.as_str() == "dom0" {
             continue;
         }
-        let guivm = property(&name, "guivm", "vm")?;
-        if guivm == local_name.as_str() {
-            domains.push(snapshot(&name, &class, guivm)?);
+        let observation = property(&name, "guivm", "vm").and_then(|guivm| {
+            if guivm == local_name.as_str() {
+                snapshot(&name, &class, guivm).map(Some)
+            } else {
+                Ok(None)
+            }
+        });
+        match observation {
+            Ok(Some(vm)) => domains.push(vm),
+            Ok(None) => (),
+            Err(error) => {
+                eprintln!("menu inventory for {name}: {error:#}");
+                unavailable.insert(name);
+            }
         }
     }
 
@@ -299,6 +321,7 @@ pub(crate) fn inventory() -> Result<Inventory> {
         local_name,
         basedir: cache_root()?,
         domains,
+        unavailable,
     })
 }
 

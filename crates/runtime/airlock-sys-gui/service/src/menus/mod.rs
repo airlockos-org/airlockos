@@ -1,4 +1,4 @@
-//! Coordinate complete Qubes inventories and per-VM menu refreshes without starting VMs.
+//! Coordinate Qubes inventory discovery and per-VM menu refreshes without starting VMs.
 //! Native validation and publication retain the existing Qubes transport and desktop identities.
 
 use crate::qubes::{self, Vm};
@@ -27,7 +27,7 @@ mod store;
 /// Local reconciliation and authenticated catalog receipt operations.
 #[derive(Subcommand)]
 pub(crate) enum Action {
-    /// Reconcile the complete assigned-VM inventory and refresh running VMs.
+    /// Reconcile membership when discovery is complete and refresh verified running VMs.
     Reconcile,
     /// Refresh one running VM without autostarting it.
     Sync {
@@ -103,6 +103,15 @@ pub(crate) struct Publication {
     pub(crate) error: Option<String>,
 }
 
+/// A failed lookup may have no trusted UUID yet. Names here are only for reporting.
+#[derive(Serialize, Deserialize)]
+struct DiscoveryFailures {
+    // GUI boot during which the names were observed.
+    boot_id: String,
+    // Guests awaiting a successful inventory scan before their menus can refresh.
+    names: BTreeSet<GuestName>,
+}
+
 /// Last failed refresh for a trusted inventory identity; successful publication supersedes it.
 #[derive(Serialize, Deserialize)]
 struct Failure {
@@ -133,6 +142,19 @@ impl std::fmt::Display for MenuCheck {
 /// Inspect existing inventory, receipts and launchers without creating directories or querying Qubes.
 pub(crate) fn publication(name: &GuestName) -> Result<Publication> {
     let state = root()?;
+    let current_boot = boot_id()?;
+    if let Some(failures) =
+        support::read::<DiscoveryFailures>(&state.join("discovery-errors.json"))?
+        && failures.boot_id == current_boot
+        && failures.names.contains(name)
+    {
+        return Ok(Publication {
+            available: false,
+            error: Some(
+                "Could not verify application menu details. Retrying automatically.".into(),
+            ),
+        });
+    }
     let inventory: BTreeMap<Uuid, Description> =
         support::read(&state.join("inventory.json"))?.unwrap_or_default();
     let Some(vm) = inventory.values().find(|vm| vm.name == *name) else {
@@ -143,7 +165,6 @@ pub(crate) fn publication(name: &GuestName) -> Result<Publication> {
     };
     let receipt: Option<Receipt> =
         support::read(&state.join(format!("{uuid}.json", uuid = vm.uuid)))?;
-    let current_boot = boot_id()?;
     let available =
         receipt.is_some_and(|receipt| receipt.boot_id == current_boot) && store::available(vm)?;
     let failure: Option<Failure> =
@@ -228,7 +249,42 @@ fn rename_cached(basedir: &Path, old: &GuestName, new: &GuestName) -> Result<()>
     Ok(())
 }
 
-/// Reconcile complete membership under the inventory lock, then refresh running VMs independently.
+/// On an incomplete scan retain cached membership, but never use it to schedule work.
+/// A rename or a reused name must wait until both sides can be reconciled together.
+fn merge_partial(
+    previous: &mut BTreeMap<Uuid, Description>,
+    current: &mut BTreeMap<Uuid, Description>,
+    unavailable: &mut BTreeSet<GuestName>,
+    basedir: &Path,
+) {
+    let reserved = previous
+        .values()
+        .map(|vm| &vm.name)
+        .collect::<BTreeSet<_>>();
+    current.retain(|id, vm| {
+        let compatible = match previous.get(id) {
+            Some(old) => old.name == vm.name,
+            None => {
+                !reserved.contains(&vm.name)
+                    && cached_directory(basedir, &vm.name)
+                        .is_ok_and(|path| matches!(path.try_exists(), Ok(false)))
+            }
+        };
+        if !compatible {
+            unavailable.insert(vm.name.clone());
+        }
+        compatible
+    });
+    for (id, vm) in current {
+        // Stopped guests cannot republish. Keep the old description so the
+        // next complete scan still detects selection changes and re-renders.
+        if vm.running || !previous.contains_key(id) {
+            previous.insert(*id, vm.clone());
+        }
+    }
+}
+
+/// Reconcile membership under the inventory lock, then refresh verified running VMs independently.
 fn reconcile() -> Result<()> {
     let state = root()?;
     // Acquire before querying: a snapshot taken while another reconciliation
@@ -238,7 +294,7 @@ fn reconcile() -> Result<()> {
         "inventory",
         "reconcile the complete GUI VM application inventory",
     )?;
-    let inventory = qubes::inventory()?;
+    let mut inventory = qubes::inventory()?;
     ensure!(
         inventory.basedir.is_absolute(),
         "menu cache must be an absolute path"
@@ -259,13 +315,21 @@ fn reconcile() -> Result<()> {
             "duplicate VM identity in inventory"
         );
     }
-    {
-        let previous: BTreeMap<Uuid, Description> =
-            support::read(&state.join("inventory.json"))?.unwrap_or_default();
-        ensure!(
-            previous.iter().all(|(id, vm)| *id == vm.uuid),
-            "cached menu inventory identity mismatch"
+    let mut previous: BTreeMap<Uuid, Description> =
+        support::read(&state.join("inventory.json"))?.unwrap_or_default();
+    ensure!(
+        previous.iter().all(|(id, vm)| *id == vm.uuid),
+        "cached menu inventory identity mismatch"
+    );
+    if !inventory.unavailable.is_empty() {
+        merge_partial(
+            &mut previous,
+            &mut current,
+            &mut inventory.unavailable,
+            &inventory.basedir,
         );
+        support::save(&state.join("inventory.json"), &previous)?;
+    } else {
         let identities = previous
             .keys()
             .chain(current.keys())
@@ -330,7 +394,15 @@ fn reconcile() -> Result<()> {
         support::save(&state.join("inventory.json"), &current)?;
     }
 
+    let failures = DiscoveryFailures {
+        boot_id: boot_id()?,
+        names: inventory.unavailable,
+    };
+    support::save(&state.join("discovery-errors.json"), &failures)?;
     drop(inventory_guard);
+    for name in &failures.names {
+        crate::launch::journal_status(name, "menu", "check=inventory");
+    }
 
     let running = current.values().filter(|v| v.running).collect::<Vec<_>>();
     // Each helper owns its Qubes client and deadline; refreshes hold separate VM locks.
