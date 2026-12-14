@@ -102,7 +102,7 @@ pub fn constructor(graph: Graph) -> NixValue {
             NixValue::builtin("head").call(NixValue::builtin("attrNames").call(locations.clone())),
             arguments.clone().select("member"),
         );
-        let builder = NixValue::function(|target_pkgs| {
+        let builder = graph.crate_builder(locations, |target_pkgs, locations| {
             NixValue::function(|attributes| {
                 let name = attributes.clone().select("crateName");
                 let directory = NixValue::builtin("getAttr")
@@ -326,6 +326,20 @@ pub enum Graph {
 }
 
 impl Graph {
+    // Bind the workspace map outside crate2nix's callbacks so dependencies share
+    // one scan of the member manifests. The standalone packer has no members.
+    fn crate_builder(
+        &self,
+        locations: NixValue,
+        build: impl FnOnce(NixValue, NixValue) -> NixValue,
+    ) -> NixValue {
+        let builder = |locations| NixValue::function(|pkgs| build(pkgs, locations));
+        match self {
+            Self::Applications => locations.bind(builder),
+            Self::StorePacker => builder(locations),
+        }
+    }
+
     // The service is both a binary and a dependency of the Qubes Python
     // adapter. A root package override would miss the library build.
     fn local_attributes(&self, name: NixValue, local: NixValue) -> NixValue {
