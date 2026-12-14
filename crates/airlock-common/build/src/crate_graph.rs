@@ -61,9 +61,18 @@ pub fn artifacts(pkgs: &NixValue, packages: NixValue) -> NixValue {
     )
 }
 
-/// Describe the shared constructor emitted once beside each prepared Cargo graph.
+/// The independent packer's source includes its generated constructor. Keep
+/// application-only tuning out of that file to preserve cached store fragments.
+pub enum Graph {
+    /// Workspace containing the services and their language adapters.
+    Applications,
+    /// Standalone crate that serializes immutable store paths.
+    StorePacker,
+}
+
+/// Describe the constructor emitted once beside a prepared Cargo graph.
 /// Package expressions import it so composing VM modules does not copy its implementation.
-pub fn constructor() -> NixValue {
+pub fn constructor(graph: Graph) -> NixValue {
     NixValue::function(|arguments| {
         let pkgs = arguments.clone().select("pkgs");
         let root = arguments.clone().select("source");
@@ -152,6 +161,16 @@ pub fn constructor() -> NixValue {
                 let local = nix_record! {
                     "src": target_pkgs.clone().select("lib.fileset.toSource").call(nix_record! {"root":root.clone(),"fileset":lib.clone().select("fileset.unions").call(NixValue::list(embedded))}),
                     "workspace_member": directory,
+                };
+                // Apply this to the service both as a binary and as a dependency
+                // of the Qubes Python adapter. Leave other crates at their defaults.
+                let local = match graph {
+                    Graph::Applications => local.merge_attrs(NixValue::if_else(
+                        name.clone().equals("airlock-dom0-service"),
+                        nix_record! { "codegenUnits": 8_i64 },
+                        nix_record! {},
+                    )),
+                    Graph::StorePacker => local,
                 };
                 let git = NixValue::builtin("fromJSON").call(
                     NixValue::builtin("readFile").call(workspace.file("airlock-git-crates.json")),

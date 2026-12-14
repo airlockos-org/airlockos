@@ -253,9 +253,15 @@ pub(super) fn generate(applications: &Path) -> Result<()> {
         &generator,
         &packer_vendor,
     )?;
-    let constructor = rusix::compile_value(crate_graph::constructor())
-        .map_err(|diagnostic| diagnostic.render(applications))?;
-    for directory in ["", "tooling/airlock-store-packer"] {
+    for (directory, graph) in [
+        ("", crate_graph::Graph::Applications),
+        (
+            "tooling/airlock-store-packer",
+            crate_graph::Graph::StorePacker,
+        ),
+    ] {
+        let constructor = rusix::compile_value(crate_graph::constructor(graph))
+            .map_err(|diagnostic| diagnostic.render(applications))?;
         fs::write(
             applications.join(directory).join("airlock-crate-build.nix"),
             &constructor.source,
