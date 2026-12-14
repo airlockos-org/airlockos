@@ -1,0 +1,13 @@
+[package]
+name = "airlock-store-segment"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+license = "MIT"
+description = "Pack ordered Nix store fragments into aligned image segments"
+
+[dependencies]
+airlock-store-packer = { path = "../../tooling/airlock-store-packer" }
+anyhow = "1.0"
+serde_json = "1.0"

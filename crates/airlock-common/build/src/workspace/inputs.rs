@@ -43,6 +43,7 @@ const MANIFESTS: &[(&str, &str)] = manifests![
     "airlock-tests",
     "airlock-common/fs",
     "airlock-common/nix",
+    "airlock-common/store-segment",
     "tooling/airlock-store-packer",
     "airlock-common/machine",
     "airlock-common/deployment",

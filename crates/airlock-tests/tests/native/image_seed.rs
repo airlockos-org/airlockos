@@ -194,6 +194,7 @@ impl Seed {
                 ),
             None,
         )?;
+        let segmenter = common::binary("AIRLOCK_STORE_SEGMENT_BIN", "airlock-store-segment");
         let mut segments = Vec::new();
         for (number, members) in plan.as_array().unwrap().iter().enumerate() {
             let input = root.join(format!("segment-{number}.json"));
@@ -205,11 +206,7 @@ impl Seed {
                 .map(|path| (path, &fragments[path.as_str().unwrap()]))
                 .collect();
             fs::write(&input, serde_json::to_vec(&selected)?)?;
-            common::run(
-                Command::new(&tool).arg("segment").arg(input).arg(&blob),
-                None,
-            )?
-            .checked()?;
+            common::run(Command::new(&segmenter).arg(input).arg(&blob), None)?.checked()?;
             segments.push(json!({"members":members, "blob":blob}));
         }
 

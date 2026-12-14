@@ -36,9 +36,7 @@ pub(in super::super) fn install_image(
             .get_mut(logical)
             .context("missing segment member")?;
         let identity = &cached.identity;
-        let offset = end
-            .checked_next_multiple_of(ALIGNMENT)
-            .context("segment offset overflow")?;
+        let offset = airlock_store_segment::fragment_offset(end)?;
         if offset > end {
             backing.seek(SeekFrom::Start(end))?;
             let mut buffer = [0; ALIGNMENT as usize];

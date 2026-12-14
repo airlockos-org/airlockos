@@ -15,6 +15,7 @@ members = [
     "airlock-tests",
     "airlock-common/fs",
     "airlock-common/nix",
+    "airlock-common/store-segment",
     "airlock-common/machine",
     "airlock-common/deployment",
     "airlock-common/diagnostics",

@@ -14,8 +14,10 @@ use rusix::{
 pub enum Application {
     /// Build-directory VM boot filesystems and closure manifests.
     PrepareBoot,
-    /// Independently cacheable package fragments and common store indexes used only during image builds.
+    /// Common EROFS indexes used only during image builds.
     StoreCache,
+    /// Pack a planned group of fragments independently of the planner and index builder.
+    StoreSegment,
     /// Canonical package packing with its own workspace and lockfile, independent of runtime policy.
     StorePacker,
     /// Read-only host observation with no Qubes control implementation.
@@ -96,6 +98,7 @@ impl Application {
                 let applications = [
                     Self::PrepareBoot,
                     Self::StoreCache,
+                    Self::StoreSegment,
                     Self::StorePacker,
                     Self::Observation,
                     Self::Diagnostics,
@@ -153,6 +156,12 @@ impl Application {
                 "airlock-store-cache",
                 "Cacheable immutable store preparation",
                 &["airlock-store-cache"],
+            ),
+            Self::StoreSegment => (
+                "airlock-store-segment",
+                "airlock-store-segment",
+                "Aligned store segment packing",
+                &["airlock-store-segment"],
             ),
             Self::PrepareBoot => (
                 "airlock-image",
@@ -450,6 +459,7 @@ impl Application {
             }
             Self::PrepareBoot
             | Self::StoreCache
+            | Self::StoreSegment
             | Self::StorePacker
             | Self::Observation
             | Self::CopyRecord

@@ -355,6 +355,15 @@ fn package_store_cache_reuses_unchanged_fragments_and_indexes() -> Result<()> {
     body.push_str("\n// Unrelated service edit must not invalidate package packing.\n");
     fs::write(service, body)?;
     assert_eq!(build("second")?, second);
+
+    // The source receiver shares a crate with the indexer. Neither owns segment bytes.
+    let receiver = apps.join("airlock-common/nix/src/artifact/prepared.rs");
+    let mut body = fs::read_to_string(&receiver)?;
+    body.push_str("\n// Unrelated prepared-source edit.\n");
+    fs::write(receiver, body)?;
+    let edited = build("second")?;
+    assert_eq!(edited["fragments"], second["fragments"]);
+    assert_eq!(edited["segments"], second["segments"]);
     Ok(())
 }
 

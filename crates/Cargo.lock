@@ -203,6 +203,7 @@ dependencies = [
  "airlock-nix-core",
  "airlock-qubes",
  "airlock-qubes-network",
+ "airlock-store-segment",
  "anyhow",
  "clap",
  "flate2",
@@ -390,6 +391,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "airlock-store-segment"
+version = "0.1.0"
+dependencies = [
+ "airlock-store-packer",
+ "anyhow",
+ "serde_json",
 ]
 
 [[package]]

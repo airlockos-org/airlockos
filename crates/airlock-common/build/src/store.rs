@@ -171,7 +171,7 @@ fn segments(
                 })
                 .call(nix_text!(
                     r#"
-                exec {tool}/bin/airlock-store-cache segment {input} "$out"
+                exec {tool}/bin/airlock-store-segment {input} "$out"
             "#,
                     tool = tool.clone(),
                     input = json(pkgs, "airlock-store-segment-inputs.json", selected),
@@ -223,7 +223,7 @@ fn cache_manifest(
     builder: Option<NixValue>,
 ) -> NixValue {
     let lib = pkgs.clone().select("lib");
-    let tool = Application::StoreCache
+    let indexer = Application::StoreCache
         .build(pkgs, workspace)
         .as_expression();
     let packer = Application::StorePacker
@@ -271,15 +271,16 @@ fn cache_manifest(
                                     .call(path)
                                     .call(fragments.clone())
                             }));
-                    index(pkgs, &tool, selected)
+                    index(pkgs, &indexer, selected)
                 }))
                 .call(path_sets.clone());
 
             let manifest = if let Some(builder) = &builder {
                 let native = Application::Dom0.build(pkgs, workspace).as_expression();
+                let segmenter = Application::StoreSegment.build(pkgs, workspace).as_expression();
                 nix_record! {
                     "schema": "airlock.image-cache.v2",
-                    "segments": segments(pkgs, &tool, &native, builder, path_sets, fragments.clone()),
+                    "segments": segments(pkgs, &segmenter, &native, builder, path_sets, fragments.clone()),
                     "fragments": fragments,
                     "indexes": indexes,
                 }

@@ -117,9 +117,7 @@ pub(in super::super) fn plan(
         let mut end = 0u64;
         for path in group {
             let size = sizes[path];
-            let mut offset = end
-                .checked_next_multiple_of(ALIGNMENT)
-                .context("segment offset overflow")?;
+            let mut offset = airlock_store_segment::fragment_offset(end)?;
             if !members.is_empty() && size > SEGMENT_TARGET.saturating_sub(offset) {
                 segments.push(std::mem::take(&mut members));
                 offset = 0;
