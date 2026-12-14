@@ -210,6 +210,18 @@ fn cache(
     closures: NixValue,
     builder: Option<NixValue>,
 ) -> NixValue {
+    // A caller can supply an import expression. Bind it outside the generated
+    // callbacks so Nix shares one package set across thousands of fragments.
+    pkgs.clone()
+        .bind(|pkgs| cache_manifest(&pkgs, workspace, closures, builder))
+}
+
+fn cache_manifest(
+    pkgs: &NixValue,
+    workspace: &Workspace,
+    closures: NixValue,
+    builder: Option<NixValue>,
+) -> NixValue {
     let lib = pkgs.clone().select("lib");
     let tool = Application::StoreCache
         .build(pkgs, workspace)
