@@ -117,6 +117,82 @@ fn index(pkgs: &NixValue, tool: &NixValue, fragments: NixValue) -> NixValue {
         ))
 }
 
+/// Realize the placement decision once, then drop the planner's dependency context.
+/// Each segment gets only its own ordered fragment derivations as payload inputs.
+fn segments(
+    pkgs: &NixValue,
+    tool: &NixValue,
+    native: &NixValue,
+    builder: &NixValue,
+    paths: NixValue,
+    fragments: NixValue,
+) -> NixValue {
+    let plan = pkgs
+        .clone()
+        .select("runCommand")
+        .call("airlock-store-segment-plan.json")
+        .call(nix_record! {
+            "__structuredAttrs": true,
+            "unsafeDiscardReferences": nix_record! { "out": true },
+        })
+        .call(nix_text!(
+            r#"
+            exec {native}/bin/airlock-dom0-service storage image plan-segments \
+              {fragments} {paths} {builder}/registration > "$out"
+        "#,
+            native = native.clone(),
+            fragments = json(pkgs, "airlock-store-fragments.json", fragments.clone()),
+            paths = json(pkgs, "airlock-store-closures.json", paths),
+            builder = builder.clone(),
+        ));
+    let groups = NixValue::builtin("fromJSON").call(
+        NixValue::builtin("unsafeDiscardStringContext")
+            .call(NixValue::builtin("readFile").call(plan)),
+    );
+    NixValue::builtin("map")
+        .call(NixValue::function(|members| {
+            let selected = NixValue::builtin("map")
+                .call(NixValue::function(|path| {
+                    NixValue::list([
+                        path.clone(),
+                        NixValue::builtin("getAttr")
+                            .call(path)
+                            .call(fragments.clone()),
+                    ])
+                }))
+                .call(members.clone());
+            let blob = pkgs
+                .clone()
+                .select("runCommand")
+                .call("airlock-store-segment")
+                .call(nix_record! {
+                    "__structuredAttrs": true,
+                    "unsafeDiscardReferences": nix_record! { "out": true },
+                })
+                .call(nix_text!(
+                    r#"
+                exec {tool}/bin/airlock-store-cache segment {input} "$out"
+            "#,
+                    tool = tool.clone(),
+                    input = json(pkgs, "airlock-store-segment-inputs.json", selected),
+                ));
+            nix_record! { "members": members, "blob": blob.to_text() }
+        }))
+        .call(groups)
+}
+
+/// Cache the initial guest pool in independent segments. The builder must include all runtime
+/// closures and provide their complete Nix registration for dependency-aware placement.
+pub fn guest_image_cache(
+    pkgs: &NixValue,
+    workspace: &Workspace,
+    runtime: NixValue,
+    builder: NixValue,
+) -> NixValue {
+    let closures = NixValue::concat_lists([runtime, NixValue::list([builder.clone()])]);
+    cache(pkgs, workspace, closures, Some(builder))
+}
+
 /// Build a cache manifest for complete closureInfo-style inputs containing sorted `store-paths` files.
 ///
 /// Each package's fragment depends on its source, GNU tar and the packing executable only.
@@ -125,6 +201,15 @@ fn index(pkgs: &NixValue, tool: &NixValue, fragments: NixValue) -> NixValue {
 /// Resolving the package list realizes the supplied closures during image evaluation; callers
 /// must keep this out of normal machine evaluation and live deployment paths.
 pub fn image_cache(pkgs: &NixValue, workspace: &Workspace, closures: NixValue) -> NixValue {
+    cache(pkgs, workspace, closures, None)
+}
+
+fn cache(
+    pkgs: &NixValue,
+    workspace: &Workspace,
+    closures: NixValue,
+    builder: Option<NixValue>,
+) -> NixValue {
     let lib = pkgs.clone().select("lib");
     let tool = Application::StoreCache
         .build(pkgs, workspace)
@@ -176,17 +261,25 @@ pub fn image_cache(pkgs: &NixValue, workspace: &Workspace, closures: NixValue) -
                             }));
                     index(pkgs, &tool, selected)
                 }))
-                .call(path_sets);
+                .call(path_sets.clone());
 
-            json(
-                pkgs,
-                "airlock-image-cache.json",
+            let manifest = if let Some(builder) = &builder {
+                let native = Application::Dom0.build(pkgs, workspace).as_expression();
+                nix_record! {
+                    "schema": "airlock.image-cache.v2",
+                    "segments": segments(pkgs, &tool, &native, builder, path_sets, fragments.clone()),
+                    "fragments": fragments,
+                    "indexes": indexes,
+                }
+            } else {
                 nix_record! {
                     "schema": "airlock.image-cache.v1",
                     "fragments": fragments,
                     "indexes": indexes,
-                },
-            )
+                }
+            };
+
+            json(pkgs, "airlock-image-cache.json", manifest)
         })
     })
 }

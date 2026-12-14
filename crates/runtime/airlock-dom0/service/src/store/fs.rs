@@ -16,7 +16,7 @@ use std::{
 
 pub(super) const GENERATION_SCHEMA: &str = "airlock.closure-store.generation.v1";
 
-pub(super) const ALIGNMENT: u64 = 4096;
+pub(super) use airlock_nix_core::artifact::cache::ALIGNMENT;
 
 pub(super) const SEGMENT_TARGET: u64 = 2 * 1024 * 1024 * 1024;
 

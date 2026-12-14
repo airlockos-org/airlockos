@@ -65,6 +65,14 @@ enum Operation {
         // Exact generated topology whose complete native requirements are emitted.
         topology: PathBuf,
     },
+    PlanSegments {
+        // Logical package roots mapped to their independent Nix fragment directories.
+        fragments: PathBuf,
+        // Ordered guest closures followed by the builder union.
+        closures: PathBuf,
+        // Reference graph of the complete builder union.
+        registration: PathBuf,
+    },
     PreparePool {
         // Fresh directory receiving immutable guest and builder data.
         root: PathBuf,
@@ -241,6 +249,15 @@ fn execute(command: Request) -> Result<String> {
                 guests,
             })
         }
+        Operation::PlanSegments {
+            fragments,
+            closures,
+            registration,
+        } => super::cli::reply(super::image_cache::plan(
+            &fragments,
+            &closures,
+            &registration,
+        )?),
         Operation::PreparePool {
             root,
             descriptors,

@@ -18,6 +18,9 @@ use std::{
 
 pub use airlock_store_packer::{Fragment, fragment, pack};
 
+/// Start each physical tar fragment at a page boundary in its backing segment.
+pub const ALIGNMENT: u64 = 4096;
+
 /// Common EROFS metadata before injecting a VM's private builder identity.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Index {

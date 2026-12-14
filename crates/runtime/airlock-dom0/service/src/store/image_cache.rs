@@ -1,12 +1,16 @@
 //! Admit Nix-produced build artifacts only inside explicit image preparation commands.
 //! Normal deployment and artifact transfer keep their source-tree and channel verification paths.
 
-use super::fs::*;
+mod plan;
+
+pub(super) use plan::plan;
+
+use super::{fs::*, segments};
 use airlock_nix_core::artifact::cache::{self, Fragment, Index};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -18,6 +22,16 @@ struct Manifest {
     fragments: BTreeMap<String, PathBuf>,
     // Common indexes have no VM identity and may be reused by multiple views.
     indexes: Vec<PathBuf>,
+    // Only initial guest pools can import complete physical segments.
+    segments: Option<Vec<Segment>>,
+}
+
+#[derive(Deserialize)]
+struct Segment {
+    // Immutable aligned tar data, with no pool-specific names or timestamps.
+    blob: PathBuf,
+    // Logical roots in physical order. Sizes and digests come from independent fragments.
+    members: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -26,6 +40,8 @@ pub(super) struct CachedFragment {
     pub(super) path: PathBuf,
     /// Logical source and canonical content identity produced by the packing implementation.
     pub(super) identity: Fragment,
+    /// Present only after the corresponding segment was installed in this fresh guest pool.
+    pub(super) placement: Option<segments::Extent>,
 }
 
 struct CachedIndex {
@@ -40,6 +56,8 @@ struct Cache {
     fragments: BTreeMap<String, CachedFragment>,
     // Logical layout identity deduplicates equal closures from different VM configurations.
     indexes: BTreeMap<String, CachedIndex>,
+    // Complete placement plan consumed once before the first guest admission.
+    segments: Option<Vec<Segment>>,
 }
 
 thread_local! {
@@ -51,7 +69,10 @@ pub(super) fn with<T>(path: Option<&Path>, operation: impl FnOnce() -> Result<T>
     let cache = if let Some(path) = path {
         let manifest: Manifest = read(path)?;
         ensure!(
-            manifest.schema == "airlock.image-cache.v1",
+            matches!(
+                (manifest.schema.as_str(), &manifest.segments),
+                ("airlock.image-cache.v1", None) | ("airlock.image-cache.v2", Some(_))
+            ),
             "unsupported image cache manifest"
         );
         let mut fragments = BTreeMap::new();
@@ -62,6 +83,7 @@ pub(super) fn with<T>(path: Option<&Path>, operation: impl FnOnce() -> Result<T>
                 CachedFragment {
                     path: directory.join("object.tar"),
                     identity,
+                    placement: None,
                 },
             );
         }
@@ -80,7 +102,11 @@ pub(super) fn with<T>(path: Option<&Path>, operation: impl FnOnce() -> Result<T>
                 );
             }
         }
-        Some(Cache { fragments, indexes })
+        Some(Cache {
+            fragments,
+            indexes,
+            segments: manifest.segments,
+        })
     } else {
         None
     };
@@ -97,6 +123,38 @@ pub(super) fn with<T>(path: Option<&Path>, operation: impl FnOnce() -> Result<T>
 
     let _reset = Reset(CACHE.replace(cache));
     operation()
+}
+
+/// Install a complete partition of exactly the requested packages before the first admission.
+pub(super) fn install_segments(
+    root: &Path,
+    requested: impl FnOnce() -> Result<BTreeSet<String>>,
+) -> Result<()> {
+    CACHE.with_borrow_mut(|cache| {
+        let Some(cache) = cache else { return Ok(()) };
+        let Some(plan) = cache.segments.take() else {
+            return Ok(());
+        };
+        let mut remaining = requested()?;
+        ensure!(
+            !plan.is_empty() && remaining.iter().eq(cache.fragments.keys()),
+            "image cache differs from requested guest packages"
+        );
+        for segment in &plan {
+            for path in &segment.members {
+                ensure!(
+                    remaining.remove(path),
+                    "duplicate or unknown image segment member {path}"
+                );
+            }
+        }
+        ensure!(remaining.is_empty(), "incomplete image segment plan");
+
+        for segment in plan {
+            segments::install_image(root, &segment.blob, &segment.members, &mut cache.fragments)?;
+        }
+        Ok(())
+    })
 }
 
 /// Return a declared immutable fragment; a configured cache never silently repacks missing packages.

@@ -294,6 +294,13 @@ fn package_store_cache_reuses_unchanged_fragments_and_indexes() -> Result<()> {
             .unwrap()
             .values()
             .chain(manifest_value["indexes"].as_array().unwrap())
+            .chain(
+                manifest_value["segments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|segment| &segment["blob"]),
+            )
         {
             assert!(
                 references
@@ -329,13 +336,16 @@ fn package_store_cache_reuses_unchanged_fragments_and_indexes() -> Result<()> {
         (package.clone(), artifact.as_str().unwrap().to_owned())
     };
     assert_eq!(
-        fragments(&first, "-airlock-cache-left"),
-        fragments(&second, "-airlock-cache-left")
+        fragments(&first, "-cache-left-1.0"),
+        fragments(&second, "-cache-left-1.0")
     );
     assert_ne!(
         fragments(&first, "-airlock-cache-right"),
         fragments(&second, "-airlock-cache-right")
     );
+    assert_eq!(first["segments"].as_array().unwrap().len(), 2);
+    assert_eq!(first["segments"][0], second["segments"][0]);
+    assert_ne!(first["segments"][1]["blob"], second["segments"][1]["blob"]);
     assert_eq!(first["indexes"][0], second["indexes"][0]);
     assert_ne!(first["indexes"][1], second["indexes"][1]);
     let service = apps.join("runtime/airlock-dom0/service/src/lib.rs");

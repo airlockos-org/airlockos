@@ -18,6 +18,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod image;
+
+pub(super) use image::install_image;
+
 mod location;
 
 pub(super) use location::History;
@@ -771,15 +775,32 @@ pub(super) fn admit_fragment(
             false,
         )
     } else {
-        let location = append(root, fragment, name, transaction, target)?;
+        let (location, index_source, offset) =
+            if let Some(placement) = cached.as_ref().and_then(|item| item.placement.as_ref()) {
+                check_extent(root, placement, true)?;
+                (
+                    placement.clone(),
+                    placement.segment_blob.as_path(),
+                    placement.segment_offset,
+                )
+            } else {
+                (
+                    append(root, fragment, name, transaction, target)?,
+                    fragment,
+                    0,
+                )
+            };
         if let Some(cached) = &cached {
             ensure!(
                 location.sha256 == cached.identity.sha256 && location.size == cached.identity.size,
                 "cached fragment checksum mismatch"
             );
         }
-        let index =
-            airlock_nix_core::artifact::fragment::index(File::open(fragment)?, 0, location.size)?;
+        let index = airlock_nix_core::artifact::fragment::index(
+            File::open(index_source)?,
+            offset,
+            location.size,
+        )?;
         let value = publish_fragment(root, &identity, &location, transaction, &index)?;
         (value, true)
     };

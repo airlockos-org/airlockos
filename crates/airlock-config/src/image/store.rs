@@ -143,7 +143,7 @@ pub(crate) fn prepared(
                 "builder": true,
             }
         }))
-        .call(builders);
+        .call(builders.clone());
     let specs = json(
         pkgs,
         "prepared-guest-specs.json",
@@ -156,10 +156,10 @@ pub(crate) fn prepared(
             })
         }))
         .call(NixValue::builtin("attrValues").call(entries.clone()));
-    let cache = airlock_build::store::image_cache(
-        pkgs,
-        workspace,
-        NixValue::concat_lists([guest_closures, NixValue::list([closure.clone()])]),
+    let cache = NixValue::if_else(
+        builders.equals(NixValue::list([])),
+        airlock_build::store::image_cache(pkgs, workspace, guest_closures.clone()),
+        airlock_build::store::guest_image_cache(pkgs, workspace, guest_closures, closure.clone()),
     );
     let seed = pkgs
         .clone()

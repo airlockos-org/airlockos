@@ -121,7 +121,7 @@ impl Seed {
         Ok(command)
     }
 
-    /// Build reusable fragment and common-index outputs without retaining any pool placement.
+    /// Run the same fragment, index and segment tools that supply a cached guest seed.
     fn cache(&self, real_mkfs: Option<&std::ffi::OsStr>) -> Result<PathBuf> {
         let root = self.store.temporary.path().join("artifact-cache");
         fs::create_dir(&root)?;
@@ -177,11 +177,47 @@ impl Seed {
             .checked()?;
             indexes.push(index);
         }
+        let fragment_list = root.join("fragments.json");
+        let path_sets = root.join("closures.json");
+        fs::write(&fragment_list, serde_json::to_vec(&fragments)?)?;
+        fs::write(&path_sets, serde_json::to_vec(&closures)?)?;
+        let plan = common::json(
+            self.store
+                .command(&["image", "plan-segments"])
+                .arg(fragment_list)
+                .arg(path_sets)
+                .arg(
+                    self.store
+                        .temporary
+                        .path()
+                        .join("builder-closure/registration"),
+                ),
+            None,
+        )?;
+        let mut segments = Vec::new();
+        for (number, members) in plan.as_array().unwrap().iter().enumerate() {
+            let input = root.join(format!("segment-{number}.json"));
+            let blob = root.join(format!("segment-{number}.blob"));
+            let selected: Vec<_> = members
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|path| (path, &fragments[path.as_str().unwrap()]))
+                .collect();
+            fs::write(&input, serde_json::to_vec(&selected)?)?;
+            common::run(
+                Command::new(&tool).arg("segment").arg(input).arg(&blob),
+                None,
+            )?
+            .checked()?;
+            segments.push(json!({"members":members, "blob":blob}));
+        }
+
         let manifest = root.join("manifest.json");
         fs::write(
             &manifest,
             serde_json::to_vec(
-                &json!({"schema":"airlock.image-cache.v1","fragments":fragments,"indexes":indexes}),
+                &json!({"schema":"airlock.image-cache.v2","fragments":fragments,"indexes":indexes,"segments":segments}),
             )?,
         )?;
         Ok(manifest)
@@ -359,12 +395,11 @@ fn prepared_image_reuses_cached_artifacts_and_rejects_corruption() -> Result<()>
     );
 
     let manifest: Value = serde_json::from_slice(&fs::read(&cache)?)?;
-    let fragment =
-        Path::new(manifest["fragments"][&seed.store.system].as_str().unwrap()).join("object.tar");
-    let original = fs::read(&fragment)?;
+    let blob = Path::new(manifest["segments"][0]["blob"].as_str().unwrap());
+    let original = fs::read(blob)?;
     let mut damaged = original.clone();
     damaged[0] ^= 0xff;
-    fs::write(&fragment, damaged)?;
+    fs::write(blob, damaged)?;
     let result = common::run(
         seed.prepare_command(
             &root.join("damaged-pool"),
@@ -381,10 +416,10 @@ fn prepared_image_reuses_cached_artifacts_and_rejects_corruption() -> Result<()>
         stderr = String::from_utf8_lossy(&result.stderr)
     );
     assert!(
-        diagnostic.contains("cached fragment checksum mismatch"),
+        diagnostic.contains("segment extent checksum mismatch"),
         "{diagnostic}"
     );
-    fs::write(fragment, original)?;
+    fs::write(blob, original)?;
 
     let index = Path::new(manifest["indexes"][0].as_str().unwrap()).join("store.erofs");
     fs::write(index, b"corrupt cached index")?;

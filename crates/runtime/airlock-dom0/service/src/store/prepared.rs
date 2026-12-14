@@ -221,6 +221,13 @@ pub(super) fn prepare_pool(
     mkdir_all(root)?;
     mkdir_all(descriptors)?;
     ensure_pool(root)?;
+    super::image_cache::install_segments(root, || {
+        let mut paths = BTreeSet::new();
+        for spec in specs {
+            paths.extend(store_paths(&spec.closure_source, spec.system.as_str())?);
+        }
+        Ok(paths)
+    })?;
 
     let mut prepared = Vec::new();
     for spec in specs {

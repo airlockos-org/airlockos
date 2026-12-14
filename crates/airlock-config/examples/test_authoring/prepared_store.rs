@@ -141,7 +141,7 @@ pub(super) fn cache(inputs: NixValue) -> NixValue {
         let left = pkgs
             .clone()
             .select("writeText")
-            .call("airlock-cache-left")
+            .call("cache-left-1.0")
             .call("unchanged package");
         let right = pkgs
             .clone()
@@ -153,13 +153,11 @@ pub(super) fn cache(inputs: NixValue) -> NixValue {
                 .select("closureInfo")
                 .call(rusix::nix_record! { "rootPaths": roots })
         };
-        airlock_build::store::image_cache(
+        airlock_build::store::guest_image_cache(
             &pkgs,
             &workspace,
-            NixValue::list([
-                closure(NixValue::list([left.clone()])),
-                closure(NixValue::list([left, right])),
-            ]),
+            NixValue::list([closure(NixValue::list([left.clone()]))]),
+            closure(NixValue::list([left, right])),
         )
     })
 }
