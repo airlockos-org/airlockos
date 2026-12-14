@@ -1114,14 +1114,14 @@ mod tests {
     fn image_reuse_rechecks_objects_without_republishing_them() -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let root = temporary.path().join("pool");
-        ensure_pool(&root)?;
         let physical = temporary.path().join("source");
         let logical = format!("/nix/store/{hash}-package", hash = "a".repeat(32));
         let source = physical.join(entry(&logical)?);
         fs::create_dir_all(&source)?;
         fs::write(source.join("payload"), b"immutable package")?;
 
-        with_image_build(|| {
+        with_image_build(&root, || {
+            ensure_pool(&root)?;
             let first = admit(&root, &logical, &physical, "first", SEGMENT_TARGET)?;
             let object = root
                 .join("objects/metadata")

@@ -756,6 +756,16 @@ fn failed_host_image_preparation_keeps_input_immutable() -> Result<()> {
         fs::write(pool.join(name), "seed")?;
         fs::set_permissions(pool.join(name), fs::Permissions::from_mode(0o444))?;
     }
+    // A neighbouring path shares the prefix but is outside the pool. Preserve its
+    // exact encoding and read-only permissions, while relocating every real match.
+    let unchanged = r#"{"path":"/var/lib/airlock/closure-store-other"}"#;
+    fs::write(pool.join("index.json"), unchanged)?;
+    fs::set_permissions(pool.join("index.json"), fs::Permissions::from_mode(0o444))?;
+    fs::write(
+        pool.join("paths.json"),
+        r#"["/var/lib/airlock/closure-store",{"path":"\/var/lib/airlock/closure-store/objects"}]"#,
+    )?;
+
     fs::set_permissions(pool.join("objects"), fs::Permissions::from_mode(0o555))?;
     fs::set_permissions(&pool, fs::Permissions::from_mode(0o555))?;
     fs::write(root.join("registration"), "invalid registration")?;
@@ -772,6 +782,17 @@ fn failed_host_image_preparation_keeps_input_immutable() -> Result<()> {
         None,
     )?;
     assert!(!result.status.success());
+    let copy = output.join("pool");
+    assert_eq!(fs::read_to_string(copy.join("index.json"))?, unchanged);
+    assert_eq!(
+        fs::metadata(copy.join("index.json"))?.permissions().mode() & 0o777,
+        0o444
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(copy.join("paths.json"))?)?,
+        json!([copy, {"path":copy.join("objects")}])
+    );
+
     for name in names {
         let path = output.join("pool").join(name);
         let lock = name.ends_with(".lock");

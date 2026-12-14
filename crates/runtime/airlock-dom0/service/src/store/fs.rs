@@ -1,5 +1,6 @@
 //! Durable pool files and canonical object identities shared by store operations.
-//! Publication uses rename followed by directory fsync so a committed name survives power loss.
+//! Runtime publication syncs each replacement. A new image output can commit its JSON records
+//! together because failed builds discard the entire directory.
 
 use airlock_fs::ParentSymlinks;
 use airlock_nix_core::identity::FileHash;
@@ -119,7 +120,25 @@ fn publish_record(
 pub(super) fn write<T: Serialize>(path: &Path, value: &T, mode: u32) -> Result<()> {
     let mut data = serde_json::to_vec_pretty(value)?;
     data.push(b'\n');
-    atomic(path, &data, mode)
+
+    IMAGE_OUTPUT.with_borrow(|output| {
+        let Some(root) = output.as_ref().filter(|root| path.starts_with(root)) else {
+            return atomic(path, &data, mode);
+        };
+
+        // Retain atomic replacement for read-only seed files and for readers during assembly.
+        // Only the enclosing image command can publish this private output.
+        pool_path(root, path)?;
+        let parent = path.parent().context("image record has no parent")?;
+        mkdir_all(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(&data)?;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+        temporary.persist(path)?;
+        Ok(())
+    })
 }
 
 pub(super) fn component(value: &str) -> Result<&str> {
@@ -265,29 +284,43 @@ pub(super) fn now() -> String {
 }
 
 thread_local! {
-    static IMAGE_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static IMAGE_OUTPUT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn image_build() -> bool {
-    IMAGE_BUILD.get()
+    IMAGE_OUTPUT.with_borrow(Option::is_some)
 }
 
+/// Reserve a fresh image directory, then flush staged metadata before reporting success.
+/// Keep the directory open throughout assembly so syncfs can report writeback failures.
 pub(super) fn with_image_build<T>(
+    output: &Path,
     operation: impl FnOnce() -> Result<T>,
 ) -> Result<super::segments::VerifiedOperation<T>> {
     struct Reset(
-        // Previous reproducibility context restored on every exit path.
-        bool,
+        // Restore the previous image output even when assembly fails or unwinds.
+        Option<PathBuf>,
     );
 
     impl Drop for Reset {
         fn drop(&mut self) {
-            IMAGE_BUILD.set(self.0);
+            IMAGE_OUTPUT.set(self.0.take());
         }
     }
 
-    let _reset = Reset(IMAGE_BUILD.replace(true));
-    super::views::with_image_indexes(|| super::segments::with_verification(operation))
+    if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
+        mkdir_all(parent)?;
+    }
+    mkdir(output)?;
+    let directory = File::open(output)?;
+    let _reset = Reset(IMAGE_OUTPUT.replace(Some(output.to_owned())));
+    super::views::with_image_indexes(|| {
+        super::segments::with_verification(|| {
+            let result = operation()?;
+            rustix::fs::syncfs(&directory).context("flush image output")?;
+            Ok(result)
+        })
+    })
 }
 
 pub(super) fn transaction(identity: &str) -> Result<String> {

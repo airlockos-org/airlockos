@@ -265,8 +265,12 @@ fn execute(command: Request) -> Result<String> {
             runtime_root,
             cache,
         } => super::cli::reply(super::image_cache::with(cache.as_deref(), || {
-            with_image_build(|| {
-                let specs: Vec<prepared::PreparedSpec> = read(&specs)?;
+            let specs: Vec<prepared::PreparedSpec> = read(&specs)?;
+            ensure!(
+                !descriptors.try_exists()?,
+                "prepared descriptors must not already exist"
+            );
+            with_image_build(&root, || {
                 prepared::prepare_pool(&root, &descriptors, &specs, &runtime_root)
             })
         })?),
@@ -309,13 +313,14 @@ fn execute(command: Request) -> Result<String> {
             cache,
             builder_closure,
         } => super::cli::reply(super::image_cache::with(cache.as_deref(), || {
-            with_image_build(|| {
+            let choices = read(&choices)?;
+            with_image_build(&output, || {
                 prepared::prepare_host(
                     &seed,
                     &output,
                     &registration,
                     &system,
-                    &read(&choices)?,
+                    &choices,
                     builder_closure.as_deref(),
                 )
             })

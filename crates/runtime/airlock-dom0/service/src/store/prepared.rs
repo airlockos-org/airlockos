@@ -22,25 +22,31 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) fn relocate(value: &mut Value, old: &str, new: &str) {
+/// Visit every value, including siblings after the first match. Keys are identifiers.
+pub(super) fn relocate(value: &mut Value, old: &str, new: &str) -> bool {
+    let mut changed = false;
     match value {
         Value::String(text) => {
-            if text == old || text.strip_prefix(old).is_some_and(|s| s.starts_with('/')) {
-                *text = format!("{new}{}", &text[old.len()..]);
+            if old != new
+                && (text == old || text.strip_prefix(old).is_some_and(|s| s.starts_with('/')))
+            {
+                text.replace_range(..old.len(), new);
+                changed = true;
             }
         }
         Value::Array(values) => {
             for value in values {
-                relocate(value, old, new);
+                changed |= relocate(value, old, new);
             }
         }
         Value::Object(values) => {
             for value in values.values_mut() {
-                relocate(value, old, new);
+                changed |= relocate(value, old, new);
             }
         }
         _ => {}
     }
+    changed
 }
 
 fn json_files(root: &Path) -> Result<Vec<PathBuf>> {
@@ -52,9 +58,13 @@ fn json_files(root: &Path) -> Result<Vec<PathBuf>> {
 
 pub(super) fn relocate_pool(root: &Path, old: &str, new: &str) -> Result<()> {
     for path in json_files(root)? {
-        let mut value: Value = read(&path)?;
-        relocate(&mut value, old, new);
-        write(&path, &value, 0o644)?;
+        // Parse every record, including path-free indexes. Escaped JSON strings must
+        // relocate correctly and malformed metadata must still fail the build.
+        let mut value: Value = serde_json::from_slice(&fs::read(&path)?)
+            .with_context(|| format!("read {path}", path = path.display()))?;
+        if relocate(&mut value, old, new) {
+            write(&path, &value, 0o644)?;
+        }
     }
     Ok(())
 }
@@ -213,12 +223,6 @@ pub(super) fn prepare_pool(
     specs: &[PreparedSpec],
     runtime: &Path,
 ) -> Result<PreparedPoolReport> {
-    ensure!(
-        !root.try_exists()? && !descriptors.try_exists()?,
-        "prepared outputs must not already exist"
-    );
-
-    mkdir_all(root)?;
     mkdir_all(descriptors)?;
     ensure_pool(root)?;
     super::image_cache::install_segments(root, || {
@@ -672,7 +676,6 @@ pub(super) fn prepare_host(
     choices: &host::HostAliases,
     builder_closure: Option<&Path>,
 ) -> Result<PreparedHostReport> {
-    mkdir(output)?;
     let root = output.join("pool");
     progress::phase("Copying prepared guest pool", || {
         command(
