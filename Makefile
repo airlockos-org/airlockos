@@ -215,7 +215,7 @@ qemu-lab-status qemu-lab-stop qemu-lab-reset:
 qemu-lab-ssh:
 	$(AIRLOCK_DEV) qemu-lab --instance "$(QEMU_LAB_INSTANCE)" ssh
 
-.PHONY: usb-prepare-inputs usb-builder-offline-check usb-image usb-write usb-help
+.PHONY: usb-prepare-inputs usb-builder-offline-check usb-image usb-help
 
 .PHONY: check-publish
 check-publish:
@@ -303,10 +303,6 @@ usb-dom0-console-image usb-builder-offline-check usb-image:
 	@$(AIRLOCK_DEV) check-image-source
 	@$(AIRLOCK_DEV) build-budget -- $(MAKE) --no-print-directory AIRLOCK_IMAGE_BUILD_LIMITED=1 $@
 endif
-
-usb-write: image-tools-build
-	@test -n "$(USB_SERIAL)" || (echo "Set USB_SERIAL to the exact USB serial, e.g. make usb-write USB_SERIAL=YOUR_USB_SERIAL" >&2; exit 2)
-	sudo "$(IMAGE_TOOLS_DIR)/airlock-usb" write-latest --result-link "$(AIRLOCK_RESULT_LINK_DIR)/usb-image" --nix-root "$(AIRLOCK_NIX_ROOT)" --serial "$(USB_SERIAL)" --write
 
 usb-help: image-tools-build
 	"$(IMAGE_TOOLS_DIR)/airlock-usb" --help
