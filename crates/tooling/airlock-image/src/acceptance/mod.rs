@@ -770,8 +770,9 @@ fn run_gate(args: &Args, report: &mut GateReport, output: Option<&Path>) -> Resu
             .prefix("offline-builder-gate-")
             .tempdir_in(&args.temporary_root)?;
         let trials = (|| -> Result<()> {
+            let staged = trial::stage(args, &inputs, &temporary)?;
             for (name, change) in SCENARIOS {
-                let result = trial::run(args, name, change, &inputs, &logs, temporary.path())?;
+                let result = trial::run(args, name, change, &staged, &logs)?;
                 report.scenarios.insert(name.to_owned(), result);
             }
 

@@ -10,7 +10,7 @@ use std::{
     fs::{self, File},
     io::{Seek, SeekFrom},
     os::unix::{fs::symlink, process::CommandExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -211,18 +211,59 @@ fn logged(command: &mut Command, stdout: &Path, stderr: &Path, timeout: Duration
     }
 }
 
+/// A single admitted closure shared only by trials in this acceptance run.
+pub(super) struct StagedInputs<'a> {
+    /// Registration and roots for exactly the copied paths.
+    inputs: &'a Inputs,
+    /// Owns the lower tree and its sibling trial directories until cleanup.
+    workspace: &'a tempfile::TempDir,
+    /// Mounted read-only outside every trial's writable subtree.
+    lower: PathBuf,
+}
+
+/// Copy the selected paths once. A single overlay source also keeps the
+/// bubblewrap command below its argument limit for large closures.
+pub(super) fn stage<'a>(
+    args: &Args,
+    inputs: &'a Inputs,
+    workspace: &'a tempfile::TempDir,
+) -> Result<StagedInputs<'a>> {
+    let lower = workspace.path().join("inputs");
+    fs::create_dir(&lower)?;
+    let originals = inputs
+        .paths
+        .iter()
+        .map(|path| physical(&args.source_store_root, path))
+        .collect::<Result<Vec<_>>>()?;
+    for chunk in originals.chunks(128) {
+        output(
+            Command::new("cp")
+                .args(["--archive", "--reflink=auto", "--target-directory"])
+                .arg(&lower)
+                .arg("--")
+                .args(chunk),
+        )?;
+    }
+
+    Ok(StagedInputs {
+        inputs,
+        workspace,
+        lower,
+    })
+}
+
 pub(super) fn run(
     args: &Args,
     name: &str,
     change: TrialChange,
-    inputs: &Inputs,
+    staged: &StagedInputs<'_>,
     logs: &Path,
-    temporary: &Path,
 ) -> Result<TrialResult> {
+    let inputs = staged.inputs;
     let paths = &inputs.paths;
     let registration = &inputs.registration;
     let sources = &inputs.sources;
-    let trial = temporary.join(name);
+    let trial = staged.workspace.path().join(name);
     fs::create_dir(&trial)?;
     let store = trial.join("store");
     let flake_sources = sources
@@ -237,28 +278,11 @@ pub(super) fn run(
         &flake_sources,
     )?;
 
-    // One selected input tree avoids bubblewrap's 9000-argument limit. Copies
-    // stay in this disposable trial; reflinks avoid payload copies where supported.
-    // The overlay keeps inputs read-only while admitting newly built store paths.
-    let lower = trial.join("inputs");
+    // Each trial starts with a fresh store database and no previous build outputs.
     let upper = trial.join("upper");
     let work = trial.join("work");
-    for directory in [&lower, &upper, &work] {
-        fs::create_dir(directory)?;
-    }
-    let originals = paths
-        .iter()
-        .map(|path| physical(&args.source_store_root, path))
-        .collect::<Result<Vec<_>>>()?;
-    for chunk in originals.chunks(128) {
-        output(
-            Command::new("cp")
-                .args(["--archive", "--reflink=auto", "--target-directory"])
-                .arg(&lower)
-                .arg("--")
-                .args(chunk),
-        )?;
-    }
+    fs::create_dir(&upper)?;
+    fs::create_dir(&work)?;
 
     let source = trial.join("machine");
     checkout(&args.prepared_machine, &source, change, &inputs.revision)?;
@@ -285,10 +309,10 @@ pub(super) fn run(
         .arg("/nix");
     command
         .arg("--ro-bind")
-        .arg(&lower)
-        .arg(&lower)
+        .arg(&staged.lower)
+        .arg(&staged.lower)
         .arg("--overlay-src")
-        .arg(&lower)
+        .arg(&staged.lower)
         .arg("--overlay")
         .arg(&upper)
         .arg(&work)
