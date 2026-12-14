@@ -90,7 +90,7 @@ pub(super) fn outputs() -> NixValue {
                                 .select("usbPreparedGuestStore.builderInputClosure"),
                             "airlock-usb-builder-nix": image.clone()
                                 .select("usbPreparedGuestStore.builderNix"),
-                            "airlock-usb-dev-image": image.select("image"),
+                            "airlock-usb-image": image.select("image"),
                             "airlock-usb-dom0-console-image": source.clone().select(
                                 "nixosConfigurations.usb-dom0-console.config.system.build.image",
                             ),

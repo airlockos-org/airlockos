@@ -15,10 +15,19 @@ first installation and again after dependency changes.
 
 ## Build and provision
 
+Use `make usb-image` to build without writing a device. Both this target and
+`make usb-install` record the latest completed assembly in
+`$AIRLOCK_DATA_ROOT/build/images/usb/manifest.json`. The manifest identifies
+the prepared sources, offline acceptance inputs, disk image and host and guest
+cache paths. The image stays in the Nix store. Removing the workspace between
+builds is safe. The next successful assembly recreates it.
+
+To build and write the image in one operation, run
+
 ```sh
 make prepare-dependencies
 lsblk -o NAME,TRAN,SIZE,MODEL,SERIAL,MOUNTPOINTS
-make usb-dev-install USB_SERIAL=YOUR_USB_SERIAL
+make usb-install USB_SERIAL=YOUR_USB_SERIAL
 ```
 
 Provisioning erases the selected USB disk. Verify its serial; the provisioner

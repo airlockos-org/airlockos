@@ -215,7 +215,15 @@ qemu-lab-status qemu-lab-stop qemu-lab-reset:
 qemu-lab-ssh:
 	$(AIRLOCK_DEV) qemu-lab --instance "$(QEMU_LAB_INSTANCE)" ssh
 
-.PHONY: usb-dev-prepare-inputs usb-builder-offline-check usb-dev-image usb-dev-write usb-dev-help
+.PHONY: usb-prepare-inputs usb-builder-offline-check usb-image usb-write usb-help
+
+# Keep existing workstation commands on the same checked pipeline.
+.PHONY: usb-dev-prepare-inputs usb-dev-image usb-dev-install usb-dev-write usb-dev-help
+usb-dev-prepare-inputs: usb-prepare-inputs
+usb-dev-image: usb-image
+usb-dev-install: usb-install
+usb-dev-write: usb-write
+usb-dev-help: usb-help
 
 .PHONY: check-publish
 check-publish:
@@ -267,18 +275,18 @@ USB_PUBLIC_KEY_ARGS = $(if $(strip $(USB_PUBLIC_KEY)),--public-key "$(USB_PUBLIC
 USB_INSECURE_DEV_PASSWORD ?= 0
 USB_DEV_PASSWORD_ARGS = $(if $(filter 1,$(USB_INSECURE_DEV_PASSWORD)),--insecure-dev-password,)
 
-.PHONY: usb-dom0-console-image usb-dom0-console-write usb-dev-install
+.PHONY: usb-dom0-console-image usb-dom0-console-write usb-install
 
 # Start the transcript before source checks and image-tool compilation. Only the
 # outer invocation logs; recursive Make and the captured source inherit the marker.
 ifneq ($(AIRLOCK_USB_INSTALL_LOGGED),1)
-usb-dev-install:
+usb-install:
 	+@$(AIRLOCK_DEV) usb-install-log -- $(MAKE) --no-print-directory AIRLOCK_USB_INSTALL_LOGGED=1 $@
 else ifeq ($(AIRLOCK_IMAGE_BUILD_LIMITED),1)
-usb-dev-install: prepare-dependencies image-tools-build
+usb-install: prepare-dependencies image-tools-build
 	@$(AIRLOCK_DEV) usb-build-provision --usb-bin "$(IMAGE_TOOLS_DIR)/airlock-usb" --serial "$(USB_SERIAL)" $(USB_PUBLIC_KEY_ARGS) --result-link-dir "$(AIRLOCK_RESULT_LINK_DIR)" $(if $(AIRLOCK_NIX_ROOT),--nix-root "$(AIRLOCK_NIX_ROOT)",) --resize-backup-dir "$(AIRLOCK_LOG_DIR)/usb-root-expansion" $(USB_DEV_PASSWORD_ARGS)
 else
-usb-dev-install:
+usb-install:
 	@$(AIRLOCK_DEV) build-phase --stage source-check -- $(AIRLOCK_DEV) check-image-source
 	+@$(AIRLOCK_DEV) build-budget -- $(MAKE) --no-print-directory AIRLOCK_IMAGE_BUILD_LIMITED=1 $@
 endif
@@ -292,7 +300,7 @@ usb-dom0-console-write: image-tools-build
 	@test -n "$(USB_SERIAL)" || (echo "Set USB_SERIAL to the exact USB serial" >&2; exit 2)
 	sudo "$(IMAGE_TOOLS_DIR)/airlock-usb" write-latest --result-link "$(AIRLOCK_RESULT_LINK_DIR)/usb-dom0-console-image" --nix-root "$(AIRLOCK_NIX_ROOT)" --serial "$(USB_SERIAL)" --write
 
-usb-dev-prepare-inputs: ensure-generated-dirs
+usb-prepare-inputs: ensure-generated-dirs
 	@set -eu; \
 	seed_archive="$(AIRLOCK_TMPDIR)/airlock-machine-seed.tar.gz"; \
 	offline_inputs="$(AIRLOCK_TMPDIR)/airlock-machine-offline-inputs.json"; \
@@ -303,7 +311,7 @@ usb-dev-prepare-inputs: ensure-generated-dirs
 
 # Force both offline trials and publish a fresh passing receipt.
 ifeq ($(AIRLOCK_IMAGE_BUILD_LIMITED),1)
-usb-builder-offline-check: image-tools-build usb-dev-prepare-inputs
+usb-builder-offline-check: image-tools-build usb-prepare-inputs
 	@set -eu; \
 	seed_archive="$(AIRLOCK_TMPDIR)/airlock-machine-seed.tar.gz"; \
 	offline_inputs="$(AIRLOCK_TMPDIR)/airlock-machine-offline-inputs.json"; \
@@ -317,7 +325,7 @@ usb-builder-offline-check: image-tools-build usb-dev-prepare-inputs
 	  --cache-dir "$(AIRLOCK_DATA_ROOT)/cache/offline-builder-gate" \
 	  --temporary-root "$(AIRLOCK_TMPDIR)" --force
 
-usb-dev-image: image-tools-build usb-dev-prepare-inputs
+usb-image: image-tools-build usb-prepare-inputs
 	@set -eu; \
 	seed_archive="$(AIRLOCK_TMPDIR)/airlock-machine-seed.tar.gz"; \
 	offline_inputs="$(AIRLOCK_TMPDIR)/airlock-machine-offline-inputs.json"; \
@@ -330,18 +338,19 @@ usb-dev-image: image-tools-build usb-dev-prepare-inputs
 	  --log-dir "$(AIRLOCK_LOG_DIR)/offline-builder-gate" \
 	  --cache-dir "$(AIRLOCK_DATA_ROOT)/cache/offline-builder-gate" \
 	  --temporary-root "$(AIRLOCK_TMPDIR)" \
-	  --image-command $(AIRLOCK_NIX) build --impure .#airlock-usb-dev-image --out-link "$(AIRLOCK_RESULT_LINK_DIR)/usb-dev-image" --print-build-logs
+	  --usb-workspace "$(AIRLOCK_DATA_ROOT)/build/images/usb" \
+	  --image-command $(AIRLOCK_NIX) build --impure .#airlock-usb-image --out-link "$(AIRLOCK_RESULT_LINK_DIR)/usb-image" --print-build-logs
 else
-usb-dom0-console-image usb-builder-offline-check usb-dev-image:
+usb-dom0-console-image usb-builder-offline-check usb-image:
 	@$(AIRLOCK_DEV) check-image-source
 	@$(AIRLOCK_DEV) build-budget -- $(MAKE) --no-print-directory AIRLOCK_IMAGE_BUILD_LIMITED=1 $@
 endif
 
-usb-dev-write: image-tools-build
-	@test -n "$(USB_SERIAL)" || (echo "Set USB_SERIAL to the exact USB serial, e.g. make usb-dev-write USB_SERIAL=YOUR_USB_SERIAL" >&2; exit 2)
-	sudo "$(IMAGE_TOOLS_DIR)/airlock-usb" write-latest --result-link "$(AIRLOCK_RESULT_LINK_DIR)/usb-dev-image" --nix-root "$(AIRLOCK_NIX_ROOT)" --serial "$(USB_SERIAL)" --write
+usb-write: image-tools-build
+	@test -n "$(USB_SERIAL)" || (echo "Set USB_SERIAL to the exact USB serial, e.g. make usb-write USB_SERIAL=YOUR_USB_SERIAL" >&2; exit 2)
+	sudo "$(IMAGE_TOOLS_DIR)/airlock-usb" write-latest --result-link "$(AIRLOCK_RESULT_LINK_DIR)/usb-image" --nix-root "$(AIRLOCK_NIX_ROOT)" --serial "$(USB_SERIAL)" --write
 
-usb-dev-help: image-tools-build
+usb-help: image-tools-build
 	"$(IMAGE_TOOLS_DIR)/airlock-usb" --help
 
 vm-gui-minimal-image: ensure-generated-dirs

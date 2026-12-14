@@ -151,7 +151,7 @@ pub(crate) fn run(root: &Path, args: Args) -> Result<u8> {
         .prefix("usb-build-provision-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(&result_directory)?;
-    let result_link = run.path().join("usb-dev-image");
+    let result_link = run.path().join("usb-image");
     let source = phase("source-snapshot", || {
         Snapshot::capture(root, &run.path().join("source"))
     })?;
@@ -224,7 +224,7 @@ pub(crate) fn run(root: &Path, args: Args) -> Result<u8> {
     let image_build = Span::start("image-build");
     let status = Command::new("make")
         .current_dir(&source.root)
-        .args(["--no-print-directory", "usb-dev-image"])
+        .args(["--no-print-directory", "usb-image"])
         .arg(format!(
             "AIRLOCK_RESULT_LINK_DIR={path}",
             path = run.path().display()
@@ -259,7 +259,7 @@ pub(crate) fn run(root: &Path, args: Args) -> Result<u8> {
         .to_str()
         .context("non-UTF-8 image result")?
         .parse()?;
-    let latest = result_directory.join("usb-dev-image");
+    let latest = result_directory.join("usb-image");
     support::output(
         Command::new("nix-store")
             .arg("--store")

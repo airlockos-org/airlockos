@@ -15,7 +15,7 @@ SSH target for the machine's usr-assistant VM. The workstation commands require
 stable Rust; their launcher builds the local development tool before running it.
 This tool is separate from the applications installed in VMs.
 
-`make usb-dev-install USB_SERIAL=...` collects sudo authentication and the
+`make usb-install USB_SERIAL=...` collects sudo authentication and the
 dom0 password before the image build, then provisions that serial automatically
 after success. Run it as the normal user and keep the selected USB connected.
 The build stays unprivileged; the waiting provisioning helper retains only a
@@ -26,7 +26,7 @@ source use that checkout, so development and commits can continue in the
 original checkout. A failed build or changes to the
 isolated source cancel provisioning. This combined operation uses
 its own temporary result link, so another build cannot replace its image through
-the shared `usb-dev-image` link. A successful build also updates that shared link
+the shared `usb-image` link. A successful build also updates that shared link
 and its GC root. To retry provisioning, rerun the combined command; unchanged
 build outputs can be reused from cache.
 

@@ -319,7 +319,7 @@ pub(crate) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
             if config["usb_flow"]["missing_result"].as_bool() != Some(true) {
                 symlink(
                     "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-usb-image",
-                    directory.join("usb-dev-image"),
+                    directory.join("usb-image"),
                 )?;
             }
         }

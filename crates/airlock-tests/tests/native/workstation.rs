@@ -288,7 +288,7 @@ fn combined_usb_build_prepares_once_and_provisions_only_its_successful_image() -
         fs::create_dir(&results)?;
         symlink(
             "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-older-image",
-            results.join("usb-dev-image"),
+            results.join("usb-image"),
         )?;
 
         let mut command = fixture.command(&[
@@ -423,7 +423,7 @@ fn combined_usb_build_prepares_once_and_provisions_only_its_successful_image() -
         ]
         .contains(&outcome);
         assert_eq!(
-            fs::read_link(results.join("usb-dev-image"))?,
+            fs::read_link(results.join("usb-image"))?,
             std::path::PathBuf::from(if published {
                 "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-usb-image"
             } else {
@@ -469,10 +469,10 @@ fn image_build_rejects_stale_application_content_before_prerequisites() -> Resul
     )?;
     let dev = binary("AIRLOCK_DEV_BIN", "airlock-dev");
     for goal in [
-        "usb-dev-image",
+        "usb-image",
         "usb-dom0-console-image",
         "usb-builder-offline-check",
-        "usb-dev-install",
+        "usb-install",
     ] {
         let mut command = Command::new("make");
         command.current_dir(common::root()).args([
@@ -651,10 +651,10 @@ prerequisite:
     // therefore runs, while every actual image-build prerequisite remains inert.
     let budget_path = fixture.path().join("logs/build-cpu-budget.json");
     for goal in [
-        "usb-dev-image",
+        "usb-image",
         "usb-dom0-console-image",
         "usb-builder-offline-check",
-        "usb-dev-install",
+        "usb-install",
     ] {
         fs::remove_file(&budget_path)?;
         run(
@@ -707,7 +707,7 @@ fn image_build_bootstrap_limits_compilation_before_native_policy_is_available() 
         &std::env::var_os("PATH").context("PATH")?,
     ));
     let record = fixture.path().join("bootstrap.json");
-    for target in ["usb-dev-image", "usb-dev-install"] {
+    for target in ["usb-image", "usb-install"] {
         let result = run(
             Command::new("make")
                 .arg("--no-print-directory")

@@ -76,6 +76,11 @@ impl Gate {
 
         let module = root.join("prepared/generated/machine/usr-home.nix");
         fs::create_dir_all(module.parent().unwrap())?;
+        fs::write(
+            root.join("airlock-source.json"),
+            serde_json::to_vec(&json!({"revision": "1".repeat(40), "dirty": false}))?,
+        )?;
+        fs::write(root.join("prepared/application-revision"), "2".repeat(40))?;
         let artifact = rusix::nixos::compile_module(&rusix::nixos::NixosModule::empty())
             .map_err(|error| anyhow::anyhow!(error.render(Path::new("."))))?;
         fs::write(module, artifact.module.source)?;
@@ -95,6 +100,14 @@ impl Gate {
         let nix = logical("c", "nix");
         let bash = logical("f", "bash-5.3");
         let physical = |logical: &str| root.join("store").join(logical.trim_start_matches('/'));
+        let image = physical(&logical("g", "image"));
+        fs::create_dir_all(image.join("build-cache"))?;
+        fs::write(image.join("airlock-usb.img"), b"fixture disk")?;
+        for (hash, name) in [("h", "guests.json"), ("i", "host.json")] {
+            let cache = logical(hash, "airlock-image-cache.json");
+            fs::write(physical(&cache), "{}")?;
+            symlink(cache, image.join("build-cache").join(name))?;
+        }
         fs::create_dir_all(physical(&closure))?;
         fs::write(
             physical(&closure).join("store-paths"),
@@ -174,6 +187,8 @@ impl Gate {
         command.args(extra);
         if image {
             command
+                .arg("--usb-workspace")
+                .arg(self.path("build/images/usb"))
                 .arg("--image-command")
                 .arg(self.path("tools/image-builder"));
             command.arg("--out-link").arg(self.path("image"));
@@ -231,6 +246,15 @@ fn cached_acceptance_is_bound_to_exact_prepared_inputs() -> Result<()> {
     assert_eq!(first["cache"], "miss");
     assert_eq!(gate.calls("trials")?, ["etc-marker", "service-setting"]);
     assert!(gate.path("image").is_symlink());
+    let workspace = gate.path("build/images/usb/manifest.json");
+    let inventory: Value = serde_json::from_slice(&fs::read(&workspace)?)?;
+    let output = fs::read_link(gate.path("image"))?;
+    assert_eq!(inventory["output"], json!(output));
+    assert_eq!(inventory["image"], json!(output.join("airlock-usb.img")));
+    assert_eq!(inventory["image_bytes"], 12);
+    assert_eq!(inventory["inputs"]["closure"], gate.closure);
+    assert_eq!(inventory["acceptance_fingerprint"], first["fingerprint"]);
+    assert_ne!(inventory["guest_cache"], inventory["host_cache"]);
     let roots: Vec<(PathBuf, String)> =
         serde_json::from_slice(&fs::read(gate.path("input-roots.json"))?)?;
     let closure = gate
@@ -264,6 +288,10 @@ fn cached_acceptance_is_bound_to_exact_prepared_inputs() -> Result<()> {
     fs::write(gate.path("inputs.json"), format!("{manifest} "))?;
     assert_eq!(gate.invoke(false, &[])?.1["cache"], "miss");
     assert_eq!(gate.calls("trials")?.len(), 8);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(workspace)?)?,
+        inventory
+    );
     Ok(())
 }
 
@@ -366,6 +394,9 @@ fn changing_source_or_captured_inputs_stops_before_trials() -> Result<()> {
 #[test]
 fn changed_build_snapshot_cannot_publish() -> Result<()> {
     let gate = Gate::new()?;
+    let workspace = gate.path("build/images/usb");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("manifest.json"), "previous build")?;
     fs::write(gate.path("tamper"), "")?;
     let (success, report) = gate.invoke(true, &[])?;
     assert!(!success);
@@ -376,6 +407,10 @@ fn changed_build_snapshot_cannot_publish() -> Result<()> {
             .contains("snapshot changed")
     );
     assert!(!gate.path("image").is_symlink());
+    assert_eq!(
+        fs::read_to_string(workspace.join("manifest.json"))?,
+        "previous build"
+    );
     Ok(())
 }
 

@@ -4,6 +4,8 @@ mod change;
 
 pub(crate) mod trial;
 
+mod usb_manifest;
+
 use change::TrialChange;
 
 use crate::support::{atomic_json, digest, file_digest, json, output, read};
@@ -84,6 +86,9 @@ pub(crate) struct Args {
     // Discard a previous receipt and prove both trials again.
     #[arg(long)]
     force: bool,
+    // Persistent USB build record, independent of the installer's private output link.
+    #[arg(long, requires = "image_command")]
+    usb_workspace: Option<PathBuf>,
     // Optional image builder and arguments, invoked only after acceptance.
     #[arg(long, num_args = 1.., allow_hyphen_values = true)]
     image_command: Vec<OsString>,
@@ -876,6 +881,14 @@ fn assemble(
     report: &mut GateReport,
     final_link: &Path,
 ) -> Result<()> {
+    let _workspace_lock = args
+        .usb_workspace
+        .as_ref()
+        .map(|path| -> Result<File> {
+            fs::create_dir_all(path)?;
+            lock(&path.join("build.lock"), "assemble USB image")
+        })
+        .transpose()?;
     let parent = args.cache_dir.join("snapshots");
     fs::create_dir_all(&parent)?;
     let snapshot = tempfile::Builder::new()
@@ -937,6 +950,15 @@ fn assemble(
 
     let result = fs::read_link(&temporary_link)?;
     let result: StorePath = result.to_str().context("non-UTF-8 image result")?.parse()?;
+    let manifest = args
+        .usb_workspace
+        .as_ref()
+        .map(|workspace| {
+            usb_manifest::capture(args, captured, fingerprint, &result)
+                .map(|record| (workspace.join("manifest.json"), record))
+        })
+        .transpose()?;
+
     // Register the final link through Nix itself. Renaming its temporary link
     // would leave the indirect GC root pointing at a now-absent pathname.
     output(
@@ -954,6 +976,9 @@ fn assemble(
         "Nix published an unexpected image result"
     );
     File::open(link_parent)?.sync_all()?;
+    if let Some((path, record)) = manifest {
+        atomic_json(&path, &record)?;
+    }
     report.image_status = Some(AttemptStatus::Passed);
     Ok(())
 }

@@ -24,7 +24,7 @@ pub(crate) fn module(workspace: &Workspace) -> NixValue {
                 let image = disk(&context, workspace, &unified, &runtime);
                 let definitions = nix_record! {
                     "image": nix_record! {
-                        "baseName": "airlock-usb-dev",
+                        "baseName": "airlock-usb",
                         "format": "raw",
                         "efiSupport": true,
                     },
