@@ -75,6 +75,8 @@ fn verify(directory: &Path, revision: &GitRevision, count: usize) -> Result<()> 
 }
 
 /// Verify and atomically unpack a validator-approved candidate's generated build tree.
+/// Publish only at a previously absent path. The tree is disposable build input
+/// and must be recreated after a crash if needed.
 /// The expected archive checksum must come from the authenticated validation record.
 /// Reject links, devices, duplicate entries, path traversal and oversized payloads. Candidate
 /// source is copied as data; this operation never runs Cargo, Nix or an authoring executable.
@@ -96,10 +98,6 @@ pub fn unpack(
     ensure!(
         util::hash(archive)? == sha256,
         "prepared archive checksum mismatch"
-    );
-    ensure!(
-        !destination.exists(),
-        "prepared source destination already exists"
     );
     let parent = destination
         .parent()
@@ -143,7 +141,14 @@ pub fn unpack(
         }
     }
     verify(staging.path(), revision, count)?;
-    fs::rename(staging.path(), destination)?;
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        staging.path(),
+        rustix::fs::CWD,
+        destination,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .with_context(|| format!("publish prepared source at {}", destination.display()))?;
 
     Ok(())
 }

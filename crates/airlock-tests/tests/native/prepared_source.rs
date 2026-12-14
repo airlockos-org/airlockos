@@ -19,7 +19,15 @@ fn file(archive: &mut tar::Builder<Vec<u8>>, name: &str, content: &[u8]) -> Resu
 /// Source receipts reject changed bytes, revision, mode inventory, links and traversal before publication.
 #[test]
 fn prepared_source_receiver_publishes_only_the_validated_tree() -> Result<()> {
-    for damage in ["", "checksum", "revision", "file", "link", "traversal"] {
+    for damage in [
+        "",
+        "checksum",
+        "revision",
+        "file",
+        "link",
+        "traversal",
+        "occupied",
+    ] {
         let temporary = tempfile::tempdir()?;
         let root = temporary.path();
         let content = b"// Rust source selected by the validated candidate\n";
@@ -62,6 +70,9 @@ fn prepared_source_receiver_publishes_only_the_validated_tree() -> Result<()> {
         let checksum = format!("{hash:x}", hash = Sha256::digest(&payload));
         let path = root.join("source.tar");
         let destination = root.join("received");
+        if damage == "occupied" {
+            fs::create_dir(&destination)?;
+        }
         fs::write(&path, payload)?;
         let output = common::run(
             Command::new(common::binary("AIRLOCK_CLI_BIN", "airlock"))
@@ -94,6 +105,8 @@ fn prepared_source_receiver_publishes_only_the_validated_tree() -> Result<()> {
         );
         if damage.is_empty() {
             assert_eq!(fs::read(destination.join("src/main.rs"))?, content);
+        } else if damage == "occupied" {
+            assert!(fs::read_dir(&destination)?.next().is_none());
         } else {
             assert!(!destination.exists());
         }
