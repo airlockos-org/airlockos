@@ -468,12 +468,7 @@ fn image_build_rejects_stale_application_content_before_prerequisites() -> Resul
         &["commit", "-qm", "Change application source"],
     )?;
     let dev = binary("AIRLOCK_DEV_BIN", "airlock-dev");
-    for goal in [
-        "usb-image",
-        "usb-dom0-console-image",
-        "usb-builder-offline-check",
-        "usb-install",
-    ] {
+    for goal in ["usb-image", "usb-builder-offline-check", "usb-install"] {
         let mut command = Command::new("make");
         command.current_dir(common::root()).args([
             "--no-print-directory",
@@ -650,12 +645,7 @@ prerequisite:
     // GNU Make executes recursive recipe lines under --dry-run. The outer wrapper
     // therefore runs, while every actual image-build prerequisite remains inert.
     let budget_path = fixture.path().join("logs/build-cpu-budget.json");
-    for goal in [
-        "usb-image",
-        "usb-dom0-console-image",
-        "usb-builder-offline-check",
-        "usb-install",
-    ] {
+    for goal in ["usb-image", "usb-builder-offline-check", "usb-install"] {
         fs::remove_file(&budget_path)?;
         run(
             Command::new("make")

@@ -215,8 +215,6 @@ qemu-lab-status qemu-lab-stop qemu-lab-reset:
 qemu-lab-ssh:
 	$(AIRLOCK_DEV) qemu-lab --instance "$(QEMU_LAB_INSTANCE)" ssh
 
-.PHONY: usb-prepare-inputs usb-builder-offline-check usb-image usb-help
-
 .PHONY: check-publish
 check-publish:
 	$(AIRLOCK_DEV) check-publish
@@ -267,7 +265,7 @@ USB_PUBLIC_KEY_ARGS = $(if $(strip $(USB_PUBLIC_KEY)),--public-key "$(USB_PUBLIC
 USB_INSECURE_DEV_PASSWORD ?= 0
 USB_DEV_PASSWORD_ARGS = $(if $(filter 1,$(USB_INSECURE_DEV_PASSWORD)),--insecure-dev-password,)
 
-.PHONY: usb-dom0-console-image usb-dom0-console-write usb-install
+.PHONY: usb-image usb-install usb-builder-offline-check
 
 # Start the transcript before source checks and image-tool compilation. Only the
 # outer invocation logs; recursive Make and the captured source inherit the marker.
@@ -284,28 +282,13 @@ usb-install:
 endif
 
 ifeq ($(AIRLOCK_IMAGE_BUILD_LIMITED),1)
-usb-dom0-console-image: ensure-generated-dirs
-	$(AIRLOCK_NIX) build .#airlock-usb-dom0-console-image --out-link "$(AIRLOCK_RESULT_LINK_DIR)/usb-dom0-console-image" --print-build-logs
-endif
-
-usb-dom0-console-write: image-tools-build
-	@test -n "$(USB_SERIAL)" || (echo "Set USB_SERIAL to the exact USB serial" >&2; exit 2)
-	sudo "$(IMAGE_TOOLS_DIR)/airlock-usb" write-latest --result-link "$(AIRLOCK_RESULT_LINK_DIR)/usb-dom0-console-image" --nix-root "$(AIRLOCK_NIX_ROOT)" --serial "$(USB_SERIAL)" --write
-
-usb-prepare-inputs: ensure-generated-dirs
-	@$(AIRLOCK_DEV) usb-image
-
-ifeq ($(AIRLOCK_IMAGE_BUILD_LIMITED),1)
 usb-image usb-builder-offline-check: image-tools-build ensure-generated-dirs
 	@$(AIRLOCK_DEV) usb-image --checker "$(IMAGE_TOOLS_DIR)/airlock-image-check" $(if $(filter usb-builder-offline-check,$@),--force)
 else
-usb-dom0-console-image usb-builder-offline-check usb-image:
+usb-image usb-builder-offline-check:
 	@$(AIRLOCK_DEV) check-image-source
 	@$(AIRLOCK_DEV) build-budget -- $(MAKE) --no-print-directory AIRLOCK_IMAGE_BUILD_LIMITED=1 $@
 endif
-
-usb-help: image-tools-build
-	"$(IMAGE_TOOLS_DIR)/airlock-usb" --help
 
 vm-gui-minimal-image: ensure-generated-dirs
 	$(AIRLOCK_NIX) build .#$(VM_GUI_MINIMAL_IMAGE_ATTR) --out-link "$(AIRLOCK_RESULT_LINK_DIR)/gui-minimal-image" --print-build-logs
