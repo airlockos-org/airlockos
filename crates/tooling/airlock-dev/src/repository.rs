@@ -331,6 +331,14 @@ fn guard_store() -> Result<()> {
 }
 
 pub(crate) fn command(root: &Path, args: &[impl AsRef<OsStr>]) -> Result<(Command, SourceUse)> {
+    source_command(root, args, None)
+}
+
+fn source_command(
+    root: &Path,
+    args: &[impl AsRef<OsStr>],
+    prepared_source: Option<&Path>,
+) -> Result<(Command, SourceUse)> {
     guard_store()?;
 
     let args: Vec<OsString> = args.iter().map(|s| s.as_ref().to_owned()).collect();
@@ -338,6 +346,10 @@ pub(crate) fn command(root: &Path, args: &[impl AsRef<OsStr>]) -> Result<(Comman
     let mut leases = argument_leases(root, &args)?;
     let mut command = Command::new("nix");
     if requested.iter().all(Option::is_none) {
+        ensure!(
+            prepared_source.is_none(),
+            "prepared source requires a local flake argument"
+        );
         command.args(args);
         return Ok((
             command,
@@ -348,7 +360,15 @@ pub(crate) fn command(root: &Path, args: &[impl AsRef<OsStr>]) -> Result<(Comman
         ));
     }
 
-    let (prepared, lease) = prepare_leased(root)?;
+    let (prepared, lease) = match prepared_source {
+        None => prepare_leased(root)?,
+        Some(tree) => {
+            local(root)?;
+            let lease = airlock_config::preparation::reuse_leased(root, &prepared_cache()?, tree)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            (tree.to_owned(), lease)
+        }
+    };
     leases.push(lease);
     for (argument, local) in args.iter().zip(requested) {
         if let Some((relative, selector)) = local {
@@ -375,8 +395,12 @@ pub(crate) fn command(root: &Path, args: &[impl AsRef<OsStr>]) -> Result<(Comman
     ))
 }
 
-pub(crate) fn nix(root: &Path, arguments: &[OsString]) -> Result<u8> {
-    let (mut command, _source) = command(root, arguments)?;
+pub(crate) fn nix(
+    root: &Path,
+    arguments: &[OsString],
+    prepared_source: Option<&Path>,
+) -> Result<u8> {
+    let (mut command, _source) = source_command(root, arguments, prepared_source)?;
     // Only human-readable build logs contain these prefixes. Keep explicit log
     // formats (including Nix's JSON event protocol) completely untouched.
     let build_logs = arguments

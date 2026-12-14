@@ -293,45 +293,11 @@ usb-dom0-console-write: image-tools-build
 	sudo "$(IMAGE_TOOLS_DIR)/airlock-usb" write-latest --result-link "$(AIRLOCK_RESULT_LINK_DIR)/usb-dom0-console-image" --nix-root "$(AIRLOCK_NIX_ROOT)" --serial "$(USB_SERIAL)" --write
 
 usb-prepare-inputs: ensure-generated-dirs
-	@set -eu; \
-	seed_archive="$(AIRLOCK_TMPDIR)/airlock-machine-seed.tar.gz"; \
-	offline_inputs="$(AIRLOCK_TMPDIR)/airlock-machine-offline-inputs.json"; \
-	archive_json="$(AIRLOCK_TMPDIR)/airlock-machine-flake-archive.json"; \
-	$(AIRLOCK_DEV) source seed --reuse --output "$$seed_archive" >/dev/null; \
-	$(AIRLOCK_NIX) flake archive --no-update-lock-file --json path:./airlock-machine > "$$archive_json"; \
-	$(AIRLOCK_DEV) source offline-inputs --repository airlock-machine --output "$$offline_inputs" < "$$archive_json"
+	@$(AIRLOCK_DEV) usb-image
 
-# Force both offline trials and publish a fresh passing receipt.
 ifeq ($(AIRLOCK_IMAGE_BUILD_LIMITED),1)
-usb-builder-offline-check: image-tools-build usb-prepare-inputs
-	@set -eu; \
-	seed_archive="$(AIRLOCK_TMPDIR)/airlock-machine-seed.tar.gz"; \
-	offline_inputs="$(AIRLOCK_TMPDIR)/airlock-machine-offline-inputs.json"; \
-	closure="$$(AIRLOCK_MACHINE_SEED_ARCHIVE="$$seed_archive" AIRLOCK_MACHINE_OFFLINE_INPUTS="$$offline_inputs" $(AIRLOCK_NIX) build --impure .#airlock-usb-builder-input-closure --no-link --print-out-paths)"; \
-	nix_bin="$$(AIRLOCK_MACHINE_SEED_ARCHIVE="$$seed_archive" AIRLOCK_MACHINE_OFFLINE_INPUTS="$$offline_inputs" $(AIRLOCK_NIX) eval --impure --raw .#airlock-usb-builder-nix.outPath)/bin/nix"; \
-	prepared_source="$$($(AIRLOCK_DEV) source prepare | jq -er .source)"; \
-	"$(IMAGE_TOOLS_DIR)/airlock-image-check" \
-	  --closure "$$closure" --machine airlock-machine --prepared-machine "$$prepared_source/airlock-machine" --manifest "$$offline_inputs" --seed-archive "$$seed_archive" \
-	  --source-store-root "$(if $(filter 1,$(AIRLOCK_USE_HOST_NIX_STORE)),/,$(AIRLOCK_NIX_ROOT))" --nix-bin "$$nix_bin" \
-	  --log-dir "$(AIRLOCK_LOG_DIR)/offline-builder-gate" \
-	  --cache-dir "$(AIRLOCK_DATA_ROOT)/cache/offline-builder-gate" \
-	  --temporary-root "$(AIRLOCK_TMPDIR)" --force
-
-usb-image: image-tools-build usb-prepare-inputs
-	@set -eu; \
-	seed_archive="$(AIRLOCK_TMPDIR)/airlock-machine-seed.tar.gz"; \
-	offline_inputs="$(AIRLOCK_TMPDIR)/airlock-machine-offline-inputs.json"; \
-	closure="$$(AIRLOCK_MACHINE_SEED_ARCHIVE="$$seed_archive" AIRLOCK_MACHINE_OFFLINE_INPUTS="$$offline_inputs" $(AIRLOCK_NIX) build --impure .#airlock-usb-builder-input-closure --no-link --print-out-paths)"; \
-	nix_bin="$$(AIRLOCK_MACHINE_SEED_ARCHIVE="$$seed_archive" AIRLOCK_MACHINE_OFFLINE_INPUTS="$$offline_inputs" $(AIRLOCK_NIX) eval --impure --raw .#airlock-usb-builder-nix.outPath)/bin/nix"; \
-	prepared_source="$$($(AIRLOCK_DEV) source prepare | jq -er .source)"; \
-	"$(IMAGE_TOOLS_DIR)/airlock-image-check" \
-	  --closure "$$closure" --machine airlock-machine --prepared-machine "$$prepared_source/airlock-machine" --manifest "$$offline_inputs" --seed-archive "$$seed_archive" \
-	  --source-store-root "$(if $(filter 1,$(AIRLOCK_USE_HOST_NIX_STORE)),/,$(AIRLOCK_NIX_ROOT))" --nix-bin "$$nix_bin" \
-	  --log-dir "$(AIRLOCK_LOG_DIR)/offline-builder-gate" \
-	  --cache-dir "$(AIRLOCK_DATA_ROOT)/cache/offline-builder-gate" \
-	  --temporary-root "$(AIRLOCK_TMPDIR)" \
-	  --usb-workspace "$(AIRLOCK_DATA_ROOT)/build/images/usb" \
-	  --image-command $(AIRLOCK_NIX) build --impure .#airlock-usb-image --out-link "$(AIRLOCK_RESULT_LINK_DIR)/usb-image" --print-build-logs
+usb-image usb-builder-offline-check: image-tools-build ensure-generated-dirs
+	@$(AIRLOCK_DEV) usb-image --checker "$(IMAGE_TOOLS_DIR)/airlock-image-check" $(if $(filter usb-builder-offline-check,$@),--force)
 else
 usb-dom0-console-image usb-builder-offline-check usb-image:
 	@$(AIRLOCK_DEV) check-image-source

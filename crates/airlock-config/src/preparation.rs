@@ -243,18 +243,7 @@ pub fn prepare_leased(
         if fs::read(destination.join("airlock-prepared.json"))? != receipt {
             return Err("prepared source identity collision".into());
         }
-        let mut existing = BTreeMap::new();
-        let mut existing_directories = BTreeSet::new();
-        inventory(
-            &destination,
-            &destination,
-            &mut existing,
-            &mut existing_directories,
-        )?;
-        existing.remove("airlock-prepared.json");
-        if existing != artifacts || existing_directories != directories {
-            return Err("existing prepared source was modified".into());
-        }
+        verify_inventory(&destination, &artifacts, &directories)?;
     } else {
         fs::rename(staging.path(), &destination)?;
     }
@@ -265,6 +254,57 @@ pub fn prepare_leased(
 
     cache::automatic(&cache);
     Ok((destination, lease))
+}
+
+/// Check the emitted files and empty directories independently of the cache lease.
+fn verify_inventory(
+    tree: &Path,
+    files: &BTreeMap<String, String>,
+    directories: &BTreeSet<String>,
+) -> Result<()> {
+    let mut existing = BTreeMap::new();
+    let mut existing_directories = BTreeSet::new();
+    inventory(tree, tree, &mut existing, &mut existing_directories)?;
+    existing.remove("airlock-prepared.json");
+    if &existing != files || &existing_directories != directories {
+        return Err("existing prepared source was modified".into());
+    }
+    Ok(())
+}
+
+/// Recheck a specific preparation selected by the build that emitted it.
+/// The caller must supply the original tree, never select a candidate by Git revision.
+/// A changed checkout or damaged tree fails the build instead of switching snapshots.
+pub fn reuse_leased(source: &Path, cache: &Path, tree: &Path) -> Result<cache::Lease> {
+    use airlock_nix_core::configuration::PreparedSourceReceipt;
+
+    let lease = cache::lease(cache, tree)?;
+    let bytes = fs::read(tree.join("airlock-prepared.json"))?;
+    let identity = format!("{hash:x}", hash = Sha256::digest(&bytes));
+    if tree != fs::canonicalize(cache)?.join(identity) {
+        return Err("prepared source differs from the selected identity".into());
+    }
+    let receipt: PreparedSourceReceipt = serde_json::from_slice(&bytes)?;
+    if receipt.compiler_sha256 != Some(digest(&std::env::current_exe()?)?) {
+        return Err("source compiler changed during the build".into());
+    }
+    // Snapshot includes Git metadata, tracked edits, modes, links and submodules.
+    let verification = tempfile::tempdir_in(cache)?;
+    if receipt.source_files != Some(snapshot(source, verification.path())?) {
+        return Err("source changed since preparation; retry from a stable checkout".into());
+    }
+    verify_inventory(
+        tree,
+        receipt
+            .artifact_files
+            .as_ref()
+            .ok_or("missing prepared file inventory")?,
+        receipt
+            .artifact_directories
+            .as_ref()
+            .ok_or("missing prepared directory inventory")?,
+    )?;
+    Ok(lease)
 }
 
 /// Emit the application flake consumed by builds into an already captured source tree.

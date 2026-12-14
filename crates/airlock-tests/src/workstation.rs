@@ -367,6 +367,22 @@ pub(crate) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
             }
             return Err(Command::new(bash).args(["-c", &script]).exec().into());
         }
+        "airlock-image-check" => {
+            // Exercise the real handoff back to the workstation Nix wrapper after acceptance.
+            let index = args
+                .iter()
+                .position(|arg| arg == "--image-command")
+                .context("image builder")?;
+            let (program, arguments) = args[index + 1..].split_first().context("image command")?;
+            return Err(Command::new(program).args(arguments).exec().into());
+        }
+        "nix" if config["usb_archive"].is_object() => {
+            if args.starts_with(&["flake".into(), "archive".into()]) {
+                println!("{archive}", archive = config["usb_archive"]);
+            } else {
+                println!("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-built");
+            }
+        }
         "nix" => {
             if let Some(diagnostics) = config["nix_stderr"].as_str() {
                 eprint!("{diagnostics}");

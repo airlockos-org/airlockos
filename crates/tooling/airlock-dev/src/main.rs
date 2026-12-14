@@ -31,6 +31,8 @@ mod install_log;
 
 mod usb_build_provision;
 
+mod usb_image;
+
 mod build_inputs;
 
 mod nested;
@@ -121,6 +123,9 @@ enum Action {
     },
     /// Run Nix with the exact committed local machine submodule available.
     Nix {
+        /// Recheck this build's leased source instead of emitting a new flake.
+        #[arg(long)]
+        prepared_source: Option<PathBuf>,
         // Nix arguments forwarded unchanged after source selection.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         arguments: Vec<OsString>,
@@ -131,6 +136,8 @@ enum Action {
     CheckImageSource,
     /// Collect USB credentials, build as the current user, then provision without further prompts.
     UsbBuildProvision(usb_build_provision::Args),
+    /// Run the USB build stages against one prepared source tree.
+    UsbImage(usb_image::Args),
     /// Explicitly prepare and verify the controller executable used by native tests.
     CtrlArtifact {
         // Build/record are explicit preparation; verify only inspects the existing artifact.
@@ -177,7 +184,10 @@ fn execute(args: Args) -> Result<u8> {
             Ok(0)
         }
         Action::Verify { prepare } => verification::run(&root, prepare),
-        Action::Nix { arguments } => repository::nix(&root, &arguments),
+        Action::Nix {
+            prepared_source,
+            arguments,
+        } => repository::nix(&root, &arguments, prepared_source.as_deref()),
         Action::CtrlArtifact { command } => {
             ctrl_artifact::execute(&root, command)?;
             Ok(0)
@@ -191,6 +201,7 @@ fn execute(args: Args) -> Result<u8> {
             Ok(0)
         }
         Action::UsbBuildProvision(args) => usb_build_provision::run(&root, args),
+        Action::UsbImage(args) => usb_image::run(&root, args),
         Action::Source { command } => {
             let phase =
                 (std::env::var("AIRLOCK_USB_INSTALL_LOGGED").as_deref() == Ok("1")).then(|| {

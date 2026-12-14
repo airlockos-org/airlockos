@@ -24,6 +24,72 @@ fn lock(fixture: &Repository, value: Value) -> Result<()> {
     Ok(())
 }
 
+/// The gate and all Nix children share one emission. Neither a changed checkout
+/// nor a damaged cache entry may be substituted between stages.
+#[test]
+fn usb_stages_share_verified_source() -> Result<()> {
+    let fixture = Repository::new()?;
+    lock(
+        &fixture,
+        json!({"root":"root","nodes":{
+            "root":{"inputs":{"apps":"apps"}}, "apps":{"locked":{"type":"git"}}
+        }}),
+    )?;
+    git(&fixture.root, &["commit", "-qam", "Pin fixture inputs"])?;
+    fixture.configure(json!({"usb_archive":{
+        "path":"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-machine",
+        "inputs":{"apps":{"path":"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-source"}}
+    }}))?;
+    let checker = airlock_tests::process::peer_link(&fixture.path("tools"), "airlock-image-check")?;
+    let mut build = fixture.command(&["usb-image", "--checker"]);
+    build
+        .arg(checker)
+        .env("AIRLOCK_TMPDIR", fixture.path("inputs"));
+    run(&mut build, None)?.checked()?;
+    let calls = fixture.calls("nix")?;
+    let gates = fixture.calls("airlock-image-check")?;
+    let gate = gates[0].as_array().unwrap();
+    let index = gate
+        .iter()
+        .position(|arg| arg == "--prepared-machine")
+        .unwrap();
+    let machine = Path::new(gate[index + 1].as_str().unwrap());
+    let tree = machine.parent().unwrap();
+    assert_eq!(calls.len(), 4);
+    for call in &calls {
+        assert!(
+            call.as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|arg| arg.starts_with(&format!("path:{path}", path = tree.display())))
+        );
+    }
+    assert_eq!(
+        fixture
+            .calls("cargo")?
+            .iter()
+            .filter(|call| call.as_array().unwrap().iter().any(|arg| arg == "--emit"))
+            .count(),
+        1
+    );
+
+    let mut reuse = fixture.command(&["nix", "--prepared-source"]);
+    reuse
+        .current_dir(&fixture.root)
+        .arg(tree)
+        .args(["--", "build", ".#image"]);
+    let readme = fixture.root.join("README");
+    let original = fs::read(&readme)?;
+    fs::write(&readme, "edited during build")?;
+    assert!(!run(&mut reuse, None)?.status.success());
+    fs::write(readme, original)?;
+    fs::write(tree.join("flake.nix"), "changed after preparation")?;
+    assert!(!run(&mut reuse, None)?.status.success());
+    assert_eq!(fixture.calls("nix")?, calls);
+    Ok(())
+}
+
 /// Run the selected source operation against the machine repository rather than the parent gitlink.
 fn command(fixture: &Repository, operation: &str, output: &Path) -> Command {
     let mut command = fixture.command(&["source", operation]);
