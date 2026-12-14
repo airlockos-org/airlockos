@@ -217,14 +217,6 @@ qemu-lab-ssh:
 
 .PHONY: usb-prepare-inputs usb-builder-offline-check usb-image usb-write usb-help
 
-# Keep existing workstation commands on the same checked pipeline.
-.PHONY: usb-dev-prepare-inputs usb-dev-image usb-dev-install usb-dev-write usb-dev-help
-usb-dev-prepare-inputs: usb-prepare-inputs
-usb-dev-image: usb-image
-usb-dev-install: usb-install
-usb-dev-write: usb-write
-usb-dev-help: usb-help
-
 .PHONY: check-publish
 check-publish:
 	$(AIRLOCK_DEV) check-publish
