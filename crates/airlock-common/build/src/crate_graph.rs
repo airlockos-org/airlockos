@@ -61,15 +61,6 @@ pub fn artifacts(pkgs: &NixValue, packages: NixValue) -> NixValue {
     )
 }
 
-/// The independent packer's source includes its generated constructor. Keep
-/// application-only tuning out of that file to preserve cached store fragments.
-pub enum Graph {
-    /// Workspace containing the services and their language adapters.
-    Applications,
-    /// Standalone crate that serializes immutable store paths.
-    StorePacker,
-}
-
 /// Describe the constructor emitted once beside a prepared Cargo graph.
 /// Package expressions import it so composing VM modules does not copy its implementation.
 pub fn constructor(graph: Graph) -> NixValue {
@@ -162,16 +153,6 @@ pub fn constructor(graph: Graph) -> NixValue {
                     "src": target_pkgs.clone().select("lib.fileset.toSource").call(nix_record! {"root":root.clone(),"fileset":lib.clone().select("fileset.unions").call(NixValue::list(embedded))}),
                     "workspace_member": directory,
                 };
-                // Apply this to the service both as a binary and as a dependency
-                // of the Qubes Python adapter. Leave other crates at their defaults.
-                let local = match graph {
-                    Graph::Applications => local.merge_attrs(NixValue::if_else(
-                        name.clone().equals("airlock-dom0-service"),
-                        nix_record! { "codegenUnits": 8_i64 },
-                        nix_record! {},
-                    )),
-                    Graph::StorePacker => local,
-                };
                 let git = NixValue::builtin("fromJSON").call(
                     NixValue::builtin("readFile").call(workspace.file("airlock-git-crates.json")),
                 );
@@ -221,7 +202,7 @@ pub fn constructor(graph: Graph) -> NixValue {
                         NixValue::builtin("hasAttr")
                             .call(name.clone())
                             .call(locations.clone()),
-                        local,
+                        graph.local_attributes(name.clone(), local),
                         NixValue::if_else(captured_git, git_source, nix_record! {}),
                     ));
                 let python = NixValue::if_else(
@@ -333,4 +314,28 @@ pub fn constructor(graph: Graph) -> NixValue {
                 .merge_attrs(nix_record! { "buildArtifacts": lib.select("unique").call(inputs) })
         })
     })
+}
+
+/// The independent packer's source includes its generated constructor. Keep
+/// application-only tuning out of that file to preserve cached store fragments.
+pub enum Graph {
+    /// Workspace containing the services and their language adapters.
+    Applications,
+    /// Standalone crate that serializes immutable store paths.
+    StorePacker,
+}
+
+impl Graph {
+    // The service is both a binary and a dependency of the Qubes Python
+    // adapter. A root package override would miss the library build.
+    fn local_attributes(&self, name: NixValue, local: NixValue) -> NixValue {
+        match self {
+            Self::Applications => local.merge_attrs(NixValue::if_else(
+                name.equals("airlock-dom0-service"),
+                nix_record! { "codegenUnits": 8_i64 },
+                nix_record! {},
+            )),
+            Self::StorePacker => local,
+        }
+    }
 }
