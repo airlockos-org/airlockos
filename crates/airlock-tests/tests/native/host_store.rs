@@ -272,12 +272,24 @@ fn mixed_image_assembly_requires_checked_seed_and_complete_host_artifacts() -> R
         "hosts": bindings,
     }))?;
     assert_eq!(checked["manifest"], original_digest.to_string());
-    let mut assemble = command("assemble-host");
-    assemble
-        .arg("--")
-        .arg(common::binary("AIRLOCK_TEST_PEER_BIN", "airlock-test-peer"))
-        .arg("image-assembly")
-        .arg(&marker);
+    let assembly = |size_mib: u64| {
+        let mut assemble = command("assemble-host");
+        assemble
+            .env("NIX_STORE", root)
+            .arg("--disk-size-mib")
+            .arg(size_mib.to_string())
+            .arg("--")
+            .arg(common::binary("AIRLOCK_TEST_PEER_BIN", "airlock-test-peer"))
+            .arg("image-assembly")
+            .arg(&marker);
+        assemble
+    };
+    let short = common::run(&mut assembly(u64::MAX), None)?;
+    assert!(!short.status.success());
+    assert!(String::from_utf8_lossy(&short.stdout).contains("Insufficient space"));
+    assert!(!marker.exists(), "low space must stop the upstream builder");
+
+    let mut assemble = assembly(1);
     common::run(&mut assemble, None)?.checked()?;
     let started: Value = serde_json::from_slice(&fs::read(&marker)?)?;
     assert_eq!(started["seed"], seed.to_str().unwrap());

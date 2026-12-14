@@ -244,6 +244,7 @@ fn cached_acceptance_is_bound_to_exact_prepared_inputs() -> Result<()> {
     let (success, first) = gate.invoke(true, &[])?;
     assert!(success, "{first}");
     assert_eq!(first["cache"], "miss");
+    assert_eq!(first["image_status"], "passed");
     assert_eq!(gate.calls("trials")?, ["etc-marker", "service-setting"]);
     assert!(gate.path("image").is_symlink());
     let workspace = gate.path("build/images/usb/manifest.json");
@@ -400,6 +401,7 @@ fn changed_build_snapshot_cannot_publish() -> Result<()> {
     fs::write(gate.path("tamper"), "")?;
     let (success, report) = gate.invoke(true, &[])?;
     assert!(!success);
+    assert_eq!(report["image_status"], "failed");
     assert!(
         report["error"]
             .as_str()

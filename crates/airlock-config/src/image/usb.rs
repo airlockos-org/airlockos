@@ -210,15 +210,15 @@ fn disk(
         .select("writeText")
         .call("airlock-usb-image")
         .call("airlock-usb-dev-v2\n");
-    let image = disk_builder(context).call(disk_arguments(context, "airlock-usb").merge_attrs(
-        nix_record! {
-            "copyChannel": false,
-            "contents": NixValue::list([nix_record! {
-                "source": marker,
-                "target": "/airlock-usb-image",
-            }]),
-        },
-    ));
+    let arguments = disk_arguments(context, "airlock-usb");
+    let disk_size_mib = arguments.clone().select("diskSize");
+    let image = disk_builder(context).call(arguments.merge_attrs(nix_record! {
+        "copyChannel": false,
+        "contents": NixValue::list([nix_record! {
+            "source": marker,
+            "target": "/airlock-usb-image",
+        }]),
+    }));
     let image = airlock_build::vm::raw_disk_in_output(&context.lib, image);
 
     context
@@ -307,7 +307,8 @@ fn disk(
                 valid,
                 definitions.merge_attrs(airlock_build::vm::checked_image_builder(
                     &native, unified, &unified.clone().select("bootTopology"),
-                    &unified.clone().select("bootSystem"), &old,
+                    &unified.clone().select("bootSystem"),
+                    &disk_size_mib, &old,
                 )),
                 NixValue::builtin("throw").call(
                     "Upstream disk assembly no longer exposes the required mount, unmount and image-publication hooks."

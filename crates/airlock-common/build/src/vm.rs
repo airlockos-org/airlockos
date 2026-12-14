@@ -11,13 +11,14 @@ use rusix::{
 };
 
 /// Route an upstream image builder through the native seed-validation boundary.
-/// The original builder and arguments remain unchanged after the checked seed, topology and host.
-/// Nix observes these deferred values; the native command performs integrity and completeness checks.
+/// Pass the configured raw disk capacity in MiB so the builder can check the output
+/// filesystem after its dependencies have been realized. Preserve the upstream command.
 pub fn checked_image_builder(
     native: &NixValue,
     seed: &NixValue,
     topology: &NixValue,
     host: &NixValue,
+    disk_size_mib: &NixValue,
     original: &NixValue,
 ) -> NixValue {
     nix_record! {
@@ -27,6 +28,7 @@ pub fn checked_image_builder(
                 "storage".into(), "image".into(), "assemble-host".into(),
                 seed.clone().to_text(), topology.clone().to_text(),
                 "--profile".into(), "normal".into(), "--host".into(), host.clone().to_text(),
+                "--disk-size-mib".into(), disk_size_mib.clone().to_text(),
                 "--".into(), original.clone().select("builder").to_text(),
             ]),
             original.clone().select("args"),

@@ -717,7 +717,7 @@ struct GateReport {
     /// Cache receipt selected after verifying every trial.
     #[serde(skip_serializing_if = "Option::is_none")]
     receipt: Option<PathBuf>,
-    /// Successful publication of the image link, when requested.
+    /// Outcome of image assembly and publication, when attempted.
     #[serde(skip_serializing_if = "Option::is_none")]
     image_status: Option<AttemptStatus>,
     /// Operator diagnostic from the first failing gate.
@@ -830,9 +830,15 @@ fn run_gate(args: &Args, report: &mut GateReport, output: Option<&Path>) -> Resu
     report.receipt = Some(receipt_path);
     acceptance.complete();
     if let Some(output) = output {
-        airlock_nix_core::runtime::progress::phase("image-assembly", || {
-            assemble(args, &inputs, &captured, &fingerprint, report, output)
-        })?;
+        let result = airlock_nix_core::runtime::progress::phase("image-assembly", || {
+            assemble(args, &inputs, &captured, &fingerprint, output)
+        });
+        report.image_status = Some(if result.is_ok() {
+            AttemptStatus::Passed
+        } else {
+            AttemptStatus::Failed
+        });
+        result?;
     }
     report.status = GateStatus::Passed;
     Ok(())
@@ -879,7 +885,6 @@ fn assemble(
     inputs: &Inputs,
     captured: &AcceptanceIdentity,
     fingerprint: &str,
-    report: &mut GateReport,
     final_link: &Path,
 ) -> Result<()> {
     let _workspace_lock = args
@@ -980,7 +985,6 @@ fn assemble(
     if let Some((path, record)) = manifest {
         atomic_json(&path, &record)?;
     }
-    report.image_status = Some(AttemptStatus::Passed);
     Ok(())
 }
 
@@ -1029,17 +1033,22 @@ pub(crate) fn main() -> Result<()> {
     if let Err(error) = &outcome {
         report.status = GateStatus::Failed;
         report.error = Some(format!("{error:#}"));
-        println!("offline builder acceptance: failure: {error:#}");
     }
 
     atomic_json(&args.log_dir.join("report.json"), &report)?;
     println!("{}", serde_json::to_string(&report)?);
-    ensure!(
-        outcome.is_ok(),
-        "offline acceptance failed; see {}",
-        args.log_dir.join("report.json").display()
-    );
-    Ok(())
+    outcome.with_context(|| {
+        let report_path = args.log_dir.join("report.json");
+        if report.image_status == Some(AttemptStatus::Failed) {
+            format!(
+                "Image assembly failed after offline checks passed. The Nix store is at {store}. See {path}",
+                store = args.source_store_root.join("nix/store").display(),
+                path = report_path.display(),
+            )
+        } else {
+            format!("Offline acceptance failed. See {path}", path = report_path.display())
+        }
+    })
 }
 
 #[cfg(test)]

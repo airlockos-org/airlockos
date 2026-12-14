@@ -45,6 +45,8 @@ fn raw_image_publication_preserves_inode_and_sparse_allocation() -> Result<()> {
             "normal",
             "--host",
             "/nix/store/dddddddddddddddddddddddddddddddd-host",
+            "--disk-size-mib",
+            "64",
             "--",
             "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-builder",
             "-e",

@@ -76,6 +76,7 @@ pub(super) fn raw_disk_hooks(inputs: NixValue) -> NixValue {
             "system": "x86_64-linux",
         });
     pkgs.bind(|pkgs| {
+        let disk_size_mib = NixValue::from(64_i64);
         let image = NixValue::builtin("import")
             .call(add(source, "/nixos/lib/make-disk-image.nix".into()))
             .call(rusix::nix_record! {
@@ -92,7 +93,7 @@ pub(super) fn raw_disk_hooks(inputs: NixValue) -> NixValue {
                 "baseName": "airlock-staging-fixture",
                 "format": "raw",
                 "partitionTableType": "efi",
-                "diskSize": 64_i64,
+                "diskSize": disk_size_mib.clone(),
                 "installBootLoader": false,
                 "copyChannel": false,
             });
@@ -116,6 +117,7 @@ pub(super) fn raw_disk_hooks(inputs: NixValue) -> NixValue {
                 &"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-seed".into(),
                 &"/nix/store/cccccccccccccccccccccccccccccccc-topology".into(),
                 &"/nix/store/dddddddddddddddddddddddddddddddd-host".into(),
+                &disk_size_mib,
                 &rusix::nix_record! { "builder": "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-builder", "args": NixValue::list(["-e".into(), "upstream.sh".into()]) },
             ),
         }

@@ -4,12 +4,13 @@
 use super::{fs::*, generations, prepared, root};
 use airlock_machine_core::model::PreparedImageInspection;
 use airlock_nix_core::admission::CheckStatus;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     ffi::OsString,
     fs,
+    num::NonZeroU64,
     path::{Path, PathBuf},
 };
 
@@ -148,6 +149,9 @@ enum Operation {
         // Profile and host that the upstream builder will assemble.
         #[command(flatten)]
         selection: Selection,
+        // Logical capacity of the raw image staged under the Nix output.
+        #[arg(long)]
+        disk_size_mib: NonZeroU64,
         // Original upstream Nix builder and its unchanged arguments.
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
@@ -222,6 +226,27 @@ struct GuestRequirements<'a> {
     domain: &'a str,
     /// Volume slots required by the guest's backend.
     volumes: Vec<String>,
+}
+
+/// Structured Nix builders receive NIX_STORE before the output directory exists.
+/// Budget for the full raw disk even when some of the image will be sparse.
+fn check_image_space(disk_size_mib: NonZeroU64) -> Result<()> {
+    let store = PathBuf::from(std::env::var_os("NIX_STORE").context("missing NIX_STORE")?);
+    let space = rustix::fs::statvfs(&store)
+        .with_context(|| format!("check free space on {path}", path = store.display()))?;
+    let available_mib = space
+        .f_bavail
+        .checked_mul(space.f_frsize)
+        .context("image filesystem free space overflow")?
+        / (1024 * 1024);
+    ensure!(
+        available_mib >= disk_size_mib.get(),
+        "Insufficient space for the USB image on {path}. Need {disk_size_mib} MiB free, \
+         have {available_mib} MiB. Free at least {shortfall} MiB on the Nix store filesystem before retrying.",
+        path = store.display(),
+        shortfall = disk_size_mib.get() - available_mib,
+    );
+    Ok(())
 }
 
 fn execute(command: Request) -> Result<String> {
@@ -347,8 +372,10 @@ fn execute(command: Request) -> Result<String> {
             seed,
             topology,
             selection,
+            disk_size_mib,
             command,
         } => {
+            check_image_space(disk_size_mib)?;
             let evidence = super::VerifiedImageSeed::verify(&seed, selection.decode(&topology)?)?;
             super::cli::reply(evidence.assemble(&command[0], &command[1..])?)
         }
