@@ -1257,7 +1257,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
         };
         // Host receipts hash the file bytes, so retain the established sorted encoding.
         let map = serde_json::to_value(&placements)?;
-        let temporary_metadata = tempfile::NamedTempFile::new_in(&directory)?;
+        let temporary_metadata = tempfile::NamedTempFile::new_in(&directory)?.into_temp_path();
         let started = std::time::Instant::now();
         // A VM's system/generation identify its manifest, but do not alter these EROFS bytes.
         let image_key = image_build()
@@ -1265,8 +1265,8 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
             .transpose()?;
         let shared = match &image_key {
             Some(key) => {
-                super::image_cache::index(key, temporary_metadata.path())?
-                    || reuse_image_index(key, temporary_metadata.path())?
+                super::image_cache::index(key, &temporary_metadata)?
+                    || reuse_image_index(key, &temporary_metadata)?
             }
             None => false,
         };
@@ -1315,7 +1315,6 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                     "--quiet",
                     "--tar=ddtaridx",
                     temporary_metadata
-                        .path()
                         .to_str()
                         .context("invalid metadata path")?,
                     source
@@ -1396,10 +1395,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                     ),
                 ]);
             }
-            args.extend([
-                temporary_metadata.path().to_string_lossy().into_owned(),
-                source,
-            ]);
+            args.extend([temporary_metadata.to_string_lossy().into_owned(), source]);
 
             super::progress::detail("Building EROFS metadata index");
             let result = command(
@@ -1420,11 +1416,14 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
             index_build_seconds: started.elapsed().as_secs_f64(),
         };
         failpoint("view-after-metadata-build")?;
-        temporary_metadata.as_file().sync_all()?;
-        fs::set_permissions(temporary_metadata.path(), fs::Permissions::from_mode(0o444))?;
-        temporary_metadata
-            .persist(&metadata)
-            .map_err(|error| error.error)?;
+        airlock_fs::replace_prepared(
+            &metadata,
+            airlock_fs::ParentSymlinks::Reject,
+            fs::Permissions::from_mode(0o444),
+            temporary_metadata,
+            || failpoint("view-before-metadata-directory-sync").map_err(std::io::Error::other),
+        )?;
+
         write(&blob_path, &map, 0o444)?;
         atomic(
             &object_refs,

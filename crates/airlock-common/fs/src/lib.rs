@@ -143,6 +143,70 @@ pub fn replace_symlink_with<E>(
     })
 }
 
+fn sync_record<E>(
+    path: &Path,
+    file: &File,
+    permissions: Permissions,
+) -> Result<(), ReplaceError<E>> {
+    file.set_permissions(permissions)
+        .map_err(before("set record permissions", path))?;
+    file.sync_all().map_err(before("sync record", path))
+}
+
+/// Publish a file already built in the destination directory without copying its contents.
+///
+/// Finish all writes first and keep the directory and temporary path stable. The file
+/// currently at the temporary path receives its final permissions and is synced before
+/// rename. If `before_sync` or the directory sync fails, the replacement is already
+/// visible and its durability is unconfirmed.
+pub fn replace_prepared(
+    path: &Path,
+    parent_symlinks: ParentSymlinks,
+    permissions: Permissions,
+    temporary: tempfile::TempPath,
+    before_sync: impl FnOnce() -> io::Result<()>,
+) -> Result<(), ReplaceError<Infallible>> {
+    let (parent, directory) = open_parent(path, parent_symlinks)?;
+    let parent = std::path::absolute(parent).map_err(before("resolve state directory", parent))?;
+    if temporary.parent() != Some(parent.as_path()) {
+        return Err(before("publish record", path)(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "temporary file must be in the destination directory",
+        )));
+    }
+
+    // A path-based builder may have replaced the file originally reserved for it.
+    let file = File::from(
+        open(
+            &*temporary,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)
+        .map_err(before("open prepared record", path))?,
+    );
+    if !file
+        .metadata()
+        .map_err(before("inspect prepared record", path))?
+        .is_file()
+    {
+        return Err(before("publish record", path)(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "prepared record must be a regular file",
+        )));
+    }
+    sync_record(path, &file, permissions)?;
+
+    publish(
+        path,
+        tempfile::NamedTempFile::from_parts(file, temporary),
+        || {
+            before_sync()?;
+            directory.sync_all()
+        },
+    )
+}
+
 /// Write a complete replacement, sync it, rename it over the destination, and sync the directory.
 ///
 /// The parent must already exist. Keep its path stable during the operation and coordinate
@@ -160,14 +224,7 @@ pub fn replace<E>(
     let mut temporary =
         tempfile::NamedTempFile::new_in(parent).map_err(before("create temporary record", path))?;
     prepare(temporary.as_file_mut()).map_err(ReplaceError::Preparation)?;
-    temporary
-        .as_file()
-        .set_permissions(permissions)
-        .map_err(before("set record permissions", path))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(before("sync record", path))?;
+    sync_record(path, temporary.as_file(), permissions)?;
     before_rename().map_err(ReplaceError::Preparation)?;
 
     publish(path, temporary, || directory.sync_all())
@@ -176,7 +233,40 @@ pub fn replace<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+    use std::{
+        fs,
+        io::Write,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
+
+    /// Publish the builder's final inode even when it replaced the reserved file.
+    #[test]
+    fn prepared_replacement_keeps_the_built_file() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("image");
+        fs::write(&path, b"old")?;
+        let reader = File::open(&path)?;
+        let temporary = tempfile::NamedTempFile::new_in(directory.path())?.into_temp_path();
+        let built = directory.path().join("built");
+        fs::write(&built, b"new")?;
+        let inode = fs::metadata(&built)?.ino();
+        fs::rename(built, &temporary)?;
+
+        replace_prepared(
+            &path,
+            ParentSymlinks::Reject,
+            Permissions::from_mode(0o444),
+            temporary,
+            || Ok(()),
+        )
+        .map_err(io::Error::other)?;
+        let published = fs::metadata(&path)?;
+        assert_eq!(published.ino(), inode);
+        assert_eq!(published.mode() & 0o777, 0o444);
+        assert_eq!(fs::read(&path)?, b"new");
+        assert_eq!(io::read_to_string(reader)?, "old");
+        Ok(())
+    }
 
     /// The old link survives preparation failure. A failed directory sync exposes the new one.
     #[test]

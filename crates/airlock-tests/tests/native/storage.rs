@@ -676,12 +676,17 @@ fn unrelated_receipts_are_rejected() -> Result<()> {
     Ok(())
 }
 
-/// A missing blob map cannot publish a misleading running pin.
+/// A missing blob map blocks running pins. Repair must sync the image before restoring the map.
 #[test]
 fn missing_map_cannot_create_an_empty_pin() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
     let store = Store::new()?;
     let receipt = store.admit(true)?;
-    fs::remove_file(receipt["canonical_blob_map"].as_str().unwrap())?;
+    let map = Path::new(receipt["canonical_blob_map"].as_str().unwrap());
+    let image = Path::new(receipt["canonical_metadata_image"].as_str().unwrap());
+    let original = fs::File::open(image)?;
+    fs::remove_file(map)?;
     let output = common::run(
         &mut store.command(&[
             "pool",
@@ -699,6 +704,40 @@ fn missing_map_cannot_create_an_empty_pin() -> Result<()> {
     )?;
     assert!(!output.status.success());
     assert_eq!(fs::read_dir(store.pool.join("running"))?.count(), 0);
+
+    for (failure, published) in [
+        ("view-after-metadata-build", false),
+        ("view-before-metadata-directory-sync", true),
+    ] {
+        let output = common::run(
+            store
+                .admission()
+                .env("AIRLOCK_CLOSURE_STORE_FAILPOINT", failure),
+            None,
+        )?;
+        assert!(!output.status.success());
+        let reply: Value = serde_json::from_slice(&output.stdout)?;
+        let error = reply["error"].as_str().context("image publication error")?;
+        assert!(error.contains(failure), "{error}");
+        assert_eq!(
+            error.contains("durability is unconfirmed"),
+            published,
+            "{error}"
+        );
+        assert_eq!(
+            fs::metadata(image)?.ino() != original.metadata()?.ino(),
+            published
+        );
+        assert!(!map.exists());
+        store.run(&["pool", "recover", "--pool-root", store.pool_text()])?;
+    }
+
+    let repaired = store.admit(false)?;
+    assert_eq!(
+        repaired["canonical_metadata_image"],
+        receipt["canonical_metadata_image"]
+    );
+    assert!(map.is_file());
     Ok(())
 }
 
