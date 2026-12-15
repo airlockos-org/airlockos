@@ -24,7 +24,7 @@ pub(crate) enum Action {
 
 pub(crate) fn execute(action: Action) -> Result<()> {
     match action {
-        Action::Prepare { name } => println!("{}", prepare(&name)?),
+        Action::Prepare { name } => println!("{token}", token = prepare(&name)?.token),
         Action::Cancel { token } => cancel(token)?,
     }
 
@@ -51,9 +51,18 @@ fn call(method: &str, id: Uuid) -> Result<String> {
     )
 }
 
+/// Keep the VM identity used for placement alongside its cancellation token.
+pub(crate) struct Reservation {
+    /// Stable identity of the VM whose desktop file describes the expected window.
+    pub(crate) vm: Uuid,
+    /// Shell-issued identifier for cancelling just this reservation.
+    pub(crate) token: Uuid,
+}
+
 /// Reserve for the current Qubes UUID and accept only a literal UUID tuple from GDBus.
-pub(crate) fn prepare(name: &GuestName) -> Result<Uuid> {
-    let reply = call("Prepare", qubes::identity(name)?)?;
+pub(crate) fn prepare(name: &GuestName) -> Result<Reservation> {
+    let vm = qubes::identity(name)?;
+    let reply = call("Prepare", vm)?;
     let value = reply
         .strip_prefix("('")
         .and_then(|v| v.strip_suffix("',)"))
@@ -67,7 +76,10 @@ pub(crate) fn prepare(name: &GuestName) -> Result<Uuid> {
         !value.contains(['\'', '"', '\\']),
         "invalid workspace token encoding"
     );
-    Ok(Uuid::parse_str(value)?)
+    Ok(Reservation {
+        vm,
+        token: Uuid::parse_str(value)?,
+    })
 }
 
 /// Release only the reservation identified by the service-issued token.

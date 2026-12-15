@@ -25,6 +25,8 @@ mod icons;
 
 mod store;
 
+pub(crate) use store::desktop_id;
+
 /// Local reconciliation and authenticated catalog receipt operations.
 #[derive(Subcommand)]
 pub(crate) enum Action {

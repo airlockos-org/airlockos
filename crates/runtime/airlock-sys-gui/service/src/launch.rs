@@ -8,6 +8,7 @@ use airlock_vm_service::{
 };
 use anyhow::Result;
 use clap::Args;
+use gio::glib::variant::ToVariant;
 use std::{
     os::unix::process::ExitStatusExt,
     process::Command,
@@ -18,7 +19,7 @@ use std::{
 /// Explicit user launch, also used without a service to start a VM for menu synchronization.
 #[derive(Args)]
 pub(crate) struct Request {
-    /// Human-readable application name used only in failure notifications.
+    /// Human-readable application name for progress and failure notifications.
     pub(super) label: String,
     /// VM selected by the installed launcher or the user's explicit menu refresh.
     pub(super) target: GuestName,
@@ -30,6 +31,87 @@ pub(crate) struct Request {
     /// Total readiness budget, including feature discovery, qrexec, and retry delays.
     #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u64).range(1..=90))]
     pub(super) readiness_timeout: u64,
+}
+
+/// One launcher process owns one session-bus sender for the lifetime of its request.
+/// Only desktop applications have window semantics. Never forward URL or RPC arguments.
+struct Activity<'a> {
+    /// Keep the same unique sender through readiness, placement and submission.
+    bus: gio::DBusConnection,
+    /// Validated desktop identifier without the service prefix.
+    id: &'a str,
+    /// Source of the VM name and localized display label.
+    request: &'a Request,
+}
+
+/// A successful StartApp return does not establish that a window became visible.
+enum Stage<'a> {
+    /// Waiting for the guest's graphical session.
+    Readiness,
+    /// The session is ready and GNOME is selecting a workspace.
+    Workspace,
+    /// The reservation binds the expected application class to its VM UUID.
+    Window(&'a workspace::Reservation),
+    /// Terminal exit code from readiness, placement or submission.
+    Failed(u8),
+}
+
+impl<'a> Activity<'a> {
+    fn start(request: &'a Request) -> Option<Self> {
+        if !request.workspace {
+            return None;
+        }
+        let id = request
+            .service
+            .as_deref()?
+            .strip_prefix("qubes.StartApp+")?;
+        if !airlock_vm_service::appmenus::valid_id(id) {
+            return None;
+        }
+        let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+        bus.set_exit_on_close(false);
+        let activity = Self { bus, id, request };
+        activity.send(Stage::Readiness);
+        Some(activity)
+    }
+
+    /// Direct progress only to Shell. A missing panel must never veto or repeat a launch.
+    fn send(&self, stage: Stage<'_>) {
+        let target = self.request.target.as_str();
+        let label = self
+            .request
+            .label
+            .strip_prefix(&format!("{target}: "))
+            .unwrap_or(&self.request.label);
+        let label: String = label.chars().take(80).collect();
+        let mut vm = String::new();
+        let mut class = String::new();
+        let (phase, exit) = match stage {
+            Stage::Readiness => ("readiness", 0),
+            Stage::Workspace => ("workspace", 0),
+            Stage::Window(reservation) => {
+                vm = reservation.vm.to_string();
+                let desktop = crate::menus::desktop_id(reservation.vm, self.id);
+                class = gio::DesktopAppInfo::new(&desktop)
+                    .and_then(|app| app.startup_wm_class())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("{target}:{id}", id = self.id));
+                ("window", 0)
+            }
+            Stage::Failed(code) => ("failed", u32::from(code)),
+        };
+        let event = (target, self.id, label, phase, vm, class, exit).to_variant();
+        let _ = self
+            .bus
+            .emit_signal(
+                Some("org.gnome.Shell"),
+                "/org/airlock/Activity",
+                "org.airlock.Activity",
+                "Launch",
+                Some(&event),
+            )
+            .and_then(|()| self.bus.flush_sync(gio::Cancellable::NONE));
+    }
 }
 
 /// Retain bounded failure evidence even if repeated readiness helpers are noisy.
@@ -187,8 +269,12 @@ fn application(request: &Request, service: &str) -> Result<Output> {
 
 /// Return the original submission status, cancelling a reserved workspace on every submission failure.
 pub(crate) fn execute(request: Request) -> Result<u8> {
+    let activity = Activity::start(&request);
     let mut log = Vec::new();
     if let Err(failure) = ready(&request, &mut log) {
+        if let Some(activity) = &activity {
+            activity.send(Stage::Failed(124));
+        }
         journal_status(&request.target, "readiness", &failure);
         report(
             &request,
@@ -211,9 +297,20 @@ pub(crate) fn execute(request: Request) -> Result<u8> {
 
     log.clear();
     let reservation = if request.workspace {
+        if let Some(activity) = &activity {
+            activity.send(Stage::Workspace);
+        }
         match workspace::prepare(&request.target) {
-            Ok(token) => Some(token),
+            Ok(reservation) => {
+                if let Some(activity) = &activity {
+                    activity.send(Stage::Window(&reservation));
+                }
+                Some(reservation)
+            }
             Err(error) => {
+                if let Some(activity) = &activity {
+                    activity.send(Stage::Failed(1));
+                }
                 append(&mut log, format!("{error:#}\n").as_bytes());
                 journal_status(&request.target, "workspace", "check=reservation");
                 report(
@@ -258,9 +355,12 @@ pub(crate) fn execute(request: Request) -> Result<u8> {
         }
     };
     if code != 0 {
+        if let Some(activity) = &activity {
+            activity.send(Stage::Failed(code));
+        }
         journal_status(&request.target, "application", &format!("exit={code}"));
-        if let Some(token) = reservation
-            && let Err(error) = workspace::cancel(token)
+        if let Some(reservation) = reservation
+            && let Err(error) = workspace::cancel(reservation.token)
         {
             append(&mut log, format!("{error:#}\n").as_bytes());
         }

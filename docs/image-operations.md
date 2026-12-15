@@ -47,6 +47,18 @@ The provisioner's partition backups are recovery metadata for the newly written
 image, not backups of the USB's previous data. Keep them outside the checkout.
 They are written below the configured log directory or `/var/log/airlock`.
 
+## Application launch feedback
+
+In sys-gui, open the top-panel activity indicator to see the VM, application,
+current step and elapsed time for each launch. The startup display can finish
+while a launch is still pending. A warning stays in the menu until dismissed.
+
+After workspace preparation, the panel waits 30 seconds for a matching window
+to appear or gain focus. An unconfirmed launch can still be running. Check the
+VM workspace before trying again. To inspect the recorded stages in sys-gui,
+run `journalctl -b -t airlock-app-launch-status`. The request ID links events
+for the same launch.
+
 ## Boot recovery
 
 Keep the machine's screen and keyboard available for hardware changes. If the

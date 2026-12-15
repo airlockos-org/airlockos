@@ -105,6 +105,11 @@ fn prefix(uuid: Uuid) -> String {
     format!("org.qubes-os.vm.{uuid}.")
 }
 
+/// Resolve launch metadata from the same VM-specific desktop entry that was published.
+pub(crate) fn desktop_id(uuid: Uuid, id: &str) -> String {
+    format!("{prefix}{id}.desktop", prefix = prefix(uuid))
+}
+
 /// Match the explicit Qubes selection; an absent selection publishes all available applications.
 fn selected(description: &Description, id: &str) -> bool {
     description.menu_items.as_deref().is_none_or(|items| {
@@ -136,9 +141,8 @@ pub(super) fn available(description: &Description, digest: &str) -> Result<bool>
         return Ok(false);
     }
     let applications = qubes::data_home()?.join("applications");
-    let prefix = prefix(description.uuid);
     for id in menus.keys().filter(|id| selected(description, id)) {
-        if read(&applications.join(format!("{prefix}{id}.desktop")))?.is_none() {
+        if read(&applications.join(desktop_id(description.uuid, id)))?.is_none() {
             return Ok(false);
         }
     }
@@ -235,7 +239,7 @@ fn render(
 
     for (id, fields) in menus.iter().filter(|(id, _)| selected(description, id)) {
         ensure!(valid_id(id), "invalid cached application identity");
-        let filename = format!("{prefix}{id}.desktop");
+        let filename = desktop_id(description.uuid, id);
         let icon = icons.get(id).map(|filename| icon_root.join(filename));
         applications.write(
             &filename,

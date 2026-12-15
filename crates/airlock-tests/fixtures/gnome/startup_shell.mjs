@@ -5,6 +5,8 @@ const timers = new Map();
 const reads = [];
 const indicators = [];
 const warnings = [];
+const events = [];
+let progress;
 console.warn = message => warnings.push(message);
 
 class Actor {
@@ -20,7 +22,8 @@ class Actor {
 }
 
 class Section extends Actor {
-    constructor() { super(); this.items = []; }
+    constructor() { super(); this.items = []; this.actor = this; }
+    addAction(label, activate) { this.items.push({label, activate}); }
     addMenuItem(item) { this.items.push(item); }
     removeAll() { this.items = []; }
     close() { this.closed = true; }
@@ -48,7 +51,9 @@ globalThis.shellMocks = {
         PopupSeparatorMenuItem: Actor, PopupMenuSection: Section},
     Main: {panel: {addToStatusArea(_name, button) { indicators.push(button); }}},
     GLib: {
-        PRIORITY_DEFAULT: 0, SOURCE_REMOVE: false,
+        PRIORITY_DEFAULT: 0, SOURCE_REMOVE: false, SOURCE_CONTINUE: true,
+        LogLevelFlags: {LEVEL_MESSAGE: 32},
+        log_structured(_domain, _level, fields) { events.push(fields.MESSAGE); },
         get_monotonic_time: () => monotonic,
         timeout_add_seconds(_priority, _seconds, callback) {
             const identifier = ++nextTimer;
@@ -58,6 +63,17 @@ globalThis.shellMocks = {
         Source: {remove(identifier) { timers.delete(identifier); }},
     },
     Gio: {
+        DBusSignalFlags: {NONE: 0},
+        DBus: {session: {
+            signal_subscribe(_sender, iface, name, path, _arg, _flags, callback) {
+                assert.equal(iface, 'org.airlock.Activity');
+                assert.equal(name, 'Launch');
+                assert.equal(path, '/org/airlock/Activity');
+                progress = callback;
+                return 1;
+            },
+            signal_unsubscribe() { progress = null; },
+        }},
         Cancellable: class { cancel() { this.cancelled = true; } },
         SubprocessFlags: {STDOUT_PIPE: 1, STDERR_PIPE: 2},
         Subprocess: {new() {
@@ -91,5 +107,6 @@ function tick() {
     const [identifier, callback] = timers.entries().next().value;
     timers.delete(identifier);
     monotonic += 5_000_000;
-    callback();
+    if (callback())
+        timers.set(identifier, callback);
 }

@@ -39,6 +39,7 @@ export default class VMWorkspacesExtension extends Extension {
         this._pendingPlacement = new Set();
         this._pendingReviewFocus = new Set();
         this._mappedWindows = new WeakSet();
+        this._confirmedWindows = new WeakSet();
         this._owners = new Map();
         this._launches = new Map();
         this._heldActors = new Map();
@@ -120,10 +121,25 @@ export default class VMWorkspacesExtension extends Extension {
             if (this._windows.has(window)) {
                 this._mappedWindows.add(window);
                 this._presentReview(window);
+                this._observeLaunch(window);
             }
         });
-        for (const actor of global.get_window_actors())
+        for (const actor of global.get_window_actors()) {
             this._watch(actor.meta_window);
+            if (actor.mapped && this._windows.has(actor.meta_window))
+                this._mappedWindows.add(actor.meta_window);
+        }
+        // A single-instance app can present an existing window. A fresh focus
+        // transition after losing focus is evidence of presentation, unlike a scan.
+        let focused = global.display.focus_window;
+        this._connect(global.display, 'notify::focus-window', () => {
+            if (focused === global.display.focus_window)
+                return;
+            this._confirmedWindows.delete(focused);
+            focused = global.display.focus_window;
+            if (focused && this._windows.has(focused))
+                this._observeLaunch(focused);
+        });
         const menus = GLib.build_filenamev([GLib.get_user_state_dir(), 'airlock-appmenus']);
         GLib.mkdir_with_parents(menus, 0o700);
         this._inventoryFile = Gio.File.new_for_path(GLib.build_filenamev([menus, 'inventory.json']));
@@ -150,7 +166,10 @@ export default class VMWorkspacesExtension extends Extension {
         });
         const sticky = window.connect('notify::on-all-workspaces', () => this._enforceWorkspace(window));
         // Mutter notifies wm-class when either class or instance changes.
-        const wmClass = window.connect('notify::wm-class', () => this._presentReview(window));
+        const wmClass = window.connect('notify::wm-class', () => {
+            this._presentReview(window);
+            this._observeLaunch(window);
+        });
         const unmanaged = window.connect('unmanaged', () => {
             window.disconnect(changed);
             window.disconnect(unmanaged);
@@ -221,6 +240,18 @@ export default class VMWorkspacesExtension extends Extension {
         this._hideTooltip();
         for (const window of this._pendingReviewFocus)
             this._presentReview(window);
+    }
+
+    // Map, WM_CLASS and verified placement can arrive in any order. Never infer
+    // launch success just because another window consumed a workspace reservation.
+    _observeLaunch(window) {
+        if (!this._mappedWindows.has(window) || this._pendingPlacement.has(window) ||
+            this._confirmedWindows.has(window) || window.get_transient_for())
+            return;
+        const owner = this._owner(this._identities.get(window));
+        const panel = Main.panel.statusArea['airlock-startup-progress'];
+        if (owner && panel?.observeWindow?.(owner, [window.get_wm_class(), window.get_wm_class_instance()]))
+            this._confirmedWindows.add(window);
     }
 
     _presentReview(window) {
@@ -827,6 +858,7 @@ export default class VMWorkspacesExtension extends Extension {
         this._releaseActor(window);
         this._enforceWorkspace(window);
         this._presentReview(window);
+        this._observeLaunch(window);
     }
 
     _prepareWindow(window) {

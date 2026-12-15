@@ -41,7 +41,7 @@ import {parseInventory} from './inventory.mjs';
         }
         "search" => "import {describeResult,groupResults,parseInventory} from './model.mjs';\n",
         "focus" => "import {FocusState,WindowIdentityCache,LOCAL,UNKNOWN} from './state.mjs';\n",
-        "startup" => "import {elapsedText,parseSnapshot} from './model.mjs';\n",
+        "startup" => "import {elapsedText,LaunchActivity,parseSnapshot} from './model.mjs';\n",
         _ => unreachable!(),
     };
     let mocks = match kind {
@@ -136,6 +136,7 @@ fn javascript_startup_panel_tracks_publication_and_cleans_up() -> Result<()> {
         ("failures_remain_visible", true),
         ("disable_rejects_stale_callbacks", true),
         ("already_complete_stops_polling", true),
+        ("application_launches", true),
     ] {
         javascript("startup", scenario, json!({}), shell)?;
     }

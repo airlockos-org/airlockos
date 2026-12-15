@@ -216,9 +216,18 @@ function openReview(ext,{origin={kind:'vm',name:'sys-ctrl'},wmClass='sys-ctrl:ai
 const mapWindow=window=>global.window_manager.emit('map',{meta_window:window});
 const order=scenario.order;
 const {ext,home}=reviewDesktop();
+const confirmations=[];
+shellMocks.Main.panel.statusArea['airlock-startup-progress']={
+ observeWindow(owner,classes){
+  if(!classes.includes('sys-ctrl:airlock-sys-ctrl-gui'))return false;
+  confirmations.push(owner.name);
+  return true;
+ }
+};
 const review=openReview(ext,{origin:UNKNOWN,wmClass:order==='class-after-map'?null:'sys-ctrl:airlock-sys-ctrl-gui'});
 if(order!=='identity-before-map')mapWindow(review);
 assert.equal(activations.length,0);
+assert.deepEqual(confirmations,[]);
 review.origin={kind:'vm',name:'sys-ctrl'};
 await ext._scan();
 if(order==='identity-before-map'){
@@ -228,6 +237,13 @@ if(order==='identity-before-map'){
  assert.equal(activations.length,0);
  review.wmInstance='sys-ctrl:airlock-sys-ctrl-gui';review.emit('notify::wm-class');
 }
+review.emit('notify::wm-class');
+assert.deepEqual(confirmations,['sys-ctrl']);
+display.emit('notify::focus-window');
+assert.deepEqual(confirmations,['sys-ctrl'], 'map and initial focus confirm only one request');
+display.focus_window=home;display.emit('notify::focus-window');
+display.focus_window=review;display.emit('notify::focus-window');
+assert.deepEqual(confirmations,['sys-ctrl','sys-ctrl'], 'a later presentation can reuse the window');
 assert.equal(activations.length,1);
 assert.equal(wm.current,review.workspace);
 assert.equal(display.focus_window,review);
