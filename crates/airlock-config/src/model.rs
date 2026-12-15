@@ -296,7 +296,7 @@ impl VmReference {
 
     /// Copies configuration with resolved identities and the validated display choice.
     /// The returned data contains no links to mutable declarations.
-    fn snapshot(&self, guivm: ReferenceSetting) -> VmSnapshot {
+    fn snapshot(&self, guivm: ReferenceSetting, keyboard_layout: &str) -> VmSnapshot {
         let mut diagnostic_sources = self.definition.diagnostic_sources.borrow().clone();
         diagnostic_sources.extend(
             self.definition
@@ -307,6 +307,7 @@ impl VmReference {
         );
 
         VmSnapshot {
+            keyboard_layout: keyboard_layout.to_owned(),
             name: self.definition.name.clone(),
             backend: self.definition.backend.clone(),
             role: self
@@ -655,6 +656,8 @@ impl Memory {
 /// Editing this value cannot mutate a declaration or its registered machine.
 #[derive(Clone)]
 pub struct VmSnapshot {
+    /// Machine default for graphical sessions, before this VM's module overrides.
+    pub keyboard_layout: String,
     /// Operating system and executable selection, independent of the service role.
     pub backend: GuestBackend,
     /// Validated Airlock identity, shared with the runtime's existing name type.
@@ -1199,6 +1202,8 @@ impl MachineSnapshot {
 /// own application without confusing that reference with a network startup cycle.
 #[derive(Default)]
 pub struct Machine {
+    /// Single XKB layout inherited by graphical VMs unless their own module overrides it.
+    keyboard_layout: Option<String>,
     /// Reviewed settings permissions for named readers and targets.
     settings_reads: BTreeSet<Grant>,
     /// Unique identity retained by registered declarations, even after this builder drops.
@@ -1216,6 +1221,18 @@ pub struct Machine {
 }
 
 impl Machine {
+    /// Set the machine's XKB layout code, for example `us` or `gb`. The default is `us`.
+    /// A VM can override this through its `services.xserver.xkb.layout` setting.
+    pub fn set_keyboard_layout(&mut self, layout: &str) -> Result<(), AuthoringError> {
+        if layout.is_empty() || !layout.bytes().all(|byte| byte.is_ascii_lowercase()) {
+            return Err(AuthoringError::InvalidKeyboardLayout {
+                layout: layout.to_owned(),
+            });
+        }
+        self.keyboard_layout = Some(layout.to_owned());
+        Ok(())
+    }
+
     /// Grant one reader a setting or the Manager view of one registered VM.
     pub fn allow_settings_read<R, B, T, U>(
         &mut self,
@@ -1500,7 +1517,7 @@ impl Machine {
                 });
             }
             let guivm = self.resolve_gui(vm, host.as_ref())?;
-            let mut snapshot = vm.snapshot(guivm);
+            let mut snapshot = vm.snapshot(guivm, self.keyboard_layout.as_deref().unwrap_or("us"));
             if matches!(snapshot.role, Role::Gui { .. }) {
                 let targets = self
                     .settings_reads

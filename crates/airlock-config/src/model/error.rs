@@ -5,6 +5,11 @@ use std::fmt;
 /// An authoring failure with enough context to identify the VM and relationship.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthoringError {
+    /// Qubes requires a single alphabetic XKB layout name.
+    InvalidKeyboardLayout {
+        /// Rejected machine default.
+        layout: String,
+    },
     /// Clipboard endpoints or membership cannot form a valid service connection.
     InvalidClipboard {
         /// Explanation of the inconsistent relationship or missing capability.
@@ -105,6 +110,12 @@ impl fmt::Display for AuthoringError {
     /// Renders a contextual diagnostic without discarding its structured category.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidKeyboardLayout { layout } => {
+                write!(
+                    formatter,
+                    "expected one lowercase XKB layout code, got {layout:?}"
+                )
+            }
             Self::InvalidClipboard { reason } => write!(formatter, "invalid clipboard: {reason}"),
             Self::InvalidDiagnostics { reason } => {
                 write!(formatter, "invalid diagnostics: {reason}")

@@ -655,7 +655,7 @@ fn desktop_profiles_preserve_services_extensions_and_startup() -> Result<()> {
         watcher["serviceConfig"]["ExecStart"]
             .as_str()
             .unwrap()
-            .ends_with("/bin/qvm-start-daemon --all --watch")
+            .ends_with("/bin/qvm-start-daemon --all --watch --no-keyboard-sync")
     );
     assert_eq!(watcher["serviceConfig"]["Restart"], "always");
     assert_eq!(watcher["unitConfig"]["StartLimitIntervalSec"], 0);
@@ -697,21 +697,18 @@ fn desktop_profiles_preserve_services_extensions_and_startup() -> Result<()> {
             .unwrap()
             .contains("gui-border-reload-v1")
     );
-    for (filename, command) in [
-        (
-            "org.airlockos.Setup.desktop",
-            "/bin/airlock-sys-gui-setup --auto\n",
-        ),
-        (
-            "airlock-boot-notification.desktop",
-            "/bin/airlock-sys-gui-service boot-notification\n",
-        ),
-    ] {
-        let entry = desktop["startup"][format!("xdg/autostart/{filename}")]
-            .as_str()
-            .unwrap();
-        assert!(entry.contains(command) && entry.contains("OnlyShowIn=GNOME;\n"));
-    }
+    // Setup is launched on demand. Only the startup notifier opens at login.
+    let startup = &desktop["startup"];
+    assert!(
+        startup
+            .get("xdg/autostart/org.airlockos.Setup.desktop")
+            .is_none()
+    );
+    let entry = startup["xdg/autostart/airlock-boot-notification.desktop"]
+        .as_str()
+        .context("missing startup notification entry")?;
+    assert!(entry.contains("/bin/airlock-sys-gui-service boot-notification\n"));
+    assert!(entry.contains("OnlyShowIn=GNOME;\n"));
     Ok(())
 }
 

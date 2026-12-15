@@ -7,6 +7,20 @@ use rusix::interop::raw::{NixRepresentation, NixValue};
 use rusix::interop::{NixAttrs, PackageFunction};
 use rusix::nix_record;
 
+/// Resolve the VM's final module setting once for Qubes, GNOME and X11. Qubes
+/// represents a single layout, so a list of switchable sources cannot round-trip.
+pub(crate) fn keyboard_layout(config: NixValue) -> NixValue {
+    let layout = config.select("services.xserver.xkb.layout");
+    NixValue::if_else(
+        NixValue::builtin("match")
+            .call("[a-z]+")
+            .call(layout.clone())
+            .equals(NixValue::null()),
+        NixValue::builtin("throw").call("Airlock requires a single lowercase XKB layout code"),
+        layout,
+    )
+}
+
 /// Builds the inline NixOS module that supplies a VM's hostname and role settings.
 /// Named arguments request each VM's own library or package set where needed;
 /// outer builder inputs remain deferred until Nix evaluates the returned module.

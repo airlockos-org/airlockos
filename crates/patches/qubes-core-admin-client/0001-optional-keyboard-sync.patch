@@ -1,0 +1,29 @@
+--- a/qubesadmin/tools/qvm_start_daemon.py
++++ b/qubesadmin/tools/qvm_start_daemon.py
+@@ -164,4 +164,9 @@
+ )
+ parser.add_argument(
++    "--no-keyboard-sync",
++    action="store_true",
++    help="Leave keyboard layout management to the system configuration",
++)
++parser.add_argument(
+     "--force-stubdomain",
+     action="store_true",
+@@ -1156,5 +1161,6 @@
+             )
+
+-            if "guivm" in enabled_services:
++            sync_keyboard = "guivm" in enabled_services and not args.no_keyboard_sync
++            if sync_keyboard:
+                 conn = xcffib.connect()
+                 x_watcher = XWatcher(conn, args.app)
+@@ -1169,7 +1175,7 @@
+             except asyncio.CancelledError:
+                 pass
+
+-            if "guivm" in enabled_services:
++            if sync_keyboard:
+                 loop.remove_reader(x_fd)
+
+             loop.stop()

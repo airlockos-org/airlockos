@@ -83,6 +83,11 @@ fn session(context: &ModuleContext) -> NixValue {
             [
                 ("scale", scale.clone()),
                 (
+                    "layout",
+                    crate::vm_modules::keyboard_layout(context.config.clone()),
+                ),
+                ("setxkbmap", package("setxkbmap")),
+                (
                     "cursorSize",
                     NixValue::builtin("mul").call(24_i64).call(scale),
                 ),
@@ -147,6 +152,16 @@ fn rpc_files(context: &ModuleContext) -> NixValue {
     );
 
     nix_record! {
+        // The session applies the release's keymap before XDG autostart. Do
+        // not let the QubesDB watcher replace it later in the same session.
+        "xdg/autostart/qubes-keymap.desktop": nix_record! {
+            "text": nix_text!(r#"
+                [Desktop Entry]
+                Type=Application
+                Name=Qubes keyboard layout synchronization
+                Hidden=true
+            "#),
+        },
         "xdg/autostart/qubes-qrexec-fork-server.desktop": nix_record! {
             "text": nix_text!(
                 r#"
@@ -198,9 +213,25 @@ fn configuration(context: &ModuleContext) -> NixValue {
     let packages =
         |names: &[&str]| NixValue::list(names.iter().map(|name| pkgs.clone().select(name)));
     let agent = pkgs.clone().select("qubes-gui-agent-linux");
+    // These VMs run Qubes' X server outside the NixOS display manager.
+    let keyboard_check = pkgs
+        .clone()
+        .select("runCommand")
+        .call("airlock-xkb-checked")
+        .call(nix_record! {
+            "layout": crate::vm_modules::keyboard_layout(context.config.clone()),
+        })
+        .call(nix_text!(
+            r#"
+            {xkb}/bin/xkbcli compile-keymap --test --layout "$layout"
+            touch "$out"
+        "#,
+            xkb = pkgs.clone().select("libxkbcommon")
+        ));
 
     agent.bind(|agent| {
         nix_record! {
+            "system": nix_record! { "checks": NixValue::list([keyboard_check.clone()]) },
             "environment": nix_record! {
                 // Icon RPCs resolve themes through the active profile even in a headless VM.
                 "pathsToLink": NixValue::list(["/share/icons".into(), "/share/pixmaps".into()]),

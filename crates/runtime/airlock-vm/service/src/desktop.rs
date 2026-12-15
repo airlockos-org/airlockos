@@ -142,6 +142,12 @@ enum Action {
         /// Patched upstream Qubes session executable.
         #[arg(long)]
         session: PathBuf,
+        /// XKB installer from the same generation as the graphical session.
+        #[arg(long)]
+        setxkbmap: PathBuf,
+        /// Machine layout after this VM's override has been applied.
+        #[arg(long)]
+        layout: String,
         /// Integer scale exported before session startup.
         #[arg(long)]
         scale: String,
@@ -509,6 +515,8 @@ pub(crate) fn execute(request: Request) -> Result<()> {
         }
         Action::AppSession {
             session,
+            setxkbmap,
+            layout,
             scale,
             preferences_enabled,
             cursor_size,
@@ -533,6 +541,16 @@ pub(crate) fn execute(request: Request) -> Result<()> {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
+            // Xinit has connected the user's X server. Apply the keymap before
+            // publishing DISPLAY or allowing applications to consume input.
+            airlock_vm_service::support::run(
+                Command::new(setxkbmap).args(["-option", "", "-layout", &layout, "-variant", ""]),
+                None,
+                Duration::from_secs(10),
+            )?
+            .checked()
+            .with_context(|| format!("could not apply XKB keyboard layout {layout}"))?;
+
             let mut command = Command::new(session);
             if preferences_enabled {
                 // Forced GDK_SCALE makes GTK ignore Gdk/UnscaledDPI and apply the

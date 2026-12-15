@@ -238,6 +238,21 @@ pub(crate) fn domain(inputs: &Inputs, vm: &VmSnapshot) -> DomainArguments {
     // Physical display settings follow GNOME so package ordering matches the machine.
     let physical_settings = if physical_gui { modules.pop() } else { None };
 
+    if matches!(
+        role,
+        Role::Gui { .. } | Role::Personal { .. } | Role::Assistant { .. } | Role::Controller { .. }
+    ) {
+        modules.push(nix_record! {
+            "services": nix_record! {
+                "xserver": nix_record! {
+                    "xkb": nix_record! {
+                        "layout": inputs.lib.mk_default().call(vm.keyboard_layout.as_str()),
+                    },
+                },
+            },
+        });
+    }
+
     if matches!(role, Role::Personal { .. }) {
         modules.push(crate::vm::personal());
     }

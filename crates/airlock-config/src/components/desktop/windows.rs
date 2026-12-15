@@ -24,12 +24,20 @@ pub(super) fn configuration(inputs: &ModuleContext, service: &super::Deployment)
         .select("writeText")
         .call("airlock-gui-style-boot.json")
         .call(NixValue::builtin("toJSON").call(style));
+    // The upstream watcher writes keyboard_layout before entering its event loop.
+    // Machine-owned layouts need neither that write nor a change to dom0 policy.
+    let client = inputs.pkgs.clone().select("python3.pkgs.qubes-core-admin-client")
+        .override_attrs(NixValue::function(|old| nix_record! {
+            "patches": NixValue::concat_lists([
+                old.attr_or("patches", NixValue::list([])),
+                NixValue::list([machine_source::application_source(inputs)
+                    .join_relative("patches/qubes-core-admin-client/0001-optional-keyboard-sync.patch")
+                    .unwrap().snapshot().as_expression()]),
+            ]),
+        }));
     let watcher = nix_text!(
-        "{client}/bin/qvm-start-daemon --all --watch",
-        client = inputs
-            .pkgs
-            .clone()
-            .select("python3.pkgs.qubes-core-admin-client"),
+        "{client}/bin/qvm-start-daemon --all --watch --no-keyboard-sync",
+        client = client.clone(),
     );
 
     nix_record! {
@@ -69,10 +77,7 @@ pub(super) fn configuration(inputs: &ModuleContext, service: &super::Deployment)
                         "path": NixValue::list([
                             inputs.pkgs.clone().select("coreutils"),
                             inputs.pkgs.clone().select("qubes-gui-daemon"),
-                            inputs
-                                .pkgs
-                                .clone()
-                                .select("python3.pkgs.qubes-core-admin-client"),
+                            client,
                             inputs
                                 .pkgs
                                 .clone()

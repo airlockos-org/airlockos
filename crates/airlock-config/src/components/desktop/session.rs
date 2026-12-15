@@ -23,6 +23,12 @@ pub(super) fn configuration(
     packages.extend(extensions.iter().map(|extension| extension.package.clone()));
     // Accessibility controls the GUI session itself, rather than an application VM.
     packages.push(inputs.pkgs.clone().select("gnome-tecla"));
+    let layout = crate::vm_modules::keyboard_layout(inputs.config.clone());
+    let source = inputs
+        .lib
+        .clone()
+        .select("gvariant.mkTuple")
+        .call(NixValue::list(["xkb".into(), layout]));
 
     nix_record! {
         "assertions": NixValue::list([nix_record! {
@@ -42,6 +48,27 @@ pub(super) fn configuration(
         "airlock": nix_record! {
             "sysGuiGuest": nix_record! {
                 "enableXfce": force(false.into()),
+            },
+        },
+        // Existing user dconf data must not override a restored system generation.
+        "programs": nix_record! {
+            "dconf": nix_record! {
+                "enable": true,
+                "profiles": nix_record! {
+                    "user": nix_record! {
+                        "databases": NixValue::list([nix_record! {
+                            "lockAll": true,
+                            "settings": nix_record! {
+                                "org/gnome/desktop/input-sources": nix_record! {
+                                    "sources": NixValue::list([source]),
+                                    "per-window": false,
+                                    "xkb-options": inputs.lib.clone().select("gvariant.mkEmptyArray")
+                                        .call(inputs.lib.clone().select("gvariant.type.string")),
+                                },
+                            },
+                        }]),
+                    },
+                },
             },
         },
         "services": nix_record! {

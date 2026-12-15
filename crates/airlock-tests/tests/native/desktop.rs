@@ -17,7 +17,7 @@ const IDENTITY: &str = "738a6af9-8e51-590d-afe4-790b26fbca79";
 
 const TOKEN: &str = "728a6af9-8e51-590d-afe4-790b26fbca79";
 
-/// Managed GTK sessions use XSettings without a forced font multiplier; unmanaged sessions keep their fallback.
+/// Apply the keymap before session startup and keep a single owner for GTK scaling.
 #[test]
 fn guest_session_scaling_has_one_owner_and_clears_stale_readiness() -> Result<()> {
     for managed in [false, true] {
@@ -28,6 +28,10 @@ fn guest_session_scaling_has_one_owner_and_clears_stale_readiness() -> Result<()
         let preferences = runtime.join("airlock-desktop-preferences/status.json");
         fs::write(&ready, b"stale")?;
         fs::write(&preferences, b"stale")?;
+        peers.rules(
+            "setxkbmap",
+            json!([{"args":["-option", "", "-layout", "gb", "-variant", ""]}]),
+        )?;
         peers.rules(
             "upstream-session",
             json!([{
@@ -44,7 +48,11 @@ fn guest_session_scaling_has_one_owner_and_clears_stale_readiness() -> Result<()
                 ))?
                 .args(["desktop", "app-session", "--session"])
                 .arg(peers.path("bin/upstream-session"))
+                .arg("--setxkbmap")
+                .arg(peers.path("bin/setxkbmap"))
                 .args([
+                    "--layout",
+                    "gb",
                     "--scale",
                     "3",
                     "--cursor-size",
@@ -58,7 +66,10 @@ fn guest_session_scaling_has_one_owner_and_clears_stale_readiness() -> Result<()
         )?;
         assert!(!ready.exists());
         assert!(!preferences.exists());
-        assert_eq!(peers.calls()?.len(), 1);
+        let calls = peers.calls()?;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["command"], "setxkbmap");
+        assert_eq!(calls[1]["command"], "upstream-session");
     }
     Ok(())
 }

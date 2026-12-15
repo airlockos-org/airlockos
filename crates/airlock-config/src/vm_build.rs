@@ -566,6 +566,19 @@ fn descriptor(
 ) -> NixValue {
     let get = |name| request.clone().select(name);
     let system = &sources.system;
+    let app_session = configuration
+        .clone()
+        .select("config.environment.etc")
+        .has_attr("qubes-rpc/airlock.AppSessionReady");
+    // Materialize even inherited layouts. Removing an override in either deployment
+    // direction then sets the previous concrete value instead of dropping a property.
+    let keyboard = NixValue::if_else(
+        app_session.clone().or(get("guestRole").equals("sys-gui")),
+        nix_record! {
+            "keyboard_layout": nix_text!("{layout}++", layout = crate::vm_modules::keyboard_layout(configuration.clone().select("config"))),
+        },
+        nix_record! {},
+    );
     let preferences = nix_record! {
         "autostart": false,
         "default_user": configuration.clone().select("config.airlock.qubeGuest.user"),
@@ -578,7 +591,8 @@ fn descriptor(
         "vcpus": 1_i64,
         "virt_mode": "pvh",
     }
-    .merge_attrs(get("prefs"));
+    .merge_attrs(get("prefs"))
+    .merge_attrs(keyboard);
     let features = nix_record! {
         "airlock-backend": "nix-closure",
         "airlock-managed": "1",
@@ -587,9 +601,7 @@ fn descriptor(
         "qrexec": "1",
         "menu-items": "*",
         "supported-rpc.airlock.AppSessionReady": NixValue::if_else(
-            configuration
-                .select("config.environment.etc")
-                .has_attr("qubes-rpc/airlock.AppSessionReady"),
+            app_session,
             "1",
             "0",
         ),
