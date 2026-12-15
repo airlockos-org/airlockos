@@ -6,7 +6,6 @@ use airlock_nix_core::identity::GenerationId;
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
-    os::unix::fs::symlink,
     path::{Path, PathBuf},
 };
 
@@ -290,11 +289,13 @@ pub(super) fn forget(root: &Path, domain: &str, generation: u64, reason: &str) -
 pub(super) fn select(root: &Path, domain: &str, selected: u64) -> Result<()> {
     load_generation(root, domain, selected)?;
     let directory = root.join("domains").join(component(domain)?);
-    let temporary = directory.join(format!(".current.tmp-{}", transaction("switch")?));
-    symlink(format!("generations/{selected}"), &temporary)?;
-    failpoint("switch-before-current-replace")?;
-    fs::rename(temporary, directory.join("current"))?;
-    sync_dir(&directory)?;
+    airlock_fs::replace_symlink_with(
+        &directory.join("current"),
+        Path::new(&format!("generations/{selected}")),
+        airlock_fs::ParentSymlinks::Reject,
+        || failpoint("switch-before-current-replace").map_err(std::io::Error::other),
+        || failpoint("switch-before-current-sync").map_err(std::io::Error::other),
+    )?;
     failpoint("switch-after-current-replace")
 }
 

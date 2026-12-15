@@ -1318,9 +1318,10 @@ fn interrupted_switch_and_gc_preserve_the_last_published_selection() -> Result<(
         .pool
         .join("root-artifacts")
         .join(second["root_artifact"]["sha256"].as_str().unwrap());
-    for (failure, expected) in [
-        ("switch-before-current-replace", 1),
-        ("switch-after-current-replace", 2),
+    for (failure, selected, expected) in [
+        ("switch-before-current-replace", "2", 1),
+        ("switch-after-current-replace", "2", 2),
+        ("switch-before-current-sync", "1", 1),
     ] {
         let output = common::run(
             store
@@ -1332,12 +1333,26 @@ fn interrupted_switch_and_gc_preserve_the_last_published_selection() -> Result<(
                     "--domain",
                     "usr-home-runtime-store",
                     "--generation",
-                    "2",
+                    selected,
                 ])
                 .env("AIRLOCK_CLOSURE_STORE_FAILPOINT", failure),
             None,
         )?;
         assert!(!output.status.success());
+        let reply: Value = serde_json::from_slice(&output.stdout)?;
+        let error = reply["error"].as_str().context("generation switch error")?;
+        assert!(error.contains(failure), "{error}");
+        assert_eq!(
+            error.contains("durability is unconfirmed"),
+            failure == "switch-before-current-sync",
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_link(store.pool.join("domains/usr-home-runtime-store/current"))?,
+            PathBuf::from(format!("generations/{expected}")),
+            "{failure}"
+        );
+
         store.run(&["pool", "recover", "--pool-root", store.pool_text()])?;
         assert_eq!(
             store.run(&["pool", "status", "--pool-root", store.pool_text()])?["domains"]["usr-home-runtime-store"]
@@ -1345,6 +1360,7 @@ fn interrupted_switch_and_gc_preserve_the_last_published_selection() -> Result<(
             expected
         );
     }
+    // Retry the visible selection to establish durability before collecting generation 2.
     store.run(&[
         "pool",
         "rollback",

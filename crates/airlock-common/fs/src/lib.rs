@@ -5,6 +5,7 @@
 use rustix::fs::{Mode, OFlags, open};
 use std::{
     convert::Infallible,
+    ffi::OsString,
     fs::{File, Permissions},
     io,
     os::unix::fs::symlink,
@@ -104,12 +105,42 @@ pub fn replace_symlink(
     target: &Path,
     parent_symlinks: ParentSymlinks,
 ) -> Result<(), ReplaceError<Infallible>> {
+    replace_symlink_with(path, target, parent_symlinks, || Ok(()), || Ok(()))
+}
+
+/// Replace a symlink with checks immediately before rename and before directory sync.
+///
+/// The same parent and target rules as [`replace_symlink`] apply. A failed first check
+/// leaves the original link intact. A failed second check reports the new link as
+/// visible with unconfirmed durability. Successful checks never skip the directory sync.
+pub fn replace_symlink_with<E>(
+    path: &Path,
+    target: &Path,
+    parent_symlinks: ParentSymlinks,
+    before_rename: impl FnOnce() -> Result<(), E>,
+    before_sync: impl FnOnce() -> io::Result<()>,
+) -> Result<(), ReplaceError<E>> {
     let (parent, directory) = open_parent(path, parent_symlinks)?;
+
+    // Recovery recognizes .<link>.tmp- names. Leave room for the random suffix
+    // even when the destination itself is near the filesystem's name limit.
+    let mut prefix = OsString::from(".");
+    if let Some(name) = path.file_name().filter(|name| name.len() <= 240) {
+        prefix.push(name);
+        prefix.push(".");
+    }
+    prefix.push("tmp-");
+
     let temporary = tempfile::Builder::new()
+        .prefix(&prefix)
         .make_in(parent, |temporary| symlink(target, temporary))
         .map_err(before("create temporary symlink", path))?;
+    before_rename().map_err(ReplaceError::Preparation)?;
 
-    publish(path, temporary, || directory.sync_all())
+    publish(path, temporary, || {
+        before_sync()?;
+        directory.sync_all()
+    })
 }
 
 /// Write a complete replacement, sync it, rename it over the destination, and sync the directory.
@@ -159,12 +190,26 @@ mod tests {
         assert!(matches!(failed, Err(ReplaceError::BeforeRename { .. })));
         assert_eq!(fs::read_link(&path)?, Path::new("old"));
 
-        let temporary = tempfile::Builder::new()
-            .make_in(directory.path(), |temporary| symlink(target, temporary))?;
-        let result = publish::<Infallible, _>(&path, temporary, || {
-            assert_eq!(fs::read_link(&path)?, target);
-            Err(io::Error::other("directory sync failed"))
-        });
+        let result = replace_symlink_with(
+            &path,
+            target,
+            ParentSymlinks::Reject,
+            || {
+                assert_eq!(fs::read_link(&path)?, Path::new("old"));
+                assert!(fs::read_dir(directory.path())?.any(|entry| {
+                    entry.is_ok_and(|e| {
+                        e.file_name()
+                            .as_encoded_bytes()
+                            .starts_with(b".current.tmp-")
+                    })
+                }));
+                Ok::<(), io::Error>(())
+            },
+            || {
+                assert_eq!(fs::read_link(&path)?, target);
+                Err(io::Error::other("directory sync failed"))
+            },
+        );
         assert!(matches!(
             result,
             Err(ReplaceError::PublishedButNotDurable { path: published, .. }) if published == path
