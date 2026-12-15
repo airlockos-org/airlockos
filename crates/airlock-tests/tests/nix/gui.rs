@@ -21,7 +21,7 @@ fn preferences_installation_follows_gui_sessions() -> Result<()> {
     assert!(publisher["binding"].is_null());
     assert_eq!(
         publisher["unit"]["wantedBy"],
-        json!(["gnome-session.target"])
+        json!(["gnome-session@gnome.target"])
     );
     assert!(
         publisher["unit"]["serviceConfig"]["ExecStart"]

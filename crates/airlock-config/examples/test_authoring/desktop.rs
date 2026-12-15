@@ -293,6 +293,16 @@ fn desktop_expression_2(
                 ),
             ),
             ("watcher", field_watcher),
+            (
+                "menuTargets",
+                cfg.clone().select_segments([
+                    "systemd",
+                    "user",
+                    "timers",
+                    "airlock-application-menus",
+                    "wantedBy",
+                ]),
+            ),
             ("style", field_style),
             (
                 "launcher",

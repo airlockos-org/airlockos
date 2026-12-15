@@ -508,6 +508,16 @@ impl Gui<'_> {
 
     /// Refresh menus within the authenticated desktop session rather than a root system service.
     fn menu_refresh(&self, service: &NixValue) -> NixValue {
+        // The nested Xfce relay has no GNOME session target.
+        let session = NixValue::if_else(
+            self.context
+                .config
+                .clone()
+                .select("services.desktopManager.gnome.enable"),
+            authoring::GNOME_DESKTOP_TARGET,
+            "graphical-session.target",
+        );
+
         nix_record! {
             "services": nix_record! {
                 "airlock-application-menus": self.when(
@@ -532,7 +542,7 @@ impl Gui<'_> {
                 "airlock-application-menus": self.when(
                     self.setting("applicationMenus.enable"),
                     nix_record! {
-                        "wantedBy": strings(&["graphical-session.target"]),
+                        "wantedBy": NixValue::list([session]),
                         "partOf": strings(&["graphical-session.target"]),
                         "timerConfig": nix_record! {
                             "OnActiveSec": "2s",

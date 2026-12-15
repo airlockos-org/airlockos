@@ -18,6 +18,10 @@ use rusix::{
     nix_text,
 };
 
+/// Starts desktop services in the signed-in GNOME session. GDM also starts
+/// `gnome-session.target` and `graphical-session.target` for its login screen.
+pub const GNOME_DESKTOP_TARGET: &str = "gnome-session@gnome.target";
+
 /// Admitted application workspace supplying the native build and integration patches.
 #[derive(Clone)]
 pub struct Sources {

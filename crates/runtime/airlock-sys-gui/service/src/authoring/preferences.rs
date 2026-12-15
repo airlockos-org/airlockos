@@ -1,6 +1,6 @@
 //! Session lifetime and the fixed RPC entry point; machine composition owns routing and policy.
 
-use super::Deployment;
+use super::{Deployment, GNOME_DESKTOP_TARGET};
 use rusix::{
     installation::Application, interop::raw::NixValue, nix_record, nix_text, nixos::ModuleBody,
 };
@@ -41,7 +41,7 @@ impl Deployment {
                         "services": nix_record! {
                             "airlock-desktop-preferences": nix_record! {
                                 "description": "Publish read-only GNOME desktop preferences",
-                                "wantedBy": NixValue::list(["gnome-session.target".into()]),
+                                "wantedBy": NixValue::list([GNOME_DESKTOP_TARGET.into()]),
                                 "partOf": NixValue::list(["graphical-session.target".into()]),
                                 "after": NixValue::list(["graphical-session-pre.target".into()]),
                                 // Preserve GNOME's imported schema/override search path;

@@ -2,6 +2,7 @@
 //! Applications retain their own title bars; the GUI daemon supplies VM identity borders.
 
 use super::{MachineFiles, ModuleContext, machine_source};
+use airlock_sys_gui_service::authoring::GNOME_DESKTOP_TARGET;
 use airlock_sys_gui_service::command::DesktopCommand;
 use rusix::{
     interop::raw::{NixRepresentation, NixValue},
@@ -67,7 +68,7 @@ pub(super) fn configuration(inputs: &ModuleContext, service: &super::Deployment)
                 "services": nix_record! {
                     "airlock-gui-daemons": nix_record! {
                         "description": "Forward windows from VMs assigned to this GUI session",
-                        "wantedBy": NixValue::list(["graphical-session.target".into()]),
+                        "wantedBy": NixValue::list([GNOME_DESKTOP_TARGET.into()]),
                         "after": NixValue::list(["graphical-session-pre.target".into()]),
                         "partOf": NixValue::list(["graphical-session.target".into()]),
                         "unitConfig": nix_record! {

@@ -659,14 +659,10 @@ fn desktop_profiles_preserve_services_extensions_and_startup() -> Result<()> {
     );
     assert_eq!(watcher["serviceConfig"]["Restart"], "always");
     assert_eq!(watcher["unitConfig"]["StartLimitIntervalSec"], 0);
-    for key in ["wantedBy", "partOf"] {
-        assert!(
-            watcher[key]
-                .as_array()
-                .unwrap()
-                .contains(&json!("graphical-session.target"))
-        );
-    }
+    // GDM shares the graphical session lifetime but must never start VM discovery.
+    assert_eq!(watcher["wantedBy"], json!(["gnome-session@gnome.target"]));
+    assert_eq!(desktop["menuTargets"], watcher["wantedBy"]);
+    assert_eq!(watcher["partOf"], json!(["graphical-session.target"]));
     assert!(
         desktop["startup"]["xdg/autostart/qvm-start-daemon.desktop"]
             .as_str()
