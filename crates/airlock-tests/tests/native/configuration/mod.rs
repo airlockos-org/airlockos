@@ -816,7 +816,7 @@ fn configuration_control_cannot_execute_submitted_archive_content() -> Result<()
 }
 
 /// A failed rollback record blocks activation. A successful update preserves old readers and
-/// supplies the exact generation that rollback must restore.
+/// supplies the exact generation that rollback must restore, even after interrupted activation.
 #[test]
 fn configuration_control_rollback_uses_the_recorded_host_generation() -> Result<()> {
     let mut config = Config::new()?;
@@ -855,8 +855,18 @@ fn configuration_control_rollback_uses_the_recorded_host_generation() -> Result<
         fs::read_to_string(&record)?,
         format!("{path}\n", path = previous.display())
     );
-    assert_ne!(fs::read_link(&profile)?, previous);
+    let running = fs::read_link(config.path("current-system"))?;
+    assert_ne!(running, previous);
+    assert_eq!(fs::read_link(&profile)?, running);
 
+    // Stop after the profile changes, before the running generation catches up.
+    config.data["fail"] = json!("switch-to-configuration");
+    let interrupted = common::run(&mut config.command("control", &["rollback"])?, None)?;
+    assert!(!interrupted.status.success());
+    assert_eq!(fs::read_link(&profile)?, previous);
+    assert_eq!(fs::read_link(config.path("current-system"))?, running);
+
+    config.data["fail"] = Value::Null;
     let result = common::json(&mut config.command("control", &["rollback"])?, None)?;
     assert_eq!(result["schema"], "airlock.config-rollback.v1");
     assert_eq!(result["status"], "passed");
@@ -867,6 +877,14 @@ fn configuration_control_rollback_uses_the_recorded_host_generation() -> Result<
     assert_eq!(
         fs::read_to_string(config.path("state/host-switch-action"))?,
         "switch"
+    );
+
+    let repeated = common::run(&mut config.command("control", &["rollback"])?, None)?;
+    assert!(!repeated.status.success());
+    let receipt: Value = serde_json::from_slice(&repeated.stdout)?;
+    assert_eq!(
+        receipt["reason"],
+        "no previous host system generation is available"
     );
     assert!(
         !config

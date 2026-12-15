@@ -1,11 +1,13 @@
-//! Durable replacement of files in an existing Linux filesystem directory.
+//! Durable replacement of files and symbolic links in an existing Linux filesystem directory.
 
 #![warn(missing_docs)]
 
 use rustix::fs::{Mode, OFlags, open};
 use std::{
+    convert::Infallible,
     fs::{File, Permissions},
     io,
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
 };
 
@@ -57,19 +59,10 @@ fn before<'a, E>(
     }
 }
 
-/// Write a complete replacement, sync it, rename it over the destination, and sync the directory.
-///
-/// The parent must already exist. Keep its path stable during the operation and coordinate
-/// other writers when the caller depends on the destination remaining unchanged. The temporary
-/// file stays private during `prepare`. After preparation, its final permissions and contents
-/// are synced before `before_rename` runs. If either callback fails, the destination is untouched.
-pub fn replace<E>(
+fn open_parent<E>(
     path: &Path,
     parent_symlinks: ParentSymlinks,
-    permissions: Permissions,
-    prepare: impl FnOnce(&mut File) -> Result<(), E>,
-    before_rename: impl FnOnce() -> Result<(), E>,
-) -> Result<(), ReplaceError<E>> {
+) -> Result<(&Path, File), ReplaceError<E>> {
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -83,6 +76,56 @@ pub fn replace<E>(
             .map_err(io::Error::from)
             .map_err(before("open state directory", parent))?,
     );
+    Ok((parent, directory))
+}
+
+fn publish<E, T>(
+    path: &Path,
+    temporary: tempfile::NamedTempFile<T>,
+    sync_directory: impl FnOnce() -> io::Result<()>,
+) -> Result<(), ReplaceError<E>> {
+    temporary
+        .persist(path)
+        .map_err(|error| before("publish record", path)(error.error))?;
+
+    sync_directory().map_err(|source| ReplaceError::PublishedButNotDurable {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// Atomically replace the link at `path` and sync its parent before returning success.
+///
+/// The parent must exist and remain stable. The target is stored verbatim, so relative
+/// targets resolve from the link's parent. Neither the old nor the new target is opened.
+/// A failed directory sync leaves the new link visible with unconfirmed durability.
+pub fn replace_symlink(
+    path: &Path,
+    target: &Path,
+    parent_symlinks: ParentSymlinks,
+) -> Result<(), ReplaceError<Infallible>> {
+    let (parent, directory) = open_parent(path, parent_symlinks)?;
+    let temporary = tempfile::Builder::new()
+        .make_in(parent, |temporary| symlink(target, temporary))
+        .map_err(before("create temporary symlink", path))?;
+
+    publish(path, temporary, || directory.sync_all())
+}
+
+/// Write a complete replacement, sync it, rename it over the destination, and sync the directory.
+///
+/// The parent must already exist. Keep its path stable during the operation and coordinate
+/// other writers when the caller depends on the destination remaining unchanged. The temporary
+/// file stays private during `prepare`. After preparation, its final permissions and contents
+/// are synced before `before_rename` runs. If either callback fails, the destination is untouched.
+pub fn replace<E>(
+    path: &Path,
+    parent_symlinks: ParentSymlinks,
+    permissions: Permissions,
+    prepare: impl FnOnce(&mut File) -> Result<(), E>,
+    before_rename: impl FnOnce() -> Result<(), E>,
+) -> Result<(), ReplaceError<E>> {
+    let (parent, directory) = open_parent(path, parent_symlinks)?;
     let mut temporary =
         tempfile::NamedTempFile::new_in(parent).map_err(before("create temporary record", path))?;
     prepare(temporary.as_file_mut()).map_err(ReplaceError::Preparation)?;
@@ -95,22 +138,43 @@ pub fn replace<E>(
         .sync_all()
         .map_err(before("sync record", path))?;
     before_rename().map_err(ReplaceError::Preparation)?;
-    temporary
-        .persist(path)
-        .map_err(|error| before("publish record", path)(error.error))?;
-    directory
-        .sync_all()
-        .map_err(|source| ReplaceError::PublishedButNotDurable {
-            path: path.to_owned(),
-            source,
-        })?;
-    Ok(())
+
+    publish(path, temporary, || directory.sync_all())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+
+    /// The old link survives preparation failure. A failed directory sync exposes the new one.
+    #[test]
+    fn symlink_publication_distinguishes_failure_before_and_after_rename() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("current");
+        symlink("old", &path)?;
+        let target = Path::new("generations/next");
+
+        let failed = replace_symlink(&path, Path::new(""), ParentSymlinks::Reject);
+        assert!(matches!(failed, Err(ReplaceError::BeforeRename { .. })));
+        assert_eq!(fs::read_link(&path)?, Path::new("old"));
+
+        let temporary = tempfile::Builder::new()
+            .make_in(directory.path(), |temporary| symlink(target, temporary))?;
+        let result = publish::<Infallible, _>(&path, temporary, || {
+            assert_eq!(fs::read_link(&path)?, target);
+            Err(io::Error::other("directory sync failed"))
+        });
+        assert!(matches!(
+            result,
+            Err(ReplaceError::PublishedButNotDurable { path: published, .. }) if published == path
+        ));
+
+        replace_symlink(&path, target, ParentSymlinks::Reject).map_err(io::Error::other)?;
+        assert_eq!(fs::read_link(&path)?, target);
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+        Ok(())
+    }
 
     /// Refused authorization after preparation leaves the old record and no temporary file.
     #[test]

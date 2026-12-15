@@ -9,10 +9,7 @@ use serde::Serialize;
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    os::unix::{
-        fs::{PermissionsExt, symlink},
-        process::CommandExt,
-    },
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -30,13 +27,10 @@ pub(crate) enum Action {
     Rollback,
 }
 
-/// Replace one profile link without following an existing link to its target directory.
+/// Commit the profile selection before running the selected system's activation command.
 pub(super) fn link(target: &Path, path: &Path) -> Result<()> {
     fs::create_dir_all(path.parent().context("profile directory")?)?;
-    let directory = tempfile::tempdir_in(path.parent().unwrap())?;
-    let temporary = directory.path().join("profile");
-    symlink(target, &temporary)?;
-    fs::rename(temporary, path)?;
+    airlock_fs::replace_symlink(path, target, airlock_fs::ParentSymlinks::Follow)?;
     Ok(())
 }
 
@@ -201,6 +195,14 @@ fn rollback() -> Result<()> {
                     target.is_absolute(),
                     "previous host system must be absolute"
                 );
+                // An interruption after rename can leave the profile pointing to
+                // the rollback target while a different generation is still running.
+                // Republish and sync the link before retrying activation in that case.
+                ensure!(
+                    target != current
+                        || fs::canonicalize(&current_link).is_ok_and(|running| running != current),
+                    "no previous host system generation is available"
+                );
                 link(&target, &profile)?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -221,13 +223,13 @@ fn rollback() -> Result<()> {
                     &[],
                 )?;
                 target = fs::canonicalize(&profile)?;
+                ensure!(
+                    target != current,
+                    "no previous host system generation is available"
+                );
             }
             Err(error) => return Err(error.into()),
         }
-        ensure!(
-            !target.as_os_str().is_empty() && target != current,
-            "no previous host system generation is available"
-        );
         let switch = target.join("bin/switch-to-configuration");
         ensure!(
             switch.is_file() && switch.metadata()?.permissions().mode() & 0o111 != 0,
