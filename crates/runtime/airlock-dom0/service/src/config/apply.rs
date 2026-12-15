@@ -808,10 +808,10 @@ pub(super) fn execute(request: Request) -> Result<()> {
             return Ok(());
         }
         if matches!(apply.stage.as_str(), "full" | "system")
-            && host::execute(&inputs.system()).is_err()
+            && let Err(error) = host::execute(&inputs.system())
         {
             apply.archive(CheckStatus::Failed, "system apply failed")?;
-            anyhow::bail!("system apply failed");
+            return Err(error.context("system apply failed"));
         }
         if apply.stage == "system" {
             return Ok(());

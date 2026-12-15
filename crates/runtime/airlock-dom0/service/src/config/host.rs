@@ -40,23 +40,10 @@ fn executable(path: &Path) -> bool {
 }
 
 /// Install through Nix's profile manager for the host store, or an exact link for other sources.
-fn profile(
-    operation: &mut Operation,
-    source: &str,
-    target: &Path,
-    state: Option<&Path>,
-) -> Result<()> {
+fn profile(operation: &mut Operation, source: &str, target: &Path) -> Result<()> {
     let physical = physical(Path::new(source));
     fs::create_dir_all(target.parent().context("profile directory")?)?;
-    if let Some(state) = state
-        && let Ok(current) = fs::canonicalize(target)
-        && current != physical
-    {
-        fs::write(
-            state.join("previous-host-system"),
-            format!("{current}\n", current = current.display()),
-        )?;
-    }
+
     if source.starts_with("/nix/store/") && physical == Path::new(source) {
         operation.text(
             "nix-env",
@@ -283,7 +270,7 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
                 "dom0 profile activation command is missing or not executable: {activation}",
                 activation = activation.display()
             );
-            profile(&mut operation, source, &profile_path, None)
+            profile(&mut operation, source, &profile_path)
                 .context("installing dom0 profile failed")?;
             if declaration.activation_action.unwrap_or_default() == ActivationAction::Run {
                 operation
@@ -332,8 +319,21 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
                 source_path.is_dir() && executable(&switch),
                 "dom0 NixOS switch-to-configuration is missing or not executable"
             );
-            receipt.activation.host_system_source_physical = Some(source_path);
-            profile(&mut operation, host_source, &host_profile, Some(&state))
+            receipt.activation.host_system_source_physical = Some(source_path.clone());
+
+            // Save the rollback target before switching. A retry of the same
+            // generation must retain the earlier target.
+            if let Ok(current) = fs::canonicalize(&host_profile)
+                && current != source_path
+            {
+                crate::store::replace_record(
+                    &state.join("previous-host-system"),
+                    format!("{current}\n", current = current.display()).as_bytes(),
+                    0o600,
+                )?;
+            }
+
+            profile(&mut operation, host_source, &host_profile)
                 .context("installing dom0 NixOS system profile failed")?;
             operation
                 .logged(

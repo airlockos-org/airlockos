@@ -815,28 +815,54 @@ fn configuration_control_cannot_execute_submitted_archive_content() -> Result<()
     Ok(())
 }
 
-/// Host rollback follows its recorded previous generation and never falls through to an unrelated profile rollback.
+/// A failed rollback record blocks activation. A successful update preserves old readers and
+/// supplies the exact generation that rollback must restore.
 #[test]
 fn configuration_control_rollback_uses_the_recorded_host_generation() -> Result<()> {
-    let config = Config::new()?;
+    let mut config = Config::new()?;
     let previous = config.path("candidate/dom0-system");
-    let current = config.path("current-host-system");
-    fs::create_dir(&current)?;
-    symlink(&current, config.path("profiles/host-system"))?;
-    symlink(&current, config.path("current-system"))?;
-    fs::write(
-        config.path("state/previous-host-system"),
-        previous.as_os_str().as_encoded_bytes(),
-    )?;
+    let profile = config.path("profiles/host-system");
+    let record = config.path("state/previous-host-system");
+    symlink(&previous, &profile)?;
+    symlink(&previous, config.path("current-system"))?;
+    config.system["dom0"]["nixos"]["system"] = json!({
+        "enable": true, "source": "dom0-system", "source_ref": null, "switch_action": "switch"
+    });
+    config.pack()?;
+
+    // A directory at the destination forces publication to fail at rename.
+    fs::create_dir(&record)?;
+    let failed = common::run(&mut config.command("apply", &["--apply"])?, None)?;
+    assert!(!failed.status.success());
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(error.contains("previous-host-system"), "{error}");
+    assert!(
+        config.read("state/last-apply.json")?["reason"]
+            .as_str()
+            .unwrap()
+            .contains("previous-host-system")
+    );
+    assert_eq!(fs::read_link(&profile)?, previous);
+    assert!(!config.path("state/host-switch-action").exists());
+
+    fs::remove_dir(&record)?;
+    let older = "/nix/store/older-generation\n";
+    fs::write(&record, older)?;
+    let reader = fs::File::open(&record)?;
+    config.apply(true)?;
+    assert_eq!(std::io::read_to_string(reader)?, older);
+    assert_eq!(
+        fs::read_to_string(&record)?,
+        format!("{path}\n", path = previous.display())
+    );
+    assert_ne!(fs::read_link(&profile)?, previous);
+
     let result = common::json(&mut config.command("control", &["rollback"])?, None)?;
     assert_eq!(result["schema"], "airlock.config-rollback.v1");
     assert_eq!(result["status"], "passed");
     assert_eq!(result["method"], "state");
     assert_eq!(result["target_system"], json!(previous));
-    assert_eq!(
-        fs::read_link(config.path("profiles/host-system"))?,
-        previous
-    );
+    assert_eq!(fs::read_link(&profile)?, previous);
     assert_eq!(fs::read_link(config.path("current-system"))?, previous);
     assert_eq!(
         fs::read_to_string(config.path("state/host-switch-action"))?,
