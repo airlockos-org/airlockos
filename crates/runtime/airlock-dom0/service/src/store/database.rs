@@ -18,7 +18,12 @@ pub(super) fn recover(sysroot: &Path) -> Result<()> {
     let previous = state.join("airlock-db-previous");
     if !database.try_exists()? && previous.try_exists()? {
         fs::rename(&previous, &database)?;
-        sync_dir(&state)?;
+        sync_dir(&state).with_context(|| {
+            format!(
+                "restored the previous Nix database at {path} but directory durability is unconfirmed",
+                path = database.display()
+            )
+        })?;
     }
     if database.try_exists()? {
         remove(&previous)?;
@@ -241,7 +246,6 @@ pub(super) fn replace(
     result?;
     unmount?;
 
-    let old = state.join("db");
     let new = staging.join("nix/var/nix/db");
     if metadata_source.try_exists()? {
         copy_metadata(metadata_source, &new.join("db.sqlite"))?;
@@ -254,15 +258,79 @@ pub(super) fn replace(
     }
     sync_dir(&new)?;
 
+    publish(&state, &new, sync_dir)?;
+    remove(&staging)
+}
+
+// The offline database is a directory. Keep the previous tree available for
+// recovery until the new name is durable, even if either directory sync fails.
+fn publish(state: &Path, new: &Path, sync: impl Fn(&Path) -> Result<()>) -> Result<()> {
+    let current = state.join("db");
     let previous = state.join("airlock-db-previous");
     failpoint("host-before-database-replace")?;
-    if old.try_exists()? {
-        fs::rename(&old, &previous)?;
-        sync_dir(&state)?;
+    if current.try_exists()? {
+        fs::rename(&current, &previous)?;
+        sync(state).with_context(|| {
+            format!(
+                "moved the previous Nix database to {path} but directory durability is unconfirmed",
+                path = previous.display()
+            )
+        })?;
     }
-    fs::rename(&new, &old)?;
-    sync_dir(&state)?;
+
+    fs::rename(new, &current)?;
+    sync(state).with_context(|| {
+        format!(
+            "published the new Nix database at {path} but directory durability is unconfirmed",
+            path = current.display()
+        )
+    })?;
     failpoint("host-after-database-replace")?;
-    remove(&previous)?;
-    remove(&staging)
+    remove(&previous)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Recovery uses whichever complete database is visible after an interrupted publication.
+    #[test]
+    fn failed_directory_sync_reports_the_visible_rename_and_preserves_recovery() -> Result<()> {
+        for (published, phase, expected) in [
+            (false, "moved the previous Nix database", "old"),
+            (true, "published the new Nix database", "new"),
+        ] {
+            let root = tempfile::tempdir()?;
+            let state = root.path().join("nix/var/nix");
+            let current = state.join("db");
+            let previous = state.join("airlock-db-previous");
+            let pending = state.join("airlock-db-pending");
+            let new = pending.join("nix/var/nix/db");
+            fs::create_dir_all(&current)?;
+            fs::create_dir_all(&new)?;
+            fs::write(current.join("db.sqlite"), "old")?;
+            fs::write(new.join("db.sqlite"), "new")?;
+
+            let error = publish(&state, &new, |directory| {
+                assert_eq!(directory, state);
+                if current.try_exists()? == published {
+                    return Err(std::io::Error::other("injected sync failure").into());
+                }
+                sync_dir(directory)
+            })
+            .unwrap_err();
+
+            assert!(error.to_string().contains(phase));
+            assert!(error.to_string().contains("durability is unconfirmed"));
+            assert_eq!(error.root_cause().to_string(), "injected sync failure");
+            assert_eq!(fs::read_to_string(previous.join("db.sqlite"))?, "old");
+            assert_eq!(current.try_exists()?, published);
+
+            recover(root.path())?;
+            assert_eq!(fs::read_to_string(current.join("db.sqlite"))?, expected);
+            assert!(!previous.try_exists()?);
+            assert!(!pending.try_exists()?);
+        }
+        Ok(())
+    }
 }
