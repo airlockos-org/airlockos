@@ -80,6 +80,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "airlock-fs"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "airlock-machine-core"
 version = "0.1.0"
 dependencies = [
@@ -106,6 +115,7 @@ version = "0.1.0"
 dependencies = [
  "airlock-boot-core",
  "airlock-firewall-parameters",
+ "airlock-fs",
  "airlock-machine-planning",
  "rustix",
  "serde",
