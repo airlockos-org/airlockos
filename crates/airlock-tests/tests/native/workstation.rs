@@ -84,8 +84,20 @@ fn usb_install_log_streams_and_preserves_failure_and_recent_runs() -> Result<()>
     // A later successful start keeps latest even if the older command fails afterwards.
     let mut newer =
         fixture.command(&["usb-install-log", "--", shell, "-c", "printf 'newer run\n'"]);
-    newer.env("AIRLOCK_LOG_DIR", &logs);
-    run(&mut newer, None)?.checked()?;
+    newer
+        .env("AIRLOCK_LOG_DIR", &logs)
+        .env("USB_SERIAL", "TEST123");
+    let success = run(&mut newer, None)?;
+    assert!(success.status.success());
+    let stdout = String::from_utf8_lossy(&success.stdout);
+    let result = stdout
+        .lines()
+        .last()
+        .context("missing USB install result")?;
+    assert!(result.contains("USB INSTALL SUCCEEDED"));
+    assert!(result.contains("TEST123"));
+    assert!(!stdout.contains("[stdout]"));
+    assert!(!String::from_utf8_lossy(&success.stderr).contains("USB INSTALL SUCCEEDED"));
     let successful_run = fs::canonicalize(parent.join("latest"))?;
     assert_ne!(failed_run, successful_run);
     dialogue.send(b"private fixture input\n")?;
@@ -176,7 +188,12 @@ fn usb_install_log_retains_spawn_errors_and_interruptions() -> Result<()> {
     let mut missing =
         fixture.command(&["usb-install-log", "--", "/missing-airlock-install-fixture"]);
     missing.env("AIRLOCK_LOG_DIR", &logs);
-    assert_eq!(run(&mut missing, None)?.status.code(), Some(1));
+    let failure = run(&mut missing, None)?;
+    assert_eq!(failure.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&failure.stderr);
+    assert!(stderr.contains("USB INSTALL FAILED"));
+    assert!(stderr.contains("console.log"));
+    assert!(!stderr.contains("[stderr]"));
     let summary: Value = serde_json::from_slice(&fs::read(latest.join("summary.json"))?)?;
     assert_eq!(summary["status"], "failed");
     assert!(summary["error"].is_string());
@@ -200,6 +217,7 @@ fn usb_install_log_retains_spawn_errors_and_interruptions() -> Result<()> {
     assert_eq!(summary["status"], "interrupted");
     assert_eq!(summary["signal"], 15);
     assert_eq!(summary["exit_code"], 143);
+    assert!(fs::read_to_string(latest.join("console.log"))?.contains("USB INSTALL INTERRUPTED"));
     assert_eq!(
         fs::canonicalize(&latest)?,
         fs::canonicalize(logs.join("usb-install/latest-failed"))?

@@ -84,13 +84,12 @@ impl Transcript {
     fn write(&mut self, stream: usize, bytes: &[u8], summary: &mut Summary) {
         for part in bytes.split_inclusive(|byte| *byte == b'\n') {
             let prefix = format!(
-                "{time} +{elapsed:08.3}s [{name}] ",
+                "{time} +{elapsed:08.3}s ",
                 time = timestamp(SystemTime::now()),
                 elapsed = self.started.elapsed().as_secs_f64(),
-                name = ["stdout", "stderr"][stream],
             );
             let mut terminal = Vec::new();
-            if self.starts[stream] {
+            if self.starts[stream] && summary.exit_code.is_none() {
                 terminal.extend_from_slice(prefix.as_bytes());
             }
             terminal.extend_from_slice(part);
@@ -108,7 +107,8 @@ impl Transcript {
                     self.file.write_all(b"\n")?;
                 }
                 if self.starts[stream] || self.stream != Some(stream) {
-                    self.file.write_all(prefix.as_bytes())?;
+                    let name = ["stdout", "stderr"][stream];
+                    write!(self.file, "{prefix}[{name}] ")?;
                 }
                 self.file.write_all(part)
             })();
@@ -312,18 +312,29 @@ pub(crate) fn run(root: &Path, arguments: &[OsString]) -> Result<u8> {
             event.error = Some("install command ended without a terminal stage event".into());
         }
     }
-    transcript.write(
-        1,
-        format!(
-            "USB install {status}; exit={exit}; elapsed={elapsed:.3}s; summary={path}\n",
-            status = summary.status,
-            elapsed = summary.elapsed_seconds,
-            path = summary_path.display()
-        )
-        .as_bytes(),
-        &mut summary,
+    support::record(&summary_path, &summary)
+        .context("USB install could not save its final result")?;
+
+    let seconds = summary.elapsed_seconds.round() as u64;
+    let serial = summary
+        .usb_serial
+        .as_deref()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+        .map(|s| format!("  |  Serial {s}"))
+        .unwrap_or_default();
+    let mut result = format!(
+        "\n=== USB INSTALL {status} ==={serial}  |  {minutes}m {remainder:02}s\n",
+        status = summary.status.to_ascii_uppercase(),
+        minutes = seconds / 60,
+        remainder = seconds % 60,
     );
-    support::record(&summary_path, &summary)?;
+    if exit != 0 {
+        result.push_str(&format!(
+            "Exit code {exit}  |  See {path}\n",
+            path = run.join("console.log").display()
+        ));
+    }
+    transcript.write(usize::from(exit != 0), result.as_bytes(), &mut summary);
     if exit != 0 {
         recent(&parent, "latest-failed", &run)?;
     }

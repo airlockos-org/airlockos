@@ -293,6 +293,5 @@ pub(crate) fn run(root: &Path, args: Args) -> Result<u8> {
         ensure!(status.success(), "USB provisioning failed: {status}");
         Ok(())
     })?;
-    eprintln!("USB build and provisioning completed.");
     Ok(0)
 }

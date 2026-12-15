@@ -32,7 +32,10 @@ build outputs can be reused from cache.
 
 The combined command streams stdout and stderr to the terminal and to
 `$AIRLOCK_LOG_DIR/usb-install/<UTC-time>-<run-id>/console.log`, with UTC timestamps
-and elapsed seconds. `summary.json` records the command, source revisions, phase
+and elapsed seconds. Only the saved transcript labels each stream. The final
+message shows the USB serial and elapsed time. Success goes to stdout. Failures
+and interruptions go to stderr with the exit code and path to the log.
+`summary.json` records the command, source revisions, phase
 timings and exit status; it is updated while the command runs. `latest` points to
 the newest started run and `latest-failed` to the most recently finished failed
 or interrupted run. Logs default to `$AIRLOCK_DATA_ROOT/logs/usb-install/`;
