@@ -281,8 +281,9 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<impl Serialize> 
     };
     write(&destination.join("receipt.json"), &receipt, 0o600)?;
 
+    let cache = esp.join("EFI/nixos");
     for entry in &receipt.plan.files {
-        let source = esp.join("EFI/nixos").join(&entry.name);
+        let source = cache.join(&entry.name);
         let target = destination.join(&entry.name);
         let mut from = OpenOptions::new()
             .read(true)
@@ -306,10 +307,20 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<impl Serialize> 
         "boot state changed while copying"
     );
     sync_dir(&destination)?;
+
     for entry in &receipt.plan.files {
-        fs::remove_file(esp.join("EFI/nixos").join(&entry.name))?;
+        fs::remove_file(cache.join(&entry.name))?;
     }
-    sync_dir(&esp.join("EFI/nixos"))?;
+    failpoint("boot-cache-before-esp-sync")
+        .and_then(|()| sync_dir(&cache))
+        .with_context(|| {
+            format!(
+                "could not sync {cache} after EFI cache cleanup. Removed files may reappear after restart. Verified recovery copies are in {destination}",
+                cache = cache.display(),
+                destination = destination.display()
+            )
+        })?;
+
     receipt.phase = QuarantinePhase::Complete {
         destination: destination.clone(),
     };

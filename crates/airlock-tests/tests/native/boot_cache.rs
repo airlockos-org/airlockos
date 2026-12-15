@@ -131,14 +131,21 @@ fn boot_cache_planning_refuses_unverified_boot_state() -> Result<()> {
     Ok(())
 }
 
-/// Applying requires another filesystem, verifies copied recovery bytes and never changes the sealed boot files.
+/// Recovery copies survive an ESP sync failure, but only a successful sync permits completion.
 #[test]
 #[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]
 fn namespace_boot_cache_quarantine_preserves_recovery() -> Result<()> {
-    for separate in [false, true] {
+    for (separate, fail_sync) in [(false, false), (true, true), (true, false)] {
         let boot = Boot::new()?;
         let mut command = Command::new(common::peer());
         command.env("AIRLOCK_TEST_PEER_MODE", "boot-cache-maintenance");
+        if fail_sync {
+            command.env(
+                "AIRLOCK_CLOSURE_STORE_FAILPOINT",
+                "boot-cache-before-esp-sync",
+            );
+        }
+
         command.arg(common::binary("AIRLOCK_DOM0_BIN", "airlock-dom0-service"));
         command
             .arg(&boot.esp)
@@ -154,20 +161,32 @@ fn namespace_boot_cache_quarantine_preserves_recovery() -> Result<()> {
             &mut common::namespace_tmpfs(&command, boot.temporary.path(), &mounts)?,
             None,
         )?;
-        assert_eq!(report["success"], separate);
+        assert_eq!(report["success"], separate && !fail_sync);
         if separate {
             assert_eq!(report["cache"], json!([]));
-            let receipt: Value = serde_json::from_str(report["stdout"].as_str().unwrap())?;
-            assert_eq!(receipt["status"], "complete");
-            let relative = receipt["destination"]
-                .as_str()
-                .unwrap()
-                .strip_prefix("/var/lib/airlock/")
-                .unwrap();
-            let saved = boot.temporary.path().join(relative);
+            let reply: Value = serde_json::from_str(report["stdout"].as_str().unwrap())?;
+            let recovery = boot.temporary.path().join("recovery");
+            let saved = fs::read_dir(&recovery)?.next().unwrap()?.path();
+            let destination = format!(
+                "/var/lib/airlock/recovery/{name}",
+                name = saved.file_name().unwrap().to_string_lossy()
+            );
             assert_eq!(fs::read(saved.join("initrd.efi"))?, b"duplicate cache");
+            assert_eq!(fs::read(saved.join("partial.tmp"))?, b"incomplete copy");
             let durable: Value = serde_json::from_slice(&fs::read(saved.join("receipt.json"))?)?;
-            assert_eq!(durable["status"], "complete");
+
+            if fail_sync {
+                let error = reply["error"].as_str().unwrap();
+                assert!(error.contains("/var/test-esp/EFI/nixos"));
+                assert!(error.contains("may reappear after restart"));
+                assert!(error.contains(&destination));
+                assert!(error.contains("boot-cache-before-esp-sync"));
+                assert_eq!(durable["status"], "copying");
+            } else {
+                assert_eq!(reply["status"], "complete");
+                assert_eq!(reply["destination"], destination);
+                assert_eq!(durable, reply);
+            }
         } else {
             assert_eq!(report["cache"].as_array().unwrap().len(), 2);
             assert!(
