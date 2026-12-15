@@ -19,7 +19,6 @@ use airlock_deployment_core::host::boot::{self, Effect, Restoration, RestoreRequ
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
-    os::unix::fs::symlink,
     path::{Path, PathBuf},
 };
 
@@ -349,12 +348,20 @@ fn preserve_deployment(machine: &Path) -> Result<Option<Record>> {
     Ok(Some(record))
 }
 
-/// The hook represents interruption before publication or immediately after a durable effect.
-/// Production supplies a no-op; tests replay the same production loop after each interruption.
+/// Boot restoration can stop between durable writes or while the controller link awaits sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoreBoundary {
+    /// Number of durable writes completed, starting at zero before publication.
+    Completed(usize),
+    /// Readers see the new controller, but its directory has not been synced yet.
+    ControllerRenamed,
+}
+
+/// Production supplies a no-op. Tests replay the same loop after each interruption.
 fn restore_with(
     sysroot: &Path,
     receipt: &HostReceipt,
-    mut boundary: impl FnMut(usize) -> Result<()>,
+    mut boundary: impl FnMut(RestoreBoundary) -> Result<()>,
 ) -> Result<()> {
     let storage = sysroot.join(host::HOST.trim_start_matches('/'));
     let machine = sysroot.join(host::MACHINE.trim_start_matches('/'));
@@ -394,7 +401,7 @@ fn restore_with(
     };
     let mut release = bound_release(&machine, &binding)?;
     let checked = binding.verified()?;
-    boundary(0)?;
+    boundary(RestoreBoundary::Completed(0))?;
     let mut completed = 0;
     if let Some(release) = release.as_mut()
         && matches!(release.status.phase, boot::Phase::Selecting)
@@ -408,13 +415,13 @@ fn restore_with(
         );
         let pool = sysroot.join(host::POOL.trim_start_matches('/'));
         write(&pool.join("host/selected.json"), receipt, 0o644)?;
-        boundary(1)?;
+        boundary(RestoreBoundary::Completed(1))?;
         let status = machine
             .join("transactions")
             .join(&release.status.attempt)
             .join("status.json");
         atomic(&status, release.status.document.as_bytes(), 0o600)?;
-        boundary(2)?;
+        boundary(RestoreBoundary::Completed(2))?;
         completed = 2;
     }
     let mut plan = Restoration::reconcile(&checked, &boot, release.as_ref())
@@ -423,30 +430,37 @@ fn restore_with(
     mkdir_all(&machine)?;
     preserve_deployment(&machine)?;
     while let Some(effect) = plan.next_effect() {
-        apply(&machine, &storage, effect)?;
+        apply(&machine, &storage, effect, || {
+            boundary(RestoreBoundary::ControllerRenamed).map_err(std::io::Error::other)
+        })?;
         completed += 1;
-        boundary(completed)?;
+        boundary(RestoreBoundary::Completed(completed))?;
     }
     Ok(())
 }
 
 /// Publish only payloads chosen by the verified restoration plan. Errors stop stage one.
 /// Successful replay overwrites the same documents and link; it never copies private guest data.
-fn apply(machine: &Path, storage: &Path, request: RestoreRequest) -> Result<()> {
+fn apply(
+    machine: &Path,
+    storage: &Path,
+    request: RestoreRequest,
+    before_controller_sync: impl FnOnce() -> std::io::Result<()>,
+) -> Result<()> {
     match request.into_effect() {
         Effect::Selection(document) => publish(&machine.join("selection.json"), document),
         Effect::Latest(document) => publish(&machine.join("latest.json"), document),
         Effect::Guests(document) => publish(&storage.join("boot-staged.json"), Some(document)),
         Effect::Controller(system) => {
-            let temporary = machine.join("controller.new");
-            match fs::remove_file(&temporary) {
-                Ok(()) => (),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error.into()),
-            }
-            symlink(format!("{system}/sw/bin/airlock-dom0-service"), &temporary)?;
-            fs::rename(temporary, machine.join("controller"))?;
-            sync_dir(machine)
+            let target = Path::new(&system).join("sw/bin/airlock-dom0-service");
+            airlock_fs::replace_symlink_with(
+                &machine.join("controller"),
+                &target,
+                airlock_fs::ParentSymlinks::Reject,
+                || Ok::<(), std::io::Error>(()),
+                before_controller_sync,
+            )?;
+            Ok(())
         }
     }
 }

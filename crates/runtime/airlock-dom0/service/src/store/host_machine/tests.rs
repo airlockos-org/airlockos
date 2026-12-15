@@ -161,13 +161,31 @@ impl Fixture {
 /// Every persistence boundary can be replayed, including success before an interrupted return.
 #[test]
 fn interrupted_boot_publication_replays_the_complete_bound_snapshot() -> Result<()> {
-    for interrupted in 0..=4 {
+    use RestoreBoundary::{Completed, ControllerRenamed};
+
+    let target = PathBuf::from(format!("{SYSTEM}/sw/bin/airlock-dom0-service"));
+    for interrupted in (0..=4).map(Completed).chain([ControllerRenamed]) {
         let fixture = Fixture::new()?;
-        let result = restore_with(fixture.root.path(), &fixture.receipt, |step| {
-            ensure!(step != interrupted, "simulated crash after {step} writes");
+        let controller = fixture.machine().join("controller");
+        let previous = Path::new("previous-controller");
+        std::os::unix::fs::symlink(previous, &controller)?;
+
+        let error = restore_with(fixture.root.path(), &fixture.receipt, |step| {
+            ensure!(step != interrupted, "simulated interruption at {step:?}");
             Ok(())
-        });
-        assert!(result.is_err());
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.to_string().contains("durability is unconfirmed"),
+            interrupted == ControllerRenamed,
+            "{error:#}"
+        );
+        let visible = match interrupted {
+            ControllerRenamed | Completed(4) => target.as_path(),
+            _ => previous,
+        };
+        assert_eq!(fs::read_link(&controller)?, visible);
+
         for _ in 0..2 {
             restore_receipt(fixture.root.path(), &fixture.receipt)?;
             assert_eq!(
@@ -182,10 +200,7 @@ fn interrupted_boot_publication_replays_the_complete_bound_snapshot() -> Result<
                 state::read::<Value>(&fixture.storage().join("boot-staged.json"))?,
                 fixture.binding["staged"]
             );
-            assert_eq!(
-                fs::read_link(fixture.machine().join("controller"))?,
-                PathBuf::from(format!("{SYSTEM}/sw/bin/airlock-dom0-service"))
-            );
+            assert_eq!(fs::read_link(&controller)?, target);
         }
     }
     Ok(())
@@ -207,7 +222,7 @@ fn fallback_preserves_legacy_update_at_every_boot_write() -> Result<()> {
         write(&machine.join("latest.json"), &pending, 0o600)?;
         assert!(
             restore_with(fixture.root.path(), &fixture.receipt, |step| {
-                ensure!(step != boundary, "interrupted");
+                ensure!(step != RestoreBoundary::Completed(boundary), "interrupted");
                 Ok(())
             })
             .is_err()
@@ -541,7 +556,10 @@ fn changed_evidence_after_interruption_cannot_finish_the_snapshot() -> Result<()
     let fixture = Fixture::new()?;
     assert!(
         restore_with(fixture.root.path(), &fixture.receipt, |step| {
-            ensure!(step != 1, "crash after selection publication");
+            ensure!(
+                step != RestoreBoundary::Completed(1),
+                "crash after selection publication"
+            );
             Ok(())
         })
         .is_err()
@@ -633,8 +651,8 @@ fn armed_selection_replays_after_each_interrupted_recovery_write() -> Result<()>
         for interruption in [cut, 1] {
             let failed = restore_with(fixture.root.path(), &fixture.receipt, |step| {
                 ensure!(
-                    step != interruption,
-                    "interrupted after {step} durable writes"
+                    step != RestoreBoundary::Completed(interruption),
+                    "interrupted after {interruption} durable writes"
                 );
                 Ok(())
             });
