@@ -381,6 +381,7 @@ pub(super) fn candidate(config: &Config) -> Result<()> {
         manifest: file_hash(&temporary.path().join("manifest.json"))?,
     };
     let prepared = temporary.path().join("prepared-source.tar");
+    let has_prepared = prepared.try_exists()?;
     let _validated = ValidatedConfiguration::check(
         &source,
         validation,
@@ -388,7 +389,7 @@ pub(super) fn candidate(config: &Config) -> Result<()> {
         CandidateFiles {
             bundle_commit: revision.clone(),
             bundle: source.bundle.clone(),
-            prepared: if prepared.exists() {
+            prepared: if has_prepared {
                 Some(file_hash(&prepared)?)
             } else {
                 None
@@ -412,10 +413,13 @@ pub(super) fn candidate(config: &Config) -> Result<()> {
         ]
         .iter(),
     ) {
-        if temporary.path().join(file).is_file() {
-            fs::copy(temporary.path().join(file), destination.join(file))?;
+        let source = temporary.path().join(file);
+        if source == prepared && !has_prepared {
+            continue;
         }
+        io::copy_record(&source, &destination.join(file))?;
     }
+
     let target = destination.join("snapshot");
     if target.exists() {
         fs::remove_dir_all(&target)?;

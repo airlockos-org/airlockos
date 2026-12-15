@@ -36,11 +36,30 @@ pub(super) fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 
 /// Durably replace one complete file in the caller's directory.
 pub(super) fn replace(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    publish(path, mode, |file| file.write_all(bytes))
+}
+
+/// Stream an archive member into a durable replacement with the source's access permissions.
+pub(super) fn copy_record(source: &Path, destination: &Path) -> Result<()> {
+    let mut source = File::open(source)
+        .with_context(|| format!("open archive member {path}", path = source.display()))?;
+    let mode = source.metadata()?.permissions().mode() & 0o777;
+    publish(destination, mode, |file| {
+        std::io::copy(&mut source, file)?;
+        Ok(())
+    })
+}
+
+fn publish(
+    path: &Path,
+    mode: u32,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<()> {
     airlock_fs::replace(
         path,
         airlock_fs::ParentSymlinks::Follow,
         fs::Permissions::from_mode(mode),
-        |file| file.write_all(bytes),
+        write,
         || Ok(()),
     )?;
     Ok(())

@@ -196,24 +196,61 @@ fn configuration_validator_produces_content_bound_evidence_used_by_dom0() -> Res
         None,
     )?
     .checked()?;
-    let saved = common::json(
-        Command::new(common::binary("AIRLOCK_VM_BIN", "airlock-vm-service"))
-            .args(["configuration", "--config"])
-            .arg(&settings)
-            .arg("vault-candidate"),
-        Some(produced),
-    )?;
+    let mut archive = Command::new(common::binary("AIRLOCK_VM_BIN", "airlock-vm-service"));
+    archive
+        .args(["configuration", "--config"])
+        .arg(&settings)
+        .arg("vault-candidate");
+    let saved = common::json(&mut archive, Some(produced.clone()))?;
     assert_eq!(saved["candidate_commit"], config.data["commit"]);
     let candidate_dir = vault
         .join("candidates")
         .join(saved["candidate_commit"].as_str().unwrap());
-    let metadata: Value = serde_json::from_slice(&fs::read(candidate_dir.join("metadata.json"))?)?;
+    let metadata_path = candidate_dir.join("metadata.json");
+    let metadata: Value = serde_json::from_slice(&fs::read(&metadata_path)?)?;
     assert_eq!(metadata["candidate_commit"], saved["candidate_commit"]);
     assert_eq!(metadata["snapshot"], json!(candidate_dir.join("snapshot")));
     assert_eq!(
         metadata["validation_schema"],
         "airlock.config-validation.v2"
     );
+
+    // Keep a reader on a differently formatted copy of the same revision's manifest.
+    let manifest = candidate_dir.join("manifest.json");
+    let expected = fs::read_to_string(&manifest)?;
+    let older = format!("{expected}\n");
+    fs::write(&manifest, &older)?;
+    let reader = fs::File::open(&manifest)?;
+
+    // Block a later artifact and check that neither metadata nor the pointer is published.
+    let blocked = candidate_dir.join("bundle-verify.log");
+    fs::remove_file(&blocked)?;
+    fs::create_dir(&blocked)?;
+    let pointer = vault.join("latest-candidate");
+    fs::remove_file(&metadata_path)?;
+    fs::remove_file(&pointer)?;
+    let failed = common::run(&mut archive, Some(produced.clone()))?;
+    assert!(!failed.status.success());
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(error.contains("bundle-verify.log"), "{error}");
+    assert!(!metadata_path.exists());
+    assert!(!pointer.exists());
+    assert_eq!(fs::read_to_string(&manifest)?, expected);
+    assert_eq!(std::io::read_to_string(reader)?, older);
+
+    fs::remove_dir(&blocked)?;
+    let retry = common::json(&mut archive, Some(produced))?;
+    assert_eq!(retry["candidate_commit"], saved["candidate_commit"]);
+    assert!(blocked.is_file());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&metadata_path)?)?,
+        metadata
+    );
+    assert_eq!(
+        fs::read_to_string(&pointer)?.trim(),
+        saved["candidate_commit"]
+    );
+
     let archived = common::json(
         &mut config.command(
             "archive",
