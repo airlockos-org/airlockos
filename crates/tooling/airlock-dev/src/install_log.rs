@@ -171,6 +171,12 @@ fn timestamp(time: SystemTime) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+/// Show the workstation time zone at each endpoint, retaining the UTC stamp if conversion fails.
+fn local_time(utc: &str) -> String {
+    support::text(Command::new("date").args(["--date", utc, "+%T %Z"]))
+        .unwrap_or_else(|_| utc.to_owned())
+}
+
 /// Atomically replace a relative convenience link; readers never see a partial pathname.
 fn recent(parent: &Path, name: &str, run: &Path) -> Result<()> {
     let temporary = tempfile::Builder::new()
@@ -297,7 +303,8 @@ pub(crate) fn run(root: &Path, arguments: &[OsString]) -> Result<u8> {
         child_exit
     };
     summary.elapsed_seconds = transcript.started.elapsed().as_secs_f64();
-    summary.finished_at = Some(timestamp(SystemTime::now()));
+    let finished_at = timestamp(SystemTime::now());
+    summary.finished_at = Some(finished_at.clone());
     summary.exit_code = Some(exit);
     summary.status = if summary.signal.is_some() {
         "interrupted"
@@ -323,8 +330,11 @@ pub(crate) fn run(root: &Path, arguments: &[OsString]) -> Result<u8> {
         .map(|s| format!("  |  Serial {s}"))
         .unwrap_or_default();
     let mut result = format!(
-        "\n=== USB INSTALL {status} ==={serial}  |  {minutes}m {remainder:02}s\n",
+        "\n=== USB INSTALL {status} ==={serial}  |  {minutes}m {remainder:02}s  |  \
+         Started {started}  |  Finished {finished}\n",
         status = summary.status.to_ascii_uppercase(),
+        started = local_time(&summary.started_at),
+        finished = local_time(&finished_at),
         minutes = seconds / 60,
         remainder = seconds % 60,
     );

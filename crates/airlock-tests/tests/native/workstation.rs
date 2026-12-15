@@ -86,6 +86,7 @@ fn usb_install_log_streams_and_preserves_failure_and_recent_runs() -> Result<()>
         fixture.command(&["usb-install-log", "--", shell, "-c", "printf 'newer run\n'"]);
     newer
         .env("AIRLOCK_LOG_DIR", &logs)
+        .env("TZ", "JST-9")
         .env("USB_SERIAL", "TEST123");
     let success = run(&mut newer, None)?;
     assert!(success.status.success());
@@ -129,6 +130,15 @@ fn usb_install_log_streams_and_preserves_failure_and_recent_runs() -> Result<()>
         serde_json::from_slice(&fs::read(successful_run.join("summary.json"))?)?;
     assert_eq!(successful["status"], "succeeded");
     assert_eq!(successful["exit_code"], 0);
+    for (field, label) in [("started_at", "Started"), ("finished_at", "Finished")] {
+        let utc = successful[field].as_str().context("missing UTC stamp")?;
+        let hour = (utc[11..13].parse::<u8>()? + 9) % 24;
+        let minutes_seconds = &utc[14..19];
+        assert!(
+            result.contains(&format!("{label} {hour:02}:{minutes_seconds} JST")),
+            "{result}"
+        );
+    }
     Ok(())
 }
 
