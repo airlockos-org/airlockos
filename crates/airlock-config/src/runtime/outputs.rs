@@ -445,7 +445,7 @@ fn profile(pkgs: &NixValue, workspace: &Workspace, message: &str) -> NixValue {
         {coreutils}/bin/cp {data} "$etc_dir/system-profile.json"
 
         if [ -n "${{AIRLOCK_SYSTEM_JSON:-}}" ]; then
-          {coreutils}/bin/cp "$AIRLOCK_SYSTEM_JSON" "$state_dir/current-system.json"
+          {copy_record}/bin/airlock-copy-record "$AIRLOCK_SYSTEM_JSON" "$state_dir/current-system.json"
         fi
         if [ -n "${{AIRLOCK_SYSTEM_PLAN_JSON:-}}" ]; then
           {copy_record}/bin/airlock-copy-record "$AIRLOCK_SYSTEM_PLAN_JSON" "$state_dir/current-plan.json"

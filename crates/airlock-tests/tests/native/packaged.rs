@@ -606,26 +606,64 @@ pub(crate) fn inspect_configuration(fixture: &str, relative_root: &str) -> Resul
     )
 }
 
-/// Inspect the actual independently admitted candidate profile rather than relying only on its evaluated source reference.
+/// Exercise the admitted profile's activation and its saved configuration in isolated directories.
 pub(crate) fn validate_candidate_profile(candidate: &Path) -> Result<()> {
     let packages = Packages::new("candidate-profile")?;
     let reference = format!(
         "path:{source}#airlock-dom0-profile",
         source = candidate.display()
     );
-    let result: Value = serde_json::from_slice(
-        &packages.nix("build", &["build", "--no-link", "--json", &reference])?,
-    )?;
-    let output = packages.physical(
-        result[0]["outputs"]["out"]
-            .as_str()
-            .context("candidate profile")?,
-    )?;
+    // Like the host builder, resolve the candidate's absolute paths to prepared inputs.
+    let result: Value = serde_json::from_slice(&packages.nix(
+        "build",
+        &["build", "--impure", "--no-link", "--json", &reference],
+    )?)?;
+    let profile = result[0]["outputs"]["out"]
+        .as_str()
+        .context("candidate profile")?;
+    let output = packages.physical(profile)?;
     let metadata: Value =
         serde_json::from_slice(&fs::read(output.join("share/airlock/profile.json"))?)?;
     assert_eq!(metadata["message"], "initial");
     assert_eq!(metadata["built_by"], "sys-ctrl");
-    assert!(output.join("bin/airlock-dom0-profile-activate").is_file());
+
+    let temporary = tempfile::tempdir()?;
+    let state = temporary.path().join("state");
+    let etc = temporary.path().join("etc");
+    fs::create_dir(&state)?;
+    fs::create_dir(&etc)?;
+    // The unprivileged fixture needs writable destinations for both read-only Nix profile copies.
+    fs::write(state.join("current-profile.json"), [])?;
+    fs::write(etc.join("system-profile.json"), [])?;
+
+    let current = state.join("current-system.json");
+    let old = br#"{"generation":1}"#;
+    let new = br#"{"generation":2}"#;
+    fs::write(&current, old)?;
+    let reader = fs::File::open(&current)?;
+
+    let mut activate = packages.runtime(&format!("{profile}/bin/airlock-dom0-profile-activate"));
+    activate
+        .env("AIRLOCK_SYSTEM_STATE_DIR", &state)
+        .env("AIRLOCK_SYSTEM_ETC_DIR", &etc)
+        .env_remove("AIRLOCK_SYSTEM_PLAN_JSON")
+        .env_remove("AIRLOCK_SYSTEM_PROFILE");
+
+    // A directory opens successfully but fails when the activation helper reads it.
+    activate.env("AIRLOCK_SYSTEM_JSON", temporary.path());
+    assert!(!common::run(&mut activate, None)?.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(etc.join("system-profile.json"))?)?,
+        metadata
+    );
+    assert_eq!(fs::read(&current)?, old);
+
+    let source = temporary.path().join("system.json");
+    fs::write(&source, new)?;
+    activate.env("AIRLOCK_SYSTEM_JSON", source);
+    common::run(&mut activate, None)?.checked()?;
+    assert_eq!(fs::read(&current)?, new);
+    assert_eq!(std::io::read_to_string(reader)?.as_bytes(), old);
     Ok(())
 }
 
