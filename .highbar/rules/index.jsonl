@@ -1,2 +1,3 @@
 {"id":"a8539b13-798a-4b47-92cf-040e3c569aec","title":"durable-file-replacement","file_extensions":["rs"]}
 {"id":"5d4ff499-71b5-4fff-bbf7-de4675561b2e","title":"enforce-prerequisites-at-use","file_extensions":["rs"]}
+{"id":"324045a9-21cb-4890-8471-84eb40f39c59","title":"require-evidence-of-completion","file_extensions":["rs"]}
