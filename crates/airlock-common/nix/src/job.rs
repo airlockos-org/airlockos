@@ -190,9 +190,24 @@ string_enum! {
     }
 }
 
+string_enum! {
+    /// What the controller knows about delivery of an apply request to dom0.
+    pub enum Handoff ("deployment handoff") {
+        /// The worker has not entered the apply RPC.
+        NotAttempted => "not_attempted",
+        /// Dispatch may have occurred, but no checked receipt was recorded.
+        Uncertain => "uncertain",
+        /// Dom0 acknowledged the detached worker. Activation has its own journal.
+        Confirmed => "confirmed",
+    }
+}
+
 /// Saved provenance and diagnostics owned by the controller worker.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct JobMetadata {
+    /// Dispatch evidence for approved applies. Older workers omitted this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff: Option<Handoff>,
     /// Earlier controller request that this job was created to retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_of: Option<JobId>,
@@ -308,6 +323,30 @@ impl<R: JobOutcome> TryFrom<JobWire<R>> for JobSnapshot<R> {
     type Error = Error;
 
     fn try_from(value: JobWire<R>) -> Result<Self> {
+        if let Some(handoff) = value.metadata.handoff {
+            let compatible = match handoff {
+                Handoff::Confirmed => {
+                    value.status == JobStatus::DeploymentStarted
+                        && matches!(value.result, Some(Some(_)))
+                }
+                Handoff::NotAttempted | Handoff::Uncertain => matches!(
+                    value.status,
+                    JobStatus::Building
+                        | JobStatus::Failed
+                        | JobStatus::StaleReview
+                        | JobStatus::ScopeExceeded
+                ),
+            };
+            if !compatible
+                || value.decision.is_none()
+                || !value.request.as_ref().is_some_and(|r| r.action.is_apply())
+            {
+                return Err(Error::InvalidJob {
+                    reason: "deployment handoff conflicts with request or worker phase",
+                });
+            }
+        }
+
         if let Some(Some(outcome)) = &value.result
             && value.status != JobStatus::from(outcome.completed_status())
         {
@@ -537,12 +576,35 @@ impl<R> JobSnapshot<R> {
             authorization_id: authorization_id.clone(),
             status: ApprovedStatus::Building,
         };
+        if self.request.as_ref().is_some_and(|r| r.action.is_apply()) {
+            self.metadata.handoff = Some(Handoff::NotAttempted);
+        }
         Ok(())
+    }
+
+    /// Mark the point beyond which a lost reply cannot establish non-delivery.
+    /// Persist the snapshot before sending the apply request.
+    #[cfg(feature = "job-writer")]
+    pub fn begin_handoff(&mut self) -> Result<()> {
+        if self.status() != JobStatus::Building
+            || self.metadata.handoff != Some(Handoff::NotAttempted)
+        {
+            return Err(Error::InvalidJob {
+                reason: "apply requires an approved job with no previous dispatch",
+            });
+        }
+        self.metadata.handoff = Some(Handoff::Uncertain);
+        Ok(())
+    }
+
+    /// Return the worker's dispatch evidence, if recorded by this version of the controller.
+    pub fn handoff(&self) -> Option<Handoff> {
+        self.metadata.handoff
     }
 
     /// Finish approved building work, rejecting unapproved or already-finished records.
     #[cfg(feature = "job-writer")]
-    pub fn finish(&mut self, status: ApprovedStatus) -> Result<()> {
+    fn finish(&mut self, status: ApprovedStatus) -> Result<()> {
         let JobState::Approved {
             status: current, ..
         } = &mut self.state
@@ -557,6 +619,20 @@ impl<R> JobSnapshot<R> {
             });
         }
 
+        if status == ApprovedStatus::DeploymentStarted {
+            if self.metadata.handoff != Some(Handoff::Uncertain) {
+                return Err(Error::InvalidJob {
+                    reason: "deployment receipt without an apply attempt",
+                });
+            }
+            self.metadata.handoff = Some(Handoff::Confirmed);
+        } else if self.metadata.handoff.is_some()
+            && matches!(status, ApprovedStatus::Built | ApprovedStatus::Planned)
+        {
+            return Err(Error::InvalidJob {
+                reason: "an apply cannot finish with a build or plan receipt",
+            });
+        }
         *current = status;
         Ok(())
     }

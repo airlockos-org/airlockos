@@ -200,7 +200,6 @@ trait OutcomeAdapters: Sized {
     fn planned_mut(&mut self) -> Result<&mut PlannedDeployment<ControllerReport>>;
     fn save_deployment(&self, store: &StateStore, name: &str) -> Result<()>;
     fn checked(self, grant: &Grant) -> Result<Self>;
-    fn rpc(service: &str, request: &impl Serialize, grant: &Grant) -> Result<Self>;
 }
 
 impl OutcomeAdapters for Outcome {
@@ -228,15 +227,31 @@ impl OutcomeAdapters for Outcome {
         check_plan(self.planned_mut()?.plan(), grant)?;
         Ok(self)
     }
+}
 
-    fn rpc(service: &str, request: &impl Serialize, grant: &Grant) -> Result<Self> {
+/// Keep the job's dispatch record with the store that must publish it before the RPC.
+struct Dispatch<'a> {
+    // Controller state shared with the worker recording this job.
+    store: &'a StateStore,
+    // The approved job whose handoff is being tracked.
+    job: &'a mut records::JobSnapshot,
+}
+
+impl Dispatch<'_> {
+    fn begin(&mut self) -> Result<()> {
+        self.job.begin_handoff()?;
+        records::save_job(self.store, self.job)
+    }
+
+    fn rpc(&mut self, service: &str, request: &impl Serialize, grant: &Grant) -> Result<Outcome> {
         use airlock_nix_core::runtime::process::rpc_decoded;
         let outcome = match grant.header.action {
             Action::MachinePlan | Action::GuestPlan => {
-                Self::Planned(rpc_decoded(service, request, None)?)
+                Outcome::Planned(rpc_decoded(service, request, None)?)
             }
             Action::MachineApply | Action::GuestApply => {
-                Self::Started(rpc_decoded(service, request, None)?)
+                self.begin()?;
+                Outcome::Started(rpc_decoded(service, request, None)?)
             }
             Action::MachineBuild => {
                 return Err(Error::Message(
@@ -246,6 +261,22 @@ impl OutcomeAdapters for Outcome {
         };
         outcome.checked(grant)
     }
+
+    /// Reporting and saving a secondary copy can fail after dom0 accepted the worker.
+    /// Keep the checked receipt on the job even when returning that local error.
+    fn report(
+        &mut self,
+        mut outcome: Outcome,
+        write: impl FnOnce(&mut Outcome) -> Result<()>,
+    ) -> Result<Outcome> {
+        if let Err(error) = write(&mut outcome) {
+            if matches!(outcome, Outcome::Started(_)) {
+                self.job.finish_with_result(outcome)?;
+            }
+            return Err(error);
+        }
+        Ok(outcome)
+    }
 }
 
 #[cfg(test)]
@@ -253,6 +284,44 @@ mod report_tests {
     use super::*;
     use airlock_machine_core::model::StartedDeployment;
     use serde_json::json;
+
+    /// A failed secondary report must not erase the checked systemd unit.
+    #[test]
+    fn dispatch_survives_report_failure() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = StateStore::initialize(root.path())?;
+        let mut job: records::JobSnapshot = serde_json::from_value(json!({
+            "request_id": "1".repeat(32), "authorization_id": "c".repeat(64),
+            "decision": "approved", "status": "building", "handoff": "not_attempted",
+            "request": {"schema": "airlock.sys-ctrl-guest-request.v1", "action": "apply",
+                "target": "usr-home", "revision": "a".repeat(40), "lock_hash": "b".repeat(64),
+                "archive_bytes": 42}
+        }))?;
+        let record = store.record::<records::JobSnapshot>(
+            records::key(&records::job_key(job.request_id()))?,
+            records::LIMIT,
+        )?;
+        let mut dispatch = Dispatch {
+            store: &store,
+            job: &mut job,
+        };
+        dispatch.begin()?;
+        assert_eq!(
+            record.read()?.value().unwrap().handoff(),
+            Some(airlock_nix_core::job::Handoff::Uncertain)
+        );
+        let unit = "airlock-machine-deploy-123-456";
+        let outcome = Outcome::Started(serde_json::from_value(json!({
+            "unit": unit, "plan": DeploymentPlan::default()
+        }))?);
+        assert!(
+            dispatch
+                .report(outcome, |_| Err(Error::Message("report failed".into())))
+                .is_err()
+        );
+        assert_eq!(serde_json::to_value(job)?["result"]["unit"], unit);
+        Ok(())
+    }
 
     /// A detached reply keeps its unit, measurements, and controller observations flat on the wire.
     #[test]
@@ -297,11 +366,18 @@ mod report_tests {
     }
 }
 
-pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Result<Outcome> {
+pub(super) fn execute(
+    store: &StateStore,
+    grant: &Grant,
+    lock: &OperationLock,
+    job: &mut records::JobSnapshot,
+) -> Result<Outcome> {
+    let mut dispatch = Dispatch { store, job };
     grant.check(lock)?;
     if grant.header.action.is_machine() {
         if grant.header.action != Action::MachineBuild
-            && let Some(result) = firewall_settings::execute(grant, lock, profile()?)?
+            && let Some(result) =
+                firewall_settings::execute(grant, lock, profile()?, &mut dispatch)?
         {
             return Ok(result);
         }
@@ -317,7 +393,7 @@ pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -
         }
         // Release admission still checks the host and guest artifacts selected
         // for activation. Publishing reusable builder inputs is independent.
-        return send_release(store, grant, lock, &release);
+        return send_release(&mut dispatch, grant, lock, &release);
     }
 
     let target = grant
@@ -349,18 +425,18 @@ pub(super) fn execute(store: &StateStore, grant: &Grant, lock: &OperationLock) -
     } else {
         "airlock.Ctrl.GuestApply"
     };
-    let mut outcome = progress::phase("planning_guest", || Outcome::rpc(service, &request, grant))?;
-    outcome.planned_mut()?.report_mut().build_publication = Some(publication);
+    let outcome = progress::phase("planning_guest", || dispatch.rpc(service, &request, grant))?;
+    dispatch.report(outcome, |outcome| {
+        outcome.planned_mut()?.report_mut().build_publication = Some(publication);
 
-    outcome.save_deployment(
-        store,
-        &name(
-            grant,
-            &format!("guest-{target}-{}", grant.header.action.as_str()),
-        ),
-    )?;
-
-    Ok(outcome)
+        outcome.save_deployment(
+            store,
+            &name(
+                grant,
+                &format!("guest-{target}-{}", grant.header.action.as_str()),
+            ),
+        )
+    })
 }
 
 fn check_plan(plan: &DeploymentPlan, grant: &Grant) -> Result<()> {
@@ -482,12 +558,13 @@ fn check_guest_admission(
 }
 
 fn send_release(
-    store: &StateStore,
+    dispatch: &mut Dispatch<'_>,
     grant: &Grant,
     lock: &OperationLock,
     release: &StorePath,
 ) -> Result<Outcome> {
     grant.check(lock)?;
+    let store = dispatch.store;
     manifest(release, grant)?;
 
     let physical = physical(release.as_str());
@@ -510,7 +587,7 @@ fn send_release(
         if let Some(prepared) = planned.prepared_for(&transport) {
             grant.check(lock)?;
             check_plan(planned.plan(), grant)?;
-            let mut outcome = Outcome::rpc(
+            let outcome = dispatch.rpc(
                 "airlock.Ctrl.MachineApply",
                 &MachineDeploymentRequest {
                     schema: MachineDeploymentSchema::V2,
@@ -525,16 +602,24 @@ fn send_release(
                 },
                 grant,
             )?;
-            outcome.planned_mut()?.report_mut().transport.build_seconds =
-                Some(BuildSeconds::Whole(0));
-            outcome.save_deployment(store, &name(grant, "apply"))?;
-            return Ok(outcome);
+            return dispatch.report(outcome, |outcome| {
+                outcome.planned_mut()?.report_mut().transport.build_seconds =
+                    Some(BuildSeconds::Whole(0));
+                outcome.save_deployment(store, &name(grant, "apply"))
+            });
         }
     }
 
     let start = Instant::now();
     let authorization: TransferredMachineAdmission = progress::phase("preparing_dom0", || {
-        send_transport("prepare", &transport, grant, lock, BTreeMap::new())
+        send_transport(
+            dispatch,
+            "prepare",
+            &transport,
+            grant,
+            lock,
+            BTreeMap::new(),
+        )
     })?;
     let admission = &authorization.admission;
     require(
@@ -621,36 +706,39 @@ fn send_release(
     } else {
         "submitting_deployment"
     });
-    let mut outcome = if is_plan {
-        Outcome::Planned(send_transport(action, &transport, grant, lock, receipts)?)
+    let outcome = if is_plan {
+        Outcome::Planned(send_transport(
+            dispatch, action, &transport, grant, lock, receipts,
+        )?)
     } else {
-        Outcome::Started(send_transport(action, &transport, grant, lock, receipts)?)
+        Outcome::Started(send_transport(
+            dispatch, action, &transport, grant, lock, receipts,
+        )?)
     };
     planning.complete();
-    outcome = outcome.checked(grant)?;
-
-    let report = outcome.planned_mut()?.report_mut();
-    let counts = report
-        .transport
-        .counts
-        .ok_or_else(|| Error::Message("missing machine transfer counts".into()))?
-        .checked_add(authorization.counts)
-        .ok_or_else(|| Error::Message("transport metric overflow".into()))?;
-    let build: MachineBuildRecord = records::read_owned(&name(grant, "build"))?;
-    report.transport.counts = Some(counts);
-    report
-        .transport
-        .timings
-        .get_or_insert_with(Default::default)
-        .machine_metadata_seconds = Some(metadata_seconds);
-    report.transport.build_seconds = Some(BuildSeconds::Measured(build.build_seconds));
-    report.candidate_preparation = Some(authorization);
-    report.elapsed_seconds = Some(start.elapsed().as_secs_f64());
-    report.guest_transfer = Some(guest_transfer);
-    report.root_inventory = Some(root_inventory);
-    outcome.save_deployment(store, &name(grant, action))?;
-
-    Ok(outcome)
+    let outcome = outcome.checked(grant)?;
+    dispatch.report(outcome, |outcome| {
+        let report = outcome.planned_mut()?.report_mut();
+        let counts = report
+            .transport
+            .counts
+            .ok_or_else(|| Error::Message("missing machine transfer counts".into()))?
+            .checked_add(authorization.counts)
+            .ok_or_else(|| Error::Message("transport metric overflow".into()))?;
+        let build: MachineBuildRecord = records::read_owned(&name(grant, "build"))?;
+        report.transport.counts = Some(counts);
+        report
+            .transport
+            .timings
+            .get_or_insert_with(Default::default)
+            .machine_metadata_seconds = Some(metadata_seconds);
+        report.transport.build_seconds = Some(BuildSeconds::Measured(build.build_seconds));
+        report.candidate_preparation = Some(authorization);
+        report.elapsed_seconds = Some(start.elapsed().as_secs_f64());
+        report.guest_transfer = Some(guest_transfer);
+        report.root_inventory = Some(root_inventory);
+        outcome.save_deployment(store, &name(grant, action))
+    })
 }
 
 fn response<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
@@ -658,6 +746,7 @@ fn response<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 }
 
 fn send_transport<T: DeserializeOwned>(
+    dispatch: &mut Dispatch<'_>,
     action: &str,
     transport: &StorePath,
     grant: &Grant,
@@ -693,6 +782,9 @@ fn send_transport<T: DeserializeOwned>(
         .paths
         .as_ref()
         .ok_or_else(|| Error::Message("missing release inventory".into()))?;
+    if action == "apply" {
+        dispatch.begin()?;
+    }
     send_objects(service, &header, header.schema.as_str(), paths)
 }
 

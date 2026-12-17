@@ -122,6 +122,7 @@ pub(super) fn execute(
     grant: &Grant,
     lock: &OperationLock,
     profile: &str,
+    dispatch: &mut Dispatch<'_>,
 ) -> Result<Option<Outcome>> {
     // Both profiles can select the machine-owned document. Older lab releases
     // lack the source declaration and fall through to ordinary planning.
@@ -162,7 +163,7 @@ pub(super) fn execute(
         "airlock.Ctrl.MachineApply"
     };
     let result = progress::phase("planning_firewall_settings", || {
-        Outcome::rpc(service, &request, grant)
+        dispatch.rpc(service, &request, grant)
     })?;
     Ok(Some(result))
 }

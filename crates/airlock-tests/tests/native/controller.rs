@@ -654,3 +654,67 @@ fn review_status_exposes_progress_without_rewriting_the_job() -> Result<()> {
     assert_eq!(fs::read(&path)?, bytes);
     Ok(())
 }
+
+/// A lost apply reply leaves a local failure and an independently observable deployment.
+#[test]
+fn failed_apply_refreshes_only_its_own_review_without_rewriting_the_job() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path().join(".local/share/airlock/controller/rust-v1");
+    fs::create_dir_all(&root)?;
+    airlock_nix_core::state::StateStore::initialize(&root)?;
+    common::peer_link(home.path(), "qrexec-client-vm")?;
+
+    let id = "1".repeat(32);
+    let review = "c".repeat(64);
+    let job = json!({
+        "request_id": id, "authorization_id": review, "decision": "approved",
+        "status": "failed", "error": "lost reply", "handoff": "uncertain",
+        "request": {"schema": "airlock.sys-ctrl-guest-request.v1", "action": "apply",
+            "target": "usr-home", "revision": "a".repeat(40), "lock_hash": "b".repeat(64),
+            "archive_bytes": 42}
+    });
+    let path = root.join("records").join(format!("job-{id}.json"));
+    let bytes = serde_json::to_vec(&job)?;
+    fs::write(&path, &bytes)?;
+
+    let capture = home.path().join("rpc.json");
+    let observe = |auth: &str| {
+        let reply = json!({
+            "request_id": auth, "status": "deployment_started", "lock": null,
+            "binding": {"revision": "a".repeat(40), "lock_hash": "b".repeat(64),
+                "family": "guest", "target": "usr-home"},
+            "baseline_state": "d".repeat(64),
+            "scope": {"allowed_vms": ["usr-home"], "allow_reboot": false},
+            "deployment_phase": "verifying"
+        });
+        common::json(
+            Command::new(binary("AIRLOCK_SYS_CTRL_BIN", "airlock-sys-ctrl-service"))
+                .arg("review-status-serve")
+                .env("HOME", home.path())
+                .env("PATH", home.path())
+                .env("QREXEC_REMOTE_DOMAIN", "usr-assistant")
+                .env("AIRLOCK_TEST_SUBMISSION", &capture)
+                .env("AIRLOCK_TEST_SUBMISSION_REPLY", reply.to_string()),
+            Some(format!("{request}\n", request = json!({"request_id": id})).into_bytes()),
+        )
+    };
+    let status = observe(&review)?;
+    assert_eq!(status["status"], "failed");
+    assert_eq!(status["error"], "lost reply");
+    assert_eq!(status["deployment_phase"], "verifying", "{status}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&capture)?)?["request"],
+        json!({"op": "status", "request_id": review})
+    );
+
+    let mismatch = observe(&"f".repeat(64))?;
+    assert!(mismatch.get("deployment_phase").is_none());
+    assert!(
+        mismatch["observation_error"]
+            .as_str()
+            .unwrap()
+            .contains("different job")
+    );
+    assert_eq!(fs::read(&path)?, bytes);
+    Ok(())
+}
