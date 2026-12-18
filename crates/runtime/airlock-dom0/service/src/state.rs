@@ -245,7 +245,7 @@ enum PublicationPoint {
 fn save_with<T: Serialize>(
     path: &Path,
     value: &T,
-    checkpoint: impl Fn(PublicationPoint) -> Result<()>,
+    checkpoint: impl Fn(PublicationPoint) -> std::io::Result<()>,
 ) -> Result<()> {
     let parent = path.parent().context("record has no parent")?;
     directory(parent)?;
@@ -253,26 +253,22 @@ fn save_with<T: Serialize>(
         trusted(path)?;
     }
 
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.as_file()
-        .set_permissions(Permissions::from_mode(0o600))?;
-    let mut writer = RecordWriter {
-        file: file.as_file_mut(),
-        remaining: LIMIT,
-    };
-
-    serde_json::to_writer_pretty(&mut writer, value)?;
-    writer.write_all(b"\n")?;
-
-    checkpoint(PublicationPoint::Written)?;
-    file.as_file().sync_all()?;
-    checkpoint(PublicationPoint::Synced)?;
-    file.persist(path).map_err(|e| e.error)?;
-    checkpoint(PublicationPoint::Renamed)?;
-    File::open(parent)?
-        .sync_all()
-        .context("record replaced but directory sync failed")?;
-
+    airlock_fs::replace_with(
+        path,
+        airlock_fs::ParentSymlinks::Reject,
+        Permissions::from_mode(0o600),
+        |file| {
+            let mut writer = RecordWriter {
+                file,
+                remaining: LIMIT,
+            };
+            serde_json::to_writer_pretty(&mut writer, value)?;
+            writer.write_all(b"\n")?;
+            checkpoint(PublicationPoint::Written)
+        },
+        || checkpoint(PublicationPoint::Synced),
+        || checkpoint(PublicationPoint::Renamed),
+    )?;
     Ok(())
 }
 
@@ -287,10 +283,19 @@ pub(crate) fn test_interrupted_publication(directory: &Path) -> Result<()> {
     ] {
         save(&path, &json!({"generation": "old"}))?;
         let result = save_with(&path, &json!({"generation": "new"}), |point| {
-            ensure!(point != boundary, "injected persistence failure");
+            if point == boundary {
+                return Err(std::io::Error::other("injected persistence failure"));
+            }
             Ok(())
         });
-        assert!(result.is_err());
+        let error = result.unwrap_err();
+        assert_eq!(
+            matches!(
+                error.downcast_ref::<airlock_fs::ReplaceError<std::io::Error>>(),
+                Some(airlock_fs::ReplaceError::PublishedButNotDurable { .. })
+            ),
+            boundary == PublicationPoint::Renamed
+        );
         let visible: Value = read(&path)?;
         assert_eq!(
             visible["generation"],

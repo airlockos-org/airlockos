@@ -220,6 +220,29 @@ pub fn replace<E>(
     prepare: impl FnOnce(&mut File) -> Result<(), E>,
     before_rename: impl FnOnce() -> Result<(), E>,
 ) -> Result<(), ReplaceError<E>> {
+    replace_with(
+        path,
+        parent_symlinks,
+        permissions,
+        prepare,
+        before_rename,
+        || Ok(()),
+    )
+}
+
+/// Replace a record as in [`replace`], with an extra check after rename.
+///
+/// A failed `before_sync` leaves the replacement visible and reports
+/// [`ReplaceError::PublishedButNotDurable`]. A successful check always
+/// proceeds to sync the destination directory.
+pub fn replace_with<E>(
+    path: &Path,
+    parent_symlinks: ParentSymlinks,
+    permissions: Permissions,
+    prepare: impl FnOnce(&mut File) -> Result<(), E>,
+    before_rename: impl FnOnce() -> Result<(), E>,
+    before_sync: impl FnOnce() -> io::Result<()>,
+) -> Result<(), ReplaceError<E>> {
     let (parent, directory) = open_parent(path, parent_symlinks)?;
     let mut temporary =
         tempfile::NamedTempFile::new_in(parent).map_err(before("create temporary record", path))?;
@@ -227,7 +250,10 @@ pub fn replace<E>(
     sync_record(path, temporary.as_file(), permissions)?;
     before_rename().map_err(ReplaceError::Preparation)?;
 
-    publish(path, temporary, || directory.sync_all())
+    publish(path, temporary, || {
+        before_sync()?;
+        directory.sync_all()
+    })
 }
 
 #[cfg(test)]
@@ -238,6 +264,28 @@ mod tests {
         io::Write,
         os::unix::fs::{MetadataExt, PermissionsExt},
     };
+
+    /// A failed directory barrier must report the already visible replacement.
+    #[test]
+    fn record_sync_failure_preserves_publication_evidence() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("state");
+        fs::write(&path, b"old")?;
+        let result = replace_with(
+            &path,
+            ParentSymlinks::Reject,
+            fs::Permissions::from_mode(0o600),
+            |file| file.write_all(b"new"),
+            || Ok(()),
+            || Err(io::Error::other("interrupted before sync")),
+        );
+        assert!(matches!(
+            result,
+            Err(ReplaceError::PublishedButNotDurable { .. })
+        ));
+        assert_eq!(fs::read(path)?, b"new");
+        Ok(())
+    }
 
     /// Publish the builder's final inode even when it replaced the reserved file.
     #[test]
