@@ -23,6 +23,7 @@ use airlock_nix_core::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
@@ -202,10 +203,18 @@ struct ArchivedCandidate<'a> {
     archived_by: &'static str,
 }
 
+/// Serialize vault writers across the worktree, shared Git index and commit.
+fn writer(repo: &Path) -> Result<fs::File> {
+    let directory = fs::File::open(repo)?;
+    directory.lock()?;
+    Ok(directory)
+}
+
 /// Create or repair the vault's archive and trusted initial runtime baseline.
 pub(super) fn init(config: &Config) -> Result<()> {
     let repo = io::path("AIRLOCK_CONFIG_ARCHIVE_PATH", &config.archive);
     fs::create_dir_all(&repo)?;
+    let _writer = writer(&repo)?;
     if !repo.join(".git").is_dir() {
         io::run(Command::new("git").args(["init", "-b", "main"]).arg(&repo))?;
     }
@@ -403,6 +412,7 @@ pub(super) fn candidate(config: &Config) -> Result<()> {
     if !repo.join(".git").is_dir() {
         init(config)?;
     }
+    let _writer = writer(&repo)?;
     let destination = repo.join("candidates").join(revision.as_str());
     fs::create_dir_all(&destination)?;
     for file in CANDIDATE.iter().chain(
@@ -596,40 +606,40 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
     if !repo.join(".git").is_dir() {
         init(config)?;
     }
+    let _writer = writer(&repo)?;
     ensure!(
         repo.join("candidates").join(revision.as_str()).is_dir(),
         "deployment references missing candidate archive"
     );
-    let target = repo.join("deployments").join(id);
-    ensure!(!target.try_exists()?, "deployment already exists: {id}");
-    fs::create_dir_all(target.join("logs"))?;
-    for file in &allowed {
-        let source = temporary.path().join(file);
-        if *file == "resolution.json" && !source.exists() {
-            continue;
+    let files = if temporary.path().join("resolution.json").try_exists()? {
+        &allowed
+    } else {
+        &required
+    };
+    if !retain_deployment(&repo, id, temporary.path(), files)? {
+        save_pointer(&repo, "latest-deployment-attempt", id)?;
+        if status == CheckStatus::Passed {
+            save_pointer(&repo, "latest-deployment", id)?;
+            current(&repo, &revision)?;
+            io::git(&repo, &["add", "latest-deployment"])?;
         }
-        fs::copy(source, target.join(file))?;
+        io::git(
+            &repo,
+            &[
+                "add",
+                "-f",
+                "--",
+                &format!("deployments/{id}"),
+                "latest-deployment-attempt",
+            ],
+        )?;
+        io::commit(
+            &repo,
+            &format!("record deployment {id}"),
+            "Airlock dom0 archive",
+            "airlock-dom0@localhost",
+        )?;
     }
-    fs::write(repo.join("latest-deployment-attempt"), format!("{id}\n"))?;
-    io::git(
-        &repo,
-        &[
-            "add",
-            &format!("deployments/{id}"),
-            "latest-deployment-attempt",
-        ],
-    )?;
-    if status == CheckStatus::Passed {
-        save_pointer(&repo, "latest-deployment", id)?;
-        current(&repo, &revision)?;
-        io::git(&repo, &["add", "latest-deployment"])?;
-    }
-    io::commit(
-        &repo,
-        &format!("record deployment {id}"),
-        "Airlock dom0 archive",
-        "airlock-dom0@localhost",
-    )?;
     let receipt = DeploymentArchiveReceipt {
         schema: DeploymentArchiveSchema::V1,
         status: CheckStatus::Passed,
@@ -641,4 +651,79 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
     };
     println!("{receipt}", receipt = serde_json::to_string(&receipt)?);
     Ok(())
+}
+
+/// Publish complete evidence or reconcile a prior attempt. Only a matching Git tree
+/// proves completion, so replaying an old receipt never advances the vault pointers.
+fn retain_deployment(repo: &Path, id: &str, source: &Path, files: &[&str]) -> Result<bool> {
+    let relative = format!("deployments/{id}");
+    let target = repo.join(&relative);
+    let head = io::git(repo, &["rev-parse", "--revs-only", "HEAD"])?;
+    let committed = if head.is_empty() {
+        String::new()
+    } else {
+        io::git(
+            repo,
+            &["ls-tree", "-r", "--name-only", &head, "--", &relative],
+        )?
+    };
+
+    match target.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ensure!(committed.is_empty(), "missing committed deployment: {id}");
+            fs::create_dir_all(repo.join("deployments"))?;
+            let pending = tempfile::tempdir_in(repo)?;
+            fs::create_dir(pending.path().join("logs"))?;
+            for file in files {
+                fs::copy(source.join(file), pending.path().join(file))?;
+            }
+            fs::rename(pending.path(), target)?;
+            return Ok(false);
+        }
+        metadata => ensure!(metadata?.is_dir(), "invalid deployment directory: {id}"),
+    }
+
+    // Older writers copied straight into the final directory. Check every retained
+    // member before filling gaps, including optional documents and diagnostic logs.
+    let mut missing = files.iter().copied().collect::<BTreeSet<_>>();
+    for directory in ["", "logs"] {
+        let path = target.join(directory);
+        if !path.try_exists()? {
+            continue;
+        }
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = Path::new(directory).join(entry.file_name());
+            if name == Path::new("logs") && kind.is_dir() {
+                continue;
+            }
+            let file = name.to_str().context("invalid deployment member name")?;
+            ensure!(
+                kind.is_file()
+                    && missing.remove(file)
+                    && file_hash(&source.join(file))? == file_hash(&entry.path())?,
+                "conflicting deployment member: {id}/{file}"
+            );
+        }
+    }
+
+    if !committed.is_empty() {
+        let expected = files
+            .iter()
+            .map(|file| format!("{relative}/{file}"))
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            missing.is_empty() && committed.lines().eq(expected.iter().map(String::as_str)),
+            "incomplete committed deployment: {id}"
+        );
+        io::git(repo, &["diff", "--quiet", &head, "--", &relative])?;
+        return Ok(true);
+    }
+
+    fs::create_dir_all(target.join("logs"))?;
+    for file in missing {
+        io::copy_record(&source.join(file), &target.join(file))?;
+    }
+    Ok(false)
 }

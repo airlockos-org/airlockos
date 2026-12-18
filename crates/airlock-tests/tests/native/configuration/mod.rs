@@ -355,6 +355,33 @@ fn configuration_profile_activation_cannot_escape_its_source() -> Result<()> {
     Ok(())
 }
 
+/// Exercise legacy partial copies, a failed Git commit, and a lost success reply.
+fn retry_deployment_archive(config: &Config, id: &str) -> Result<()> {
+    let repo = config.path("vault-archive");
+    let target = repo.join("deployments").join(id);
+    fs::create_dir_all(target.join("logs"))?;
+    let record = target.join("deployment.json");
+    fs::write(&record, b"conflicting evidence")?;
+    assert!(config.vault().is_err());
+    assert_eq!(fs::read(&record)?, b"conflicting evidence");
+    assert!(!target.join("apply.json").exists());
+
+    fs::remove_file(&record)?;
+    let lock = repo.join(".git/refs/heads/main.lock");
+    fs::write(&lock, [])?;
+    assert!(config.vault().is_err());
+    assert!(target.join("apply.json").is_file());
+    assert!(!repo.join(".git/refs/heads/main").exists());
+    fs::remove_file(lock)?;
+
+    let receipt = config.vault()?;
+    let pointer = repo.join("latest-deployment");
+    fs::write(&pointer, "newer\n")?;
+    assert_eq!(config.vault()?, receipt);
+    assert_eq!(fs::read_to_string(pointer)?, "newer\n");
+    Ok(())
+}
+
 /// Live and boot activation persist different host state, and failed switching retains its full deployment audit.
 #[test]
 fn configuration_activation_persists_live_boot_and_failed_outcomes() -> Result<()> {
@@ -452,8 +479,12 @@ fn configuration_activation_persists_live_boot_and_failed_outcomes() -> Result<(
                 "missing {member}"
             );
         }
+        if action == "boot" {
+            retry_deployment_archive(&config, result["deployment_id"].as_str().unwrap())?;
+        }
         let vault = config.vault()?;
         assert_eq!(vault["deployment_status"], status);
+        assert_eq!(config.vault()?, vault);
         assert_eq!(
             config.path("vault-archive/latest-deployment").exists(),
             !fail
