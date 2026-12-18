@@ -170,16 +170,10 @@ pub(crate) fn bundle(repo: &Path, destination: &Path) -> Result<SourceIdentity> 
     let (identity, mut archive) =
         airlock_nix_core::runtime::source::source_archive(repo, temporary.path())?;
 
-    let parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let mut output = tempfile::NamedTempFile::new_in(parent)?;
-    std::io::copy(&mut archive, &mut output)?;
-    output.as_file().sync_all()?;
-    output.persist(destination)?;
-    File::open(parent)?.sync_all()?;
+    support::atomic_with(destination, |output| {
+        std::io::copy(&mut archive, output)?;
+        Ok(())
+    })?;
 
     Ok(identity)
 }
@@ -207,6 +201,12 @@ pub(crate) fn seed(repo: &Path, destination: &Path, reuse: bool) -> Result<Sourc
             identity(repo)? == source,
             "machine source changed while checking seed reuse"
         );
+        // Reuse can observe a receipt whose rename outlived a failed directory sync.
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)?.sync_all()?;
         return Ok(report(source, destination));
     }
 
@@ -229,14 +229,8 @@ pub(crate) fn seed(repo: &Path, destination: &Path, reuse: bool) -> Result<Sourc
         lock_hash: source.lock_hash.clone(),
     };
 
-    let parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let mut output = tempfile::NamedTempFile::new_in(parent)?;
-    {
-        let gzip = GzEncoder::new(output.as_file_mut(), Compression::fast());
+    support::atomic_with(destination, |output| {
+        let gzip = GzEncoder::new(output, Compression::fast());
         let mut archive = tar::Builder::new(gzip);
         archive.follow_symlinks(false);
         archive.append_dir_all("repo", &checkout)?;
@@ -247,14 +241,13 @@ pub(crate) fn seed(repo: &Path, destination: &Path, reuse: bool) -> Result<Sourc
         header.set_cksum();
         archive.append_data(&mut header, "manifest.json", bytes.as_slice())?;
         archive.into_inner()?.finish()?.flush()?;
-    }
-    ensure!(
-        identity(repo)? == source,
-        "machine source changed while preparing seed"
-    );
-    output.as_file().sync_all()?;
-    output.persist(destination)?;
-    File::open(parent)?.sync_all()?;
+        if identity(repo).map_err(std::io::Error::other)? != source {
+            return Err(std::io::Error::other(
+                "machine source changed while preparing seed",
+            ));
+        }
+        Ok(())
+    })?;
     support::record(
         &receipt,
         &SeedReceipt {
