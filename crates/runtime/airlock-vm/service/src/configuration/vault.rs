@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -121,7 +121,8 @@ fn save_pointer(repo: &Path, name: &str, value: impl std::fmt::Display) -> Resul
     io::replace(&path, format!("{value}\n").as_bytes(), mode)
 }
 
-/// Replace the vault's current snapshot link and stage its informational pointer records.
+/// Persist the recovery revision before publishing the link. On retry, republish
+/// even a matching link because a previous directory sync may have failed.
 fn current(repo: &Path, revision: &GitRevision) -> Result<()> {
     let target = PathBuf::from("candidates")
         .join(revision.as_str())
@@ -130,11 +131,19 @@ fn current(repo: &Path, revision: &GitRevision) -> Result<()> {
         repo.join(&target).is_dir(),
         "current candidate snapshot is missing: {revision}"
     );
-    let temporary = tempfile::tempdir_in(repo)?;
-    symlink(&target, temporary.path().join("current"))?;
-    fs::rename(temporary.path().join("current"), repo.join("current"))?;
-    save_pointer(repo, "latest-current", revision)?;
-    io::git(repo, &["add", "latest-current", "current"])?;
+    save_pointer(repo, "latest-current", revision)
+        .context("could not confirm latest-current before updating the current snapshot link")?;
+    airlock_fs::replace_symlink(
+        &repo.join("current"),
+        &target,
+        airlock_fs::ParentSymlinks::Follow,
+    )
+    .with_context(|| {
+        format!("could not confirm current link after saving latest-current for {revision}")
+    })?;
+    io::git(repo, &["add", "latest-current", "current"]).with_context(|| {
+        format!("Git staging failed after both current pointers were synced for {revision}")
+    })?;
     Ok(())
 }
 
@@ -235,6 +244,21 @@ pub(super) fn init(config: &Config) -> Result<()> {
             "deployments/.gitkeep",
         ],
     )?;
+    // Match export even if deployment stopped after publishing latest-deployment
+    // and left an older, otherwise valid latest-current behind.
+    if let Some(record) = latest_deployment(&repo)? {
+        current(&repo, &record.candidate_commit)?;
+        io::commit(
+            &repo,
+            &format!(
+                "record current config from deployment {id}",
+                id = record.deployment_id
+            ),
+            "Airlock Config Vault",
+            "airlock-config-vault@localhost",
+        )?;
+        return Ok(());
+    }
     if let Ok(latest) = fs::read_to_string(repo.join("latest-current")) {
         let revision: GitRevision = latest
             .lines()
@@ -256,19 +280,6 @@ pub(super) fn init(config: &Config) -> Result<()> {
             )?;
             return Ok(());
         }
-    }
-    if let Some(record) = latest_deployment(&repo)? {
-        current(&repo, &record.candidate_commit)?;
-        io::commit(
-            &repo,
-            &format!(
-                "record current config from deployment {id}",
-                id = record.deployment_id
-            ),
-            "Airlock Config Vault",
-            "airlock-config-vault@localhost",
-        )?;
-        return Ok(());
     }
     let temporary = tempfile::tempdir()?;
     let initial = temporary.path().join("initial");

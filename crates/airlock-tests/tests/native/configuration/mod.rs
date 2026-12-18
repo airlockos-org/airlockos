@@ -382,6 +382,41 @@ fn retry_deployment_archive(config: &Config, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Interrupt link publication and recover even when an older snapshot is still valid.
+fn recover_current_snapshot(config: &Config) -> Result<()> {
+    let repo = config.path("vault-archive");
+    let link = repo.join("current");
+    let pointer = repo.join("latest-current");
+    let revision = config.data["commit"].as_str().unwrap();
+    let target = PathBuf::from("candidates").join(revision).join("snapshot");
+
+    fs::create_dir_all(&link)?;
+    let error = config.vault().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("after saving latest-current"),
+        "{error:#}"
+    );
+    assert_eq!(fs::read_to_string(&pointer)?, format!("{revision}\n"));
+    assert!(link.is_dir());
+    fs::remove_dir(&link)?;
+
+    // A previous writer could also stop before advancing latest-current.
+    let old = "a".repeat(40);
+    fs::create_dir_all(repo.join("candidates").join(&old).join("snapshot"))?;
+    fs::write(&pointer, format!("{old}\n"))?;
+    common::run(
+        Command::new(common::binary("AIRLOCK_VM_BIN", "airlock-vm-service"))
+            .args(["configuration", "--config"])
+            .arg(config.path("vault-runtime.json"))
+            .arg("vault-init"),
+        None,
+    )?
+    .checked()?;
+    assert_eq!(fs::read_link(link)?, target);
+    assert_eq!(fs::read_to_string(pointer)?, format!("{revision}\n"));
+    Ok(())
+}
+
 /// Live and boot activation persist different host state, and failed switching retains its full deployment audit.
 #[test]
 fn configuration_activation_persists_live_boot_and_failed_outcomes() -> Result<()> {
@@ -481,6 +516,8 @@ fn configuration_activation_persists_live_boot_and_failed_outcomes() -> Result<(
         }
         if action == "boot" {
             retry_deployment_archive(&config, result["deployment_id"].as_str().unwrap())?;
+        } else if !fail {
+            recover_current_snapshot(&config)?;
         }
         let vault = config.vault()?;
         assert_eq!(vault["deployment_status"], status);
