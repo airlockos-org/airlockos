@@ -320,6 +320,43 @@ fn capture_sender_retries_only_its_bound_destination() -> Result<()> {
     Ok(())
 }
 
+/// Probe failures defer just the unresolved video while the original queue drains.
+#[test]
+fn capture_backfill_retries_only_unresolved_recordings() -> Result<()> {
+    let capture = Capture::new()?;
+    let images = capture.directory("image", false);
+    let videos = capture.directory("video", false);
+    fs::create_dir_all(&images)?;
+    fs::create_dir_all(&videos)?;
+    fs::write(images.join("Ready.png"), b"ready")?;
+    fs::write(videos.join("Recording.webm"), b"recording")?;
+    let marker = capture.path("home/state/airlock/captures/outgoing/usr-home/backfill.json");
+    let retry = |probe: &Path| -> Result<Value> {
+        common::run(
+            capture
+                .command(true, &["retry"])
+                .env("AIRLOCK_FFPROBE", probe),
+            None,
+        )?
+        .checked()?;
+        Ok(serde_json::from_slice(&fs::read(&marker)?)?)
+    };
+
+    let progress = retry(&capture.path("missing-probe"))?;
+    assert_eq!(progress["complete"], false);
+    assert_eq!(progress["deferred"].as_array().unwrap().len(), 1);
+    assert_eq!(files(&capture.directory("image", true))?.len(), 1);
+    assert!(files(&capture.directory("video", true))?.is_empty());
+
+    fs::write(videos.join("Later.webm"), b"later")?;
+    assert_eq!(retry(Path::new("false"))?, progress);
+    assert_eq!(retry(Path::new("true"))?, json!({"complete": true}));
+    let received = files(&capture.directory("video", true))?;
+    assert_eq!(received.len(), 1);
+    assert_eq!(fs::read(&received[0])?, b"recording");
+    Ok(())
+}
+
 /// Sender authorization refuses unrelated files and links; unfinished recording notifications do not queue work.
 #[test]
 fn capture_sender_does_not_queue_unrelated_or_unfinished_files() -> Result<()> {

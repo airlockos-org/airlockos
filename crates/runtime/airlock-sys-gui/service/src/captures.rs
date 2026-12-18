@@ -12,6 +12,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::{self, File, Metadata},
     io::Seek,
     os::unix::fs::MetadataExt,
@@ -212,20 +213,28 @@ fn drain(target: &GuestName) -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize)]
-struct BackfillComplete {
-    /// Existing captures were scanned for this destination.
+#[derive(Deserialize, Serialize)]
+struct BackfillProgress {
+    /// Every remaining capture from the initial scan has been accounted for.
     complete: bool,
+    /// Only retry the original file versions whose readiness was unknown.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    deferred: BTreeSet<String>,
 }
 
 fn backfill(target: &GuestName) -> Result<()> {
     let root = sender_root(target)?;
     let _guard = support::lock(&root, "backfill", "queue existing completed captures once")?;
     let marker = root.join("backfill.json");
-    if marker.try_exists()? {
+    let previous = support::read::<BackfillProgress>(&marker)?;
+    if previous.as_ref().is_some_and(|progress| progress.complete) {
         return Ok(());
     }
+    let mut deferred = BTreeSet::new();
     for kind in [Kind::Image, Kind::Video] {
+        if previous.is_some() && kind == Kind::Image {
+            continue;
+        }
         let directory = capture::directory(kind)?;
         if !directory.try_exists()? {
             continue;
@@ -236,6 +245,13 @@ fn backfill(target: &GuestName) -> Result<()> {
                 continue;
             }
             if kind == Kind::Video {
+                let id = identity(&entry.path(), &entry.metadata()?);
+                if previous
+                    .as_ref()
+                    .is_some_and(|progress| !progress.deferred.contains(&id))
+                {
+                    continue;
+                }
                 let probe = support::run(
                     Command::new(support::tool("AIRLOCK_FFPROBE", "ffprobe"))
                         .args([
@@ -250,14 +266,23 @@ fn backfill(target: &GuestName) -> Result<()> {
                     None,
                     Duration::from_secs(30),
                 );
-                if probe.is_err() || probe.is_ok_and(|v| !v.status.success()) {
+                // A failed probe cannot distinguish an unfinished recording from
+                // a temporary tool or I/O failure. Drain other work in either case.
+                if !probe.is_ok_and(|output| output.status.success()) {
+                    deferred.insert(id);
                     continue;
                 }
             }
             enqueue(kind, &entry.path(), target)?;
         }
     }
-    support::save(&marker, &BackfillComplete { complete: true })
+    support::save(
+        &marker,
+        &BackfillProgress {
+            complete: deferred.is_empty(),
+            deferred,
+        },
+    )
 }
 
 fn open(kind: Kind, filename: PathBuf, target: GuestName, action: OpenAction) -> Result<()> {
