@@ -208,29 +208,33 @@ enum Boundary {
 }
 
 /// Keep the active path whole and expose only fsynced policy bytes through its final name.
-fn atomic(
-    target: &Path,
-    text: &str,
-    checkpoint: &mut impl FnMut(Boundary) -> Result<()>,
-) -> Result<()> {
+fn atomic(target: &Path, text: &str, checkpoint: &impl Fn(Boundary) -> Result<()>) -> Result<()> {
     let parent = target.parent().context("policy parent")?;
     directory(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o644))?;
-    temporary.write_all(text.as_bytes())?;
-    checkpoint(Boundary::Written)?;
-    temporary.as_file().sync_all()?;
-    checkpoint(Boundary::FileSynced)?;
-    temporary.persist(target).map_err(|error| error.error)?;
-    checkpoint(Boundary::Renamed)?;
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|source| airlock_nix_core::Error::PublishedButNotDurable {
-            path: target.to_owned(),
+    airlock_fs::replace_with(
+        target,
+        airlock_fs::ParentSymlinks::Reject,
+        fs::Permissions::from_mode(0o644),
+        |file| {
+            file.write_all(text.as_bytes())?;
+            checkpoint(Boundary::Written)
+        },
+        || checkpoint(Boundary::FileSynced),
+        || checkpoint(Boundary::Renamed).map_err(std::io::Error::other),
+    )
+    .map_err(|error| match error {
+        airlock_fs::ReplaceError::PublishedButNotDurable { path, source } => {
+            anyhow::Error::from(airlock_nix_core::Error::PublishedButNotDurable { path, source })
+        }
+        airlock_fs::ReplaceError::Preparation(error) => error,
+        airlock_fs::ReplaceError::BeforeRename {
+            operation,
+            path,
             source,
-        })?;
+        } => {
+            anyhow::Error::new(source).context(format!("{operation} {path}", path = path.display()))
+        }
+    })?;
     checkpoint(Boundary::DirectorySynced)?;
     Ok(())
 }
@@ -238,7 +242,7 @@ fn atomic(
 /// The only adapter constructor of publication evidence follows all durability barriers and readback.
 fn publish(
     installation: Installation,
-    checkpoint: &mut impl FnMut(Boundary) -> Result<()>,
+    checkpoint: &impl Fn(Boundary) -> Result<()>,
 ) -> Result<PublishedPolicy> {
     checkpoint(Boundary::BeforePublication)?;
     atomic(
@@ -358,7 +362,7 @@ fn reconcile_paths(
     paths: &Paths,
     apply: bool,
     service: &mut impl Service,
-    checkpoint: &mut impl FnMut(Boundary) -> Result<()>,
+    checkpoint: &impl Fn(Boundary) -> Result<()>,
 ) -> Result<bool> {
     let policy = policy.checked()?;
     ensure!(
@@ -400,7 +404,7 @@ fn reconcile_paths(
     let old = current(target)?;
     let changed = old.as_deref() != Some(policy.text());
     // Atomic preview publication also avoids following an existing preview symlink/hard link.
-    atomic(rendered, policy.text(), &mut |_| Ok(()))?;
+    atomic(rendered, policy.text(), &|_| Ok(()))?;
     if !apply {
         return Ok(changed);
     }
@@ -434,7 +438,7 @@ pub(super) fn reconcile(policy: PolicyInput, paths: &Paths, apply: bool) -> Resu
         coordinate(paths.target())? == coordinate(&configured_target()?)?,
         "policy target differs from the configured daemon policy file"
     );
-    reconcile_paths(policy, paths, apply, &mut Systemd, &mut |_| Ok(()))
+    reconcile_paths(policy, paths, apply, &mut Systemd, &|_| Ok(()))
 }
 
 /// Keep interruption scenarios focused on real I/O while exercising the typed production boundary.
@@ -445,7 +449,7 @@ fn reconcile_with(
     target: &Path,
     apply: bool,
     service: &mut impl Service,
-    checkpoint: &mut impl FnMut(Boundary) -> Result<()>,
+    checkpoint: &impl Fn(Boundary) -> Result<()>,
 ) -> Result<bool> {
     use serde::Deserialize;
     reconcile_paths(
@@ -544,15 +548,7 @@ mod tests {
         ] {
             let mut fake = Fake::default();
             assert!(
-                reconcile_with(
-                    &invalid,
-                    &preview,
-                    &target,
-                    true,
-                    &mut fake,
-                    &mut |_| Ok(())
-                )
-                .is_err()
+                reconcile_with(&invalid, &preview, &target, true, &mut fake, &|_| Ok(())).is_err()
             );
             assert!(!target.exists());
             assert!(!preview.exists());
@@ -581,20 +577,12 @@ mod tests {
             &target,
             false,
             &mut fake,
-            &mut |_| Ok(())
+            &|_| Ok(())
         )?);
         assert!(!target.exists());
         assert!(fake.calls.is_empty());
         assert!(
-            reconcile_with(
-                &topology(),
-                &target,
-                &target,
-                false,
-                &mut fake,
-                &mut |_| Ok(())
-            )
-            .is_err()
+            reconcile_with(&topology(), &target, &target, false, &mut fake, &|_| Ok(())).is_err()
         );
         let alias = temporary.path().join("alias");
         symlink(temporary.path(), &alias)?;
@@ -605,21 +593,13 @@ mod tests {
                 &target,
                 false,
                 &mut fake,
-                &mut |_| Ok(())
+                &|_| Ok(())
             )
             .is_err()
         );
         fs::write(&target, "# administrator policy\n")?;
         assert!(
-            reconcile_with(
-                &topology(),
-                &preview,
-                &target,
-                true,
-                &mut fake,
-                &mut |_| Ok(())
-            )
-            .is_err()
+            reconcile_with(&topology(), &preview, &target, true, &mut fake, &|_| Ok(())).is_err()
         );
         assert_eq!(fs::read_to_string(&target)?, "# administrator policy\n");
         Ok(())
@@ -643,18 +623,19 @@ mod tests {
             let old = checked(&json!({}))?.text().to_owned();
             fs::write(&target, &old)?;
             let mut fake = Fake::default();
-            let result = reconcile_with(
-                &topology(),
-                &preview,
-                &target,
-                true,
-                &mut fake,
-                &mut |point| {
+            let result =
+                reconcile_with(&topology(), &preview, &target, true, &mut fake, &|point| {
                     ensure!(point != boundary, "injected interruption at {point:?}");
                     Ok(())
-                },
+                });
+            let error = result.expect_err("checkpoint must interrupt publication");
+            assert_eq!(
+                matches!(
+                    error.downcast_ref::<airlock_nix_core::Error>(),
+                    Some(airlock_nix_core::Error::PublishedButNotDurable { .. })
+                ),
+                boundary == Boundary::Renamed
             );
-            assert!(result.is_err(), "interruption at {boundary:?}");
             let expected = checked(&topology())?.text().to_owned();
             let observed = fs::read_to_string(&target)?;
             assert!(observed == old || observed == expected);
@@ -663,14 +644,7 @@ mod tests {
             }
             fake.calls.clear();
             assert_eq!(
-                reconcile_with(
-                    &topology(),
-                    &preview,
-                    &target,
-                    true,
-                    &mut fake,
-                    &mut |_| Ok(())
-                )?,
+                reconcile_with(&topology(), &preview, &target, true, &mut fake, &|_| Ok(()))?,
                 observed != expected
             );
             assert_eq!(fs::read_to_string(&target)?, expected);
@@ -682,7 +656,7 @@ mod tests {
                 &target,
                 true,
                 &mut fake,
-                &mut |_| Ok(())
+                &|_| Ok(())
             )?);
             assert_eq!(fake.calls.len(), 3);
         }
@@ -700,41 +674,17 @@ mod tests {
             ..Fake::default()
         };
         assert!(
-            reconcile_with(
-                &topology(),
-                &preview,
-                &target,
-                true,
-                &mut fake,
-                &mut |_| Ok(())
-            )
-            .is_err()
+            reconcile_with(&topology(), &preview, &target, true, &mut fake, &|_| Ok(())).is_err()
         );
         fake.running = true;
         fake.restart = false;
         assert!(
-            reconcile_with(
-                &topology(),
-                &preview,
-                &target,
-                true,
-                &mut fake,
-                &mut |_| Ok(())
-            )
-            .is_err()
+            reconcile_with(&topology(), &preview, &target, true, &mut fake, &|_| Ok(())).is_err()
         );
         fake.restart = true;
         fake.replace = Some((target.clone(), checked(&json!({}))?.text().to_owned()));
         assert!(
-            reconcile_with(
-                &topology(),
-                &preview,
-                &target,
-                true,
-                &mut fake,
-                &mut |_| Ok(())
-            )
-            .is_err()
+            reconcile_with(&topology(), &preview, &target, true, &mut fake, &|_| Ok(())).is_err()
         );
         assert!(reconcile_with(
             &topology(),
@@ -742,7 +692,7 @@ mod tests {
             &target,
             true,
             &mut fake,
-            &mut |_| Ok(())
+            &|_| Ok(())
         )?);
         Ok(())
     }
