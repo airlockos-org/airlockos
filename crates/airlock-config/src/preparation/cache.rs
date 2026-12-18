@@ -8,6 +8,7 @@ use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions, TryLockError},
     io::Write,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -146,16 +147,16 @@ pub fn pin(cache: &Path, tree: &Path, name: &str) -> Result<()> {
 
     let path = pin_path(&cache, name)?;
     fs::create_dir_all(cache.join(".pins"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(cache.join(".pins"))?;
-
-    writeln!(
-        temporary,
-        "{identity}",
-        identity = tree.file_name().unwrap().to_string_lossy()
+    // A retry can find .pins after an interrupted creation of the directory.
+    File::open(&cache)?.sync_all()?;
+    let identity = tree.file_name().unwrap().to_string_lossy();
+    airlock_fs::replace(
+        &path,
+        airlock_fs::ParentSymlinks::Reject,
+        fs::Permissions::from_mode(0o600),
+        |file| writeln!(file, "{identity}"),
+        || Ok(()),
     )?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path)?;
-    File::open(cache.join(".pins"))?.sync_all()?;
     Ok(())
 }
 

@@ -954,6 +954,7 @@ fn preparation_separates_source_and_rejects_changed_artifacts() {
 
     use airlock_config::preparation::cache;
     let active = cache::lease(cache, &first).unwrap();
+    cache::pin(cache, &first, "validation").unwrap();
     cache::pin(cache, &changed, "validation").unwrap();
     assert!(cache::pin(cache, &changed, "../escape").is_err());
     assert!(cache::lease(cache, &external).is_err());
