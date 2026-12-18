@@ -89,11 +89,11 @@ impl Coordinator {
         if matches!(action, Action::InstallController) {
             let executable = Path::new(request.target());
             if executable.starts_with("/nix/store") {
-                let link = self.state.join("controller.new");
-                state::unlink(&link)?;
-                std::os::unix::fs::symlink(executable, &link)?;
-                fs::rename(&link, self.state.join("controller"))?;
-                fs::File::open(&self.state)?.sync_all()?;
+                airlock_fs::replace_symlink(
+                    &self.state.join("controller"),
+                    executable,
+                    airlock_fs::ParentSymlinks::Reject,
+                )?;
             }
             return Ok(());
         }
