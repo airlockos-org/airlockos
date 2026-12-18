@@ -180,8 +180,18 @@ impl Staged<'_> {
             Publication::Adopt => RenameFlags::EXCHANGE,
         };
         renameat_with(CWD, self.path, CWD, target, flags)?;
-        base.sync_all()?;
-        staging.sync_all()?;
+        // The directory exchange is visible even if either persistence barrier fails.
+        base.sync_all()
+            .and_then(|()| staging.sync_all())
+            .map_err(|source| {
+                io::Error::new(
+                    source.kind(),
+                    crate::Error::PublishedButNotDurable {
+                        path: target.to_owned(),
+                        source,
+                    },
+                )
+            })?;
         if action == Publication::Adopt {
             fs::remove_dir_all(self.path)?;
         }
@@ -358,6 +368,40 @@ mod tests {
         fs::remove_file(tmp.path().join("module-image"))?;
         assert!(publish("broken", true).is_err());
         assert!(!base.join("broken").exists());
+        Ok(())
+    }
+
+    /// A failed staging directory sync leaves a visible selection for retry.
+    #[test]
+    fn interrupted_install_reports_visible_bundle() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = fixture(tmp.path())?;
+        let base = tmp.path().join("kernels");
+        let guard = directory(&base)?;
+        let staging = directory(&base.join(WORK))?;
+        let pending = base.join(WORK).join("pending");
+        let target = base.join("new");
+        let bundle = Bundle::load(&source, tmp.path())?;
+        let staged = bundle.stage(&pending, &staging)?;
+        // Linux refuses fsync on this descriptor after the real rename.
+        let error = staged
+            .publish(
+                Publication::Create,
+                &target,
+                &guard,
+                &File::open("/dev/null")?,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error.get_ref().and_then(|source| source.downcast_ref::<crate::Error>()),
+            Some(crate::Error::PublishedButNotDurable { path, .. }) if path == &target
+        ));
+        assert_eq!(fs::read(target.join("vmlinuz"))?, b"kernel");
+        assert_eq!(
+            install(&base, "new", &source, tmp.path(), true)?,
+            Change::Current
+        );
+        assert!(!base.join(WORK).exists());
         Ok(())
     }
 
