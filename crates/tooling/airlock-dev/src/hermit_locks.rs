@@ -5,7 +5,10 @@
 use crate::support;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{
+    collections::BTreeMap, fs, io::Write, os::unix::fs::PermissionsExt, path::Path,
+    process::Command,
+};
 
 /// Read a source-owned lock/manifest through the maintained TOML implementation.
 fn read(path: &Path) -> Result<toml::Value> {
@@ -195,9 +198,67 @@ pub(crate) fn run(root: &Path, integration: &Path) -> Result<u8> {
         let destination = root
             .join("crates/runtime")
             .join(format!("airlock-{binary}", binary = source.binary));
-        let lock = read(&directory.join("Cargo.lock"))?;
-        fs::copy(directory.join("Cargo.lock"), destination.join("lab.lock"))?;
-        fs::write(destination.join("build.lock"), catalog(&kernel, &lock)?)?;
+        publish_locks(
+            &destination,
+            &kernel,
+            &fs::read_to_string(directory.join("Cargo.lock"))?,
+        )?;
     }
     Ok(0)
+}
+
+/// Validate both outputs before publishing either. Each lock replaces a complete file
+/// independently, so an interrupted pair can be regenerated from the same inputs.
+fn publish_locks(destination: &Path, kernel: &toml::Value, application: &str) -> Result<()> {
+    let build = catalog(kernel, &toml::from_str(application)?)?;
+    for (name, text) in [("lab.lock", application), ("build.lock", build.as_str())] {
+        let path = destination.join(name);
+        let mode = match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                ensure!(metadata.is_file(), "expected a regular {name}");
+                metadata.permissions().mode() & 0o777
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0o644,
+            Err(error) => return Err(error.into()),
+        };
+        airlock_fs::replace(
+            &path,
+            airlock_fs::ParentSymlinks::Reject,
+            fs::Permissions::from_mode(mode),
+            |file| file.write_all(text.as_bytes()),
+            || Ok(()),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    /// Invalid catalogs leave both locks intact and replacement preserves old readers.
+    #[test]
+    fn hermit_locks_validate_before_replacement() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let kernel = toml::from_str("package = []")?;
+        let lab = root.path().join("lab.lock");
+        let build = root.path().join("build.lock");
+        fs::write(&lab, "old application")?;
+        fs::write(&build, "old catalog")?;
+        fs::set_permissions(&lab, fs::Permissions::from_mode(0o640))?;
+        let mut reader = fs::File::open(&lab)?;
+        assert!(publish_locks(root.path(), &kernel, "version = 4").is_err());
+        assert_eq!(fs::read_to_string(&lab)?, "old application");
+        assert_eq!(fs::read_to_string(&build)?, "old catalog");
+
+        publish_locks(root.path(), &kernel, "package = []")?;
+        let mut old = String::new();
+        reader.read_to_string(&mut old)?;
+        assert_eq!(old, "old application");
+        assert_eq!(fs::metadata(&lab)?.permissions().mode() & 0o777, 0o640);
+        assert_eq!(read(&lab)?, kernel);
+        assert_eq!(read(&build)?["package"], kernel["package"]);
+        Ok(())
+    }
 }
