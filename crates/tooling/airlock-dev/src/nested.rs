@@ -260,9 +260,8 @@ fn link(source: &Path, destination: &Path) -> Result<()> {
             "refusing to replace a directory: {destination}",
             destination = destination.display()
         );
-        fs::remove_file(destination)?;
     }
-    std::os::unix::fs::symlink(source, destination)?;
+    airlock_fs::replace_symlink(destination, source, airlock_fs::ParentSymlinks::Follow)?;
     Ok(())
 }
 
@@ -290,4 +289,23 @@ pub(crate) fn execute(root: &Path, action: Action) -> Result<u8> {
         Action::BootFlow => baseline::boot_flow(&context)?,
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Failure to prepare a replacement must leave the prior VM base usable.
+    #[test]
+    fn failed_image_link_keeps_previous_selection() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let selection = root.path().join("base");
+        link(Path::new("old"), &selection)?;
+        assert!(link(Path::new(""), &selection).is_err());
+        assert_eq!(fs::read_link(&selection)?, Path::new("old"));
+        link(Path::new("new"), &selection)?;
+        assert_eq!(fs::read_link(selection)?, Path::new("new"));
+        assert!(link(Path::new("new"), root.path()).is_err());
+        Ok(())
+    }
 }

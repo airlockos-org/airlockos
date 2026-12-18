@@ -155,6 +155,7 @@ dependencies = [
  "airlock-build",
  "airlock-config",
  "airlock-dev-paths",
+ "airlock-fs",
  "airlock-image",
  "airlock-machine-core",
  "airlock-nix-core",
