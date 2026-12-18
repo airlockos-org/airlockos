@@ -8,7 +8,7 @@ use std::{
     fs::{self, File},
     io::{self, Cursor, Read, Seek, Take, Write},
     os::unix::{
-        fs::{DirBuilderExt, MetadataExt},
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -269,12 +269,17 @@ pub fn directory(path: &Path) -> Result<()> {
 pub fn save(path: &Path, value: &impl Serialize) -> Result<()> {
     let parent = path.parent().context("record has no parent")?;
     directory(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut temporary, value)?;
-    temporary.write_all(b"\n")?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|e| e.error)?;
-    sync(parent)
+    airlock_fs::replace(
+        path,
+        airlock_fs::ParentSymlinks::Reject,
+        fs::Permissions::from_mode(0o600),
+        |file| {
+            serde_json::to_writer(&mut *file, value)?;
+            file.write_all(b"\n")
+        },
+        || Ok(()),
+    )?;
+    Ok(())
 }
 
 /// Read bounded, duplicate-key-free JSON, treating only absence as no record.
