@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     process::Command,
 };
@@ -116,11 +116,13 @@ pub(crate) fn json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("output has no parent")?;
     fs::create_dir_all(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    File::open(parent)?.sync_all()?;
+    airlock_fs::replace(
+        path,
+        airlock_fs::ParentSymlinks::Follow,
+        fs::Permissions::from_mode(0o600),
+        |file| file.write_all(bytes),
+        || Ok(()),
+    )?;
     Ok(())
 }
 

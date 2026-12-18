@@ -270,6 +270,7 @@ name = "airlock-image"
 version = "0.1.0"
 dependencies = [
  "airlock-boot-core",
+ "airlock-fs",
  "airlock-machine-core",
  "airlock-nix-core",
  "airlock-provisioning-core",
