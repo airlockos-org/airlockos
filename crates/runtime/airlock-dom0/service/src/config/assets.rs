@@ -88,12 +88,15 @@ pub(super) fn execute() -> Result<()> {
             operation.text("systemctl", &["is-active", "--quiet", service])?;
         }
         if verified {
-            fs::create_dir_all(
-                key.parent()
-                    .ok_or_else(|| anyhow::anyhow!("signing key has no parent"))?,
-            )?;
-            if !key.metadata().is_ok_and(|metadata| metadata.len() > 0) {
-                let temporary = tempfile::NamedTempFile::new_in(key.parent().unwrap())?;
+            let parent = key
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("signing key has no parent"))?;
+            fs::create_dir_all(parent)?;
+            if key.metadata().is_ok_and(|metadata| metadata.len() > 0) {
+                // A retry may observe the previous download before its directory sync succeeded.
+                fs::File::open(parent)?.sync_all()?;
+            } else {
+                let temporary = tempfile::NamedTempFile::new_in(parent)?;
                 operation.text(
                     "curl",
                     &[
@@ -109,10 +112,17 @@ pub(super) fn execute() -> Result<()> {
                         &key_url,
                     ],
                 )?;
-                temporary
-                    .as_file()
-                    .set_permissions(fs::Permissions::from_mode(0o644))?;
-                temporary.persist(&key).map_err(|error| error.error)?;
+                ensure!(
+                    temporary.path().metadata()?.len() > 0,
+                    "empty RPM signing key download"
+                );
+                airlock_fs::replace_prepared(
+                    &key,
+                    airlock_fs::ParentSymlinks::Follow,
+                    fs::Permissions::from_mode(0o644),
+                    temporary.into_temp_path(),
+                    || Ok(()),
+                )?;
             }
         } else {
             eprintln!("WARNING: RPM signature verification disabled by AIRLOCK_QUBES_VERIFY_RPMS");
