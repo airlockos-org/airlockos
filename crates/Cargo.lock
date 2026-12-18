@@ -474,6 +474,7 @@ dependencies = [
  "airlock-build",
  "airlock-desktop",
  "airlock-desktop-preferences",
+ "airlock-fs",
  "airlock-machine-core",
  "airlock-nix-core",
  "airlock-vm-service",

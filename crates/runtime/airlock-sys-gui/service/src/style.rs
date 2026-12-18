@@ -34,14 +34,14 @@ struct Record {
 fn atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let parent = path.parent().context("style file has no directory")?;
     support::directory(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|e| e.error)?;
-    support::sync(parent)
+    airlock_fs::replace(
+        path,
+        airlock_fs::ParentSymlinks::Reject,
+        fs::Permissions::from_mode(mode),
+        |file| file.write_all(bytes),
+        || Ok(()),
+    )?;
+    Ok(())
 }
 
 pub(crate) fn execute(boot: bool) -> Result<()> {
