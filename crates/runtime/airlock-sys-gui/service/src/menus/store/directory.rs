@@ -8,7 +8,7 @@ use rustix::{
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -83,14 +83,19 @@ impl Directory {
         );
         let path = self.path()?.join(name);
         if read(&path)?.as_deref() == Some(bytes) {
+            // A previous rename may be visible even though the directory sync failed.
+            self.handle.sync_all().map_err(|source| {
+                airlock_fs::ReplaceError::<std::io::Error>::PublishedButNotDurable { path, source }
+            })?;
             return Ok(());
         }
-        let mut temporary = tempfile::NamedTempFile::new_in(&self.path)?;
-        temporary.write_all(bytes)?;
-        temporary.as_file().sync_all()?;
-        self.path()?;
-        temporary.persist(path)?;
-        self.handle.sync_all()?;
+        airlock_fs::replace(
+            &path,
+            airlock_fs::ParentSymlinks::Reject,
+            fs::Permissions::from_mode(0o600),
+            |file| file.write_all(bytes),
+            || self.path().map(|_| ()).map_err(std::io::Error::other),
+        )?;
         Ok(())
     }
 }
@@ -128,6 +133,35 @@ pub(super) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An unchanged retry must settle the directory entry without rewriting the file.
+    #[test]
+    fn matching_menu_requires_a_directory_sync() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory = Directory::prepare(root.path())?;
+        let name = "menu.desktop";
+        directory.write(name, b"menu")?;
+        let file = root.path().join(name);
+        let inode = fs::metadata(&file)?.ino();
+        let search_only = Directory {
+            path: root.path().to_owned(),
+            handle: openat(
+                &directory.handle,
+                ".",
+                OFlags::PATH | Directory::FLAGS,
+                Mode::empty(),
+            )?
+            .into(),
+        };
+        let error = search_only.write(name, b"menu").unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<airlock_fs::ReplaceError<std::io::Error>>(),
+            Some(airlock_fs::ReplaceError::PublishedButNotDurable { .. })
+        ));
+        directory.write(name, b"menu")?;
+        assert_eq!(fs::metadata(file)?.ino(), inode);
+        Ok(())
+    }
 
     /// A competing creator must leave a real directory, and workers cannot restore a lost parent.
     #[test]
