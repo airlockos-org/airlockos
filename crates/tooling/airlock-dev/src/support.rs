@@ -1,13 +1,13 @@
 //! Bounded command capture and atomic local developer records.
 
 use airlock_nix_core::runtime::process;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     process::Command,
     time::Duration,
@@ -87,20 +87,27 @@ pub(crate) fn json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_with(path, |file| file.write_all(bytes))
+}
+
+/// Stream a private development artifact without buffering it in memory.
+pub(crate) fn atomic_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
 
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
-
-    temporary
-        .persist(path)
-        .context("publish development record")?;
-    File::open(parent)?.sync_all()?;
+    airlock_fs::replace(
+        path,
+        airlock_fs::ParentSymlinks::Follow,
+        fs::Permissions::from_mode(0o600),
+        write,
+        || Ok(()),
+    )?;
     Ok(())
 }
 
@@ -122,4 +129,26 @@ pub(crate) fn quote(text: &str) -> String {
 
 pub(crate) fn join(words: &[&str]) -> String {
     words.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    /// A stream that stops halfway must leave the previous private record intact.
+    #[test]
+    fn interrupted_development_record_preserves_previous_bytes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("launch.json");
+        atomic(&path, b"old")?;
+        let result = atomic_with(&path, |file| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other("interrupted stream"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path)?, b"old");
+        assert_eq!(fs::metadata(path)?.mode() & 0o777, 0o600);
+        Ok(())
+    }
 }
