@@ -44,7 +44,7 @@ pub(super) fn sync_dir(path: &Path) -> Result<()> {
 }
 
 /// Persist newly created ancestors as well as the directory's own contents.
-pub(super) fn mkdir_all(path: impl AsRef<Path>) -> Result<()> {
+pub(crate) fn mkdir_all(path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
     let mut missing = Vec::new();
     let mut current = path;

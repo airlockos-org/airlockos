@@ -747,6 +747,9 @@ fn configuration_materialization_preserves_template_and_closure_boot_sources() -
         for name in ["system", "root", "store", "kernel"] {
             backend[name] = artifact(name);
         }
+        if !references {
+            backend["root"]["source"] = json!("sources/root/root.img");
+        }
         backend["kernel"]["name"] = json!("fixture-kernel");
         backend["store"]["mode"] = json!("shared-closure");
         backend["store"]["device"] = json!("/dev/xvde");
@@ -804,6 +807,20 @@ fn configuration_materialization_preserves_template_and_closure_boot_sources() -
             assert!(topology["domains"]["work"]["backend"][name]["source_ref"].is_null());
             if !references {
                 assert!(source.starts_with(config.path("state/sources").to_str().unwrap()));
+                if name == "root" {
+                    assert_eq!(fs::read(source)?, b"root image");
+                    fs::write(source, "previous")?;
+                    let old = config.path("previous-root");
+                    fs::hard_link(source, &old)?;
+                    common::json(
+                        config
+                            .command("apply", &["--apply"])?
+                            .env("AIRLOCK_CONFIG_APPLY_STAGE", "resolve"),
+                        None,
+                    )?;
+                    assert_eq!(fs::read(source)?, b"root image");
+                    assert_eq!(fs::read(old)?, b"previous");
+                }
             }
         }
         assert!(topology["templates"]["test-template"]["source"].is_string());

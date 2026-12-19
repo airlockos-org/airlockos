@@ -333,22 +333,48 @@ impl Resolver<'_> {
                 source
             } else {
                 let retained = self.retained.join(safe(&retained_name));
-                if retained.symlink_metadata().is_ok() {
-                    if retained.is_dir() && !retained.is_symlink() {
-                        fs::remove_dir_all(&retained)?;
+                crate::store::mkdir_all(&self.retained)?;
+                let metadata = source_path.symlink_metadata()?;
+                if metadata.is_file() {
+                    validate(kind, &source_path, &requirements)?;
+                    crate::store::copy_record(&source_path, &retained)?;
+                } else if metadata.is_symlink() {
+                    airlock_fs::replace_symlink(
+                        &retained,
+                        &fs::read_link(&source_path)?,
+                        airlock_fs::ParentSymlinks::Follow,
+                    )?;
+                } else {
+                    ensure!(metadata.is_dir(), "unsupported direct source type");
+                    let staging = tempfile::tempdir_in(&self.retained)?;
+                    let tree = staging.path().join("tree");
+                    self.operation.text(
+                        "cp",
+                        &[
+                            "-a",
+                            source_path.to_str().context("direct source path")?,
+                            tree.to_str().context("retained source path")?,
+                        ],
+                    )?;
+                    validate(kind, &tree, &requirements)?;
+                    sync_source_tree(&tree)?;
+                    if retained.try_exists()? {
+                        use rustix::fs::{CWD, RenameFlags, renameat_with};
+                        ensure!(
+                            retained.symlink_metadata()?.is_dir(),
+                            "retained source type changed"
+                        );
+                        renameat_with(CWD, &tree, CWD, &retained, RenameFlags::EXCHANGE)?;
                     } else {
-                        fs::remove_file(&retained)?;
+                        fs::rename(&tree, &retained)?;
                     }
+                    fs::File::open(&self.retained)
+                        .and_then(|dir| dir.sync_all())
+                        .and_then(|()| fs::File::open(staging.path())?.sync_all())
+                        .context(
+                            "retained source directory replaced but durability is unconfirmed",
+                        )?;
                 }
-                fs::create_dir_all(&self.retained)?;
-                self.operation.text(
-                    "cp",
-                    &[
-                        "-a",
-                        source_path.to_str().context("direct source path")?,
-                        retained.to_str().context("retained source path")?,
-                    ],
-                )?;
                 retained
             };
             validate(kind, &physical(&resolved), &requirements)?;
@@ -356,6 +382,30 @@ impl Resolver<'_> {
         };
         Ok(Some(source))
     }
+}
+
+/// Sync a private copy from the leaves up without following checkout links.
+fn sync_source_tree(root: &Path) -> Result<()> {
+    let mut directories = vec![root.to_owned()];
+    let mut next = 0;
+    while next < directories.len() {
+        for entry in fs::read_dir(&directories[next])? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                directories.push(entry.path());
+            } else if kind.is_file() {
+                fs::File::open(entry.path())?.sync_all()?;
+            } else {
+                ensure!(kind.is_symlink(), "unsupported direct source entry");
+            }
+        }
+        next += 1;
+    }
+    for directory in directories.into_iter().rev() {
+        fs::File::open(directory)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Resolve template, native VM and host descriptors while preserving their independent contracts.

@@ -81,7 +81,7 @@ mod image_cache;
 pub(crate) mod handoff;
 
 mod fs;
-pub(crate) use fs::{copy_record, replace_record};
+pub(crate) use fs::{copy_record, mkdir_all, replace_record};
 
 mod generations;
 
