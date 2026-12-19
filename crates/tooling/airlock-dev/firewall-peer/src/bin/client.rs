@@ -65,6 +65,15 @@ fn phase() -> Result<String> {
     Ok(phase)
 }
 
+/// A silent drop must not be inferred from EOF, a reset, or a partial echo.
+fn blocked_echo(reply: std::io::Result<usize>) -> Result<()> {
+    ensure!(
+        matches!(reply, Err(ref error) if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)),
+        "expected silence on established flow after tightening, observed {reply:?}"
+    );
+    Ok(())
+}
+
 /// Configure one static Linux frontend and run its distinct client role.
 fn run() -> Result<()> {
     for (source, target, kind) in [
@@ -164,6 +173,7 @@ fn run() -> Result<()> {
     existing.write_all(MESSAGE)?;
     let mut reply = [0; MESSAGE.len()];
     existing.read_exact(&mut reply)?;
+    ensure!(reply == MESSAGE, "established TCP baseline echo changed");
     println!("FW_CLIENT_A_BASELINE_PASS");
     while !phase().is_ok_and(|value| value == "tightened") {
         ensure!(
@@ -172,11 +182,8 @@ fn run() -> Result<()> {
         );
         thread::sleep(Duration::from_millis(100));
     }
-    let _ = existing.write_all(MESSAGE);
-    ensure!(
-        existing.read_exact(&mut reply).is_err(),
-        "established TCP survived a deny update"
-    );
+    existing.write_all(MESSAGE)?;
+    blocked_echo(existing.read(&mut reply))?;
     ensure!(tcp(18080).is_err(), "new TCP survived a deny update");
     udp(ip, 19090)?;
     println!(
@@ -201,4 +208,15 @@ fn main() {
 fn bail_exit(error: anyhow::Error) -> ! {
     eprintln!("{error:#}");
     std::process::exit(1)
+}
+
+#[test]
+fn peer_closure_cannot_prove_revocation() {
+    use std::io::ErrorKind;
+
+    assert!(blocked_echo(Ok(0)).is_err());
+    assert!(blocked_echo(Ok(1)).is_err());
+    assert!(blocked_echo(Err(ErrorKind::ConnectionReset.into())).is_err());
+    assert!(blocked_echo(Err(ErrorKind::TimedOut.into())).is_ok());
+    assert!(blocked_echo(Err(ErrorKind::WouldBlock.into())).is_ok());
 }

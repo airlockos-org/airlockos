@@ -67,7 +67,7 @@ fn wait(
 ) -> Result<()> {
     eprintln!("FW_WAIT {description}");
     while !ready()? {
-        let guest = console(NAME);
+        let guest = console(NAME)?;
         ensure!(
             !guest.contains("AIRLOCK_FIREWALL_STOP") && !guest.contains("panicked at"),
             "firewall stopped: {guest}"
@@ -83,8 +83,38 @@ fn wait(
 }
 
 /// The exact console belongs to a toolstack-created domain in this disposable lab.
-fn console(name: &str) -> String {
-    fs::read_to_string(format!("/lab/xen-console/guest-{name}.log")).unwrap_or_default()
+fn console(name: &str) -> Result<String> {
+    match fs::read_to_string(format!("/lab/xen-console/guest-{name}.log")) {
+        Ok(text) => Ok(text),
+        // A console can appear during startup. Final checks require positive markers.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Require both startup records before considering the absence of failure markers.
+fn check_consoles(client: &str, firewall: &str) -> Result<()> {
+    ensure!(
+        client.contains("FW_CLIENT_B_READY"),
+        "missing second client console evidence"
+    );
+    ensure!(
+        !client.contains("FW_CLIENT_B_ISOLATION_BREACH") && !client.contains("FW_CLIENT_FAIL"),
+        "second client failed or received cross-client traffic"
+    );
+    ensure!(
+        firewall.contains("AIRLOCK_FIREWALL_EXECUTING"),
+        "missing firewall console evidence"
+    );
+    ensure!(
+        !firewall.contains("Fallback to a naive"),
+        "weak entropy fallback was used"
+    );
+    ensure!(
+        !firewall.contains("AIRLOCK_FIREWALL_STOP") && !firewall.contains("panicked at"),
+        "production firewall stopped: {firewall}"
+    );
+    Ok(())
 }
 
 /// Always destroy the controller's two Linux guests before returning to lab teardown.
@@ -124,8 +154,10 @@ fn tcp_server(port: u16, phase: Arc<AtomicBool>, denied: Arc<AtomicUsize>) -> Re
                 eprintln!("FW_BAD_NAT_SOURCE");
             }
             let phase = phase.clone();
+            let denied = denied.clone();
             thread::spawn(move || {
-                let _ = socket.set_read_timeout(Some(Duration::from_secs(12)));
+                // Keep the echo endpoint open for the entire controller lifetime.
+                // The global lab deadline bounds these threads.
                 if port == 18082 {
                     let _ = socket.write_all(if phase.load(Ordering::Acquire) {
                         b"tightened"
@@ -136,6 +168,10 @@ fn tcp_server(port: u16, phase: Arc<AtomicBool>, denied: Arc<AtomicUsize>) -> Re
                 }
                 let mut bytes = [0; 256];
                 while let Ok(length) = socket.read(&mut bytes) {
+                    // Count a leaked request even when its reply would be blocked.
+                    if length > 0 && port == 18080 && phase.load(Ordering::Acquire) {
+                        denied.fetch_add(1, Ordering::Relaxed);
+                    }
                     if length == 0 || socket.write_all(&bytes[..length]).is_err() {
                         break;
                     }
@@ -315,7 +351,7 @@ fn run() -> Result<()> {
     }
     client(&settings, backend, "b")?;
     wait(deadline, "second Linux client", || {
-        let text = console("fw-client-b");
+        let text = console("fw-client-b")?;
         ensure!(
             !text.contains("FW_CLIENT_FAIL"),
             "Linux client failed: {text}"
@@ -324,7 +360,7 @@ fn run() -> Result<()> {
     })?;
     client(&settings, backend, "a")?;
     wait(deadline, "baseline forwarding", || {
-        let text = console("fw-client-a");
+        let text = console("fw-client-a")?;
         ensure!(
             !text.contains("FW_CLIENT_FAIL"),
             "Linux client failed: {text}"
@@ -339,7 +375,7 @@ fn run() -> Result<()> {
     })?;
     phase.store(true, Ordering::Release);
     wait(deadline, "established-flow revocation", || {
-        let text = console("fw-client-a");
+        let text = console("fw-client-a")?;
         ensure!(
             !text.contains("FW_CLIENT_FAIL"),
             "Linux client failed: {text}"
@@ -350,19 +386,7 @@ fn run() -> Result<()> {
         denied.load(Ordering::Relaxed) == 0,
         "forbidden service received traffic"
     );
-    ensure!(
-        !console("fw-client-b").contains("FW_CLIENT_B_ISOLATION_BREACH"),
-        "second client received cross-client traffic"
-    );
-    let console = console(NAME);
-    ensure!(
-        !console.contains("Fallback to a naive"),
-        "weak entropy fallback was used"
-    );
-    ensure!(
-        !console.contains("AIRLOCK_FIREWALL_STOP"),
-        "production firewall stopped: {console}"
-    );
+    check_consoles(&console("fw-client-b")?, &console(NAME)?)?;
     println!(
         "AIRLOCK_FIREWALL_LAB_PASS dns=ok tcp=ok udp=ok icmp=ok deny=ok isolation=ok spoof=ok tightening=ok"
     );
@@ -375,4 +399,15 @@ fn main() {
         eprintln!("AIRLOCK_FIREWALL_LAB_FAIL error={error:#}");
         std::process::exit(1);
     }
+}
+
+#[test]
+fn final_checks_require_readable_startup_evidence() {
+    let client = "FW_CLIENT_B_READY";
+    let firewall = "AIRLOCK_FIREWALL_EXECUTING";
+    assert!(check_consoles(client, firewall).is_ok());
+    assert!(check_consoles("", firewall).is_err());
+    assert!(check_consoles(client, "").is_err());
+    assert!(check_consoles(client, &format!("{firewall} AIRLOCK_FIREWALL_STOP")).is_err());
+    assert!(check_consoles(&format!("{client} FW_CLIENT_B_ISOLATION_BREACH"), firewall).is_err());
 }
