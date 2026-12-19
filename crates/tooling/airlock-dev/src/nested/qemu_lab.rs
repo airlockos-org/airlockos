@@ -365,6 +365,7 @@ impl Instance {
                 status = result.status,
                 log = log.display()
             );
+            airlock_fs::sync_published_parent(&candidate_root)?;
             ensure!(
                 airlock_nix_core::runtime::protocol::identity(&self.context.root)? == source,
                 "source changed during image build; retry from a stable commit"
@@ -402,6 +403,7 @@ impl Instance {
             "--out-link",
             image_root.to_str().context("image root path")?,
         ])?)?;
+        airlock_fs::sync_published_parent(&image_root)?;
         support::record(&self.directory.join("instance.json"), &record)?;
         let log = File::create(self.context.logs.join("qemu.log"))?;
         let mut command = self.runner(&record)?;

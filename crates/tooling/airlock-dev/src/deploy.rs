@@ -216,6 +216,7 @@ fn build(root: &Path, profile: Profile) -> Result<BuiltRelease> {
         ],
     )?;
     support::output(&mut pin)?;
+    airlock_fs::sync_published_parent(&logs.join("release"))?;
     let build = BuiltRelease { release, revisions };
     support::record(
         &logs.join("build.json"),
@@ -301,6 +302,7 @@ fn repair(root: &Path, profile: Profile, session: &mut Session) -> Result<BuiltR
         .current_dir(root)
         .env("AIRLOCK_HOST_REPAIR_SNAPSHOT", &path);
     let output = support::output(&mut command)?;
+    airlock_fs::sync_published_parent(&logs.join("release"))?;
     ensure!(
         clean(root)? == starting,
         "repository changed during the host repair build"
@@ -430,6 +432,7 @@ pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
                     .context("coordinator link")?,
             ],
         )?;
+        airlock_fs::sync_published_parent(&logs.join("machine-coordinator"))?;
         ensure!(
             clean(root)? == starting,
             "repository changed during coordinator build"

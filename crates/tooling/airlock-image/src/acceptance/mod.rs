@@ -977,11 +977,12 @@ fn assemble(
             .arg("--realise")
             .arg(result.as_str()),
     )?;
+    airlock_fs::sync_published_parent(final_link)?;
     ensure!(
         fs::read_link(final_link)? == Path::new(result.as_str()),
         "Nix published an unexpected image result"
     );
-    File::open(link_parent)?.sync_all()?;
+
     if let Some((path, record)) = manifest {
         atomic_json(&path, &record)?;
     }

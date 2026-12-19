@@ -202,6 +202,9 @@ impl Context {
             command.arg("--no-link");
         }
         let output = support::text(&mut command)?;
+        if let Some(link) = link {
+            airlock_fs::sync_published_parent(link)?;
+        }
         let source = output
             .lines()
             .rev()

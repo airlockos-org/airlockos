@@ -269,6 +269,7 @@ pub(crate) fn run(root: &Path, args: Args) -> Result<u8> {
             .args(["--indirect", "--realise"])
             .arg(image.as_str()),
     )?;
+    airlock_fs::sync_published_parent(&latest)?;
     ensure!(
         fs::read_link(&latest)? == Path::new(image.as_str()),
         "Unexpected published image result; USB was not written."
