@@ -174,10 +174,13 @@ impl CaptureOperation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureConnection {
-    /// GUI VM allowed to submit and open captures on the destination.
+    /// GUI VM allowed to submit captures on the destination.
     pub source: GuestName,
     /// Personal VM receiving the completed files.
     pub target: GuestName,
+    /// Also allow the sender to open or reveal received files.
+    #[serde(default)]
+    pub allow_open: bool,
 }
 
 /// Exact callers accepted by the receiving service in addition to Qubes policy.
@@ -186,12 +189,20 @@ pub struct CaptureConnection {
 pub struct CaptureReceiverConfig {
     /// Validated GUI identities; an empty list permits no caller.
     pub sources: Vec<GuestName>,
+    /// Importers additionally trusted to open or reveal received files.
+    #[serde(default)]
+    pub open_sources: Vec<GuestName>,
 }
 
 impl CaptureReceiverConfig {
     /// Checks the authenticated Qubes caller against the configured source identities.
-    pub fn permits(&self, caller: &str) -> bool {
-        self.sources.iter().any(|source| source.as_str() == caller)
+    pub fn permits(&self, caller: &str, operation: CaptureOperation) -> bool {
+        let listed = |source: &GuestName| source.as_str() == caller;
+        self.sources.iter().any(listed)
+            && match operation {
+                CaptureOperation::Import => true,
+                CaptureOperation::Open => self.open_sources.iter().any(listed),
+            }
     }
 }
 

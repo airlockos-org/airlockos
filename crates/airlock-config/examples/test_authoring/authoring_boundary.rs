@@ -67,16 +67,16 @@ fn export_snapshot(settings: &Value) -> Result<(), Box<dyn std::error::Error>> {
             let display = Vm::gui("capture-display", &target)?;
             display.add_module(desktop::gnome());
             target.set_gui(&display);
-            screen_capture::connect(&display, &target);
+            screen_capture::connect_with_open(&display, &target);
             machine.add(&display)?;
         }
         "capture-none" => gui.add_module(desktop::gnome()),
         "capture-shared" => {
             gui.add_module(desktop::gnome());
-            screen_capture::connect(&gui, &home);
+            screen_capture::connect_with_open(&gui, &home);
             let display = Vm::gui("capture-display", &home)?;
             display.add_module(desktop::gnome());
-            screen_capture::connect(&display, &home);
+            screen_capture::connect_with_open(&display, &home);
             machine.add(&display)?;
         }
         _ => return Err("unknown export variant".into()),

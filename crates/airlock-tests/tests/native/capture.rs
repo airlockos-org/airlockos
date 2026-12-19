@@ -422,22 +422,31 @@ fn capture_open_requires_the_matching_receipt_and_session() -> Result<()> {
     )?;
     let mut request = serde_json::to_vec(&json!({"id": receipt["id"], "action": "show"}))?;
     request.push(b'\n');
-    common::run(
-        capture
-            .command(
-                false,
-                &[
-                    "capture-open",
-                    "image",
-                    "--config",
-                    config.to_str().unwrap(),
-                ],
-            )
-            .env("QREXEC_REMOTE_DOMAIN", "capture-display")
-            .env("DISPLAY", ":stale"),
-        Some(request.clone()),
-    )?
-    .checked()?;
+    let open = || {
+        common::run(
+            capture
+                .command(
+                    false,
+                    &[
+                        "capture-open",
+                        "image",
+                        "--config",
+                        config.to_str().unwrap(),
+                    ],
+                )
+                .env("QREXEC_REMOTE_DOMAIN", "capture-display")
+                .env("DISPLAY", ":stale"),
+            Some(request.clone()),
+        )
+    };
+    let denied = open()?;
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("capture caller is not authorized"));
+    fs::write(
+        &config,
+        br#"{"sources":["capture-display"],"open_sources":["capture-display"]}"#,
+    )?;
+    open()?.checked()?;
     let calls = capture.calls()?;
     let last = calls.last().unwrap().as_array().unwrap();
     assert!(last.contains(&json!("org.freedesktop.FileManager1.ShowItems")));

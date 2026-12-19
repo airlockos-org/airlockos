@@ -865,8 +865,15 @@ fn capture_reconnection_does_not_mutate_frozen_artifacts() {
     let before = machine.finish().unwrap();
     let other = Vm::personal("other-files", &firewall, GiB(8)).unwrap();
     machine.add(&other).unwrap();
-    screen_capture::connect(&gui, &other);
+    let policy = screen_capture::policy(before.capture_connections());
+    assert!(policy.contains("airlock.CaptureImport +image"));
+    assert!(!policy.contains("airlock.CaptureOpen +"));
+    assert!(policy.contains("airlock.CaptureOpen * @anyvm @anyvm deny"));
+    screen_capture::connect_with_open(&gui, &other);
     let after = machine.finish().unwrap();
+    assert!(
+        screen_capture::policy(after.capture_connections()).contains("airlock.CaptureOpen +image")
+    );
     assert_eq!(before.capture_connections()[0].target.as_str(), "usr-home");
     assert_eq!(
         after.capture_connections()[0].target.as_str(),

@@ -403,7 +403,7 @@ fn capture_connections_control_contracts_policy_and_authorization() -> Result<()
             .unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(receiver)?,
-            json!({"sources":sources})
+            json!({"sources":sources, "open_sources":sources})
         );
         for service in ["airlock.CaptureImport", "airlock.CaptureOpen"] {
             assert!(

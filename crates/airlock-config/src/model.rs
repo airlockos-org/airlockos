@@ -258,6 +258,8 @@ impl VmModule {
 
 /// Destination identity retained without creating GUI/application ownership cycles.
 struct CaptureTarget {
+    /// Whether the sender may also open received captures.
+    allow_open: bool,
     /// External identity retained for diagnostics if an unregistered handle expires.
     name: VmName,
     /// Exact declaration whose membership must be checked at finalization.
@@ -272,8 +274,9 @@ impl VmHandle<Gui> {
 
     /// Selects the personal VM receiving captures; finalization configures both endpoints.
     /// Reassignment replaces the previous connection for subsequent snapshots.
-    pub(crate) fn capture_to(&self, target: &VmHandle<Personal>) {
+    pub(crate) fn capture_to(&self, target: &VmHandle<Personal>, allow_open: bool) {
         *self.reference.definition.capture.borrow_mut() = Some(CaptureTarget {
+            allow_open,
             name: target.name().clone(),
             definition: Rc::downgrade(&target.reference.definition),
         });
@@ -1531,6 +1534,7 @@ impl Machine {
                 }
 
                 captures.push(CaptureConnection {
+                    allow_open: target.allow_open,
                     source: definition.name.clone(),
                     target: target.name.clone(),
                 });

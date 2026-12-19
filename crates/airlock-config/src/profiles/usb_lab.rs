@@ -24,7 +24,7 @@ pub fn machine(firewall_diagnostics: bool) -> Result<MachineSnapshot, AuthoringE
 
     let gui = Vm::physical_gui("sys-gui", &home)?;
     gui.add_module(crate::components::desktop::gnome());
-    crate::components::screen_capture::connect(&gui, &home);
+    crate::components::screen_capture::connect_with_open(&gui, &home);
     machine.add(&gui)?;
 
     let controller = Vm::controller("sys-ctrl", &firewall, GiB(32))?;

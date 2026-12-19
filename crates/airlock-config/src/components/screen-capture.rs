@@ -16,12 +16,17 @@ use rusix::{
 /// Installed receiver contract checked against Qubes' authenticated caller identity.
 const RECEIVER_CONFIG_PATH: &str = "/etc/airlock/capture-receiver.json";
 
-/// Connects completed captures from a GNOME GUI VM to a personal VM.
+/// Allows a GNOME GUI VM to deliver captures without opening them.
 /// Finalization checks both declarations, installs both endpoints and derives Qubes
 /// policy. Reconnecting the same source replaces its destination for future snapshots.
 /// No files, services or permissions are changed until the generated system is deployed.
 pub fn connect(source: &VmHandle<Gui>, target: &VmHandle<Personal>) {
-    source.capture_to(target);
+    source.capture_to(target, false);
+}
+
+/// Like [connect], additionally allowing the GUI to open or reveal received captures.
+pub fn connect_with_open(source: &VmHandle<Gui>, target: &VmHandle<Personal>) {
+    source.capture_to(target, true);
 }
 
 /// Installs endpoint contributions after every connection has passed membership checks.
@@ -46,7 +51,15 @@ pub(crate) fn configure(vms: &mut [VmSnapshot], connections: &[CaptureConnection
             .map(|connection| connection.source.clone())
             .collect::<Vec<_>>();
         if !sources.is_empty() {
-            vm.modules.push(receiver(CaptureReceiverConfig { sources }));
+            let open_sources = connections
+                .iter()
+                .filter(|c| c.target == vm.name && c.allow_open)
+                .map(|c| c.source.clone())
+                .collect();
+            vm.modules.push(receiver(CaptureReceiverConfig {
+                sources,
+                open_sources,
+            }));
         }
     }
 }
@@ -58,6 +71,9 @@ pub fn policy(connections: &[CaptureConnection]) -> String {
     let mut text = String::new();
     for connection in connections {
         for operation in CaptureOperation::ALL {
+            if matches!(operation, CaptureOperation::Open) && !connection.allow_open {
+                continue;
+            }
             for kind in CaptureKind::ALL {
                 text.push_str(&format!(
                     "{service} +{kind} {source} {target} allow\n",
@@ -129,7 +145,7 @@ fn contract_assertion(inputs: &ModuleContext, file: &str, expected: String) -> N
     }
 }
 
-/// Installs the receiver contract and the two narrow Qubes service entry points.
+/// Installs the receiver contract and the granted Qubes service entry points.
 fn receiver(config: CaptureReceiverConfig) -> NixosModule {
     NixosModule::with_arguments([machine_source::ARGUMENT], |inputs| {
         let workspace = airlock_build::Workspace::new(rusix::interop::NixPath::from_expression(
@@ -154,6 +170,9 @@ fn receiver(config: CaptureReceiverConfig) -> NixosModule {
             },
         )];
         for operation in CaptureOperation::ALL {
+            if matches!(operation, CaptureOperation::Open) && config.open_sources.is_empty() {
+                continue;
+            }
             files.push((
                 format!("qubes-rpc/{service}", service = operation.service()),
                 nix_record! {

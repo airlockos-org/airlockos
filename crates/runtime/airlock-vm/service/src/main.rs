@@ -21,7 +21,7 @@ mod worker;
 
 mod nix;
 
-use airlock_machine_core::services::CaptureReceiverConfig;
+use airlock_machine_core::services::{CaptureOperation, CaptureReceiverConfig};
 use airlock_vm_service::capture::{self, Kind};
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
@@ -104,16 +104,17 @@ enum Action {
 
 /// Requires an authenticated Qubes caller allowed by the installed receiver contract.
 /// Configured files fail closed on read or decoding errors; calls without a file use sys-gui.
-fn authorize_capture(path: Option<&std::path::Path>) -> Result<()> {
+fn authorize_capture(operation: CaptureOperation, path: Option<&std::path::Path>) -> Result<()> {
     let config: CaptureReceiverConfig = match path {
         Some(path) => airlock_nix_core::state::parse_json(&std::fs::read(path)?, path)?,
         None => CaptureReceiverConfig {
             sources: vec!["sys-gui".parse()?],
+            open_sources: vec![],
         },
     };
     let caller = std::env::var("QREXEC_REMOTE_DOMAIN")?;
     ensure!(
-        config.permits(&caller),
+        config.permits(&caller, operation),
         "capture caller is not authorized: {caller}"
     );
     Ok(())
@@ -208,12 +209,12 @@ fn run(args: Args) -> Result<()> {
             anyhow::bail!("icon was not found")
         }
         Action::CaptureReceive { kind, config } => {
-            authorize_capture(config.as_deref())?;
+            authorize_capture(CaptureOperation::Import, config.as_deref())?;
             let receipt = capture::receive(kind, &mut io::stdin().lock())?;
             println!("{}", serde_json::to_string(&receipt)?);
         }
         Action::CaptureOpen { kind, config } => {
-            authorize_capture(config.as_deref())?;
+            authorize_capture(CaptureOperation::Open, config.as_deref())?;
             capture::open_received(kind, &mut io::stdin().lock())?;
         }
     }
