@@ -645,6 +645,8 @@ fn configuration_domain_references_gate_archive_and_apply() -> Result<()> {
             config.data["domains"] = json!(domains);
             config.pack()?;
             let result = if archive {
+                let retained = config.path("logs/config-candidate-validated.tar");
+                fs::write(&retained, "previous")?;
                 let output = common::run(
                     &mut config.command(
                         "archive",
@@ -657,6 +659,14 @@ fn configuration_domain_references_gate_archive_and_apply() -> Result<()> {
                     None,
                 )?;
                 assert_eq!(output.status.success(), reason.is_empty());
+                if reason.is_empty() {
+                    assert_eq!(
+                        fs::read(&retained)?,
+                        fs::read(config.path("candidate.tar"))?
+                    );
+                } else {
+                    assert_eq!(fs::read(&retained)?, b"previous");
+                }
                 config.read("logs/config-archive.json")?
             } else {
                 config.apply(reason.is_empty())?

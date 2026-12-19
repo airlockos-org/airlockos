@@ -88,9 +88,12 @@ pub(super) fn failure_reason(path: &Path) -> Option<String> {
 }
 
 /// Require exact original source, complete successful evidence and bound evaluated artifacts.
-fn verify(operation: &mut Operation, submitted: &SubmittedConfiguration) -> Result<Candidate> {
-    let archive = operation.file("config-candidate-validated.tar");
-    let candidate = Candidate::load(operation, &archive, submitted, None)?;
+fn verify(
+    operation: &mut Operation,
+    archive: &Path,
+    submitted: &SubmittedConfiguration,
+) -> Result<Candidate> {
+    let candidate = Candidate::load(operation, archive, submitted, None)?;
     candidate.copy_evidence(operation, "config-candidate")?;
     references::validate(
         &operation.file("config-candidate-topology.json"),
@@ -149,16 +152,25 @@ pub(super) fn execute(request: Request) -> Result<()> {
         let source = candidate::submitted(&staged)?;
         commit = source.commit.to_string();
         submitted = Some(source);
+        let pending = tempfile::NamedTempFile::new_in(&operation.directory)?.into_temp_path();
         operation.rpc(
             validator,
             &validate,
             Some(&staged),
-            &validated,
+            &pending,
             &operation.file("config-candidate-validate.stderr.log"),
         )?;
         let candidate = verify(
             &mut operation,
+            &pending,
             submitted.as_ref().context("missing original submission")?,
+        )?;
+        airlock_fs::replace_prepared(
+            &validated,
+            airlock_fs::ParentSymlinks::Follow,
+            fs::metadata(&pending)?.permissions(),
+            pending,
+            || Ok(()),
         )?;
         validated_candidate_sha256 = Some(candidate.archive_hash().clone());
         if !request.validate_only {
