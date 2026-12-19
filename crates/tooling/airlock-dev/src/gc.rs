@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
-    os::unix::fs::{MetadataExt, symlink},
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -509,9 +509,11 @@ fn publish(directory: &Path, roots: &BTreeMap<PathBuf, (String, String)>) -> Res
             .collect::<String>();
         let digest = support::digest(logical.as_os_str().as_encoded_bytes());
         let name = format!("{name}-{hash}", hash = &digest[..16]);
-        let temporary = tempfile::tempdir_in(directory)?;
-        symlink(logical, temporary.path().join("root"))?;
-        fs::rename(temporary.path().join("root"), directory.join(&name))?;
+        airlock_fs::replace_symlink(
+            &directory.join(&name),
+            logical,
+            airlock_fs::ParentSymlinks::Follow,
+        )?;
         names.insert(name.clone());
         writeln!(
             manifest,
@@ -747,6 +749,30 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A later publication failure must leave the earlier root complete and skip pruning.
+    #[test]
+    fn partial_root_refresh_keeps_unprocessed_roots() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let directory = temporary.path();
+        let first = PathBuf::from("/nix/store/a");
+        let mut roots = BTreeMap::from([(first.clone(), ("first".into(), "test".into()))]);
+        publish(directory, &roots)?;
+        let link = entries(directory)?
+            .into_iter()
+            .find(|entry| entry.path().is_symlink())
+            .unwrap()
+            .path();
+        fs::remove_file(&link)?;
+        std::os::unix::fs::symlink("previous", &link)?;
+        let old = directory.join("old");
+        std::os::unix::fs::symlink("retained", &old)?;
+        roots.insert("/nix/store/b".into(), ("b".repeat(256), "test".into()));
+        assert!(publish(directory, &roots).is_err());
+        assert_eq!(fs::read_link(link)?, first);
+        assert_eq!(fs::read_link(old)?, Path::new("retained"));
+        Ok(())
+    }
+
     /// Routine GC retains complete recent fragments and lets an aged packer cache expire.
     #[test]
     fn fragment_cache_roots_expire_without_accepting_incomplete_outputs() -> Result<()> {
@@ -782,7 +808,7 @@ mod tests {
         let temporary = tempfile::tempdir()?;
         let nested = temporary.path().join("actual/nested");
         fs::create_dir_all(&nested)?;
-        symlink(&nested, temporary.path().join("alias"))?;
+        std::os::unix::fs::symlink(&nested, temporary.path().join("alias"))?;
         assert_eq!(
             canonical(&temporary.path().join("alias/../missing"))?,
             temporary.path().join("actual/missing")
