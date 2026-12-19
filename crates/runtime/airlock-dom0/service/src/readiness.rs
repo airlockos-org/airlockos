@@ -577,6 +577,14 @@ pub(crate) fn start_providers() -> Result<()> {
     let mut started = Vec::new();
     let mut failed = Vec::new();
     for name in &providers {
+        if let Some(parent) = declared.domains[name].provider()
+            && providers.contains(&parent)
+            && !started.contains(&&parent)
+        {
+            writeln!(log, "{name} blocked by unavailable NetVM {parent}")?;
+            failed.push(name);
+            continue;
+        }
         let output = capture(
             &mut log,
             "AIRLOCK_START_QUBE_READY",

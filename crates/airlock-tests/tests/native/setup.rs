@@ -777,6 +777,30 @@ fn provider_startup_selects_autostart_network_providers() -> Result<()> {
         actual,
         vec![json!("sys-net"), json!("sys-none"), json!("sys-firewall")]
     );
+    // A failed parent blocks the entire chain but not independent providers.
+    desired["domains"]["sys-vpn"]["prefs"]["autostart"] = json!(true);
+    desired["domains"]["sys-vpn"]["netvm"] = json!("sys-firewall");
+    fs::write(peers.path("topology.json"), serde_json::to_vec(&desired)?)?;
+    peers.rules(
+        "airlock-start-qube-ready",
+        json!([{"prefix":["sys-net"],"exit":1},{}]),
+    )?;
+    peers.environment(&mut command)?;
+    let before = peers.calls()?.len();
+    assert!(!common::run(&mut command, None)?.status.success());
+    let report = peers.read("logs/start-network-providers.json")?;
+    assert_eq!(
+        report["failed"],
+        json!(["sys-net", "sys-firewall", "sys-vpn"])
+    );
+    assert_eq!(report["started_or_running"], json!(["sys-none"]));
+    assert_eq!(
+        peers.calls()?[before..]
+            .iter()
+            .map(|c| c["args"][0].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("sys-net"), json!("sys-none")]
+    );
     Ok(())
 }
 
