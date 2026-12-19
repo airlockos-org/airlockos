@@ -217,7 +217,25 @@ fn capture_import_resumes_a_reserved_receipt() -> Result<()> {
         id = header["id"].as_str().unwrap()
     ));
     fs::create_dir_all(record.parent().unwrap())?;
-    fs::write(record, serde_json::to_vec(&receipt)?)?;
+    fs::write(&record, serde_json::to_vec(&receipt)?)?;
+    assert_eq!(capture.receive(&wire)?, receipt);
+
+    // An unreadable reservation must not advance to a second destination.
+    fs::remove_file(&destination)?;
+    std::os::unix::fs::symlink("unavailable", &destination)?;
+    capture.run(
+        false,
+        &["capture-receive", "image"],
+        Some(wire.clone()),
+        false,
+    )?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&record)?)?,
+        receipt
+    );
+    assert_eq!(files(&capture.directory("image", false))?.len(), 1);
+    fs::remove_file(&destination)?;
+    // A genuinely missing reservation can still be filled.
     assert_eq!(capture.receive(&wire)?, receipt);
     assert_eq!(files(&capture.directory("image", false))?, [destination]);
     Ok(())
@@ -283,12 +301,13 @@ fn capture_sender_retries_only_its_bound_destination() -> Result<()> {
     fs::create_dir_all(source.parent().unwrap())?;
     fs::write(&source, b"finished capture")?;
     fs::write(capture.path("failure"), b"")?;
-    capture.run(
+    let attempt = capture.run(
         true,
         &["enqueue", "image", source.to_str().unwrap()],
         None,
         true,
     )?;
+    assert!(String::from_utf8_lossy(&attempt.stderr).contains("unconfirmed"));
     let pending = capture.pending("usr-home")?;
     assert_eq!(pending.len(), 1);
     assert!(source.exists());

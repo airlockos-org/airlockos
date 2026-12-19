@@ -166,7 +166,12 @@ fn existing(receipt: &Receipt, metadata: &Header, kind: Kind, directory: &Path) 
         Ok(mut file) => {
             Ok(file.metadata()?.len() == metadata.size && hash(&mut file)? == metadata.sha256)
         }
-        Err(_) => Ok(false),
+        Err(error)
+            if error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error.context("cannot reconcile prior capture receipt")),
     }
 }
 

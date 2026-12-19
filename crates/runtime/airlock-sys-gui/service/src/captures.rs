@@ -179,8 +179,10 @@ fn pending(root: &Path) -> Result<Vec<PathBuf>> {
 fn drain(target: &GuestName) -> Result<()> {
     let root = sender_root(target)?;
     let _guard = support::lock(&root, "sender", "deliver pending completed captures")?;
-    let mut failed = false;
+    let mut unconfirmed = false;
+    let mut cleanup = false;
     for path in pending(&root)? {
+        let mut acknowledged = false;
         let result = (|| -> Result<()> {
             let job: Job = support::read(&path)?.context("pending capture disappeared")?;
             capture::digest_id(&job.id)?;
@@ -194,20 +196,30 @@ fn drain(target: &GuestName) -> Result<()> {
                     receipt.id == job.id && receipt.kind == job.kind,
                     "invalid saved acknowledgement"
                 );
+                acknowledged = true;
             } else {
-                support::save(&sent, &deliver(&job, target)?)?;
+                let receipt = deliver(&job, target)?;
+                acknowledged = true;
+                support::save(&sent, &receipt)?;
             }
             fs::remove_file(&path)?;
             support::sync(path.parent().context("pending record has no directory")?)
         })();
         if let Err(error) = result {
-            failed = true;
+            if acknowledged {
+                cleanup = true;
+            } else {
+                unconfirmed = true;
+            }
             eprintln!("{}: {error:#}", path.display());
         }
     }
-    if failed {
+    if cleanup {
+        notify("Delivery confirmed, but local capture bookkeeping could not be completed.");
+    }
+    if unconfirmed {
         notify(&format!(
-            "Some captures could not be delivered to {target}. They remain in sys-gui; retry at next login or capture."
+            "Delivery of some captures to {target} is unconfirmed. Local copies remain in sys-gui for retry."
         ));
     }
     Ok(())
@@ -296,7 +308,7 @@ fn open(kind: Kind, filename: PathBuf, target: GuestName, action: OpenAction) ->
     )?;
     if receipt.is_none_or(|v| v.id != id || v.kind != kind) {
         notify(
-            "This capture has not been delivered. Completed captures remain in sys-gui for retry.",
+            "Delivery of this capture is unconfirmed. Completed captures remain in sys-gui for retry.",
         );
         return Ok(());
     }
