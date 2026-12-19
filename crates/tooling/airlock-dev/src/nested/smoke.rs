@@ -135,10 +135,18 @@ fn download(url: &str) -> Result<PathBuf> {
     );
     fs::create_dir_all(&directory)?;
     let destination = directory.join(name);
+    // Only one curl may resume this partial file, even while it becomes the final entry.
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(directory.join(format!(".{name}.lock")))?;
+    lock.lock()?;
     if destination
         .metadata()
         .is_ok_and(|metadata| metadata.len() > 0)
     {
+        airlock_fs::sync_published_parent(&destination)?;
         return Ok(destination);
     }
     let partial = destination.with_file_name(format!("{name}.part"));
@@ -148,9 +156,21 @@ fn download(url: &str) -> Result<PathBuf> {
         command.args(["--continue-at", "-"]);
     }
     support::output(command.arg("--output").arg(&partial).arg(url))?;
-    fs::set_permissions(&partial, fs::Permissions::from_mode(0o644))?;
-    fs::rename(partial, &destination)?;
+    publish_download(&destination, &partial)?;
     Ok(destination)
+}
+
+/// Leave interrupted curl output available for resume until the download completes.
+fn publish_download(destination: &Path, partial: &Path) -> Result<()> {
+    ensure!(partial.metadata()?.len() > 0, "empty bootstrap download");
+    airlock_fs::replace_prepared(
+        destination,
+        airlock_fs::ParentSymlinks::Follow,
+        fs::Permissions::from_mode(0o644),
+        tempfile::TempPath::try_from_path(partial)?,
+        || Ok(()),
+    )?;
+    Ok(())
 }
 
 /// Cache only missing explicitly selected bootstrap assets; downloaded content is still verified in dom0.
@@ -863,6 +883,26 @@ pub(super) fn execute(context: &Context) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An empty download cannot displace a cache entry, and readers keep the old bytes.
+    #[test]
+    fn cache_requires_complete_download() -> Result<()> {
+        let cache = tempfile::tempdir()?;
+        let path = cache.path().join("key");
+        let partial = cache.path().join("key.part");
+        let previous = cache.path().join("previous");
+        fs::write(&path, "old")?;
+        fs::hard_link(&path, &previous)?;
+        fs::write(&partial, "")?;
+        assert!(publish_download(&path, &partial).is_err());
+        assert_eq!(fs::read(&path)?, b"old");
+        fs::write(&partial, "new")?;
+        publish_download(&path, &partial)?;
+        assert_eq!(fs::read(path)?, b"new");
+        assert_eq!(fs::read(previous)?, b"old");
+        assert!(!partial.exists());
+        Ok(())
+    }
 
     /// Scope cleanup cancels the process it owns while an explicit keep request leaves it alive.
     #[test]
