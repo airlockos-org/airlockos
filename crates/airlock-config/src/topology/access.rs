@@ -2,6 +2,14 @@
 
 use rusix::{interop::raw::NixValue, nix_record, nix_text, nixos::ModuleContext};
 
+/// Each operation has a distinct caller list, empty until an administrator grants it.
+pub(super) const GRANTS: [(&str, &str, &str); 4] = [
+    ("statusService", "status", "statusCallers"),
+    ("checkService", "check", "checkCallers"),
+    ("applyService", "apply", "applyCallers"),
+    ("rollbackService", "rollback", "rollbackCallers"),
+];
+
 /// Install the configuration controller's exact RPC handlers and bootstrap-owned policy.
 pub(super) fn configuration(
     context: &ModuleContext,
@@ -35,40 +43,21 @@ pub(super) fn configuration(
         }
         rules.push(deny(service));
     }
-    let submitters = NixValue::builtin("map")
-        .call(NixValue::function(|submitter| {
-            NixValue::concat_text(
-                [
-                    "statusService",
-                    "checkService",
-                    "applyService",
-                    "rollbackService",
-                ]
-                .map(|service| {
-                    nix_text!(
-                        r#"
-                {service} * {submitter} dom0 allow
-            "#,
-                        service = access.clone().select(service),
-                        submitter = submitter.clone(),
-                    )
-                    .into()
-                }),
-            )
-        }))
-        .call(access.clone().select("allowedSubmitters"));
-    rules.push(
-        NixValue::builtin("concatStringsSep")
-            .call("")
-            .call(submitters),
-    );
-    for (setting, operation) in [
-        ("statusService", "status"),
-        ("checkService", "check"),
-        ("applyService", "apply"),
-        ("rollbackService", "rollback"),
-    ] {
+    for (setting, operation, callers) in GRANTS {
         let service = access.clone().select(setting);
+        let allowed = NixValue::builtin("map")
+            .call(NixValue::function(|caller| {
+                nix_text!(
+                    r#"
+                {service} + {caller} dom0 allow
+            "#,
+                    service = service.clone(),
+                    caller = caller,
+                )
+                .into()
+            }))
+            .call(access.clone().select(callers));
+        rules.push(NixValue::builtin("concatStringsSep").call("").call(allowed));
         let handler = context
             .pkgs
             .clone()
@@ -118,4 +107,21 @@ fn deny(service: NixValue) -> NixValue {
         service = service,
     )
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Separate service handlers must never share a caller option.
+    #[test]
+    fn independent_configuration_grants() {
+        let mut keys = BTreeSet::new();
+        for (service, operation, callers) in GRANTS {
+            assert!(keys.insert(callers));
+            assert_eq!(service, format!("{operation}Service"));
+            assert_eq!(callers, format!("{operation}Callers"));
+        }
+    }
 }

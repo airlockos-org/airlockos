@@ -52,24 +52,24 @@ pub(super) fn declarations(lib: &NixValue) -> NixValue {
         startup.push((name, options));
     }
 
-    let mut access = vec![
-        (
-            "enable",
-            schema.option(
-                boolean,
-                Some(false.into()),
-                "Install dom0-mediated configuration transport policy.",
-            ),
+    let mut access = vec![(
+        "enable",
+        schema.option(
+            boolean,
+            Some(false.into()),
+            "Install dom0-mediated configuration transport policy.",
         ),
-        (
-            "allowedSubmitters",
+    )];
+    for (_, operation, callers) in super::access::GRANTS {
+        access.push((
+            callers,
             schema.option(
-                schema.list(string.clone()),
+                schema.list(schema.matching("[A-Za-z][A-Za-z0-9_.-]*")),
                 Some(NixValue::list([])),
-                "VMs allowed to request status, validation, application and rollback through dom0.",
+                &format!("VMs permitted to request configuration {operation} through dom0."),
             ),
-        ),
-    ];
+        ));
+    }
     for (name, default, purpose) in [
         (
             "currentExportService",
