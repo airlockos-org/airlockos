@@ -57,7 +57,7 @@ impl Coordinator {
             Duration::from_secs(600),
             &[],
         )?;
-        fs::File::open(roots)?.sync_all()?;
+        airlock_fs::sync_published_parent(&roots.join(name))?;
         Ok(())
     }
 

@@ -117,6 +117,9 @@ impl Coordinator {
             &request,
             root.to_str().context("invalid retention root path")?,
         )?;
+        if !root.as_os_str().is_empty() {
+            airlock_fs::sync_published_parent(&root)?;
+        }
         Ok(())
     }
 }

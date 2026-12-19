@@ -95,6 +95,24 @@ fn publish<E, T>(
     })
 }
 
+/// Confirm the directory entry after an external publisher such as Nix has
+/// installed a link at its registered path, or on retry after a failed barrier.
+///
+/// The caller is responsible for checking the target and keeping the parent
+/// stable. This only syncs the directory, never the referenced file.
+pub fn sync_published_parent(path: &Path) -> Result<(), ReplaceError<Infallible>> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| ReplaceError::PublishedButNotDurable {
+            path: path.to_owned(),
+            source,
+        })
+}
+
 /// Atomically replace the link at `path` and sync its parent before returning success.
 ///
 /// The parent must exist and remain stable. The target is stored verbatim, so relative
@@ -264,6 +282,24 @@ mod tests {
         io::Write,
         os::unix::fs::{MetadataExt, PermissionsExt},
     };
+
+    /// A failed reopen after external publication must preserve the visible outcome.
+    #[test]
+    fn external_publication_reports_uncertainty_until_retry() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let parent = root.path().join("roots");
+        let link = parent.join("release");
+        fs::create_dir(&parent)?;
+        symlink("target", &link)?;
+        let moved = root.path().join("moved");
+        fs::rename(&parent, &moved)?;
+        assert!(matches!(sync_published_parent(&link),
+            Err(ReplaceError::PublishedButNotDurable { path, .. }) if path == link));
+        fs::rename(moved, parent)?;
+        sync_published_parent(&link).unwrap();
+        assert_eq!(fs::read_link(link)?, Path::new("target"));
+        Ok(())
+    }
 
     /// A failed directory barrier must report the already visible replacement.
     #[test]

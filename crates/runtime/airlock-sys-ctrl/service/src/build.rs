@@ -143,6 +143,8 @@ fn build_release(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Res
             && physical(release.as_str()).join("release.json").is_file()
             && fs::read_link(&link).ok().as_deref() == Some(Path::new(release.as_str()))
         {
+            airlock_fs::sync_published_parent(&link)
+                .map_err(|error| Error::Message(error.to_string()))?;
             manifest(release, grant)?;
             grant.check(lock)?;
             saved.build_seconds = start.elapsed().as_secs_f64();
@@ -180,6 +182,11 @@ fn build_release(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Res
         ],
     )?;
 
+    airlock_fs::sync_published_parent(&link).map_err(|error| Error::Message(error.to_string()))?;
+    require(
+        fs::read_link(&link)? == Path::new(release.as_str()),
+        "unexpected release retention link",
+    )?;
     records::save(
         store,
         &build_name,

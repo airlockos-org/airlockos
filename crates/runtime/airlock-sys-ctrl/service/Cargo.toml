@@ -12,6 +12,7 @@ name = "airlock-sys-ctrl-service"
 path = "src/main.rs"
 
 [dependencies]
+airlock-fs = { path = "../../../airlock-common/fs" }
 airlock-firewall-parameters = { path = "../../../airlock-common/firewall-parameters" }
 airlock-machine-core = { path = "../../../airlock-common/machine", features = ["controller-job"] }
 airlock-nix-core = { path = "../../../airlock-common/nix", features = ["runtime", "job-writer", "artifacts"] }

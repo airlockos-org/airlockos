@@ -338,7 +338,7 @@ impl Receiver {
             Some(Duration::from_secs(120)),
         )?
         .checked("pin transport release")?;
-        fs::File::open(self.state.join("roots"))?.sync_all()?;
+        airlock_fs::sync_published_parent(&root)?;
         let mut timings = binding.timings;
         timings
             .inventory_validation_seconds
