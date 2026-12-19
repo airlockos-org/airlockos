@@ -59,6 +59,11 @@ fn generated_cleanup_preserves_all_workdirs_when_an_alternate_vm_is_running() ->
 
     child.0.kill()?;
     child.0.wait()?;
+    let launch = fs::File::open(temporary.path().join("data"))?;
+    launch.lock_shared()?;
+    assert!(!common::run(&mut command(), None)?.status.success());
+    assert!(selected.join("disk.qcow2").exists());
+    drop(launch);
     common::run(&mut command(), None)?.checked()?;
     assert!(!selected.exists());
     assert!(!alternate.exists());
@@ -187,6 +192,15 @@ fn guarded_gc_retains_structured_roots_and_preserves_store_selection() -> Result
     fs::create_dir(store.join(fragment))?;
     fs::write(store.join(fragment).join("metadata.json"), "{}")?;
     fs::write(store.join(fragment).join("object.tar"), "tar")?;
+    let launch = fs::File::open(&data)?;
+    launch.lock_shared()?;
+    let blocked = common::run(
+        command(&peers, "run")?.env_remove("AIRLOCK_GC_ALLOW_RUNNING_VM"),
+        None,
+    )?;
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("VM launch or maintenance"));
+    drop(launch);
     for mode in ["run", "auto"] {
         let mut command = command(&peers, mode)?;
         command.env("AIRLOCK_GC_AUTO_THRESHOLD_GIB", "0");

@@ -464,6 +464,8 @@ impl Instance {
 
     /// Reset only generated writable state while the owned QEMU monitor is unavailable.
     fn reset(&self) -> Result<()> {
+        let _instance =
+            crate::vm_lifecycle::Instance::acquire(&airlock_dev_paths::root()?, &self.directory)?;
         ensure!(
             self.monitor()?.is_none(),
             "stop the instance before resetting its disk"

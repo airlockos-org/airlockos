@@ -117,7 +117,7 @@ pub(crate) fn execute(root: &Path, mode: Mode) -> Result<()> {
     let nix = environment.path("AIRLOCK_NIX_ROOT", data.join("nix-root"));
     let protected = [
         root.to_owned(),
-        data,
+        data.clone(),
         nix.clone(),
         PathBuf::from("/nix"),
         PathBuf::from("/nix/store"),
@@ -154,12 +154,16 @@ pub(crate) fn execute(root: &Path, mode: Mode) -> Result<()> {
         std::io::stdout().write_all(&output.stdout)?;
         return Ok(());
     }
-    if matches!(mode, Mode::VmDisks | Mode::VmWorkdirs) {
+    let _maintenance = if matches!(mode, Mode::VmDisks | Mode::VmWorkdirs) {
+        let guard = crate::vm_lifecycle::maintenance(&data)?;
         ensure!(
             !gc::vm_running(&vm)?,
             "refusing cleanup while an Airlock QEMU VM appears to be running"
         );
-    }
+        Some(guard)
+    } else {
+        None
+    };
     match mode {
         Mode::VmDisks => {
             for entry in children(&vm)? {

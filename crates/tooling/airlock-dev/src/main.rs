@@ -23,6 +23,8 @@ mod gc;
 
 mod cleanup;
 
+mod vm_lifecycle;
+
 mod build_budget;
 
 mod build_log;

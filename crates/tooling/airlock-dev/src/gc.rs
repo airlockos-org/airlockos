@@ -629,10 +629,16 @@ pub(crate) fn execute(root: &Path, mode: Mode) -> Result<()> {
     let logs = airlock_dev_paths::path("AIRLOCK_LOG_DIR", "logs")?;
     let vm = env.path("AIRLOCK_VM_DIR", data.join("vm"));
     let links = env.path("AIRLOCK_RESULT_LINK_DIR", data.join("result-links"));
-    ensure!(
-        enabled("AIRLOCK_GC_ALLOW_RUNNING_VM") || !vm_running(&vm)?,
-        "refusing to GC while an Airlock QEMU VM appears to be running"
-    );
+    let _maintenance = if enabled("AIRLOCK_GC_ALLOW_RUNNING_VM") {
+        None
+    } else {
+        let guard = crate::vm_lifecycle::maintenance(&data)?;
+        ensure!(
+            !vm_running(&vm)?,
+            "refusing to GC while an Airlock QEMU VM appears to be running"
+        );
+        Some(guard)
+    };
     let threshold: u64 = std::env::var("AIRLOCK_GC_AUTO_THRESHOLD_GIB")
         .unwrap_or_else(|_| "150".into())
         .parse()

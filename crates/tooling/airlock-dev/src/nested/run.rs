@@ -1,7 +1,7 @@
 //! QEMU image/overlay preparation; upstream QEMU and Nix retain their existing roles.
 
 use super::*;
-use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+use std::os::unix::fs::PermissionsExt;
 
 /// Delete only a generated file or symlink, refusing a directory at a selected state path.
 pub(super) fn remove(path: &Path) -> Result<()> {
@@ -105,7 +105,8 @@ pub(super) fn execute(context: &Context) -> Result<u8> {
                 .any(|flag| ["vmx", "svm"].contains(&flag))),
         "CPU does not expose vmx or svm"
     );
-    fs::create_dir_all(&directory)?;
+    let _instance =
+        crate::vm_lifecycle::Instance::acquire(&airlock_dev_paths::root()?, &directory)?;
     fs::create_dir_all(&links)?;
     let output_link = directory.join(format!("{attribute}-result"));
     let (logical, physical) = if skip {
@@ -289,5 +290,7 @@ pub(super) fn execute(context: &Context) -> Result<u8> {
     );
     use std::io::Write;
     std::io::stdout().flush()?;
-    Err(command.exec().into())
+    // Keep the lock owner alive across the store wrapper and QEMU. Exec
+    // would discard the close-on-exec descriptors before QEMU opens its disk.
+    Ok(command.status()?.code().unwrap_or(1).try_into()?)
 }
