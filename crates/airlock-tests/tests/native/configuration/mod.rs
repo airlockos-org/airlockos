@@ -989,6 +989,29 @@ fn configuration_control_cannot_execute_submitted_archive_content() -> Result<()
     Ok(())
 }
 
+/// Loss of the relative rollback result must block another profile step.
+#[test]
+fn configuration_rollback_blocks_uncertain_relative_retry() -> Result<()> {
+    let config = Config::new()?;
+    symlink(
+        config.path("candidate/dom0-system"),
+        config.path("profiles/host-system"),
+    )?;
+    for _ in 0..2 {
+        let result = common::run(&mut config.command("control", &["rollback"])?, None)?;
+        assert!(!result.status.success());
+    }
+    assert_eq!(
+        config
+            .calls()?
+            .iter()
+            .filter(|call| call["command"] == "nix-env")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
 /// A failed rollback record blocks activation. A successful update preserves old readers and
 /// supplies the exact generation that rollback must restore, even after interrupted activation.
 #[test]
@@ -1003,6 +1026,17 @@ fn configuration_control_rollback_uses_the_recorded_host_generation() -> Result<
         "enable": true, "source": "dom0-system", "source_ref": null, "switch_action": "switch"
     });
     config.pack()?;
+
+    // A dangling profile must never be classified as a clean first installation.
+    fs::remove_file(&profile)?;
+    symlink(config.path("missing"), &profile)?;
+    fs::write(&record, "/older")?;
+    let failed = common::run(&mut config.command("apply", &["--apply"])?, None)?;
+    assert!(!failed.status.success());
+    assert_eq!(fs::read_link(&profile)?, config.path("missing"));
+    fs::remove_file(&profile)?;
+    fs::remove_file(&record)?;
+    symlink(&previous, &profile)?;
 
     // A directory at the destination forces publication to fail at rename.
     fs::create_dir(&record)?;

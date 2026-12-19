@@ -179,7 +179,9 @@ fn rollback() -> Result<()> {
     );
     let current_link = io::path("AIRLOCK_HOST_CURRENT_SYSTEM_LINK", "/run/current-system");
     fs::create_dir_all(&state)?;
-    let current = fs::canonicalize(&profile).unwrap_or_default();
+    let lock = File::open(&state)?;
+    lock.try_lock().context("host activation already running")?;
+    let current = fs::canonicalize(&profile).context("observe host profile before rollback")?;
     let mut target = PathBuf::new();
     let mut method = "state";
     let mut log = Operation::new("config-control")?;
@@ -191,6 +193,10 @@ fn rollback() -> Result<()> {
                     .next()
                     .context("empty previous host system")?
                     .into();
+                ensure!(
+                    target != Path::new("rollback-pending"),
+                    "previous relative rollback remains uncertain, reconcile the host profile before retrying"
+                );
                 ensure!(
                     target.is_absolute(),
                     "previous host system must be absolute"
@@ -207,6 +213,10 @@ fn rollback() -> Result<()> {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 method = "nix-profile";
+                // A relative rollback cannot safely be repeated after losing its result.
+                // Fence it first, then replace the fence with the selected absolute target.
+                let record = state.join("previous-host-system");
+                crate::store::replace_record(&record, b"rollback-pending\n", 0o600)?;
                 log.transfer(
                     "nix-env",
                     &[
@@ -227,6 +237,11 @@ fn rollback() -> Result<()> {
                     target != current,
                     "no previous host system generation is available"
                 );
+                crate::store::replace_record(
+                    &record,
+                    format!("{path}\n", path = target.display()).as_bytes(),
+                    0o600,
+                )?;
             }
             Err(error) => return Err(error.into()),
         }

@@ -191,6 +191,8 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
     );
     let current_link = io::path("AIRLOCK_HOST_CURRENT_SYSTEM_LINK", "/run/current-system");
     fs::create_dir_all(&state)?;
+    let lock = fs::File::open(&state)?;
+    lock.try_lock().context("host activation already running")?;
     fs::create_dir_all(&etc)?;
     io::save(&operation.file("config-apply-system-plan.json"), plan)?;
     io::save(&state.join("last-system.json"), &document)?;
@@ -323,11 +325,25 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
 
             // Save the rollback target before switching. A retry of the same
             // generation must retain the earlier target.
-            if let Ok(current) = fs::canonicalize(&host_profile)
+            let previous = state.join("previous-host-system");
+            let current = match fs::symlink_metadata(&host_profile) {
+                Ok(_) => {
+                    Some(fs::canonicalize(&host_profile).context("resolve previous host profile")?)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    ensure!(
+                        !previous.try_exists()?,
+                        "missing host profile with existing rollback evidence"
+                    );
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if let Some(current) = current
                 && current != source_path
             {
                 crate::store::replace_record(
-                    &state.join("previous-host-system"),
+                    &previous,
                     format!("{current}\n", current = current.display()).as_bytes(),
                     0o600,
                 )?;
