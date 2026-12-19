@@ -9,6 +9,7 @@ use clap::{Args, Subcommand};
 use serde::Serialize;
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -474,17 +475,21 @@ fn label_entries(esp: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    let mut matched = false;
+    let mut published = false;
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if !name.ends_with(".conf")
             || !(name.starts_with("xen-") || name.starts_with("nixos-"))
-            || !entry.path().is_file()
+            || !entry.file_type()?.is_file()
         {
             continue;
         }
-        let original = fs::read_to_string(entry.path())?;
+        matched = true;
+        let path = entry.path();
+        let original = fs::read_to_string(&path)?;
         let mut changed = String::new();
         for line in original.split_inclusive('\n') {
             if let Some(title) = line.strip_prefix("title ") {
@@ -505,8 +510,17 @@ fn label_entries(esp: &Path) -> Result<()> {
             }
         }
         if changed != original {
-            fs::write(entry.path(), changed)?;
+            let mode = entry.metadata()?.permissions().mode() & 0o777;
+            atomic(&path, changed.as_bytes(), mode)?;
+            published = true;
         }
+    }
+
+    // A retry can see an earlier rename whose directory sync failed. Any successful
+    // replacement in this pass already synced the shared entries directory.
+    if matched && !published {
+        sync_dir(&directory)
+            .context("boot labels are visible but directory durability is unconfirmed")?;
     }
     Ok(())
 }

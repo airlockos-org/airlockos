@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
+    io::Read,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -393,6 +395,13 @@ fn boot_label_hook_is_idempotent_and_handles_empty_entry_directories() -> Result
     for (name, text) in &files {
         fs::write(entries.join(name), text)?;
     }
+    fs::set_permissions(
+        entries.join("nixos-new.conf"),
+        fs::Permissions::from_mode(0o600),
+    )?;
+    let alias = entries.join("nixos-alias.conf");
+    std::os::unix::fs::symlink("other.conf", &alias)?;
+
     let label = || {
         let mut command = Command::new(common::binary("AIRLOCK_DOM0_BIN", "airlock-dom0-service"));
         command
@@ -400,9 +409,28 @@ fn boot_label_hook_is_idempotent_and_handles_empty_entry_directories() -> Result
             .arg(root);
         command
     };
-    for _ in 0..2 {
-        common::run(&mut label(), None)?.checked()?;
-        for (name, original) in &files {
+    // Writable entries in a read-only directory must not fall back to in-place edits.
+    if !rustix::process::geteuid().is_root() {
+        let before = snapshot(root)?;
+        fs::set_permissions(&entries, fs::Permissions::from_mode(0o555))?;
+        let failed = common::run(&mut label(), None);
+        fs::set_permissions(&entries, fs::Permissions::from_mode(0o755))?;
+        let failed = failed?;
+        assert!(!failed.status.success());
+        let reply: Value = serde_json::from_slice(&failed.stdout)?;
+        assert_eq!(reply["status"], "failed");
+        assert!(reply.get("labeled").is_none());
+        assert_eq!(snapshot(root)?, before);
+    }
+
+    for pass in 0..2 {
+        let readers = files
+            .iter()
+            .map(|(name, _)| fs::File::open(entries.join(name)))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(common::json(&mut label(), None)?, json!({"labeled": true}));
+        assert!(alias.is_symlink());
+        for ((name, original), mut reader) in files.iter().zip(readers) {
             let (title, rest) = original.split_once('\n').unwrap();
             let mut title = title.to_owned();
             if name.starts_with("xen-") || name.starts_with("nixos-") {
@@ -411,10 +439,20 @@ fn boot_label_hook_is_idempotent_and_handles_empty_entry_directories() -> Result
             if name.starts_with("nixos-") {
                 title.push_str(recovery);
             }
-            assert_eq!(
-                fs::read_to_string(entries.join(name))?,
-                format!("{title}\n{rest}")
-            );
+            let expected = format!("{title}\n{rest}");
+            let path = entries.join(name);
+            assert_eq!(fs::read_to_string(&path)?, expected);
+
+            // Existing readers keep the complete old entry. Unchanged files keep their inode.
+            let mut previous = String::new();
+            reader.read_to_string(&mut previous)?;
+            assert_eq!(&previous, if pass == 0 { original } else { &expected });
+            let before = reader.metadata()?;
+            let after = fs::metadata(&path)?;
+            assert_eq!(after.mode() & 0o777, before.mode() & 0o777);
+            if previous == expected {
+                assert_eq!(after.ino(), before.ino());
+            }
         }
     }
     for entry in fs::read_dir(entries)? {
