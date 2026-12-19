@@ -148,6 +148,7 @@ fn config_fixture() -> Result<Peers> {
         "systemctl",
         "qvm-check",
         "qvm-shutdown",
+        "qvm-start",
         "qvm-sync-appmenus",
         "runuser",
         "airlock-config-inputs-import",
@@ -296,6 +297,20 @@ fn config_modes_preserve_phase_boundaries_and_evidence() -> Result<()> {
             assert!(preflight < stage && stage < apply);
         }
         if preflight.is_some() {
+            for guest in ["staging", "validator", "vault"] {
+                let stopped = calls
+                    .iter()
+                    .position(|call| {
+                        call["command"] == "qvm-shutdown"
+                            && call["args"] == json!(["--wait", guest])
+                    })
+                    .context("missing persistence shutdown")?;
+                assert!(
+                    calls[stopped + 1..].iter().any(
+                        |call| call["command"] == "qvm-start" && call["args"] == json!([guest])
+                    )
+                );
+            }
             assert_eq!(record["staging_persistence"], "fixture-message");
             assert_eq!(record["vault_user"], "user");
             assert_eq!(

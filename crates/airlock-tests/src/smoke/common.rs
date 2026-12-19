@@ -262,13 +262,12 @@ impl Session {
 
     /// Shut down and restart one selected VM through existing upstream lifecycle commands.
     pub fn restart(&mut self, guest: &str) -> Result<()> {
-        if self
-            .command("qvm-check", &["--running", guest], "smoke-power.log")
-            .is_ok()
-        {
-            self.command("qvm-shutdown", &["--wait", guest], "smoke-shutdown.log")?;
-        }
-        self.start(guest)
+        vm(guest)?;
+        // Persistence probes just used this guest. Require both lifecycle commands
+        // to succeed, even when the guest becomes unavailable between them.
+        self.command("qvm-shutdown", &["--wait", guest], "smoke-shutdown.log")?;
+        self.command("qvm-start", &[guest], "smoke-start.log")?;
+        Ok(())
     }
 
     /// Retain a passed or failed receipt without converting a failed helper into success.
