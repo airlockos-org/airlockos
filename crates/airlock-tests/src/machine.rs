@@ -507,6 +507,15 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
             }
         }
         "qvm-prefs" => {
+            if arguments.len() == 2
+                && arguments[1] == "xid"
+                && data["running"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(arguments[0]))
+            {
+                println!("1");
+            }
             if arguments.len() == 2 && arguments[1] == "uuid" {
                 println!(
                     "{uuid}",
@@ -792,6 +801,16 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                     data["running"].as_array().unwrap().contains(&json!(gui)),
                     "clipboard GUI authority must be running"
                 );
+            }
+            if !data["running"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(arguments[0]))
+            {
+                data["running"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(arguments[0]));
             }
             if data["restart_gui_after_start"] == arguments[0] {
                 data["xid_observations"] = json!({"sys-gui":[2]});

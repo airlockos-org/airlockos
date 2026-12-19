@@ -935,6 +935,18 @@ fn namespace_boot_cache_checks_persistent_disks_before_reuse() -> Result<()> {
         json!(["activating", "active"])
     );
 
+    // The retained active oneshot cannot vouch for a replacement home VM.
+    machine.reload()?;
+    machine.data["reported_systems"] = json!({"usr-home":store("replacement-home",2)});
+    machine.persist()?;
+    error(
+        &machine.run(&["boot-setup", "--gui", SETUP, "--apply"], None, false)?,
+        "running generation differs",
+    );
+    machine.reload()?;
+    machine.data["reported_systems"] = json!({});
+    machine.persist()?;
+
     // Real Qubes saves lazily created empty device collections and the GUI's
     // keyboard layout after the foreground receipt, before deferred setup.
     let xml_path = machine.path("qubes.xml");
@@ -1103,6 +1115,22 @@ fn namespace_foreground_boot_respects_clipboard_gui_authority() -> Result<()> {
     topology["domains"]["sys-clipboard"]["backend"]["artifact"]["authority"] = json!("normal");
     save(path, &topology)?;
     machine.configure_boot(false)?;
+    // Supply the selected Hermit artifact and current execution evidence for the
+    // independent probe immediately before the home VM starts.
+    save(
+        machine.path("runtime/airlock/hermit/sys-clipboard.json"),
+        &json!({
+            "boot_id":fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim(),
+            "nonce":"fixture","artifact":topology["domains"]["sys-clipboard"]["backend"]["artifact"],
+            "generation":"fixture","xid":1,"inode":null,"offset":0
+        }),
+    )?;
+    fs::create_dir_all(machine.path("clipboard-console"))?;
+    fs::write(
+        machine.path("clipboard-console/guest-sys-clipboard.log"),
+        "AIRLOCK_CLIPBOARD_EXECUTING authority=normal readiness=connected boot=fixture
+",
+    )?;
     machine.data["running"] = json!([]);
     machine.persist()?;
 
@@ -1166,6 +1194,16 @@ fn namespace_foreground_boot_respects_clipboard_gui_authority() -> Result<()> {
         .unwrap()
         .remove("restart_gui_after_start");
     machine.persist()?;
+    // The early NetVM can be replaced while the GUI handoff is in progress.
+    machine.data["reported_systems"] = json!({"sys-net":store("other-net",2)});
+    machine.persist()?;
+    error(
+        &machine.run(&["boot-foreground"], None, false)?,
+        "provider sys-net is not ready",
+    );
+    machine.reload()?;
+    machine.data["reported_systems"] = json!({});
+    machine.persist()?;
     let after = machine.run(&["boot-foreground"], None, true)?;
     assert_eq!(after["started"], json!(["sys-clipboard", "usr-home"]));
     let starts = machine
@@ -1178,6 +1216,7 @@ fn namespace_foreground_boot_respects_clipboard_gui_authority() -> Result<()> {
         starts,
         [
             json!("sys-net"),
+            json!("sys-clipboard"),
             json!("sys-clipboard"),
             json!("sys-clipboard"),
             json!("usr-home")

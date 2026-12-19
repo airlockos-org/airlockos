@@ -185,6 +185,31 @@ mod tests {
             Some(("usr-home", "usr-assistant"))
         );
 
+        let providers = verification::Providers::new(inputs.topology(), true)?;
+        let home = "usr-home".parse()?;
+        let mut observed = Vec::new();
+        providers.check(&home, |name, _| {
+            observed.push(name.to_string());
+            Ok(())
+        })?;
+        assert_eq!(observed, ["sys-firewall"]);
+        // Neither previous success nor the optional overlap can release a stale provider.
+        for target in [
+            &home,
+            inputs
+                .foreground_plan()?
+                .parallel_start()
+                .unwrap()
+                .assistant(),
+        ] {
+            assert!(
+                providers
+                    .check(target, |_, _| bail!("provider restarted"))
+                    .is_err()
+            );
+        }
+        assert!(providers.check(&"missing".parse()?, |_, _| Ok(())).is_err());
+
         let mut deferred_provider = raw.clone();
         deferred_provider["domains"]["usr-assistant"]["netvm"] = json!("sys-ctrl");
         let inputs = BootInputs::new(deferred_provider)?;
@@ -777,15 +802,22 @@ impl Coordinator {
 
     /// Systemd owns both bounded helpers across the GPU handoff. Only home gates
     /// this phase. Background autostart joins the same assistant job later.
-    fn start_parallel(&self, pair: &ParallelStart) -> Result<()> {
+    fn start_parallel(
+        &self,
+        pair: &ParallelStart,
+        topology: &Topology,
+        check: impl Fn(&GuestName) -> Result<()>,
+    ) -> Result<()> {
         let home = pair.home();
         let assistant = pair.assistant();
         self.runner
             .text("systemctl", &["start", "--no-block", &guest_unit(home)])?;
-        if let Err(error) = self.runner.text(
-            "systemctl",
-            &["start", "--no-block", &guest_unit(assistant)],
-        ) {
+        if let Err(error) = check(assistant).and_then(|()| {
+            self.runner.text(
+                "systemctl",
+                &["start", "--no-block", &guest_unit(assistant)],
+            )
+        }) {
             eprintln!("could not schedule early {assistant}: {error:#}");
             crate::boot::guest_checkpoint(
                 assistant,
@@ -797,6 +829,8 @@ impl Coordinator {
             self.join_boot_guest(home)?,
             "{home} startup was not scheduled"
         );
+        // RemainAfterExit retains the earlier helper result even after the VM stops.
+        self.wait_guest(home, &topology.domains[home])?;
         Ok(())
     }
 
@@ -811,8 +845,12 @@ impl Coordinator {
             "foreground phase belongs to another topology"
         );
         let runtime = runtime()?;
+        let providers = verification::Providers::new(selected.inputs.topology(), true)?;
+        let check = |name: &GuestName| {
+            providers.require(self, name)?;
+            phase.recheck(&self.runner, &selected.identity)
+        };
         for name in &phase.guests() {
-            phase.recheck(&self.runner, &selected.identity)?;
             if let Some(device) = std::env::var_os("AIRLOCK_SETUP_CONFIG_STATUS_DEVICE")
                 .filter(|path| !path.is_empty())
             {
@@ -829,12 +867,13 @@ impl Coordinator {
                     ),
                 );
             }
+            check(name)?;
             if let Some(pair) = phase
                 .plan()
                 .parallel_start()
                 .filter(|pair| pair.home() == name)
             {
-                self.start_parallel(pair)?;
+                self.start_parallel(pair, selected.inputs.topology(), check)?;
             } else {
                 self.runner.run(
                     "airlock-start-qube-ready",

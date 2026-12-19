@@ -82,6 +82,7 @@ pub(super) fn start(
     running: &BTreeSet<GuestName>,
 ) -> Result<Vec<GuestName>> {
     let topology = inputs.topology();
+    let providers = verification::Providers::new(topology, false)?;
     let mut dependencies = planning::dependencies(topology, false)?;
     order_background_workers(starts, &mut dependencies)?;
     let batches = start_batches(starts, running, &dependencies)?;
@@ -110,7 +111,7 @@ pub(super) fn start(
         }
 
         if !guests.is_empty() {
-            let completed = ReadyBatch { guests }.run(&coordinator.runner, &topology_path)?;
+            let completed = ReadyBatch { guests }.run(coordinator, &providers, &topology_path)?;
             started.extend(completed.iter().map(|guest| guest.0.clone()));
             ready.extend(completed);
         }
@@ -120,7 +121,12 @@ pub(super) fn start(
 
 impl ReadyBatch {
     /// Consume this admission and return names only after every helper succeeds.
-    fn run(self, runner: &Runner, topology_path: &Path) -> Result<Vec<ReadyGuest>> {
+    fn run(
+        self,
+        coordinator: &Coordinator,
+        providers: &verification::Providers<'_>,
+        topology_path: &Path,
+    ) -> Result<Vec<ReadyGuest>> {
         let arguments = self
             .guests
             .iter()
@@ -132,7 +138,11 @@ impl ReadyBatch {
                 ]
             })
             .collect::<Vec<_>>();
-        let outputs = runner.boot_workers(
+        // Completion of an earlier batch establishes order, not continued liveness.
+        for guest in &self.guests {
+            providers.require(coordinator, guest)?;
+        }
+        let outputs = coordinator.runner.boot_workers(
             &std::env::current_exe()?,
             &arguments,
             Duration::from_secs(airlock_machine_core::boot::GUEST_HELPER_SECONDS),

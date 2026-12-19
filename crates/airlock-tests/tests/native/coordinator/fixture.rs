@@ -326,6 +326,12 @@ impl Machine {
             .arg(self.path("etc"))
             .arg("/etc/airlock")
             .args(["--tmpfs", "/var"]);
+        if self.path("clipboard-console").exists() {
+            command
+                .arg("--ro-bind")
+                .arg(self.path("clipboard-console"))
+                .arg("/var/log/airlock-xen-console");
+        }
         if Path::new("/nix/store").exists() {
             command.args(["--ro-bind", "/nix/store", "/var/reference-store"]);
         }

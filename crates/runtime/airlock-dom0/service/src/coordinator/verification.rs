@@ -16,6 +16,51 @@ enum VerificationReply {
     Deployment(Box<Record>),
 }
 
+/// Bind the dependency graph to the same selected domains used for live probes.
+/// The graph is reusable. A successful probe belongs only to the current dispatch.
+pub(super) struct Providers<'a> {
+    /// Immutable selection containing each local provider's expected generation.
+    topology: &'a Topology,
+    /// Resolved dependencies, excluding display edges only in split foreground boot.
+    dependencies: BTreeMap<GuestName, BTreeSet<GuestName>>,
+}
+
+impl<'a> Providers<'a> {
+    /// Resolve the graph once per operation, independently of scheduling preferences.
+    pub(super) fn new(topology: &'a Topology, omit_display: bool) -> Result<Self> {
+        Ok(Self {
+            topology,
+            dependencies: planning::dependencies(topology, omit_display)?,
+        })
+    }
+
+    /// Probe local providers again even when an earlier batch or phase succeeded.
+    pub(super) fn require(&self, coordinator: &Coordinator, guest: &GuestName) -> Result<()> {
+        self.check(guest, |name, domain| {
+            coordinator.wait_guest(name, domain).map(drop)
+        })
+    }
+
+    /// External references have no generation contract in this machine.
+    pub(super) fn check(
+        &self,
+        guest: &GuestName,
+        mut probe: impl FnMut(&GuestName, &Domain) -> Result<()>,
+    ) -> Result<()> {
+        let parents = self
+            .dependencies
+            .get(guest)
+            .with_context(|| format!("undeclared startup target {guest}"))?;
+        for name in parents {
+            if let Some(domain) = self.topology.domains.get(name) {
+                probe(name, domain)
+                    .with_context(|| format!("{guest}: provider {name} is not ready"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Coordinator {
     pub(super) fn check_recorded_release(&self, r: &Release, record: &Record) -> Result<()> {
         ensure!(
@@ -168,9 +213,9 @@ impl Coordinator {
             domain.prefs.provides_network(),
         )?;
         let mut error = "guest is not running".to_owned();
-        // Include the Xen ID in the existing running-state query when a second Linux
-        // probe is required. Recheck that row before accepting the combined observations.
-        let check_instance = domain.backend.hermit().is_none() && !health.is_empty();
+        // Even a generation-only check must still describe the live provider at dispatch.
+        // Hermit uses its own XID checks below.
+        let check_instance = domain.backend.hermit().is_none();
         let fields = if check_instance {
             "NAME,STATE,XID"
         } else {

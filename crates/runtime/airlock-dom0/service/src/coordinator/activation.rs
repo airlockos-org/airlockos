@@ -585,11 +585,14 @@ impl Coordinator {
             )?;
         }
 
+        let providers = verification::Providers::new(&r.topology, false)?;
         self.publish_phase(record, Phase::Starting, lock)?;
         for name in &record.plan.start {
             if !self.running()?.contains(name) {
                 progress::phase("starting_vm", || {
-                    self.runner.start_deployment(durable.start(record, name)?)
+                    let request = durable.start(record, name)?;
+                    providers.require(self, name)?;
+                    self.runner.start_deployment(request)
                 })?;
             }
         }
