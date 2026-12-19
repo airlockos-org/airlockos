@@ -12,6 +12,7 @@ use rusix::{
     nix_record, nix_text,
     nixos::{ContextualModule, ModuleBody, ModuleContext, NixosModule},
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use airlock_diagnostics::{Reader, Source, SourceId};
 
@@ -20,7 +21,7 @@ pub use airlock_diagnostics::{Reader, Source, SourceId};
 pub struct Access {
     /// Authenticated VM granted diagnostic access, independent of deployment rights.
     observer: CallerId,
-    /// Complete immutable endpoint inventories, including dom0 when a host exists.
+    /// Selected targets with only their authorized readers.
     endpoints: Vec<ServerConfig>,
 }
 
@@ -36,8 +37,9 @@ impl Access {
     }
 }
 
-/// Designate one registered VM to inspect every registered VM and the configured host.
-/// This initial policy automatically approves diagnostic requests, including raw logs.
+/// Select an observer with access to its own service inventory, resetting earlier grants.
+/// Add automatically approved readers with [Machine::allow_diagnostics] or
+/// [Machine::allow_host_diagnostics]. Raw logs may contain private data.
 /// Finalization checks declaration ownership; no permissions change before deployment.
 pub fn enable<R>(machine: &mut Machine, observer: &VmHandle<R>) {
     machine.set_diagnostic_observer(observer);
@@ -136,10 +138,29 @@ fn contract(
     })
 }
 
+/// Narrow the validated catalog so even dormant conflicts remain errors.
+fn select_readers(
+    config: &mut ServerConfig,
+    selected: &BTreeSet<String>,
+) -> Result<(), AuthoringError> {
+    for id in selected {
+        if !config.sources.iter().any(|source| source.id.as_str() == id) {
+            return Err(AuthoringError::InvalidDiagnostics {
+                reason: format!("{}: unknown reader {id}", config.target),
+            });
+        }
+    }
+    config
+        .sources
+        .retain(|source| selected.contains(source.id.as_str()));
+    Ok(())
+}
+
 /// Freeze component sources and derive both sides of the observer connection.
 pub(crate) fn configure(
     vms: &mut [VmSnapshot],
     observer: Option<&str>,
+    grants: &BTreeMap<String, BTreeSet<String>>,
     host: bool,
 ) -> Result<Option<Access>, AuthoringError> {
     // Validate declarations even when diagnostic access has not been enabled.
@@ -157,7 +178,8 @@ pub(crate) fn configure(
                 .callers
                 .push("dom0".parse().expect("static identity"));
         }
-        if observer.is_some() {
+        if let Some(selected) = grants.get(vm.name.as_str()) {
+            select_readers(&mut config, selected)?;
             vm.modules.push(endpoint(config.clone(), None));
             endpoints.push(config);
         }
@@ -165,7 +187,12 @@ pub(crate) fn configure(
     let Some(observer) = observer else {
         return Ok(None);
     };
-    if host {
+    if let Some(selected) = grants.get("dom0") {
+        if !host {
+            return Err(AuthoringError::InvalidDiagnostics {
+                reason: "dom0 readers require a configured host".into(),
+            });
+        }
         let mut inventory = sources();
         for (id, description, probe) in [
             ("xen-info", "Xen host information", Probe::XenInfo),
@@ -195,7 +222,9 @@ pub(crate) fn configure(
                 },
             ));
         }
-        endpoints.push(contract("dom0", observer, inventory)?);
+        let mut config = contract("dom0", observer, inventory)?;
+        select_readers(&mut config, selected)?;
+        endpoints.push(config);
     }
     let access = Access {
         observer: observer.parse().expect("registered VM name"),
@@ -348,9 +377,8 @@ pub(crate) fn host_module(access: &Access, workspace: Workspace) -> NixValue {
         .endpoints
         .iter()
         .find(|endpoint| endpoint.target.as_str() == "dom0")
-        .expect("configured host endpoint");
+        .cloned();
     let policy = policy(access);
-    let host = host.clone();
     let observer = access.observer.clone();
     let relay = serde_json::to_string(&RelayConfig {
         observer: observer.clone(),
@@ -368,10 +396,25 @@ pub(crate) fn host_module(access: &Access, workspace: Workspace) -> NixValue {
             .call("etc/qubes/policy.d/44-airlock-diagnostics.policy")
             .call(policy);
 
-        let (endpoint, endpoint_root) = host_handler(&inputs, &workspace, &observer, "airlock-diagnostics",
-            nix_text!("{package}/bin/airlock-diagnostics", package = package.clone()).into());
         let (relay_handler, relay_root) = host_handler(&inputs, &workspace, &observer, "airlock-diagnostics-relay",
-            nix_text!("{package}/bin/airlock-diagnostics-relay", package = package).into());
+            nix_text!("{package}/bin/airlock-diagnostics-relay", package = package.clone()).into());
+        let mut commands = vec![relay_root];
+        let mut files = vec![
+            ("airlock/diagnostics-relay.json", nix_record! { "text": relay }),
+            ("qubes-rpc/airlock.Diagnostics.Self", nix_record! { "source": relay_handler, "mode": "symlink" }),
+            ("qubes/rpc-config/airlock.Diagnostics.Self", nix_record! { "text": "force-user='root'\n" }),
+        ];
+        if host.is_some() {
+            let (endpoint, endpoint_root) = host_handler(
+                &inputs, &workspace, &observer, "airlock-diagnostics",
+                nix_text!("{package}/bin/airlock-diagnostics", package = package).into(),
+            );
+            commands.push(endpoint_root);
+            files.push(("qubes-rpc/airlock.Diagnostics", nix_record! {
+                "source": inputs.lib.clone().select("mkForce").call(endpoint),
+                "mode": inputs.lib.clone().select("mkForce").call("symlink"),
+            }));
+        }
         let extra = ModuleBody::new(nix_record! {
             "virtualisation": nix_record! {
                 "qubes": nix_record! { "packages": NixValue::list([policy_package]) },
@@ -380,7 +423,7 @@ pub(crate) fn host_module(access: &Access, workspace: Workspace) -> NixValue {
                 "sudo": nix_record! {
                     "extraRules": NixValue::list([nix_record! {
                         "users": NixValue::list([inputs.config.clone().select("airlock.dom0.user")]),
-                        "commands": NixValue::list([endpoint_root, relay_root].map(|command| nix_record! {
+                        "commands": NixValue::list(commands.into_iter().map(|command| nix_record! {
                             "command": command,
                             "options": NixValue::list(["NOPASSWD".into()]),
                         })),
@@ -388,20 +431,12 @@ pub(crate) fn host_module(access: &Access, workspace: Workspace) -> NixValue {
                 },
             },
             "environment": nix_record! {
-                "etc": nix_record! {
-                    "airlock/diagnostics-relay.json": nix_record! { "text": relay },
-                    "qubes-rpc/airlock.Diagnostics": nix_record! {
-                        "source": inputs.lib.clone().select("mkForce").call(endpoint),
-                        "mode": inputs.lib.clone().select("mkForce").call("symlink"),
-                    },
-                    "qubes-rpc/airlock.Diagnostics.Self": nix_record! {
-                        "source": relay_handler,
-                        "mode": "symlink",
-                    },
-                    "qubes/rpc-config/airlock.Diagnostics.Self": nix_record! { "text": "force-user='root'\n" },
-                },
+                "etc": NixValue::record(files),
             },
         });
-        endpoint_body(inputs, &host, Some(workspace)).module(extra)
+        match host {
+            Some(host) => endpoint_body(inputs, &host, Some(workspace)).module(extra),
+            None => extra,
+        }
     }).into_expression()
 }

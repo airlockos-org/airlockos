@@ -247,6 +247,23 @@ fn diagnostics_validate_membership_and_freeze_component_sources() {
     );
 
     diagnostics::enable(&mut local.machine, &local.home);
+    let initial = local.machine.finish().unwrap();
+    let endpoints = initial.diagnostic_access().unwrap().endpoints();
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].target.as_str(), "usr-home");
+    assert_eq!(endpoints[0].sources.len(), 1);
+    assert_eq!(endpoints[0].sources[0].id.as_str(), "services");
+    airlock_config::generate(&initial).unwrap();
+    assert!(
+        local
+            .machine
+            .allow_diagnostics(&foreign.network, &["services"])
+            .is_err()
+    );
+    local
+        .machine
+        .allow_diagnostics(&local.network, &["services"])
+        .unwrap();
     let before = local.machine.finish().unwrap();
     local.network.add_module(
         model::VmModule::from(rusix::nixos::NixosModule::empty()).with_diagnostic_source(Source {
@@ -255,23 +272,42 @@ fn diagnostics_validate_membership_and_freeze_component_sources() {
             reader: Reader::Kernel {},
         }),
     );
+    let unchanged = local.machine.finish().unwrap();
+    for machine in [&before, &unchanged] {
+        let endpoints = machine.diagnostic_access().unwrap().endpoints();
+        assert_eq!(endpoints.len(), 2);
+        assert!(
+            endpoints.iter().all(|endpoint| endpoint.sources.len() == 1
+                && endpoint.sources[0].id.as_str() == "services")
+        );
+        assert!(
+            !diagnostics::policy(machine.diagnostic_access().unwrap())
+                .contains("Diagnostics + usr-home dom0 allow")
+        );
+    }
+    local
+        .machine
+        .allow_diagnostics(&local.network, &["component-kernel"])
+        .unwrap();
+    local
+        .machine
+        .allow_host_diagnostics(&["console-sys-net"])
+        .unwrap();
     let after = local.machine.finish().unwrap();
-    let find = |snapshot: &model::MachineSnapshot| {
-        snapshot
-            .diagnostic_access()
-            .unwrap()
-            .endpoints()
+    let endpoints = after.diagnostic_access().unwrap().endpoints();
+    assert_eq!(endpoints.len(), 3);
+    let ids = |name: &str| {
+        endpoints
             .iter()
-            .find(|endpoint| endpoint.target.as_str() == "sys-net")
+            .find(|e| e.target.as_str() == name)
             .unwrap()
             .sources
-            .len()
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>()
     };
-    assert_eq!(find(&after), find(&before) + 1);
-    assert_eq!(
-        before.diagnostic_access().unwrap().endpoints().len(),
-        before.vms().count() + 1
-    );
+    assert_eq!(ids("sys-net"), ["services", "component-kernel"]);
+    assert_eq!(ids("dom0"), ["console-sys-net"]);
     airlock_config::generate(&after).unwrap();
     let policy = diagnostics::policy(after.diagnostic_access().unwrap());
     for rule in policy
@@ -282,6 +318,26 @@ fn diagnostics_validate_membership_and_freeze_component_sources() {
         assert_eq!(rule[2], "usr-home");
         assert!(rule.contains(&"autostart=no"));
     }
+    local
+        .machine
+        .allow_diagnostics(&local.network, &["unknown-reader"])
+        .unwrap();
+    assert!(matches!(
+        local.machine.finish(),
+        Err(Error::InvalidDiagnostics { .. })
+    ));
+    diagnostics::enable(&mut local.machine, &local.gui);
+    assert_eq!(
+        local
+            .machine
+            .finish()
+            .unwrap()
+            .diagnostic_access()
+            .unwrap()
+            .endpoints()
+            .len(),
+        1
+    );
     local.network.add_diagnostic_source(Source {
         id: "journal".parse().unwrap(),
         description: "Duplicate".into(),

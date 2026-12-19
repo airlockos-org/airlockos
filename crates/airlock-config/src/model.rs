@@ -1223,6 +1223,8 @@ pub struct Machine {
     platform: HostPlatform,
     /// Diagnostic source declaration, checked for exact machine membership at finalization.
     diagnostic_observer: Option<VmReference>,
+    /// Reader IDs per registered target for the current observer.
+    diagnostic_grants: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Machine {
@@ -1305,6 +1307,41 @@ impl Machine {
     /// Designate the diagnostic client without granting permissions until finalization and deployment.
     pub(crate) fn set_diagnostic_observer<R>(&mut self, observer: &VmHandle<R>) {
         self.diagnostic_observer = Some(observer.reference.clone());
+        self.diagnostic_grants.clear();
+        self.diagnostic_grants.insert(
+            observer.name().to_string(),
+            BTreeSet::from(["services".into()]),
+        );
+    }
+
+    /// Add readers on a registered VM for the current observer. Finalization checks
+    /// each ID against that VM's catalog. Logs require their own IDs.
+    pub fn allow_diagnostics<R>(
+        &mut self,
+        target: &VmHandle<R>,
+        readers: &[&str],
+    ) -> Result<(), AuthoringError> {
+        self.check_reference("diagnostics", "target", &target.reference.definition)?;
+        self.grant_readers(target.name().as_str(), readers)
+    }
+
+    /// Add dom0 readers. Each retained console requires its own console-VM ID.
+    pub fn allow_host_diagnostics(&mut self, readers: &[&str]) -> Result<(), AuthoringError> {
+        self.grant_readers("dom0", readers)
+    }
+
+    /// Accumulate exact selections without granting future additions to a catalog.
+    fn grant_readers(&mut self, target: &str, readers: &[&str]) -> Result<(), AuthoringError> {
+        if self.diagnostic_observer.is_none() || readers.is_empty() {
+            return Err(AuthoringError::InvalidDiagnostics {
+                reason: "select an observer and at least one reader".into(),
+            });
+        }
+        self.diagnostic_grants
+            .entry(target.into())
+            .or_default()
+            .extend(readers.iter().map(|id| id.to_string()));
+        Ok(())
     }
 
     /// Selects the host boot environment for subsequent snapshots.
@@ -1603,6 +1640,7 @@ impl Machine {
         let diagnostics = crate::components::diagnostics::configure(
             &mut vms,
             self.diagnostic_observer.as_ref().map(VmReference::name),
+            &self.diagnostic_grants,
             host.is_some(),
         )?;
 
