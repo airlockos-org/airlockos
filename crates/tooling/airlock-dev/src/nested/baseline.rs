@@ -189,6 +189,14 @@ pub(super) fn execute(context: &Context) -> Result<()> {
     for directory in [&directory, &logs, &links] {
         fs::create_dir_all(directory)?;
     }
+    // The child runner takes the VM directory lock itself. Serialize baseline
+    // decisions separately, including the interval before that child starts.
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(directory.join("baseline.lock"))?;
+    lock.try_lock()
+        .context("baseline preparation already running")?;
     let source = fs::canonicalize(&shared)
         .context("shared image result is missing; explicitly prebuild the parallel image first")?;
     ensure!(source.is_dir(), "shared image output is not a directory");
@@ -227,6 +235,14 @@ pub(super) fn execute(context: &Context) -> Result<()> {
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
     let started_at = support::text(Command::new("date").args(["-u", "+%Y-%m-%dT%H:%M:%SZ"]))?;
+    // Fresh launch can replace both files even if setup fails or is interrupted.
+    // Settle any previous unlink before handing those paths to the child.
+    match fs::remove_file(&meta) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    airlock_fs::sync_published_parent(&meta)?;
     let mut overrides = quiet();
     overrides.extend([
         ("AIRLOCK_LOG_DIR", logs.to_string_lossy().into()),

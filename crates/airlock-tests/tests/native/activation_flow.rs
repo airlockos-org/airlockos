@@ -128,3 +128,48 @@ fn staged_boot_flow_reuses_image_and_checks_generation() -> Result<()> {
     }
     Ok(())
 }
+
+/// An unsuccessful fresh run invalidates the earlier success at the same disk paths.
+#[test]
+fn failed_baseline_refresh_blocks_reuse() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let image = root.join("image");
+    let disk = root.join("test.qcow2");
+    let vars = root.join("test-OVMF_VARS.fd");
+    let meta = root.join("baseline.json");
+    fs::create_dir(&image)?;
+    fs::write(&disk, [])?;
+    fs::write(&vars, [])?;
+    fs::write(
+        &meta,
+        serde_json::to_vec(&json!({
+            "schema":"airlock.vm-baseline.v1","status":"passed","image_attr":"test",
+            "source_image_output":image,"disk":disk,"ovmf_vars":vars,"reused":false,
+            "setup_config":{"schema":"airlock.setup-config.v1","status":"passed"}
+        }))?,
+    )?;
+    for (force, success) in [("0", true), ("1", false), ("0", false)] {
+        let output = common::run(
+            Command::new(common::binary("AIRLOCK_DEV_BIN", "airlock-dev"))
+                .arg("--repository-root")
+                .arg(root)
+                .args(["nested", "baseline"])
+                .env("AIRLOCK_VM_BASELINE_DIR", root)
+                .env("AIRLOCK_VM_IMAGE_ATTR", "test")
+                .env("AIRLOCK_VM_SHARED_IMAGE_LINK", &image)
+                .env("AIRLOCK_VM_BASELINE_FORCE", force)
+                .env("AIRLOCK_LOG_DIR", root.join("logs"))
+                .env("AIRLOCK_NESTED_SMOKE_COMMAND", "false"),
+            None,
+        )?;
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{error}",
+            error = String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(meta.try_exists()?, success);
+    }
+    Ok(())
+}
