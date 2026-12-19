@@ -174,7 +174,7 @@ fn publish_download(destination: &Path, partial: &Path) -> Result<()> {
 }
 
 /// Cache only missing explicitly selected bootstrap assets; downloaded content is still verified in dom0.
-fn assets(context: &Context) -> Result<BTreeMap<String, String>> {
+fn assets(context: &Context, service: Option<&str>) -> Result<BTreeMap<String, String>> {
     let mut overrides = BTreeMap::new();
     if !toggle("AIRLOCK_BOOTSTRAP_QUBES", true)? || !toggle("AIRLOCK_CACHE_QUBES_ASSETS", true)? {
         return Ok(overrides);
@@ -216,29 +216,28 @@ fn assets(context: &Context) -> Result<BTreeMap<String, String>> {
             .as_deref()
             != Some(&size)
         {
-            context.remote(&[
-                "sudo",
-                "-n",
-                "install",
-                "-d",
-                "-m",
-                "0755",
-                "/var/cache/airlock/qubes-rpms",
-            ])?;
-            let temporary = format!("{guest}.part");
+            let name = source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("cached filename")?;
+            let mut command = vec!["sudo", "-n"];
+            if let Some(service) = service {
+                command.extend([service, "config", "bootstrap-assets"]);
+            } else {
+                command.push("airlock-qube-bootstrap");
+            }
+            command.extend(["cache", "--", name, &size]);
             files(
-                context.connection(false)?.arg(support::join(&[
-                    "sudo",
-                    "-n",
-                    "dd",
-                    &format!("of={temporary}"),
-                    "status=none",
-                ])),
+                context.connection(false)?.arg(support::join(&command)),
                 Some(&source),
                 &context.logs.join("vm-gui-cache-transfer.log"),
-            )?;
-            context.remote(&["sudo", "-n", "chmod", "0644", &temporary])?;
-            context.remote(&["sudo", "-n", "mv", &temporary, &guest])?;
+            )
+            .context("guest cache transfer failed, publication may be unconfirmed")?;
+        } else {
+            // A retry may see a complete file left by an unconfirmed rename.
+            context
+                .remote(&["sudo", "-n", "sync", "/var/cache/airlock/qubes-rpms"])
+                .context("guest cache entry visible but directory durability is unconfirmed")?;
         }
         overrides.insert(key.into(), guest);
     }
@@ -671,7 +670,10 @@ pub(super) fn execute(context: &Context) -> Result<()> {
                 ),
             )?;
         }
-        let bootstrap = assets(context)?;
+        let bootstrap = assets(
+            context,
+            overrides.get("AIRLOCK_DOM0_SERVICE").map(String::as_str),
+        )?;
         if toggle("AIRLOCK_BOOTSTRAP_QUBES", true)? {
             scenario(
                 context,

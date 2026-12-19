@@ -10,6 +10,56 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Stream a single cache entry without running the bootstrap installers.
+#[derive(clap::Subcommand)]
+pub(super) enum Transfer {
+    /// Receive exactly the advertised bytes on standard input.
+    Cache {
+        /// Single filename under the fixed Qubes RPM cache.
+        name: String,
+        /// Expected nonzero size of the workstation file.
+        size: u64,
+    },
+}
+
+impl Transfer {
+    /// Only the local administrator may populate this cache. Installation still verifies RPMs.
+    pub(super) fn execute(self) -> Result<()> {
+        ensure!(rustix::process::geteuid().is_root(), "must run as root");
+        let Self::Cache { name, size } = self;
+        receive(
+            Path::new("/var/cache/airlock/qubes-rpms"),
+            &name,
+            size,
+            std::io::stdin().lock(),
+        )
+    }
+}
+
+/// Reject truncated or oversized transfers before the temporary file can be published.
+fn receive(directory: &Path, name: &str, size: u64, input: impl std::io::Read) -> Result<()> {
+    ensure!(
+        Path::new(name).file_name() == Some(name.as_ref()),
+        "invalid cache filename"
+    );
+    ensure!(size > 0 && size < u64::MAX, "invalid asset size");
+    crate::store::mkdir_all(directory)?;
+    airlock_fs::replace(
+        &directory.join(name),
+        airlock_fs::ParentSymlinks::Reject,
+        fs::Permissions::from_mode(0o644),
+        |file| -> std::io::Result<()> {
+            let count = std::io::copy(&mut input.take(size + 1), file)?;
+            if count != size {
+                return Err(std::io::Error::other("bootstrap asset size mismatch"));
+            }
+            Ok(())
+        },
+        || Ok(()),
+    )?;
+    Ok(())
+}
+
 /// Check locally supplied packages against the same explicitly selected Qubes signing key.
 fn verify(operation: &mut Operation, rpm: &str, key: &Path, enabled: bool) -> Result<()> {
     if enabled {
@@ -277,4 +327,26 @@ pub(super) fn execute() -> Result<()> {
         println!("{}", serde_json::to_string(&receipt)?);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Neither a short stream nor a filename outside the cache may replace a saved asset.
+    #[test]
+    fn receive_checks_the_complete_stream_before_replacement() -> Result<()> {
+        let cache = tempfile::tempdir()?;
+        let root = cache.path();
+        let file = root.join("key");
+        fs::write(&file, "old")?;
+        assert!(receive(root, "../key", 3, &b"new"[..]).is_err());
+        for input in ["", "ab", "abcd"] {
+            assert!(receive(root, "key", 3, input.as_bytes()).is_err());
+            assert_eq!(fs::read(&file)?, b"old");
+        }
+        receive(root, "key", 3, &b"new"[..])?;
+        assert_eq!(fs::read(file)?, b"new");
+        Ok(())
+    }
 }

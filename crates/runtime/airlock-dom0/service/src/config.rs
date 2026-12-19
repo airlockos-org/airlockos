@@ -57,7 +57,11 @@ enum Action {
     /// Check that the selected host generation is running after reboot.
     BootVerify,
     /// Install Qubes kernel/template assets through the existing upstream installers.
-    BootstrapAssets,
+    BootstrapAssets {
+        /// Optional cache-only transfer from the nested VM development tools.
+        #[command(subcommand)]
+        transfer: Option<assets::Transfer>,
+    },
     /// Export the fixed configuration input set to staging and validator.
     ImportInputs,
     /// Initialize staging through the existing vault-current protocol.
@@ -107,7 +111,10 @@ pub(crate) fn execute(request: Request) -> Result<()> {
             Ok(())
         }
         Action::BootVerify => status::boot_verify(),
-        Action::BootstrapAssets => assets::execute(),
+        Action::BootstrapAssets { transfer: None } => assets::execute(),
+        Action::BootstrapAssets {
+            transfer: Some(request),
+        } => request.execute(),
         Action::ImportInputs => inputs::execute(),
         Action::BootstrapCurrent => bootstrap::execute(),
         Action::Apply(request) => apply::execute(request),
