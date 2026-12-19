@@ -488,7 +488,15 @@ fn namespace_runtime_races_and_uncertain_outcomes_require_reconciliation() -> Re
         .as_object_mut()
         .unwrap()
         .remove("restart_after_shutdown");
-    machine.data["fail_after"] = json!("airlock-setup-config");
+    // Lose the final acknowledgement after reconciliation has selected the
+    // new storage generation. Preparation alone cannot establish that state.
+    machine.data["fail_after"] = json!([
+        "airlock-setup-config",
+        "--apply",
+        "--topology",
+        format!("{}/topology.json", machine.candidate),
+        "--finish-only"
+    ]);
     machine.persist()?;
     machine.run(&["resume"], None, false)?;
     machine.reload()?;
@@ -1431,6 +1439,7 @@ fn namespace_boot_start_verifies_declared_autostart() -> Result<()> {
     assert_eq!(result["started"], json!(["usr-assistant"]));
 
     // The first forwarding check fails even though the provider is running.
+    // The successful retry admits the batch. Dispatch must then get a fresh probe.
     let calls = machine.calls()?;
     let before_start = calls.iter().take_while(|call| call[0] != "qvm-start");
     assert_eq!(
@@ -1441,7 +1450,7 @@ fn namespace_boot_start_verifies_declared_autostart() -> Result<()> {
                     .as_str()
                     .is_some_and(|command| command.contains("qubes-network")))
             .count(),
-        2
+        3
     );
     assert!(
         read(machine.path("data.json"))?["health_probes"]
@@ -1880,7 +1889,13 @@ fn namespace_offline_plan_orders_inherited_network_dependencies() -> Result<()> 
 #[test]
 #[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]
 fn namespace_guest_plan_binds_the_protected_approval() -> Result<()> {
-    let machine = Machine::new()?;
+    let mut machine = Machine::new()?;
+    let path = machine.physical(&machine.baseline).join("topology.json");
+    let mut topology = read(&path)?;
+    topology["domains"]["usr-home"]["prefs"]["default_user"] = json!("user");
+    save(path, &topology)?;
+    machine.data["generations"]["usr-home:2"]["primary_account"] = json!("user");
+    machine.persist()?;
     let mut receipt = machine.receipt();
     let context = machine.context("guest", Some("usr-home"))?;
     machine.decide(&context, None)?;
