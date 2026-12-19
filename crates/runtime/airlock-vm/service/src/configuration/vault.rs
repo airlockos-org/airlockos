@@ -147,19 +147,28 @@ fn current(repo: &Path, revision: &GitRevision) -> Result<()> {
     Ok(())
 }
 
+/// Only a missing directory entry establishes that a pointer has never been published.
+fn pointer(repo: &Path, name: &str) -> Result<Option<String>> {
+    let path = repo.join(name);
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        metadata => ensure!(metadata?.is_file(), "invalid vault pointer {name}"),
+    }
+    let value = fs::read_to_string(path)?;
+    ensure!(
+        value.lines().count() == 1 && !value.trim().is_empty(),
+        "invalid vault pointer {name}"
+    );
+    Ok(Some(value.trim_end().to_owned()))
+}
+
 /// Resolve the recorded deployment before using it as a source of current configuration.
 fn latest_deployment(repo: &Path) -> Result<Option<DeploymentAttempt>> {
-    let Ok(latest) = fs::read_to_string(repo.join("latest-deployment")) else {
+    let Some(latest) = pointer(repo, "latest-deployment")? else {
         return Ok(None);
     };
-    let Some(id) = latest.lines().next() else {
-        return Ok(None);
-    };
-    let id = identity(id)?;
+    let id = identity(&latest)?;
     let file = repo.join("deployments").join(id).join("deployment.json");
-    if !file.is_file() {
-        return Ok(None);
-    }
     let record: DeploymentAttempt = airlock_nix_core::state::read_json(&file, 16 * 1024 * 1024)?;
     ensure!(
         record.schema == AttemptSchema::Deployment
@@ -259,27 +268,16 @@ pub(super) fn init(config: &Config) -> Result<()> {
         )?;
         return Ok(());
     }
-    if let Ok(latest) = fs::read_to_string(repo.join("latest-current")) {
-        let revision: GitRevision = latest
-            .lines()
-            .next()
-            .context("empty current pointer")?
-            .parse()?;
-        if repo
-            .join("candidates")
-            .join(revision.as_str())
-            .join("snapshot")
-            .is_dir()
-        {
-            current(&repo, &revision)?;
-            io::commit(
-                &repo,
-                "repair current config pointer",
-                "Airlock Config Vault",
-                "airlock-config-vault@localhost",
-            )?;
-            return Ok(());
-        }
+    if let Some(latest) = pointer(&repo, "latest-current")? {
+        let revision: GitRevision = latest.parse()?;
+        current(&repo, &revision)?;
+        io::commit(
+            &repo,
+            "repair current config pointer",
+            "Airlock Config Vault",
+            "airlock-config-vault@localhost",
+        )?;
+        return Ok(());
     }
     let temporary = tempfile::tempdir()?;
     let initial = temporary.path().join("initial");
@@ -327,13 +325,16 @@ pub(super) fn init(config: &Config) -> Result<()> {
     )?;
     // Archive committed files only; authoring outputs must not enter the vault snapshot.
     let snapshot = archive.join("snapshot");
-    fs::create_dir_all(&snapshot)?;
     let source = io::run(Command::new("git").arg("-C").arg(&initial).args([
         "archive",
         "--format=tar",
         "HEAD",
     ]))?;
-    tar::Archive::new(source.as_slice()).unpack(&snapshot)?;
+    publish_snapshot(&repo, &snapshot, |staged| {
+        fs::create_dir(staged)?;
+        tar::Archive::new(source.as_slice()).unpack(staged)?;
+        Ok(())
+    })?;
     io::save(
         &archive.join("metadata.json"),
         &serde_json::to_value(InitialArchive {
@@ -361,20 +362,17 @@ pub(super) fn init(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Export the current candidate selected by deployment evidence, falling back to current/candidate pointers.
+/// Export the current candidate selected by deployment evidence, using the initialized current pointer before first deployment.
 pub(super) fn export(config: &Config) -> Result<()> {
     init(config)?;
     let repo = io::path("AIRLOCK_CONFIG_ARCHIVE_PATH", &config.archive);
-    let mut selected = latest_deployment(&repo)?.map(|record| record.candidate_commit);
-    for pointer in ["latest-current", "latest-candidate"] {
-        if selected.is_none()
-            && let Ok(contents) = fs::read_to_string(repo.join(pointer))
-            && let Some(revision) = contents.lines().next()
-        {
-            selected = Some(revision.parse()?);
-        }
-    }
-    let selected = selected.context("vault has no current candidate")?;
+    let _writer = writer(&repo)?;
+    let selected = match latest_deployment(&repo)? {
+        Some(record) => record.candidate_commit,
+        None => pointer(&repo, "latest-current")?
+            .context("vault has no current candidate")?
+            .parse()?,
+    };
     let directory = repo.join("candidates").join(selected.as_str());
     let manifest: CandidateManifest =
         airlock_nix_core::state::read_json(&directory.join("manifest.json"), 16 * 1024 * 1024)?;
@@ -383,6 +381,50 @@ pub(super) fn export(config: &Config) -> Result<()> {
         "current config manifest does not match selected candidate"
     );
     io::export(&directory, &["config.bundle", "manifest.json"])
+}
+
+/// Publish only a complete snapshot. A replay may replace the live directory,
+/// so keep the previous tree reachable until the exchange has been synced.
+fn publish_snapshot(
+    repo: &Path,
+    target: &Path,
+    populate: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    let parent = target.parent().context("snapshot has no parent")?;
+    let temporary = tempfile::tempdir_in(repo)?;
+    let staged = temporary.path().join("snapshot");
+    populate(&staged)?;
+    let mut directories = vec![staged.clone()];
+    let mut index = 0;
+    while index < directories.len() {
+        for entry in fs::read_dir(&directories[index])? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                directories.push(entry.path());
+            } else if kind.is_file() {
+                fs::File::open(entry.path())?.sync_all()?;
+            }
+        }
+        index += 1;
+    }
+    for directory in directories.iter().rev() {
+        fs::File::open(directory)?.sync_all()?;
+    }
+    let flags = match target.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => RenameFlags::NOREPLACE,
+        metadata => {
+            ensure!(metadata?.is_dir(), "invalid snapshot destination");
+            RenameFlags::EXCHANGE
+        }
+    };
+    renameat_with(CWD, &staged, CWD, target, flags)?;
+    fs::File::open(parent)?
+        .sync_all()
+        .context("snapshot published, durability uncertain")?;
+    Ok(())
 }
 
 /// Archive one validated candidate as inert source, without running its authoring or evaluation code.
@@ -442,10 +484,10 @@ pub(super) fn candidate(config: &Config) -> Result<()> {
     }
 
     let target = destination.join("snapshot");
-    if target.exists() {
-        fs::remove_dir_all(&target)?;
-    }
-    io::run(Command::new("cp").arg("-a").arg(snapshot).arg(&target))?;
+    publish_snapshot(&repo, &target, |staged| {
+        io::run(Command::new("cp").arg("-a").arg(snapshot).arg(staged))?;
+        Ok(())
+    })?;
     io::save(
         &destination.join("metadata.json"),
         &serde_json::to_value(ArchivedCandidate {
@@ -737,4 +779,44 @@ fn retain_deployment(repo: &Path, id: &str, source: &Path, files: &[&str]) -> Re
         io::copy_record(&source.join(file), &target.join(file))?;
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_snapshot_replay_preserves_previous_tree() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("snapshot");
+        for version in ["first", "interrupted", "last"] {
+            let result = publish_snapshot(root.path(), &target, |staged| {
+                fs::create_dir(staged)?;
+                fs::write(staged.join("value"), version)?;
+                ensure!(version != "interrupted", "injected copy failure");
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), version != "interrupted");
+            assert_eq!(
+                fs::read_to_string(target.join("value"))?,
+                if version == "last" { "last" } else { "first" }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_deployment_pointer_never_selects_fallback() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        assert!(latest_deployment(root.path())?.is_none());
+        let path = root.path().join("latest-deployment");
+        for value in ["", "missing-record"] {
+            fs::write(&path, value)?;
+            assert!(latest_deployment(root.path()).is_err());
+        }
+        fs::remove_file(&path)?;
+        fs::create_dir(path)?;
+        assert!(latest_deployment(root.path()).is_err());
+        Ok(())
+    }
 }
