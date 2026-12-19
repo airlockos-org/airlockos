@@ -191,10 +191,14 @@ fn package_interfaces_preserve_narrow_policy() -> Result<()> {
     let physical = packages.physical(path)?;
     let mut queries = Vec::new();
     let mut expected = Vec::new();
-    for service in ["airlock.CaptureImport", "airlock.CaptureOpen"] {
+    // The pinned physical machine uses the delivery-only connection.
+    for (service, permitted) in [
+        ("airlock.CaptureImport", true),
+        ("airlock.CaptureOpen", false),
+    ] {
         for argument in ["+image", "+video"] {
             queries.push(json!([service, argument, "sys-gui", "usr-home"]));
-            expected.push(true);
+            expected.push(permitted);
         }
         for (argument, source, target) in [
             ("+other", "sys-gui", "usr-home"),
