@@ -1206,6 +1206,8 @@ pub struct Machine {
     keyboard_layout: Option<String>,
     /// Reviewed settings permissions for named readers and targets.
     settings_reads: BTreeSet<Grant>,
+    /// Explicit (GUI, clipboard service, application) relationships.
+    clipboard_members: BTreeSet<(VmName, VmName, VmName)>,
     /// Unique identity retained by registered declarations, even after this builder drops.
     owner: Rc<()>,
     /// Registered declarations, never exposed for mutation or unchecked export.
@@ -1230,6 +1232,39 @@ impl Machine {
             });
         }
         self.keyboard_layout = Some(layout.to_owned());
+        Ok(())
+    }
+
+    /// Admit a registered Linux VM to this GUI's selected shared clipboard.
+    /// Display assignment is checked again at finalization. Changing the clipboard
+    /// service does not transfer this grant to the replacement.
+    pub fn allow_clipboard<R>(
+        &mut self,
+        gui: &VmHandle<Gui>,
+        participant: &VmHandle<R>,
+    ) -> Result<(), AuthoringError> {
+        self.check_reference("clipboard", "GUI", &gui.reference.definition)?;
+        self.check_reference(
+            gui.reference.name(),
+            "clipboard participant",
+            &participant.reference.definition,
+        )?;
+        let service = gui.reference.definition.clipboard.borrow();
+        let service = service
+            .as_ref()
+            .ok_or_else(|| AuthoringError::InvalidClipboard {
+                reason: "connect the GUI clipboard service before adding participants".into(),
+            })?;
+        self.check_reference(
+            gui.reference.name(),
+            "clipboard service",
+            &service.definition,
+        )?;
+        self.clipboard_members.insert((
+            gui.name().clone(),
+            service.definition.name.clone(),
+            participant.name().clone(),
+        ));
         Ok(())
     }
 
@@ -1513,7 +1548,14 @@ impl Machine {
                 clipboards.push(ClipboardConnection {
                     gui: definition.name.clone(),
                     service: service.definition.name.clone(),
-                    participants: Vec::new(),
+                    participants: self
+                        .clipboard_members
+                        .iter()
+                        .filter(|(gui, selected, _)| {
+                            gui == &definition.name && selected == &service.definition.name
+                        })
+                        .map(|(_, _, participant)| participant.clone())
+                        .collect(),
                 });
             }
             let guivm = self.resolve_gui(vm, host.as_ref())?;

@@ -106,6 +106,8 @@ pub(crate) fn with_firewall_settings(
     clipboard.set_autostart(true);
     machine.add(&clipboard)?;
     crate::components::clipboard::connect(&gui, &clipboard);
+    machine.allow_clipboard(&gui, &home)?;
+    machine.allow_clipboard(&gui, &work)?;
     crate::components::diagnostics::enable(&mut machine, &assistant);
     for client in &clients {
         machine.allow_settings_read(&gui, client, SettingsRead::Manager)?;

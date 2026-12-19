@@ -1071,7 +1071,7 @@ fn hermit_rejects_linux_capabilities_and_unsupported_resources() {
 
 /// Typed clipboard connections derive membership, policy and lifecycle edges together.
 #[test]
-fn clipboard_follows_display_membership_and_checks_service_ownership() {
+fn clipboard_requires_explicit_membership_and_checks_service_ownership() {
     use airlock_config::components::clipboard;
     let mut f = fixture();
     let service = Vm::hermit(
@@ -1086,6 +1086,14 @@ fn clipboard_follows_display_membership_and_checks_service_ownership() {
         Err(Error::MissingDependency { .. })
     ));
     f.machine.add(&service).unwrap();
+    let private = f.machine.finish().unwrap();
+    assert_eq!(
+        private.clipboard_connections()[0].participants,
+        [f.gui.name().clone()]
+    );
+    assert!(!clipboard::policy(private.clipboard_connections()).contains("usr-home"));
+    assert!(f.machine.allow_clipboard(&f.gui, &fixture().home).is_err());
+    f.machine.allow_clipboard(&f.gui, &f.home).unwrap();
     let frozen = f.machine.finish().unwrap();
     let connection = &frozen.clipboard_connections()[0];
     assert!(connection.participants.contains(&f.home.name().clone()));

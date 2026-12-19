@@ -34,6 +34,7 @@ pub fn machine() -> Result<MachineSnapshot, AuthoringError> {
     clipboard.set_autostart(true);
     machine.add(&clipboard)?;
     crate::components::clipboard::connect(&gui, &clipboard);
+    machine.allow_clipboard(&gui, &home)?;
 
     machine.allow_settings_read(&gui, &network, SettingsRead::Manager)?;
     machine.allow_settings_read(&gui, &firewall, SettingsRead::Manager)?;

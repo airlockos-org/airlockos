@@ -17,7 +17,7 @@ use rusix::{
     nixos::{ContextualModule, ModuleBody, NixosModule},
 };
 
-/// Share normal clipboard content among this GUI and every VM assigned to it.
+/// Connect only the GUI. Admit individual applications with `Machine::allow_clipboard`.
 /// Require at least 24 MiB of guest RAM and supply encrypted temporary storage.
 /// The application owns an 8 MiB heap; payloads above 5 MiB stream to disk.
 /// File offers remain local; no protected mode or gesture authority is enabled.
@@ -25,7 +25,7 @@ pub fn connect(gui: &VmHandle<Gui>, service: &VmHandle<Service, Hermit>) {
     gui.clipboard_service(service);
 }
 
-/// Freeze membership from resolved display assignments before installing any endpoints.
+/// Intersect explicit membership with resolved display assignments before installing any endpoints.
 pub(crate) fn configure(
     vms: &mut [VmSnapshot],
     connections: &mut [ClipboardConnection],
@@ -55,18 +55,20 @@ pub(crate) fn configure(
                 });
             }
         }
+        let members = std::mem::take(&mut connection.participants);
         connection.participants = vms
             .iter()
             .filter(|vm| {
                 matches!(vm.backend, GuestBackend::Nixos)
                     && (vm.name == connection.gui
-                        || match &vm.guivm {
-                            VmReference::Named(gui) => gui.as_str() == connection.gui.as_str(),
-                            VmReference::Inherit => {
-                                host.is_some_and(|host| host.gui == connection.gui)
-                            }
-                            _ => false,
-                        })
+                        || members.contains(&vm.name)
+                            && match &vm.guivm {
+                                VmReference::Named(gui) => gui.as_str() == connection.gui.as_str(),
+                                VmReference::Inherit => {
+                                    host.is_some_and(|host| host.gui == connection.gui)
+                                }
+                                _ => false,
+                            })
             })
             .map(|vm| vm.name.clone())
             .collect();
