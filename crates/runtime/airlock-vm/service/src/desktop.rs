@@ -103,6 +103,18 @@ enum Action {
         #[arg(long)]
         terminfo: PathBuf,
     },
+    /// Recheck the receiving session before replacing this process with upstream StartApp.
+    StartApp {
+        /// Interpreter and script are fixed by the installed RPC, never by its caller.
+        #[arg(long)]
+        python: PathBuf,
+        /// Upstream Qubes StartApp handler.
+        #[arg(long)]
+        handler: PathBuf,
+        /// Preserve the upstream service argument as literal data.
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
     /// Open an HTTP or HTTPS URL admitted through the sys-gui RPC.
     OpenUrl {
         /// Upstream desktop opener.
@@ -231,6 +243,15 @@ fn finish(status: std::process::ExitStatus) -> Result<()> {
 /// Replace this process with an upstream executable, retaining signal and stream semantics.
 fn exec(command: &mut Command) -> Result<()> {
     Err(command.exec().into())
+}
+
+/// GUI readiness may predate a restart or workspace selection. Probe again in
+/// the receiving VM and pass the observed display to the upstream application.
+fn launch(command: &mut Command) -> Result<()> {
+    let address = env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+    let current =
+        airlock_vm_service::session::environment(Duration::from_secs(3), address.as_deref())?;
+    exec(command.env_remove("XAUTHORITY").envs(current))
 }
 
 pub(crate) fn execute(request: Request) -> Result<()> {
@@ -459,6 +480,11 @@ pub(crate) fn execute(request: Request) -> Result<()> {
                     .env("TERMINFO_DIRS", terminfo),
             )
         }
+        Action::StartApp {
+            python,
+            handler,
+            args,
+        } => launch(Command::new(python).arg(handler).args(args)),
         Action::OpenUrl { gio, shell } => {
             ensure!(
                 env::var("QREXEC_REMOTE_DOMAIN").as_deref() == Ok("sys-gui"),
@@ -470,7 +496,7 @@ pub(crate) fn execute(request: Request) -> Result<()> {
                 "airlock.OpenUrl accepts only http and https URLs"
             );
             // The profile is an upstream shell interface. Only its environment import remains shell.
-            exec(
+            launch(
                 Command::new(shell)
                     .args([
                         "-c",

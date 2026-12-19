@@ -417,7 +417,7 @@ fn launcher_retries_readiness_but_submits_the_application_once() -> Result<()> {
             assert_eq!(
                 application["args"],
                 json!([
-                    "--auto",
+                    "--no-autostart",
                     "--gui",
                     "--service",
                     "usr-home",
@@ -543,7 +543,7 @@ fn launcher_reserves_only_for_a_requested_workspace_application() -> Result<()> 
         if let Some(service) = service {
             assert_eq!(
                 calls.last().unwrap()["args"],
-                json!(["--auto", "--gui", "--service", "usr-home", service])
+                json!(["--no-autostart", "--gui", "--service", "usr-home", service])
             );
         }
     }
@@ -553,8 +553,13 @@ fn launcher_reserves_only_for_a_requested_workspace_application() -> Result<()> 
 /// Run the native guest endpoint with a stale inherited display and only fixture-owned helpers/state.
 fn guest_session(peers: &Peers) -> Result<Command> {
     let mut command = peers.command(common::binary("AIRLOCK_VM_BIN", "airlock-vm-service"))?;
+    command.args(["session-ready", "--timeout", "1"]);
+    Ok(session_environment(peers, command))
+}
+
+/// Apply the same isolated guest environment to the readiness and application RPCs.
+fn session_environment(peers: &Peers, mut command: Command) -> Command {
     command
-        .args(["session-ready", "--timeout", "1"])
         .env("QREXEC_REMOTE_DOMAIN", "sys-gui")
         .env_remove("QREXEC_SERVICE_ARGUMENT")
         .env("XDG_RUNTIME_DIR", peers.path("runtime"))
@@ -563,7 +568,7 @@ fn guest_session(peers: &Peers) -> Result<Command> {
         .env("XAUTHORITY", "/stale/authority")
         .env("AIRLOCK_SYSTEMCTL", peers.path("bin/session-manager"))
         .env("AIRLOCK_XDPYINFO", peers.path("bin/session-display"));
-    Ok(command)
+    command
 }
 
 /// Caller and service-argument restrictions reject a request before observing the user's session.
@@ -667,6 +672,58 @@ fn guest_session_readiness_requires_the_current_graphical_session() -> Result<()
             );
         }
     }
+    Ok(())
+}
+
+/// A restart after the GUI probe must not release the application into an unready session.
+#[test]
+fn application_dispatch_checks_the_receiving_session() -> Result<()> {
+    let mut peers = Peers::new()?;
+    fs::create_dir(peers.path("runtime"))?;
+    let _bus = UnixListener::bind(peers.path("runtime/bus"))?;
+    let marker = peers.path("runtime/airlock-app-session-ready");
+    fs::write(&marker, "")?;
+    peers.rules(
+        "session-manager",
+        json!([{"stdout":"DISPLAY=:75\nXAUTHORITY=/current\n"}]),
+    )?;
+    peers.rules("session-display", json!([{"args":["-display",":75"]}]))?;
+    peers.rules(
+        "app-python",
+        json!([{"args":["/handler","demo"],"env":{"DISPLAY":":75","XAUTHORITY":"/current"}}]),
+    )?;
+    peers.run(&mut guest_session(&peers)?)?;
+    fs::remove_file(&marker)?;
+    let mut command = session_environment(
+        &peers,
+        peers.command(common::binary("AIRLOCK_VM_BIN", "airlock-vm-service"))?,
+    );
+    command
+        .args(["desktop", "start-app", "--python"])
+        .arg(peers.path("bin/app-python"))
+        .args(["--handler", "/handler", "--", "demo"]);
+    let denied = common::run(&mut command, None)?;
+    assert!(!denied.status.success());
+    assert_eq!(
+        airlock_vm_service::session::failed_readiness_check(&denied.stderr),
+        Some("startup-marker")
+    );
+    assert!(
+        !peers
+            .calls()?
+            .iter()
+            .any(|call| call["command"] == "app-python")
+    );
+    fs::write(marker, "")?;
+    peers.run(&mut command)?;
+    assert_eq!(
+        peers
+            .calls()?
+            .iter()
+            .filter(|call| call["command"] == "app-python")
+            .count(),
+        1
+    );
     Ok(())
 }
 

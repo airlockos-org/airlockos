@@ -251,7 +251,7 @@ fn ready(request: &Request, log: &mut Vec<u8>) -> Result<(), String> {
 fn application(request: &Request, service: &str) -> Result<Output> {
     let output = airlock_nix_core::runtime::process::run(
         Command::new(support::tool("AIRLOCK_QVM_RUN", "qvm-run")).args([
-            "--auto",
+            "--no-autostart",
             "--gui",
             "--service",
             request.target.as_str(),

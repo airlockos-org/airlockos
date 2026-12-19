@@ -148,6 +148,25 @@ pub(super) fn configuration(system: &System<'_>, programs: &NixValue) -> NixValu
             )
             .into(),
         );
+        // Only application VMs install the graphical startup marker. Other
+        // guests keep the upstream WaitForSession and StartApp contract.
+        let upstream = nix_text!(
+            "{python}/bin/python {source}/qubes-rpc/qubes.StartApp",
+            python = system.python(),
+            source = system.package("qubes-core-agent-linux.src"),
+        );
+        let checked = nix_text!(
+            "{service}/bin/airlock-vm-service desktop start-app --python {python}/bin/python --handler {source}/qubes-rpc/qubes.StartApp --",
+            service = service.clone(),
+            python = system.python(),
+            source = system.package("qubes-core-agent-linux.src"),
+        );
+        let handler = NixValue::if_else(
+            system.context.config.clone().select("environment.etc")
+                .has_attr("qubes-rpc/airlock.AppSessionReady"),
+            checked,
+            upstream,
+        );
         let launch = script(
             system,
             "airlock-qubes-start-app",
@@ -155,13 +174,12 @@ pub(super) fn configuration(system: &System<'_>, programs: &NixValue) -> NixValu
                 r#"
             . {environment}
             export PYTHONPATH="{agent}/{sitePackages}${{PYTHONPATH:+:$PYTHONPATH}}"
-            exec {python}/bin/python {source}/qubes-rpc/qubes.StartApp "$@"
+            exec {handler} "$@"
         "#,
                 environment = environment.clone(),
                 agent = system.package("qubes-core-agent-linux"),
                 sitePackages = system.package("python3.sitePackages"),
-                python = system.python(),
-                source = system.package("qubes-core-agent-linux.src"),
+                handler = handler,
             )
             .into(),
         );
