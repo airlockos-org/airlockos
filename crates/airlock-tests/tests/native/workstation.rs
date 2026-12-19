@@ -1054,6 +1054,27 @@ fn local_nix_keeps_prepared_source_leased_until_exit() -> Result<()> {
     assert_eq!(git(&machine, &["show-ref"])?, refs);
     assert_eq!(git(&fixture.root, &["status", "--porcelain"])?, "");
 
+    // Blanket cleanup must honor the same per-tree lock as explicit pruning.
+    let lease = fs::File::open(
+        fixture
+            .path("data/cache/prepared/.locks")
+            .join(prepared.file_name().unwrap()),
+    )?;
+    lease.lock_shared()?;
+    fs::create_dir_all(fixture.path("data/cache/rpms"))?;
+    fs::write(fixture.path("data/cache/rpms/unused"), "old")?;
+    run(
+        fixture
+            .command(&["clean", "cache"])
+            .env("AIRLOCK_QUBES_CACHE_DIR", fixture.path("data/cache/rpms"))
+            .env_remove("AIRLOCK_PREPARED_CACHE"),
+        None,
+    )?
+    .checked()?;
+    assert!(!fixture.path("data/cache/rpms/unused").exists());
+    assert!(prepared.join("flake.nix").is_file());
+    drop(lease);
+
     let mut command = fixture.command(&["source", "prune", "--keep", "0", "--apply"]);
     command.env_remove("AIRLOCK_PREPARED_CACHE");
     let removed = report(&mut command)?;

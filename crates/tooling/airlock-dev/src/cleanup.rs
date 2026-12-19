@@ -25,7 +25,7 @@ pub(crate) enum Mode {
     ResultLinks,
     /// Remove the selected generated log directory.
     Logs,
-    /// Remove the selected cache root, including cached RPM assets.
+    /// Remove disposable cache contents while honoring prepared source pins and leases.
     Cache,
 }
 
@@ -38,13 +38,8 @@ fn children(path: &Path) -> Result<Vec<fs::DirEntry>> {
     }
 }
 
-/// Delete one generated path, refusing broad roots and preserving symlink target contents.
-fn remove(path: &Path, protected: &[PathBuf]) -> Result<()> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
+/// Check a cleanup root before either unlinking it or enumerating its children.
+fn check_root(path: &Path, protected: &[PathBuf]) -> Result<()> {
     let parent = gc::canonical(path.parent().context("cleanup target has no parent")?)?;
     let identity = parent.join(path.file_name().context("cleanup target has no filename")?);
     ensure!(
@@ -55,11 +50,47 @@ fn remove(path: &Path, protected: &[PathBuf]) -> Result<()> {
         "refusing cleanup of a protected root or its ancestor: {identity}",
         identity = identity.display()
     );
+    Ok(())
+}
+
+/// Delete one generated path without following its final symlink.
+fn remove(path: &Path, protected: &[PathBuf]) -> Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    check_root(path, protected)?;
     println!("{path}", path = path.display());
     if metadata.is_dir() && !metadata.file_type().is_symlink() {
         fs::remove_dir_all(path)?;
     } else {
         fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Never remove the prepared cache lock namespace, even when clearing its parent.
+fn clean_cache(cache: &Path, prepared: &Path, protected: &[PathBuf]) -> Result<()> {
+    check_root(cache, protected)?;
+    let root = gc::canonical(cache)?;
+    let selected = gc::canonical(prepared)?;
+    if cache.is_symlink() || !selected.starts_with(&root) {
+        ensure!(
+            !root.starts_with(&selected),
+            "refusing cleanup inside the prepared cache"
+        );
+        return remove(cache, protected);
+    }
+    airlock_config::preparation::cache::prune(&selected, 0, true)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    if root != selected {
+        for entry in children(cache)? {
+            let path = entry.path();
+            if !selected.starts_with(root.join(entry.file_name())) && !prepared.starts_with(&path) {
+                remove(&path, protected)?;
+            }
+        }
     }
     Ok(())
 }
@@ -170,7 +201,7 @@ pub(crate) fn execute(root: &Path, mode: Mode) -> Result<()> {
         }
         Mode::ResultLinks => remove(&links, &protected)?,
         Mode::Logs => remove(&logs, &protected)?,
-        Mode::Cache => remove(&cache, &protected)?,
+        Mode::Cache => clean_cache(&cache, &crate::repository::prepared_cache()?, &protected)?,
         Mode::DiskUsage | Mode::Usage => unreachable!(),
     }
     // No Nix command is needed to remove generated paths; store deletion remains guarded GC only.
