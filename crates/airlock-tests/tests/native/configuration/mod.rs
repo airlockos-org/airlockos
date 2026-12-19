@@ -77,6 +77,35 @@ fn configuration_validation_content_and_required_checks_gate_apply() -> Result<(
     Ok(())
 }
 
+/// Successful partial stages cannot certify deployment, even with older passing receipts.
+#[test]
+fn configuration_deploy_requires_current_stage_evidence() -> Result<()> {
+    let mut config = Config::new()?;
+    config.pack()?;
+    for stage in ["archive", "resolve", "setup", "system", "deploy", "resolve"] {
+        let report = common::json(
+            config
+                .command("apply", &["--apply"])?
+                .env("AIRLOCK_CONFIG_APPLY_STAGE", stage),
+            None,
+        )?;
+        if stage != "deploy" {
+            assert_ne!(report["reason"], "validated config candidate applied");
+            let status = common::json(&mut config.command("status", &[])?, None)?;
+            assert_ne!(status["status"], "applied");
+        }
+    }
+    let output = common::run(
+        config
+            .command("apply", &["--apply"])?
+            .env("AIRLOCK_CONFIG_APPLY_STAGE", "deploy"),
+        None,
+    )?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("stale stage evidence"));
+    Ok(())
+}
+
 /// Explicit stage retries require the original candidate and exact resolved output bytes on every attempt.
 #[test]
 fn configuration_staged_apply_rechecks_candidate_and_resolved_outputs() -> Result<()> {

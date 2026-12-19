@@ -408,10 +408,15 @@ impl AttemptEvidence<ApplyReport> {
             Self::Report(report) => {
                 report.attempt.schema == AttemptSchema::Apply
                     && report.attempt.status == CheckStatus::Passed
+                    && matches!(report.stage.as_str(), "full" | "deploy")
             }
             Self::Summary(summary) => {
                 summary.schema == Some(AttemptSchema::Apply)
                     && summary.status == Some(CheckStatus::Passed)
+                    && summary
+                        .details
+                        .get("stage")
+                        .is_none_or(|stage| matches!(stage.as_str(), Some("full" | "deploy")))
             }
         }
     }

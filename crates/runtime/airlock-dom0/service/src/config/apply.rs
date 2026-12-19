@@ -368,7 +368,7 @@ pub(super) struct ApplyReport {
     /// Explanation presented to the operator.
     reason: String,
     /// Final or partial operation selected by the caller.
-    stage: String,
+    pub(super) stage: String,
     /// VM supplying the candidate.
     staging: GuestName,
     /// VM that validated the candidate.
@@ -386,6 +386,41 @@ pub(super) struct ApplyReport {
 }
 
 impl Apply {
+    /// Bind a successful stage to the exact resolved candidate and its output receipt.
+    fn stage_evidence(&self, receipt: &str) -> Result<Vec<u8>> {
+        use airlock_nix_core::configuration::file_hash;
+
+        let hashes = [
+            "config-archive.json",
+            "config-apply-resolution.json",
+            "config-apply-topology.json",
+            "config-apply-system.json",
+            receipt,
+        ]
+        .map(|name| file_hash(&self.operation.file(name)))
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+        Ok(serde_json::to_vec(&hashes)?)
+    }
+
+    /// Invalidate previous evidence durably before a new attempt can change anything.
+    fn invalidate(&self, receipt: &str) -> Result<()> {
+        crate::store::replace_record(
+            &self.operation.file(&format!("{receipt}.completed")),
+            b"",
+            0o600,
+        )
+    }
+
+    /// Record only successful helper returns. A crash before publication requires a fresh stage.
+    fn completed(&self, receipt: &str) -> Result<()> {
+        crate::store::replace_record(
+            &self.operation.file(&format!("{receipt}.completed")),
+            &self.stage_evidence(receipt)?,
+            0o600,
+        )
+    }
+
     /// Publish the compatibility apply receipt with both paths and embedded observations.
     fn receipt(&self, status: CheckStatus, reason: &str) -> Result<ApplyReport> {
         let file = |name| self.operation.file(name);
@@ -767,8 +802,15 @@ impl Apply {
 /// Run the existing stage pipeline and preserve a failed result without inventing successful effects.
 pub(super) fn execute(request: Request) -> Result<()> {
     ensure!(request.apply, "configuration apply requires --apply");
+    const SETUP: &str = "setup-config.json";
+    const SYSTEM: &str = "config-system-apply.json";
+
+    let operation = Operation::new("config-apply")?;
+    let lock = fs::File::open(operation.file("."))?;
+    lock.try_lock()
+        .context("configuration apply already running in this log directory")?;
     let mut apply = Apply {
-        operation: Operation::new("config-apply")?,
+        operation,
         request,
         stage: io::setting("AIRLOCK_CONFIG_APPLY_STAGE", "full"),
         commit: None,
@@ -782,6 +824,12 @@ pub(super) fn execute(request: Request) -> Result<()> {
             stage = apply.stage
         );
         apply.operation.control_domain()?;
+        if apply.stage != "deploy" {
+            if apply.stage != "system" {
+                apply.invalidate(SETUP)?;
+            }
+            apply.invalidate(SYSTEM)?;
+        }
         let archived = apply.candidate()?;
         if apply.stage == "archive" {
             return Ok(());
@@ -804,6 +852,9 @@ pub(super) fn execute(request: Request) -> Result<()> {
             apply.archive(CheckStatus::Failed, "setup-config failed")?;
             return Err(error);
         }
+        if matches!(apply.stage.as_str(), "full" | "setup") {
+            apply.completed(SETUP)?;
+        }
         if apply.stage == "setup" {
             return Ok(());
         }
@@ -813,8 +864,18 @@ pub(super) fn execute(request: Request) -> Result<()> {
             apply.archive(CheckStatus::Failed, "system apply failed")?;
             return Err(error.context("system apply failed"));
         }
+        if matches!(apply.stage.as_str(), "full" | "system") {
+            apply.completed(SYSTEM)?;
+        }
         if apply.stage == "system" {
             return Ok(());
+        }
+        for receipt in [SETUP, SYSTEM] {
+            let proof = apply.operation.file(&format!("{receipt}.completed"));
+            ensure!(
+                candidate::bytes(&proof)? == apply.stage_evidence(receipt)?,
+                "missing or stale stage evidence for {receipt}"
+            );
         }
         let setup: SetupSummary = crate::state::read(&apply.operation.file("setup-config.json"))?;
         ensure!(
@@ -830,7 +891,10 @@ pub(super) fn execute(request: Request) -> Result<()> {
         apply.archive(CheckStatus::Passed, "validated config candidate applied")
     })();
     let reason = match &result {
-        Ok(()) => "validated config candidate applied".into(),
+        Ok(()) if matches!(apply.stage.as_str(), "full" | "deploy") => {
+            "validated config candidate applied".into()
+        }
+        Ok(()) => format!("configuration {stage} stage completed", stage = apply.stage),
         Err(error) => error.to_string(),
     };
     let status = if result.is_ok() {
