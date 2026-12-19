@@ -82,6 +82,16 @@ fn configuration_validation_content_and_required_checks_gate_apply() -> Result<(
 fn configuration_staged_apply_rechecks_candidate_and_resolved_outputs() -> Result<()> {
     let mut config = Config::new()?;
     config.pack()?;
+    let records = [
+        "config-apply-topology.json",
+        "config-apply-system.json",
+        "config-apply-resolution.json",
+    ];
+    for name in records {
+        let path = config.path(&format!("logs/{name}"));
+        fs::write(&path, "previous")?;
+        fs::hard_link(path, config.path(name))?;
+    }
     for stage in ["archive", "resolve", "setup", "setup", "system"] {
         common::json(
             config
@@ -89,6 +99,9 @@ fn configuration_staged_apply_rechecks_candidate_and_resolved_outputs() -> Resul
                 .env("AIRLOCK_CONFIG_APPLY_STAGE", stage),
             None,
         )?;
+    }
+    for name in records {
+        assert_eq!(fs::read(config.path(name))?, b"previous");
     }
     let resolution = config.read("logs/config-apply-resolution.json")?;
     fs::remove_file(config.path("logs/config-apply-resolution.json"))?;

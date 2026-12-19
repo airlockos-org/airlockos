@@ -403,13 +403,15 @@ pub(super) fn validated(
         Some(candidate.host_declaration()),
     )?;
     let operation = Operation::new("config-resolution-binding")?;
-    fs::write(
-        operation.file("config-apply-topology-validated.json"),
+    crate::store::replace_record(
+        &operation.file("config-apply-topology-validated.json"),
         candidate.topology_bytes(),
+        0o600,
     )?;
-    fs::write(
-        operation.file("config-apply-system-validated.json"),
+    crate::store::replace_record(
+        &operation.file("config-apply-system-validated.json"),
         candidate.system_bytes(),
+        0o600,
     )?;
     let domains = candidate
         .topology_sources()
@@ -417,13 +419,15 @@ pub(super) fn validated(
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let resolved = candidate.resolved(&updates)?;
-    fs::write(
-        operation.file("config-apply-topology.json"),
+    crate::store::replace_record(
+        &operation.file("config-apply-topology.json"),
         resolved.topology_bytes(),
+        0o600,
     )?;
-    fs::write(
-        operation.file("config-apply-system.json"),
+    crate::store::replace_record(
+        &operation.file("config-apply-system.json"),
         resolved.system_bytes(),
+        0o600,
     )?;
     let topology = serde_json::from_slice(resolved.topology_bytes())?;
     finish_resolution(&operation, &topology, domains.iter().map(String::as_str))?;

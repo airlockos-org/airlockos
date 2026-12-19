@@ -342,15 +342,12 @@ pub(crate) fn helper_directory_for(
     Ok(directory)
 }
 
-/// Replace an informational receipt atomically, independently of the trusted journal writer.
-/// These root-owned progress records do not grant deployment approval. Their truthfulness
-/// is trusted completion evidence; publication is atomic but does not promise crash durability.
+/// Persist completion evidence for subsequent setup and apply stages.
+/// These receipts do not grant deployment approval.
 pub(crate) fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
-    let mut output = tempfile::NamedTempFile::new_in(path.parent().context("receipt directory")?)?;
-    serde_json::to_writer_pretty(&mut output, value)?;
-    writeln!(output)?;
-    output.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    crate::store::replace_record(path, &bytes, 0o600)
 }
 
 #[cfg(test)]
