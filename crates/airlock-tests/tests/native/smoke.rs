@@ -77,6 +77,12 @@ fn closure_phase_failures_preserve_diagnostics_and_the_original_error() -> Resul
         ("materialization", "primary is not a StandaloneVM"),
     ] {
         let mut peers = closure_fixture()?;
+        fs::create_dir_all(peers.path("logs"))?;
+        fs::write(
+            peers.path("logs/nix-closure-domain-config-apply-gen2.json"),
+            "{}",
+        )?;
+        fs::write(peers.path("logs/setup-config.json"), "{}")?;
         match failure {
             "control-domain" => fs::write(peers.path("capabilities"), "not_control_d\n")?,
             "apply" => peers.rules(
@@ -97,6 +103,9 @@ fn closure_phase_failures_preserve_diagnostics_and_the_original_error() -> Resul
         assert_eq!(record["shutdown_start_status"], "not-run");
         assert_eq!(record["gui_status"], "skipped");
         assert!(record["gen2_apply_result"].is_null());
+        if failure == "control-domain" {
+            assert!(record["setup_result"].is_null());
+        }
         assert_eq!(
             fs::read_to_string(peers.path("logs/nix-closure-domain-journal.log"))?,
             "retained journal\n"
@@ -244,6 +253,8 @@ fn config_modes_preserve_phase_boundaries_and_evidence() -> Result<()> {
         "full",
     ] {
         let peers = config_fixture()?;
+        fs::create_dir_all(peers.path("logs"))?;
+        fs::write(peers.path("logs/config-vms-dom0-system-apply.json"), "{}")?;
         let output = common::run(&mut config_command(&peers, mode)?, None)?;
         let post_apply = matches!(mode, "post-apply" | "full");
         assert_eq!(
@@ -254,6 +265,9 @@ fn config_modes_preserve_phase_boundaries_and_evidence() -> Result<()> {
         );
         let record = peers.read("logs/config-vms-smoke.json")?;
         assert_eq!(record["mode"], mode);
+        if mode == "preflight" {
+            assert!(record["dom0_system_apply"].is_null());
+        }
         assert_eq!(record["config_apply_stage"], "fixture-stage");
         assert_eq!(
             record["status"],

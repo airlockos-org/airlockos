@@ -54,10 +54,9 @@ pub(super) fn diagnostics(session: &mut Session, domain: &str, peer: &str) {
         ("config-apply-nix-domain-builds.json", "builds.json"),
         ("setup-config.json", "setup.json"),
     ] {
-        let _ = fs::copy(
-            session.file(source),
-            session.file(&format!("nix-closure-domain-{dest}")),
-        );
+        if let Some(bytes) = session.evidence(source) {
+            let _ = fs::write(session.file(&format!("nix-closure-domain-{dest}")), bytes);
+        }
     }
 }
 
@@ -120,62 +119,60 @@ pub(super) fn evidence(session: &Session, record: &mut Value) -> Result<()> {
     record["logs"]["journal"] = json!(session.file("nix-closure-domain-journal.log"));
     record["logs"]["libvirt_xml"] = json!(session.file("nix-closure-domain-libvirt.xml"));
     record["logs"]["peer_libvirt_xml"] = json!(session.file("nix-closure-domain-peer-libvirt.xml"));
-    record["apply_result"] = fs::read(session.file("nix-closure-domain-config-apply.json"))
-        .ok()
+    record["apply_result"] = session
+        .evidence("nix-closure-domain-config-apply.json")
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or(Value::Null);
-    record["setup_result"] = fs::read(session.file("nix-closure-domain-setup.json"))
-        .ok()
+    record["setup_result"] = session
+        .evidence("nix-closure-domain-setup.json")
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or(Value::Null);
-    record["nix_domain_builds"] = fs::read(session.file("nix-closure-domain-builds.json"))
-        .ok()
+    record["nix_domain_builds"] = session
+        .evidence("nix-closure-domain-builds.json")
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or(Value::Null);
-    record["nix_domain_materializations"] =
-        fs::read(session.file("nix-closure-domain-materializations.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or(Value::Null);
-    record["sharing_proof"] = fs::read(session.file("nix-closure-domain-sharing-proof.json"))
-        .ok()
+    record["nix_domain_materializations"] = session
+        .evidence("nix-closure-domain-materializations.json")
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or(Value::Null);
-    record["gen2_apply_result"] =
-        fs::read(session.file("nix-closure-domain-config-apply-gen2.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or(Value::Null);
-    record["gen2_sharing_proof"] =
-        fs::read(session.file("nix-closure-domain-sharing-proof-gen2.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or(Value::Null);
-    record["running_status"] = fs::read(session.file("nix-closure-domain-running-status.json"))
-        .ok()
+    record["sharing_proof"] = session
+        .evidence("nix-closure-domain-sharing-proof.json")
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or(Value::Null);
-    record["gc_running"] = fs::read(session.file("nix-closure-domain-gc-running.json"))
-        .ok()
+    record["gen2_apply_result"] = session
+        .evidence("nix-closure-domain-config-apply-gen2.json")
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or(Value::Null);
-    record["rollback_switch"] = fs::read(session.file("nix-closure-domain-rollback-switch.json"))
-        .ok()
+    record["gen2_sharing_proof"] = session
+        .evidence("nix-closure-domain-sharing-proof-gen2.json")
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or(Value::Null);
-    record["gc_after_rollback"] =
-        fs::read(session.file("nix-closure-domain-gc-after-rollback.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or(Value::Null);
-    record["runtime_service_output"] =
-        fs::read_to_string(session.file("nix-closure-domain-runtime-service.log"))
-            .map(Value::String)
-            .unwrap_or(Value::Null);
-    record["guest_probe_output"] =
-        fs::read_to_string(session.file("nix-closure-domain-guest-probe.log"))
-            .map(Value::String)
-            .unwrap_or(Value::Null);
+    record["running_status"] = session
+        .evidence("nix-closure-domain-running-status.json")
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null);
+    record["gc_running"] = session
+        .evidence("nix-closure-domain-gc-running.json")
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null);
+    record["rollback_switch"] = session
+        .evidence("nix-closure-domain-rollback-switch.json")
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null);
+    record["gc_after_rollback"] = session
+        .evidence("nix-closure-domain-gc-after-rollback.json")
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null);
+    record["runtime_service_output"] = session
+        .evidence("nix-closure-domain-runtime-service.log")
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    record["guest_probe_output"] = session
+        .evidence("nix-closure-domain-guest-probe.log")
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(Value::String)
+        .unwrap_or(Value::Null);
     Ok(())
 }
 

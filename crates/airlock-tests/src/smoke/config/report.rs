@@ -398,13 +398,19 @@ pub(super) fn evidence(session: &Session, scenario: &Scenario, record: &mut Valu
             .replace("$VALIDATOR", &scenario.validator)
             .replace("$CREATED_QUBE", &scenario.created);
         let path = session.file(&file);
+        // Post-apply explicitly verifies and records inputs supplied by earlier phases.
+        if matches!(*key, "archive" | "apply") && !record[*key].is_null() {
+            continue;
+        }
         record[*key] = match kind {
             Evidence::Path => json!(path),
-            Evidence::Text => fs::read_to_string(path)
+            Evidence::Text => session
+                .evidence(&file)
+                .and_then(|bytes| String::from_utf8(bytes).ok())
                 .map(|text| json!(text.trim_end_matches('\n')))
                 .unwrap_or(Value::Null),
-            Evidence::Json => fs::read(path)
-                .ok()
+            Evidence::Json => session
+                .evidence(&file)
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or(Value::Null),
         };

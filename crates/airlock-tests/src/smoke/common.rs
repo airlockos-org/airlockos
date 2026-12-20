@@ -78,6 +78,8 @@ pub(super) struct Session {
     pub name: String,
     /// Recorded helper argv and outcomes; observations never grant deployment authority.
     log: fs::File,
+    /// Files already present before any phase ran, including shared apply inputs.
+    previous: BTreeMap<PathBuf, fs::Metadata>,
 }
 
 impl Session {
@@ -100,17 +102,63 @@ impl Session {
         };
         let directory = path("AIRLOCK_LOG_DIR", default);
         fs::create_dir_all(&directory)?;
-        let log = fs::File::create(directory.join(format!("{name}.commands.log")))?;
+        let log = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join(format!("{name}.commands.log")))?;
+        log.try_lock().context("smoke scenario already running")?;
+        log.set_len(0)?;
+        let mut previous = BTreeMap::new();
+        if matches!(name, "config-vms-smoke" | "nix-closure-domain-smoke") {
+            for entry in fs::read_dir(&directory)? {
+                let entry = entry?;
+                match entry.metadata() {
+                    Ok(metadata) => {
+                        previous.insert(entry.path(), metadata);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
         Ok(Self {
             directory,
             name: name.into(),
             log,
+            previous,
         })
     }
 
     /// Resolve one fixed evidence filename beneath this scenario's selected directory.
     pub fn file(&self, name: &str) -> PathBuf {
         self.directory.join(name)
+    }
+
+    /// Read only evidence created or rewritten during this invocation.
+    pub fn evidence(&self, name: &str) -> Option<Vec<u8>> {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        let path = self.file(name);
+        let mut file = fs::File::open(&path).ok()?;
+        let version = |m: &fs::Metadata| {
+            (
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.ctime(),
+                m.ctime_nsec(),
+                m.mtime(),
+                m.mtime_nsec(),
+            )
+        };
+        let current = version(&file.metadata().ok()?);
+        if self.previous.get(&path).map(version) == Some(current) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        (version(&file.metadata().ok()?) == current).then_some(bytes)
     }
 
     /// Execute a bounded tool and retain its complete bounded streams before interpreting success.
