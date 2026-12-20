@@ -405,6 +405,16 @@ impl Apply {
         Ok(serde_json::to_vec(&(hashes, generation))?)
     }
 
+    /// Compare both the captured inputs and the current shared generation.
+    fn require_current(&self, receipt: &str) -> Result<()> {
+        let proof = self.operation.file(&format!("{receipt}.completed"));
+        ensure!(
+            candidate::bytes(&proof)? == self.stage_evidence(receipt)?,
+            "missing or stale stage evidence for {receipt}"
+        );
+        Ok(())
+    }
+
     /// Invalidate previous evidence durably before a new attempt can change anything.
     fn invalidate(&self, receipt: &str) -> Result<()> {
         crate::store::replace_record(
@@ -873,6 +883,13 @@ pub(super) fn execute(request: Request) -> Result<()> {
         if apply.stage == "setup" {
             return Ok(());
         }
+        // A standalone host stage can run without setup. If this attempt has
+        // a completed setup, check it before allowing any host side effects.
+        let setup_proof = apply.operation.file(&format!("{SETUP}.completed"));
+        if apply.stage == "system" && setup_proof.try_exists()? && setup_proof.metadata()?.len() > 0
+        {
+            apply.require_current(SETUP)?;
+        }
         if matches!(apply.stage.as_str(), "full" | "system")
             && let Err(error) = host::execute_locked(&inputs.system(), &guard)
         {
@@ -885,13 +902,8 @@ pub(super) fn execute(request: Request) -> Result<()> {
         if apply.stage == "system" {
             return Ok(());
         }
-        for receipt in [SETUP, SYSTEM] {
-            let proof = apply.operation.file(&format!("{receipt}.completed"));
-            ensure!(
-                candidate::bytes(&proof)? == apply.stage_evidence(receipt)?,
-                "missing or stale stage evidence for {receipt}"
-            );
-        }
+        apply.require_current(SETUP)?;
+        apply.require_current(SYSTEM)?;
         let setup: SetupSummary = crate::state::read(&apply.operation.file("setup-config.json"))?;
         ensure!(
             setup.status == ApplyStatus::Passed,

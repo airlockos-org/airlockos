@@ -89,19 +89,31 @@ fn configuration_deploy_requires_current_stage_evidence() -> Result<()> {
                 .env("AIRLOCK_CONFIG_APPLY_STAGE", stage),
             None,
         )?;
-        if stage == "system" {
+        if matches!(stage, "setup" | "system") {
             // Another writer with a separate log root supersedes this attempt.
-            let generation = config.path("state/config-system-apply.json.generation");
+            let (receipt, next) = if stage == "setup" {
+                ("setup-config.json", "system")
+            } else {
+                ("config-system-apply.json", "deploy")
+            };
+            let generation = config.path(&format!("state/{receipt}.generation"));
             let saved = fs::read(&generation)?;
             fs::write(&generation, b"newer")?;
             let output = common::run(
                 config
                     .command("apply", &["--apply"])?
-                    .env("AIRLOCK_CONFIG_APPLY_STAGE", "deploy"),
+                    .env("AIRLOCK_CONFIG_APPLY_STAGE", next),
                 None,
             )?;
             assert!(!output.status.success());
             assert!(String::from_utf8_lossy(&output.stderr).contains("stale stage evidence"));
+            if stage == "setup" {
+                assert!(
+                    !config
+                        .path("state/config-system-apply.json.generation")
+                        .try_exists()?
+                );
+            }
             fs::write(generation, saved)?;
         }
         if stage != "deploy" {

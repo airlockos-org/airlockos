@@ -526,7 +526,7 @@ fn unique<'a>(
 pub(super) fn observe() -> Result<StatusDocument> {
     let logs = path("AIRLOCK_LOG_DIR", "/var/log/airlock");
     let state = path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
-    let _guard = if state.try_exists()? {
+    let guard = if state.try_exists()? {
         let guard = fs::File::open(&state)?;
         guard
             .try_lock_shared()
@@ -750,6 +750,11 @@ pub(super) fn observe() -> Result<StatusDocument> {
             "inconsistent deployment and apply receipt"
         );
     }
+    let current_system = read(&state.join("current-system.json"));
+    ensure!(
+        guard.is_some() || !state.try_exists()?,
+        "configuration state appeared during observation"
+    );
     Ok(StatusDocument {
         schema: "airlock.config-status.v1",
         status,
@@ -794,7 +799,7 @@ pub(super) fn observe() -> Result<StatusDocument> {
         current_setup,
         apply,
         system: SystemStatus {
-            current_system: read(&state.join("current-system.json")),
+            current_system,
             state_dir: state,
             current_plan: plan,
             pending_reboot: pending,
