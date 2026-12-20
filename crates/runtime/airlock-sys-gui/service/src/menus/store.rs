@@ -120,9 +120,17 @@ fn selected(description: &Description, id: &str) -> bool {
     })
 }
 
+/// A pending render invalidates the cached description even if the selection reverted.
+fn pending(path: &Path) -> Result<bool> {
+    Ok(read(&path.join("render-state"))?.is_some_and(|bytes| bytes != b"complete"))
+}
+
 /// Require a matching cached VM identity and every selected launcher, including an intentionally empty catalog.
 pub(super) fn available(description: &Description, digest: &str) -> Result<bool> {
     let path = super::cached_directory(&qubes::data_home()?.join(CATALOGS), &description.name)?;
+    if pending(&path)? {
+        return Ok(false);
+    }
     let Some(bytes) = read(&path.join("vm.json"))? else {
         return Ok(false);
     };
@@ -263,6 +271,8 @@ fn render(
         }
     }
 
+    // Settle withdrawn launchers before marking the projection complete.
+    fs::File::open(applications.path()?)?.sync_all()?;
     Ok(())
 }
 
@@ -309,7 +319,7 @@ impl VmMenuStorage<'_> {
             previous.uuid == description.uuid,
             "cached menu owner changed"
         );
-        if previous == description {
+        if previous == description && !pending(&path)? {
             return Ok(());
         }
 
@@ -323,6 +333,7 @@ impl VmMenuStorage<'_> {
             qubes::describe(&description.name)? == *self.vm,
             "VM changed before menu regeneration"
         );
+        cache.write("render-state", b"pending")?;
         render(
             &self.storage.applications,
             &icon_root,
@@ -330,7 +341,8 @@ impl VmMenuStorage<'_> {
             &menus,
             &icons,
         )?;
-        cache.write("vm.json", &serde_json::to_vec(&description)?)
+        cache.write("vm.json", &serde_json::to_vec(&description)?)?;
+        cache.write("render-state", b"complete")
     }
 
     /// Refresh icons under a total time/byte budget, recheck trusted identity, then publish files and cache metadata.
@@ -383,6 +395,7 @@ impl VmMenuStorage<'_> {
             icon_root.write(&filename, &image)?;
         }
         icons.retain(|id, _| menus.contains_key(id));
+        cache.write("render-state", b"pending")?;
         render(
             &self.storage.applications,
             &icon_root,
@@ -394,6 +407,7 @@ impl VmMenuStorage<'_> {
         cache.write("catalog.json", &serde_json::to_vec(menus)?)?;
         cache.write("icons.json", &serde_json::to_vec(&icons)?)?;
         cache.write("vm.json", &serde_json::to_vec(&description)?)?;
+        cache.write("render-state", b"complete")?;
         prune_icons(icon_root.path()?, &icons)
     }
 }

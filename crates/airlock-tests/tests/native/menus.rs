@@ -525,10 +525,16 @@ fn menu_membership_preserves_identity_across_renames() -> Result<()> {
 
     menus.data["domains"] = json!([renamed, replacement]);
     menus.run(&["reconcile"], true)?;
+    // Simulate interruption after another selection withdrew the launcher.
+    let marker = menus.cache("usr-personal").join("render-state");
+    fs::write(&marker, b"pending")?;
+    fs::remove_file(menus.launcher(HOME))?;
+    menus.run(&["reconcile"], true)?;
+    assert_eq!(fs::read(&marker)?, b"complete");
     assert!(fs::read_to_string(menus.launcher(HOME))?.contains("Name=usr-personal: Example"));
     assert!(fs::read_to_string(menus.launcher(WORK))?.contains("Name=usr-home: Example"));
     let fetches = menus.calls("fetch")?;
-    assert_eq!(fetches.len(), 2);
+    assert_eq!(fetches.len(), 3);
     assert!(
         fetches
             .iter()
