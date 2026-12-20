@@ -400,7 +400,9 @@ impl Apply {
         .map(|name| file_hash(&self.operation.file(name)))
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
-        Ok(serde_json::to_vec(&hashes)?)
+        let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
+        let generation = file_hash(&state.join(format!("{receipt}.generation")))?;
+        Ok(serde_json::to_vec(&(hashes, generation))?)
     }
 
     /// Invalidate previous evidence durably before a new attempt can change anything.
@@ -594,19 +596,22 @@ impl Apply {
             "setup-config failed"
         );
         let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
-        crate::store::replace_record(
-            &state.join("current-topology.json"),
-            &candidate::bytes(&topology)?,
-            fs::metadata(&topology)?.permissions().mode() & 0o777,
-        )?;
-        fs::copy(
-            self.operation.file("config-apply-topology-validated.json"),
-            state.join("current-validated-topology.json"),
-        )?;
-        crate::store::copy_record(
-            &self.operation.file("setup-config.json"),
-            &state.join("current-setup.json"),
-        )?;
+        super::publish_group(&state, "setup", || {
+            crate::store::replace_record(
+                &state.join("current-topology.json"),
+                &candidate::bytes(&topology)?,
+                fs::metadata(&topology)?.permissions().mode() & 0o777,
+            )?;
+            crate::store::copy_record(
+                &self.operation.file("config-apply-topology-validated.json"),
+                &state.join("current-validated-topology.json"),
+            )?;
+            crate::store::copy_record(
+                &self.operation.file("setup-config.json"),
+                &state.join("current-setup.json"),
+            )?;
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -778,22 +783,27 @@ impl Apply {
             if prefix == "current" && status != CheckStatus::Passed {
                 continue;
             }
-            crate::store::copy_record(
-                &self.operation.file("config-deployment.json"),
-                &state.join(format!("{prefix}-deployment.json")),
-            )?;
-            crate::store::copy_record(
-                &self.operation.file("config-apply.json"),
-                &state.join(format!("{prefix}-config-apply.json")),
-            )?;
-            fs::write(
-                state.join(format!("{prefix}-deployment-id")),
-                format!("{identity}\n", identity = self.deployment),
-            )?;
-            fs::write(
-                state.join(format!("{prefix}-candidate-commit")),
-                format!("{commit}\n"),
-            )?;
+            super::publish_group(&state, prefix, || {
+                crate::store::copy_record(
+                    &self.operation.file("config-deployment.json"),
+                    &state.join(format!("{prefix}-deployment.json")),
+                )?;
+                crate::store::copy_record(
+                    &self.operation.file("config-apply.json"),
+                    &state.join(format!("{prefix}-config-apply.json")),
+                )?;
+                crate::store::replace_record(
+                    &state.join(format!("{prefix}-deployment-id")),
+                    format!("{identity}\n", identity = self.deployment).as_bytes(),
+                    0o644,
+                )?;
+                crate::store::replace_record(
+                    &state.join(format!("{prefix}-candidate-commit")),
+                    format!("{commit}\n").as_bytes(),
+                    0o644,
+                )?;
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -846,6 +856,11 @@ pub(super) fn execute(request: Request) -> Result<()> {
                 .is_some_and(|commit| inputs.commit() == commit.as_str()),
             "checked apply inputs belong to another candidate"
         );
+        let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
+        let guard = super::writer(&state)?;
+        if matches!(apply.stage.as_str(), "full" | "setup") {
+            super::advance(&state, SETUP)?;
+        }
         if matches!(apply.stage.as_str(), "full" | "setup")
             && let Err(error) = apply.setup(&inputs)
         {
@@ -859,7 +874,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
             return Ok(());
         }
         if matches!(apply.stage.as_str(), "full" | "system")
-            && let Err(error) = host::execute(&inputs.system())
+            && let Err(error) = host::execute_locked(&inputs.system(), &guard)
         {
             apply.archive(CheckStatus::Failed, "system apply failed")?;
             return Err(error.context("system apply failed"));

@@ -174,6 +174,12 @@ fn publish_pending(operation: &Operation, plan: &SystemPlan, started: bool) -> R
 
 /// Apply a host contract and persist a compatible result on both activation success and failure.
 pub(super) fn execute(system_path: &Path) -> Result<()> {
+    let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
+    execute_locked(system_path, &super::writer(&state)?)
+}
+
+/// A full apply keeps the shared writer through archival.
+pub(super) fn execute_locked(system_path: &Path, _guard: &fs::File) -> Result<()> {
     let mut operation = Operation::new("config-system")?;
     let document: Value = crate::state::configuration(system_path)?;
     let system = SystemConfiguration::deserialize(&document)?;
@@ -191,8 +197,7 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
     );
     let current_link = io::path("AIRLOCK_HOST_CURRENT_SYSTEM_LINK", "/run/current-system");
     fs::create_dir_all(&state)?;
-    let lock = fs::File::open(&state)?;
-    lock.try_lock().context("host activation already running")?;
+    super::advance(&state, "config-system-apply.json")?;
     fs::create_dir_all(&etc)?;
     io::save(&operation.file("config-apply-system-plan.json"), plan)?;
     io::save(&state.join("last-system.json"), &document)?;

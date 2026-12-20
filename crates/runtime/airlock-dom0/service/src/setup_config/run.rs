@@ -396,6 +396,19 @@ pub(super) fn execute(request: Request) -> Result<()> {
         "0" | "false" | "no" => false,
         _ => anyhow::bail!("unsupported AIRLOCK_SETUP_CONFIG_PERSIST_STATE value"),
     };
+    let state = path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
+    let _guard = if persist
+        && request.apply
+        && !request.prepare_only
+        && request.backend_only.is_none()
+        && request.devices_only.is_none()
+    {
+        let guard = crate::config::writer(&state)?;
+        crate::config::advance(&state, "setup-config.json")?;
+        Some(guard)
+    } else {
+        None
+    };
     let mut session = Session::new(&request.topology, request.apply, scope, phase)?;
     let boot = request
         .boot_selection
@@ -578,12 +591,13 @@ pub(super) fn execute(request: Request) -> Result<()> {
             && scope != Scope::BootCritical
             && persist
         {
-            let state = path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
-            crate::store::copy_record(&request.topology, &state.join("current-topology.json"))?;
-            crate::store::copy_record(
-                &session.directory.join("setup-config.json"),
-                &state.join("current-setup.json"),
-            )?;
+            crate::config::publish_group(&state, "setup", || {
+                crate::store::copy_record(&request.topology, &state.join("current-topology.json"))?;
+                crate::store::copy_record(
+                    &session.directory.join("setup-config.json"),
+                    &state.join("current-setup.json"),
+                )
+            })?;
         }
         status.complete();
         println!("{result}", result = serde_json::to_value(&session.result)?);

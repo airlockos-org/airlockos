@@ -526,6 +526,21 @@ fn unique<'a>(
 pub(super) fn observe() -> Result<StatusDocument> {
     let logs = path("AIRLOCK_LOG_DIR", "/var/log/airlock");
     let state = path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
+    let _guard = if state.try_exists()? {
+        let guard = fs::File::open(&state)?;
+        guard
+            .try_lock_shared()
+            .context("configuration update in progress")?;
+        for group in ["setup", "current", "last"] {
+            ensure!(
+                !state.join(format!("{group}.pending")).try_exists()?,
+                "incomplete {group} publication"
+            );
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let boot_path = path(
         "AIRLOCK_CONFIG_STATUS_BOOT_TOPOLOGY_JSON",
         "/etc/airlock/qubes-topology.json",
@@ -561,7 +576,9 @@ pub(super) fn observe() -> Result<StatusDocument> {
     );
     let setup_log: Option<SetupEvidence> = read(&setup_path);
     let current_setup = read(&current_setup_path);
-    let (setup_source, setup) = if setup_log.is_some() {
+    let (setup_source, setup) = if setup_log.is_some()
+        && (current_setup.is_none() || !state.join("setup-config.json.generation").try_exists()?)
+    {
         ("log", &setup_log)
     } else {
         ("current", &current_setup)
@@ -706,6 +723,33 @@ pub(super) fn observe() -> Result<StatusDocument> {
     } else {
         "unknown"
     };
+    let deployment = DeploymentEvidence {
+        current: read_host(&state.join("current-deployment.json"))?,
+        last_attempt: read_host(&state.join("last-deployment.json"))?,
+        current_apply: read_host(&state.join("current-config-apply.json"))?,
+        last_apply_result: read_host(&state.join("last-config-apply.json"))?,
+    };
+    // Legacy publishers did not fence a partially installed pair.
+    for (record, receipt) in [
+        (&deployment.current, &deployment.current_apply),
+        (&deployment.last_attempt, &deployment.last_apply_result),
+    ] {
+        let identity = match record {
+            Some(AttemptEvidence::Report(value)) => Some(value.attempt.deployment_id.as_str()),
+            Some(AttemptEvidence::Summary(value)) => value.deployment_id.as_deref(),
+            None => None,
+        };
+        let confirmed = match receipt {
+            Some(AttemptEvidence::Report(value)) => Some(value.attempt.deployment_id.as_str()),
+            Some(AttemptEvidence::Summary(value)) => value.deployment_id.as_deref(),
+            None => None,
+        };
+        ensure!(
+            (record.is_none() && receipt.is_none())
+                || (identity.is_some_and(|id| !id.is_empty()) && identity == confirmed),
+            "inconsistent deployment and apply receipt"
+        );
+    }
     Ok(StatusDocument {
         schema: "airlock.config-status.v1",
         status,
@@ -743,12 +787,7 @@ pub(super) fn observe() -> Result<StatusDocument> {
         },
         pending_reboot: pending.clone(),
         pending_vm_restarts: pending_restarts,
-        deployment: DeploymentEvidence {
-            current: read(&state.join("current-deployment.json")),
-            last_attempt: read(&state.join("last-deployment.json")),
-            current_apply: read(&state.join("current-config-apply.json")),
-            last_apply_result: read(&state.join("last-config-apply.json")),
-        },
+        deployment,
         setup: setup.clone(),
         setup_source,
         setup_log,

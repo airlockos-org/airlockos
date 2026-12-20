@@ -125,3 +125,34 @@ pub(crate) fn execute(request: Request) -> Result<()> {
         Action::References { topology, output } => references::validate(&topology, &output),
     }
 }
+
+/// Serialize configuration publishers across independent command log directories.
+pub(crate) fn writer(state: &std::path::Path) -> Result<std::fs::File> {
+    std::fs::create_dir_all(state)?;
+    let guard = std::fs::File::open(state)?;
+    guard.try_lock()?;
+    Ok(guard)
+}
+
+/// Invalidate proofs held in every log directory before changing shared state.
+pub(crate) fn advance(state: &std::path::Path, stage: &str) -> Result<()> {
+    use std::io::Read;
+    let mut token = [0; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
+    crate::store::replace_record(&state.join(format!("{stage}.generation")), &token, 0o600)
+}
+
+/// Mark the complete group unavailable before any member changes. Only a
+/// successful rewrite of the entire group clears an interrupted publication.
+pub(crate) fn publish_group(
+    state: &std::path::Path,
+    group: &str,
+    write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let marker = state.join(format!("{group}.pending"));
+    crate::store::replace_record(&marker, b"pending", 0o600)?;
+    write()?;
+    std::fs::remove_file(&marker)?;
+    airlock_fs::sync_published_parent(&marker)?;
+    Ok(())
+}

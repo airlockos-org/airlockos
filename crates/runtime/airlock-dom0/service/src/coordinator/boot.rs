@@ -736,10 +736,6 @@ impl Coordinator {
                     .cloned()
                     .collect::<Vec<_>>(),
             )?;
-            public_save(
-                &system()?.join("current-topology.json"),
-                selected.inputs.raw(),
-            )?;
         }
         use crate::setup_config::report::{BootConfiguration, BootScope};
         let report = BootConfiguration {
@@ -758,7 +754,13 @@ impl Coordinator {
         if background {
             let gui_result = BootReport::read(&runtime.join("gui-setup-result.json"))?;
             let combined = gui_result.combined(&result, &report)?;
-            public_save(&system()?.join("current-setup.json"), &combined)?;
+            let state = system()?;
+            let _guard = crate::config::writer(&state)?;
+            crate::config::advance(&state, "setup-config.json")?;
+            crate::config::publish_group(&state, "setup", || {
+                public_save(&state.join("current-topology.json"), selected.inputs.raw())?;
+                public_save(&state.join("current-setup.json"), &combined)
+            })?;
         }
         Ok(BootSetupReply::Scoped(report))
     }

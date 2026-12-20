@@ -89,6 +89,21 @@ fn configuration_deploy_requires_current_stage_evidence() -> Result<()> {
                 .env("AIRLOCK_CONFIG_APPLY_STAGE", stage),
             None,
         )?;
+        if stage == "system" {
+            // Another writer with a separate log root supersedes this attempt.
+            let generation = config.path("state/config-system-apply.json.generation");
+            let saved = fs::read(&generation)?;
+            fs::write(&generation, b"newer")?;
+            let output = common::run(
+                config
+                    .command("apply", &["--apply"])?
+                    .env("AIRLOCK_CONFIG_APPLY_STAGE", "deploy"),
+                None,
+            )?;
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("stale stage evidence"));
+            fs::write(generation, saved)?;
+        }
         if stage != "deploy" {
             assert_ne!(report["reason"], "validated config candidate applied");
             let status = common::json(&mut config.command("status", &[])?, None)?;
@@ -1154,7 +1169,7 @@ fn configuration_status_reports_applied_state_and_consumes_boot_intent() -> Resu
     ] {
         config.write(
             &format!("state/{name}"),
-            &json!({"status": status, "deployment_id": name}),
+            &json!({"status": status, "deployment_id": name.replace("config-apply","deployment")}),
         )?;
     }
     fs::create_dir(config.path("policy.d"))?;
@@ -1166,6 +1181,19 @@ fn configuration_status_reports_applied_state_and_consumes_boot_intent() -> Resu
 ",
     )?;
     let status = || -> Result<Value> { common::json(&mut config.command("status", &[])?, None) };
+    let saved = config.read("state/current-config-apply.json")?;
+    config.write(
+        "state/current-config-apply.json",
+        &json!({"deployment_id":"older"}),
+    )?;
+    assert!(status().is_err());
+    config.write("state/current-config-apply.json", &saved)?;
+    for group in ["setup", "current", "last"] {
+        let marker = config.path(&format!("state/{group}.pending"));
+        fs::write(&marker, b"pending")?;
+        assert!(status().is_err());
+        fs::remove_file(marker)?;
+    }
     let result = status()?;
     assert_eq!(result["schema"], "airlock.config-status.v1");
     assert_eq!(result["status"], "applied");
