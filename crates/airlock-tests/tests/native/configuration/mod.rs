@@ -415,6 +415,11 @@ fn retry_deployment_archive(config: &Config, id: &str) -> Result<()> {
     assert!(target.join("apply.json").is_file());
     assert!(!repo.join(".git/refs/heads/main").exists());
     fs::remove_file(lock)?;
+    let latest = repo.join("latest-deployment-attempt");
+    fs::write(&latest, "newer")?;
+    assert!(config.vault().is_err());
+    assert_eq!(fs::read_to_string(&latest)?, "newer");
+    fs::write(latest, id)?;
 
     let receipt = config.vault()?;
     let pointer = repo.join("latest-deployment");
@@ -1281,6 +1286,7 @@ fn configuration_staging_import_preserves_dirty_and_divergent_work() -> Result<(
     let work = fixture.path("editable");
     contract["repo"] = json!(work);
     fs::write(&settings, serde_json::to_vec(&contract)?)?;
+    fs::create_dir(&work)?;
     let imported = common::json(&mut command("staging-import"), Some(exported.clone()))?;
     assert_eq!(imported["import_status"], "imported");
     assert_eq!(imported["current_commit"], fixture.data["commit"]);

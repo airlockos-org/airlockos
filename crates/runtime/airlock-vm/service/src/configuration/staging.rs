@@ -111,10 +111,10 @@ pub(super) fn import(config: &Config) -> Result<()> {
                 }
                 false
             }
-            Err(_) if dirty.is_empty() => true,
+
             Err(_) => {
                 status = StagingImportStatus::Skipped;
-                reason = "staging empty Git repo is dirty; refusing to overwrite";
+                reason = "staging HEAD unavailable; preserving existing repository";
                 false
             }
         }
@@ -134,10 +134,9 @@ pub(super) fn import(config: &Config) -> Result<()> {
         let target = clone.path().join("repo");
         io::clone(temporary.path(), &target, &commit)?;
         io::git(&target, &["checkout", "-B", branch, commit.as_str()])?;
-        if repo.exists() {
-            fs::remove_dir_all(&repo)?;
-        }
-        fs::rename(target, &repo)?;
+        // Directory rename atomically refuses a nonempty destination, including a
+        // repository created or edited while the incoming clone was being built.
+        fs::rename(target, &repo).context("staging destination changed during import")?;
         current = Some(commit.clone());
     }
     let receipt = StagingImportReceipt {

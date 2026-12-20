@@ -669,7 +669,25 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
     } else {
         &required
     };
+    // Record the observed predecessor before exposing even an incomplete archive.
+    // The writer lock excludes competing pointer updates during this comparison.
+    let intent = repo.join(".git").join(format!("airlock-predecessor-{id}"));
+    let latest = pointer(&repo, "latest-deployment-attempt")?;
+    if !repo.join("deployments").join(id).try_exists()? && !intent.try_exists()? {
+        io::save(&intent, &latest)?;
+    }
     if !retain_deployment(&repo, id, temporary.path(), files)? {
+        let predecessor: Option<String> = if intent.try_exists()? {
+            io::read(&intent)?
+        } else {
+            // Legacy partial copies have no proof of ordering.
+            None
+        };
+        ensure!(
+            latest == predecessor || latest.as_deref() == Some(id),
+            "another deployment superseded the interrupted archive"
+        );
+
         save_pointer(&repo, "latest-deployment-attempt", id)?;
         if status == CheckStatus::Passed {
             save_pointer(&repo, "latest-deployment", id)?;
@@ -692,6 +710,9 @@ pub(super) fn deployment(config: &Config) -> Result<()> {
             "Airlock dom0 archive",
             "airlock-dom0@localhost",
         )?;
+    }
+    if intent.try_exists()? {
+        fs::remove_file(&intent)?;
     }
     let receipt = DeploymentArchiveReceipt {
         schema: DeploymentArchiveSchema::V1,
