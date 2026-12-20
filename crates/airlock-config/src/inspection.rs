@@ -47,6 +47,9 @@ pub fn plan(
     let planner = planner.canonicalize()?;
     std::fs::create_dir_all(output)?;
     let output = output.canonicalize()?;
+    // Keep the snapshots, command, output streams and plan in one invocation.
+    let guard = std::fs::File::open(&output)?;
+    guard.try_lock()?;
 
     // A failed repeat inspection must not leave a previous successful plan visible.
     match std::fs::remove_file(output.join("plan.json")) {
@@ -156,4 +159,26 @@ pub fn inspect_files(
         &running,
         &before.manifest.host,
     )?)
+}
+
+#[test]
+fn concurrent_inspection_preserves_active_plan() -> Result<(), Box<dyn std::error::Error>> {
+    let output = tempfile::tempdir()?;
+    let active = output.path().join("plan.json");
+    std::fs::write(&active, "active")?;
+    let guard = std::fs::File::open(output.path())?;
+    guard.try_lock()?;
+    let missing = output.path().join("missing");
+    assert!(
+        plan(
+            &std::env::current_exe()?,
+            &missing,
+            &missing,
+            output.path(),
+            &[]
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(active)?, "active");
+    Ok(())
 }
