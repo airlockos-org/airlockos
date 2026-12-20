@@ -1,27 +1,20 @@
 In first-party Airlock Rust and Cargo manifests, choose the simplest
 implementation that meets the required behavior, security, platform and
-resource constraints. Prefer suitable facilities in this order, starting
-with the Rust standard library, then existing Airlock code, then dependencies
-already used by the project.
+resource constraints. Remove unnecessary steps, state and indirection.
+Keep abstractions only when they make the code easier to understand,
+change or verify.
 
-Keep shared policy and validation decisions in one place. Extract an
-abstraction only when it reduces the work needed to understand, change
-or verify the behavior. Preserve distinct trust boundaries and independent
-checks at the point of use.
-
-Add a new external dependency only when it is mainstream and materially
-reduces overall complexity. Document evidence of broad adoption across
-established, independent projects, active maintenance or demonstrated
-long-term stability, and a credible record of handling security issues.
-Check license compatibility and the added transitive dependencies for
-the features and targets Airlock uses. Download counts alone are insufficient.
-Do not add a dependency just to save a few lines.
-
-When suitable reuse is unavailable, prefer a small, focused implementation
-over a niche dependency. For a custom replacement or duplicated decision,
-record the alternatives considered and the concrete gap that configuration
-or a thin adapter cannot address. Implement only the missing behavior.
+Keep each shared policy or validation decision in one place. Preserve
+distinct trust boundaries and enforce checks wherever they are required.
+Prefer suitable functionality from the standard library, then Airlock,
+then dependencies already in use. For custom replacements or duplicated
+decisions, explain the concrete gap and implement only what is missing.
 Increasing formal verification coverage alone does not justify a rewrite.
+
+Add an external dependency only when it is mainstream, trustworthy and
+materially reduces overall complexity. Check adoption across independent
+projects, maintenance and security history, licensing and transitive cost.
+Prefer a small local solution over a niche dependency.
 
 ## Example
 
@@ -31,8 +24,6 @@ decide which generations to examine and when to read the clock.
 
 ## Review
 
-For duplicated or unnecessary code, identify the common contract and show
-a simpler alternative that preserves required guarantees. Similar syntax
-alone is insufficient. For a new dependency, identify what it replaces and
-which adoption, maintenance, security or dependency-cost requirement lacks
-support. Apply the admission criteria when introducing a dependency.
+Identify what can be removed, simplified or reused. Show how the change
+reduces the work of maintaining or verifying the code while preserving
+required guarantees. Similar syntax or fewer lines alone are insufficient.
