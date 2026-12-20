@@ -2,3 +2,4 @@
 {"id":"5d4ff499-71b5-4fff-bbf7-de4675561b2e","title":"enforce-prerequisites-at-use","file_extensions":["rs"]}
 {"id":"324045a9-21cb-4890-8471-84eb40f39c59","title":"require-evidence-of-completion","file_extensions":["rs"]}
 {"id":"438c0eb2-8102-477b-b026-ed95f69d9dd2","title":"minimize-granted-authority","file_extensions":["rs"]}
+{"id":"5e70e4b5-1491-4a04-abef-8b49e91a1847","title":"preserve-consistency-across-related-state","file_extensions":["rs"]}
