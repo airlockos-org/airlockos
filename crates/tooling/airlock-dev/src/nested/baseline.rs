@@ -2,7 +2,39 @@
 
 use super::*;
 use serde_json::value::RawValue;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+
+fn baseline_lock(directory: &Path) -> Result<fs::File> {
+    Ok(fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(directory.join("baseline.lock"))?)
+}
+
+/// Direct launches hold the same lock through QEMU exit. Only the child of
+/// the current refresh may launch while its parent owns the baseline lock.
+pub(super) fn launch_guard(directory: &Path, refresh: Option<&str>) -> Result<fs::File> {
+    let lock = baseline_lock(directory)?;
+    match lock.try_lock() {
+        Ok(()) => ensure!(refresh.is_none(), "baseline refresh no longer active"),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let token = refresh
+                .filter(|s| !s.is_empty())
+                .context("baseline preparation already running")?;
+            ensure!(
+                fs::read_to_string(directory.join("baseline.lock"))? == token,
+                "baseline refresh belongs to another invocation"
+            );
+        }
+        Err(error) => return Err(error.into()),
+    }
+    ensure!(
+        !directory.join("baseline.json").try_exists()?,
+        "VM directory contains a published baseline; use a separate VM directory or force a baseline refresh"
+    );
+    Ok(lock)
+}
 
 #[derive(serde::Deserialize, serde::Serialize)]
 struct Baseline {
@@ -191,10 +223,7 @@ pub(super) fn execute(context: &Context) -> Result<()> {
     }
     // The child runner takes the VM directory lock itself. Serialize baseline
     // decisions separately, including the interval before that child starts.
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(directory.join("baseline.lock"))?;
+    let mut lock = baseline_lock(&directory)?;
     lock.try_lock()
         .context("baseline preparation already running")?;
     let source = fs::canonicalize(&shared)
@@ -243,8 +272,12 @@ pub(super) fn execute(context: &Context) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     airlock_fs::sync_published_parent(&meta)?;
+    let refresh = crate::transport::nonce()?;
+    lock.set_len(0)?;
+    lock.write_all(refresh.as_bytes())?;
     let mut overrides = quiet();
     overrides.extend([
+        ("AIRLOCK_BASELINE_REFRESH", refresh),
         ("AIRLOCK_LOG_DIR", logs.to_string_lossy().into()),
         ("AIRLOCK_VM_DIR", directory.to_string_lossy().into()),
         ("AIRLOCK_RESULT_LINK_DIR", links.to_string_lossy().into()),
@@ -262,7 +295,9 @@ pub(super) fn execute(context: &Context) -> Result<()> {
         ("AIRLOCK_RUN_SETUP_CONFIG", "1".into()),
     ]);
     let result: Result<SetupEvidence> = (|| {
-        runner(context, &overrides)?;
+        let outcome = runner(context, &overrides);
+        lock.set_len(0)?;
+        outcome?;
         ensure!(
             disk.is_file() && variables.is_file(),
             "baseline disk/firmware variables were not created"
@@ -510,4 +545,24 @@ pub(super) fn boot_flow(context: &Context) -> Result<()> {
     context.save("vm-config-boot-activate-flow.json", &record)?;
     println!("{record}", record = serde_json::to_string(&record)?);
     result
+}
+
+#[test]
+fn direct_launch_respects_baseline_ownership() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let directory = temp.path();
+    let mut owner = baseline_lock(directory)?;
+    owner.try_lock()?;
+    owner.write_all(b"current")?;
+    assert!(launch_guard(directory, None).is_err());
+    assert!(launch_guard(directory, Some("previous")).is_err());
+    drop(launch_guard(directory, Some("current"))?);
+    fs::write(directory.join("baseline.json"), b"published")?;
+    drop(owner);
+    assert!(launch_guard(directory, None).is_err());
+    assert!(launch_guard(directory, Some("current")).is_err());
+    fs::remove_file(directory.join("baseline.json"))?;
+    let _launch = launch_guard(directory, None)?;
+    assert!(baseline_lock(directory)?.try_lock().is_err());
+    Ok(())
 }

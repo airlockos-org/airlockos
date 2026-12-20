@@ -107,6 +107,10 @@ pub(super) fn execute(context: &Context) -> Result<u8> {
     );
     let _instance =
         crate::vm_lifecycle::Instance::acquire(&airlock_dev_paths::root()?, &directory)?;
+    let _baseline = super::baseline::launch_guard(
+        &directory,
+        std::env::var("AIRLOCK_BASELINE_REFRESH").ok().as_deref(),
+    )?;
     fs::create_dir_all(&links)?;
     let output_link = directory.join(format!("{attribute}-result"));
     let (logical, physical) = if skip {
