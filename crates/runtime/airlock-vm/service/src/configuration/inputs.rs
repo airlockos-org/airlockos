@@ -163,37 +163,12 @@ pub(super) fn execute(config: &Config, contract: &Path) -> Result<()> {
                 .arg(object.as_str()),
         )?;
     }
-    io::save(&target.join("manifest.json"), &manifest)?;
+    crate::runtime::refresh_inputs(&target, &store, &config.public_inputs, Some(&manifest))?;
     let _ = io::run(
         Command::new("chown")
             .arg(&owner)
             .arg(target.join("manifest.json")),
     );
-    fs::create_dir_all(&config.public_inputs)?;
-    for (name, source) in &manifest.inputs {
-        let physical = store.join(source.as_str().trim_start_matches('/'));
-        ensure!(
-            physical.is_dir(),
-            "imported config input path is missing from private Nix store: {physical}",
-            physical = physical.display()
-        );
-        let mount = config.public_inputs.join(name);
-        if io::run(Command::new("mountpoint").args(["-q"]).arg(&mount)).is_ok() {
-            io::run(Command::new("umount").arg(&mount))?;
-        }
-        if let Ok(metadata) = mount.symlink_metadata()
-            && !metadata.is_dir()
-        {
-            fs::remove_file(&mount)?;
-        }
-        fs::create_dir_all(&mount)?;
-        io::run(
-            Command::new("mount")
-                .arg("--bind")
-                .arg(&physical)
-                .arg(&mount),
-        )?;
-    }
     let mut locked = false;
     if config.role == "sys-config-staging" {
         io::run(

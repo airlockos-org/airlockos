@@ -10,7 +10,7 @@ use clap::{Args, Subcommand};
 use std::{
     fs,
     os::unix::{
-        fs::{FileTypeExt, PermissionsExt},
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -163,22 +163,57 @@ fn bind(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Refuse missing/unknown manifest names and paths outside the explicitly selected private store.
-fn mount_inputs(inputs: &Path, store: &Path, public: &Path) -> Result<()> {
+const REFRESH: &str = ".airlock-input-refresh";
+
+/// Pin one completed input view for the lifetime of a configuration consumer.
+pub(crate) fn input_view(public: &Path) -> Result<Option<fs::File>> {
+    let directory = match fs::File::open(public) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    directory.lock_shared()?;
+    ensure!(
+        !public.join(REFRESH).try_exists()?,
+        "configuration input refresh incomplete"
+    );
+    Ok(Some(directory))
+}
+
+/// Serialize boot repair and live replacement, leaving interrupted views fenced.
+pub(crate) fn refresh_inputs(
+    inputs: &Path,
+    store: &Path,
+    public: &Path,
+    replacement: Option<&ConfigurationInputs>,
+) -> Result<()> {
     ensure!(
         store.is_absolute() && store != Path::new("/"),
         "private input store must be an absolute non-root path"
     );
     fs::create_dir_all(inputs)?;
     fs::create_dir_all(public)?;
-    let manifest = inputs.join("manifest.json");
-    if !manifest.is_file() {
+    let guard = fs::File::open(public)?;
+    guard.lock()?;
+    let path = inputs.join("manifest.json");
+    let marker = public.join(REFRESH);
+    let stored;
+    let manifest = if let Some(value) = replacement {
+        value
+    } else if path.try_exists()? {
+        stored = state::read_json(&path, 16 * 1024 * 1024)?;
+        &stored
+    } else {
+        ensure!(!marker.try_exists()?, "missing interrupted input manifest");
         return Ok(());
-    }
-    let manifest: ConfigurationInputs = state::read_json(&manifest, 16 * 1024 * 1024)?;
+    };
+    ensure!(
+        manifest.inputs.keys().map(String::as_str).eq(INPUT_NAMES),
+        "incomplete configuration input manifest"
+    );
     // Validate the complete set before making any public mount changes.
     let mut mounts = Vec::new();
-    for (name, source) in manifest.inputs {
+    for (name, source) in &manifest.inputs {
         ensure!(
             INPUT_NAMES.contains(&name.as_str()),
             "invalid config input name: {name}"
@@ -191,9 +226,14 @@ fn mount_inputs(inputs: &Path, store: &Path, public: &Path) -> Result<()> {
         );
         mounts.push((physical, public.join(name)));
     }
+    fs::File::create(&marker)?.sync_all()?;
+    guard.sync_all()?;
+    if replacement.is_some() {
+        crate::configuration::save_inputs(&path, manifest)?;
+    }
     for (source, target) in mounts {
         if mounted(&target) {
-            continue;
+            run(Command::new("umount").arg(&target))?;
         }
         if let Ok(metadata) = fs::symlink_metadata(&target)
             && !metadata.is_dir()
@@ -202,7 +242,15 @@ fn mount_inputs(inputs: &Path, store: &Path, public: &Path) -> Result<()> {
         }
         fs::create_dir_all(&target)?;
         bind(&source, &target)?;
+        let expected = source.metadata()?;
+        let actual = target.metadata()?;
+        ensure!(
+            (expected.dev(), expected.ino()) == (actual.dev(), actual.ino()),
+            "input mount identity mismatch"
+        );
     }
+    fs::remove_file(marker)?;
+    guard.sync_all()?;
     Ok(())
 }
 
@@ -492,7 +540,7 @@ pub(crate) fn execute(request: Request) -> Result<()> {
             inputs,
             store,
             public,
-        } => mount_inputs(&inputs, &store, &public)?,
+        } => refresh_inputs(&inputs, &store, &public, None)?,
         Action::ConfigurationInit {
             role,
             user,
@@ -633,6 +681,17 @@ mod tests {
         fs::remove_dir(root.join("shared"))?;
         assert!(visibility(root, "own", "other", "shared").is_err());
         assert!(visibility(root, "../own", "other", "shared").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_input_view_blocks_consumers() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join(REFRESH), [])?;
+        assert!(input_view(root.path()).is_err());
+        fs::remove_file(root.path().join(REFRESH))?;
+        let _reader = input_view(root.path())?;
+        assert!(fs::File::open(root.path())?.try_lock().is_err());
         Ok(())
     }
 }

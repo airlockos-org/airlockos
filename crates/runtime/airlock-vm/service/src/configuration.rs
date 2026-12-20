@@ -1,6 +1,7 @@
 //! Local configuration-role commands; existing Qubes policy and Unix permissions retain their boundaries.
 
 mod io;
+pub(crate) use io::save as save_inputs;
 
 mod staging;
 
@@ -105,6 +106,11 @@ enum Action {
 pub(super) fn execute(request: Request) -> Result<()> {
     let config: Config = airlock_nix_core::state::read_json(&request.config, 1024 * 1024)
         .context("read configuration runtime paths")?;
+    let _view = if matches!(request.action, Action::InputsImport) {
+        None
+    } else {
+        crate::runtime::input_view(&config.public_inputs)?
+    };
     match request.action {
         Action::StagingValidate => staging::validate(&config, &request.config),
         Action::ValidatorInit => {

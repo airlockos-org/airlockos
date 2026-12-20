@@ -28,7 +28,7 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 /// Durably replace a JSON receipt within its existing parent directory.
-pub(super) fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+pub(crate) fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
     replace(path, &bytes, 0o600)
