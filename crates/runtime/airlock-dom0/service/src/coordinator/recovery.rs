@@ -111,13 +111,9 @@ impl Coordinator {
             })
             .transpose()?;
         let bootstrap = self.state.join("baseline");
-        let boot: Option<Record> = state::optional(&self.state.join("latest.json"))?;
-        let reconcile = if state::optional::<Record>(&self.state.join(DEPLOYMENT_INTENT))?
-            .is_some_and(|pending| pending.id == record.id && pending.phase != Phase::Complete)
-            && boot.as_ref().map(|b| b.id.as_str()) == selected.as_ref().map(|s| s.attempt.as_str())
-            && boot
-                .as_ref()
-                .is_none_or(|b| b.id != record.id && b.phase.verified())
+        let reconcile = if self
+            .deployment_journals()?
+            .after_fallback(&record.id, selected.as_ref().map(|s| s.attempt.as_str()))
         {
             RecoveryDecision::after_fallback
         } else {

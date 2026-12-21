@@ -72,6 +72,27 @@ mod recovery;
 
 mod baseline;
 
+/// Fresh journal pair under the machine lock. A fallback may leave a different intent pending.
+struct DeploymentJournals {
+    // Attempt retained across a boot selection change.
+    intent: Option<Record>,
+    // Latest boot projection, absent when returning to the image baseline.
+    boot: Option<Record>,
+}
+
+impl DeploymentJournals {
+    fn after_fallback(&self, attempt: &TransactionId, selected: Option<&str>) -> bool {
+        self.intent
+            .as_ref()
+            .is_some_and(|pending| &pending.id == attempt && pending.phase != Phase::Complete)
+            && self.boot.as_ref().map(|b| b.id.as_str()) == selected
+            && self
+                .boot
+                .as_ref()
+                .is_none_or(|b| &b.id != attempt && b.phase.verified())
+    }
+}
+
 impl Coordinator {
     /// Keep observation failures separate from storage and source-approval decisions.
     fn progress(&self, name: &str) -> Option<airlock_nix_core::runtime::progress::Recording> {
@@ -104,8 +125,7 @@ impl Coordinator {
         Ok(selection)
     }
 
-    /// Read authoritative current intent, rejecting damage and conflicting identities.
-    fn current(&self) -> Result<Option<Record>> {
+    fn deployment_journals(&self) -> Result<DeploymentJournals> {
         let boot: Option<Record> = state::optional(&self.state.join("latest.json"))?;
         let mut intent: Option<Record> = state::optional(&self.state.join(DEPLOYMENT_INTENT))?;
         if let (Some(pending), Some(selected)) = (&mut intent, &boot)
@@ -125,6 +145,12 @@ impl Coordinator {
                 pending.host_selected.clone_from(&selected.host_selected);
             }
         }
+        Ok(DeploymentJournals { intent, boot })
+    }
+
+    /// Read authoritative current intent, rejecting damage and conflicting identities.
+    fn current(&self) -> Result<Option<Record>> {
+        let DeploymentJournals { intent, boot } = self.deployment_journals()?;
         let saved = intent.is_some();
         let current = airlock_deployment_core::recovery::current_attempt(
             intent.map(|r| (r.phase == Phase::Complete, r)),
