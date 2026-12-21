@@ -686,7 +686,7 @@ pub(super) fn detach(name: &str, deferred: bool) -> Result<bool> {
         args.push("--deferred");
     }
     args.push(name);
-    command(&tool("dmsetup", "AIRLOCK_DMSETUP"), &args, None)?;
+    device_command(&tool("dmsetup", "AIRLOCK_DMSETUP"), &args, None)?;
     Ok(true)
 }
 
@@ -736,7 +736,7 @@ fn attach_geometry(root: &Path, name: &str, size: u64, items: &[MapExtent]) -> R
     for (id, path) in backings {
         pool_path(root, &path)?;
         let path_text = path.to_str().context("invalid backing path")?;
-        let existing = command(
+        let existing = device_command(
             &losetup,
             &["-j", path_text, "--output", "NAME", "--noheadings"],
             None,
@@ -746,10 +746,10 @@ fn attach_geometry(root: &Path, name: &str, size: u64, items: &[MapExtent]) -> R
             .map(str::trim)
             .find(|line| !line.is_empty())
         {
-            command(&losetup, &["-c", device], None)?;
+            device_command(&losetup, &["-c", device], None)?;
             device.to_owned()
         } else {
-            command(
+            device_command(
                 &losetup,
                 &["--find", "--show", "--read-only", path_text],
                 None,
@@ -785,11 +785,11 @@ fn attach_geometry(root: &Path, name: &str, size: u64, items: &[MapExtent]) -> R
             0o400,
         )?;
         failpoint("mapper-before-create")?;
-        command(&dmsetup, &["-r", "create", name], Some(table.as_bytes()))?;
+        device_command(&dmsetup, &["-r", "create", name], Some(table.as_bytes()))?;
         failpoint("mapper-after-create")?;
     }
 
-    command(&dmsetup, &["mknodes", name], None)?;
+    device_command(&dmsetup, &["mknodes", name], None)?;
     Ok(AttachedMap {
         segments: results,
         device: format!("/dev/mapper/{name}"),
