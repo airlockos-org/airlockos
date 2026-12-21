@@ -141,25 +141,7 @@ pub(super) fn write<T: Serialize>(path: &Path, value: &T, mode: u32) -> Result<(
     })
 }
 
-pub(super) fn component(value: &str) -> Result<&str> {
-    ensure!(
-        !value.is_empty() && value != "." && value != ".." && !value.contains(['/', '\0']),
-        "invalid pool path component"
-    );
-    Ok(value)
-}
-
-pub(super) fn entry(value: &str) -> Result<&str> {
-    component(
-        value
-            .strip_prefix("/nix/store/")
-            .context("not a Nix store root")?,
-    )
-}
-
-pub(super) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+pub(super) use airlock_nix_core::artifact::{component, entry, hex};
 
 pub(super) fn hash(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;

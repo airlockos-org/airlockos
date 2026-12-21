@@ -19,6 +19,7 @@ mod util;
 pub use root::{RootDescriptor, decode as decode_root, encode as encode_root};
 
 pub use airlock_store_packer::{create_tar_fragment, tree_hash, validate_store_path};
+pub use util::{component, entry, hex};
 
 use crate::runtime::{process::OwnedChild, progress};
 use crate::{
@@ -40,7 +41,6 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-use util::*;
 
 /// Full artifact encoding accepted without an initial negotiation message.
 pub const FULL_SCHEMA: &str = "airlock.pool-artifact.full.v2";
