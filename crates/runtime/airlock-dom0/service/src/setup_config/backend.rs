@@ -27,14 +27,13 @@ pub(super) use kernel::{check_selection, install as kernel};
 /// Borrowed opaque requests keep deployment and selected-boot dispatch tied to their original gates.
 /// Configuration and observations alone cannot construct any of these requests.
 struct Requests<'a> {
-    /// Durable deployment authority, absent for boot and manual reconciliation.
-    backend: Option<&'a verified::Backend<'a>>,
-    /// Topology-bound selected generation, also retained during native deployment.
-    setup: Option<&'a airlock_deployment_core::boot::SetupRequest<'a>>,
-    /// Exact staged store request, required for deployment materialization and receipt acceptance.
-    store: Option<&'a verified::StoreRequest<'a>>,
-    /// Authenticated generation used to recheck the returned installation identity.
-    selected: Option<&'a airlock_deployment_core::boot::SelectedGeneration>,
+    // The staged backend and its exact materialization request.
+    deployment: Option<(&'a verified::Backend<'a>, verified::StoreRequest<'a>)>,
+    // Selected boot identity and the setup request it authorized, also used during deployment.
+    boot: Option<(
+        &'a airlock_deployment_core::boot::SelectedGeneration,
+        airlock_deployment_core::boot::SetupRequest<'a>,
+    )>,
 }
 
 /// Translate logical store paths only for the explicitly selected private Nix root.
@@ -102,11 +101,12 @@ fn reconcile_with(
     );
     let default_kernel = format!("airlock-{domain}");
     let config = NativeConfig::decode(domain, &declared, &default_kernel)?;
-    let checked = selected
+    let boot = selected
         .map(|selected| {
             let identity = config.identity(selected.selection().generation.try_into()?);
             selected
                 .setup(&identity.into_selection(&name))
+                .map(|request| (selected, request))
                 .context("backend differs from checked boot selection")
         })
         .transpose()?;
@@ -138,9 +138,10 @@ fn reconcile_with(
             );
         }
     }
-    let store_request = staged_authority
+    let deployment = staged_authority
         .map(|a| {
             a.store()
+                .map(|request| (a.backend(), request))
                 .context("store selection differs from checked staging")
         })
         .transpose()?;
@@ -176,12 +177,7 @@ fn reconcile_with(
         );
     }
 
-    let requests = Requests {
-        backend: authority,
-        setup: checked.as_ref(),
-        store: store_request.as_ref(),
-        selected,
-    };
+    let requests = Requests { deployment, boot };
     let generation_text = generation.map(|generation| generation.to_string());
     if session.apply {
         session.runner = crate::process::Runner::holding_writer(root::writer(&name)?);

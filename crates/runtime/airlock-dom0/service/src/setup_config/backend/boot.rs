@@ -31,10 +31,11 @@ pub(super) fn publish(
         ..
     } = *config;
     let mode = mode.as_str();
-    let authority = requests.backend;
+    let authority = requests.deployment.as_ref().map(|(backend, _)| *backend);
+    let setup = requests.boot.as_ref().map(|(_, request)| request);
 
-    let accepted = match (requests.store, store_state.evidence.as_ref()) {
-        (Some(request), Some(evidence)) => Some(
+    let accepted = match (&requests.deployment, store_state.evidence.as_ref()) {
+        (Some((_, request)), Some(evidence)) => Some(
             request
                 .outcome(evidence)
                 .context("storage outcome changed")?,
@@ -60,7 +61,7 @@ pub(super) fn publish(
                 authority,
                 accepted.as_ref(),
                 &root_evidence,
-                requests.setup,
+                setup,
                 ("qvm-prefs", domain, "kernel", kernel_name),
             )?;
             let options = config.kernel_options(prefs)?;
@@ -69,7 +70,7 @@ pub(super) fn publish(
                 authority,
                 accepted.as_ref(),
                 &root_evidence,
-                requests.setup,
+                setup,
                 ("qvm-prefs", domain, "kernelopts", &options),
             )?;
         }
@@ -78,7 +79,7 @@ pub(super) fn publish(
             authority,
             accepted.as_ref(),
             &root_evidence,
-            requests.setup,
+            setup,
             ("qvm-features", domain, "airlock-backend", "nix-closure"),
         )?;
         if !deferred {
@@ -100,7 +101,7 @@ pub(super) fn publish(
                     authority,
                     accepted.as_ref(),
                     &root_evidence,
-                    requests.setup,
+                    setup,
                     ("qvm-features", domain, key, value),
                 )?;
             }
@@ -124,7 +125,7 @@ pub(super) fn publish(
                             authority,
                             accepted.as_ref(),
                             &root_evidence,
-                            requests.setup,
+                            setup,
                             ("qvm-features", domain, key, &value),
                         )?;
                     }

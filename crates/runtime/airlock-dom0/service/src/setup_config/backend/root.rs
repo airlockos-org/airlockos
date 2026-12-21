@@ -82,8 +82,8 @@ pub(super) fn reconcile(
 ) -> Result<RootState> {
     let domain = config.domain;
     let root = config.root;
-    let authority = requests.backend;
-    let checked = requests.setup;
+    let authority = requests.deployment.as_ref().map(|(backend, _)| *backend);
+    let checked = requests.boot.as_ref().map(|(_, request)| request);
 
     let mut root_image = PathBuf::new();
     let mut root_hash = String::new();

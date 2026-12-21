@@ -38,11 +38,6 @@ pub(super) fn reconcile(
         ..
     } = *config;
     let mode = mode.as_str();
-    let authority = requests.backend;
-    let store_request = requests.store;
-    let checked = requests.setup;
-    let selected = requests.selected;
-
     let current_mode = feature(session, domain, "airlock-store-mode")
         .filter(|mode| !mode.is_empty())
         .unwrap_or_else(|| guest_store_layout::MODE.into());
@@ -54,12 +49,9 @@ pub(super) fn reconcile(
     if store_deferred {
         session.defer(domain, "domain-store", "source", store)?;
     } else if session.apply {
-        let output = if authority.is_some() {
-            install_store(
-                session,
-                store_request.context("missing checked native store")?,
-            )?
-        } else if let Some(request) = checked {
+        let output = if let Some((_, request)) = &requests.deployment {
+            install_store(session, request)?
+        } else if let Some((_, request)) = &requests.boot {
             let args = selection::arguments(request.store_arguments());
             session.service(&args.iter().map(String::as_str).collect::<Vec<_>>())?
         } else {
@@ -93,21 +85,17 @@ pub(super) fn reconcile(
             Path::new("<storage-installation>"),
         )?;
 
-        if authority.is_some() {
+        if let Some((_, request)) = &requests.deployment {
             let evidence = evidence(&result);
-            store_request
-                .context("missing checked store request")?
+            request
                 .outcome(&evidence)
                 .context("store receipt differs from approved boot identity or generation")?;
             observed_store = Some(evidence);
         }
-        if let Some(request) = checked {
+        if let Some((selected, request)) = &requests.boot {
             let observed = crate::store::handoff::installed(&result);
             ensure!(
-                selected
-                    .context("missing selected generation")?
-                    .setup(&observed)
-                    .is_some(),
+                selected.setup(&observed).is_some(),
                 "storage outcome differs from checked setup selection"
             );
             ensure!(
@@ -136,7 +124,7 @@ pub(super) fn reconcile(
         }
         if result.qubesd_restarted || result.qubesd_restart_required {
             if !result.qubesd_restarted {
-                if let Some(request) = store_request {
+                if let Some((_, request)) = &requests.deployment {
                     let outcome = request
                         .outcome(observed_store.as_ref().context("missing storage outcome")?)
                         .context("storage outcome changed")?;
