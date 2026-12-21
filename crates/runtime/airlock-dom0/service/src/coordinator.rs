@@ -7,7 +7,7 @@ use crate::{
     planning,
     process::Runner,
     state::{self, Release},
-    store::Store,
+    storage_client::Store,
 };
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, bail, ensure};

@@ -199,6 +199,7 @@ dependencies = [
  "airlock-boot-core",
  "airlock-deployment-core",
  "airlock-dom0-state",
+ "airlock-dom0-storage",
  "airlock-firewall-parameters",
  "airlock-fs",
  "airlock-machine-core",
@@ -206,16 +207,13 @@ dependencies = [
  "airlock-nix-core",
  "airlock-qubes",
  "airlock-qubes-network",
- "airlock-store-segment",
  "anyhow",
  "clap",
  "flate2",
  "quick-xml",
- "rusqlite",
  "rustix 1.1.5",
  "serde",
  "serde_json",
- "sha1",
  "sha2",
  "shlex 2.0.1",
  "signal-hook",
@@ -238,6 +236,31 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "airlock-dom0-storage"
+version = "0.1.0"
+dependencies = [
+ "airlock-deployment-core",
+ "airlock-dom0-state",
+ "airlock-fs",
+ "airlock-machine-core",
+ "airlock-nix-core",
+ "airlock-qubes",
+ "airlock-store-segment",
+ "anyhow",
+ "clap",
+ "flate2",
+ "rusqlite",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tar",
+ "tempfile",
+ "time",
 ]
 
 [[package]]
@@ -383,6 +406,7 @@ name = "airlock-qubes-python"
 version = "0.1.0"
 dependencies = [
  "airlock-dom0-service",
+ "airlock-dom0-storage",
  "airlock-firewall-parameters",
  "airlock-machine-planning",
  "airlock-nix-core",

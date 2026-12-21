@@ -2,7 +2,7 @@
 //! Upstream kwargs remain Python objects; only Airlock metadata crosses into native policy.
 
 use crate::{argument, keyword, native};
-use airlock_dom0_service::storage_plugin::{
+use airlock_dom0_storage::storage_plugin::{
     self as engine, Action, Definition, GenerationIdentity, LifecycleRequest, Metadata,
     NormalizationInput, ViewKind,
 };

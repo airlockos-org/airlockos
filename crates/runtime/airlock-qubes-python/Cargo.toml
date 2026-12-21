@@ -16,6 +16,7 @@ crate-type = ["cdylib", "rlib"]
 airlock-firewall-parameters = { path = "../../airlock-common/firewall-parameters" }
 airlock-nix-core = { path = "../../airlock-common/nix" }
 airlock-dom0-service = { path = "../airlock-dom0/service", default-features = false }
+airlock-dom0-storage = { path = "../airlock-dom0/storage", default-features = false }
 airlock-qubes = { path = "../../airlock-common/qubes" }
 airlock-qubes-network = { path = "../../airlock-common/qubes-network" }
 airlock-machine-planning = { path = "../../airlock-common/machine-planning" }

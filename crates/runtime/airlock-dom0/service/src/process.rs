@@ -19,18 +19,7 @@ const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A duplex helper has already owned the response stream and exited unsuccessfully.
-/// Its protocol error must not be followed by a second coordinator JSON reply.
-#[derive(Debug)]
-pub struct ProtocolFailed;
-
-impl std::fmt::Display for ProtocolFailed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("artifact protocol helper failed")
-    }
-}
-
-impl std::error::Error for ProtocolFailed {}
+pub use crate::store::ProtocolFailed;
 
 struct OwnedChild {
     /// Child process owned until its leader and descendants have been reaped.
@@ -461,7 +450,7 @@ impl Runner {
             "controller publication requires the filesystem adapter"
         );
         let timeout = match request.action() {
-            Action::Publish => crate::store::HOST_PUBLICATION_TIMEOUT,
+            Action::Publish => crate::storage_client::HOST_PUBLICATION_TIMEOUT,
             Action::InstallBoot => Duration::from_secs(600),
             _ => Duration::from_secs(60),
         };

@@ -44,7 +44,13 @@ mod setup_config;
 
 use airlock_dom0_state as state;
 
-mod store;
+mod storage_client;
+
+use airlock_dom0_storage as store;
+
+#[cfg(feature = "qubes")]
+pub use store::{storage_objects_policy, storage_objects_request};
+pub use store::{storage_plugin, storage_request};
 
 pub use store::{ValidatedHost, VerifiedImageReport, VerifiedImageSeed};
 
@@ -360,7 +366,10 @@ fn run(args: Args) -> Result<Option<Vec<u8>>> {
             Ok(None)
         }
         Action::Storage { command } => {
-            store::execute(command)?;
+            store::execute(command, |action, unit| {
+                process::Runner::default().text("systemctl", &[action, unit])?;
+                Ok(())
+            })?;
             Ok(None)
         }
         Action::BootSetup {
@@ -632,23 +641,3 @@ pub fn main() -> ExitCode {
 
     code
 }
-
-/// Execute a storage plugin operation using the same validation and engine as the CLI.
-pub fn storage_request(request: &[u8]) -> Result<String> {
-    store::qubes_request(request)
-}
-
-/// Decode the isolated worker's serialized storage declarations without granting installation permission.
-#[cfg(feature = "qubes")]
-pub fn storage_objects_request(request: &[u8]) -> Result<airlock_qubes::storage::Request> {
-    store::objects_request(request)
-}
-
-/// Supply the installed locked-observation and post-installation checks to upstream Qubes adapters.
-#[cfg(feature = "qubes")]
-pub fn storage_objects_policy() -> impl airlock_qubes::storage::Policy {
-    store::ObjectsPolicy
-}
-
-/// Typed in-process interface used by Qubes storage callbacks.
-pub mod storage_plugin;

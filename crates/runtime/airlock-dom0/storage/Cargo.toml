@@ -1,0 +1,33 @@
+[package]
+publish = false
+name = "airlock-dom0-storage"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Airlock dom0 storage engine, image handoff and Qubes volume callbacks"
+
+[features]
+default = []
+qubes = ["dep:airlock-qubes"]
+
+[dependencies]
+airlock-dom0-state = { path = "../state" }
+airlock-fs = { path = "../../../airlock-common/fs" }
+airlock-deployment-core = { path = "../../../airlock-common/deployment" }
+airlock-qubes = { path = "../../../airlock-common/qubes", optional = true }
+airlock-machine-core = { path = "../../../airlock-common/machine" }
+airlock-nix-core = { path = "../../../airlock-common/nix", features = ["artifacts"] }
+airlock-store-segment = { path = "../../../airlock-common/store-segment" }
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive", "env"] }
+flate2 = "1"
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+rustix = { version = "1.1", features = ["fs", "mount", "process", "time"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+sha1 = "0.10"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3.0"
+time = { version = "0.3", default-features = false, features = ["formatting"] }

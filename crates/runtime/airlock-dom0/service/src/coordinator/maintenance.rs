@@ -1004,7 +1004,7 @@ impl Coordinator {
             result.build_cache = Some(self.maintain_build_cache()?);
             let protected = self.protected_generations()?;
             for (name, generation) in storage {
-                let Some((candidate, pin)) = self.store().retention_candidate(&name, generation)?
+                let Some((candidate, pin)) = crate::store::retention_candidate(&name, generation)?
                 else {
                     continue;
                 };

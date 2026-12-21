@@ -605,7 +605,7 @@ impl Coordinator {
                         let path = PathBuf::from(path);
                         artifacts.insert(path.clone(), metadata(&path)?);
                         if field == "manifest_path" {
-                            for p in self.store().retained_root_files(
+                            for p in crate::store::retained_root_files(
                                 &path,
                                 pool.get("root_dir").map(String::as_str),
                             )? {

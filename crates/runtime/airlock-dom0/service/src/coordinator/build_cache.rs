@@ -224,6 +224,7 @@ impl Coordinator {
         // Keep the immutable transfer request separate from the journal updates saved by the callback.
         let transfer_request = record.request.clone();
         let received = crate::store::receive_build_cache(
+            crate::rpc::publication_input,
             &transfer_request,
             &gate,
             &attempt,
