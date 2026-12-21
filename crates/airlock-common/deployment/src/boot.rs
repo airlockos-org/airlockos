@@ -8,6 +8,8 @@ pub mod acceptance;
 
 pub mod artifacts;
 
+pub mod bootstrap;
+
 pub mod startup;
 
 mod selection;
