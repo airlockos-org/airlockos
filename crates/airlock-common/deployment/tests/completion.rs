@@ -5,22 +5,14 @@ mod support;
 use airlock_deployment_core::{
     boot::Selection,
     completion::{Inputs, NativeObservation, Observation, Status, VerifiedGuests},
-    operation::{AttemptId, AuthorityBinding, ExecutionContext, OperationId, PlanBinding},
+    operation::{AttemptId, AuthorityBinding, OperationId, PlanBinding},
     storage::{
         Definition, Native,
         staging::persistence::{RecordedResolution, Snapshot},
     },
 };
 
-/// Read-only journal identities; constructing these grants no deployment execution authority.
-fn context() -> ExecutionContext {
-    ExecutionContext {
-        attempt: AttemptId::new("attempt".into()),
-        operation: OperationId::new("attempt".into()),
-        authority: AuthorityBinding::new("authority".into()),
-        plan: PlanBinding::new("complete-plan".into()),
-    }
-}
+use support::context;
 
 /// One committed immutable boot identity, whose number can vary without changing its sources.
 fn selection(generation: u64) -> Selection {

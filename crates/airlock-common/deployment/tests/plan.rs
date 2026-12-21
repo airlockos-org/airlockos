@@ -1,5 +1,7 @@
 //! Exercise complete-plan admission and its immutable execution binding.
 
+pub mod support;
+
 use airlock_deployment_core::{
     operation::{AttemptId, AuthorityBinding, IntentBinding, OperationId, PlanBinding},
     plan::AuthorizedPlan,
@@ -7,28 +9,7 @@ use airlock_deployment_core::{
 };
 use airlock_machine_planning::effects::PlanEffects;
 
-/// Empty classified plan with an established no-reboot outcome.
-fn plan() -> PlanEffects<'static> {
-    PlanEffects {
-        configure: vec![],
-        changed: vec![],
-        stage: vec![],
-        stop: vec![],
-        start: vec![],
-        affected: vec![],
-        retire: vec![],
-        restore: vec![],
-        copy_sources: vec![],
-        copy_targets: vec![],
-        gui_providers: vec![],
-        gui_clients: vec![],
-        pci_sources: vec![],
-        pci_targets: vec![],
-        firewall_parameters: vec![],
-        unknown: vec![],
-        reboot: Some(false),
-    }
-}
+use support::effects as plan;
 
 /// Protected approval of one VM and the exact source/candidate/baseline.
 fn review() -> Review<'static> {

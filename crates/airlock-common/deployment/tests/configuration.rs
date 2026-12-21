@@ -1,5 +1,7 @@
 //! Exercise the production configuration authority, selectors and exact Qubes arguments.
 
+pub mod support;
+
 use airlock_deployment_core::{
     configuration::{
         ConfigurationPlan, Definition, Denial, Helper, HelperKind, Kind, Selection, Setting,
@@ -7,8 +9,7 @@ use airlock_deployment_core::{
     },
     inventory::PowerState,
     operation::{
-        AttemptId, AuthorityBinding, DurableOperation, ExecutionContext, IntentBinding,
-        OperationId, PlanBinding,
+        AttemptId, AuthorityBinding, DurableOperation, IntentBinding, OperationId, PlanBinding,
     },
     plan::AuthorizedPlan,
     publication::Event,
@@ -79,21 +80,7 @@ fn approved() -> AuthorizedPlan {
     let effects = PlanEffects {
         configure: vec!["usr-home"],
         changed: vec!["usr-home"],
-        stage: vec![],
-        stop: vec![],
-        start: vec![],
-        affected: vec![],
-        retire: vec![],
-        restore: vec![],
-        copy_sources: vec![],
-        copy_targets: vec![],
-        gui_providers: vec![],
-        gui_clients: vec![],
-        pci_sources: vec![],
-        pci_targets: vec![],
-        firewall_parameters: vec![],
-        unknown: vec![],
-        reboot: Some(false),
+        ..support::effects()
     };
     AuthorizedPlan::reviewed(
         &r,
@@ -106,15 +93,7 @@ fn approved() -> AuthorizedPlan {
     .unwrap()
 }
 
-/// Re-extracted journal identities; changing any field must block configuration.
-fn context() -> ExecutionContext {
-    ExecutionContext {
-        attempt: AttemptId::new("attempt".into()),
-        operation: OperationId::new("attempt".into()),
-        authority: AuthorityBinding::new("authority".into()),
-        plan: PlanBinding::new("complete-plan".into()),
-    }
-}
+use support::context;
 
 /// Bind one immutable definition before publishing intent; optionally enter execution.
 fn authority(executing: bool) -> (ConfigurationPlan, DurableOperation) {
