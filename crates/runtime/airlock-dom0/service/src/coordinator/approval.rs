@@ -44,40 +44,21 @@ use airlock_deployment_core::{
 };
 use airlock_nix_core::identity::BaselineFingerprint;
 
-/// The typed records written during one durable authorization publication.
-#[derive(serde::Serialize)]
-#[serde(untagged)]
-enum IntentWrite<'a> {
-    /// Authoritative deployment intent or its history copy.
-    Journal(&'a Record),
-    /// Protected approval status projected from the recorded intent.
-    Approval(&'a ApprovalRecord),
-}
+mod dispatch;
+mod execution;
+mod policy;
+mod publication;
+mod resources;
 
-struct EffectPlans {
-    // Exact VM definitions captured before publication and retained through recovery.
-    configuration: airlock_deployment_core::configuration::ConfigurationPlan,
-    // Exact copy pairs and resource definitions from the same approved preflight plan.
-    copies: airlock_deployment_core::copy::CopyPlan,
-    // Exact declared PCI assignments and automatic-network rules from the approved topology.
-    devices: airlock_deployment_core::devices::DevicePlan,
-    // Native storage sources and capacity captured from the same checked configuration.
-    storage: airlock_deployment_core::storage::StoragePlan,
-    // Specific PCI endpoints retained from the complete checked effect plan.
-    pci: airlock_deployment_core::pci::HandoffPlan,
-    // Admitted host, controller and storage adapter captured before intent publication.
-    host: airlock_deployment_core::host::HostPlan,
-    // Exact baseline retirement namespace and resource definitions.
-    retirements: airlock_deployment_core::retirement::RetirementPlan,
-    // Exact candidate restoration namespace and private-storage compatibility.
-    restorations: airlock_deployment_core::retirement::RetirementPlan,
-}
+pub(super) use dispatch::Dispatch;
+pub(crate) use execution::Configuring;
+pub(super) use policy::Access;
+use policy::Grant;
+use resources::EffectPlans;
 
 pub(super) struct CheckedAuthorization {
-    // Immutable evidence copied into the authoritative deployment journal.
-    authority: OperationAuthority,
-    // Protected decision whose deployment status is a reconciled projection.
-    approval: Option<ApprovalRecord>,
+    // Reviewed identity and its required status projection travel together.
+    grant: Grant,
     // Complete checked impact and its immutable candidate/baseline/plan binding.
     plan: AuthorizedPlan,
     // All checked resource plans travel together across this transition.
@@ -110,267 +91,8 @@ pub(super) struct AuthorizedDeployment {
     operation: AuthorizedOperation,
     // All checked resource plans travel together across this transition.
     effects: EffectPlans,
-    // Wire authority preserved for serializing the exact selected operation.
-    authority: OperationAuthority,
-    // Status projection updated only after intent publication succeeds.
-    approval: Option<ApprovalRecord>,
-}
-
-/// Configuration requests for an executing attempt whose required VMs were observed stopped.
-pub(crate) struct Configuring<'a> {
-    // Journal bound to this permission when the halted inventory was checked.
-    deployment: &'a Deployment,
-    // Companion device, storage and PCI plans retained by this same attempt.
-    authority: &'a DurableAuthorization,
-    // Verified entry permission borrowing the operation and its retained VM configuration.
-    configuration: airlock_deployment_core::configuration::QuiescentConfiguration<'a>,
-}
-
-impl Configuring<'_> {
-    /// Identify this configuration run in setup reports.
-    pub(crate) fn attempt(&self) -> &TransactionId {
-        &self.deployment.intent().id
-    }
-
-    pub(super) fn intent(&self) -> &DeploymentIntent {
-        self.deployment.intent()
-    }
-
-    /// Backend setup consumes the accepted in-memory staging result, never a raw map.
-    pub(crate) fn staged_storage<'a>(
-        &'a self,
-        index: usize,
-        staged: &'a airlock_deployment_core::storage::staging::StagedGenerations,
-    ) -> Result<Option<airlock_deployment_core::storage::staging::StagedBackend<'a>>> {
-        let definition = self
-            .authority
-            .effects
-            .storage
-            .definitions()
-            .get(index)
-            .context("missing checked storage definition")?;
-        if definition.native.is_none() {
-            return Ok(None);
-        }
-        self.authority
-            .effects
-            .storage
-            .select_staged(
-                &self.authority.operation,
-                self.deployment.context(),
-                staged,
-                index,
-            )
-            .map(Some)
-            .context("staged backend differs from executing deployment")
-    }
-
-    /// Observe exact retained device definitions without granting mutation permission.
-    pub(crate) fn device_definitions(&self) -> &[airlock_deployment_core::devices::Definition] {
-        self.authority.effects.devices.definitions()
-    }
-
-    /// Select a declaration from its checked VM/assignment indices and named hardware observations.
-    pub(crate) fn device_explicit<'a>(
-        &'a self,
-        vm: usize,
-        assignment: usize,
-        hardware: &'a airlock_deployment_core::pci::Device,
-        observed: &airlock_deployment_core::devices::Observation,
-    ) -> Result<airlock_deployment_core::devices::AssignmentIntent<'a>> {
-        self.authority
-            .effects
-            .devices
-            .explicit(
-                &self.authority.operation,
-                self.deployment.context(),
-                vm,
-                assignment,
-                hardware,
-                observed,
-            )
-            .context("declared PCI assignment differs from scope, identity or ownership")
-    }
-
-    /// Automatic discovery still requires original scope, executing intent and eligible network hardware.
-    pub(crate) fn device_automatic<'a>(
-        &'a self,
-        vm: usize,
-        hardware: &'a airlock_deployment_core::pci::Device,
-        observed: &airlock_deployment_core::devices::Observation,
-    ) -> Result<airlock_deployment_core::devices::AssignmentIntent<'a>> {
-        self.authority
-            .effects
-            .devices
-            .automatic(
-                &self.authority.operation,
-                self.deployment.context(),
-                vm,
-                hardware,
-                observed,
-            )
-            .context("automatic PCI assignment differs from scope, eligibility or ownership")
-    }
-
-    /// Bind the complete observed handoff to the original endpoint fields and executing gate.
-    pub(super) fn pci<'a>(
-        &'a self,
-        observed: &'a airlock_deployment_core::pci::CheckedObservation,
-    ) -> Result<airlock_deployment_core::pci::Handoff<'a>> {
-        self.authority
-            .effects
-            .pci
-            .execution(
-                &self.authority.operation,
-                self.deployment.context(),
-                observed,
-            )
-            .context("PCI handoff differs from the checked plan or durable execution context")
-    }
-
-    /// Borrow immutable configuration inputs for observation, without mutation permission.
-    pub(crate) fn definitions(&self) -> &[airlock_deployment_core::configuration::Definition] {
-        self.authority.effects.configuration.definitions()
-    }
-
-    /// Select VM creation from the retained definition and current durable operation.
-    pub(crate) fn create<'a>(
-        &'a self,
-        index: usize,
-        exists: bool,
-    ) -> Result<Option<airlock_deployment_core::configuration::CreateRequest<'a>>> {
-        self.configuration
-            .create(self.deployment.context(), index, exists)
-            .map_err(|denial| anyhow::anyhow!("configuration creation denied: {denial:?}"))
-    }
-
-    /// Admit only a declared key/value for the observed halted VM.
-    pub(crate) fn setting<'a>(
-        &'a self,
-        selection: airlock_deployment_core::configuration::Selection,
-        observation: &airlock_deployment_core::configuration::SettingObservation,
-    ) -> Result<Option<airlock_deployment_core::configuration::SettingRequest<'a>>> {
-        self.configuration
-            .setting(self.deployment.context(), selection, observation)
-            .map_err(|denial| anyhow::anyhow!("configuration setting denied: {denial:?}"))
-    }
-
-    /// Global preparation/finish and legacy compatibility retain the complete checked namespace.
-    pub(super) fn batch<'a>(
-        &'a self,
-        phase: airlock_deployment_core::configuration::SetupPhase,
-    ) -> Result<airlock_deployment_core::configuration::BatchRequest<'a>> {
-        self.configuration
-            .batch(self.deployment.context(), phase)
-            .map_err(|denial| anyhow::anyhow!("configuration batch denied: {denial:?}"))
-    }
-}
-
-mod dispatch;
-pub(super) use dispatch::Dispatch;
-
-impl DurableAuthorization {
-    /// Sample Qubes now, including on resume or rollback. No journal record supplies this evidence.
-    fn enter_configuration<'a>(
-        &'a self,
-        coordinator: &Coordinator,
-        deployment: &'a mut Deployment,
-        lock: &mut MachineLock,
-    ) -> Result<Configuring<'a>> {
-        let running = coordinator.running_for_quiescence()?;
-        let configuration = self.effects.configuration.enter(&self.operation, deployment.context(), &running)
-            .map_err(|denial| match denial {
-                airlock_deployment_core::configuration::Denial::Running => anyhow::anyhow!(
-                    "deployment VM state changed or shutdown is incomplete; reconcile before configuration"
-                ),
-                other => anyhow::anyhow!("configuration entry denied: {other:?}"),
-            })?;
-        coordinator.publish_phase(deployment, Phase::Configuring, lock)?;
-        Ok(Configuring {
-            deployment,
-            authority: self,
-            configuration,
-        })
-    }
-
-    /// Request a shutdown mode selected from the immutable checked plan and fresh observations.
-    fn shutdown<'a>(
-        &'a self,
-        deployment: &Deployment,
-        name: &GuestName,
-        observation: &ShutdownObservation,
-    ) -> Result<ShutdownRequest<'a>> {
-        let context = deployment.context();
-        self.operation
-            .shutdown(
-                &context.attempt,
-                &context.operation,
-                &context.authority,
-                &context.plan,
-                name.as_str().to_owned(),
-                observation,
-            )
-            .context("VM shutdown or its clients differ from the authorized executing intent")
-    }
-
-    /// Request the exact planned VM only while its own durable intent is executing.
-    fn start<'a>(&'a self, deployment: &Deployment, name: &GuestName) -> Result<StartRequest<'a>> {
-        let context = deployment.context();
-        self.operation
-            .request(
-                &context.attempt,
-                &context.operation,
-                &context.authority,
-                &context.plan,
-                name.as_str().to_owned(),
-            )
-            .context("VM start differs from the authorized executing intent")
-    }
-
-    fn check(&self, record: &Record) -> Result<()> {
-        ensure!(
-            self.operation.permits(
-                &AttemptId::new(record.intent.id.as_str().to_owned()),
-                &IntentBinding::new(state::digest(&serde_json::to_value(record)?)?)
-            ),
-            "durable authorization intent differs or is not ready"
-        );
-        Ok(())
-    }
-
-    /// Consume readiness before entering external execution, rejecting token reuse.
-    pub(super) fn begin(&mut self, record: &Record) -> Result<Dispatch<'_>> {
-        self.check(record)
-            .inspect_err(|_| self.operation.advance(Event::Interrupted))?;
-        let engine = Engine::begin(
-            &mut self.operation,
-            &AttemptId::new(record.intent.id.as_str().to_owned()),
-            &IntentBinding::new(state::digest(&serde_json::to_value(record)?)?),
-            Route {
-                copies: !record.intent.plan.private_copies().is_empty(),
-                reconnect: record
-                    .intent
-                    .gui_preserved
-                    .as_ref()
-                    .is_some_and(|saved| !saved.is_empty()),
-            },
-        )
-        .context("durable authorization is not ready")?;
-        Ok(Dispatch {
-            durable: self,
-            engine,
-        })
-    }
-
-    /// Only the final publication acknowledgment completes the execution gate.
-    pub(super) fn finish(&mut self, engine: &Engine) {
-        self.operation
-            .advance(if engine.command() == DeploymentCommand::Done {
-                Event::Verified
-            } else {
-                Event::Interrupted
-            });
-    }
+    // Reviewed identity and its required status projection travel together.
+    grant: Grant,
 }
 
 impl CheckedAuthorization {
@@ -384,14 +106,13 @@ impl CheckedAuthorization {
             .plan
             .operation(
                 AttemptId::new(attempt.as_str().to_owned()),
-                AuthorityBinding::new(serde_json::to_string(&self.authority)?),
+                AuthorityBinding::new(serde_json::to_string(&self.grant.authority())?),
             )
             .context("new deployment authority rejected")?;
         Ok(AuthorizedDeployment {
             operation,
             effects: self.effects,
-            authority: self.authority,
-            approval: self.approval,
+            grant: self.grant,
         })
     }
 
@@ -412,14 +133,13 @@ impl CheckedAuthorization {
                 &recovery.release,
                 &recovery.baseline,
                 AttemptId::new(attempt.as_str().to_owned()),
-                AuthorityBinding::new(serde_json::to_string(&self.authority)?),
+                AuthorityBinding::new(serde_json::to_string(&self.grant.authority())?),
             )
             .context("recovery identity, authority or release pair changed")?;
         Ok(AuthorizedDeployment {
             operation,
             effects: self.effects,
-            authority: self.authority,
-            approval: self.approval,
+            grant: self.grant,
         })
     }
 }
@@ -434,7 +154,7 @@ impl AuthorizedDeployment {
     pub(super) fn record(&self) -> Result<DeploymentOperation> {
         Ok(DeploymentOperation {
             id: self.operation.id().as_str().to_owned().try_into()?,
-            authority: self.authority.clone(),
+            authority: self.grant.authority(),
         })
     }
 }
@@ -450,32 +170,6 @@ pub(super) fn effect_context(
         authority: AuthorityBinding::new(serde_json::to_string(&operation.authority)?),
         plan: PlanBinding::new(record_plan_binding(intent)?),
     })
-}
-
-/// Hash decision inputs only: deployment status and timestamps are derived output.
-fn decision(approval: &ApprovalRecord) -> Result<ApprovalFingerprint> {
-    #[derive(serde::Serialize)]
-    struct DecisionBinding<'a> {
-        // Identity of the reviewed submission.
-        request_id: &'a airlock_nix_core::identity::ReviewId,
-        // Exact reviewed source and target.
-        binding: &'a ReviewBinding,
-        // Digest of what the user saw, null until decided.
-        review_fingerprint: &'a Option<airlock_nix_core::identity::ReviewFingerprint>,
-        // Baseline bound to the review.
-        baseline_state: &'a airlock_nix_core::identity::BaselineFingerprint,
-        // Maximum effects authorized by the human decision.
-        scope: &'a airlock_nix_core::review::Scope,
-    }
-
-    state::digest_record(&DecisionBinding {
-        request_id: &approval.request_id,
-        binding: &approval.binding,
-        review_fingerprint: &approval.review_fingerprint,
-        baseline_state: &approval.baseline_state,
-        scope: &approval.scope,
-    })?
-    .parse()
 }
 
 /// Bind the plan to both release snapshots before any journal or status publication.
@@ -525,109 +219,6 @@ pub(super) fn record_plan_binding(intent: &DeploymentIntent) -> Result<String> {
     )
 }
 
-/// Retain GUI grouping from the same wire plan used for complete impact projection.
-fn gui_plan(plan: &Plan) -> Vec<GuiPreservation> {
-    plan.gui_reconnect
-        .iter()
-        .map(|(provider, clients)| GuiPreservation {
-            provider: provider.as_str().to_owned(),
-            clients: clients.iter().map(|v| v.as_str().to_owned()).collect(),
-        })
-        .collect()
-}
-
-/// Pure authorization checks shared by initial publication and every recovery attempt.
-fn check_review(
-    approval: &ApprovalRecord,
-    binding: &ReleaseBinding,
-    reviewed: &Release,
-    plan: &Plan,
-    baseline: Option<&BaselineFingerprint>,
-    previous: Option<&Record>,
-    plan_binding: PlanBinding,
-) -> Result<AuthorizedPlan> {
-    let gui = gui_plan(plan);
-    let review = review::Review {
-        request: approval.request_id.as_str(),
-        revision: approval.binding.revision.as_str(),
-        lock: approval.binding.lock_hash.as_str(),
-        guest: match &approval.binding.target {
-            ReviewTarget::Guest { target } => Some(target.as_str()),
-            ReviewTarget::Machine { .. } => None,
-        },
-        baseline: approval.baseline_state.as_str(),
-        fingerprint: approval.review_fingerprint.as_ref().map(|v| v.as_str()),
-        status: match approval.status {
-            ApprovalStatus::Approved => review::Status::Approved,
-            ApprovalStatus::DeploymentStarted => review::Status::Started,
-            ApprovalStatus::AwaitingApproval
-            | ApprovalStatus::Rejected
-            | ApprovalStatus::Cancelled
-            | ApprovalStatus::ScopeExceeded => review::Status::Denied,
-        },
-        release: approval.release.as_ref().map(|v| v.as_str()),
-        operation: approval.deployment_operation.as_ref().map(|v| v.as_str()),
-        allowed: approval
-            .scope
-            .allowed_vms()
-            .iter()
-            .map(|v| v.as_str())
-            .collect(),
-        allow_reboot: approval.scope.allows_reboot(),
-    };
-    let bound = review::Binding {
-        request: binding.request_id.as_str(),
-        release: binding.release.as_str(),
-        revision: binding.revision.as_str(),
-        lock: binding.lock_hash.as_str(),
-    };
-    let candidate = review::Identity {
-        release: reviewed.path.to_str().context("non-UTF8 release path")?,
-        revision: reviewed.manifest.revision.as_str(),
-        lock: reviewed.manifest.lock_hash.as_str(),
-        guest: reviewed
-            .manifest
-            .guest_admission
-            .as_ref()
-            .map(|a| a.domain.as_str()),
-        baseline: baseline.map(|v| v.as_str()),
-        previous_operation: previous.map(|r| r.intent.operation.id.as_str()),
-    };
-    let checked = AuthorizedPlan::reviewed(
-        &review,
-        &bound,
-        &candidate,
-        &plan.effects(),
-        gui,
-        plan_binding,
-    );
-    checked.map_err(|reason| {
-        let message = match reason {
-            review::Denial::Unsupported => "deployment contains unclassified effects",
-            review::Denial::Candidate => "approved release identity changed",
-            review::Denial::Review => "source has no approved review",
-            review::Denial::Source => "approval source differs",
-            review::Denial::Guest => "guest approval target differs",
-            review::Denial::Baseline => "stale_review: deployed baseline changed",
-            review::Denial::StartedCandidate => "started approval candidate differs",
-            review::Denial::Operation => "approval belongs to another durable operation",
-            review::Denial::Scope => {
-                // Preserve existing structured RPC diagnostics, but never turn
-                // a verified denial into success if the diagnostic code disagrees.
-                return approval
-                    .scope
-                    .check(plan)
-                    .err()
-                    .map(anyhow::Error::from)
-                    .unwrap_or_else(|| {
-                        anyhow::anyhow!("deployment effects exceed approved scope")
-                    });
-            }
-        };
-        anyhow::anyhow!(message)
-    })
-}
-
 impl Coordinator {
     /// Check the applicable review policy, then capture every resource plan before publication.
     pub(super) fn authorize(
@@ -636,14 +227,9 @@ impl Coordinator {
         baseline: &Release,
         plan: &Plan,
         previous: Option<&Record>,
-        administrative: bool,
+        access: Access,
     ) -> Result<CheckedAuthorization> {
-        ensure!(
-            plan.revision
-                .as_ref()
-                .is_none_or(|revision| revision == &release.manifest.revision),
-            "plan revision differs from deployment target"
-        );
+        let (checked, grant) = self.evaluate_policy(release, baseline, plan, previous, access)?;
         let recovery = previous
             .map(|previous| -> Result<_> {
                 Ok(RecoveryAuthorization {
@@ -653,241 +239,14 @@ impl Coordinator {
                 })
             })
             .transpose()?;
-        let plan_binding = plan_binding(
-            &release.path,
-            &baseline.path,
-            release.fingerprint(),
-            baseline.fingerprint(),
-            &release.manifest.revision,
-            plan,
-        )?;
-        let host_definition = super::host::definition(release, previous.is_some())?;
-        let service = host_definition.service.clone();
 
-        let (checked_plan, authority, approval) =
-            if administrative || !Path::new("/etc/airlock/review-required").try_exists()? {
-                let checked_plan = AuthorizedPlan::policy_exempt(
-                    &plan.effects(),
-                    gui_plan(plan),
-                    PlanBinding::new(plan_binding),
-                )
-                .context("unclassified effects or invalid shutdown preservation plan")?;
-                let authority = if administrative {
-                    OperationAuthority::Administrative
-                } else {
-                    OperationAuthority::ReviewNotRequired
-                };
-
-                (checked_plan, authority, None)
-            } else {
-                let (checked_plan, authority, approval) = self.reviewed_authorization(
-                    release,
-                    baseline,
-                    plan,
-                    previous,
-                    PlanBinding::new(plan_binding),
-                )?;
-
-                (checked_plan, authority, Some(approval))
-            };
-
-        let definitions = crate::setup_config::definitions::deployment_definitions(
-            &self.runner,
-            &self.state,
-            release,
-            plan,
-        )?;
-
-        // Policy exemptions skip human review, never exact resource-plan validation.
+        let effects =
+            self.capture_resources(&checked, release, baseline, plan, recovery.is_some())?;
         Ok(CheckedAuthorization {
-            authority,
-            approval,
-            effects: EffectPlans {
-                retirements: checked_plan
-                    .retirement(
-                        super::retirement::definitions(
-                            plan,
-                            release,
-                            baseline,
-                            airlock_deployment_core::retirement::Kind::Retire,
-                            &service,
-                        )?,
-                        airlock_deployment_core::retirement::Kind::Retire,
-                    )
-                    .context("retirement definitions differ from checked plan")?,
-                restorations: checked_plan
-                    .retirement(
-                        super::retirement::definitions(
-                            plan,
-                            release,
-                            baseline,
-                            airlock_deployment_core::retirement::Kind::Restore,
-                            &service,
-                        )?,
-                        airlock_deployment_core::retirement::Kind::Restore,
-                    )
-                    .context("restoration definitions differ from checked plan")?,
-                devices: checked_plan
-                    .devices(crate::setup_config::devices::definitions(
-                        release.setup_topology(),
-                    )?)
-                    .context("device definitions differ from checked configuration scope")?,
-                storage: checked_plan
-                    .storage(crate::setup_config::backend::definitions(
-                        release.setup_topology(),
-                        &service,
-                        &release.manifest.staged_generations,
-                    )?)
-                    .context("storage definitions differ from checked configuration scope")?,
-                pci: checked_plan.pci_handoff(),
-                host: checked_plan.host(host_definition),
-                copies: checked_plan
-                    .copies(super::migration::copy_definitions(plan)?)
-                    .context("private copy definitions differ from checked plan")?,
-                configuration: checked_plan
-                    .configuration(
-                        definitions,
-                        airlock_deployment_core::configuration::Helper {
-                            program: release.manifest.setup.as_str().into(),
-                            topology: release
-                                .path
-                                .join("topology.json")
-                                .to_str()
-                                .context("invalid topology path")?
-                                .into(),
-                        },
-                    )
-                    .context("configuration definitions differ from checked plan")?,
-            },
-            plan: checked_plan,
+            grant,
+            plan: checked,
+            effects,
             recovery,
-        })
-    }
-
-    /// Load and validate the protected decision, returning its bound plan and audit authority.
-    /// Recovery uses the original reviewed release; fresh review also checks the live baseline.
-    fn reviewed_authorization(
-        &self,
-        release: &Release,
-        baseline: &Release,
-        plan: &Plan,
-        previous: Option<&Record>,
-        plan_binding: PlanBinding,
-    ) -> Result<(AuthorizedPlan, OperationAuthority, ApprovalRecord)> {
-        let recovery_release = previous
-            .map(|old| {
-                let path = match &old.intent.operation.authority {
-                    OperationAuthority::Reviewed { release, .. } => release,
-                    _ => &old.intent.release,
-                };
-                Release::load(path.as_path())
-            })
-            .transpose()?;
-        let reviewed = recovery_release.as_ref().unwrap_or(release);
-        reviewed.trust()?;
-
-        let digest = Sha256::digest(reviewed.path.as_os_str().as_encoded_bytes());
-        let key = format!("{digest:x}");
-        let bp = self
-            .state
-            .join("reviews/bindings")
-            .join(format!("{key}.json"));
-        state::trusted(&bp).context("activation requires a human-approved source and scope")?;
-        let binding: ReleaseBinding = state::read(&bp)?;
-        let rp = self.review_path(&binding.request_id);
-        state::trusted(&rp)?;
-        let approval: ApprovalRecord = state::read(&rp)?;
-
-        let fingerprint: Option<BaselineFingerprint> = if previous.is_none() {
-            Some(self.review_baseline_fingerprint(baseline)?)
-        } else {
-            None
-        };
-        let checked_plan = check_review(
-            &approval,
-            &binding,
-            reviewed,
-            plan,
-            fingerprint.as_ref(),
-            previous,
-            plan_binding,
-        )?;
-
-        let authority = OperationAuthority::Reviewed {
-            request_id: approval.request_id.clone(),
-            decision: decision(&approval)?,
-            release: binding.release,
-            fingerprint: reviewed.fingerprint().clone(),
-        };
-
-        Ok((checked_plan, authority, approval))
-    }
-
-    /// Publish the authoritative intent and repairable projections before effects.
-    ///
-    /// An error may follow a successful rename. Never infer non-publication from
-    /// an error: discard the in-memory attempt and recover from the protected deployment journal.
-    pub(super) fn publish_intent(
-        &self,
-        record: &Record,
-        authorization: AuthorizedDeployment,
-    ) -> Result<DurableAuthorization> {
-        self.publish_intent_with(record, authorization, &mut |path, value| {
-            state::save(path, &value)
-        })
-    }
-
-    fn publish_intent_with(
-        &self,
-        record: &Record,
-        authorization: AuthorizedDeployment,
-        save: &mut impl FnMut(&Path, IntentWrite<'_>) -> Result<()>,
-    ) -> Result<DurableAuthorization> {
-        super::staging::current_snapshot(&record.intent)?;
-        let operation = &record.intent.operation;
-        ensure!(
-            operation.authority == authorization.authority,
-            "intent authority differs"
-        );
-        ensure!(
-            record.progress.phase == Phase::Preflight,
-            "intent must precede activation"
-        );
-        let mut durable = authorization
-            .operation
-            .publication(
-                &AttemptId::new(record.intent.id.as_str().to_owned()),
-                &OperationId::new(operation.id.as_str().to_owned()),
-                &AuthorityBinding::new(serde_json::to_string(&operation.authority)?),
-                &PlanBinding::new(record_plan_binding(&record.intent)?),
-                IntentBinding::new(state::digest(&serde_json::to_value(record)?)?),
-            )
-            .context("authorized operation or plan differs from intent")?;
-        self.journal()
-            .write_projections(record, |path, record| {
-                save(path, IntentWrite::Journal(record))
-            })
-            .inspect_err(|_| durable.advance(Event::Interrupted))?;
-        durable.advance(Event::IntentSaved);
-
-        if let Some(mut approval) = authorization.approval {
-            let OperationAuthority::Reviewed { release, .. } = &operation.authority else {
-                bail!("reviewed intent required");
-            };
-            approval.status = ApprovalStatus::DeploymentStarted;
-            approval.release = Some(release.clone());
-            approval.started_at.get_or_insert_with(state::now);
-            approval.deployment_operation = Some(operation.id.clone());
-            save(
-                &self.review_path(&approval.request_id),
-                IntentWrite::Approval(&approval),
-            )
-            .inspect_err(|_| durable.advance(Event::Interrupted))?;
-        }
-        durable.advance(Event::ApprovalSaved);
-        Ok(DurableAuthorization {
-            operation: durable,
-            effects: authorization.effects,
         })
     }
 }

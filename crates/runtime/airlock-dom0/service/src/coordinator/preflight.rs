@@ -90,14 +90,8 @@ impl Coordinator {
                 "prepared candidate is stale; run machine-plan again"
             );
         }
-        if administrative {
-            ensure!(
-                rustix::process::geteuid().is_root()
-                    && Path::new("/etc/airlock/dev-mode").is_file(),
-                "administrative repair requires dom0 root in development mode"
-            );
-        }
-        let path = if administrative && path.starts_with("/nix/store") {
+        let access = approval::Access::request(administrative)?;
+        let path = if access.administrative() && path.starts_with("/nix/store") {
             self.local_candidate(path)?
         } else {
             path.to_owned()
@@ -145,7 +139,7 @@ impl Coordinator {
             )?;
         }
         self.verify_topology(&baseline, &self.deployment_running()?)?;
-        let prepared = self.prepare_attempt(r, baseline, administrative, None)?;
+        let prepared = self.prepare_attempt(r, baseline, access, None)?;
         self.run_attempt(prepared, &mut lock)
     }
 
@@ -171,13 +165,7 @@ impl Coordinator {
             "no unfinished deployment to recover"
         );
 
-        let administrative = latest.intent.administrative.unwrap_or(false);
-        if administrative {
-            ensure!(
-                Path::new("/etc/airlock/dev-mode").is_file(),
-                "administrative recovery requires development mode"
-            );
-        }
+        let access = approval::Access::request(latest.intent.administrative.unwrap_or(false))?;
         lock.update(Phase::Preflight, None)?;
         let (target, baseline) = decision.releases();
         let r = self.target(Path::new(target.path()), true)?;
@@ -198,8 +186,7 @@ impl Coordinator {
             },
             &latest,
         )?;
-        let prepared =
-            self.prepare_attempt(r, loaded, administrative, Some((latest, decision, mode)))?;
+        let prepared = self.prepare_attempt(r, loaded, access, Some((latest, decision, mode)))?;
         self.run_attempt(prepared, &mut lock)
     }
 
@@ -220,9 +207,10 @@ impl Coordinator {
         &self,
         r: Release,
         baseline: Release,
-        administrative: bool,
+        access: approval::Access,
         recovery: Option<(Record, RecoveryDecision, Mode)>,
     ) -> Result<Prepared> {
+        let administrative = access.administrative();
         let previous_attempt = recovery.as_ref().map(|(record, _, _)| record);
         let rollback = matches!(recovery, Some((_, _, Mode::Rollback)));
         ensure!(
@@ -256,8 +244,7 @@ impl Coordinator {
             plan.start.retain(|n| actual.contains(n));
         }
 
-        let authorization =
-            self.authorize(&r, &baseline, &plan, previous_attempt, administrative)?;
+        let authorization = self.authorize(&r, &baseline, &plan, previous_attempt, access)?;
         let previous_gui = if !rollback {
             previous_attempt.and_then(|r| r.intent.gui_preserved.as_ref())
         } else {

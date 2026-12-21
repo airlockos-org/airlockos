@@ -2,6 +2,7 @@
 //! Child exits model crashes; injected post-write errors model uncertain publication.
 
 use super::*;
+use policy::{check_review, decision};
 use std::process::Command;
 
 /// Edit a feature in the fixture's wire document and re-decode the declaration.
@@ -118,9 +119,13 @@ impl Fixture {
         id: &str,
         plan: Plan,
     ) -> Result<(Record, AuthorizedDeployment)> {
-        let authorization =
-            self.coordinator
-                .authorize(&self.release, &self.baseline, &plan, previous, false)?;
+        let authorization = self.coordinator.authorize(
+            &self.release,
+            &self.baseline,
+            &plan,
+            previous,
+            Access::request(false)?,
+        )?;
         let id = TransactionId::try_from(id.to_owned())?;
         let authorization = if let Some(previous) = previous {
             authorization.recover(
@@ -878,7 +883,7 @@ fn effect_requests() -> Result<()> {
         &approval,
     )?;
     assert!(provider_review.coordinator.authorize(&provider_review.release, &provider_review.baseline,
-        &dependent_stops, None, false).is_err_and(|error| matches!(
+        &dependent_stops, None, Access::request(false)?).is_err_and(|error| matches!(
             error.downcast_ref::<airlock_nix_core::Error>(), Some(airlock_nix_core::Error::ScopeExceeded { names })
                 if names.iter().any(|name| name.as_str() == "usr-home")
         )));
@@ -890,7 +895,7 @@ fn effect_requests() -> Result<()> {
                 &fixture.baseline,
                 &dependency_plan,
                 None,
-                false,
+                Access::request(false)?,
             )
             .is_err()
     );
@@ -925,7 +930,7 @@ fn effect_requests() -> Result<()> {
         &approval,
     )?;
     assert!(gui_review.coordinator.authorize(&gui_review.release, &gui_review.baseline,
-        &gui_plan, None, false).is_err_and(|error| matches!(
+        &gui_plan, None, Access::request(false)?).is_err_and(|error| matches!(
             error.downcast_ref::<airlock_nix_core::Error>(), Some(airlock_nix_core::Error::ScopeExceeded { names })
                 if names.iter().any(|name| name.as_str() == "usr-home")
         )));
@@ -1451,7 +1456,7 @@ fn verified_adapter() -> Result<()> {
                 &fixture.baseline,
                 &record.intent.plan,
                 Some(&record),
-                false
+                Access::request(false)?
             )?
             .operation(&attempt)
             .is_err()
@@ -1461,7 +1466,7 @@ fn verified_adapter() -> Result<()> {
         &fixture.baseline,
         &record.intent.plan,
         Some(&record),
-        false,
+        Access::request(false)?,
     )?;
     let mut substituted = record.clone();
     substituted.intent.plan.start.push("usr-home".parse()?);
@@ -1491,7 +1496,7 @@ fn verified_adapter() -> Result<()> {
                     &fixture.baseline,
                     &plan,
                     Some(&record),
-                    false,
+                    Access::request(false)?,
                 )
                 .is_err_and(|error| matches!(
                     error.downcast_ref::<airlock_nix_core::Error>(),
@@ -1515,7 +1520,7 @@ fn verified_adapter() -> Result<()> {
                     &fixture.baseline,
                     &plan,
                     Some(&record),
-                    false,
+                    Access::request(false)?,
                 )
                 .is_err(),
             "omitted private-copy endpoint"
@@ -1539,7 +1544,7 @@ fn verified_adapter() -> Result<()> {
                     &fixture.baseline,
                     &plan,
                     Some(&record),
-                    false
+                    Access::request(false)?
                 )
                 .is_err()
         );
@@ -1549,17 +1554,28 @@ fn verified_adapter() -> Result<()> {
     assert!(serde_json::from_value::<Plan>(unclassified).is_err());
 
     // Explicit policy exemptions retain their meaning for a completely classified plan.
+    assert!(Access::request(true).is_err());
+    fs::write("/etc/airlock/dev-mode", "enabled")?;
     let exempt = Plan {
         changed: vec!["sys-net".parse()?],
         ..Plan::default()
     };
-    fixture
-        .coordinator
-        .authorize(&fixture.release, &fixture.baseline, &exempt, None, true)?;
+    fixture.coordinator.authorize(
+        &fixture.release,
+        &fixture.baseline,
+        &exempt,
+        None,
+        Access::request(true)?,
+    )?;
+    fs::remove_file("/etc/airlock/dev-mode")?;
     fs::remove_file("/etc/airlock/review-required")?;
-    fixture
-        .coordinator
-        .authorize(&fixture.release, &fixture.baseline, &exempt, None, false)?;
+    fixture.coordinator.authorize(
+        &fixture.release,
+        &fixture.baseline,
+        &exempt,
+        None,
+        Access::request(false)?,
+    )?;
     fs::write("/etc/airlock/review-required", "")?;
 
     // The approved record cannot be exchanged under an already published token.
@@ -1589,16 +1605,26 @@ fn verified_adapter() -> Result<()> {
     assert!(
         fixture
             .coordinator
-            .authorize(&fixture.release, &fixture.baseline, &plan, None, false,)
+            .authorize(
+                &fixture.release,
+                &fixture.baseline,
+                &plan,
+                None,
+                Access::request(false)?,
+            )
             .is_err_and(|error| matches!(
                 error.downcast_ref::<airlock_nix_core::Error>(),
                 Some(airlock_nix_core::Error::RebootNotApproved)
             ))
     );
     plan.host_reboot_required = Some(false);
-    fixture
-        .coordinator
-        .authorize(&fixture.release, &fixture.baseline, &plan, None, false)?;
+    fixture.coordinator.authorize(
+        &fixture.release,
+        &fixture.baseline,
+        &plan,
+        None,
+        Access::request(false)?,
+    )?;
     approval["baseline_state"] = json!("0".repeat(64));
     state::save(
         &fixture.coordinator.review_path(&fixture.request),
@@ -1607,7 +1633,13 @@ fn verified_adapter() -> Result<()> {
     assert!(
         fixture
             .coordinator
-            .authorize(&fixture.release, &fixture.baseline, &plan, None, false,)
+            .authorize(
+                &fixture.release,
+                &fixture.baseline,
+                &plan,
+                None,
+                Access::request(false)?,
+            )
             .is_err()
     );
     Ok(())
@@ -1718,7 +1750,7 @@ fn invalid_authority() -> Result<()> {
                 &fixture.baseline,
                 &plan,
                 Some(&record),
-                false
+                Access::request(false)?
             )
             .is_err()
     );
@@ -1825,6 +1857,7 @@ fn configuration_requests() -> Result<()> {
     };
 
     // Exemptions bypass review, but still need the complete configuration namespace.
+    fs::write("/etc/airlock/dev-mode", "enabled")?;
     for administrative in [true, false] {
         if !administrative {
             fs::remove_file("/etc/airlock/review-required")?;
@@ -1837,7 +1870,7 @@ fn configuration_requests() -> Result<()> {
                     &fixture.baseline,
                     &Plan::default(),
                     None,
-                    administrative,
+                    Access::request(administrative)?,
                 )
                 .is_err_and(|error| error.to_string()
                     == "device definitions differ from checked configuration scope")
@@ -1848,18 +1881,20 @@ fn configuration_requests() -> Result<()> {
             &fixture.baseline,
             &plan,
             None,
-            administrative,
+            Access::request(administrative)?,
         )?;
-        assert!(checked.approval.is_none());
+
         assert_eq!(
-            checked.authority,
+            checked.grant.authority(),
             if administrative {
                 OperationAuthority::Administrative
             } else {
                 OperationAuthority::ReviewNotRequired
             }
         );
+        assert!(checked.grant.into_approval().is_none());
     }
+    fs::remove_file("/etc/airlock/dev-mode")?;
     fs::write("/etc/airlock/review-required", "")?;
 
     let (record, checked) = fixture.intent_plan(None, "310", plan)?;
