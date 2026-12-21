@@ -209,7 +209,7 @@ impl Receiver {
             Request::Release(header) => header,
             Request::FirewallSettings(settings) => return self.firewall_settings(action, settings),
         };
-        if header.prepared.is_some() {
+        if let Some(token) = &header.prepared {
             ensure!(
                 action == MachineAction::Apply,
                 "prepared tokens are only accepted for apply"
@@ -218,41 +218,29 @@ impl Receiver {
                 header.paths.is_none() && header.receipts.is_none(),
                 "prepared apply cannot include another transfer"
             );
-        } else {
-            let paths = header.paths.as_ref().context("missing release inventory")?;
-            ensure!(
-                paths.contains_key(&header.release) && paths.len() <= 100000,
-                "invalid release inventory"
-            );
+            self.check_review(&header)?;
+            return self.apply_prepared(&header, token);
         }
-        if header.prepared.is_none() && action != MachineAction::Prepare {
+        let paths = header.paths.as_ref().context("missing release inventory")?;
+        ensure!(
+            paths.contains_key(&header.release) && paths.len() <= 100000,
+            "invalid release inventory"
+        );
+        if action != MachineAction::Prepare {
             ensure!(
                 header.receipts.is_some(),
                 "missing guest admission receipts"
             );
         }
-        let mut transfer_lock = if header.prepared.is_none() {
-            Some(self.transfer_lock(header.review_authorization.as_ref())?)
-        } else {
-            None
-        };
+        let mut transfer_lock = self.transfer_lock(header.review_authorization.as_ref())?;
         self.check_review(&header)?;
-        if let Some(token) = &header.prepared {
-            return self.apply_prepared(&header, token);
-        }
 
         let ImportedPaths {
             missing,
             imported,
             inventory_seconds,
             import_seconds,
-        } = self.import_paths(
-            header.paths.as_ref().context("missing release inventory")?,
-            SCHEMA,
-            input,
-            transfer_lock.as_mut(),
-            u64::MAX,
-        )?;
+        } = self.import_paths(paths, SCHEMA, input, Some(&mut transfer_lock), u64::MAX)?;
         let manifest: Manifest =
             state::read(&Path::new(header.release.as_str()).join("release.json"))?;
         ensure!(
@@ -271,9 +259,7 @@ impl Receiver {
         );
 
         self.check_review(&header)?;
-        if let Some(lock) = &mut transfer_lock {
-            lock.update_phase("Preparing machine candidate".into())?;
-        }
+        transfer_lock.update_phase("Preparing machine candidate".into())?;
         if action == MachineAction::Prepare {
             let admission = self.engine_json(
                 &self.engine,
