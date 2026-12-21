@@ -117,6 +117,9 @@ impl Coordinator {
         if new.manifest.private_volume_copies.is_empty() {
             return Ok(Vec::new());
         }
+        let originals = previous
+            .map(|record| copy_definitions(&record.plan))
+            .transpose()?;
         let registered = self.registered()?;
         let running = self.running()?;
         let mut result = Vec::new();
@@ -171,8 +174,7 @@ impl Coordinator {
                 target: None,
                 status: CopyStatus::Planned,
             });
-            if let Some(prior) = previous {
-                let originals = copy_definitions(&prior.plan)?;
+            if let Some(originals) = &originals {
                 let original = originals.iter().find(|copy| copy.target == target.as_str());
                 ensure!(
                     airlock_deployment_core::copy::recovery(original, &copy_definition(&current)?),
