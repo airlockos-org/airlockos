@@ -2,7 +2,8 @@
 
 use super::{Counts, Schema, SetupReport};
 use crate::model::CheckStatus;
-use airlock_nix_core::identity::GuestName;
+use airlock_machine_core::model::BootId;
+use airlock_nix_core::identity::{GuestName, LockHash};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -35,7 +36,7 @@ pub(crate) struct BootConfiguration {
 }
 
 /// Scope represented in a boot configuration result.
-#[derive(Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BootScope {
     /// Early desktop configuration.
@@ -68,6 +69,18 @@ pub(crate) struct CombinedBoot<'a> {
     gui_reused: bool,
 }
 
+/// Configuration evidence passed between separate startup processes.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuiHandoff {
+    // Current kernel boot, even when a persistent startup directory is configured.
+    boot: BootId,
+    // Exact setup program, complete declaration and generation map.
+    selection: LockHash,
+    // Result for the GUI partition of this selection.
+    outcome: BootReport,
+}
+
 impl BootReport {
     /// Return the helper's own envelope to an unscoped setup caller.
     pub(crate) fn helper_result(self) -> Result<Box<SetupReport>> {
@@ -77,9 +90,33 @@ impl BootReport {
         }
     }
 
-    /// Reopen the checked GUI report for the combined boot status.
-    pub(crate) fn read(path: &Path) -> Result<Self> {
-        let outcome: Self = crate::state::read(path)?;
+    /// Bind both reused and freshly applied GUI evidence to this startup.
+    pub(crate) fn save_gui(self, path: &Path, selection: &LockHash) -> Result<()> {
+        crate::state::public_save(
+            path,
+            &GuiHandoff {
+                boot: crate::state::boot_id()?,
+                selection: selection.clone(),
+                outcome: self,
+            },
+        )
+    }
+
+    /// Require the current boot, selected inputs and complete GUI partition.
+    pub(crate) fn read_gui(
+        path: &Path,
+        selection: &LockHash,
+        topology: &serde_json::Value,
+    ) -> Result<Self> {
+        let GuiHandoff {
+            boot,
+            selection: saved,
+            outcome,
+        } = crate::state::read(path)?;
+        ensure!(
+            boot == crate::state::boot_id()? && saved == *selection,
+            "GUI setup handoff belongs to another boot or selection"
+        );
         if let Self::Applied(report) = &outcome {
             ensure!(
                 report.rust_reconciled.as_ref() == Some(&report.run_id),
@@ -87,8 +124,8 @@ impl BootReport {
             );
             airlock_deployment_core::setup::CompletedSetup::check(
                 report.run_id.as_str(),
-                report.topology_hash.as_str(),
-                report.scope.as_str(),
+                super::fingerprint(topology)?.as_str(),
+                super::Scope::All.as_str(),
                 report.evidence(),
             )
             .context("GUI setup handoff contains unfinished work")?;

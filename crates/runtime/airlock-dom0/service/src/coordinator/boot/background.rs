@@ -3,6 +3,39 @@
 
 use super::*;
 
+/// Bound simultaneous guest boots to avoid exhausting memory during startup.
+const BOOT_START_CONCURRENCY: usize = 2;
+
+/// Warm the default controller after its assistant without inventing a provider relationship.
+/// Real provider dependencies take precedence: an assistant that depends on the
+/// controller must be allowed to start it first. Only VMs already selected for
+/// startup participate; this scheduling preference never adds a VM to `starts`.
+pub(super) fn order_background_workers(
+    starts: &[GuestName],
+    dependencies: &mut BTreeMap<GuestName, BTreeSet<GuestName>>,
+) -> Result<()> {
+    let assistant: GuestName = "usr-assistant".parse()?;
+    let controller: GuestName = "sys-ctrl".parse()?;
+    if !starts.contains(&assistant) || !starts.contains(&controller) {
+        return Ok(());
+    }
+    let mut pending = vec![assistant.clone()];
+    let mut visited = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if name == controller {
+            return Ok(());
+        }
+        if visited.insert(name.clone()) {
+            pending.extend(dependencies.get(&name).into_iter().flatten().cloned());
+        }
+    }
+    dependencies
+        .entry(controller)
+        .or_default()
+        .insert(assistant);
+    Ok(())
+}
+
 /// An observation scoped to this startup operation. A running name alone
 /// cannot be inserted into the set that admits dependent guests.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -75,7 +108,7 @@ pub(super) fn start_batches(
 
 /// Keep the checked graph, selected configuration and completed providers
 /// together until all workers have finished. No other caller can issue a batch.
-pub(super) fn start(
+fn start(
     coordinator: &Coordinator,
     inputs: &BootInputs,
     starts: &[GuestName],
@@ -149,5 +182,55 @@ impl ReadyBatch {
             );
         }
         Ok(self.guests.into_iter().map(ReadyGuest).collect())
+    }
+}
+
+impl Session<'_> {
+    pub(super) fn autostart(mut self, required: &[GuestName]) -> Result<BootStart> {
+        let coordinator = self.coordinator;
+        let selected = &self.selected;
+        coordinator.enforce_trash(selected.inputs.topology())?;
+        if selected
+            .inputs
+            .topology()
+            .domains
+            .keys()
+            .any(|name| name.as_str() == "sys-gui")
+            && let Some(pair) = selected.inputs.foreground_plan()?.parallel_start()
+        {
+            self.join_boot_guest(pair.assistant())?;
+        }
+        let running = coordinator.running()?;
+        ensure!(
+            required
+                .iter()
+                .all(|n| selected.inputs.topology().domains.contains_key(n) && running.contains(n)),
+            "guarded VMs are not declared and running"
+        );
+        let starts = planning::plan(
+            selected.inputs.topology(),
+            selected.inputs.topology(),
+            &BTreeSet::new(),
+            &[],
+            false,
+        )?
+        .start;
+        let started = start(coordinator, &selected.inputs, &starts, &running)?;
+        let baseline = coordinator.baseline()?;
+        let observed = coordinator
+            .verify_topology(&baseline, &starts.iter().chain(required).cloned().collect())?;
+
+        self.verify_deployment()?;
+        Ok(BootStart {
+            autostart: starts,
+            started,
+            observed,
+            trash_active: coordinator
+                .trash()?
+                .into_iter()
+                .filter(|r| r.status.is_active())
+                .map(|r| r.id)
+                .collect(),
+        })
     }
 }

@@ -915,6 +915,8 @@ fn namespace_boot_cache_checks_persistent_disks_before_reuse() -> Result<()> {
     });
     machine.persist()?;
     let first = machine.run(&["boot-setup", "--gui", SETUP, "--apply"], None, true)?;
+    let handoff_path = machine.path("startup/gui-setup-result.json");
+    let applied = read(&handoff_path)?;
     assert_eq!(first["scope"], "gui");
     assert_eq!(first["reused"], false);
     assert!(
@@ -1037,6 +1039,37 @@ fn namespace_boot_cache_checks_persistent_disks_before_reuse() -> Result<()> {
         "shared Qubes state: policy",
     );
     fs::write(&policy_path, policy)?;
+
+    // Check both kinds of GUI outcome before running any background setup.
+    let reused = read(&handoff_path)?;
+    assert_eq!(reused["outcome"]["boot_outcome"], "reused");
+    let before = fs::read(&receipt_path)?;
+    let mut stale = reused.clone();
+    stale["boot"] = json!("00000000-0000-4000-8000-000000000000");
+    let mut wrong_selection = reused.clone();
+    wrong_selection["selection"] = json!("f".repeat(64));
+    let mut wrong_partition = applied;
+    wrong_partition["outcome"]["topology_hash"] = json!("f".repeat(64));
+    for (invalid, reason) in [
+        (stale, "another boot or selection"),
+        (wrong_selection, "another boot or selection"),
+        (
+            wrong_partition,
+            "GUI setup handoff contains unfinished work",
+        ),
+    ] {
+        save(&handoff_path, &invalid)?;
+        error(
+            &machine.run(
+                &["boot-setup", "--background", SETUP, "--apply"],
+                None,
+                false,
+            )?,
+            reason,
+        );
+        assert_eq!(fs::read(&receipt_path)?, before);
+    }
+    save(&handoff_path, &reused)?;
 
     assert_eq!(
         machine.run(
