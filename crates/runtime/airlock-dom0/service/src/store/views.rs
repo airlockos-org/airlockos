@@ -1222,7 +1222,6 @@ fn build_image_index(
         transaction,
         ..
     } = *request;
-    let mut temporary = tempfile::NamedTempFile::new_in(root.join("tmp"))?;
     let source_mode =
         std::env::var("AIRLOCK_CLOSURE_STORE_INDEX_SOURCE").unwrap_or_else(|_| "auto".to_owned());
     ensure!(
@@ -1230,15 +1229,40 @@ fn build_image_index(
         "invalid index source mode"
     );
 
-    let name = format!(
-        "airlock-build-{closure}-{transaction}",
-        closure = &closure[..16],
-        transaction = &transaction[..8]
-    );
-    let use_dm =
-        source_mode == "dm" || (source_mode == "auto" && rustix::process::geteuid().is_root());
-    let mut mapping = if use_dm {
-        Some(IndexMapping::new(
+    let build = |source: &str| {
+        let uuid = format!(
+            "{first}-{second}-{third}-{fourth}-{fifth}",
+            first = &key[..8],
+            second = &key[8..12],
+            third = &key[12..16],
+            fourth = &key[16..20],
+            fifth = &key[20..32]
+        );
+        super::progress::detail("Building EROFS metadata index");
+        command(
+            &tool("mkfs.erofs", "AIRLOCK_MKFS_EROFS"),
+            &[
+                "--quiet",
+                "--tar=i",
+                "-T",
+                "1",
+                "-U",
+                &uuid,
+                &temporary_metadata.to_string_lossy(),
+                source,
+            ],
+            None,
+        )?;
+        Ok::<_, anyhow::Error>(())
+    };
+
+    if source_mode == "dm" || (source_mode == "auto" && rustix::process::geteuid().is_root()) {
+        let name = format!(
+            "airlock-build-{prefix}-{attempt}",
+            prefix = &closure[..16],
+            attempt = &transaction[..8]
+        );
+        let mut pin = IndexMapping::new(
             root,
             &name,
             blob_path,
@@ -1247,63 +1271,24 @@ fn build_image_index(
                 segments: placements.segments.clone(),
             },
             &placements.extents,
-        )?)
-    } else {
-        None
-    };
-    let dm_view = if use_dm {
+        )?;
         match attach_geometry(root, &name, logical, &placements.extents) {
-            Ok(value) => Some(value),
-            Err(error) if source_mode == "dm" => return Err(error),
-            Err(error) => {
-                mapping
-                    .as_mut()
-                    .context("missing index pin")?
-                    .release()
-                    .with_context(|| format!("index mapper setup failed: {error:#}"))?;
-                None
+            Ok(view) => {
+                let result = build(&view.device);
+                let cleanup = pin.release();
+                return result.and(cleanup);
             }
+            Err(error) if source_mode == "dm" => return Err(error),
+            Err(error) => pin
+                .release()
+                .with_context(|| format!("index mapper setup failed: {error:#}"))?,
         }
-    } else {
-        None
-    };
-    if dm_view.is_none() {
-        reconstruct(root, logical, &placements.extents, temporary.path())?;
-        temporary.flush()?;
     }
 
-    let source = dm_view
-        .as_ref()
-        .map(|view| view.device.clone())
-        .unwrap_or_else(|| temporary.path().to_string_lossy().into_owned());
-    let mut args = vec!["--quiet".to_owned(), "--tar=i".to_owned()];
-
-    args.extend([
-        "-T".into(),
-        "1".into(),
-        "-U".into(),
-        format!(
-            "{first}-{second}-{third}-{fourth}-{fifth}",
-            first = &key[..8],
-            second = &key[8..12],
-            third = &key[12..16],
-            fourth = &key[16..20],
-            fifth = &key[20..32]
-        ),
-    ]);
-    args.extend([temporary_metadata.to_string_lossy().into_owned(), source]);
-
-    super::progress::detail("Building EROFS metadata index");
-    let result = command(
-        &tool("mkfs.erofs", "AIRLOCK_MKFS_EROFS"),
-        &args.iter().map(String::as_str).collect::<Vec<_>>(),
-        None,
-    );
-    let cleanup = mapping.as_mut().map(IndexMapping::release).transpose();
-    result?;
-    cleanup?;
-
-    Ok(())
+    let mut temporary = tempfile::NamedTempFile::new_in(root.join("tmp"))?;
+    reconstruct(root, logical, &placements.extents, temporary.path())?;
+    temporary.flush()?;
+    build(&temporary.path().to_string_lossy())
 }
 
 fn build_view(
