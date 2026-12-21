@@ -601,11 +601,6 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
             let output = std::env::var_os("AIRLOCK_LOG_DIR")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| root.join("log"));
-            fs::create_dir_all(&output)?;
-            let mut report = json!({"schema":"airlock.setup-config.v1", "status":"passed",
-                "restart_required":false, "unsupported_domains_count":0});
-            let topology: Value =
-                serde_json::from_slice(&fs::read(option(arguments, "--topology")?)?)?;
             let phase = if arguments.iter().any(|a| a == "--prepare-only") {
                 "prepare-only"
             } else if arguments.iter().any(|a| a == "--finish-only") {
@@ -613,7 +608,6 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
             } else {
                 "all"
             };
-            let run = std::env::var("AIRLOCK_SETUP_RUN_ID")?;
             if phase == "prepare-only"
                 && let Some(mapping) = data["staged_after_prepare"].as_object()
             {
@@ -627,37 +621,6 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                 )?;
             }
 
-            let topology_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&topology)?));
-            if matches!(phase, "prepare-only" | "all") {
-                fs::write(output.join("rust-vm-actions.jsonl"), "")?;
-                fs::write(output.join("rust-setup-helpers.jsonl"), "")?;
-                fs::write(
-                    output.join("task-preparation.json"),
-                    serde_json::to_vec(&json!({
-                        "task":"preparation", "run_id":run, "topology_hash":topology_hash,
-                        "scope":"all", "mode":"apply", "status":"passed", "pending":false, "unsupported":0
-                    }))?,
-                )?;
-            }
-            if phase == "all" {
-                // Scoped boot supplies an effective topology containing just the applicable VMs.
-                for domain in topology["domains"]
-                    .as_object()
-                    .context("fixture domains")?
-                    .keys()
-                {
-                    for kind in ["configuration", "backend", "devices"] {
-                        fs::write(
-                            output.join(format!("task-{domain}-{kind}.json")),
-                            serde_json::to_vec(&json!({
-                                "task":{"vm":{"domain":domain, "kind":kind}},
-                                "run_id":run, "topology_hash":topology_hash, "scope":"single",
-                                "mode":"apply", "status":"passed", "pending":false, "unsupported":0
-                            }))?,
-                        )?;
-                    }
-                }
-            }
             if phase == "finish-only"
                 && let Some(mapping) = data["selected_after_setup"].as_object().cloned()
             {
@@ -669,52 +632,16 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                 }
             }
 
-            report["topology"] = json!(option(arguments, "--topology")?);
-            for (key, value) in json!({"mode":"apply", "scope":"all", "phase":phase,
-                "run_id":run, "topology_hash":topology_hash,
-                "reason":"fixture completed", "live_actions":[], "restart_actions":[], "unsupported_domains":[]}).as_object().unwrap() {
-                report[key] = value.clone();
-            }
-            for counter in [
-                "templates_changed",
-                "kernels_changed",
-                "domains_changed",
-                "prefs_changed",
-                "features_changed",
-                "services_changed",
-                "devices_changed",
-                "qrexec_policy_changed",
-                "root_images_changed",
-                "store_volumes_changed",
-                "state_volumes_changed",
-                "store_views_changed",
-                "qubesd_restarts",
-            ] {
-                report[counter] = json!(0);
-            }
-            fs::write(
-                output.join("setup-config.json"),
-                serde_json::to_vec(&report)?,
+            setup_report(
+                &output,
+                Path::new(option(arguments, "--topology")?),
+                phase,
+                Path::new(
+                    &std::env::var_os("AIRLOCK_FIXTURE_DOM0_BINARY")
+                        .context("native dom0 binary")?,
+                ),
+                &data,
             )?;
-            let result = Command::new(
-                std::env::var_os("AIRLOCK_FIXTURE_DOM0_BINARY").context("native dom0 binary")?,
-            )
-            .args(["setup-config", "finalize", "--result"])
-            .arg(output.join("setup-config.json"))
-            .output()?;
-            ensure!(
-                result.status.success(),
-                "native report finalization: {error}",
-                error = String::from_utf8_lossy(&result.stderr)
-            );
-            if let Some(overrides) = data["setup_report_override"].as_object() {
-                let path = output.join("setup-config.json");
-                let mut report: Value = serde_json::from_slice(&fs::read(&path)?)?;
-                for (key, value) in overrides {
-                    report[key] = value.clone();
-                }
-                fs::write(path, serde_json::to_vec(&report)?)?;
-            }
         }
         "machine-lock-race" => {
             let binary =
@@ -849,4 +776,95 @@ fn row_prefix(call: &Value, prefix: &[Value]) -> bool {
         && call
             .as_array()
             .is_some_and(|arguments| arguments.starts_with(prefix))
+}
+
+/// Build an inert task set and let the production finalizer assemble the helper receipt.
+pub(crate) fn setup_report(
+    output: &Path,
+    path: &Path,
+    phase: &str,
+    program: &Path,
+    data: &Value,
+) -> Result<()> {
+    fs::create_dir_all(output)?;
+    let mut report = json!({"schema":"airlock.setup-config.v1", "status":"passed",
+        "restart_required":false, "unsupported_domains_count":0});
+    let topology: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let run = std::env::var("AIRLOCK_SETUP_RUN_ID")?;
+    let topology_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&topology)?));
+    if matches!(phase, "prepare-only" | "all") {
+        fs::write(output.join("rust-vm-actions.jsonl"), "")?;
+        fs::write(output.join("rust-setup-helpers.jsonl"), "")?;
+        fs::write(
+            output.join("task-preparation.json"),
+            serde_json::to_vec(&json!({
+                "task":"preparation", "run_id":run, "topology_hash":topology_hash,
+                "scope":"all", "mode":"apply", "status":"passed", "pending":false, "unsupported":0
+            }))?,
+        )?;
+    }
+    if phase == "all" {
+        // Scoped boot supplies an effective topology containing just the applicable VMs.
+        for domain in topology["domains"]
+            .as_object()
+            .context("fixture domains")?
+            .keys()
+        {
+            for kind in ["configuration", "backend", "devices"] {
+                fs::write(
+                    output.join(format!("task-{domain}-{kind}.json")),
+                    serde_json::to_vec(&json!({
+                        "task":{"vm":{"domain":domain, "kind":kind}},
+                        "run_id":run, "topology_hash":topology_hash, "scope":"single",
+                        "mode":"apply", "status":"passed", "pending":false, "unsupported":0
+                    }))?,
+                )?;
+            }
+        }
+    }
+    report["topology"] = json!(path);
+    for (key, value) in json!({"mode":"apply", "scope":"all", "phase":phase,
+        "run_id":run, "topology_hash":topology_hash,
+        "reason":"fixture completed", "live_actions":[], "restart_actions":[], "unsupported_domains":[]}).as_object().unwrap() {
+        report[key] = value.clone();
+    }
+    for counter in [
+        "templates_changed",
+        "kernels_changed",
+        "domains_changed",
+        "prefs_changed",
+        "features_changed",
+        "services_changed",
+        "devices_changed",
+        "qrexec_policy_changed",
+        "root_images_changed",
+        "store_volumes_changed",
+        "state_volumes_changed",
+        "store_views_changed",
+        "qubesd_restarts",
+    ] {
+        report[counter] = json!(0);
+    }
+    fs::write(
+        output.join("setup-config.json"),
+        serde_json::to_vec(&report)?,
+    )?;
+    let result = Command::new(program)
+        .args(["setup-config", "finalize", "--result"])
+        .arg(output.join("setup-config.json"))
+        .output()?;
+    ensure!(
+        result.status.success(),
+        "native report finalization: {error}",
+        error = String::from_utf8_lossy(&result.stderr)
+    );
+    if let Some(overrides) = data["setup_report_override"].as_object() {
+        let path = output.join("setup-config.json");
+        let mut report: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        for (key, value) in overrides {
+            report[key] = value.clone();
+        }
+        fs::write(path, serde_json::to_vec(&report)?)?;
+    }
+    Ok(())
 }

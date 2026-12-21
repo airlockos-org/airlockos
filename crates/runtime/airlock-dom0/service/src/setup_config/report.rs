@@ -63,7 +63,7 @@ impl ExpectedSetup {
         })
     }
 
-    /// Allocate a fresh boot invocation independently of process ID reuse and wall-clock changes.
+    /// Allocate a fresh setup invocation independently of process ID reuse and wall-clock changes.
     pub(crate) fn fresh(topology: &Value) -> Result<Self> {
         Self::new(fresh_id()?, topology)
     }
@@ -81,7 +81,11 @@ impl ExpectedSetup {
 
     /// Decode once and require same-run, same-configuration, applied final completion.
     pub(crate) fn complete(&self, path: &Path) -> Result<CompletedSetup> {
-        let report: SetupReport = crate::state::read(path)?;
+        self.check(crate::state::read(path)?)
+    }
+
+    /// Check a captured report so the publisher can retain the exact verified bytes.
+    pub(crate) fn check(&self, report: SetupReport) -> Result<CompletedSetup> {
         ensure!(
             report.scope == self.scope && report.rust_reconciled.as_ref() == Some(&report.run_id),
             "setup did not finalize the complete requested configuration"

@@ -108,10 +108,16 @@ pub fn execute(root: &Path, name: &str, arguments: &[String]) -> Result<()> {
                 .position(|arg| arg == "--topology")
                 .context("setup topology")?;
             fs::copy(&arguments[index + 1], root.join("setup-topology.json"))?;
-            save(
-                logs.join("setup-config.json"),
-                &json!({"schema": "airlock.setup-config.v1", "status": "passed", "domains_changed": 0, "templates_changed": 0}),
+            crate::machine::setup_report(
+                &logs,
+                Path::new(&arguments[index + 1]),
+                "all",
+                &root.join("bin/airlock-dom0-service"),
+                &data,
             )?;
+            if data["change_setup_input"] == true {
+                fs::write(&arguments[index + 1], "{}")?;
+            }
         }
         "qrexec-client" => {
             let mut payload = Vec::new();

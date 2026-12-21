@@ -398,6 +398,12 @@ impl Apply {
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
         let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
+        if matches!(stage, Generation::Setup) {
+            ensure!(
+                hashes.last() == Some(&file_hash(&state.join(super::current::REPORT))?),
+                "setup receipt differs from the published completion"
+            );
+        }
         let generation = stage.hash(&state)?;
         Ok(serde_json::to_vec(&(hashes, generation))?)
     }
@@ -583,36 +589,33 @@ impl Apply {
                 reason: Some("setup has not reported an outcome".into()),
             },
         )?;
-        let result = self.operation.transfer(
-            &program,
-            &[
-                "--apply".into(),
-                "--topology".into(),
-                topology.as_os_str().to_owned(),
-            ],
-            Files {
-                input: None,
-                output: &self.operation.file("config-apply-setup.stdout.log"),
-                errors: &self.operation.file("config-apply-setup.stderr.log"),
-                limit: 16 * 1024 * 1024,
-            },
-            // This caller publishes the checked topology after setup completes.
-            &[("AIRLOCK_SETUP_CONFIG_PERSIST_STATE".into(), "0".into())],
-        );
-        let receipt: SetupSummary =
-            crate::state::read(&self.operation.file(Generation::Setup.receipt()))?;
-        ensure!(
-            result.is_ok() && receipt.status == ApplyStatus::Passed,
-            "setup-config failed"
-        );
-        let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
-        super::current::Setup::Apply {
-            topology: &topology,
-            validated: &self.operation.file("config-apply-topology-validated.json"),
-            report: &self.operation.file(Generation::Setup.receipt()),
-        }
-        .publish(&state)?;
-        Ok(())
+        let setup = super::current::ApplySetup::capture(&topology)?;
+        self.operation
+            .transfer(
+                &program,
+                &[
+                    "--apply".into(),
+                    "--topology".into(),
+                    topology.as_os_str().to_owned(),
+                ],
+                Files {
+                    input: None,
+                    output: &self.operation.file("config-apply-setup.stdout.log"),
+                    errors: &self.operation.file("config-apply-setup.stderr.log"),
+                    limit: 16 * 1024 * 1024,
+                },
+                // This caller publishes the checked topology after setup completes.
+                &[
+                    ("AIRLOCK_SETUP_CONFIG_PERSIST_STATE".into(), "0".into()),
+                    ("AIRLOCK_SETUP_RUN_ID".into(), setup.run().into()),
+                ],
+            )
+            .context("setup-config failed")?;
+        setup.publish(
+            &io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system"),
+            &self.operation.file("config-apply-topology-validated.json"),
+            &self.operation.file(Generation::Setup.receipt()),
+        )
     }
 
     /// Retry only the existing transient qrexec connection failures, retaining the original payload.

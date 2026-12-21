@@ -635,6 +635,29 @@ fn configuration_activation_persists_live_boot_and_failed_outcomes() -> Result<(
     Ok(())
 }
 
+/// A zero exit and passed summary cannot substitute for this invocation's complete task set.
+#[test]
+fn configuration_requires_bound_setup_before_publication_and_activation() -> Result<()> {
+    for defect in [
+        json!({"run_id":"wrong", "rust_reconciled":"wrong"}),
+        json!({"task_results":[]}),
+        json!({"restart_required":true}),
+        json!(null),
+    ] {
+        let mut config = Config::new()?;
+        config.pack()?;
+        config.data["setup_report_override"] = defect.clone();
+        config.data["change_setup_input"] = json!(defect.is_null());
+        let failed = config.apply(false)?;
+        assert_eq!(config.read("logs/setup-config.json")?["status"], "passed");
+        assert_eq!(failed["deployment"]["status"], "failed");
+        assert_eq!(failed["system_apply_result"]["status"], "skipped");
+        assert!(!config.path("state/current-setup.json").exists());
+        assert!(!config.path("state/profile-activated").exists());
+    }
+    Ok(())
+}
+
 /// Setup failure before a receipt is published archives fresh unknown/skipped outcomes, never earlier success.
 #[test]
 fn configuration_failed_setup_archives_fresh_outcomes() -> Result<()> {
