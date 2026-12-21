@@ -9,10 +9,11 @@ mod background;
 
 mod phase;
 
+use crate::state::public_save;
 use airlock_nix_core::identity::LockHash;
 use phase::ReadyPhase;
 use serde::{Deserialize, Serialize};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 
 /// Bound simultaneous guest boots to avoid exhausting memory during startup.
 const BOOT_START_CONCURRENCY: usize = 2;
@@ -317,13 +318,6 @@ pub(crate) struct BootStart {
     observed: BTreeMap<GuestName, Observation>,
     // Active retirement records retained for diagnostics.
     trash_active: Vec<String>,
-}
-
-fn public_save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
-    state::save(path, value)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
-    fs::File::open(path)?.sync_all()?;
-    Ok(())
 }
 
 impl Coordinator {
@@ -757,10 +751,11 @@ impl Coordinator {
             let state = system()?;
             let _guard = crate::config::writer(&state)?;
             crate::config::advance(&state, "setup-config.json")?;
-            crate::config::publish_group(&state, "setup", || {
-                public_save(&state.join("current-topology.json"), selected.inputs.raw())?;
-                public_save(&state.join("current-setup.json"), &combined)
-            })?;
+            crate::config::current::Setup::Boot {
+                topology: selected.inputs.raw(),
+                report: &combined,
+            }
+            .publish(&state)?;
         }
         Ok(BootSetupReply::Scoped(report))
     }

@@ -26,7 +26,6 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Read,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -608,22 +607,12 @@ impl Apply {
             "setup-config failed"
         );
         let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
-        super::publish_group(&state, "setup", || {
-            crate::store::replace_record(
-                &state.join("current-topology.json"),
-                &candidate::bytes(&topology)?,
-                fs::metadata(&topology)?.permissions().mode() & 0o777,
-            )?;
-            crate::store::copy_record(
-                &self.operation.file("config-apply-topology-validated.json"),
-                &state.join("current-validated-topology.json"),
-            )?;
-            crate::store::copy_record(
-                &self.operation.file("setup-config.json"),
-                &state.join("current-setup.json"),
-            )?;
-            Ok(())
-        })?;
+        super::current::Setup::Apply {
+            topology: &topology,
+            validated: &self.operation.file("config-apply-topology-validated.json"),
+            report: &self.operation.file("setup-config.json"),
+        }
+        .publish(&state)?;
         Ok(())
     }
 

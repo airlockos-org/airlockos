@@ -15,6 +15,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// Publish a record that unprivileged boot observers may read.
+pub(crate) fn public_save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    save(path, value)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
+    fs::File::open(path)?.sync_all()?;
+    Ok(())
+}
+
 pub const LIMIT: u64 = 16 * 1024 * 1024;
 
 struct RecordWriter<'a> {

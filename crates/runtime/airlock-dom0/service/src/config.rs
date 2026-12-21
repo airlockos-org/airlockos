@@ -24,6 +24,8 @@ mod assets;
 
 mod status;
 
+pub(crate) mod current;
+
 mod policy_paths;
 
 use anyhow::Result;
@@ -144,7 +146,7 @@ pub(crate) fn advance(state: &std::path::Path, stage: &str) -> Result<()> {
 
 /// Mark the complete group unavailable before any member changes. Only a
 /// successful rewrite of the entire group clears an interrupted publication.
-pub(crate) fn publish_group(
+fn publish_group(
     state: &std::path::Path,
     group: &str,
     write: impl FnOnce() -> Result<()>,

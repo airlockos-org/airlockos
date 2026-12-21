@@ -604,7 +604,7 @@ pub(super) fn observe() -> Result<StatusDocument> {
         guard
             .try_lock_shared()
             .context("configuration update in progress")?;
-        for group in ["setup", "current", "last"] {
+        for group in [super::current::GROUP, "current", "last"] {
             ensure!(
                 !state.join(format!("{group}.pending")).try_exists()?,
                 "incomplete {group} publication"
@@ -620,7 +620,7 @@ pub(super) fn observe() -> Result<StatusDocument> {
     );
     let current_path = path(
         "AIRLOCK_CONFIG_STATUS_CURRENT_TOPOLOGY_JSON",
-        state.join("current-topology.json"),
+        state.join(super::current::TOPOLOGY),
     );
     let boot: Option<TopologyObservation> = crate::state::configuration(&boot_path).ok().flatten();
     let current: Option<TopologyObservation> =
@@ -645,7 +645,7 @@ pub(super) fn observe() -> Result<StatusDocument> {
     );
     let current_setup_path = path(
         "AIRLOCK_CONFIG_STATUS_CURRENT_SETUP_JSON",
-        state.join("current-setup.json"),
+        state.join(super::current::REPORT),
     );
     let setup_log: Option<SetupEvidence> = read(&setup_path);
     let current_setup = read(&current_setup_path);

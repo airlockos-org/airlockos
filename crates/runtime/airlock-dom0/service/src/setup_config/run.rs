@@ -602,13 +602,11 @@ pub(super) fn execute(request: Request) -> Result<()> {
     session.finish(&result)?;
     if result.is_ok() {
         if guard.is_some() && scope != Scope::BootCritical {
-            crate::config::publish_group(&state, "setup", || {
-                crate::store::copy_record(&request.topology, &state.join("current-topology.json"))?;
-                crate::store::copy_record(
-                    &session.directory.join("setup-config.json"),
-                    &state.join("current-setup.json"),
-                )
-            })?;
+            crate::config::current::Setup::Standalone {
+                topology: &request.topology,
+                report: &session.directory.join("setup-config.json"),
+            }
+            .publish(&state)?;
         }
         status.complete();
         println!("{result}", result = serde_json::to_value(&session.result)?);
