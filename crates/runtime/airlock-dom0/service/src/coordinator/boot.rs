@@ -9,7 +9,10 @@ mod background;
 
 mod phase;
 
-use crate::state::public_save;
+use crate::{
+    setup_config::report::{self, ExpectedSetup},
+    state::public_save,
+};
 use airlock_nix_core::identity::LockHash;
 use phase::ReadyPhase;
 use serde::{Deserialize, Serialize};
@@ -587,6 +590,25 @@ impl Coordinator {
         Ok(vec!["--topology".into(), topology.as_os_str().to_owned()])
     }
 
+    /// Every boot scope uses the same protocol and starts with an empty receipt slot.
+    fn invoke_boot_setup(
+        &self,
+        selected: &BootSelection,
+        args: &[OsString],
+        mut env: Vec<(OsString, OsString)>,
+        expected: &ExpectedSetup,
+        log: &Path,
+    ) -> Result<PathBuf> {
+        let program = selected.setup.as_str();
+        let path = log.join("setup-config.json");
+        self.runner.boot_setup_protocol(program)?;
+        report::clear_result(&path)?;
+        env.push(("AIRLOCK_SETUP_RUN_ID".into(), expected.run().into()));
+        self.runner
+            .run(program, args, Duration::from_secs(1800), &env)?;
+        Ok(path)
+    }
+
     /// Configure the selected boot generation under one machine lock, optionally in GUI/background scopes.
     pub(crate) fn boot_setup(
         &self,
@@ -603,27 +625,17 @@ impl Coordinator {
         )?;
         self.ensure_no_pruning()?;
         let selected = self.boot_selection(setup, Path::new("/etc/airlock/qubes-topology.json"))?;
-        let mut env = Vec::new();
+        let log = configured_path("AIRLOCK_LOG_DIR", "/var/log/airlock")?;
         if !gui && !background {
             let mut args = args;
             let path = runtime()?.join("topology.json");
             public_save(&path, selected.inputs.raw())?;
             args.extend(self.boot_setup_arguments(&selected, selected.inputs.raw(), &path)?);
-            use crate::setup_config::report::{self, ExpectedSetup};
             let invocation =
                 crate::setup_config::BootInvocation::parse(selected.setup.as_str(), &args)?;
             let expected = ExpectedSetup::fresh(selected.inputs.raw())?.scoped(invocation.scope);
-            env.push(("AIRLOCK_SETUP_RUN_ID".into(), expected.run().into()));
             let result_path =
-                configured_path("AIRLOCK_LOG_DIR", "/var/log/airlock")?.join("setup-config.json");
-            self.runner.boot_setup_protocol(selected.setup.as_str())?;
-            report::clear_result(&result_path)?;
-            self.runner.run(
-                selected.setup.as_str(),
-                &args,
-                Duration::from_secs(1800),
-                &env,
-            )?;
+                self.invoke_boot_setup(&selected, &args, Vec::new(), &expected, &log)?;
             // Prediction and explicit partial helpers do not publish a completion or cache entry.
             if invocation.completes {
                 let complete = expected.complete(&result_path)?;
@@ -649,7 +661,6 @@ impl Coordinator {
                 .collect()
         };
         let runtime = runtime()?;
-        let log = configured_path("AIRLOCK_LOG_DIR", "/var/log/airlock")?;
         let reused = self.boot_cached(&selected, &names)?;
         if gui {
             public_save(&runtime.join("topology.json"), selected.inputs.raw())?;
@@ -683,7 +694,7 @@ impl Coordinator {
             public_save(&path, &scoped)?;
             let mut arguments = vec![OsString::from("--apply")];
             arguments.extend(self.boot_setup_arguments(&selected, &scoped, &path)?);
-            env.push(("AIRLOCK_SETUP_CONFIG_PERSIST_STATE".into(), "0".into()));
+            let mut env = vec![("AIRLOCK_SETUP_CONFIG_PERSIST_STATE".into(), "0".into())];
             if !gui {
                 env.push(("AIRLOCK_SETUP_CONFIG_STATUS_DEVICE".into(), "".into()));
                 env.push((
@@ -691,17 +702,9 @@ impl Coordinator {
                     runtime.join("topology.json").into_os_string(),
                 ));
             }
-            self.runner.boot_setup_protocol(selected.setup.as_str())?;
-            let expected = crate::setup_config::report::ExpectedSetup::fresh(&scoped)?;
-            env.push(("AIRLOCK_SETUP_RUN_ID".into(), expected.run().into()));
-            let result_path = log.join("setup-config.json");
-            crate::setup_config::report::clear_result(&result_path)?;
-            self.runner.run(
-                selected.setup.as_str(),
-                &arguments,
-                Duration::from_secs(1800),
-                &env,
-            )?;
+            let expected = ExpectedSetup::fresh(&scoped)?;
+            let result_path =
+                self.invoke_boot_setup(&selected, &arguments, env, &expected, &log)?;
             let complete = expected.complete(&result_path)?;
             let result = complete.into_boot_report(&expected)?;
             self.boot_record(&selected, &names)?;
