@@ -128,7 +128,7 @@ impl Coordinator {
     pub(super) fn stage_images(
         &self,
         deployment: &Deployment,
-        durable: &super::approval::DurableAuthorization,
+        durable: &super::approval::Dispatch<'_>,
         pinned: PinnedGenerations,
     ) -> Result<StagedGenerations> {
         let staged = durable.activate_pinned(deployment, pinned)?;

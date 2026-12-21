@@ -32,7 +32,7 @@
 use super::*;
 use airlock_deployment_core::{
     effects::{GuiPreservation, ShutdownObservation, ShutdownRequest, StartRequest},
-    engine::{Command as DeploymentCommand, Engine, Route},
+    engine::{Command as DeploymentCommand, Engine, Evidence, Route},
     operation::{
         AttemptId, AuthorityBinding, AuthorizedOperation, DurableOperation, IntentBinding,
         OperationId, PlanBinding,
@@ -266,20 +266,12 @@ impl Configuring<'_> {
     }
 }
 
-impl DurableAuthorization {
-    /// Retirement samples independently and cannot supply the later configuration permission.
-    pub(super) fn require_stopped_for_retirement(&self, coordinator: &Coordinator) -> Result<()> {
-        ensure!(
-            self.effects
-                .configuration
-                .stopped(&coordinator.running_for_quiescence()?),
-            "deployment VM state changed or shutdown is incomplete; reconcile before retirement"
-        );
-        Ok(())
-    }
+mod dispatch;
+pub(super) use dispatch::Dispatch;
 
+impl DurableAuthorization {
     /// Sample Qubes now, including on resume or rollback. No journal record supplies this evidence.
-    pub(super) fn enter_configuration<'a>(
+    fn enter_configuration<'a>(
         &'a self,
         coordinator: &Coordinator,
         deployment: &'a mut Deployment,
@@ -301,125 +293,8 @@ impl DurableAuthorization {
         })
     }
 
-    /// Enter storage execution only with selections captured before this intent was published.
-    pub(super) fn activate_pinned(
-        &self,
-        deployment: &Deployment,
-        pinned: airlock_deployment_core::storage::staging::persistence::PinnedGenerations,
-    ) -> Result<airlock_deployment_core::storage::staging::StagedGenerations> {
-        self.effects
-            .storage
-            .activate_pinned(
-                &self.operation,
-                deployment.context(),
-                pinned,
-                &super::staging::current_snapshot(deployment.intent())?,
-            )
-            .context("pinned generations differ from published execution intent")
-    }
-
-    /// Pin only a baseline and transaction/VM root selected by the checked retirement plan.
-    pub(super) fn retirement_pin<'a>(
-        &'a self,
-        deployment: &Deployment,
-        index: usize,
-        receipt: &airlock_deployment_core::retirement::Receipt,
-    ) -> Result<airlock_deployment_core::retirement::RetirementPin<'a>> {
-        self.effects
-            .retirements
-            .pin(&self.operation, deployment.context(), index, receipt)
-            .context("retirement baseline pin denied")
-    }
-
-    /// Select reversible retirement/restoration with exact trash, VM and storage identities.
-    pub(super) fn retirement<'a>(
-        &'a self,
-        deployment: &Deployment,
-        index: usize,
-        kind: airlock_deployment_core::retirement::Kind,
-        receipt: &'a airlock_deployment_core::retirement::Receipt,
-        observed: &airlock_deployment_core::retirement::Observation,
-    ) -> Result<airlock_deployment_core::retirement::RetirementRequest<'a>> {
-        let plan = match kind {
-            airlock_deployment_core::retirement::Kind::Retire => &self.effects.retirements,
-            airlock_deployment_core::retirement::Kind::Restore => &self.effects.restorations,
-        };
-        plan.request(
-            &self.operation,
-            deployment.context(),
-            index,
-            receipt,
-            observed,
-        )
-        .context("retirement/restoration identity, storage, power or authority check failed")
-    }
-
-    /// Select only a retained host operation under the unchanged executing deployment.
-    pub(super) fn host<'a>(
-        &'a self,
-        deployment: &Deployment,
-        action: airlock_deployment_core::host::Action,
-    ) -> Result<airlock_deployment_core::host::HostRequest<'a>> {
-        self.effects
-            .host
-            .request(&self.operation, deployment.context(), action)
-            .context("host execution authority differs or is not executing")
-    }
-
-    /// Candidate boot effects require the checked result from this exact durable context.
-    pub(super) fn host_checked<'a>(
-        &'a self,
-        deployment: &Deployment,
-        action: airlock_deployment_core::host::Action,
-        receipt: &'a airlock_deployment_core::host::CheckedGeneration,
-    ) -> Result<airlock_deployment_core::host::HostRequest<'a>> {
-        self.effects
-            .host
-            .request_checked(&self.operation, deployment.context(), action, receipt)
-            .context("checked host generation or execution authority differs")
-    }
-
-    /// Bind the verified guest generations to the host before it can be selected.
-    pub(super) fn save_host_binding<'a>(
-        &'a self,
-        runner: &crate::process::Runner,
-        deployment: &Deployment,
-        release: &Release,
-        host: &'a airlock_deployment_core::host::CheckedGeneration,
-        verified: &'a super::verification::VerifiedDeployment,
-    ) -> Result<crate::process::SavedHostBoot<'a>> {
-        let target = super::staging::target(&deployment.intent().release, release.fingerprint())?;
-        let request = self
-            .effects
-            .host
-            .bind_verified(
-                &self.operation,
-                deployment.context(),
-                host,
-                verified.guests(),
-                &target,
-                state::boot_id()?.as_str(),
-            )
-            .context(
-                "guest verification and host generation belong to different deployments or boots",
-            )?;
-        runner.save_host_binding(request)
-    }
-
-    /// Select an exact approved private-copy pair; uncertainty never returns a clone request.
-    pub(super) fn copy<'a>(
-        &'a self,
-        deployment: &Deployment,
-        index: usize,
-        receipt: &airlock_deployment_core::copy::Receipt,
-        observed: &'a airlock_deployment_core::copy::Observation,
-    ) -> Result<Option<airlock_deployment_core::copy::CopyIntent<'a>>> {
-        self.effects.copies.prepare(&self.operation, deployment.context(), index, receipt, observed)
-            .map_err(|denial| anyhow::anyhow!("private copy denied: {denial:?}; uncertain copies require explicit reconciliation"))
-    }
-
     /// Request a shutdown mode selected from the immutable checked plan and fresh observations.
-    pub(super) fn shutdown<'a>(
+    fn shutdown<'a>(
         &'a self,
         deployment: &Deployment,
         name: &GuestName,
@@ -439,11 +314,7 @@ impl DurableAuthorization {
     }
 
     /// Request the exact planned VM only while its own durable intent is executing.
-    pub(super) fn start<'a>(
-        &'a self,
-        deployment: &Deployment,
-        name: &GuestName,
-    ) -> Result<StartRequest<'a>> {
+    fn start<'a>(&'a self, deployment: &Deployment, name: &GuestName) -> Result<StartRequest<'a>> {
         let context = deployment.context();
         self.operation
             .request(
@@ -456,7 +327,7 @@ impl DurableAuthorization {
             .context("VM start differs from the authorized executing intent")
     }
 
-    pub(super) fn check(&self, record: &Record) -> Result<()> {
+    fn check(&self, record: &Record) -> Result<()> {
         ensure!(
             self.operation.permits(
                 &AttemptId::new(record.intent.id.as_str().to_owned()),
@@ -468,10 +339,10 @@ impl DurableAuthorization {
     }
 
     /// Consume readiness before entering external execution, rejecting token reuse.
-    pub(super) fn begin(&mut self, record: &Record) -> Result<Engine> {
+    pub(super) fn begin(&mut self, record: &Record) -> Result<Dispatch<'_>> {
         self.check(record)
             .inspect_err(|_| self.operation.advance(Event::Interrupted))?;
-        Engine::begin(
+        let engine = Engine::begin(
             &mut self.operation,
             &AttemptId::new(record.intent.id.as_str().to_owned()),
             &IntentBinding::new(state::digest(&serde_json::to_value(record)?)?),
@@ -484,7 +355,11 @@ impl DurableAuthorization {
                     .is_some_and(|saved| !saved.is_empty()),
             },
         )
-        .context("durable authorization is not ready")
+        .context("durable authorization is not ready")?;
+        Ok(Dispatch {
+            durable: self,
+            engine,
+        })
     }
 
     /// Only the final publication acknowledgment completes the execution gate.

@@ -199,7 +199,7 @@ impl Coordinator {
     pub(super) fn copy_private(
         &self,
         copies: &[PrivateCopy],
-        authority: &super::approval::DurableAuthorization,
+        authority: &super::approval::Dispatch<'_>,
         deployment: &Deployment,
     ) -> Result<()> {
         use airlock_deployment_core::copy::{Observation, Receipt};

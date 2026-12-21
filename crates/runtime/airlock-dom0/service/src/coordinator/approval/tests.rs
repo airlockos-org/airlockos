@@ -351,8 +351,9 @@ fn crash_worker(path: &Path) -> Result<()> {
         return Ok(());
     }
     let mut durable = result?;
-    durable.begin(&record)?;
-    durable.activate_pinned(&Deployment::new(record.clone())?, pinned)?;
+    durable
+        .begin(&record)?
+        .activate_pinned(&Deployment::new(record.clone())?, pinned)?;
     if boundary == 4 {
         std::process::exit(86);
     }
@@ -474,8 +475,9 @@ fn scenarios() -> Result<()> {
             let (mut record, checked) = fixture.intent(current.as_ref(), attempt)?;
             let pinned = pin_intent(&fixture, &mut record, current.as_ref(), &checked)?;
             let mut durable = fixture.coordinator.publish_intent(&record, checked)?;
-            durable.begin(&record)?;
-            durable.activate_pinned(&Deployment::new(record.clone())?, pinned)?;
+            durable
+                .begin(&record)?
+                .activate_pinned(&Deployment::new(record.clone())?, pinned)?;
             let saved = fixture
                 .coordinator
                 .journal()
@@ -803,6 +805,31 @@ fn reviewed_firewall_change() -> Result<()> {
     Ok(())
 }
 
+/// Supply only the preceding acknowledgments for isolated request-boundary tests.
+fn reach_stop(dispatch: &mut Dispatch<'_>) {
+    for receipt in [
+        Evidence::Staged,
+        Evidence::BootPrepared,
+        Evidence::SelectionSaved,
+    ] {
+        dispatch.observe(receipt);
+    }
+    assert_eq!(dispatch.command(), DeploymentCommand::Stop);
+}
+
+fn reach_start(dispatch: &mut Dispatch<'_>) {
+    reach_stop(dispatch);
+    for receipt in [
+        Evidence::Stopped,
+        Evidence::Retired,
+        Evidence::Configured,
+        Evidence::Restored,
+    ] {
+        dispatch.observe(receipt);
+    }
+    assert_eq!(dispatch.command(), DeploymentCommand::Start);
+}
+
 /// Exercise the complete production adapter with a bounded fake Qubes executable.
 /// The fake records no VM effects; the real command journal records exact dispatch arguments.
 fn effect_requests() -> Result<()> {
@@ -961,8 +988,12 @@ fn effect_requests() -> Result<()> {
     let no_dependents = ShutdownObservation::new("usr-home".into(), vec![]);
     assert!(durable.start(&active, &target).is_err());
     assert!(durable.shutdown(&active, &target, &no_dependents).is_err());
-    durable.begin(&record)?;
-    assert!(durable.start(&active, &"sys-net".parse()?).is_err());
+    let mut dispatch = durable.begin(&record)?;
+    assert!(dispatch.start(&active, &target).is_err());
+    assert!(dispatch.shutdown(&active, &target, &no_dependents).is_err());
+    reach_start(&mut dispatch);
+
+    assert!(dispatch.start(&active, &"sys-net".parse()?).is_err());
     for field in [
         "id",
         "release",
@@ -980,24 +1011,37 @@ fn effect_requests() -> Result<()> {
         };
         let changed = Deployment::new(serde_json::from_value(raw)?)?;
         assert!(
-            durable.start(&changed, &target).is_err(),
+            dispatch.start(&changed, &target).is_err(),
             "accepted changed {field}"
         );
         assert!(
-            durable.shutdown(&changed, &target, &no_dependents).is_err(),
+            dispatch
+                .durable
+                .shutdown(&changed, &target, &no_dependents)
+                .is_err(),
             "shutdown accepted changed {field}"
         );
     }
     let mut changed = record.clone();
     changed.intent.operation.id = "999".to_owned().try_into()?;
     let changed = Deployment::new(changed)?;
-    assert!(durable.start(&changed, &target).is_err());
-    assert!(durable.shutdown(&changed, &target, &no_dependents).is_err());
+    assert!(dispatch.start(&changed, &target).is_err());
+    assert!(
+        dispatch
+            .durable
+            .shutdown(&changed, &target, &no_dependents)
+            .is_err()
+    );
     let mut changed = record.clone();
     changed.intent.operation.authority = OperationAuthority::Administrative;
     let changed = Deployment::new(changed)?;
-    assert!(durable.start(&changed, &target).is_err());
-    assert!(durable.shutdown(&changed, &target, &no_dependents).is_err());
+    assert!(dispatch.start(&changed, &target).is_err());
+    assert!(
+        dispatch
+            .durable
+            .shutdown(&changed, &target, &no_dependents)
+            .is_err()
+    );
 
     let commands = fixture.coordinator.state.join("commands");
     fixture
@@ -1056,7 +1100,7 @@ fn effect_requests() -> Result<()> {
         let result = fixture
             .coordinator
             .runner
-            .start_deployment(durable.start(&active, &target)?);
+            .start_deployment(dispatch.start(&active, &target)?);
         assert_eq!(result.is_ok(), exit == 0, "command peer: {result:?}");
     }
     for entry in fs::read_dir(&commands)? {
@@ -1064,7 +1108,11 @@ fn effect_requests() -> Result<()> {
         assert_eq!(command["program"], "qvm-start");
         assert_eq!(command["args"], json!(["usr-home"]));
     }
-    durable.operation.advance(Event::Interrupted);
+    dispatch.observe(Evidence::Interrupted);
+    assert!(dispatch.start(&active, &target).is_err());
+    let engine = dispatch.into_engine();
+    durable.finish(&engine);
+
     assert!(durable.start(&active, &target).is_err());
     fs::remove_file(helper)?;
 
@@ -1073,9 +1121,11 @@ fn effect_requests() -> Result<()> {
     let mut recovered = fixture.coordinator.publish_intent(&retry, checked)?;
     let resumed = Deployment::new(retry.clone())?;
     assert!(recovered.start(&resumed, &target).is_err());
-    recovered.begin(&retry)?;
-    assert!(recovered.start(&active, &target).is_err());
-    assert_eq!(recovered.start(&resumed, &target)?.target(), "usr-home");
+    let mut dispatch = recovered.begin(&retry)?;
+    reach_start(&mut dispatch);
+
+    assert!(dispatch.start(&active, &target).is_err());
+    assert_eq!(dispatch.start(&resumed, &target)?.target(), "usr-home");
     recovered.operation.advance(Event::Verified);
     assert!(recovered.start(&resumed, &target).is_err());
     Ok(())
@@ -1108,7 +1158,9 @@ fn shutdown_requests() -> Result<()> {
     };
     let (record, checked) = fixture.intent_plan(None, "300", normal)?;
     let mut durable = fixture.coordinator.publish_intent(&record, checked)?;
-    durable.begin(&record)?;
+    let mut dispatch = durable.begin(&record)?;
+    reach_stop(&mut dispatch);
+
     let mut active = Deployment::new(record)?;
     active.progress_mut().phase = Phase::Stopping;
     fixture
@@ -1119,7 +1171,7 @@ fn shutdown_requests() -> Result<()> {
     let observation = fixture
         .coordinator
         .shutdown_observation(&topology, &target)?;
-    let request = durable.shutdown(&active, &target, &observation)?;
+    let request = dispatch.shutdown(&active, &target, &observation)?;
     assert!(!request.forced());
     fixture.coordinator.runner.shutdown_deployment(request)?;
     durable.operation.advance(Event::Verified);
@@ -1151,7 +1203,9 @@ fn shutdown_requests() -> Result<()> {
     let (record, checked) = fixture.intent_plan(None, "310", gui_plan)?;
     let active = Deployment::new(record.clone())?;
     let mut durable = fixture.coordinator.publish_intent(&record, checked)?;
-    durable.begin(&record)?;
+    let mut dispatch = durable.begin(&record)?;
+    reach_stop(&mut dispatch);
+
     let commands = fixture.coordinator.state.join("commands");
     fixture
         .coordinator
@@ -1175,9 +1229,9 @@ fn shutdown_requests() -> Result<()> {
     fixture
         .coordinator
         .runner
-        .shutdown_deployment(durable.shutdown(&active, &target, &observed)?)?;
+        .shutdown_deployment(dispatch.shutdown(&active, &target, &observed)?)?;
     assert!(
-        durable
+        dispatch
             .shutdown(&active, &"usr-home".parse()?, &observed)
             .is_err()
     );
@@ -1198,7 +1252,7 @@ fn shutdown_requests() -> Result<()> {
             .iter()
             .any(|row| row.name == "usr-other" && row.gui_provider.as_deref() == Some("sys-gui"))
     );
-    assert!(durable.shutdown(&active, &target, &unexpected).is_err());
+    assert!(dispatch.shutdown(&active, &target, &unexpected).is_err());
 
     // A declared paused peer is still a GUI client, independently of unknown-domain blocking.
     replies["commands"]["qvm-ls"][0]["stdout"] =
@@ -1212,7 +1266,7 @@ fn shutdown_requests() -> Result<()> {
         && row.needs_probe("sys-gui")
         && row.declared
         && row.gui_provider.as_deref() == Some("sys-gui")));
-    assert!(durable.shutdown(&active, &target, &paused).is_err());
+    assert!(dispatch.shutdown(&active, &target, &paused).is_err());
 
     // Pausing an already approved client does not remove its observation or expand authority.
     replies["commands"]["qvm-ls"][0]["stdout"] = json!("sys-gui|Running\nusr-home|Paused\n");
@@ -1220,7 +1274,7 @@ fn shutdown_requests() -> Result<()> {
     let paused = fixture
         .coordinator
         .shutdown_observation(&topology, &target)?;
-    assert!(durable.shutdown(&active, &target, &paused)?.forced());
+    assert!(dispatch.shutdown(&active, &target, &paused)?.forced());
 
     // Unsupported states and failed probes never become permission to dispatch.
     replies["commands"]["qvm-ls"][0]["stdout"] =
@@ -1229,7 +1283,7 @@ fn shutdown_requests() -> Result<()> {
     let uncertain = fixture
         .coordinator
         .shutdown_observation(&topology, &target)?;
-    assert!(durable.shutdown(&active, &target, &uncertain).is_err());
+    assert!(dispatch.shutdown(&active, &target, &uncertain).is_err());
     replies["commands"]["qvm-ls"][0]["stdout"] = json!("sys-gui|Running\nusr-home|Paused\n");
     replies["commands"]["qvm-prefs"][0]["exit"] = json!(1);
     state::save(&helpers.join("replies.json"), &replies)?;
@@ -1256,7 +1310,7 @@ fn shutdown_requests() -> Result<()> {
             .iter()
             .any(|row| row.name == "usr-other" && !row.declared)
     );
-    assert!(durable.shutdown(&active, &target, &unclassified).is_err());
+    assert!(dispatch.shutdown(&active, &target, &unclassified).is_err());
 
     replies["commands"]["qvm-ls"][0]["stdout"] = json!("sys-gui|Running\nusr-home|Running\n");
     state::save(&helpers.join("replies.json"), &replies)?;
@@ -1273,7 +1327,7 @@ fn shutdown_requests() -> Result<()> {
             .iter()
             .any(|row| row.name == "usr-home" && row.hard_dependent)
     );
-    assert!(durable.shutdown(&active, &target, &hard).is_err());
+    assert!(dispatch.shutdown(&active, &target, &hard).is_err());
     topology
         .domains
         .get_mut(&"usr-home".parse()?)
@@ -1288,7 +1342,7 @@ fn shutdown_requests() -> Result<()> {
         .unwrap()
         .push("sys-net".parse()?);
     assert!(
-        durable
+        dispatch
             .shutdown(&Deployment::new(altered)?, &target, &observed)
             .is_err()
     );
@@ -1313,7 +1367,7 @@ fn shutdown_requests() -> Result<()> {
         fixture
             .coordinator
             .runner
-            .shutdown_deployment(durable.shutdown(&active, &target, &observed)?)
+            .shutdown_deployment(dispatch.shutdown(&active, &target, &observed)?)
             .is_err()
     );
     durable.operation.advance(Event::Interrupted);
@@ -1324,9 +1378,11 @@ fn shutdown_requests() -> Result<()> {
     let mut recovered = fixture.coordinator.publish_intent(&retry, checked)?;
     let resumed = Deployment::new(retry.clone())?;
     assert!(recovered.shutdown(&resumed, &target, &observed).is_err());
-    recovered.begin(&retry)?;
-    assert!(recovered.shutdown(&active, &target, &observed).is_err());
-    assert!(recovered.shutdown(&resumed, &target, &observed)?.forced());
+    let mut dispatch = recovered.begin(&retry)?;
+    reach_stop(&mut dispatch);
+
+    assert!(dispatch.shutdown(&active, &target, &observed).is_err());
+    assert!(dispatch.shutdown(&resumed, &target, &observed)?.forced());
     recovered.operation.advance(Event::Verified);
     assert!(recovered.shutdown(&resumed, &target, &observed).is_err());
     let client: GuestName = "usr-home".parse()?;
@@ -1843,12 +1899,20 @@ fn configuration_requests() -> Result<()> {
             .enter_configuration(&fixture.coordinator, &mut deployment, &mut lock)
             .is_err()
     );
-    durable.begin(deployment.record())?;
-    durable.require_stopped_for_retirement(&fixture.coordinator)?;
+    let mut dispatch = durable.begin(deployment.record())?;
+    assert!(
+        dispatch
+            .enter_configuration(&fixture.coordinator, &mut deployment, &mut lock)
+            .is_err()
+    );
+    reach_stop(&mut dispatch);
+    dispatch.require_stopped_for_retirement(&fixture.coordinator)?;
+    dispatch.observe(Evidence::Stopped);
+    dispatch.observe(Evidence::Retired);
     replies["commands"]["qvm-ls"][0]["stdout"] = json!("usr-home|Running\n");
     state::save(&replies_path, &replies)?;
     assert!(
-        durable
+        dispatch
             .enter_configuration(&fixture.coordinator, &mut deployment, &mut lock)
             .is_err_and(|error| error.to_string().contains("shutdown is incomplete"))
     );
@@ -1865,7 +1929,7 @@ fn configuration_requests() -> Result<()> {
     replies["commands"]["qvm-ls"][0]["stdout"] = json!("usr-home|Halted\n");
     state::save(&replies_path, &replies)?;
     let permission =
-        durable.enter_configuration(&fixture.coordinator, &mut deployment, &mut lock)?;
+        dispatch.enter_configuration(&fixture.coordinator, &mut deployment, &mut lock)?;
     let published = fixture.coordinator.journal().current()?.unwrap();
     assert_eq!(published.progress.phase, Phase::Configuring);
     assert_eq!(permission.attempt(), &published.intent.id);

@@ -1,17 +1,15 @@
 //! Publish one prepared attempt, interpret the engine's commands and record its outcome.
 //! All live receipts are local to this run. No phase read from disk can supply one.
 
-use super::{approval::DurableAuthorization, preflight::Prepared, *};
+use super::{approval::Dispatch, preflight::Prepared, *};
 use airlock_deployment_core::{
-    engine::{Command, Engine, Evidence},
+    engine::{Command, Evidence},
     storage::staging::persistence::PinnedGenerations,
 };
 use airlock_nix_core::runtime::progress;
 use std::cell::OnceCell;
 
 struct Execution<'a> {
-    // One executing authorization for the immutable deployment plan.
-    authority: &'a DurableAuthorization,
     // Immutable candidate whose artifacts and source were checked during preflight.
     release: &'a Release,
     // Retained prior topology supplying retirement and rollback identities.
@@ -38,25 +36,25 @@ impl Coordinator {
         lock.update(Phase::Preflight, Some(&deployment.intent().id))?;
         let mut durable = self.publish_intent(deployment.record(), authorization)?;
         let _recording = self.progress(deployment.intent().id.as_str());
-        let mut engine = match durable.begin(deployment.record()) {
-            Ok(engine) => engine,
+        let mut dispatch = match durable.begin(deployment.record()) {
+            Ok(dispatch) => dispatch,
             Err(error) => {
                 self.record_failure(&mut deployment, lock, &error)?;
                 return Err(error);
             }
         };
         let execution = Execution {
-            authority: &durable,
             release: &r,
             baseline: &baseline,
             copies: &copies,
         };
         let result = progress::phase("activation", || {
-            self.execute(&mut engine, execution, &mut deployment, lock, pinned)
+            self.execute(&mut dispatch, execution, &mut deployment, lock, pinned)
         });
         if result.is_err() {
-            engine.observe(Evidence::Interrupted);
+            dispatch.observe(Evidence::Interrupted);
         }
+        let engine = dispatch.into_engine();
         durable.finish(&engine);
         if let Err(error) = result {
             if engine.command() == Command::RecordFailure {
@@ -70,14 +68,13 @@ impl Coordinator {
 
     fn execute(
         &self,
-        engine: &mut Engine,
+        authority: &mut Dispatch<'_>,
         execution: Execution<'_>,
         deployment: &mut Deployment,
         lock: &mut MachineLock,
         pinned: PinnedGenerations,
     ) -> Result<()> {
         let Execution {
-            authority,
             release,
             baseline,
             copies,
@@ -97,7 +94,7 @@ impl Coordinator {
         let mut saved = None;
         let mut journaled = None;
         loop {
-            let evidence = match engine.command() {
+            let evidence = match authority.command() {
                 Command::Stage => {
                     release.recheck()?;
                     self.publish_phase(deployment, Phase::Staging, lock)?;
@@ -143,13 +140,11 @@ impl Coordinator {
                     Evidence::Retired
                 }
                 Command::Configure => {
-                    let recovery = deployment.intent().recovery_of.is_some();
                     let configuration = authority.enter_configuration(self, deployment, lock)?;
                     self.configure(
                         &configuration,
                         release,
                         copies,
-                        recovery,
                         staged.as_ref().context("missing staged guests")?,
                     )?;
                     Evidence::Configured
@@ -231,7 +226,7 @@ impl Coordinator {
                     bail!("unexpected deployment evidence")
                 }
             };
-            engine.observe(evidence);
+            authority.observe(evidence);
         }
     }
 }

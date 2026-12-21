@@ -7,7 +7,7 @@ use airlock_nix_core::runtime::progress;
 impl Coordinator {
     pub(super) fn stop_guests(
         &self,
-        durable: &approval::DurableAuthorization,
+        durable: &approval::Dispatch<'_>,
         deployment: &Deployment,
         baseline: &Release,
     ) -> Result<()> {
@@ -24,7 +24,7 @@ impl Coordinator {
 
     pub(super) fn start_guests(
         &self,
-        durable: &approval::DurableAuthorization,
+        durable: &approval::Dispatch<'_>,
         deployment: &Deployment,
         release: &Release,
     ) -> Result<()> {
@@ -48,13 +48,12 @@ impl Coordinator {
         configuration: &super::approval::Configuring<'_>,
         release: &Release,
         copies: &[migration::PrivateCopy],
-        recovery: bool,
         staged: &airlock_deployment_core::storage::staging::StagedGenerations,
     ) -> Result<()> {
         let configuring = progress::Span::start("configuring_vms");
         self.prepare_copies(copies)?;
         if configuration.intent().plan.pci_handoff.is_some() {
-            self.pci_handoff(configuration, recovery)?;
+            self.pci_handoff(configuration, configuration.intent().recovery_of.is_some())?;
         }
         use crate::setup_config::report::ExpectedSetup;
         use airlock_deployment_core::configuration::SetupPhase;

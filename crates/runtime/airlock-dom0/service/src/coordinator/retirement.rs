@@ -8,7 +8,7 @@ use airlock_deployment_core::retirement as verified;
 /// One checked operation and list coordinate; raw trash records cannot replace this authority.
 pub(super) struct Execution<'a> {
     /// Executing gate and immutable approved target/configuration set.
-    pub authority: &'a super::approval::DurableAuthorization,
+    pub authority: &'a super::approval::Dispatch<'a>,
     /// Current operation identities, rechecked before every request.
     pub deployment: &'a Deployment,
     /// Coordinate in the exact retire or restore plan field.
@@ -550,7 +550,7 @@ impl Coordinator {
 impl Coordinator {
     pub(super) fn prepare_retirements(
         &self,
-        durable: &approval::DurableAuthorization,
+        durable: &approval::Dispatch<'_>,
         deployment: &Deployment,
         baseline: &Release,
         release: &Release,
@@ -573,7 +573,7 @@ impl Coordinator {
 
     pub(super) fn retire_guests(
         &self,
-        durable: &approval::DurableAuthorization,
+        durable: &approval::Dispatch<'_>,
         deployment: &Deployment,
         retirement: Vec<TrashRecord>,
     ) -> Result<()> {
@@ -593,7 +593,7 @@ impl Coordinator {
 
     pub(super) fn restore_guests(
         &self,
-        durable: &approval::DurableAuthorization,
+        durable: &approval::Dispatch<'_>,
         deployment: &Deployment,
         release: &Release,
     ) -> Result<()> {

@@ -64,7 +64,7 @@ pub(super) fn definition(release: &Release, recovery: bool) -> Result<Definition
 impl Coordinator {
     pub(super) fn stage_host(
         &self,
-        durable: &approval::DurableAuthorization,
+        durable: &approval::Dispatch<'_>,
         deployment: &Deployment,
         release: &Release,
     ) -> Result<CheckedGeneration> {
@@ -85,7 +85,7 @@ impl Coordinator {
 
     pub(super) fn prepare_boot(
         &self,
-        durable: &approval::DurableAuthorization,
+        durable: &approval::Dispatch<'_>,
         deployment: &Deployment,
         host_generation: &CheckedGeneration,
     ) -> Result<()> {
