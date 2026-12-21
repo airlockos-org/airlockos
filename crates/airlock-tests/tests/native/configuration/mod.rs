@@ -976,6 +976,99 @@ fn configuration_boot_verification_requires_the_running_generation() -> Result<(
     Ok(())
 }
 
+/// Matching links alone cannot turn failed activation or incomplete reboot evidence into success.
+#[test]
+fn configuration_boot_verification_requires_supported_expectations() -> Result<()> {
+    let config = Config::new()?;
+    let host = config.path("expected-host");
+    fs::create_dir(&host)?;
+    for link in ["profiles/host-system", "current-system"] {
+        let path = config.path(link);
+        fs::create_dir_all(path.parent().unwrap())?;
+        symlink(&host, path)?;
+    }
+    let verify = || -> Result<Value> {
+        let output = common::run(
+            config
+                .command("boot-verify", &[])?
+                .env_remove("AIRLOCK_EXPECTED_HOST_SYSTEM_SOURCE"),
+            None,
+        )?;
+        let result = config.read("logs/config-boot-verify.json")?;
+        assert_eq!(output.status.success(), result["status"] == "passed");
+        Ok(result)
+    };
+    for (overall, step) in [("failed", "passed"), ("passed", "failed")] {
+        config.write(
+            "state/last-apply.json",
+            &json!({
+                "schema":"airlock.system-apply.v1", "status":overall,
+                "host_system_status":step, "host_system_source":host
+            }),
+        )?;
+        assert_eq!(
+            verify()?["reason"],
+            "expected host requires a successful activation receipt"
+        );
+    }
+    config.write(
+        "state/last-apply.json",
+        &json!({
+            "schema":"airlock.system-apply.v1", "status":"passed",
+            "host_system_status":"passed", "host_system_source":host,
+            "reboot_actions":[{"type":"dom0-nixos-system","switch_action":"boot"}]
+        }),
+    )?;
+    config.write("state/current-plan.json", &json!({"reboot_required":true}))?;
+    assert_eq!(
+        verify()?["reason"],
+        "config status still reports a pending reboot"
+    );
+    config.write("state/current-plan.json", &json!({"reboot_required":false}))?;
+    assert_eq!(verify()?["status"], "passed");
+    for (source, expected) in [(config.path("different-host"), "failed"), (host, "passed")] {
+        config.write("state/current-plan.json", &json!({"reboot_required":true,
+            "reboot_actions":[{"type":"dom0-nixos-system","switch_action":"boot","source":source}]
+        }))?;
+        assert_eq!(verify()?["status"], expected);
+    }
+    Ok(())
+}
+
+/// An invalid installed report is distinct from absence. An old log cannot
+/// replace the outcome of a newer published setup generation.
+#[test]
+fn configuration_status_distinguishes_missing_and_invalid_records() -> Result<()> {
+    let config = Config::new()?;
+    let status = || -> Result<Value> { common::json(&mut config.command("status", &[])?, None) };
+    config.write(
+        "logs/setup-config.json",
+        &json!({"schema":"airlock.setup-config.v1","status":"passed"}),
+    )?;
+    assert_eq!(status()?["setup_source"], "log");
+    config.write("state/setup-config.json.generation", &json!("changed"))?;
+    let missing = status()?;
+    assert_eq!(missing["setup_source"], "current");
+    assert!(missing["setup"].is_null());
+    config.write("state/current-setup.json", &json!(["invalid"]))?;
+    let damaged = status()?;
+    assert!(damaged["setup"].is_null());
+    assert_eq!(damaged["setup_log"]["status"], "passed");
+    assert!(
+        damaged["invalid_sources"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(config.path("state/current-setup.json")))
+    );
+    config.write("state/current-plan.json", &Value::Null)?;
+    assert!(
+        !common::run(&mut config.command("status", &[])?, None)?
+            .status
+            .success()
+    );
+    Ok(())
+}
+
 /// Control treats incoming archives as inert data and dispatches validation and activation through separate fixed helpers.
 #[test]
 fn configuration_control_cannot_execute_submitted_archive_content() -> Result<()> {
