@@ -325,7 +325,7 @@ impl Coordinator {
         let boot: Option<Record> = state::optional(&self.state.join("latest.json"))?;
         if let Some(record) = &boot {
             ensure!(
-                record.phase.verified(),
+                record.progress.phase.verified(),
                 "interrupted deployment; resume or rollback in recovery"
             );
         }

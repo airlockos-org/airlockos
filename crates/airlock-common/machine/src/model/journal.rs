@@ -3,7 +3,6 @@
 
 use super::{ApprovalFingerprint, BootId, Phase, ReleaseFingerprint, ReleasePath, TransactionId};
 use airlock_nix_core::identity::{GuestName, ReviewId};
-use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -120,9 +119,9 @@ pub struct GuiReconnectEvidence {
     pub status: String,
 }
 
-/// Optional recovery links and diagnostics retained alongside an activation journal.
+/// Recovery outcomes and diagnostics that can change after publication.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct JournalDetails {
+pub struct ProgressDetails {
     /// Digest of the exact boot binding acknowledged after all guest checks, before selecting dom0.
     #[serde(
         default,
@@ -130,29 +129,9 @@ pub struct JournalDetails {
         skip_serializing_if = "Option::is_none"
     )]
     pub boot_binding: Option<airlock_nix_core::identity::LockHash>,
-    /// Durable authorization-to-execution handoff required at publication.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub operation: Option<DeploymentOperation>,
-    /// Original target selections, retained unchanged when recovering either endpoint.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub guest_generations: Option<Vec<GuestGenerationSnapshot>>,
-    /// GUI-provider and guest boot identities captured before disruption.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gui_preserved: Option<BTreeMap<GuestName, GuiSnapshot>>,
     /// Reconnection result retained for recovery diagnostics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gui_reconnected: Option<BTreeMap<GuestName, GuiReconnectEvidence>>,
-    /// Original transaction this recovery attempt continues or rolls back.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovery_of: Option<TransactionId>,
     /// Later recovery transaction that supersedes this journal entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovered_by: Option<TransactionId>,
@@ -162,13 +141,6 @@ pub struct JournalDetails {
     /// Human-readable failure reason saved for recovery inspection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Whether this attempt used the administrative path. Recovery checks development mode again.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub administrative: Option<bool>,
     /// Failure when saving the superseded journal after recovery.
     #[serde(
         default,
@@ -185,19 +157,7 @@ pub struct JournalDetails {
     pub maintenance_error: Option<Option<String>>,
     /// Additional protocol metadata retained without treating it as authority.
     #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-/// Native journal identity and recovery evidence.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(try_from = "JournalWire")]
-pub struct JournalMetadata {
-    /// Candidate and rollback baseline fingerprints.
-    #[serde(flatten)]
-    pub origin: NativeJournal,
-    /// Recovery links, verification evidence and diagnostic metadata.
-    #[serde(flatten)]
-    pub details: JournalDetails,
+    pub(super) extra: BTreeMap<String, Value>,
 }
 
 // Optional override fields can be omitted, but a present value must decode as its type.
@@ -205,39 +165,4 @@ pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> std::result::Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
-}
-
-#[derive(Deserialize)]
-struct JournalWire {
-    /// Current journal protocol and immutable endpoints.
-    #[serde(flatten)]
-    origin: NativeJournal,
-    /// Recovery links, verification evidence and diagnostic metadata.
-    #[serde(flatten)]
-    details: JournalDetails,
-}
-
-impl TryFrom<JournalWire> for JournalMetadata {
-    type Error = anyhow::Error;
-
-    fn try_from(w: JournalWire) -> Result<Self> {
-        let operation = w
-            .details
-            .operation
-            .as_ref()
-            .context("missing durable operation")?;
-        ensure!(
-            w.details.administrative.unwrap_or(false)
-                == matches!(operation.authority, OperationAuthority::Administrative),
-            "administrative marker differs from the recorded operation authority"
-        );
-        ensure!(
-            w.details.guest_generations.is_some(),
-            "missing guest generation snapshots"
-        );
-        Ok(Self {
-            origin: w.origin,
-            details: w.details,
-        })
-    }
 }

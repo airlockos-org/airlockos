@@ -155,31 +155,23 @@ impl Fixture {
                 .collect(),
         };
         let record = Record {
-            id,
-            boot_id: state::boot_id()?,
-            release: ReleasePath::from_path(&self.release.path)?,
-            previous: ReleasePath::from_path(&self.baseline.path)?,
-            revision: self.release.manifest.revision.clone(),
-            plan,
-            phase: Phase::Preflight,
-            observed: BTreeMap::new(),
-            host_running: None,
-            host_selected: None,
-            verified_at: None,
-            generation_verified_at: None,
-            metadata: JournalMetadata {
-                origin: NativeJournal {
-                    native_coordinator: NativeVersion::V3,
-                    release_fingerprint: self.release.fingerprint().clone(),
-                    previous_fingerprint: self.baseline.fingerprint().clone(),
-                },
-                details: JournalDetails {
-                    operation: Some(operation),
-                    guest_generations: Some(vec![snapshot]),
-                    recovery_of: previous.map(|r| r.id.clone()),
-                    ..JournalDetails::default()
-                },
+            intent: DeploymentIntent {
+                id,
+                boot_id: state::boot_id()?,
+                release: ReleasePath::from_path(&self.release.path)?,
+                previous: ReleasePath::from_path(&self.baseline.path)?,
+                revision: self.release.manifest.revision.clone(),
+                plan,
+                native_coordinator: NativeVersion::V3,
+                release_fingerprint: self.release.fingerprint().clone(),
+                previous_fingerprint: self.baseline.fingerprint().clone(),
+                operation,
+                guest_generations: vec![snapshot],
+                recovery_of: previous.map(|r| r.intent.id.clone()),
+                gui_preserved: None,
+                administrative: None,
             },
+            progress: DeploymentProgress::preflight(),
         };
         Ok((record, authorization))
     }
@@ -323,8 +315,8 @@ fn pin_intent(
 ) -> Result<airlock_deployment_core::storage::staging::persistence::PinnedGenerations> {
     fixture.coordinator.pin_images(
         &fixture.release,
-        record,
-        previous,
+        &mut record.intent,
+        previous.map(|r| &r.intent),
         authorization.storage_plan(),
     )
 }
@@ -360,7 +352,7 @@ fn crash_worker(path: &Path) -> Result<()> {
     }
     let mut durable = result?;
     durable.begin(&record)?;
-    durable.activate_pinned(&record, pinned)?;
+    durable.activate_pinned(&Deployment::new(record.clone())?, pinned)?;
     if boundary == 4 {
         std::process::exit(86);
     }
@@ -368,7 +360,7 @@ fn crash_worker(path: &Path) -> Result<()> {
     // Its outcome exists independently of the coordinator's completion journal.
     state::save(
         &path.join("external.json"),
-        &json!({"selected": record.release}),
+        &json!({"selected": record.intent.release}),
     )?;
     std::process::exit(86);
 }
@@ -417,14 +409,14 @@ fn scenarios() -> Result<()> {
     );
     let (record, _) = fixture.intent(None, "104")?;
     let original = state::digest(&json!({
-        "release": record.release.as_path(),
-        "baseline": record.previous.as_path(),
-        "fingerprint": record.metadata.origin.release_fingerprint,
-        "previous_fingerprint": record.metadata.origin.previous_fingerprint,
-        "revision": record.revision,
-        "plan": record.plan,
+        "release": record.intent.release.as_path(),
+        "baseline": record.intent.previous.as_path(),
+        "fingerprint": record.intent.release_fingerprint,
+        "previous_fingerprint": record.intent.previous_fingerprint,
+        "revision": record.intent.revision,
+        "plan": record.intent.plan,
     }))?;
-    assert_eq!(record_plan_binding(&record)?, original);
+    assert_eq!(record_plan_binding(&record.intent)?, original);
 
     preparation_defers_maintenance()?;
     started_without_intent()?;
@@ -472,54 +464,52 @@ fn scenarios() -> Result<()> {
         if current.is_none() {
             assert_eq!(fixture.approval()?.status, ApprovalStatus::Approved);
         }
-        let mut operation = current
-            .as_ref()
-            .map(|r| r.metadata.details.operation.clone());
+        let mut operation = current.as_ref().map(|r| r.intent.operation.clone());
         for attempt in ["101", "102", "103"] {
             let (mut record, checked) = fixture.intent(current.as_ref(), attempt)?;
             let pinned = pin_intent(&fixture, &mut record, current.as_ref(), &checked)?;
             let mut durable = fixture.coordinator.publish_intent(&record, checked)?;
             durable.begin(&record)?;
-            durable.activate_pinned(&record, pinned)?;
+            durable.activate_pinned(&Deployment::new(record.clone())?, pinned)?;
             let saved = fixture
                 .coordinator
                 .current()?
                 .context("published intent missing")?;
-            assert_eq!(saved.id, record.id);
-            assert!(saved.metadata.details.guest_generations.is_some());
+            assert_eq!(saved.intent.id, record.intent.id);
+            assert!(!saved.intent.guest_generations.is_empty());
             if let Some(previous) = &current {
                 assert_eq!(
-                    serde_json::to_value(&saved.metadata.details.guest_generations)?,
-                    serde_json::to_value(&previous.metadata.details.guest_generations)?
+                    serde_json::to_value(&saved.intent.guest_generations)?,
+                    serde_json::to_value(&previous.intent.guest_generations)?
                 );
             }
             if let Some(expected) = &operation {
-                assert_eq!(&saved.metadata.details.operation, expected);
+                assert_eq!(&saved.intent.operation, expected);
             }
-            operation = Some(saved.metadata.details.operation.clone());
+            operation = Some(saved.intent.operation.clone());
             assert_eq!(
                 fixture.approval()?.deployment_operation.as_ref(),
-                saved.metadata.details.operation.as_ref().map(|o| &o.id)
+                Some(&saved.intent.operation.id)
             );
             // Reconcile an uncertain external result before requesting it again.
             let external = fixture.coordinator.state.join("external.json");
             if let Some(observed) = state::optional::<Value>(&external)? {
-                assert_eq!(observed["selected"], json!(record.release));
+                assert_eq!(observed["selected"], json!(record.intent.release));
             } else {
-                state::save(&external, &json!({"selected": record.release}))?;
+                state::save(&external, &json!({"selected": record.intent.release}))?;
             }
-            record.phase = Phase::Failed;
-            record.metadata.details.error = Some("external outcome requires reconciliation".into());
+            record.progress.phase = Phase::Failed;
+            record.progress.details.error = Some("external outcome requires reconciliation".into());
             durable.finish(false);
             assert!(durable.check(&record).is_err());
             fixture.coordinator.persist(&record)?;
             current = Some(record);
         }
         let mut complete = current.context("recovered record missing")?;
-        complete.phase = Phase::Complete;
+        complete.progress.phase = Phase::Complete;
         fixture.coordinator.persist(&complete)?;
         assert_eq!(
-            fixture.coordinator.current()?.unwrap().phase,
+            fixture.coordinator.current()?.unwrap().progress.phase,
             Phase::Complete
         );
     }
@@ -527,16 +517,16 @@ fn scenarios() -> Result<()> {
     let fixture = Fixture::new()?;
     let (mut selecting, checked) = fixture.intent(None, "100")?;
     fixture.coordinator.publish_intent(&selecting, checked)?;
-    selecting.phase = Phase::HostBootSelection;
-    selecting.verified_at = Some(42.0);
-    selecting.metadata.details.boot_binding = Some("a".repeat(64).parse()?);
+    selecting.progress.phase = Phase::HostBootSelection;
+    selecting.progress.verified_at = Some(42.0);
+    selecting.progress.details.boot_binding = Some("a".repeat(64).parse()?);
     fixture.coordinator.persist(&selecting)?;
     let mut boot = selecting.clone();
-    boot.phase = Phase::RebootRequired;
+    boot.progress.phase = Phase::RebootRequired;
     state::save(&fixture.coordinator.state.join("latest.json"), &boot)?;
     let current = fixture.coordinator.current()?.unwrap();
     Coordinator::same_intent(&current, &selecting)?;
-    assert_eq!(current.phase, Phase::RebootRequired);
+    assert_eq!(current.progress.phase, Phase::RebootRequired);
     damaged_records()?;
     recovery_publication()?;
     Ok(())
@@ -929,7 +919,7 @@ fn effect_requests() -> Result<()> {
 
     // The opaque operation cannot be published under a different ID or expanded plan.
     let mut substituted = record.clone();
-    substituted.metadata.details.operation.as_mut().unwrap().id = "999".to_owned().try_into()?;
+    substituted.intent.operation.id = "999".to_owned().try_into()?;
     let mut writes = 0;
     assert!(
         fixture
@@ -941,9 +931,9 @@ fn effect_requests() -> Result<()> {
             .is_err()
     );
     assert_eq!(writes, 0);
-    let (_, checked) = fixture.intent_plan(None, "200", record.plan.clone())?;
+    let (_, checked) = fixture.intent_plan(None, "200", record.intent.plan.clone())?;
     substituted = record.clone();
-    substituted.plan.start.push("sys-net".parse()?);
+    substituted.intent.plan.start.push("sys-net".parse()?);
     assert!(
         fixture
             .coordinator
@@ -952,14 +942,15 @@ fn effect_requests() -> Result<()> {
     );
     assert!(fixture.coordinator.current()?.is_none());
 
-    let (_, checked) = fixture.intent_plan(None, "200", record.plan.clone())?;
+    let (_, checked) = fixture.intent_plan(None, "200", record.intent.plan.clone())?;
     let mut durable = fixture.coordinator.publish_intent(&record, checked)?;
+    let active = Deployment::new(record.clone())?;
     let target = "usr-home".parse()?;
     let no_dependents = ShutdownObservation::new("usr-home".into(), vec![]);
-    assert!(durable.start(&record, &target).is_err());
-    assert!(durable.shutdown(&record, &target, &no_dependents).is_err());
+    assert!(durable.start(&active, &target).is_err());
+    assert!(durable.shutdown(&active, &target, &no_dependents).is_err());
     durable.begin(&record)?;
-    assert!(durable.start(&record, &"sys-net".parse()?).is_err());
+    assert!(durable.start(&active, &"sys-net".parse()?).is_err());
     for field in [
         "id",
         "release",
@@ -975,7 +966,7 @@ fn effect_requests() -> Result<()> {
             "revision" => json!("e".repeat(40)),
             _ => json!("e".repeat(64)),
         };
-        let changed: Record = serde_json::from_value(raw)?;
+        let changed = Deployment::new(serde_json::from_value(raw)?)?;
         assert!(
             durable.start(&changed, &target).is_err(),
             "accepted changed {field}"
@@ -986,20 +977,13 @@ fn effect_requests() -> Result<()> {
         );
     }
     let mut changed = record.clone();
-    changed.metadata.details.operation.as_mut().unwrap().id = "999".to_owned().try_into()?;
+    changed.intent.operation.id = "999".to_owned().try_into()?;
+    let changed = Deployment::new(changed)?;
     assert!(durable.start(&changed, &target).is_err());
     assert!(durable.shutdown(&changed, &target, &no_dependents).is_err());
-    changed.metadata.details.operation = None;
-    assert!(durable.start(&changed, &target).is_err());
-    assert!(durable.shutdown(&changed, &target, &no_dependents).is_err());
-    changed = record.clone();
-    changed
-        .metadata
-        .details
-        .operation
-        .as_mut()
-        .unwrap()
-        .authority = OperationAuthority::Administrative;
+    let mut changed = record.clone();
+    changed.intent.operation.authority = OperationAuthority::Administrative;
+    let changed = Deployment::new(changed)?;
     assert!(durable.start(&changed, &target).is_err());
     assert!(durable.shutdown(&changed, &target, &no_dependents).is_err());
 
@@ -1060,7 +1044,7 @@ fn effect_requests() -> Result<()> {
         let result = fixture
             .coordinator
             .runner
-            .start_deployment(durable.start(&record, &target)?);
+            .start_deployment(durable.start(&active, &target)?);
         assert_eq!(result.is_ok(), exit == 0, "command peer: {result:?}");
     }
     for entry in fs::read_dir(&commands)? {
@@ -1069,18 +1053,19 @@ fn effect_requests() -> Result<()> {
         assert_eq!(command["args"], json!(["usr-home"]));
     }
     durable.finish(false);
-    assert!(durable.start(&record, &target).is_err());
+    assert!(durable.start(&active, &target).is_err());
     fs::remove_file(helper)?;
 
     // A fresh recovery gate keeps the operation, requires new publication, and rejects old attempts.
-    let (retry, checked) = fixture.intent_plan(Some(&record), "201", record.plan.clone())?;
+    let (retry, checked) = fixture.intent_plan(Some(&record), "201", record.intent.plan.clone())?;
     let mut recovered = fixture.coordinator.publish_intent(&retry, checked)?;
-    assert!(recovered.start(&retry, &target).is_err());
+    let resumed = Deployment::new(retry.clone())?;
+    assert!(recovered.start(&resumed, &target).is_err());
     recovered.begin(&retry)?;
-    assert!(recovered.start(&record, &target).is_err());
-    assert_eq!(recovered.start(&retry, &target)?.target(), "usr-home");
+    assert!(recovered.start(&active, &target).is_err());
+    assert_eq!(recovered.start(&resumed, &target)?.target(), "usr-home");
     recovered.finish(true);
-    assert!(recovered.start(&retry, &target).is_err());
+    assert!(recovered.start(&resumed, &target).is_err());
     Ok(())
 }
 
@@ -1109,10 +1094,11 @@ fn shutdown_requests() -> Result<()> {
         stop: vec!["usr-home".parse()?],
         ..Plan::default()
     };
-    let (mut record, checked) = fixture.intent_plan(None, "300", normal)?;
+    let (record, checked) = fixture.intent_plan(None, "300", normal)?;
     let mut durable = fixture.coordinator.publish_intent(&record, checked)?;
     durable.begin(&record)?;
-    record.phase = Phase::Stopping;
+    let mut active = Deployment::new(record)?;
+    active.progress_mut().phase = Phase::Stopping;
     fixture
         .coordinator
         .runner
@@ -1121,11 +1107,11 @@ fn shutdown_requests() -> Result<()> {
     let observation = fixture
         .coordinator
         .shutdown_observation(&topology, &target)?;
-    let request = durable.shutdown(&record, &target, &observation)?;
+    let request = durable.shutdown(&active, &target, &observation)?;
     assert!(!request.forced());
     fixture.coordinator.runner.shutdown_deployment(request)?;
     durable.finish(true);
-    assert!(durable.shutdown(&record, &target, &observation).is_err());
+    assert!(durable.shutdown(&active, &target, &observation).is_err());
 
     // Review scope must include GUI clients even when start/affected lists omit them.
     let fixture = Fixture::new()?;
@@ -1151,6 +1137,7 @@ fn shutdown_requests() -> Result<()> {
         &approval,
     )?;
     let (record, checked) = fixture.intent_plan(None, "310", gui_plan)?;
+    let active = Deployment::new(record.clone())?;
     let mut durable = fixture.coordinator.publish_intent(&record, checked)?;
     durable.begin(&record)?;
     let commands = fixture.coordinator.state.join("commands");
@@ -1176,10 +1163,10 @@ fn shutdown_requests() -> Result<()> {
     fixture
         .coordinator
         .runner
-        .shutdown_deployment(durable.shutdown(&record, &target, &observed)?)?;
+        .shutdown_deployment(durable.shutdown(&active, &target, &observed)?)?;
     assert!(
         durable
-            .shutdown(&record, &"usr-home".parse()?, &observed)
+            .shutdown(&active, &"usr-home".parse()?, &observed)
             .is_err()
     );
 
@@ -1199,7 +1186,7 @@ fn shutdown_requests() -> Result<()> {
             .iter()
             .any(|row| row.name == "usr-other" && row.gui_provider.as_deref() == Some("sys-gui"))
     );
-    assert!(durable.shutdown(&record, &target, &unexpected).is_err());
+    assert!(durable.shutdown(&active, &target, &unexpected).is_err());
 
     // A declared paused peer is still a GUI client, independently of unknown-domain blocking.
     replies["commands"]["qvm-ls"][0]["stdout"] =
@@ -1213,7 +1200,7 @@ fn shutdown_requests() -> Result<()> {
         && row.needs_probe("sys-gui")
         && row.declared
         && row.gui_provider.as_deref() == Some("sys-gui")));
-    assert!(durable.shutdown(&record, &target, &paused).is_err());
+    assert!(durable.shutdown(&active, &target, &paused).is_err());
 
     // Pausing an already approved client does not remove its observation or expand authority.
     replies["commands"]["qvm-ls"][0]["stdout"] = json!("sys-gui|Running\nusr-home|Paused\n");
@@ -1221,7 +1208,7 @@ fn shutdown_requests() -> Result<()> {
     let paused = fixture
         .coordinator
         .shutdown_observation(&topology, &target)?;
-    assert!(durable.shutdown(&record, &target, &paused)?.forced());
+    assert!(durable.shutdown(&active, &target, &paused)?.forced());
 
     // Unsupported states and failed probes never become permission to dispatch.
     replies["commands"]["qvm-ls"][0]["stdout"] =
@@ -1230,7 +1217,7 @@ fn shutdown_requests() -> Result<()> {
     let uncertain = fixture
         .coordinator
         .shutdown_observation(&topology, &target)?;
-    assert!(durable.shutdown(&record, &target, &uncertain).is_err());
+    assert!(durable.shutdown(&active, &target, &uncertain).is_err());
     replies["commands"]["qvm-ls"][0]["stdout"] = json!("sys-gui|Running\nusr-home|Paused\n");
     replies["commands"]["qvm-prefs"][0]["exit"] = json!(1);
     state::save(&helpers.join("replies.json"), &replies)?;
@@ -1257,7 +1244,7 @@ fn shutdown_requests() -> Result<()> {
             .iter()
             .any(|row| row.name == "usr-other" && !row.declared)
     );
-    assert!(durable.shutdown(&record, &target, &unclassified).is_err());
+    assert!(durable.shutdown(&active, &target, &unclassified).is_err());
 
     replies["commands"]["qvm-ls"][0]["stdout"] = json!("sys-gui|Running\nusr-home|Running\n");
     state::save(&helpers.join("replies.json"), &replies)?;
@@ -1274,7 +1261,7 @@ fn shutdown_requests() -> Result<()> {
             .iter()
             .any(|row| row.name == "usr-home" && row.hard_dependent)
     );
-    assert!(durable.shutdown(&record, &target, &hard).is_err());
+    assert!(durable.shutdown(&active, &target, &hard).is_err());
     topology
         .domains
         .get_mut(&"usr-home".parse()?)
@@ -1282,12 +1269,17 @@ fn shutdown_requests() -> Result<()> {
         .netvm = VmReference::Disabled;
     let mut altered = record.clone();
     altered
+        .intent
         .plan
         .gui_reconnect
         .get_mut(&target)
         .unwrap()
         .push("sys-net".parse()?);
-    assert!(durable.shutdown(&altered, &target, &observed).is_err());
+    assert!(
+        durable
+            .shutdown(&Deployment::new(altered)?, &target, &observed)
+            .is_err()
+    );
 
     // Only the admitted GUI target has reached the process adapter so far.
     let dispatched: Vec<Value> = fs::read_dir(&commands)?
@@ -1309,24 +1301,22 @@ fn shutdown_requests() -> Result<()> {
         fixture
             .coordinator
             .runner
-            .shutdown_deployment(durable.shutdown(&record, &target, &observed)?)
+            .shutdown_deployment(durable.shutdown(&active, &target, &observed)?)
             .is_err()
     );
     durable.finish(false);
-    assert!(durable.shutdown(&record, &target, &observed).is_err());
+    assert!(durable.shutdown(&active, &target, &observed).is_err());
 
-    let (retry, checked) = fixture.intent_plan(Some(&record), "311", record.plan.clone())?;
-    assert_eq!(
-        retry.metadata.details.operation,
-        record.metadata.details.operation
-    );
+    let (retry, checked) = fixture.intent_plan(Some(&record), "311", record.intent.plan.clone())?;
+    assert_eq!(retry.intent.operation, record.intent.operation);
     let mut recovered = fixture.coordinator.publish_intent(&retry, checked)?;
-    assert!(recovered.shutdown(&retry, &target, &observed).is_err());
+    let resumed = Deployment::new(retry.clone())?;
+    assert!(recovered.shutdown(&resumed, &target, &observed).is_err());
     recovered.begin(&retry)?;
-    assert!(recovered.shutdown(&record, &target, &observed).is_err());
-    assert!(recovered.shutdown(&retry, &target, &observed)?.forced());
+    assert!(recovered.shutdown(&active, &target, &observed).is_err());
+    assert!(recovered.shutdown(&resumed, &target, &observed)?.forced());
     recovered.finish(true);
-    assert!(recovered.shutdown(&retry, &target, &observed).is_err());
+    assert!(recovered.shutdown(&resumed, &target, &observed).is_err());
     let client: GuestName = "usr-home".parse()?;
     let boot: BootId = "11111111-1111-1111-1111-111111111111".parse()?;
     let snapshots = BTreeMap::from([(
@@ -1347,10 +1337,8 @@ fn shutdown_requests() -> Result<()> {
         ],
     }});
     state::save(&helpers.join("replies.json"), &probes)?;
-    let mut details = crate::model::JournalDetails {
-        gui_reconnected: Some(fixture.coordinator.gui_verify(&snapshots)?),
-        ..Default::default()
-    };
+    let mut details = DeploymentProgress::preflight().details;
+    details.gui_reconnected = Some(fixture.coordinator.gui_verify(&snapshots)?);
     let journal = serde_json::to_value(&details)?;
     assert_eq!(
         journal["gui_reconnected"],
@@ -1390,7 +1378,7 @@ fn verified_adapter() -> Result<()> {
             .authorize(
                 &fixture.release,
                 &fixture.baseline,
-                &record.plan,
+                &record.intent.plan,
                 Some(&record),
                 false
             )?
@@ -1400,12 +1388,12 @@ fn verified_adapter() -> Result<()> {
     let checked = fixture.coordinator.authorize(
         &fixture.release,
         &fixture.baseline,
-        &record.plan,
+        &record.intent.plan,
         Some(&record),
         false,
     )?;
     let mut substituted = record.clone();
-    substituted.plan.start.push("usr-home".parse()?);
+    substituted.intent.plan.start.push("usr-home".parse()?);
     let decision = fixture
         .coordinator
         .recovery_decision(&substituted, ApplyMode::Resume)?;
@@ -1504,16 +1492,10 @@ fn verified_adapter() -> Result<()> {
 
     // The approved record cannot be exchanged under an already published token.
     let mut changed = record.clone();
-    changed.plan.start.push("sys-net".parse()?);
+    changed.intent.plan.start.push("sys-net".parse()?);
     assert!(durable.check(&changed).is_err());
     changed = record.clone();
-    changed
-        .metadata
-        .details
-        .operation
-        .as_mut()
-        .unwrap()
-        .authority = OperationAuthority::Administrative;
+    changed.intent.operation.authority = OperationAuthority::Administrative;
     assert!(durable.check(&changed).is_err());
     durable.begin(&record)?;
     assert!(durable.begin(&record).is_err());
@@ -1580,10 +1562,7 @@ fn recovery_publication() -> Result<()> {
             .coordinator
             .current()?
             .context("lost recovery intent")?;
-        assert_eq!(
-            current.metadata.details.operation,
-            old.metadata.details.operation
-        );
+        assert_eq!(current.intent.operation, old.intent.operation);
         let (next, checked) = fixture.intent(Some(&current), "102")?;
         fixture.coordinator.publish_intent(&next, checked)?;
         let (collision, checked) = fixture.intent(Some(&next), "100")?;
@@ -1672,8 +1651,7 @@ fn invalid_authority() -> Result<()> {
     );
     assert!(fixture.intent(None, "101").is_err());
     let mut wrong = record.clone();
-    wrong.metadata.details.operation.as_mut().unwrap().authority =
-        OperationAuthority::Administrative;
+    wrong.intent.operation.authority = OperationAuthority::Administrative;
     assert!(fixture.intent(Some(&wrong), "101").is_err());
     let mut manifest: Value = state::read(&fixture.release.path.join("release.json"))?;
     manifest["trashRetentionDays"] = json!(31);
@@ -1692,22 +1670,29 @@ fn damaged_records() -> Result<()> {
         .state
         .join("transactions/100/status.json");
     state::unlink(&history)?;
-    assert_eq!(fixture.coordinator.record(&record.id)?.id, record.id);
+    assert_eq!(
+        fixture.coordinator.record(&record.intent.id)?.intent.id,
+        record.intent.id
+    );
     assert!(
         fixture
             .coordinator
             .release_inventory()?
-            .contains_key(record.release.as_str())
+            .contains_key(record.intent.release.as_str())
     );
     fixture.coordinator.persist(&record)?;
     let mut old = record.clone();
-    old.phase = Phase::Failed;
+    old.progress.phase = Phase::Failed;
     state::save(&history, &old)?;
     assert_eq!(
-        fixture.coordinator.record(&record.id)?.phase,
+        fixture
+            .coordinator
+            .record(&record.intent.id)?
+            .progress
+            .phase,
         Phase::Preflight
     );
-    old.release = "/different/candidate".parse()?;
+    old.intent.release = "/different/candidate".parse()?;
     state::save(&history, &old)?;
     assert!(fixture.coordinator.current().is_err());
     fs::write(&history, b"{")?;
@@ -1715,7 +1700,10 @@ fn damaged_records() -> Result<()> {
     state::save(&history, &record)?;
     let latest = fixture.coordinator.state.join("latest.json");
     state::unlink(&latest)?;
-    assert_eq!(fixture.coordinator.current()?.unwrap().id, record.id);
+    assert_eq!(
+        fixture.coordinator.current()?.unwrap().intent.id,
+        record.intent.id
+    );
     state::unlink(&fixture.coordinator.state.join(DEPLOYMENT_INTENT))?;
     assert!(fixture.coordinator.current().is_err());
     fs::write(&latest, b"{")?;
@@ -1796,7 +1784,14 @@ fn configuration_requests() -> Result<()> {
     fs::write("/etc/airlock/review-required", "")?;
 
     let (record, checked) = fixture.intent_plan(None, "310", plan)?;
+    let mut lock = MachineLock::acquire(
+        &fixture.coordinator.state,
+        "Configuration",
+        "Test configuration entry",
+        MachineOperation::Apply,
+    )?;
     let mut durable = fixture.coordinator.publish_intent(&record, checked)?;
+    let mut deployment = Deployment::new(record)?;
     let helpers = Path::new("/var/lib/airlock/helpers");
     fs::create_dir_all(helpers)?;
     let peer = std::env::var_os("AIRLOCK_TEST_PEER_BIN").context("missing native command peer")?;
@@ -1825,21 +1820,29 @@ fn configuration_requests() -> Result<()> {
     state::save(&replies_path, &replies)?;
     assert!(
         durable
-            .enter_configuration(&fixture.coordinator, &record)
+            .enter_configuration(&fixture.coordinator, &mut deployment, &mut lock)
             .is_err()
     );
-    durable.begin(&record)?;
+    durable.begin(deployment.record())?;
     durable.require_stopped_for_retirement(&fixture.coordinator)?;
     replies["commands"]["qvm-ls"][0]["stdout"] = json!("usr-home|Running\n");
     state::save(&replies_path, &replies)?;
     assert!(
         durable
-            .enter_configuration(&fixture.coordinator, &record)
+            .enter_configuration(&fixture.coordinator, &mut deployment, &mut lock)
             .is_err_and(|error| error.to_string().contains("shutdown is incomplete"))
+    );
+    assert_eq!(
+        fixture.coordinator.current()?.unwrap().progress.phase,
+        Phase::Preflight
     );
     replies["commands"]["qvm-ls"][0]["stdout"] = json!("usr-home|Halted\n");
     state::save(&replies_path, &replies)?;
-    let permission = durable.enter_configuration(&fixture.coordinator, &record)?;
+    let permission =
+        durable.enter_configuration(&fixture.coordinator, &mut deployment, &mut lock)?;
+    let published = fixture.coordinator.current()?.unwrap();
+    assert_eq!(published.progress.phase, Phase::Configuring);
+    assert_eq!(permission.attempt(), &published.intent.id);
     let commands = fixture.coordinator.state.join("commands");
     fixture
         .coordinator
@@ -1848,7 +1851,7 @@ fn configuration_requests() -> Result<()> {
     fixture
         .coordinator
         .runner
-        .create_deployment(permission.create(&record, 0, false)?.unwrap())?;
+        .create_deployment(permission.create(0, false)?.unwrap())?;
     for (kind, setting) in [
         (airlock_deployment_core::configuration::Kind::Property, 1),
         (airlock_deployment_core::configuration::Kind::Feature, 0),
@@ -1865,16 +1868,14 @@ fn configuration_requests() -> Result<()> {
             explicit: true,
             power: airlock_deployment_core::inventory::PowerState::classify("Halted"),
         };
-        let request = permission
-            .setting(&record, selection, &observation)?
-            .unwrap();
+        let request = permission.setting(selection, &observation)?.unwrap();
         fixture.coordinator.runner.setting_deployment(request)?;
     }
     assert_eq!(fs::read_dir(commands)?.count(), 4);
     durable.finish(false);
     assert!(
         durable
-            .enter_configuration(&fixture.coordinator, &record)
+            .enter_configuration(&fixture.coordinator, &mut deployment, &mut lock)
             .is_err()
     );
     Ok(())

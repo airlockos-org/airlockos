@@ -7,10 +7,7 @@ use super::{
     wire::{QubesScalar, SetupBackend, TopologyDomains},
     *,
 };
-use crate::{
-    model::{Record, VmReference},
-    process::Runner,
-};
+use crate::{model::VmReference, process::Runner};
 use airlock_deployment_core::configuration::{self, Definition, Helper, Kind, Setting};
 use serde::Deserialize;
 use std::{collections::BTreeMap, ffi::OsString, path::Path, time::Duration};
@@ -281,7 +278,6 @@ fn resolve(
 
 type Deployment<'a> = (
     &'a crate::coordinator::approval::Configuring<'a>,
-    &'a Record,
     &'a airlock_deployment_core::storage::staging::StagedGenerations,
 );
 
@@ -309,10 +305,9 @@ enum Mode<'a> {
 pub(crate) fn apply_deployment(
     runner: &Runner,
     configuration: &crate::coordinator::approval::Configuring<'_>,
-    record: &Record,
     staged: &airlock_deployment_core::storage::staging::StagedGenerations,
 ) -> Result<()> {
-    apply_inner(runner, Mode::Deployment((configuration, record, staged)))
+    apply_inner(runner, Mode::Deployment((configuration, staged)))
 }
 
 /// Reconcile one domain selected by local setup using its own apply policy.
@@ -372,7 +367,7 @@ fn apply_inner(runner: &Runner, mode: Mode<'_>) -> Result<()> {
             .unwrap_or_else(|| "/var/log/airlock".into())
     };
     let run: crate::model::TransactionId = deployment
-        .map(|(_, record, _)| record.id.clone())
+        .map(|(authority, _)| authority.attempt().clone())
         .map_or_else(
             || {
                 std::env::var("AIRLOCK_SETUP_RUN_ID")
@@ -394,8 +389,8 @@ fn apply_inner(runner: &Runner, mode: Mode<'_>) -> Result<()> {
             &["--raw-data", "--fields", "NAME", "--no-spinner"],
         )?;
         let exists = registered.lines().any(|name| name == definition.name);
-        if let Some((authority, record, _)) = deployment {
-            if let Some(request) = authority.create(record, index, exists)? {
+        if let Some((authority, _)) = deployment {
+            if let Some(request) = authority.create(index, exists)? {
                 runner.create_deployment(request)?;
                 event(
                     &log,
@@ -430,9 +425,9 @@ fn apply_inner(runner: &Runner, mode: Mode<'_>) -> Result<()> {
     // retain their existing provider-first orchestration in the setup adapter.
     for (index, definition) in scoped {
         let backend = match mode {
-            Mode::Deployment((authority, record, staged)) => super::backend::apply_deployment(
-                authority, record, staged, index, definition, &log,
-            )?,
+            Mode::Deployment((authority, staged)) => {
+                super::backend::apply_deployment(authority, staged, index, definition, &log)?
+            }
             Mode::Boot(_, selected) => {
                 super::backend::apply_boot(selected, definition, &log, apply)?
             }
@@ -497,7 +492,7 @@ fn apply_inner(runner: &Runner, mode: Mode<'_>) -> Result<()> {
                 )?;
             }
         }
-        if let Some((authority, record, _)) = deployment {
+        if let Some((authority, _)) = deployment {
             ensure!(
                 authority
                     .device_definitions()
@@ -505,7 +500,7 @@ fn apply_inner(runner: &Runner, mode: Mode<'_>) -> Result<()> {
                     .is_some_and(|d| d.name == definition.name),
                 "device/configuration index identity differs"
             );
-            super::devices::apply_deployment(runner, authority, record, index, &log)?;
+            super::devices::apply_deployment(runner, authority, index, &log)?;
             task_completed(
                 &log,
                 definition,
@@ -677,7 +672,7 @@ fn reconcile_setting(
     let property = matches!(selection.kind, Kind::Property)
         && matches!(setting.name.as_str(), "netvm" | "guivm");
     let explicit = !property || (apply && explicit_property(&definition.name, &setting.name)?);
-    if let Some((authority, record, _)) = deployment {
+    if let Some((authority, _)) = deployment {
         let raw = runner.text(
             "qvm-ls",
             &["--raw-data", "--fields", "NAME,STATE", "--no-spinner"],
@@ -692,7 +687,6 @@ fn reconcile_setting(
         let kind = selection.kind;
         if let Some(request) = authority
             .setting(
-                record,
                 selection,
                 &configuration::SettingObservation {
                     name,

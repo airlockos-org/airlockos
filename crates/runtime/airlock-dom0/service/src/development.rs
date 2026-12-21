@@ -223,8 +223,8 @@ airlock artifact send --domain usr-assistant --system {system} --closure-source 
         schema: PoolAdmissionSmoke::SCHEMA.into(),
         status: "passed".into(),
         admission,
-        apply_phase: apply.phase,
-        rollback_phase: rollback.phase,
+        apply_phase: apply.progress.phase,
+        rollback_phase: rollback.progress.phase,
         sentinel_preserved: true,
     })
 }

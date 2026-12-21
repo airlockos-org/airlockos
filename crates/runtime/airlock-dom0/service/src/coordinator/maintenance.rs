@@ -318,7 +318,7 @@ impl Coordinator {
         }
 
         for record in self.deployment_records()? {
-            for saved in staging::retained_snapshots(&record)? {
+            for saved in staging::retained_snapshots(&record.intent)? {
                 let state = self.protection_state(saved.release.as_str())?;
                 if matches!(state, ReleaseState::Present) {
                     let release = Release::load(saved.release.as_path())?;
@@ -346,7 +346,7 @@ impl Coordinator {
                 }
                 journals.push(JournalSource {
                     state,
-                    entries: staging::snapshot(&saved)?.entries,
+                    entries: staging::snapshot(saved)?.entries,
                 });
             }
         }
@@ -362,15 +362,14 @@ impl Coordinator {
         let current = self.current()?;
         let mut records = Vec::new();
         for path in entries(&self.state.join("transactions"))? {
-            if current
-                .as_ref()
-                .is_some_and(|r| path.file_name().and_then(|n| n.to_str()) == Some(r.id.as_str()))
-            {
+            if current.as_ref().is_some_and(|r| {
+                path.file_name().and_then(|n| n.to_str()) == Some(r.intent.id.as_str())
+            }) {
                 continue;
             }
             let record: Record = state::read(&path.join("status.json"))?;
             ensure!(
-                path.file_name().and_then(|n| n.to_str()) == Some(record.id.as_str()),
+                path.file_name().and_then(|n| n.to_str()) == Some(record.intent.id.as_str()),
                 "transaction identity differs from history filename"
             );
             records.push(record);
@@ -417,12 +416,13 @@ impl Coordinator {
     pub(super) fn release_inventory(&self) -> Result<BTreeMap<String, Vec<String>>> {
         let mut releases: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for record in self.deployment_records()? {
-            releases.entry(record.release.to_string()).or_default();
-            releases.entry(record.previous.to_string()).or_default();
-            if let Some(DeploymentOperation {
-                authority: OperationAuthority::Reviewed { release, .. },
-                ..
-            }) = &record.metadata.details.operation
+            releases
+                .entry(record.intent.release.to_string())
+                .or_default();
+            releases
+                .entry(record.intent.previous.to_string())
+                .or_default();
+            if let OperationAuthority::Reviewed { release, .. } = &record.intent.operation.authority
             {
                 releases.entry(release.to_string()).or_default();
             }
@@ -461,7 +461,7 @@ impl Coordinator {
                     let status = self.state.join("transactions").join(id).join("status.json");
                     if let Some(record) = state::optional::<Record>(&status)? {
                         releases
-                            .entry(record.release.to_string())
+                            .entry(record.intent.release.to_string())
                             .or_default()
                             .push(name.into());
                     }
@@ -625,14 +625,17 @@ impl Coordinator {
             blockers.insert("explicitly retained rollback choice".into());
         }
         for record in self.deployment_records()? {
-            let reviewed = record.metadata.details.operation.as_ref().is_some_and(|o| matches!(&o.authority, OperationAuthority::Reviewed { release: approved, .. } if approved.as_str() == release));
-            if !record.phase.verified()
-                && record.metadata.details.recovered_by.is_none()
-                && (record.release.as_str() == release
-                    || record.previous.as_str() == release
+            let reviewed = matches!(&record.intent.operation.authority, OperationAuthority::Reviewed { release: approved, .. } if approved.as_str() == release);
+            if !record.progress.phase.verified()
+                && record.progress.details.recovered_by.is_none()
+                && (record.intent.release.as_str() == release
+                    || record.intent.previous.as_str() == release
                     || reviewed)
             {
-                blockers.insert(format!("unfinished transaction {}", record.id.as_str()));
+                blockers.insert(format!(
+                    "unfinished transaction {}",
+                    record.intent.id.as_str()
+                ));
             }
         }
         for record in trash.values() {
@@ -978,9 +981,9 @@ impl Coordinator {
         let status = self.current()?.context("missing deployment journal")?;
         let r = Release::load(selected.release.as_path())?;
         ensure!(
-            status.id == selected.transaction
-                && status.phase == Phase::Complete
-                && status.release == selected.release
+            status.intent.id == selected.transaction
+                && status.progress.phase == Phase::Complete
+                && status.intent.release == selected.release
                 && state::host()? == r.manifest.host
                 && request.key.as_str() == state::release_key(&r)?,
             "cleanup must wait for selected generation verification"

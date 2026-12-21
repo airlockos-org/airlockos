@@ -349,13 +349,12 @@ pub(crate) fn apply_boot(
 /// Run native deployment backend reconciliation inside the coordinator, with typed effect gates.
 pub(crate) fn apply_deployment(
     authority: &crate::coordinator::approval::Configuring<'_>,
-    record: &crate::model::Record,
     staged: &verified::staging::StagedGenerations,
     index: usize,
     definition: &airlock_deployment_core::configuration::Definition,
     log: &Path,
 ) -> Result<Option<super::report::SetupReport>> {
-    let Some(staged_backend) = authority.staged_storage(record, index, staged)? else {
+    let Some(staged_backend) = authority.staged_storage(index, staged)? else {
         return Ok(None);
     };
     let backend = staged_backend.backend();
@@ -371,7 +370,7 @@ pub(crate) fn apply_deployment(
         log,
         &definition.name,
         super::report::Adapter::Backend,
-        &record.id,
+        authority.attempt(),
     )?;
     let mut session = Session::at(
         Path::new(&helper.topology),
@@ -382,7 +381,7 @@ pub(crate) fn apply_deployment(
     )?;
     // Native deployment carries its checked selection in memory, without ambient staging input.
     session.staged = None;
-    session.result.run_id = record.id.clone();
+    session.result.run_id = authority.attempt().clone();
     session.result.task = Some(super::report::tasks::Task::Vm {
         domain: definition.name.parse()?,
         kind: super::report::tasks::Kind::Backend,

@@ -117,6 +117,8 @@ pub(super) struct AuthorizedDeployment {
 
 /// Configuration requests for an executing attempt whose required VMs were observed stopped.
 pub(crate) struct Configuring<'a> {
+    // Journal bound to this permission when the halted inventory was checked.
+    deployment: &'a Deployment,
     // Companion device, storage and PCI plans retained by this same attempt.
     authority: &'a DurableAuthorization,
     // Verified entry permission borrowing the operation and its retained VM configuration.
@@ -124,10 +126,18 @@ pub(crate) struct Configuring<'a> {
 }
 
 impl Configuring<'_> {
+    /// Identify this configuration run in setup reports.
+    pub(crate) fn attempt(&self) -> &TransactionId {
+        &self.deployment.intent().id
+    }
+
+    pub(super) fn intent(&self) -> &DeploymentIntent {
+        self.deployment.intent()
+    }
+
     /// Backend setup consumes the accepted in-memory staging result, never a raw map.
     pub(crate) fn staged_storage<'a>(
         &'a self,
-        record: &Record,
         index: usize,
         staged: &'a airlock_deployment_core::storage::staging::StagedGenerations,
     ) -> Result<Option<airlock_deployment_core::storage::staging::StagedBackend<'a>>> {
@@ -146,7 +156,7 @@ impl Configuring<'_> {
             .storage
             .select_staged(
                 &self.authority.operation,
-                &effect_context(record)?,
+                self.deployment.context(),
                 staged,
                 index,
             )
@@ -162,7 +172,6 @@ impl Configuring<'_> {
     /// Select a declaration from its checked VM/assignment indices and named hardware observations.
     pub(crate) fn device_explicit<'a>(
         &'a self,
-        record: &Record,
         vm: usize,
         assignment: usize,
         hardware: &'a airlock_deployment_core::pci::Device,
@@ -173,7 +182,7 @@ impl Configuring<'_> {
             .devices
             .explicit(
                 &self.authority.operation,
-                &effect_context(record)?,
+                self.deployment.context(),
                 vm,
                 assignment,
                 hardware,
@@ -185,7 +194,6 @@ impl Configuring<'_> {
     /// Automatic discovery still requires original scope, executing intent and eligible network hardware.
     pub(crate) fn device_automatic<'a>(
         &'a self,
-        record: &Record,
         vm: usize,
         hardware: &'a airlock_deployment_core::pci::Device,
         observed: &airlock_deployment_core::devices::Observation,
@@ -195,7 +203,7 @@ impl Configuring<'_> {
             .devices
             .automatic(
                 &self.authority.operation,
-                &effect_context(record)?,
+                self.deployment.context(),
                 vm,
                 hardware,
                 observed,
@@ -206,7 +214,6 @@ impl Configuring<'_> {
     /// Bind the complete observed handoff to the original endpoint fields and executing gate.
     pub(super) fn pci<'a>(
         &'a self,
-        record: &Record,
         observed: &'a airlock_deployment_core::pci::CheckedObservation,
     ) -> Result<airlock_deployment_core::pci::Handoff<'a>> {
         self.authority
@@ -214,7 +221,7 @@ impl Configuring<'_> {
             .pci
             .execution(
                 &self.authority.operation,
-                &effect_context(record)?,
+                self.deployment.context(),
                 observed,
             )
             .context("PCI handoff differs from the checked plan or durable execution context")
@@ -228,35 +235,32 @@ impl Configuring<'_> {
     /// Select VM creation from the retained definition and current durable operation.
     pub(crate) fn create<'a>(
         &'a self,
-        record: &Record,
         index: usize,
         exists: bool,
     ) -> Result<Option<airlock_deployment_core::configuration::CreateRequest<'a>>> {
         self.configuration
-            .create(&effect_context(record)?, index, exists)
+            .create(self.deployment.context(), index, exists)
             .map_err(|denial| anyhow::anyhow!("configuration creation denied: {denial:?}"))
     }
 
     /// Admit only a declared key/value for the observed halted VM.
     pub(crate) fn setting<'a>(
         &'a self,
-        record: &Record,
         selection: airlock_deployment_core::configuration::Selection,
         observation: &airlock_deployment_core::configuration::SettingObservation,
     ) -> Result<Option<airlock_deployment_core::configuration::SettingRequest<'a>>> {
         self.configuration
-            .setting(&effect_context(record)?, selection, observation)
+            .setting(self.deployment.context(), selection, observation)
             .map_err(|denial| anyhow::anyhow!("configuration setting denied: {denial:?}"))
     }
 
     /// Global preparation/finish and legacy compatibility retain the complete checked namespace.
     pub(super) fn batch<'a>(
         &'a self,
-        record: &Record,
         phase: airlock_deployment_core::configuration::SetupPhase,
     ) -> Result<airlock_deployment_core::configuration::BatchRequest<'a>> {
         self.configuration
-            .batch(&effect_context(record)?, phase)
+            .batch(self.deployment.context(), phase)
             .map_err(|denial| anyhow::anyhow!("configuration batch denied: {denial:?}"))
     }
 }
@@ -277,17 +281,20 @@ impl DurableAuthorization {
     pub(super) fn enter_configuration<'a>(
         &'a self,
         coordinator: &Coordinator,
-        record: &Record,
+        deployment: &'a mut Deployment,
+        lock: &mut MachineLock,
     ) -> Result<Configuring<'a>> {
         let running = coordinator.running_for_quiescence()?;
-        let configuration = self.effects.configuration.enter(&self.operation, &effect_context(record)?, &running)
+        let configuration = self.effects.configuration.enter(&self.operation, deployment.context(), &running)
             .map_err(|denial| match denial {
                 airlock_deployment_core::configuration::Denial::Running => anyhow::anyhow!(
                     "deployment VM state changed or shutdown is incomplete; reconcile before configuration"
                 ),
                 other => anyhow::anyhow!("configuration entry denied: {other:?}"),
             })?;
+        coordinator.publish_phase(deployment, Phase::Configuring, lock)?;
         Ok(Configuring {
+            deployment,
             authority: self,
             configuration,
         })
@@ -296,16 +303,16 @@ impl DurableAuthorization {
     /// Enter storage execution only with selections captured before this intent was published.
     pub(super) fn activate_pinned(
         &self,
-        record: &Record,
+        deployment: &Deployment,
         pinned: airlock_deployment_core::storage::staging::persistence::PinnedGenerations,
     ) -> Result<airlock_deployment_core::storage::staging::StagedGenerations> {
         self.effects
             .storage
             .activate_pinned(
                 &self.operation,
-                &effect_context(record)?,
+                deployment.context(),
                 pinned,
-                &super::staging::current_snapshot(record)?,
+                &super::staging::current_snapshot(deployment.intent())?,
             )
             .context("pinned generations differ from published execution intent")
     }
@@ -313,20 +320,20 @@ impl DurableAuthorization {
     /// Pin only a baseline and transaction/VM root selected by the checked retirement plan.
     pub(super) fn retirement_pin<'a>(
         &'a self,
-        record: &Record,
+        deployment: &Deployment,
         index: usize,
         receipt: &airlock_deployment_core::retirement::Receipt,
     ) -> Result<airlock_deployment_core::retirement::RetirementPin<'a>> {
         self.effects
             .retirements
-            .pin(&self.operation, &effect_context(record)?, index, receipt)
+            .pin(&self.operation, deployment.context(), index, receipt)
             .context("retirement baseline pin denied")
     }
 
     /// Select reversible retirement/restoration with exact trash, VM and storage identities.
     pub(super) fn retirement<'a>(
         &'a self,
-        record: &Record,
+        deployment: &Deployment,
         index: usize,
         kind: airlock_deployment_core::retirement::Kind,
         receipt: &'a airlock_deployment_core::retirement::Receipt,
@@ -338,7 +345,7 @@ impl DurableAuthorization {
         };
         plan.request(
             &self.operation,
-            &effect_context(record)?,
+            deployment.context(),
             index,
             receipt,
             observed,
@@ -349,25 +356,25 @@ impl DurableAuthorization {
     /// Select only a retained host operation under the unchanged executing deployment.
     pub(super) fn host<'a>(
         &'a self,
-        record: &Record,
+        deployment: &Deployment,
         action: airlock_deployment_core::host::Action,
     ) -> Result<airlock_deployment_core::host::HostRequest<'a>> {
         self.effects
             .host
-            .request(&self.operation, &effect_context(record)?, action)
+            .request(&self.operation, deployment.context(), action)
             .context("host execution authority differs or is not executing")
     }
 
     /// Candidate boot effects require the checked result from this exact durable context.
     pub(super) fn host_checked<'a>(
         &'a self,
-        record: &Record,
+        deployment: &Deployment,
         action: airlock_deployment_core::host::Action,
         receipt: &'a airlock_deployment_core::host::CheckedGeneration,
     ) -> Result<airlock_deployment_core::host::HostRequest<'a>> {
         self.effects
             .host
-            .request_checked(&self.operation, &effect_context(record)?, action, receipt)
+            .request_checked(&self.operation, deployment.context(), action, receipt)
             .context("checked host generation or execution authority differs")
     }
 
@@ -375,18 +382,18 @@ impl DurableAuthorization {
     pub(super) fn save_host_binding<'a>(
         &'a self,
         runner: &crate::process::Runner,
-        record: &Record,
+        deployment: &Deployment,
         release: &Release,
         host: &'a airlock_deployment_core::host::CheckedGeneration,
         verified: &'a super::verification::VerifiedDeployment,
     ) -> Result<crate::process::SavedHostBoot<'a>> {
-        let target = super::staging::target(&record.release, release.fingerprint())?;
+        let target = super::staging::target(&deployment.intent().release, release.fingerprint())?;
         let request = self
             .effects
             .host
             .bind_verified(
                 &self.operation,
-                &effect_context(record)?,
+                deployment.context(),
                 host,
                 verified.guests(),
                 &target,
@@ -401,34 +408,29 @@ impl DurableAuthorization {
     /// Select an exact approved private-copy pair; uncertainty never returns a clone request.
     pub(super) fn copy<'a>(
         &'a self,
-        record: &Record,
+        deployment: &Deployment,
         index: usize,
         receipt: &airlock_deployment_core::copy::Receipt,
         observed: &'a airlock_deployment_core::copy::Observation,
     ) -> Result<Option<airlock_deployment_core::copy::CopyIntent<'a>>> {
-        self.effects.copies.prepare(&self.operation, &effect_context(record)?, index, receipt, observed)
+        self.effects.copies.prepare(&self.operation, deployment.context(), index, receipt, observed)
             .map_err(|denial| anyhow::anyhow!("private copy denied: {denial:?}; uncertain copies require explicit reconciliation"))
     }
 
     /// Request a shutdown mode selected from the immutable checked plan and fresh observations.
     pub(super) fn shutdown<'a>(
         &'a self,
-        record: &Record,
+        deployment: &Deployment,
         name: &GuestName,
         observation: &ShutdownObservation,
     ) -> Result<ShutdownRequest<'a>> {
-        let operation = record
-            .metadata
-            .details
-            .operation
-            .as_ref()
-            .context("missing durable operation")?;
+        let context = deployment.context();
         self.operation
             .shutdown(
-                &AttemptId::new(record.id.as_str().to_owned()),
-                &OperationId::new(operation.id.as_str().to_owned()),
-                &AuthorityBinding::new(serde_json::to_string(&operation.authority)?),
-                &PlanBinding::new(record_plan_binding(record)?),
+                &context.attempt,
+                &context.operation,
+                &context.authority,
+                &context.plan,
                 name.as_str().to_owned(),
                 observation,
             )
@@ -438,21 +440,16 @@ impl DurableAuthorization {
     /// Request the exact planned VM only while its own durable intent is executing.
     pub(super) fn start<'a>(
         &'a self,
-        record: &Record,
+        deployment: &Deployment,
         name: &GuestName,
     ) -> Result<StartRequest<'a>> {
-        let operation = record
-            .metadata
-            .details
-            .operation
-            .as_ref()
-            .context("missing durable operation")?;
+        let context = deployment.context();
         self.operation
             .request(
-                &AttemptId::new(record.id.as_str().to_owned()),
-                &OperationId::new(operation.id.as_str().to_owned()),
-                &AuthorityBinding::new(serde_json::to_string(&operation.authority)?),
-                &PlanBinding::new(record_plan_binding(record)?),
+                &context.attempt,
+                &context.operation,
+                &context.authority,
+                &context.plan,
                 name.as_str().to_owned(),
             )
             .context("VM start differs from the authorized executing intent")
@@ -461,7 +458,7 @@ impl DurableAuthorization {
     pub(super) fn check(&self, record: &Record) -> Result<()> {
         ensure!(
             self.operation.permits(
-                &AttemptId::new(record.id.as_str().to_owned()),
+                &AttemptId::new(record.intent.id.as_str().to_owned()),
                 &IntentBinding::new(state::digest(&serde_json::to_value(record)?)?)
             ),
             "durable authorization intent differs or is not ready"
@@ -475,7 +472,7 @@ impl DurableAuthorization {
             .inspect_err(|_| self.operation.advance(Event::Interrupted))?;
         ensure!(
             self.operation.begin(
-                &AttemptId::new(record.id.as_str().to_owned()),
+                &AttemptId::new(record.intent.id.as_str().to_owned()),
                 &IntentBinding::new(state::digest(&serde_json::to_value(record)?)?)
             ),
             "durable authorization is not ready"
@@ -559,21 +556,16 @@ impl AuthorizedDeployment {
     }
 }
 
-/// Re-extract immutable operation identities from the journal at every effect request.
+/// Bind an attempt to the exact reviewed inputs used for pinning and execution.
 pub(super) fn effect_context(
-    record: &Record,
+    intent: &DeploymentIntent,
 ) -> Result<airlock_deployment_core::operation::ExecutionContext> {
-    let operation = record
-        .metadata
-        .details
-        .operation
-        .as_ref()
-        .context("missing durable operation")?;
+    let operation = &intent.operation;
     Ok(airlock_deployment_core::operation::ExecutionContext {
-        attempt: AttemptId::new(record.id.as_str().to_owned()),
+        attempt: AttemptId::new(intent.id.as_str().to_owned()),
         operation: OperationId::new(operation.id.as_str().to_owned()),
         authority: AuthorityBinding::new(serde_json::to_string(&operation.authority)?),
-        plan: PlanBinding::new(record_plan_binding(record)?),
+        plan: PlanBinding::new(record_plan_binding(intent)?),
     })
 }
 
@@ -639,15 +631,14 @@ fn plan_binding(
 }
 
 /// Project only immutable execution inputs; phase and outcome observations may change.
-pub(super) fn record_plan_binding(record: &Record) -> Result<String> {
-    let native = &record.metadata.origin;
+pub(super) fn record_plan_binding(intent: &DeploymentIntent) -> Result<String> {
     plan_binding(
-        record.release.as_path(),
-        record.previous.as_path(),
-        &native.release_fingerprint,
-        &native.previous_fingerprint,
-        &record.revision,
-        &record.plan,
+        intent.release.as_path(),
+        intent.previous.as_path(),
+        &intent.release_fingerprint,
+        &intent.previous_fingerprint,
+        &intent.revision,
+        &intent.plan,
     )
 }
 
@@ -717,9 +708,7 @@ fn check_review(
             .as_ref()
             .map(|a| a.domain.as_str()),
         baseline: baseline.map(|v| v.as_str()),
-        previous_operation: previous
-            .and_then(|r| r.metadata.details.operation.as_ref())
-            .map(|o| o.id.as_str()),
+        previous_operation: previous.map(|r| r.intent.operation.id.as_str()),
     };
     let checked = AuthorizedPlan::reviewed(
         &review,
@@ -904,15 +893,9 @@ impl Coordinator {
     ) -> Result<(AuthorizedPlan, OperationAuthority, ApprovalRecord)> {
         let recovery_release = previous
             .map(|old| {
-                let path = match old
-                    .metadata
-                    .details
-                    .operation
-                    .as_ref()
-                    .map(|o| &o.authority)
-                {
-                    Some(OperationAuthority::Reviewed { release, .. }) => release,
-                    _ => &old.release,
+                let path = match &old.intent.operation.authority {
+                    OperationAuthority::Reviewed { release, .. } => release,
+                    _ => &old.intent.release,
                 };
                 Release::load(path.as_path())
             })
@@ -977,28 +960,23 @@ impl Coordinator {
         authorization: AuthorizedDeployment,
         save: &mut impl FnMut(&Path, IntentWrite<'_>) -> Result<()>,
     ) -> Result<DurableAuthorization> {
-        super::staging::current_snapshot(record)?;
-        let operation = record
-            .metadata
-            .details
-            .operation
-            .as_ref()
-            .context("missing durable operation")?;
+        super::staging::current_snapshot(&record.intent)?;
+        let operation = &record.intent.operation;
         ensure!(
             operation.authority == authorization.authority,
             "intent authority differs"
         );
         ensure!(
-            record.phase == Phase::Preflight,
+            record.progress.phase == Phase::Preflight,
             "intent must precede activation"
         );
         let mut durable = authorization
             .operation
             .publication(
-                &AttemptId::new(record.id.as_str().to_owned()),
+                &AttemptId::new(record.intent.id.as_str().to_owned()),
                 &OperationId::new(operation.id.as_str().to_owned()),
                 &AuthorityBinding::new(serde_json::to_string(&operation.authority)?),
-                &PlanBinding::new(record_plan_binding(record)?),
+                &PlanBinding::new(record_plan_binding(&record.intent)?),
                 IntentBinding::new(state::digest(&serde_json::to_value(record)?)?),
             )
             .context("authorized operation or plan differs from intent")?;

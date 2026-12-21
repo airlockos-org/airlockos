@@ -190,18 +190,19 @@ pub(crate) fn plan(root: &Path) -> Result<RetentionPlan> {
         for entry in fs::read_dir(directory)? {
             let p = entry?.path().join("status.json");
             let record: Record = state::read(&p)?;
-            if record.phase != Phase::Complete || pruned(root, &record.release)? {
+            if record.progress.phase != Phase::Complete || pruned(root, &record.intent.release)? {
                 continue;
             }
 
-            let r = Release::load(record.release.as_path())?;
-            if record.host_running.as_ref() != Some(&r.manifest.host) {
+            let r = Release::load(record.intent.release.as_path())?;
+            if record.progress.host_running.as_ref() != Some(&r.manifest.host) {
                 continue;
             }
 
             let stamp = record
+                .progress
                 .generation_verified_at
-                .or(record.verified_at)
+                .or(record.progress.verified_at)
                 .context("complete transaction has no verification timestamp")?;
             ensure!(
                 stamp.is_finite() && stamp > 0.0 && stamp <= now + 60.0,
@@ -216,7 +217,7 @@ pub(crate) fn plan(root: &Path) -> Result<RetentionPlan> {
                 history.insert(
                     key,
                     VerifiedGeneration {
-                        release: record.release,
+                        release: record.intent.release,
                         first_verified_at: stamp,
                     },
                 );

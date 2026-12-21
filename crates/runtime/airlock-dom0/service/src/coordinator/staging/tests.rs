@@ -18,25 +18,49 @@ fn record() -> Record {
     })).unwrap()
 }
 
+/// A lagging copy may differ in diagnostics, but even the other endpoint's pins must agree.
+#[test]
+fn journal_identity_includes_retained_pins_and_excludes_progress() -> Result<()> {
+    let previous = record();
+    let mut attempt = Deployment::new(previous.clone())?;
+    let progress = attempt.progress_mut();
+    progress.phase = Phase::Failed;
+    progress.details.failed_phase = Some(Phase::Staging);
+    progress.details.error = Some("stage interrupted".into());
+    let mut latest: Record = serde_json::from_value(serde_json::to_value(attempt.record())?)?;
+    Coordinator::same_intent(&previous, &latest)?;
+
+    latest.intent.guest_generations[1]
+        .entries
+        .push(GuestGenerationEntry::NonNative {
+            domain: "usr-home".parse()?,
+        });
+    assert!(Coordinator::same_intent(&previous, &latest).is_err());
+    Ok(())
+}
+
 /// Rollback changes direction, without dropping or rewriting either original target snapshot.
 #[test]
 fn both_endpoints_survive_direction_changes() -> Result<()> {
     let mut r = record();
-    let original = serde_json::to_value(retained_snapshots(&r)?)?;
+    let original = serde_json::to_value(retained_snapshots(&r.intent)?)?;
     assert_eq!(
-        current_snapshot(&r)?.target,
-        target(&r.release, &"a".repeat(64).parse()?)?
+        current_snapshot(&r.intent)?.target,
+        target(&r.intent.release, &"a".repeat(64).parse()?)?
     );
-    std::mem::swap(&mut r.release, &mut r.previous);
-    let native = &mut r.metadata.origin;
+    std::mem::swap(&mut r.intent.release, &mut r.intent.previous);
+    let native = &mut r.intent;
     std::mem::swap(
         &mut native.release_fingerprint,
         &mut native.previous_fingerprint,
     );
-    assert_eq!(serde_json::to_value(retained_snapshots(&r)?)?, original);
     assert_eq!(
-        current_snapshot(&r)?.target,
-        target(&r.release, &"b".repeat(64).parse()?)?
+        serde_json::to_value(retained_snapshots(&r.intent)?)?,
+        original
+    );
+    assert_eq!(
+        current_snapshot(&r.intent)?.target,
+        target(&r.intent.release, &"b".repeat(64).parse()?)?
     );
     Ok(())
 }
@@ -54,7 +78,7 @@ fn invalid_endpoint_registry_fails_closed() {
         "empty",
     ] {
         let mut r = record();
-        let s = r.metadata.details.guest_generations.as_mut().unwrap();
+        let s = &mut r.intent.guest_generations;
         match change {
             "operation" => s[0].operation.id = "999".to_owned().try_into().unwrap(),
             "authority" => s[0].operation.authority = OperationAuthority::Administrative,
@@ -66,6 +90,6 @@ fn invalid_endpoint_registry_fails_closed() {
             }
             _ => s.clear(),
         }
-        assert!(current_snapshot(&r).is_err(), "accepted {change}");
+        assert!(current_snapshot(&r.intent).is_err(), "accepted {change}");
     }
 }

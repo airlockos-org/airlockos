@@ -69,14 +69,15 @@ impl Coordinator {
     pub(super) fn review_baseline(&self) -> Result<(Release, BaselineFingerprint)> {
         if let Some(latest) = self.current()? {
             ensure!(
-                latest.phase == Phase::Complete,
+                latest.progress.phase == Phase::Complete,
                 "finish or recover the older deployment and required reboot before reviewing new source"
             );
             let selected = self
                 .selection()?
                 .context("completed deployment has no selection")?;
             ensure!(
-                selected.transaction == latest.id && selected.release == latest.release,
+                selected.transaction == latest.intent.id
+                    && selected.release == latest.intent.release,
                 "deployed selection differs from current transaction"
             );
         }
@@ -307,12 +308,11 @@ impl Coordinator {
         let progress_dir = self.state.join("progress");
         match self.current() {
             Ok(Some(current)) => {
-                let matches = current.metadata.details.operation.as_ref().is_some_and(|operation|
-                        matches!(&operation.authority, OperationAuthority::Reviewed { request_id, .. } if *request_id == result.approval.request_id));
+                let matches = matches!(&current.intent.operation.authority, OperationAuthority::Reviewed { request_id, .. } if *request_id == result.approval.request_id);
                 if matches {
-                    result.deployment_phase = Some(current.phase);
+                    result.deployment_phase = Some(current.progress.phase);
                     result.progress = review_progress(
-                        &progress_dir.join(current.id.as_str()),
+                        &progress_dir.join(current.intent.id.as_str()),
                         &mut result.progress_error,
                     );
                 }

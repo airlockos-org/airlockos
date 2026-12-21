@@ -73,7 +73,7 @@ impl Coordinator {
         let latest: Option<Record> = self.current()?;
         if let Some(record) = &latest {
             ensure!(
-                record.phase == Phase::Complete,
+                record.progress.phase == Phase::Complete,
                 "finish or recover the current deployment and required reboot first"
             );
         }

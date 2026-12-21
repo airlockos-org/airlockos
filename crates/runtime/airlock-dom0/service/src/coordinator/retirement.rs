@@ -10,7 +10,7 @@ pub(super) struct Execution<'a> {
     /// Executing gate and immutable approved target/configuration set.
     pub authority: &'a super::approval::DurableAuthorization,
     /// Current operation identities, rechecked before every request.
-    pub operation: &'a Record,
+    pub deployment: &'a Deployment,
     /// Coordinate in the exact retire or restore plan field.
     pub index: usize,
 }
@@ -165,7 +165,7 @@ impl Coordinator {
         name: &GuestName,
         execution: Execution<'_>,
     ) -> Result<TrashRecord> {
-        let id = &execution.operation.id;
+        let id = &execution.deployment.intent().id;
         ensure!(
             Path::new("/var/lib/airlock/qubes-policy.d/05-airlock-retired.policy").is_file(),
             "retired-domain qrexec policy is not installed"
@@ -187,14 +187,7 @@ impl Coordinator {
         }
         // The first attempt's protected proposal fixes the registration and storage before disruption.
         // Reuse it across retries; recapturing here could retire a replacement VM after a crash.
-        let operation = &execution
-            .operation
-            .metadata
-            .details
-            .operation
-            .as_ref()
-            .context("missing stable retirement operation")?
-            .id;
+        let operation = &execution.deployment.intent().operation.id;
         let proposal = self
             .state
             .join("transactions")
@@ -270,7 +263,7 @@ impl Coordinator {
     fn pin_retirement(&self, record: &TrashRecord, execution: &Execution<'_>) -> Result<()> {
         if record.source_release.as_path().starts_with("/nix/store") {
             let request = execution.authority.retirement_pin(
-                execution.operation,
+                execution.deployment,
                 execution.index,
                 &receipt(record, verified::Kind::Retire)?,
             )?;
@@ -301,7 +294,7 @@ impl Coordinator {
         let receipt = receipt(&record, verified::Kind::Retire)?;
         let observed = self.retirement_observation(&record, verified::Kind::Retire)?;
         let request = execution.authority.retirement(
-            execution.operation,
+            execution.deployment,
             execution.index,
             verified::Kind::Retire,
             &receipt,
@@ -338,12 +331,12 @@ impl Coordinator {
         release: &Release,
         execution: Execution<'_>,
     ) -> Result<()> {
-        let id = &execution.operation.id;
+        let id = &execution.deployment.intent().id;
         self.validate_restore(&record, &release.topology.domains[&record.domain])?;
         let receipt = receipt(&record, verified::Kind::Restore)?;
         let observed = self.retirement_observation(&record, verified::Kind::Restore)?;
         let request = execution.authority.retirement(
-            execution.operation,
+            execution.deployment,
             execution.index,
             verified::Kind::Restore,
             &receipt,
@@ -416,7 +409,7 @@ impl Coordinator {
         self.ensure_no_pruning()?;
         if let Some(latest) = self.current()? {
             ensure!(
-                latest.phase.verified(),
+                latest.progress.phase.verified(),
                 "unfinished deployment; resume or rollback first"
             );
         }

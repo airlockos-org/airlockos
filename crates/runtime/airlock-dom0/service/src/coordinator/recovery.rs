@@ -21,48 +21,34 @@ pub(super) fn release(r: &Release) -> Result<recovery::Release> {
 
 /// Decode evidence without granting it execution authority; legacy journals fail closed.
 pub(super) fn journal(record: &Record) -> Result<recovery::Journal> {
-    let native = &record.metadata.origin;
+    let intent = &record.intent;
     Ok(recovery::Journal {
-        attempt: record.id.as_str().to_owned(),
-        operation: record
-            .metadata
-            .details
-            .operation
-            .as_ref()
-            .map(|o| -> Result<_> {
-                Ok(PreviousOperation {
-                    id: OperationId::new(o.id.as_str().to_owned()),
-                    authority: AuthorityBinding::new(serde_json::to_string(&o.authority)?),
-                })
-            })
-            .transpose()?,
-        candidate: match record
-            .metadata
-            .details
-            .operation
-            .as_ref()
-            .map(|o| &o.authority)
-        {
-            Some(OperationAuthority::Reviewed {
+        attempt: intent.id.as_str().to_owned(),
+        operation: Some(PreviousOperation {
+            id: OperationId::new(intent.operation.id.as_str().to_owned()),
+            authority: AuthorityBinding::new(serde_json::to_string(&intent.operation.authority)?),
+        }),
+        candidate: match &intent.operation.authority {
+            OperationAuthority::Reviewed {
                 release,
                 fingerprint,
                 ..
-            }) => Some(recovery::Release {
+            } => Some(recovery::Release {
                 path: release.to_string(),
                 fingerprint: fingerprint.to_string(),
             }),
             _ => None,
         },
         release: recovery::Release {
-            path: record.release.to_string(),
-            fingerprint: native.release_fingerprint.to_string(),
+            path: intent.release.to_string(),
+            fingerprint: intent.release_fingerprint.to_string(),
         },
         previous: recovery::Release {
-            path: record.previous.to_string(),
-            fingerprint: native.previous_fingerprint.to_string(),
+            path: intent.previous.to_string(),
+            fingerprint: intent.previous_fingerprint.to_string(),
         },
-        plan: super::approval::record_plan_binding(record)?,
-        progress: match record.phase {
+        plan: super::approval::record_plan_binding(intent)?,
+        progress: match record.progress.phase {
             Phase::Complete => recovery::Progress::Complete,
             Phase::RebootRequired => recovery::Progress::RebootRequired,
             _ => recovery::Progress::Interrupted,
@@ -111,10 +97,10 @@ impl Coordinator {
             })
             .transpose()?;
         let bootstrap = self.state.join("baseline");
-        let reconcile = if self
-            .deployment_journals()?
-            .after_fallback(&record.id, selected.as_ref().map(|s| s.attempt.as_str()))
-        {
+        let reconcile = if self.deployment_journals()?.after_fallback(
+            &record.intent.id,
+            selected.as_ref().map(|s| s.attempt.as_str()),
+        ) {
             RecoveryDecision::after_fallback
         } else {
             RecoveryDecision::reconcile

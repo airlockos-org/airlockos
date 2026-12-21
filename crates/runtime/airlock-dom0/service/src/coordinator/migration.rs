@@ -118,7 +118,7 @@ impl Coordinator {
             return Ok(Vec::new());
         }
         let originals = previous
-            .map(|record| copy_definitions(&record.plan))
+            .map(|record| copy_definitions(&record.intent.plan))
             .transpose()?;
         let registered = self.registered()?;
         let running = self.running()?;
@@ -200,7 +200,7 @@ impl Coordinator {
         &self,
         copies: &[PrivateCopy],
         authority: &super::approval::DurableAuthorization,
-        record: &Record,
+        deployment: &Deployment,
     ) -> Result<()> {
         use airlock_deployment_core::copy::{Observation, Receipt};
         for (index, copy) in copies.iter().enumerate() {
@@ -230,7 +230,7 @@ impl Coordinator {
                 source_size,
                 target_size,
             };
-            let Some(intent) = authority.copy(record, index, &receipt, &observed)? else {
+            let Some(intent) = authority.copy(deployment, index, &receipt, &observed)? else {
                 continue;
             };
             let pinned = intent.target();
@@ -288,16 +288,16 @@ impl Coordinator {
     pub(super) fn pci_handoff(
         &self,
         authority: &super::approval::Configuring<'_>,
-        record: &Record,
         recovery: bool,
     ) -> Result<()> {
-        let handoff = record
+        let handoff = authority
+            .intent()
             .plan
             .pci_handoff
             .as_ref()
             .context("missing PCI handoff")?;
         let observed = self.check_pci_handoff(handoff, recovery)?;
-        let execution = authority.pci(record, &observed)?;
+        let execution = authority.pci(&observed)?;
         for index in 0..execution.len() {
             if let Some(request) = execution.request(index) {
                 crate::qubes::pci::unassign(request)?;

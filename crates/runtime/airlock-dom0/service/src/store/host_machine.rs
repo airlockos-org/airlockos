@@ -337,16 +337,16 @@ fn preserve_deployment(machine: &Path) -> Result<Option<Record>> {
     };
     let record: Record = serde_json::from_value(document.clone())?;
     if let Some(previous) = &saved {
-        if previous.id == record.id {
+        if previous.intent.id == record.intent.id {
             crate::coordinator::Coordinator::same_intent(previous, &record)?;
         }
-        if previous.phase != Phase::Complete || record.phase == Phase::Complete {
+        if previous.progress.phase != Phase::Complete || record.progress.phase == Phase::Complete {
             return Ok(saved);
         }
     }
     let history = machine
         .join("transactions")
-        .join(record.id.as_str())
+        .join(record.intent.id.as_str())
         .join("status.json");
     if let Some(copy) = state::optional(&history)? {
         crate::coordinator::Coordinator::same_intent(&record, &copy)?;
@@ -384,21 +384,20 @@ fn restore_with(
         if let Some(record) = preserve_deployment(&machine)? {
             let baseline = state::Release::load(&machine.join("baseline"))?;
             let image = Path::new(host::MACHINE).join("baseline");
-            let phase = if record.phase == Phase::Failed {
-                record.metadata.details.failed_phase
+            let phase = if record.progress.phase == Phase::Failed {
+                record.progress.details.failed_phase
             } else {
-                Some(record.phase)
+                Some(record.progress.phase)
             };
             ensure!(
                 matches!(
                     phase,
                     Some(Phase::Preflight | Phase::Staging | Phase::HostBootPreparation)
                 ) && baseline.manifest.host == receipt.system
-                    && ((record.previous.as_path() == image
-                        && record.metadata.origin.previous_fingerprint == *baseline.fingerprint())
-                        || (record.release.as_path() == image
-                            && record.metadata.origin.release_fingerprint
-                                == *baseline.fingerprint())),
+                    && ((record.intent.previous.as_path() == image
+                        && record.intent.previous_fingerprint == *baseline.fingerprint())
+                        || (record.intent.release.as_path() == image
+                            && record.intent.release_fingerprint == *baseline.fingerprint())),
                 "unbound initial dom0 differs from the deployment baseline"
             );
             publish(&machine.join("latest.json"), None)?;

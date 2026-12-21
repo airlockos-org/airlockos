@@ -21,21 +21,22 @@ impl Coordinator {
     pub(super) fn pin_images(
         &self,
         release: &Release,
-        record: &mut Record,
-        previous: Option<&Record>,
+        intent: &mut DeploymentIntent,
+        previous: Option<&DeploymentIntent>,
         plan: &StoragePlan,
     ) -> Result<PinnedGenerations> {
         let mut snapshots = previous
             .map(retained_snapshots)
             .transpose()?
-            .unwrap_or_default();
-        let target = target(&record.release, release.fingerprint())?;
+            .unwrap_or_default()
+            .to_vec();
+        let target = target(&intent.release, release.fingerprint())?;
         let saved = snapshots
             .iter()
-            .find(|s| s.release == record.release)
+            .find(|s| s.release == intent.release)
             .map(snapshot)
             .transpose()?;
-        let context = super::approval::effect_context(record)?;
+        let context = super::approval::effect_context(intent)?;
         let mut entries = Vec::new();
         for (index, definition) in plan.definitions().iter().enumerate() {
             let entry = match plan
@@ -119,18 +120,18 @@ impl Coordinator {
         if saved.is_none() {
             snapshots.push(encode_snapshot(plan, &pinned)?);
         }
-        record.metadata.details.guest_generations = Some(snapshots);
+        intent.guest_generations = snapshots;
         Ok(pinned)
     }
 
     /// Activate the prepublication pin; the numeric map is only a legacy compatibility projection.
     pub(super) fn stage_images(
         &self,
-        record: &Record,
+        deployment: &Deployment,
         durable: &super::approval::DurableAuthorization,
         pinned: PinnedGenerations,
     ) -> Result<StagedGenerations> {
-        let staged = durable.activate_pinned(record, pinned)?;
+        let staged = durable.activate_pinned(deployment, pinned)?;
         let mapping = staged
             .entries()
             .iter()
@@ -159,20 +160,9 @@ impl Coordinator {
 pub(super) use crate::model::deployment_target as target;
 
 /// Retain both endpoint snapshots across rollback/resume, never an unrelated target or authority.
-pub(super) fn retained_snapshots(previous: &Record) -> Result<Vec<GuestGenerationSnapshot>> {
-    let snapshots = previous
-        .metadata
-        .details
-        .guest_generations
-        .as_ref()
-        .context("missing guest generation snapshots")?;
-    let native = &previous.metadata.origin;
-    let operation = previous
-        .metadata
-        .details
-        .operation
-        .as_ref()
-        .context("missing snapshot operation")?;
+pub(super) fn retained_snapshots(intent: &DeploymentIntent) -> Result<&[GuestGenerationSnapshot]> {
+    let snapshots = &intent.guest_generations;
+    let operation = &intent.operation;
     ensure!(
         !snapshots.is_empty() && snapshots.len() <= 2,
         "invalid guest generation snapshot count"
@@ -184,8 +174,8 @@ pub(super) fn retained_snapshots(previous: &Record) -> Result<Vec<GuestGeneratio
             "guest generation snapshot authority differs"
         );
         ensure!(
-            (s.release == previous.release && s.fingerprint == native.release_fingerprint)
-                || (s.release == previous.previous && s.fingerprint == native.previous_fingerprint),
+            (s.release == intent.release && s.fingerprint == intent.release_fingerprint)
+                || (s.release == intent.previous && s.fingerprint == intent.previous_fingerprint),
             "guest generation snapshot target differs"
         );
         ensure!(
@@ -194,19 +184,19 @@ pub(super) fn retained_snapshots(previous: &Record) -> Result<Vec<GuestGeneratio
         );
     }
     ensure!(
-        seen.contains(previous.release.as_str()),
+        seen.contains(intent.release.as_str()),
         "current target has no durable guest generation snapshot"
     );
-    Ok(snapshots.clone())
+    Ok(snapshots)
 }
 
 /// Read the target snapshot from the actual journal consumed by the durable publication gate.
-pub(super) fn current_snapshot(record: &Record) -> Result<Snapshot> {
-    let snapshots = retained_snapshots(record)?;
+pub(super) fn current_snapshot(intent: &DeploymentIntent) -> Result<Snapshot> {
+    let snapshots = retained_snapshots(intent)?;
     snapshot(
         snapshots
             .iter()
-            .find(|s| s.release == record.release)
+            .find(|s| s.release == intent.release)
             .context("published intent has no target guest selections")?,
     )
 }

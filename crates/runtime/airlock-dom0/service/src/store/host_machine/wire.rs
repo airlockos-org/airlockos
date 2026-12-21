@@ -136,24 +136,27 @@ impl JournalEvidence {
     pub(super) fn checked(self, fingerprint: &ReleaseFingerprint) -> Result<boot::Status> {
         let Self { record, document } = self;
         ensure!(
-            &record.metadata.origin.release_fingerprint == fingerprint,
+            &record.intent.release_fingerprint == fingerprint,
             "boot journal fingerprint differs from the selected release"
         );
         Ok(boot::Status {
-            selected_host: record.host_selected.map(|system| system.to_string()),
-            attempt: record.id.as_str().into(),
-            release: record.release.to_string(),
-            previous: record.previous.to_string(),
-            phase: match record.phase {
+            selected_host: record
+                .progress
+                .host_selected
+                .map(|system| system.to_string()),
+            attempt: record.intent.id.as_str().into(),
+            release: record.intent.release.to_string(),
+            previous: record.intent.previous.to_string(),
+            phase: match record.progress.phase {
                 Phase::HostBootSelection => boot::Phase::Selecting,
                 Phase::Complete => boot::Phase::Complete,
                 Phase::RebootRequired => boot::Phase::RebootRequired,
                 _ => boot::Phase::Incomplete,
             },
-            superseded: record.metadata.details.recovered_by.is_some(),
-            verified: record.verified_at.is_some(),
+            superseded: record.progress.details.recovered_by.is_some(),
+            verified: record.progress.verified_at.is_some(),
             approved_binding: record
-                .metadata
+                .progress
                 .details
                 .boot_binding
                 .map(|hash| hash.to_string()),

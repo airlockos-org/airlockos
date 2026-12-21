@@ -130,7 +130,7 @@ identity!(
 
 verus! {
 
-/// Immutable identity evidence re-extracted from the journal at a privileged request.
+/// Immutable evidence derived from one journal intent and checked on every privileged request.
 pub struct ExecutionContext {
     /// Current attempt, rather than a previous recovery attempt.
     pub attempt: AttemptId,

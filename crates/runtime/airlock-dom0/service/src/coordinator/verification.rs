@@ -69,9 +69,9 @@ impl Coordinator {
         record: &Record,
     ) -> Result<Release> {
         ensure!(
-            record.id == selected.transaction
-                && record.phase.verified()
-                && record.release == selected.release,
+            record.intent.id == selected.transaction
+                && record.progress.phase.verified()
+                && record.intent.release == selected.release,
             "interrupted or inconsistent deployment selection"
         );
         Self::same_intent(&self.record(&selected.transaction)?, record)?;
@@ -91,13 +91,14 @@ impl Coordinator {
 
     pub(super) fn check_recorded_release(&self, r: &Release, record: &Record) -> Result<()> {
         ensure!(
-            record.release.as_path() == r.path && record.revision == r.manifest.revision,
+            record.intent.release.as_path() == r.path
+                && record.intent.revision == r.manifest.revision,
             "release source differs from journal"
         );
         ensure!(
-            &record.metadata.origin.release_fingerprint == r.fingerprint()
-                && (!record.phase.verified()
-                    || record.host_selected.as_ref() == Some(&r.manifest.host)),
+            &record.intent.release_fingerprint == r.fingerprint()
+                && (!record.progress.phase.verified()
+                    || record.progress.host_selected.as_ref() == Some(&r.manifest.host)),
             "selected release changed since activation"
         );
         Ok(())
@@ -474,8 +475,8 @@ impl Coordinator {
         r: &Release,
         record: &Record,
     ) -> Result<BTreeSet<GuestName>> {
-        let mut required: BTreeSet<_> = if record.boot_id == state::boot_id()? {
-            record.plan.start.iter().cloned().collect()
+        let mut required: BTreeSet<_> = if record.intent.boot_id == state::boot_id()? {
+            record.intent.plan.start.iter().cloned().collect()
         } else {
             planning::plan(&r.topology, &r.topology, &BTreeSet::new(), &[], false)?
                 .start
@@ -512,34 +513,35 @@ impl Coordinator {
 
     pub(super) fn verify_locked(&self, guard: &mut MachineLock) -> Result<Record> {
         let selected = self.selection()?.context("no selected deployment")?;
-        let mut record: Record = state::read(&self.state.join("latest.json"))?;
+        let record: Record = state::read(&self.state.join("latest.json"))?;
         ensure!(
-            record.previous == selected.previous,
+            record.intent.previous == selected.previous,
             "unfinished or inconsistent selected deployment; inspect recovery state"
         );
         let r = self.selected_release(&selected, &record)?;
         self.ensure_available(&r)?;
         let current = self.current()?.context("missing deployment journal")?;
 
-        guard.update(Phase::Verifying, Some(&record.id))?;
+        guard.update(Phase::Verifying, Some(&record.intent.id))?;
         let required = self.expected_running(&r, &record)?;
-        let verified = self.verify_deployment(&r, &mut record, &required)?;
+        let mut deployment = Deployment::new(record)?;
+        let verified = self.verify_deployment(&r, &mut deployment, &required)?;
         self.enforce_trash(&r.topology)?;
         r.recheck()?;
 
         if airlock_deployment_core::recovery::verifies_current(
-            current.id.as_str(),
-            record.id.as_str(),
+            current.intent.id.as_str(),
+            deployment.intent().id.as_str(),
         ) {
-            self.complete_deployment(&r, &mut record, guard, verified)?;
+            self.complete_deployment(&r, &mut deployment, guard, verified)?;
         } else {
             ensure!(
-                verified.observe(self, &r, &mut record)? == Phase::Complete,
+                verified.observe(self, &r, &mut deployment)? == Phase::Complete,
                 "booted deployment does not match running dom0"
             );
-            record.phase = Phase::Complete;
+            deployment.progress_mut().phase = Phase::Complete;
         }
 
-        Ok(record)
+        Ok(deployment.into_record())
     }
 }

@@ -23,14 +23,15 @@ impl VerifiedDeployment {
         &self,
         coordinator: &Coordinator,
         release: &Release,
-        record: &mut Record,
+        deployment: &mut Deployment,
     ) -> Result<Phase> {
         let host = state::host()?;
-        let phase = self.phase(coordinator, release, record, &host)?;
-        record.observed = self.observed.clone();
-        record.host_running = Some(host);
-        record.host_selected = Some(release.manifest.host.clone());
-        record.verified_at = Some(state::now());
+        let phase = self.phase(coordinator, release, deployment, &host)?;
+        let progress = deployment.progress_mut();
+        progress.observed = self.observed.clone();
+        progress.host_running = Some(host);
+        progress.host_selected = Some(release.manifest.host.clone());
+        progress.verified_at = Some(state::now());
         Ok(phase)
     }
 
@@ -44,24 +45,20 @@ impl VerifiedDeployment {
         &self,
         coordinator: &Coordinator,
         release: &Release,
-        record: &Record,
+        deployment: &Deployment,
         host: &StorePath,
     ) -> Result<Phase> {
-        coordinator.check_recorded_release(release, record)?;
-        let target = super::super::staging::target(&record.release, release.fingerprint())?;
+        coordinator.check_recorded_release(release, deployment.record())?;
+        let target =
+            super::super::staging::target(&deployment.intent().release, release.fingerprint())?;
         let boot = state::boot_id()?;
         ensure!(
-            record.id == self.attempt && target == self.target && boot == self.boot,
+            deployment.intent().id == self.attempt && target == self.target && boot == self.boot,
             "deployment completion context changed"
         );
         let status = self
             .evidence
-            .status(
-                &super::super::approval::effect_context(record)?,
-                &target,
-                boot.as_str(),
-                host.as_str(),
-            )
+            .status(deployment.context(), &target, boot.as_str(), host.as_str())
             .context("deployment completion identity or host boot changed")?;
         Ok(match status {
             completion::Status::Complete => Phase::Complete,
@@ -75,14 +72,15 @@ impl Coordinator {
     pub(in crate::coordinator) fn verify_deployment(
         &self,
         release: &Release,
-        record: &mut Record,
+        deployment: &mut Deployment,
         required: &BTreeSet<GuestName>,
     ) -> Result<VerifiedDeployment> {
-        self.check_recorded_release(release, record)?;
+        self.check_recorded_release(release, deployment.record())?;
         let boot = state::boot_id()?;
-        let target = super::super::staging::target(&record.release, release.fingerprint())?;
+        let target =
+            super::super::staging::target(&deployment.intent().release, release.fingerprint())?;
         let input = completion::Inputs {
-            context: super::super::approval::effect_context(record)?,
+            context: super::super::approval::effect_context(deployment.intent())?,
             target: target.clone(),
             boot: boot.as_str().to_owned(),
             host: release.manifest.host.to_string(),
@@ -91,9 +89,15 @@ impl Coordinator {
                 "",
                 &release.manifest.staged_generations,
             )?,
-            stage: record.plan.stage.iter().map(ToString::to_string).collect(),
+            stage: deployment
+                .intent()
+                .plan
+                .stage
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
             running: required.iter().map(ToString::to_string).collect(),
-            snapshot: super::super::staging::current_snapshot(record)?,
+            snapshot: super::super::staging::current_snapshot(deployment.intent())?,
         };
 
         let (observed, facts) = self.observe_topology(release, required)?;
@@ -102,11 +106,11 @@ impl Coordinator {
         )?;
 
         // Preserve progress diagnostics, but publish success only through the opaque result below.
-        record.observed = observed.clone();
+        deployment.progress_mut().observed = observed.clone();
 
         Ok(VerifiedDeployment {
             evidence,
-            attempt: record.id.clone(),
+            attempt: deployment.intent().id.clone(),
             target,
             boot,
             observed,
@@ -117,13 +121,13 @@ impl Coordinator {
     pub(in crate::coordinator) fn complete_deployment(
         &self,
         release: &Release,
-        record: &mut Record,
+        deployment: &mut Deployment,
         lock: &mut MachineLock,
         verified: VerifiedDeployment,
     ) -> Result<()> {
         release.recheck()?;
-        let phase = verified.observe(self, release, record)?;
-        self.publish_phase(record, phase, lock)?;
-        self.record_verified(release, record, &verified)
+        let phase = verified.observe(self, release, deployment)?;
+        self.publish_phase(deployment, phase, lock)?;
+        self.record_verified(release, deployment, &verified)
     }
 }

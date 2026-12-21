@@ -307,7 +307,6 @@ pub(crate) fn definitions<'de>(
 pub(crate) fn apply_deployment(
     runner: &crate::process::Runner,
     authority: &crate::coordinator::approval::Configuring<'_>,
-    record: &crate::model::Record,
     index: usize,
     log: &std::path::Path,
 ) -> Result<()> {
@@ -354,12 +353,12 @@ pub(crate) fn apply_deployment(
             .iter()
             .find(|h| h.port == declaration.port)
             .context("declared PCI port missing from physical inventory")?;
-        selections.push(authority.device_explicit(record, index, assignment, hardware, &observed)?);
+        selections.push(authority.device_explicit(index, assignment, hardware, &observed)?);
     }
     if devices::is_automatic(definition) {
         for hardware in &observed.hardware {
             if devices::is_eligible(definition, hardware, &observed.recovery_routes) {
-                selections.push(authority.device_automatic(record, index, hardware, &observed)?);
+                selections.push(authority.device_automatic(index, hardware, &observed)?);
             }
         }
         ensure!(

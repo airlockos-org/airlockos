@@ -1105,50 +1105,72 @@ pub struct MachineStatusJournal {
     /// Native journal version and release bindings.
     #[serde(flatten)]
     origin: Option<NativeJournal>,
-    /// Recovery links and diagnostic fields declared by the journal model.
+    /// Durable authorization-to-execution handoff required at publication.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    operation: Option<DeploymentOperation>,
+    /// Original target selections, retained unchanged when recovering either endpoint.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    guest_generations: Option<Vec<GuestGenerationSnapshot>>,
+    /// GUI-provider and guest boot identities captured before disruption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gui_preserved: Option<BTreeMap<GuestName, GuiSnapshot>>,
+    /// Original transaction this recovery attempt continues or rolls back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_of: Option<TransactionId>,
+    /// Whether this attempt used the administrative path. Recovery checks development mode again.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    administrative: Option<bool>,
+    /// Recovery outcomes and diagnostic fields declared by the journal model.
     #[serde(flatten, deserialize_with = "status_journal_details")]
-    details: JournalDetails,
+    details: ProgressDetails,
 }
 
 fn status_journal_details<'de, D: serde::Deserializer<'de>>(
     decoder: D,
-) -> std::result::Result<JournalDetails, D::Error> {
-    let mut details = JournalDetails::deserialize(decoder)?;
+) -> std::result::Result<ProgressDetails, D::Error> {
+    let mut details = ProgressDetails::deserialize(decoder)?;
     details.extra.clear();
     Ok(details)
 }
 
 impl From<Record> for MachineStatusJournal {
     fn from(record: Record) -> Self {
-        let Record {
-            id,
-            boot_id,
-            release,
-            previous,
-            plan,
-            observed,
-            host_running,
-            host_selected,
-            verified_at,
-            generation_verified_at,
-            metadata,
-            revision: _,
-            phase: _,
-        } = record;
-        let mut details = metadata.details;
+        let Record { intent, progress } = record;
+        let mut details = progress.details;
         details.extra.clear();
         Self {
-            id: Some(id),
-            boot_id: Some(boot_id),
-            release: Some(release),
-            previous: Some(previous),
-            plan: Some(plan),
-            observed: Some(observed),
-            host_running: Some(host_running),
-            host_selected: Some(host_selected),
-            verified_at: Some(verified_at),
-            generation_verified_at: Some(generation_verified_at),
-            origin: Some(metadata.origin),
+            id: Some(intent.id),
+            boot_id: Some(intent.boot_id),
+            release: Some(intent.release),
+            previous: Some(intent.previous),
+            plan: Some(intent.plan),
+            observed: Some(progress.observed),
+            host_running: Some(progress.host_running),
+            host_selected: Some(progress.host_selected),
+            verified_at: Some(progress.verified_at),
+            generation_verified_at: Some(progress.generation_verified_at),
+            origin: Some(NativeJournal {
+                native_coordinator: intent.native_coordinator,
+                release_fingerprint: intent.release_fingerprint,
+                previous_fingerprint: intent.previous_fingerprint,
+            }),
+            operation: Some(intent.operation),
+            guest_generations: Some(intent.guest_generations),
+            gui_preserved: intent.gui_preserved,
+            recovery_of: intent.recovery_of,
+            administrative: intent.administrative,
             details,
         }
     }
@@ -1189,9 +1211,10 @@ pub struct Observation {
     pub running: Option<StorePath>,
 }
 
-/// Durable transaction journal binding a release, planned effects and verification evidence.
+/// Identity and planned effects fixed when the preflight journal is published.
+/// All fields here participate in comparisons between journal copies.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Record {
+pub struct DeploymentIntent {
     /// Journal identity of the whole-machine deployment transaction.
     pub id: TransactionId,
     /// Host boot identity, preventing metadata from a prior boot being trusted.
@@ -1204,6 +1227,34 @@ pub struct Record {
     pub revision: GitRevision,
     /// Deployment effects recorded before starting the transaction.
     pub plan: Plan,
+    /// Native journal version identifying supported recovery semantics.
+    pub native_coordinator: NativeVersion,
+    /// Content digest binding the candidate release to this transaction.
+    pub release_fingerprint: ReleaseFingerprint,
+    /// Content digest binding the rollback baseline to this transaction.
+    pub previous_fingerprint: ReleaseFingerprint,
+    /// Operation and source authority retained across recovery attempts.
+    pub operation: DeploymentOperation,
+    /// Both endpoints' pinned selections, populated before publication.
+    pub guest_generations: Vec<GuestGenerationSnapshot>,
+    /// GUI-provider and guest boot identities captured before disruption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gui_preserved: Option<BTreeMap<GuestName, GuiSnapshot>>,
+    /// Original transaction this recovery attempt continues or rolls back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_of: Option<TransactionId>,
+    /// Whether this attempt used the administrative path. Recovery checks development mode again.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub administrative: Option<bool>,
+}
+
+/// Observations and outcomes that may advance independently in the journal copies.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeploymentProgress {
     /// Latest reported phase of the operation; diagnostic rather than authorization.
     pub phase: Phase,
     /// Per-guest selected and running system observations.
@@ -1223,9 +1274,52 @@ pub struct Record {
     #[serde(default)]
     #[serde(deserialize_with = "positive_time")]
     pub generation_verified_at: Option<f64>,
-    /// Coordinator version, release fingerprints and recovery diagnostics.
+    /// Recovery and diagnostic information, including unknown extension fields.
     #[serde(flatten)]
-    pub metadata: JournalMetadata,
+    pub details: ProgressDetails,
+}
+
+impl DeploymentProgress {
+    /// Start an attempt before any guest or host effects.
+    pub fn preflight() -> Self {
+        Self {
+            phase: Phase::Preflight,
+            observed: BTreeMap::new(),
+            host_running: None,
+            host_selected: None,
+            verified_at: None,
+            generation_verified_at: None,
+            details: ProgressDetails::default(),
+        }
+    }
+}
+
+/// Keep the v3 journal flat. Decode intent first so only extensions reach progress metadata.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Record {
+    /// Fixed inputs retained even when the history copy lags behind.
+    #[serde(flatten, deserialize_with = "journal_intent")]
+    pub intent: DeploymentIntent,
+    /// Latest observations and the phase that may have started.
+    #[serde(flatten)]
+    pub progress: DeploymentProgress,
+}
+
+fn journal_intent<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> std::result::Result<DeploymentIntent, D::Error> {
+    let intent = DeploymentIntent::deserialize(decoder)?;
+    if intent.administrative.unwrap_or(false)
+        != matches!(
+            intent.operation.authority,
+            OperationAuthority::Administrative
+        )
+    {
+        return Err(serde::de::Error::custom(
+            "administrative marker differs from the recorded operation authority",
+        ));
+    }
+    Ok(intent)
 }
 
 fn positive_time<'de, D: serde::Deserializer<'de>>(

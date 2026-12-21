@@ -354,7 +354,7 @@ pub(crate) struct Execution {
     attempt: String,
     // Full preflight digest, retained after the journal phase changes.
     intent: String,
-    // Immutable execution fields independently re-extracted at dispatch.
+    // Immutable execution fields checked against the supplied attempt at dispatch.
     context: String,
 }
 

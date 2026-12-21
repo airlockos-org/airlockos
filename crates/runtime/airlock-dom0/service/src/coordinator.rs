@@ -9,7 +9,7 @@ use crate::{
     state::{self, Release},
     store::Store,
 };
-use airlock_nix_core::identity::{GitRevision, GuestName};
+use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 #[cfg(test)]
@@ -40,6 +40,9 @@ mod firewall_parameters;
 mod topology_edit;
 
 mod activation;
+
+mod deployment;
+use deployment::Deployment;
 
 mod staging;
 
@@ -82,14 +85,13 @@ struct DeploymentJournals {
 
 impl DeploymentJournals {
     fn after_fallback(&self, attempt: &TransactionId, selected: Option<&str>) -> bool {
-        self.intent
-            .as_ref()
-            .is_some_and(|pending| &pending.id == attempt && pending.phase != Phase::Complete)
-            && self.boot.as_ref().map(|b| b.id.as_str()) == selected
+        self.intent.as_ref().is_some_and(|pending| {
+            &pending.intent.id == attempt && pending.progress.phase != Phase::Complete
+        }) && self.boot.as_ref().map(|b| b.intent.id.as_str()) == selected
             && self
                 .boot
                 .as_ref()
-                .is_none_or(|b| &b.id != attempt && b.phase.verified())
+                .is_none_or(|b| &b.intent.id != attempt && b.progress.phase.verified())
     }
 }
 
@@ -129,20 +131,23 @@ impl Coordinator {
         let boot: Option<Record> = state::optional(&self.state.join("latest.json"))?;
         let mut intent: Option<Record> = state::optional(&self.state.join(DEPLOYMENT_INTENT))?;
         if let (Some(pending), Some(selected)) = (&mut intent, &boot)
-            && pending.id == selected.id
+            && pending.intent.id == selected.intent.id
         {
             Self::same_intent(pending, selected)?;
             // Stage one can finish an armed host selection after a lost loader reply.
             // Only that transition projects progress back onto the retained attempt.
-            if pending.phase == Phase::HostBootSelection
-                && selected.phase == Phase::RebootRequired
-                && pending.metadata.details.boot_binding.is_some()
-                && pending.metadata.details.boot_binding == selected.metadata.details.boot_binding
-                && pending.verified_at.is_some()
-                && pending.verified_at == selected.verified_at
+            if pending.progress.phase == Phase::HostBootSelection
+                && selected.progress.phase == Phase::RebootRequired
+                && pending.progress.details.boot_binding.is_some()
+                && pending.progress.details.boot_binding == selected.progress.details.boot_binding
+                && pending.progress.verified_at.is_some()
+                && pending.progress.verified_at == selected.progress.verified_at
             {
-                pending.phase = Phase::RebootRequired;
-                pending.host_selected.clone_from(&selected.host_selected);
+                pending.progress.phase = Phase::RebootRequired;
+                pending
+                    .progress
+                    .host_selected
+                    .clone_from(&selected.progress.host_selected);
             }
         }
         Ok(DeploymentJournals { intent, boot })
@@ -153,7 +158,7 @@ impl Coordinator {
         let DeploymentJournals { intent, boot } = self.deployment_journals()?;
         let saved = intent.is_some();
         let current = airlock_deployment_core::recovery::current_attempt(
-            intent.map(|r| (r.phase == Phase::Complete, r)),
+            intent.map(|r| (r.progress.phase == Phase::Complete, r)),
             boot,
         );
         let Some(record) = &current else {
@@ -170,7 +175,7 @@ impl Coordinator {
         let history = self
             .state
             .join("transactions")
-            .join(record.id.as_str())
+            .join(record.intent.id.as_str())
             .join("status.json");
         if let Some(copy) = state::optional::<Record>(&history)? {
             Self::same_intent(record, &copy)?;
@@ -180,52 +185,8 @@ impl Coordinator {
 
     /// Progress may lag in the history copy; immutable intent must never disagree.
     pub(crate) fn same_intent(current: &Record, copy: &Record) -> Result<()> {
-        #[derive(serde::Serialize)]
-        struct JournalIntent<'a> {
-            /// Journal transaction identity.
-            id: &'a TransactionId,
-            /// Host boot captured for the operation.
-            boot_id: &'a BootId,
-            /// Release intended for deployment.
-            release: &'a ReleasePath,
-            /// Rollback reference at approval.
-            previous: &'a ReleasePath,
-            /// Source revision bound to the journal.
-            revision: &'a GitRevision,
-            /// Exact requested machine effects.
-            plan: &'a Plan,
-            /// Original source and execution bindings.
-            origin: &'a NativeJournal,
-            /// Durable authorization handoff.
-            operation: &'a Option<DeploymentOperation>,
-            /// Prior transaction addressed by recovery.
-            recovery_of: &'a Option<TransactionId>,
-            /// Pre-disruption guest and GUI identities.
-            gui_preserved: &'a Option<BTreeMap<GuestName, GuiSnapshot>>,
-            /// Retained guest generations selected for activation.
-            guest_generations: &'a Option<Vec<GuestGenerationSnapshot>>,
-            /// Administrative mode captured before activation.
-            administrative: &'a Option<bool>,
-        }
-
-        let identity = |record: &Record| {
-            serde_json::to_value(JournalIntent {
-                id: &record.id,
-                boot_id: &record.boot_id,
-                release: &record.release,
-                previous: &record.previous,
-                revision: &record.revision,
-                plan: &record.plan,
-                origin: &record.metadata.origin,
-                operation: &record.metadata.details.operation,
-                recovery_of: &record.metadata.details.recovery_of,
-                gui_preserved: &record.metadata.details.gui_preserved,
-                guest_generations: &record.metadata.details.guest_generations,
-                administrative: &record.metadata.details.administrative,
-            })
-        };
         ensure!(
-            identity(current)? == identity(copy)?,
+            serde_json::to_value(&current.intent)? == serde_json::to_value(&copy.intent)?,
             "deployment journal identities disagree"
         );
         Ok(())
@@ -235,7 +196,7 @@ impl Coordinator {
         // Current progress is authoritative in the deployment journal. Its history copy may
         // lag if publication was interrupted; never recover from that stale copy.
         if let Some(current) = self.current()?
-            && &current.id == id
+            && &current.intent.id == id
         {
             return Ok(current);
         }
@@ -246,7 +207,10 @@ impl Coordinator {
                 .join(id.as_str())
                 .join("status.json"),
         )?;
-        ensure!(&r.id == id, "transaction identity differs from filename");
+        ensure!(
+            &r.intent.id == id,
+            "transaction identity differs from filename"
+        );
         Ok(r)
     }
 
@@ -258,7 +222,7 @@ impl Coordinator {
         let matches_selection = selection
             .as_ref()
             .map(|s| -> Result<_> {
-                Ok(self.record(&s.transaction)?.host_selected.as_ref() == Some(&current))
+                Ok(self.record(&s.transaction)?.progress.host_selected.as_ref() == Some(&current))
             })
             .transpose()?;
         let mut observation = MachineStatusObservations {
@@ -275,14 +239,14 @@ impl Coordinator {
         };
         let (phase, revision) = if let Some(record) = &latest {
             match airlock_nix_core::runtime::progress::status(
-                &self.state.join("progress").join(record.id.as_str()),
+                &self.state.join("progress").join(record.intent.id.as_str()),
             ) {
                 Ok(progress) => observation.progress = progress,
                 Err(error) => observation.progress_error = Some(error.to_string()),
             }
             (
-                MachineStatusPhase::Deployment(record.phase),
-                record.revision.clone(),
+                MachineStatusPhase::Deployment(record.progress.phase),
+                record.intent.revision.clone(),
             )
         } else {
             let summary = self.image_baseline()?.summary();
@@ -623,26 +587,29 @@ impl Coordinator {
                 .join("status.json")
         };
         let previous = self.current()?;
-        if previous.as_ref().is_none_or(|saved| saved.id != record.id) {
+        if previous
+            .as_ref()
+            .is_none_or(|saved| saved.intent.id != record.intent.id)
+        {
             ensure!(
-                !history(&record.id).try_exists()?,
+                !history(&record.intent.id).try_exists()?,
                 "transaction identity was already used"
             );
         }
         if let Some(previous) = previous {
-            if previous.id != record.id {
-                save(&history(&previous.id), &previous)?;
+            if previous.intent.id != record.intent.id {
+                save(&history(&previous.intent.id), &previous)?;
             } else {
                 Self::same_intent(&previous, record)?;
             }
         }
         let intent = self.state.join(DEPLOYMENT_INTENT);
-        if record.phase != Phase::Complete {
+        if record.progress.phase != Phase::Complete {
             save(&intent, record)?;
         }
         save(&latest, record)?;
-        save(&history(&record.id), record)?;
-        if record.phase == Phase::Complete {
+        save(&history(&record.intent.id), record)?;
+        if record.progress.phase == Phase::Complete {
             save(&intent, record)?;
         }
         Ok(())
@@ -651,36 +618,41 @@ impl Coordinator {
     fn record_verified(
         &self,
         r: &Release,
-        record: &mut Record,
+        deployment: &mut Deployment,
         verified: &verification::VerifiedDeployment,
     ) -> Result<()> {
+        let record = deployment.record();
         ensure!(
             verified.phase(
                 self,
                 r,
-                record,
+                deployment,
                 record
+                    .progress
                     .host_running
                     .as_ref()
                     .context("missing verified host observation")?
-            )? == record.phase,
+            )? == record.progress.phase,
             "verified deployment phase differs"
         );
-        if record.phase != Phase::Complete {
+        if record.progress.phase != Phase::Complete {
             return Ok(());
         }
 
-        let first_verified_at = *record.generation_verified_at.get_or_insert(state::now());
-        self.persist(record)?;
+        let first_verified_at = *deployment
+            .progress_mut()
+            .generation_verified_at
+            .get_or_insert(state::now());
+        self.persist(deployment.record())?;
 
         let maintenance = self.schedule_maintenance(r, first_verified_at);
         if let Err(error) = maintenance {
-            record.metadata.details.maintenance_error = Some(Some(format!("{error:#}")));
+            deployment.progress_mut().details.maintenance_error = Some(Some(format!("{error:#}")));
         } else {
-            record.metadata.details.maintenance_error = None;
+            deployment.progress_mut().details.maintenance_error = None;
         }
 
-        self.persist(record)
+        self.persist(deployment.record())
     }
 
     /// Observe retired VM records without taking a writer lock or repairing data.
