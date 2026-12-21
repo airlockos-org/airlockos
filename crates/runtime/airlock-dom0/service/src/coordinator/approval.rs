@@ -53,13 +53,7 @@ enum IntentWrite<'a> {
     Approval(&'a ApprovalRecord),
 }
 
-pub(super) struct CheckedAuthorization {
-    // Immutable evidence copied into the authoritative deployment journal.
-    authority: OperationAuthority,
-    // Protected decision whose deployment status is a reconciled projection.
-    approval: Option<ApprovalRecord>,
-    // Complete checked impact and its immutable candidate/baseline/plan binding.
-    plan: AuthorizedPlan,
+struct EffectPlans {
     // Exact VM definitions captured before publication and retained through recovery.
     configuration: airlock_deployment_core::configuration::ConfigurationPlan,
     // Exact copy pairs and resource definitions from the same approved preflight plan.
@@ -76,6 +70,17 @@ pub(super) struct CheckedAuthorization {
     retirements: airlock_deployment_core::retirement::RetirementPlan,
     // Exact candidate restoration namespace and private-storage compatibility.
     restorations: airlock_deployment_core::retirement::RetirementPlan,
+}
+
+pub(super) struct CheckedAuthorization {
+    // Immutable evidence copied into the authoritative deployment journal.
+    authority: OperationAuthority,
+    // Protected decision whose deployment status is a reconciled projection.
+    approval: Option<ApprovalRecord>,
+    // Complete checked impact and its immutable candidate/baseline/plan binding.
+    plan: AuthorizedPlan,
+    // All checked resource plans travel together across this transition.
+    effects: EffectPlans,
     // Captured recovery inputs cannot be dropped to mint a fresh operation after review.
     recovery: Option<RecoveryAuthorization>,
 }
@@ -94,44 +99,16 @@ struct RecoveryAuthorization {
 pub(crate) struct DurableAuthorization {
     // Can only be constructed by consuming the checked operation and scope.
     operation: DurableOperation,
-    // VM configuration can only dispatch definitions from the same complete checked plan.
-    configuration: airlock_deployment_core::configuration::ConfigurationPlan,
-    // Exact copy pairs and resource definitions from the same approved preflight plan.
-    copies: airlock_deployment_core::copy::CopyPlan,
-    // Exact declared PCI assignments and automatic-network rules from the approved topology.
-    devices: airlock_deployment_core::devices::DevicePlan,
-    // Native storage sources and capacity captured from the same checked configuration.
-    storage: airlock_deployment_core::storage::StoragePlan,
-    // Specific PCI endpoints retained from the complete checked effect plan.
-    pci: airlock_deployment_core::pci::HandoffPlan,
-    // Admitted host, controller and storage adapter captured before intent publication.
-    host: airlock_deployment_core::host::HostPlan,
-    // Exact baseline retirement namespace and resource definitions.
-    retirements: airlock_deployment_core::retirement::RetirementPlan,
-    // Exact candidate restoration namespace and private-storage compatibility.
-    restorations: airlock_deployment_core::retirement::RetirementPlan,
+    // All checked resource plans travel together across this transition.
+    effects: EffectPlans,
 }
 
 /// Checked operation identity and scope, required by the persistence adapter.
 pub(super) struct AuthorizedDeployment {
     // Opaque verified value; neither journal decoding nor this adapter can construct its fields.
     operation: AuthorizedOperation,
-    // Configuration authority paired with the operation's immutable plan binding.
-    configuration: airlock_deployment_core::configuration::ConfigurationPlan,
-    // Exact copy pairs and resource definitions from the same approved preflight plan.
-    copies: airlock_deployment_core::copy::CopyPlan,
-    // Exact declared PCI assignments and automatic-network rules from the approved topology.
-    devices: airlock_deployment_core::devices::DevicePlan,
-    // Native storage sources and capacity captured from the same checked configuration.
-    storage: airlock_deployment_core::storage::StoragePlan,
-    // Specific PCI endpoints retained from the complete checked effect plan.
-    pci: airlock_deployment_core::pci::HandoffPlan,
-    // Admitted host, controller and storage adapter captured before intent publication.
-    host: airlock_deployment_core::host::HostPlan,
-    // Exact baseline retirement namespace and resource definitions.
-    retirements: airlock_deployment_core::retirement::RetirementPlan,
-    // Exact candidate restoration namespace and private-storage compatibility.
-    restorations: airlock_deployment_core::retirement::RetirementPlan,
+    // All checked resource plans travel together across this transition.
+    effects: EffectPlans,
     // Wire authority preserved for serializing the exact selected operation.
     authority: OperationAuthority,
     // Status projection updated only after intent publication succeeds.
@@ -156,6 +133,7 @@ impl Configuring<'_> {
     ) -> Result<Option<airlock_deployment_core::storage::staging::StagedBackend<'a>>> {
         let definition = self
             .authority
+            .effects
             .storage
             .definitions()
             .get(index)
@@ -164,6 +142,7 @@ impl Configuring<'_> {
             return Ok(None);
         }
         self.authority
+            .effects
             .storage
             .select_staged(
                 &self.authority.operation,
@@ -177,7 +156,7 @@ impl Configuring<'_> {
 
     /// Observe exact retained device definitions without granting mutation permission.
     pub(crate) fn device_definitions(&self) -> &[airlock_deployment_core::devices::Definition] {
-        self.authority.devices.definitions()
+        self.authority.effects.devices.definitions()
     }
 
     /// Select a declaration from its checked VM/assignment indices and named hardware observations.
@@ -190,6 +169,7 @@ impl Configuring<'_> {
         observed: &airlock_deployment_core::devices::Observation,
     ) -> Result<airlock_deployment_core::devices::AssignmentIntent<'a>> {
         self.authority
+            .effects
             .devices
             .explicit(
                 &self.authority.operation,
@@ -211,6 +191,7 @@ impl Configuring<'_> {
         observed: &airlock_deployment_core::devices::Observation,
     ) -> Result<airlock_deployment_core::devices::AssignmentIntent<'a>> {
         self.authority
+            .effects
             .devices
             .automatic(
                 &self.authority.operation,
@@ -229,6 +210,7 @@ impl Configuring<'_> {
         observed: &'a airlock_deployment_core::pci::CheckedObservation,
     ) -> Result<airlock_deployment_core::pci::Handoff<'a>> {
         self.authority
+            .effects
             .pci
             .execution(
                 &self.authority.operation,
@@ -240,7 +222,7 @@ impl Configuring<'_> {
 
     /// Borrow immutable configuration inputs for observation, without mutation permission.
     pub(crate) fn definitions(&self) -> &[airlock_deployment_core::configuration::Definition] {
-        self.authority.configuration.definitions()
+        self.authority.effects.configuration.definitions()
     }
 
     /// Select VM creation from the retained definition and current durable operation.
@@ -283,7 +265,8 @@ impl DurableAuthorization {
     /// Retirement samples independently and cannot supply the later configuration permission.
     pub(super) fn require_stopped_for_retirement(&self, coordinator: &Coordinator) -> Result<()> {
         ensure!(
-            self.configuration
+            self.effects
+                .configuration
                 .stopped(&coordinator.running_for_quiescence()?),
             "deployment VM state changed or shutdown is incomplete; reconcile before retirement"
         );
@@ -297,7 +280,7 @@ impl DurableAuthorization {
         record: &Record,
     ) -> Result<Configuring<'a>> {
         let running = coordinator.running_for_quiescence()?;
-        let configuration = self.configuration.enter(&self.operation, &effect_context(record)?, &running)
+        let configuration = self.effects.configuration.enter(&self.operation, &effect_context(record)?, &running)
             .map_err(|denial| match denial {
                 airlock_deployment_core::configuration::Denial::Running => anyhow::anyhow!(
                     "deployment VM state changed or shutdown is incomplete; reconcile before configuration"
@@ -316,7 +299,8 @@ impl DurableAuthorization {
         record: &Record,
         pinned: airlock_deployment_core::storage::staging::persistence::PinnedGenerations,
     ) -> Result<airlock_deployment_core::storage::staging::StagedGenerations> {
-        self.storage
+        self.effects
+            .storage
             .activate_pinned(
                 &self.operation,
                 &effect_context(record)?,
@@ -333,7 +317,8 @@ impl DurableAuthorization {
         index: usize,
         receipt: &airlock_deployment_core::retirement::Receipt,
     ) -> Result<airlock_deployment_core::retirement::RetirementPin<'a>> {
-        self.retirements
+        self.effects
+            .retirements
             .pin(&self.operation, &effect_context(record)?, index, receipt)
             .context("retirement baseline pin denied")
     }
@@ -348,8 +333,8 @@ impl DurableAuthorization {
         observed: &airlock_deployment_core::retirement::Observation,
     ) -> Result<airlock_deployment_core::retirement::RetirementRequest<'a>> {
         let plan = match kind {
-            airlock_deployment_core::retirement::Kind::Retire => &self.retirements,
-            airlock_deployment_core::retirement::Kind::Restore => &self.restorations,
+            airlock_deployment_core::retirement::Kind::Retire => &self.effects.retirements,
+            airlock_deployment_core::retirement::Kind::Restore => &self.effects.restorations,
         };
         plan.request(
             &self.operation,
@@ -367,7 +352,8 @@ impl DurableAuthorization {
         record: &Record,
         action: airlock_deployment_core::host::Action,
     ) -> Result<airlock_deployment_core::host::HostRequest<'a>> {
-        self.host
+        self.effects
+            .host
             .request(&self.operation, &effect_context(record)?, action)
             .context("host execution authority differs or is not executing")
     }
@@ -379,7 +365,8 @@ impl DurableAuthorization {
         action: airlock_deployment_core::host::Action,
         receipt: &'a airlock_deployment_core::host::CheckedGeneration,
     ) -> Result<airlock_deployment_core::host::HostRequest<'a>> {
-        self.host
+        self.effects
+            .host
             .request_checked(&self.operation, &effect_context(record)?, action, receipt)
             .context("checked host generation or execution authority differs")
     }
@@ -395,6 +382,7 @@ impl DurableAuthorization {
     ) -> Result<crate::process::SavedHostBoot<'a>> {
         let target = super::staging::target(&record.release, release.fingerprint())?;
         let request = self
+            .effects
             .host
             .bind_verified(
                 &self.operation,
@@ -418,7 +406,7 @@ impl DurableAuthorization {
         receipt: &airlock_deployment_core::copy::Receipt,
         observed: &'a airlock_deployment_core::copy::Observation,
     ) -> Result<Option<airlock_deployment_core::copy::CopyIntent<'a>>> {
-        self.copies.prepare(&self.operation, &effect_context(record)?, index, receipt, observed)
+        self.effects.copies.prepare(&self.operation, &effect_context(record)?, index, receipt, observed)
             .map_err(|denial| anyhow::anyhow!("private copy denied: {denial:?}; uncertain copies require explicit reconciliation"))
     }
 
@@ -521,14 +509,7 @@ impl CheckedAuthorization {
             .context("new deployment authority rejected")?;
         Ok(AuthorizedDeployment {
             operation,
-            configuration: self.configuration,
-            copies: self.copies,
-            devices: self.devices,
-            storage: self.storage,
-            pci: self.pci,
-            host: self.host,
-            retirements: self.retirements,
-            restorations: self.restorations,
+            effects: self.effects,
             authority: self.authority,
             approval: self.approval,
         })
@@ -556,14 +537,7 @@ impl CheckedAuthorization {
             .context("recovery identity, authority or release pair changed")?;
         Ok(AuthorizedDeployment {
             operation,
-            configuration: self.configuration,
-            copies: self.copies,
-            devices: self.devices,
-            storage: self.storage,
-            pci: self.pci,
-            host: self.host,
-            retirements: self.retirements,
-            restorations: self.restorations,
+            effects: self.effects,
             authority: self.authority,
             approval: self.approval,
         })
@@ -573,7 +547,7 @@ impl CheckedAuthorization {
 impl AuthorizedDeployment {
     /// Read-only resolution uses the same original definitions later consumed by execution.
     pub(super) fn storage_plan(&self) -> &airlock_deployment_core::storage::StoragePlan {
-        &self.storage
+        &self.effects.storage
     }
 
     /// Serialize the selected identity; the record is evidence, not an execution token.
@@ -887,61 +861,63 @@ impl Coordinator {
         Ok(CheckedAuthorization {
             authority,
             approval,
-            retirements: checked_plan
-                .retirement(
-                    super::retirement::definitions(
-                        plan,
-                        release,
-                        baseline,
+            effects: EffectPlans {
+                retirements: checked_plan
+                    .retirement(
+                        super::retirement::definitions(
+                            plan,
+                            release,
+                            baseline,
+                            airlock_deployment_core::retirement::Kind::Retire,
+                            &service,
+                        )?,
                         airlock_deployment_core::retirement::Kind::Retire,
-                        &service,
-                    )?,
-                    airlock_deployment_core::retirement::Kind::Retire,
-                )
-                .context("retirement definitions differ from checked plan")?,
-            restorations: checked_plan
-                .retirement(
-                    super::retirement::definitions(
-                        plan,
-                        release,
-                        baseline,
+                    )
+                    .context("retirement definitions differ from checked plan")?,
+                restorations: checked_plan
+                    .retirement(
+                        super::retirement::definitions(
+                            plan,
+                            release,
+                            baseline,
+                            airlock_deployment_core::retirement::Kind::Restore,
+                            &service,
+                        )?,
                         airlock_deployment_core::retirement::Kind::Restore,
+                    )
+                    .context("restoration definitions differ from checked plan")?,
+                devices: checked_plan
+                    .devices(crate::setup_config::devices::definitions(
+                        release.setup_topology(),
+                    )?)
+                    .context("device definitions differ from checked configuration scope")?,
+                storage: checked_plan
+                    .storage(crate::setup_config::backend::definitions(
+                        release.setup_topology(),
                         &service,
-                    )?,
-                    airlock_deployment_core::retirement::Kind::Restore,
-                )
-                .context("restoration definitions differ from checked plan")?,
-            devices: checked_plan
-                .devices(crate::setup_config::devices::definitions(
-                    release.setup_topology(),
-                )?)
-                .context("device definitions differ from checked configuration scope")?,
-            storage: checked_plan
-                .storage(crate::setup_config::backend::definitions(
-                    release.setup_topology(),
-                    &service,
-                    &release.manifest.staged_generations,
-                )?)
-                .context("storage definitions differ from checked configuration scope")?,
-            pci: checked_plan.pci_handoff(),
-            host: checked_plan.host(host_definition),
-            copies: checked_plan
-                .copies(super::migration::copy_definitions(plan)?)
-                .context("private copy definitions differ from checked plan")?,
-            configuration: checked_plan
-                .configuration(
-                    definitions,
-                    airlock_deployment_core::configuration::Helper {
-                        program: release.manifest.setup.as_str().into(),
-                        topology: release
-                            .path
-                            .join("topology.json")
-                            .to_str()
-                            .context("invalid topology path")?
-                            .into(),
-                    },
-                )
-                .context("configuration definitions differ from checked plan")?,
+                        &release.manifest.staged_generations,
+                    )?)
+                    .context("storage definitions differ from checked configuration scope")?,
+                pci: checked_plan.pci_handoff(),
+                host: checked_plan.host(host_definition),
+                copies: checked_plan
+                    .copies(super::migration::copy_definitions(plan)?)
+                    .context("private copy definitions differ from checked plan")?,
+                configuration: checked_plan
+                    .configuration(
+                        definitions,
+                        airlock_deployment_core::configuration::Helper {
+                            program: release.manifest.setup.as_str().into(),
+                            topology: release
+                                .path
+                                .join("topology.json")
+                                .to_str()
+                                .context("invalid topology path")?
+                                .into(),
+                        },
+                    )
+                    .context("configuration definitions differ from checked plan")?,
+            },
             plan: checked_plan,
             recovery,
         })
@@ -1080,14 +1056,7 @@ impl Coordinator {
         durable.advance(Event::ApprovalSaved);
         Ok(DurableAuthorization {
             operation: durable,
-            configuration: authorization.configuration,
-            copies: authorization.copies,
-            devices: authorization.devices,
-            storage: authorization.storage,
-            pci: authorization.pci,
-            host: authorization.host,
-            retirements: authorization.retirements,
-            restorations: authorization.restorations,
+            effects: authorization.effects,
         })
     }
 }
