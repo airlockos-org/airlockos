@@ -127,8 +127,20 @@ pub(crate) fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-pub(crate) fn join(words: &[&str]) -> String {
-    words.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ")
+pub(crate) fn join(words: &[impl AsRef<str>]) -> String {
+    words
+        .iter()
+        .map(|s| quote(s.as_ref()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn shell_arguments_preserve_empty_words_and_quotes() {
+    let words = ["", "a b", "it's", "$HOME"];
+    let expected = r"'' 'a b' 'it'\''s' '$HOME'";
+    assert_eq!(join(&words), expected);
+    assert_eq!(join(&words.map(String::from)), expected);
 }
 
 #[cfg(test)]

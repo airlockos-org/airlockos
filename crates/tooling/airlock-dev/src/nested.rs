@@ -170,12 +170,7 @@ impl Context {
 
     /// Execute one quoted guest command; orchestration and conditionals stay in Rust.
     fn remote(&self, args: &[&str]) -> Result<String> {
-        let joined = args
-            .iter()
-            .map(|word| support::quote(word))
-            .collect::<Vec<_>>()
-            .join(" ");
-        support::text(self.connection(false)?.arg(joined))
+        support::text(self.connection(false)?.arg(support::join(args)))
     }
 
     /// Transfer one file with upstream SCP, preserving failure status.

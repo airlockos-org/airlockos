@@ -169,7 +169,7 @@ fn quote(value: &OsStr) -> Result<String> {
     let value = value
         .to_str()
         .context("cannot export non-UTF-8 environment value to shell")?;
-    Ok(format!("'{value}'", value = value.replace('\'', "'\\''")))
+    Ok(crate::support::quote(value))
 }
 
 /// Dispatch compatibility helpers while keeping path/store decisions in Rust.

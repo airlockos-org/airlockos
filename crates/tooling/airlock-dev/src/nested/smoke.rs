@@ -459,13 +459,7 @@ fn scenario(
     words.push(program.into());
     words.extend(args.iter().map(|arg| (*arg).into()));
     let mut command = context.connection(false)?;
-    command.arg(
-        words
-            .iter()
-            .map(|word| support::quote(word))
-            .collect::<Vec<_>>()
-            .join(" "),
-    );
+    command.arg(support::join(&words));
     let captured = process::run(
         &mut command,
         None,
