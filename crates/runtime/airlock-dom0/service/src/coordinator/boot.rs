@@ -609,15 +609,10 @@ impl Coordinator {
             let path = runtime()?.join("topology.json");
             public_save(&path, selected.inputs.raw())?;
             args.extend(self.boot_setup_arguments(&selected, selected.inputs.raw(), &path)?);
-            use crate::setup_config::report::{self, ExpectedSetup, Scope};
-            let scope = if args.iter().any(|a| a == "--boot-critical") {
-                Scope::BootCritical
-            } else if args.iter().any(|a| a == "--deferred") {
-                Scope::Deferred
-            } else {
-                Scope::All
-            };
-            let expected = ExpectedSetup::fresh(selected.inputs.raw())?.scoped(scope);
+            use crate::setup_config::report::{self, ExpectedSetup};
+            let invocation =
+                crate::setup_config::BootInvocation::parse(selected.setup.as_str(), &args)?;
+            let expected = ExpectedSetup::fresh(selected.inputs.raw())?.scoped(invocation.scope);
             env.push(("AIRLOCK_SETUP_RUN_ID".into(), expected.run().into()));
             let result_path =
                 configured_path("AIRLOCK_LOG_DIR", "/var/log/airlock")?.join("setup-config.json");
@@ -630,11 +625,7 @@ impl Coordinator {
                 &env,
             )?;
             // Prediction and explicit partial helpers do not publish a completion or cache entry.
-            if args.iter().any(|a| a == "--apply")
-                && !args.iter().any(|a| {
-                    a == "--prepare-only" || a == "--backend-only" || a == "--devices-only"
-                })
-            {
+            if invocation.completes {
                 let complete = expected.complete(&result_path)?;
                 return Ok(BootSetupReply::Complete(
                     complete.into_boot_report(&expected)?.helper_result()?,

@@ -9,7 +9,7 @@ use super::{
 use crate::model::{Source, TOPOLOGY_SCHEMA, TemplateBundle};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
-use clap::Args;
+use clap::Parser;
 use serde::{Deserialize, de::IgnoredAny};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,7 +18,7 @@ use std::{
 };
 
 /// Compatibility command line used by installed setup units and durable deployment helpers.
-#[derive(Args)]
+#[derive(Parser)]
 pub(crate) struct Request {
     /// Installed launcher retained as the child-helper identity in common VM reconciliation.
     #[arg(long)]
@@ -71,6 +71,10 @@ enum Operation<'a> {
 }
 
 impl Operation<'_> {
+    fn completes(self, apply: bool) -> bool {
+        apply && matches!(self, Self::All | Self::Finish)
+    }
+
     fn phase(self) -> Phase {
         match self {
             Self::All => Phase::All,
@@ -79,6 +83,61 @@ impl Operation<'_> {
             Self::Backend(_) => Phase::BackendOnly,
             Self::Devices(_) => Phase::DevicesOnly,
         }
+    }
+}
+
+impl Request {
+    fn selection(&self) -> Result<(Scope, Operation<'_>)> {
+        ensure!(self.apply || self.plan, "setup requires --apply or --plan");
+        let scope = if self.boot_critical {
+            Scope::BootCritical
+        } else if self.deferred {
+            Scope::Deferred
+        } else {
+            Scope::All
+        };
+        let operation = if self.prepare_only {
+            Operation::Prepare
+        } else if self.finish_only {
+            Operation::Finish
+        } else if let Some(domain) = &self.backend_only {
+            Operation::Backend(domain)
+        } else if let Some(domain) = &self.devices_only {
+            Operation::Devices(domain)
+        } else {
+            Operation::All
+        };
+        Ok((scope, operation))
+    }
+}
+
+/// Expected evidence for a v4 setup invocation, using the same parser as the installed launcher.
+pub(crate) struct BootInvocation {
+    /// Guests covered by this request.
+    pub(crate) scope: Scope,
+    /// A successful invocation must supply verified completion evidence.
+    pub(crate) completes: bool,
+}
+
+impl BootInvocation {
+    pub(crate) fn parse(script: &str, args: &[std::ffi::OsString]) -> Result<Self> {
+        use std::ffi::OsStr;
+        let launcher = [
+            OsStr::new(script),
+            OsStr::new("--script"),
+            OsStr::new(script),
+        ];
+        let request = Request::try_parse_from(
+            launcher
+                .into_iter()
+                .chain(args.iter().map(|arg| arg.as_os_str())),
+        )?;
+        ensure!(!request.protocol, "protocol query cannot execute setup");
+        let (scope, operation) = request.selection()?;
+        Ok(Self {
+            scope,
+            completes: operation.completes(request.apply),
+        })
     }
 }
 
@@ -387,28 +446,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
         println!("airlock.setup.v4");
         return Ok(());
     }
-    ensure!(
-        request.apply || request.plan,
-        "setup requires --apply or --plan"
-    );
-    let scope = if request.boot_critical {
-        Scope::BootCritical
-    } else if request.deferred {
-        Scope::Deferred
-    } else {
-        Scope::All
-    };
-    let operation = if request.prepare_only {
-        Operation::Prepare
-    } else if request.finish_only {
-        Operation::Finish
-    } else if let Some(domain) = &request.backend_only {
-        Operation::Backend(domain)
-    } else if let Some(domain) = &request.devices_only {
-        Operation::Devices(domain)
-    } else {
-        Operation::All
-    };
+    let (scope, operation) = request.selection()?;
     let persist = match std::env::var("AIRLOCK_SETUP_CONFIG_PERSIST_STATE")
         .as_deref()
         .unwrap_or("1")
@@ -418,14 +456,13 @@ pub(super) fn execute(request: Request) -> Result<()> {
         _ => anyhow::bail!("unsupported AIRLOCK_SETUP_CONFIG_PERSIST_STATE value"),
     };
     let state = path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
-    let guard =
-        if persist && request.apply && matches!(operation, Operation::All | Operation::Finish) {
-            let guard = crate::config::writer(&state)?;
-            crate::config::Generation::Setup.advance(&state)?;
-            Some(guard)
-        } else {
-            None
-        };
+    let guard = if persist && operation.completes(request.apply) {
+        let guard = crate::config::writer(&state)?;
+        crate::config::Generation::Setup.advance(&state)?;
+        Some(guard)
+    } else {
+        None
+    };
     let mut session = Session::new(&request.topology, request.apply, scope, operation.phase())?;
     let boot = request
         .boot_selection
@@ -617,6 +654,19 @@ pub(super) fn execute(request: Request) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_evidence_follows_the_parsed_request() -> Result<()> {
+        let parse = |args: &[&str]| {
+            BootInvocation::parse("/setup", &args.iter().map(Into::into).collect::<Vec<_>>())
+        };
+        assert!(parse(&["--apply", "--finish-only"])?.completes);
+        let partial = parse(&["--apply", "--backend-only=app", "--deferred"])?;
+        assert!(!partial.completes && partial.scope == Scope::Deferred);
+        assert!(!parse(&["--plan", "--boot-critical"])?.completes);
+        assert!(parse(&["--apply", "--deferred", "--boot-critical"]).is_err());
+        Ok(())
+    }
     use serde_json::json;
 
     /// Missing, redirected or malformed policy diagnostics cannot change execution destinations.

@@ -9,6 +9,8 @@ pub(crate) mod devices;
 
 mod run;
 
+pub(crate) use run::BootInvocation;
+
 mod runtime;
 
 pub(crate) mod selection;
