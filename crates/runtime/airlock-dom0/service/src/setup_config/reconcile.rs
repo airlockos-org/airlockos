@@ -431,7 +431,10 @@ fn apply_inner(runner: &Runner, mode: Mode<'_>) -> Result<()> {
                 if matches!(kind, Kind::Property) && setting.name == "netvm" && !root_provider {
                     continue;
                 }
-                if matches!(kind, Kind::Feature) && deferred && boot_feature(&setting.name) {
+                if matches!(kind, Kind::Feature)
+                    && deferred
+                    && backend::deferred_feature(&setting.name)
+                {
                     continue;
                 }
                 reconcile_setting(
@@ -520,29 +523,6 @@ fn task_completed(
             domain: definition.name.parse()?,
             kind,
         },
-    )
-}
-
-/// Backend-selected boot identities must change together with root/store state.
-fn boot_feature(name: &str) -> bool {
-    matches!(
-        name,
-        "airlock-system-source"
-            | "airlock-root-source"
-            | "airlock-root-artifact"
-            | "airlock-store-source"
-            | "airlock-store-mode"
-            | "airlock-store-generation"
-            | "airlock-store-closure-hash"
-            | "airlock-store-view-image"
-            | "airlock-store-view-backend"
-            | "airlock-store-blob-device"
-            | "airlock-store-blob-volume"
-            | "airlock-store-blob-map"
-            | "airlock-store-filesystem"
-            | "airlock-store-mountpoint"
-            | "airlock-store-device"
-            | "airlock-store-read-only"
     )
 }
 

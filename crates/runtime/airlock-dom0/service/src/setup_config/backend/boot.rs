@@ -10,10 +10,63 @@ use airlock_deployment_core::{
 use airlock_machine_core::model::guest_store_layout;
 use anyhow::{Context, Result, ensure};
 
+#[derive(Clone, Copy)]
 enum Field {
     Boot(BootField),
     RootArtifact,
     Receipt(ReceiptField),
+}
+
+/// These Qubes features move with the root and store. Backend markers and kernel
+/// preferences have separate publication rules.
+const IDENTITY: &[(Field, &str)] = &[
+    (Field::Boot(BootField::System), "airlock-system-source"),
+    (Field::Boot(BootField::Root), "airlock-root-source"),
+    (Field::RootArtifact, "airlock-root-artifact"),
+    (Field::Boot(BootField::Source), "airlock-store-source"),
+    (Field::Boot(BootField::Mode), "airlock-store-mode"),
+    (
+        Field::Boot(BootField::ViewBackend),
+        "airlock-store-view-backend",
+    ),
+    (
+        Field::Boot(BootField::Filesystem),
+        "airlock-store-filesystem",
+    ),
+    (
+        Field::Boot(BootField::Mountpoint),
+        "airlock-store-mountpoint",
+    ),
+    (Field::Boot(BootField::Device), "airlock-store-device"),
+    (
+        Field::Boot(BootField::BlobDevice),
+        "airlock-store-blob-device",
+    ),
+    (Field::Boot(BootField::ReadOnly), "airlock-store-read-only"),
+    (
+        Field::Receipt(ReceiptField::Generation),
+        "airlock-store-generation",
+    ),
+    (
+        Field::Receipt(ReceiptField::ClosureHash),
+        "airlock-store-closure-hash",
+    ),
+    (
+        Field::Receipt(ReceiptField::ViewImage),
+        "airlock-store-view-image",
+    ),
+    (
+        Field::Receipt(ReceiptField::BlobMap),
+        "airlock-store-blob-map",
+    ),
+    (
+        Field::Receipt(ReceiptField::BlobVolume),
+        "airlock-store-blob-volume",
+    ),
+];
+
+pub(in crate::setup_config) fn deferred_feature(name: &str) -> bool {
+    IDENTITY.iter().any(|(_, key)| *key == name)
 }
 
 /// Preserve deferred boot identities and derive every deployment setting from its checked request.
@@ -99,89 +152,46 @@ pub(super) fn publish(
             "nix-closure",
         )?;
         if !deferred {
-            for (field, key, value) in [
-                (
-                    Field::Boot(BootField::System),
-                    "airlock-system-source",
-                    system,
-                ),
-                (Field::Boot(BootField::Root), "airlock-root-source", root),
-                (
-                    Field::RootArtifact,
-                    "airlock-root-artifact",
-                    root_state.hash.as_str(),
-                ),
-                (
-                    Field::Boot(BootField::Source),
-                    "airlock-store-source",
-                    store,
-                ),
-                (Field::Boot(BootField::Mode), "airlock-store-mode", mode),
-                (
-                    Field::Boot(BootField::ViewBackend),
-                    "airlock-store-view-backend",
-                    view,
-                ),
-                (
-                    Field::Boot(BootField::Filesystem),
-                    "airlock-store-filesystem",
-                    guest_store_layout::FILESYSTEM,
-                ),
-                (
-                    Field::Boot(BootField::Mountpoint),
-                    "airlock-store-mountpoint",
-                    mount,
-                ),
-                (
-                    Field::Boot(BootField::Device),
-                    "airlock-store-device",
-                    device,
-                ),
-                (
-                    Field::Boot(BootField::BlobDevice),
-                    "airlock-store-blob-device",
-                    blob_device,
-                ),
-                (
-                    Field::Boot(BootField::ReadOnly),
-                    "airlock-store-read-only",
-                    "True",
-                ),
-            ] {
-                publish(session, field, "qvm-features", key, value)?;
-            }
-            if let Some(result) = &store_state.receipt {
-                for (field, key, value) in [
-                    (
-                        ReceiptField::Generation,
-                        "airlock-store-generation",
-                        Some(result.identity.generation.to_string()),
-                    ),
-                    (
-                        ReceiptField::ClosureHash,
-                        "airlock-store-closure-hash",
-                        result.closure_hash.clone(),
-                    ),
-                    (
-                        ReceiptField::ViewImage,
-                        "airlock-store-view-image",
-                        result.view_image.clone().or_else(|| result.image.clone()),
-                    ),
-                    (
-                        ReceiptField::BlobMap,
-                        "airlock-store-blob-map",
-                        result.blob_map.clone(),
-                    ),
-                    (
-                        ReceiptField::BlobVolume,
-                        "airlock-store-blob-volume",
-                        result.blob_volume.clone(),
-                    ),
-                ] {
-                    if let Some(value) = value.filter(|value| !value.is_empty()) {
-                        publish(session, Field::Receipt(field), "qvm-features", key, &value)?;
+            for &(field, key) in IDENTITY {
+                let generation;
+                let value = match field {
+                    Field::Boot(BootField::System) => system,
+                    Field::Boot(BootField::Root) => root,
+                    Field::RootArtifact => root_state.hash.as_str(),
+                    Field::Boot(BootField::Source) => store,
+                    Field::Boot(BootField::Mode) => mode,
+                    Field::Boot(BootField::ViewBackend) => view,
+                    Field::Boot(BootField::Filesystem) => guest_store_layout::FILESYSTEM,
+                    Field::Boot(BootField::Mountpoint) => mount,
+                    Field::Boot(BootField::Device) => device,
+                    Field::Boot(BootField::BlobDevice) => blob_device,
+                    Field::Boot(BootField::ReadOnly) => "True",
+                    Field::Boot(BootField::Kernel | BootField::Kernelopts | BootField::Backend) => {
+                        anyhow::bail!("non-identity field in deferred feature group")
                     }
-                }
+                    Field::Receipt(receipt) => {
+                        let Some(result) = &store_state.receipt else {
+                            continue;
+                        };
+                        let value = match receipt {
+                            ReceiptField::Generation => {
+                                generation = result.identity.generation.to_string();
+                                Some(generation.as_str())
+                            }
+                            ReceiptField::ClosureHash => result.closure_hash.as_deref(),
+                            ReceiptField::ViewImage => {
+                                result.view_image.as_deref().or(result.image.as_deref())
+                            }
+                            ReceiptField::BlobMap => result.blob_map.as_deref(),
+                            ReceiptField::BlobVolume => result.blob_volume.as_deref(),
+                        };
+                        let Some(value) = value.filter(|value| !value.is_empty()) else {
+                            continue;
+                        };
+                        value
+                    }
+                };
+                publish(session, field, "qvm-features", key, value)?;
             }
         }
     }

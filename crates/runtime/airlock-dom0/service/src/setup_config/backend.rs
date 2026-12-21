@@ -2,6 +2,8 @@
 
 mod boot;
 
+pub(super) use boot::deferred_feature;
+
 mod configuration;
 
 mod kernel;
