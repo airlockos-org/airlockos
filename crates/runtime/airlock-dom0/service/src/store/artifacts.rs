@@ -172,14 +172,14 @@ fn receive_members(
             )?);
             continue;
         }
-        let basename = if name == "root.sparse" {
+        let (target, offset, entry) = if name == "root.sparse" {
             ensure!(
                 size <= descriptor
                     .map(root::Descriptor::payload_bytes)
                     .unwrap_or(64 * 1024u64.pow(3)),
                 "root exceeds negotiated payload size"
             );
-            "root.sparse".to_owned()
+            (staging.join(&name), 0, None)
         } else {
             let name = name
                 .strip_prefix("objects/")
@@ -187,32 +187,25 @@ fn receive_members(
                 .context("unexpected artifact member")?;
             component(name)?;
             artifact::validate_store_path(&format!("/nix/store/{name}"))?;
-            format!("{name}.tar")
-        };
-        ensure!(
-            !fragments.contains_key(&name) && allowed.is_none_or(|a| a.contains(&name)),
-            "duplicate or unrequested artifact fragment"
-        );
-        let is_root = name == "root.sparse";
-        let offset = if is_root {
-            0
-        } else {
-            segment_size.div_ceil(ALIGNMENT) * ALIGNMENT
-        };
-        let (target, offset) = if is_root {
-            (staging.join(&basename), offset)
-        } else {
+            let mut offset = segment_size.div_ceil(ALIGNMENT) * ALIGNMENT;
             if segment_size > 0
                 && offset
                     .checked_add(size)
                     .is_none_or(|end| end > segment_target)
             {
                 segment_number += 1;
-                segment_size = 0;
+                offset = 0;
             }
-            let offset = segment_size.div_ceil(ALIGNMENT) * ALIGNMENT;
-            (staging.join(format!("segment-{segment_number}")), offset)
+            (
+                staging.join(format!("segment-{segment_number}")),
+                offset,
+                Some(name),
+            )
         };
+        ensure!(
+            !fragments.contains_key(&name) && allowed.is_none_or(|a| a.contains(&name)),
+            "duplicate or unrequested artifact fragment"
+        );
         let mut output = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -231,25 +224,7 @@ fn receive_members(
             ),
             "insufficient pool space for fragment"
         );
-        let (sha256, identity) = if is_root {
-            let mut digest = Sha256::new();
-            let mut received = 0;
-            let mut buffer = [0; 1024 * 1024];
-            loop {
-                let count = member.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                digest.update(&buffer[..count]);
-                output.write_all(&buffer[..count])?;
-                received += count as u64;
-            }
-            ensure!(received == size, "truncated root payload");
-            (hex(&digest.finalize()), None)
-        } else {
-            let entry = basename
-                .strip_suffix(".tar")
-                .context("missing fragment suffix")?;
+        let (sha256, identity) = if let Some(entry) = entry {
             let mut buffered = std::io::BufWriter::new(&mut output);
             let mut receiving = progress::Span::start("receiving_object");
             receiving.object(entry);
@@ -265,6 +240,21 @@ fn receive_members(
                 .checked_add(size)
                 .context("staged segment overflow")?;
             (identity.sha256.clone(), Some(identity))
+        } else {
+            let mut digest = Sha256::new();
+            let mut received = 0;
+            let mut buffer = [0; 1024 * 1024];
+            loop {
+                let count = member.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                digest.update(&buffer[..count]);
+                output.write_all(&buffer[..count])?;
+                received += count as u64;
+            }
+            ensure!(received == size, "truncated root payload");
+            (hex(&digest.finalize()), None)
         };
         // Staging is disposable. Durability is established once, when validated
         // segments are published; flushing every incoming member adds no recovery guarantee.
