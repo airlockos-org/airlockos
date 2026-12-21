@@ -298,13 +298,13 @@ fn validate_payload<'a>(
     manifest: &'a Manifest<'_>,
     fragments: &BTreeMap<String, Fragment>,
     domain: &str,
-    reused: &BTreeMap<String, TreeHash>,
+    reused: &BTreeMap<StorePath, TreeHash>,
     root_reused: bool,
 ) -> Result<BTreeMap<String, &'a Object>> {
     let objects = objects(manifest, domain, false)?;
     let mut expected = BTreeSet::new();
-    for (path, object) in &objects {
-        if let Some(old) = reused.get(path) {
+    for object in objects.values() {
+        if let Some(old) = reused.get(&object.identity.path) {
             ensure!(
                 object.tree_hash.as_ref() == Some(old),
                 "existing object hash mismatch"
@@ -553,7 +553,7 @@ fn admit(
     fragments: &BTreeMap<String, Fragment>,
     domain: &str,
     approved_by: &str,
-    reused: &BTreeMap<String, TreeHash>,
+    reused: &BTreeMap<StorePath, TreeHash>,
     root_reused: bool,
 ) -> Result<(AdmissionReceipt, Option<f64>)> {
     let validation_start = std::time::Instant::now();
@@ -638,7 +638,9 @@ fn admit(
         let mut received = BTreeSet::new();
         let mut groups: BTreeMap<&Path, Vec<segments::ReceivedFragment<'_>>> = BTreeMap::new();
         for (path, object) in &objects {
-            if reused.contains_key(path) || segments::reusable(root, path)?.is_some() {
+            if reused.contains_key(&object.identity.path)
+                || segments::reusable(root, path)?.is_some()
+            {
                 continue;
             }
             let fragment = fragments
@@ -911,7 +913,7 @@ pub(super) fn receive(
 
         let mut requested = BTreeSet::new();
         let mut missing = Vec::new();
-        let mut reused_tree_hashes = BTreeMap::new();
+
         for (path, object) in objects {
             ensure!(
                 object.fragment_size.is_none() && object.fragment_sha256.is_none(),
@@ -926,8 +928,7 @@ pub(super) fn receive(
                         .is_none_or(|offered| offered == &hash),
                     "existing object hash mismatch"
                 );
-                reused.insert(path, hash.clone());
-                reused_tree_hashes.insert(object.identity.path.clone(), hash);
+                reused.insert(object.identity.path.clone(), hash);
             } else {
                 requested.insert(object.identity.fragment.clone());
                 missing.push(object.identity.path.clone());
@@ -949,15 +950,14 @@ pub(super) fn receive(
                 requested.insert("root.sparse".into());
             }
         }
-        write_message(
-            output,
-            &MissingObjects {
-                schema: Schema::Request,
-                missing,
-                missing_root: header.root_artifact.is_some() && !root_reused,
-                reused_tree_hashes,
-            },
-        )?;
+        let reply = MissingObjects {
+            schema: Schema::Request,
+            missing,
+            missing_root: header.root_artifact.is_some() && !root_reused,
+            reused_tree_hashes: reused,
+        };
+        write_message(output, &reply)?;
+        reused = reply.reused_tree_hashes;
         allowed = Some(requested);
     }
     let temporary = tempfile::tempdir_in(pool.join("tmp"))?;
