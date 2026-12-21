@@ -16,7 +16,10 @@ use std::{
 
 pub(super) const GENERATION_SCHEMA: &str = "airlock.closure-store.generation.v1";
 
-pub(super) use airlock_store_segment::ALIGNMENT;
+pub(super) use airlock_deployment_core::retention::allocation::ALIGNMENT;
+
+// The independently built Nix writer and the verified admission planner must agree.
+const _: () = assert!(ALIGNMENT == airlock_store_segment::ALIGNMENT);
 
 pub(super) const SEGMENT_TARGET: u64 = 2 * 1024 * 1024 * 1024;
 

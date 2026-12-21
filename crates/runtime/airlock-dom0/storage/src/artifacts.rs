@@ -135,7 +135,7 @@ fn receive_members(
     let mut fragments = BTreeMap::new();
     let segment_target = pool_cli::target(None)?;
     let mut remaining = payload_limit.unwrap_or(u64::MAX);
-    let mut segment_number = 0;
+    let mut segment_number = 0u64;
     let mut segment_size = 0u64;
     for member in archive.entries()? {
         let mut member = member?;
@@ -180,18 +180,21 @@ fn receive_members(
                 .context("unexpected artifact member")?;
             component(name)?;
             artifact::validate_store_path(&format!("/nix/store/{name}"))?;
-            let mut offset = segment_size.div_ceil(ALIGNMENT) * ALIGNMENT;
-            if segment_size > 0
-                && offset
-                    .checked_add(size)
-                    .is_none_or(|end| end > segment_target)
-            {
-                segment_number += 1;
-                offset = 0;
+            let placement = airlock_deployment_core::retention::allocation::place(
+                segment_size,
+                size,
+                segment_target,
+            )
+            .context("invalid received segment fragment")?;
+            if placement.rollover {
+                segment_number = segment_number
+                    .checked_add(1)
+                    .context("segment number overflow")?;
             }
+            segment_size = placement.end;
             (
                 staging.join(format!("segment-{segment_number}")),
-                offset,
+                placement.offset,
                 Some(name),
             )
         };
@@ -229,9 +232,6 @@ fn receive_members(
             )?;
             buffered.flush()?;
             receiving.complete();
-            segment_size = offset
-                .checked_add(size)
-                .context("staged segment overflow")?;
             (identity.sha256.clone(), Some(identity))
         } else {
             let mut digest = Sha256::new();

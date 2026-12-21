@@ -117,13 +117,14 @@ pub(in super::super) fn plan(
         let mut end = 0u64;
         for path in group {
             let size = sizes[path];
-            let mut offset = airlock_store_segment::fragment_offset(end)?;
-            if !members.is_empty() && size > SEGMENT_TARGET.saturating_sub(offset) {
+            let placement =
+                airlock_deployment_core::retention::allocation::place(end, size, SEGMENT_TARGET)
+                    .context("invalid image segment fragment")?;
+            if placement.rollover {
                 segments.push(std::mem::take(&mut members));
-                offset = 0;
             }
             members.push(path.to_owned());
-            end = offset.checked_add(size).context("segment size overflow")?;
+            end = placement.end;
         }
         if !members.is_empty() {
             segments.push(members);

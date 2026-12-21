@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
     collections::BTreeSet,
-    fs::{self, File},
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
@@ -266,15 +266,11 @@ fn publish(
     };
     failpoint("compact-after-tx-create")?;
 
-    let current = root.join("objects/current-segment");
-    if !candidates.is_empty() && current.try_exists()? {
+    if !candidates.is_empty() {
         let _lock = PoolLock::acquire(&root.join("objects/segments.lock"))?;
-        segments::seal(
-            root,
-            fs::read_to_string(&current)?.trim(),
-            &tx,
-            "pre-compaction-open-segment",
-        )?;
+        if let Some(id) = segments::selected(root)? {
+            segments::seal(root, &id, &tx, "pre-compaction-open-segment")?;
+        }
     }
 
     let (moved, copied) = relocate(root, &tx, candidates, locations, target)?;

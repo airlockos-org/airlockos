@@ -2,6 +2,7 @@
 //! package digest and derives file indexes from the installed bytes before publishing a view.
 
 use super::{super::image_cache::CachedFragment, *};
+use airlock_deployment_core::retention::allocation::place;
 use std::collections::BTreeMap;
 
 /// Copy into a private backing file so sealing and the shared tar trailer cannot mutate Nix data.
@@ -22,12 +23,15 @@ pub(in super::super) fn install_image(
         metadata.is_file() && (size <= SEGMENT_TARGET || members.len() == 1),
         "invalid cached segment backing"
     );
-    let id = create(root, SEGMENT_TARGET, TRANSACTION, size > SEGMENT_TARGET)?;
-    let path = blob(root, &id)?;
-    let mut backing = OpenOptions::new().read(true).write(true).open(&path)?;
-    let copied = std::io::copy(&mut File::open(source)?, &mut backing)?;
-    ensure!(copied == size, "cached segment size changed");
-    backing.sync_all()?;
+    let group = if size > SEGMENT_TARGET {
+        allocation::Group::Dedicated
+    } else {
+        allocation::Group::Ordinary
+    };
+    let record = allocation::reserve(root, SEGMENT_TARGET, TRANSACTION, group)?;
+    let id = record.header.id.clone();
+    let path = record.header.blob.clone();
+    let mut input = File::open(source)?;
 
     let mut end = 0u64;
     let mut objects = Vec::with_capacity(members.len());
@@ -36,20 +40,21 @@ pub(in super::super) fn install_image(
             .get_mut(logical)
             .context("missing segment member")?;
         let identity = &cached.identity;
-        let offset = airlock_store_segment::fragment_offset(end)?;
+        let placement =
+            place(end, identity.size, SEGMENT_TARGET).context("invalid image fragment")?;
+        ensure!(!placement.rollover, "cached segment crosses capacity");
+        let offset = placement.offset;
         if offset > end {
-            backing.seek(SeekFrom::Start(end))?;
+            input.seek(SeekFrom::Start(end))?;
             let mut buffer = [0; ALIGNMENT as usize];
             let padding = &mut buffer[..(offset - end) as usize];
-            backing.read_exact(padding)?;
+            input.read_exact(padding)?;
             ensure!(
                 padding.iter().all(|&byte| byte == 0),
                 "nonzero segment padding"
             );
         }
-        end = offset
-            .checked_add(identity.size)
-            .context("segment size overflow")?;
+        end = placement.end;
         ensure!(end <= size, "truncated cached segment");
         objects.push(record::Member {
             entry: entry(logical)?.into(),
@@ -67,14 +72,19 @@ pub(in super::super) fn install_image(
     }
     ensure!(end == size, "unexpected trailing segment bytes");
 
-    let mut record = SegmentRecord::load(root, &id)?;
-    record.details.used_bytes = Some(size);
-    record.details.object_count = Some(objects.len() as u64);
-    record.details.objects = Some(objects);
-    write_meta(root, &record)?;
+    allocation::publish_group(root, record, size, objects, |destination| {
+        input.rewind()?;
+        let mut backing = OpenOptions::new().write(true).open(destination)?;
+        let copied = std::io::copy(&mut input, &mut backing)?;
+        ensure!(copied == size, "cached segment size changed");
+        backing.sync_all()?;
+        Ok(())
+    })?;
 
-    // Reserve the shared trailer in the first segment with room, before sealing it.
-    if size <= SEGMENT_TARGET - ALIGNMENT && !object_metadata(root, ".tar-eof")?.try_exists()? {
+    // Reserve the shared trailer only if its aligned range fits this group.
+    let trailer =
+        place(size, super::TRAILER_BYTES, SEGMENT_TARGET).context("invalid tar trailer")?;
+    if !trailer.rollover && !object_metadata(root, ".tar-eof")?.try_exists()? {
         eof(root, TRANSACTION, SEGMENT_TARGET)?;
     }
     seal(root, &id, TRANSACTION, "image-seed")

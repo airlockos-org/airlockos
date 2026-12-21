@@ -6,19 +6,6 @@ use airlock_deployment_core::retention::segments::{Candidate, SegmentDeleteReque
 use anyhow::{Result, ensure};
 use std::{fs, io::ErrorKind, path::Path};
 
-/// Read selection without treating an empty, malformed or redirected pointer as absence.
-pub(super) fn current(root: &Path) -> Result<Option<String>> {
-    let path = root.join("objects/current-segment");
-    pool_path(root, &path)?;
-    let id = match fs::read_to_string(&path) {
-        Ok(id) => id.trim().to_owned(),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    segments::segment_id(&id)?;
-    Ok(Some(id))
-}
-
 /// Resolve the same pool and exact segment coordinate represented by the physical record.
 pub(super) fn observe(root: &Path, id: &str) -> Result<Candidate> {
     segments::SegmentHeader::load(root, id)?.candidate()
@@ -53,7 +40,7 @@ pub(super) fn execute(request: SegmentDeleteRequest<'_>) -> Result<u64> {
     let _lock = PoolLock::acquire(&root.join("objects/segments.lock"))?;
     failpoint("gc-before-segment-delete")?;
     let observed = observe(root, request.id())?;
-    let selected = current(root)?;
+    let selected = segments::selected(root)?;
     ensure!(
         request.revalidate(&observed, &selected),
         "segment changed after deletion selection"

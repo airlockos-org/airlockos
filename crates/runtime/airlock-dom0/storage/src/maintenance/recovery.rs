@@ -103,7 +103,7 @@ pub(super) fn recover(root: &Path) -> Result<RecoveryReport> {
         remove(&path)?;
     }
     let removed_runtime = release_runtime(root)?;
-    let sealed = seal_aborted(root, &journal.aborted_ids)?;
+    let sealed = segments::recover_segments(root, &journal.aborted_ids)?;
     let removed = remove_incomplete(root, &protected, &journal.aborted_ids)?;
     let reconciled = reconcile_fragments(root)?;
     let refreshed = relocation::refresh_maps(root)?;
@@ -203,28 +203,6 @@ fn release_runtime(root: &Path) -> Result<Vec<PathBuf>> {
     }
 
     Ok(removed_runtime)
-}
-
-fn seal_aborted(root: &Path, aborted_ids: &BTreeSet<String>) -> Result<Vec<String>> {
-    let mut sealed = Vec::new();
-    for id in segments::ids(root)? {
-        let value = segments::SegmentRecord::load(root, &id)?;
-        if !value.header.sealed
-            && let Some(transaction) = value.details.created_by_transaction
-            && aborted_ids.contains(&transaction)
-        {
-            let _lock = PoolLock::acquire(&root.join("objects/segments.lock"))?;
-            segments::seal(
-                root,
-                &id,
-                &transaction,
-                "recovery-after-aborted-transaction",
-            )?;
-            sealed.push(id);
-        }
-    }
-
-    Ok(sealed)
 }
 
 fn remove_incomplete(

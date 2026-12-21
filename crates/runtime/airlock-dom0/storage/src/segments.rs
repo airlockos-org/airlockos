@@ -18,6 +18,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod allocation;
+
+pub(super) use allocation::{accounted_length, append, recover_segments, seal, selected};
+
 mod image;
 
 pub(super) use image::install_image;
@@ -173,201 +177,6 @@ pub(super) fn ids(root: &Path) -> Result<Vec<String>> {
     let mut ids: Vec<_> = ids.into_iter().collect();
     ids.sort_by_key(|id| id.parse::<u64>().unwrap_or(u64::MAX));
     Ok(ids)
-}
-
-fn write_meta(root: &Path, value: &SegmentRecord) -> Result<()> {
-    write(
-        &metadata(root, &value.header.id)?,
-        value,
-        if value.header.sealed { 0o444 } else { 0o600 },
-    )
-}
-
-fn create(root: &Path, target: u64, transaction: &str, oversized: bool) -> Result<String> {
-    let next = ids(root)?
-        .iter()
-        .map(|id| id.parse::<u64>())
-        .collect::<std::result::Result<Vec<_>, _>>()?
-        .into_iter()
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .context("segment ids exhausted")?;
-    let id = format!("{next:06}");
-    let path = blob(root, &id)?;
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.sync_all()?;
-    sync_dir(path.parent().context("missing segment parent")?)?;
-    write_meta(
-        root,
-        &SegmentRecord {
-            header: SegmentHeader {
-                schema: record::Schema::V1,
-                id: id.clone(),
-                blob: path,
-                status: record::Status::Open,
-                sealed: false,
-            },
-            details: record::Details {
-                created_at: Some(now()),
-                created_by_transaction: Some(transaction.into()),
-                target_bytes: Some(target),
-                used_bytes: Some(0),
-                object_count: Some(0),
-                objects: Some(Vec::new()),
-                oversized: Some(oversized),
-                append_only_while_open: Some(true),
-                immutable_after_seal: Some(true),
-                ..record::Details::default()
-            },
-        },
-    )?;
-    failpoint("segment-after-create")?;
-    if !oversized {
-        atomic(
-            &root.join("objects/current-segment"),
-            format!("{id}\n").as_bytes(),
-            0o644,
-        )?;
-    }
-    Ok(id)
-}
-
-pub(super) fn seal(root: &Path, id: &str, transaction: &str, reason: &str) -> Result<()> {
-    let mut value = SegmentRecord::load(root, id)?;
-    if value.header.sealed {
-        return Ok(());
-    }
-    failpoint("segment-before-seal")?;
-    fs::set_permissions(&value.header.blob, fs::Permissions::from_mode(0o400))?;
-    value.header.status = record::Status::Sealed;
-    value.header.sealed = true;
-    value.details.sealed_at = Some(now());
-    value.details.sealed_by_transaction = Some(transaction.into());
-    value.details.seal_reason = Some(reason.into());
-    value.details.used_bytes = Some(fs::metadata(&value.header.blob)?.len());
-    write_meta(root, &value)?;
-    let current = root.join("objects/current-segment");
-    if current.try_exists()? && fs::read_to_string(&current)?.trim() == id {
-        remove(&current)?;
-    }
-    failpoint("segment-after-seal")
-}
-
-fn current(root: &Path) -> Result<Option<String>> {
-    let reference = root.join("objects/current-segment");
-    pool_path(root, &reference)?;
-    if !reference.try_exists()? {
-        return Ok(None);
-    }
-    let id = fs::read_to_string(&reference)?.trim().to_owned();
-    if !id.is_empty() && metadata(root, &id)?.try_exists()? && blob(root, &id)?.try_exists()? {
-        let value = SegmentRecord::load(root, &id)?;
-        if !value.header.sealed && value.details.oversized != Some(true) {
-            return Ok(Some(id));
-        }
-    }
-    remove(&reference)?;
-    Ok(None)
-}
-
-pub(super) fn append(
-    root: &Path,
-    source: &Path,
-    entry: &str,
-    transaction: &str,
-    target: u64,
-) -> Result<Extent> {
-    ensure!(target >= 512, "segment target must be at least 512 bytes");
-    let size = fs::metadata(source)?.len();
-    ensure!(size > 0 && size % 512 == 0, "unaligned tar fragment");
-    let _lock = PoolLock::acquire(&root.join("objects/segments.lock"))?;
-    let oversized = size > target;
-    let mut id = if oversized {
-        create(root, target, transaction, true)?
-    } else {
-        current(root)?.map_or_else(|| create(root, target, transaction, false), Ok)?
-    };
-    let mut value = SegmentRecord::load(root, &id)?;
-    let end = fs::metadata(blob(root, &id)?)?.len();
-    if !oversized
-        && value
-            .details
-            .object_count
-            .context("invalid segment object count")?
-            > 0
-        && end.div_ceil(ALIGNMENT) * ALIGNMENT + size > target
-    {
-        seal(root, &id, transaction, "target-size-rollover")?;
-        id = create(root, target, transaction, false)?;
-        value = SegmentRecord::load(root, &id)?;
-    }
-
-    let count = value
-        .details
-        .object_count
-        .context("invalid segment object count")?
-        .checked_add(1)
-        .context("segment object count overflow")?;
-    let objects = value
-        .details
-        .objects
-        .as_mut()
-        .context("invalid segment objects")?;
-    let path = value.header.blob.clone();
-    let mut backing = OpenOptions::new().read(true).write(true).open(&path)?;
-    let end = backing.seek(SeekFrom::End(0))?;
-    let offset = end.div_ceil(ALIGNMENT) * ALIGNMENT;
-    backing.write_all(&vec![0; (offset - end) as usize])?;
-    let mut source = File::open(source)?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0; 1024 * 1024];
-    let mut copied = 0;
-    loop {
-        let count = source.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        backing.write_all(&buffer[..count])?;
-        digest.update(&buffer[..count]);
-        copied += count as u64;
-    }
-    ensure!(copied == size, "fragment changed during append");
-    backing.sync_all()?;
-    let sha256 = hex(&digest.finalize());
-    objects.push(record::Member {
-        entry: entry.into(),
-        offset,
-        size,
-        sha256: sha256.parse()?,
-    });
-    value.details.updated_at = Some(now());
-    value.details.used_bytes = Some(offset + size);
-    value.details.object_count = Some(count);
-    write_meta(root, &value)?;
-    if oversized || offset + size >= target {
-        seal(
-            root,
-            &id,
-            transaction,
-            if oversized {
-                "oversized-object"
-            } else {
-                "target-size-reached"
-            },
-        )?;
-    }
-    Ok(Extent {
-        segment_id: id,
-        segment_blob: path,
-        segment_offset: offset,
-        size,
-        sha256,
-    })
 }
 
 fn resolve_extent(root: &Path, history: &History, verify: bool) -> Result<Extent> {
@@ -633,22 +442,9 @@ pub(super) fn publish_received(
     let mut ordered: Vec<_> = fragments.iter().collect();
     ordered.sort_by_key(|fragment| fragment.offset);
     let size = fs::metadata(incoming)?.len();
-    let mut end = 0;
     let mut objects = Vec::with_capacity(ordered.len());
     for fragment in &ordered {
         let object = entry(fragment.logical)?;
-        ensure!(
-            fragment.offset >= end
-                && fragment.offset % ALIGNMENT == 0
-                && fragment.size > 0
-                && fragment.size % 512 == 0,
-            "invalid received extent"
-        );
-        end = fragment
-            .offset
-            .checked_add(fragment.size)
-            .context("received extent overflow")?;
-        ensure!(end <= size, "received extent is truncated");
         objects.push(record::Member {
             entry: object.into(),
             offset: fragment.offset,
@@ -658,20 +454,22 @@ pub(super) fn publish_received(
     }
     let _lock = PoolLock::acquire(&root.join("objects/segments.lock"))?;
     // Do not select this segment for ordinary append: its extents are already fixed.
-    let id = create(root, target, transaction, true)?;
-    let backing = blob(root, &id)?;
-    let file = File::open(incoming)?;
-    file.set_permissions(fs::Permissions::from_mode(0o400))?;
-    file.sync_all()?;
-    fs::rename(incoming, &backing)?;
-    sync_dir(backing.parent().context("missing segment parent")?)?;
-    sync_dir(incoming.parent().context("missing staging parent")?)?;
-    let mut metadata = SegmentRecord::load(root, &id)?;
-    metadata.details.used_bytes = Some(size);
-    metadata.details.object_count = Some(objects.len() as u64);
-    metadata.details.oversized = Some(size > target);
-    metadata.details.objects = Some(objects);
-    write_meta(root, &metadata)?;
+    let record = allocation::reserve(root, target, transaction, allocation::Group::Received)?;
+    let id = record.header.id.clone();
+    let backing = record.header.blob.clone();
+    allocation::publish_group(root, record, size, objects, |destination| {
+        let metadata = fs::symlink_metadata(incoming)?;
+        ensure!(
+            metadata.is_file() && metadata.nlink() == 1 && metadata.len() == size,
+            "invalid staged segment"
+        );
+        let file = File::open(incoming)?;
+        file.set_permissions(fs::Permissions::from_mode(0o400))?;
+        file.sync_all()?;
+        fs::rename(incoming, destination)?;
+        sync_dir(destination.parent().context("missing segment parent")?)?;
+        sync_dir(incoming.parent().context("missing staging parent")?)
+    })?;
     seal(root, &id, transaction, "received-artifact")?;
     failpoint("artifact-after-segment-publish")?;
 
@@ -931,6 +729,8 @@ pub(super) fn admit(
     )
 }
 
+const TRAILER_BYTES: u64 = 1024;
+
 pub(super) fn eof(root: &Path, transaction: &str, target: u64) -> Result<FragmentRecord> {
     let path = object_metadata(root, ".tar-eof")?;
     if path.try_exists()? {
@@ -939,7 +739,7 @@ pub(super) fn eof(root: &Path, transaction: &str, target: u64) -> Result<Fragmen
         return Ok(value);
     }
     let mut temporary = tempfile::NamedTempFile::new_in(root.join("tmp"))?;
-    temporary.write_all(&[0; 1024])?;
+    temporary.write_all(&[0; TRAILER_BYTES as usize])?;
     #[derive(Serialize)]
     struct WrittenTerminator<'a> {
         /// Schema reserved for the shared tar trailer.

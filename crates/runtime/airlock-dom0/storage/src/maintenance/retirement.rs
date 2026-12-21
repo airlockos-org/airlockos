@@ -108,11 +108,12 @@ fn inventory(
         entries.push(name.clone());
     }
     let mut output = Vec::new();
+    let selected = segments::selected(root)?;
     for id in segments::ids(root)? {
         let path = segments::blob(root, &id)?;
         let metadata = segments::metadata(root, &id)?;
         let value = segments::SegmentRecord::load(root, &id)?;
-        let used = segment_retirement::bytes(root, &id)?;
+        let used = segments::accounted_length(&value, selected.as_ref() == Some(&id))?;
         let (live, current_live_entries) = by_segment.remove(id.as_str()).unwrap_or_default();
         let refs = references.get(&id).map(Vec::as_slice).unwrap_or_default();
         let utilization_percent = if used == 0 {
@@ -174,7 +175,7 @@ fn delete_segments(
     let index = protection
         .index()
         .context("invalid segment protection index")?;
-    let current = segment_retirement::current(root)?;
+    let current = segments::selected(root)?;
     // Select every request before starting physical deletion. Report
     // flags and reference counts are diagnostics, never permission to unlink.
     let mut selected = Vec::new();

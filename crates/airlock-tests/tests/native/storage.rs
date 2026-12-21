@@ -391,6 +391,7 @@ fn automatic_retention_release_rechecks_manual_decisions_under_lock() -> Result<
 fn interrupted_admissions_preserve_the_selected_committed_view() -> Result<()> {
     for failure in [
         "admit-after-tx-create",
+        "segment-after-accounting",
         "object-after-append",
         "generation-before-manifest",
         "generation-after-manifest",
@@ -444,10 +445,76 @@ fn interrupted_admissions_preserve_the_selected_committed_view() -> Result<()> {
     Ok(())
 }
 
+/// An interrupted append can target a segment owned by an older committed
+/// transaction. Recovery must protect the published prefix and never reuse the tail.
+#[test]
+fn interrupted_segment_writes_preserve_published_bytes_and_recover_once() -> Result<()> {
+    for failure in [
+        "segment-after-padding",
+        "segment-after-data",
+        "segment-after-readonly",
+        "segment-after-seal-record",
+    ] {
+        let store = Store::new()?;
+        store.admit(true)?;
+        let pointer = store.pool.join("objects/current-segment");
+        let id = fs::read_to_string(&pointer)?.trim().to_owned();
+        let stem = store.pool.join("objects/segments").join(&id);
+        let blob = stem.with_extension("blob");
+        let header = stem.with_extension("json");
+        let original = fs::read(&blob)?;
+        let before = read(&header)?;
+        let addition = format!("{hash}-addition", hash = "b".repeat(32));
+        fs::write(store.physical.join(&addition), b"new bytes")?;
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .open(store.closure.join("store-paths"))?,
+            "/nix/store/{addition}"
+        )?;
+        let mut command = store.admission();
+        if matches!(
+            failure,
+            "segment-after-readonly" | "segment-after-seal-record"
+        ) {
+            // A change of capacity forces a seal before replacement allocation.
+            command.args(["--segment-target-bytes", "1048576"]);
+        }
+        let output = common::run(
+            command.env("AIRLOCK_CLOSURE_STORE_FAILPOINT", failure),
+            None,
+        )?;
+        assert!(!output.status.success(), "{failure}");
+        let interrupted = fs::read(&blob)?;
+        assert!(interrupted.starts_with(&original));
+        let tail = interrupted.len() - original.len();
+        if matches!(failure, "segment-after-padding" | "segment-after-data") {
+            assert!(tail > 0, "{failure}");
+        }
+        let recover = || store.run(&["pool", "recover", "--pool-root", store.pool_text()]);
+        recover()?;
+        let after = read(&header)?;
+        assert_eq!(after["sealed"], true, "{failure}");
+        assert_eq!(after["objects"], before["objects"]);
+        assert_eq!(after["used_bytes"], original.len());
+        assert_eq!(after["unpublished_bytes"], tail);
+        assert!(!pointer.exists());
+        recover()?;
+        assert_eq!(read(&header)?, after);
+        store.admit(true)?;
+        assert_ne!(fs::read_to_string(&pointer)?.trim(), id);
+        assert_eq!(fs::read(&blob)?, interrupted, "{failure}");
+    }
+    Ok(())
+}
+
 /// Interrupted segment promotion cannot publish a generation or strand permanently protected bytes.
 #[test]
 fn interrupted_received_segments_recover_without_activation() -> Result<()> {
     for failure in [
+        "segment-after-reservation",
+        "segment-after-create",
+        "segment-before-group-accounting",
         "artifact-after-segment-publish",
         "object-after-metadata",
         "artifact-before-generation-commit",
