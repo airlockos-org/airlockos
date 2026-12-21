@@ -25,6 +25,13 @@ const SEED: &[&str] = &[
     "src",
 ];
 
+/// Check or stage the same three files produced by input relocation and locking.
+fn git_inputs(repo: &Path, command: &[&str]) -> Result<String> {
+    let mut args = command.to_vec();
+    args.extend([".cargo/config.toml", "config-inputs.json", "flake.lock"]);
+    io::git(repo, &args)
+}
+
 /// Copy a trusted seed tree as editable files, preserving links without chmodding their targets.
 fn copy(source: &Path, target: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(source)?;
@@ -177,27 +184,8 @@ pub(super) fn staging(config: &Config) -> Result<()> {
             if io::git(&repo, &["status", "--porcelain"])?.is_empty() {
                 relocate(config, &repo, &inputs)?;
                 lock(config, &repo)?;
-                if !io::git(
-                    &repo,
-                    &[
-                        "status",
-                        "--porcelain",
-                        ".cargo/config.toml",
-                        "config-inputs.json",
-                        "flake.lock",
-                    ],
-                )?
-                .is_empty()
-                {
-                    io::git(
-                        &repo,
-                        &[
-                            "add",
-                            ".cargo/config.toml",
-                            "config-inputs.json",
-                            "flake.lock",
-                        ],
-                    )?;
+                if !git_inputs(&repo, &["status", "--porcelain"])?.is_empty() {
+                    git_inputs(&repo, &["add"])?;
                     io::commit(
                         &repo,
                         "refresh airlock config inputs",
@@ -222,15 +210,7 @@ pub(super) fn staging(config: &Config) -> Result<()> {
             if ready(&inputs) {
                 relocate(config, &repo, &inputs)?;
                 lock(config, &repo)?;
-                io::git(
-                    &repo,
-                    &[
-                        "add",
-                        ".cargo/config.toml",
-                        "config-inputs.json",
-                        "flake.lock",
-                    ],
-                )?;
+                git_inputs(&repo, &["add"])?;
                 io::commit(
                     &repo,
                     "lock airlock config candidate inputs",
@@ -254,15 +234,7 @@ pub(super) fn staging(config: &Config) -> Result<()> {
     io::git(&repo, &args)?;
     if ready(&inputs) {
         lock(config, &repo)?;
-        io::git(
-            &repo,
-            &[
-                "add",
-                ".cargo/config.toml",
-                "config-inputs.json",
-                "flake.lock",
-            ],
-        )?;
+        git_inputs(&repo, &["add"])?;
     }
     io::commit(
         &repo,
