@@ -61,6 +61,27 @@ pub(crate) struct Request {
     devices_only: Option<airlock_nix_core::identity::GuestName>,
 }
 
+#[derive(Clone, Copy)]
+enum Operation<'a> {
+    All,
+    Prepare,
+    Finish,
+    Backend(&'a GuestName),
+    Devices(&'a GuestName),
+}
+
+impl Operation<'_> {
+    fn phase(self) -> Phase {
+        match self {
+            Self::All => Phase::All,
+            Self::Prepare => Phase::PrepareOnly,
+            Self::Finish => Phase::FinishOnly,
+            Self::Backend(_) => Phase::BackendOnly,
+            Self::Devices(_) => Phase::DevicesOnly,
+        }
+    }
+}
+
 /// Global setup resources and per-VM preparation metadata in the effective topology.
 #[derive(Deserialize)]
 pub(super) struct Preparation {
@@ -377,16 +398,16 @@ pub(super) fn execute(request: Request) -> Result<()> {
     } else {
         Scope::All
     };
-    let phase = if request.prepare_only {
-        Phase::PrepareOnly
+    let operation = if request.prepare_only {
+        Operation::Prepare
     } else if request.finish_only {
-        Phase::FinishOnly
-    } else if request.backend_only.is_some() {
-        Phase::BackendOnly
-    } else if request.devices_only.is_some() {
-        Phase::DevicesOnly
+        Operation::Finish
+    } else if let Some(domain) = &request.backend_only {
+        Operation::Backend(domain)
+    } else if let Some(domain) = &request.devices_only {
+        Operation::Devices(domain)
     } else {
-        Phase::All
+        Operation::All
     };
     let persist = match std::env::var("AIRLOCK_SETUP_CONFIG_PERSIST_STATE")
         .as_deref()
@@ -397,19 +418,15 @@ pub(super) fn execute(request: Request) -> Result<()> {
         _ => anyhow::bail!("unsupported AIRLOCK_SETUP_CONFIG_PERSIST_STATE value"),
     };
     let state = path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
-    let _guard = if persist
-        && request.apply
-        && !request.prepare_only
-        && request.backend_only.is_none()
-        && request.devices_only.is_none()
-    {
-        let guard = crate::config::writer(&state)?;
-        crate::config::advance(&state, "setup-config.json")?;
-        Some(guard)
-    } else {
-        None
-    };
-    let mut session = Session::new(&request.topology, request.apply, scope, phase)?;
+    let guard =
+        if persist && request.apply && matches!(operation, Operation::All | Operation::Finish) {
+            let guard = crate::config::writer(&state)?;
+            crate::config::advance(&state, "setup-config.json")?;
+            Some(guard)
+        } else {
+            None
+        };
+    let mut session = Session::new(&request.topology, request.apply, scope, operation.phase())?;
     let boot = request
         .boot_selection
         .as_ref()
@@ -491,7 +508,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
             ])?;
             fs::write(session.directory.join("gui-gpu-check.json"), output)?;
         }
-        if let Some(domain) = &request.backend_only {
+        if let Operation::Backend(domain) = operation {
             ensure!(
                 session.topology.contains_domain(domain)?,
                 "requested VM is not declared: {domain}"
@@ -508,11 +525,11 @@ pub(super) fn execute(request: Request) -> Result<()> {
                 None => backend::reconcile(&mut session, domain.as_str()),
             };
         }
-        if let Some(domain) = &request.devices_only {
+        if let Operation::Devices(domain) = operation {
             return devices::reconcile(&mut session, domain.as_str());
         }
         let domains = selected(session.topology.boot_domains()?, scope)?;
-        if !request.finish_only {
+        if !matches!(operation, Operation::Finish) {
             status.show(
                 2,
                 "Preparing system images",
@@ -521,10 +538,10 @@ pub(super) fn execute(request: Request) -> Result<()> {
             prepare(&mut session, &domains)?;
             super::report::tasks::prepared(&session.directory, &session.result)?;
         }
-        if request.prepare_only {
+        if matches!(operation, Operation::Prepare) {
             return Ok(());
         }
-        if !request.finish_only {
+        if !matches!(operation, Operation::Finish) {
             let mut checked_definitions = None;
             for (index, domain) in domains.iter().enumerate() {
                 status.show(
@@ -584,13 +601,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
     }
     session.finish(&result)?;
     if result.is_ok() {
-        if request.apply
-            && !request.prepare_only
-            && request.backend_only.is_none()
-            && request.devices_only.is_none()
-            && scope != Scope::BootCritical
-            && persist
-        {
+        if guard.is_some() && scope != Scope::BootCritical {
             crate::config::publish_group(&state, "setup", || {
                 crate::store::copy_record(&request.topology, &state.join("current-topology.json"))?;
                 crate::store::copy_record(
