@@ -56,6 +56,19 @@ pub struct Runner {
     deployment: std::cell::RefCell<Option<Deployment>>,
 }
 
+/// Keep restrictions and command evidence attached only for the executing attempt.
+#[must_use = "the command journal is detached when this guard drops"]
+pub(crate) struct DeploymentSession<'a> {
+    // Only one session may own this runner's active command journal.
+    runner: &'a Runner,
+}
+
+impl Drop for DeploymentSession<'_> {
+    fn drop(&mut self) {
+        self.runner.deployment.take();
+    }
+}
+
 /// A host selection whose durable binding write this runner has observed.
 pub(crate) struct SavedHostBoot<'a>(airlock_deployment_core::host::BoundBoot<'a>);
 
@@ -97,11 +110,15 @@ impl Runner {
     }
 
     /// Require checked requests for deployment and prepare the mandatory evidence directory.
-    pub(crate) fn enter_deployment(&self, transaction: PathBuf) -> Result<()> {
+    pub(crate) fn enter_deployment(&self, transaction: PathBuf) -> Result<DeploymentSession<'_>> {
+        ensure!(
+            !self.deploying(),
+            "deployment command journal already attached"
+        );
         let attempt = Deployment { transaction };
         crate::state::directory(&attempt.commands())?;
         *self.deployment.borrow_mut() = Some(attempt);
-        Ok(())
+        Ok(DeploymentSession { runner: self })
     }
 
     fn deploying(&self) -> bool {

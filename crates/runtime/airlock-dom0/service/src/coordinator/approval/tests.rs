@@ -1044,10 +1044,21 @@ fn effect_requests() -> Result<()> {
     );
 
     let commands = fixture.coordinator.state.join("commands");
-    fixture
+    let _session = fixture
         .coordinator
         .runner
         .enter_deployment(fixture.coordinator.state.clone())?;
+    let runner = &fixture.coordinator.runner;
+    assert!(runner.require_manual_setup().is_err());
+    assert!(
+        runner
+            .enter_deployment(fixture.coordinator.state.join("other"))
+            .is_err()
+    );
+    assert_eq!(
+        runner.configuration_log_directory()?,
+        fixture.coordinator.state.join("setup")
+    );
     for program in [
         "qvm-start",
         "/usr/bin/qvm-start",
@@ -1112,6 +1123,9 @@ fn effect_requests() -> Result<()> {
     assert!(dispatch.start(&active, &target).is_err());
     let engine = dispatch.into_engine();
     durable.finish(&engine);
+    drop(_session);
+    runner.require_manual_setup()?;
+    assert!(runner.configuration_log_directory().is_err());
 
     assert!(durable.start(&active, &target).is_err());
     fs::remove_file(helper)?;
@@ -1163,7 +1177,7 @@ fn shutdown_requests() -> Result<()> {
 
     let mut active = Deployment::new(record)?;
     active.progress_mut().phase = Phase::Stopping;
-    fixture
+    let _session = fixture
         .coordinator
         .runner
         .enter_deployment(fixture.coordinator.state.clone())?;
@@ -1207,7 +1221,7 @@ fn shutdown_requests() -> Result<()> {
     reach_stop(&mut dispatch);
 
     let commands = fixture.coordinator.state.join("commands");
-    fixture
+    let _session = fixture
         .coordinator
         .runner
         .enter_deployment(fixture.coordinator.state.clone())?;
@@ -1934,7 +1948,7 @@ fn configuration_requests() -> Result<()> {
     assert_eq!(published.progress.phase, Phase::Configuring);
     assert_eq!(permission.attempt(), &published.intent.id);
     let commands = fixture.coordinator.state.join("commands");
-    fixture
+    let _session = fixture
         .coordinator
         .runner
         .enter_deployment(fixture.coordinator.state.clone())?;

@@ -83,7 +83,7 @@ impl Coordinator {
             .state
             .join("transactions")
             .join(deployment.intent().id.as_str());
-        self.runner.enter_deployment(directory)?;
+        let _session = self.runner.enter_deployment(directory)?;
 
         // Binding requests borrow both checked results until storage selects the boot.
         let host = OnceCell::new();
