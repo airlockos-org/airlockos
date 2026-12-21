@@ -445,7 +445,8 @@ impl Coordinator {
         let r = Release::load(path)?;
         r.trust()?;
         let plan = self.plan(&r)?;
-        self.supported_apply(&r, &plan)?;
+        self.supported_apply(&r)?;
+        self.check_restores(&r, &plan)?;
         Ok(PreparedCheck {
             plan,
             state: self.preparation_state()?,

@@ -562,13 +562,7 @@ impl Coordinator {
             rollback,
         )?;
         let trash = self.active_trash()?;
-        p.restore = release
-            .topology
-            .domains
-            .keys()
-            .filter(|n| trash.contains_key(*n))
-            .cloned()
-            .collect();
+        p.restore = Self::restore_targets(release, &trash);
         for (name, record) in &trash {
             if !release.topology.domains.contains_key(name) {
                 ensure!(
@@ -580,6 +574,31 @@ impl Coordinator {
         p.host_reboot_required = Some(state::host()? != release.manifest.host);
         p.revision = Some(release.manifest.revision.clone());
         Ok(p)
+    }
+
+    fn restore_targets(
+        release: &Release,
+        trash: &BTreeMap<GuestName, TrashRecord>,
+    ) -> Vec<GuestName> {
+        release
+            .topology
+            .domains
+            .keys()
+            .filter(|n| trash.contains_key(*n))
+            .cloned()
+            .collect()
+    }
+
+    fn check_restores(&self, release: &Release, plan: &Plan) -> Result<()> {
+        let trash = self.active_trash()?;
+        ensure!(
+            Self::restore_targets(release, &trash) == plan.restore,
+            "restore candidates changed during preflight"
+        );
+        for name in &plan.restore {
+            self.validate_restore(&trash[name], &release.topology.domains[name])?;
+        }
+        Ok(())
     }
 
     fn persist(&self, record: &Record) -> Result<()> {

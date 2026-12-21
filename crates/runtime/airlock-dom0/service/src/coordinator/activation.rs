@@ -28,7 +28,7 @@ impl Coordinator {
         self.persist(record)
     }
 
-    pub(super) fn supported_apply(&self, r: &Release, p: &Plan) -> Result<()> {
+    pub(super) fn supported_apply(&self, r: &Release) -> Result<()> {
         if r.manifest.guest_transport == Some(GuestTransport::DirectPoolV1) {
             ensure!(
                 r.manifest
@@ -56,13 +56,6 @@ impl Coordinator {
         );
 
         self.ensure_no_pruning()?;
-        for name in &p.restore {
-            let trash = self.active_trash()?;
-            self.validate_restore(
-                trash.get(name).context("missing restore journal")?,
-                &r.topology.domains[name],
-            )?;
-        }
         for (name, generation) in &r.manifest.staged_generations {
             self.validate_generation(r, name, *generation, false)?;
         }
@@ -237,24 +230,14 @@ impl Coordinator {
         let mut plan = self.base_plan(&baseline, &r, &running, mode == ApplyMode::Rollback)?;
         let actual = self.deployment_running()?;
         plan.stop.retain(|n| actual.contains(n));
-        self.supported_apply(&r, &plan)?;
+        self.supported_apply(&r)?;
         let copies = self.plan_copies(
             &mut plan,
             &baseline,
             &r,
             latest.as_ref().filter(|_| mode.is_recovery()),
         )?;
-        let trash = self.active_trash()?;
-        plan.restore = r
-            .topology
-            .domains
-            .keys()
-            .filter(|n| trash.contains_key(*n))
-            .cloned()
-            .collect();
-        for name in &plan.restore {
-            self.validate_restore(&trash[name], &r.topology.domains[name])?;
-        }
+        self.check_restores(&r, &plan)?;
         if let Some(handoff) = &plan.pci_handoff {
             self.check_pci_handoff(handoff, mode.is_recovery())?;
         }
