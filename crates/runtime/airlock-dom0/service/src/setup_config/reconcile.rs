@@ -66,6 +66,47 @@ fn settings<T>(
         .collect()
 }
 
+const HERMIT_GENERATION: &str = "airlock-hermit-generation";
+
+/// Retain an existing protected snapshot only for an unchanged Hermit guest whose
+/// executable, configuration and network relationships still match the release.
+pub(crate) fn deployment_definitions(
+    runner: &Runner,
+    machine: &Path,
+    release: &crate::state::Release,
+    plan: &crate::model::Plan,
+) -> Result<Vec<Definition>> {
+    resolve(
+        TopologyDomains::<DeclaredDomain>::deserialize(release.setup_topology())?,
+        release.manifest.setup.as_str(),
+        &release.path.join("topology.json"),
+        |name, proposed| {
+            if plan.changed.contains(name)
+                || release
+                    .topology
+                    .domains
+                    .get(name)?
+                    .backend
+                    .hermit()
+                    .is_none()
+            {
+                return None;
+            }
+            let current = runner
+                .text("qvm-features", &[name.as_str(), HERMIT_GENERATION])
+                .ok()?;
+            (current != proposed
+                && crate::hermit::matching_generation(
+                    machine,
+                    name,
+                    &release.topology,
+                    Path::new(&current),
+                ))
+            .then_some(current)
+        },
+    )
+}
+
 /// Decode the complete definition set from the same immutable release as plan binding.
 /// This is a trusted wire adapter; request selection and argv construction are verified.
 pub(crate) fn definitions<'de>(
@@ -77,18 +118,22 @@ pub(crate) fn definitions<'de>(
         TopologyDomains::<DeclaredDomain>::deserialize(topology)?,
         program,
         path,
+        |_, _| None,
     )
 }
 
 /// Read a bounded topology directly into the declaration needed by domain setup.
 pub(super) fn definitions_from_path(program: &str, path: &Path) -> Result<Vec<Definition>> {
-    resolve(crate::state::configuration(path)?, program, path)
+    resolve(crate::state::configuration(path)?, program, path, |_, _| {
+        None
+    })
 }
 
 fn resolve(
     topology: TopologyDomains<DeclaredDomain>,
     program: &str,
     path: &Path,
+    retained_generation: impl Fn(&GuestName, &str) -> Option<String>,
 ) -> Result<Vec<Definition>> {
     topology
         .domains
@@ -144,15 +189,16 @@ fn resolve(
                     !features.iter().any(|setting| matches!(
                         setting.name.as_str(),
                         "airlock-hermit-artifact"
-                            | "airlock-hermit-generation"
+                            | HERMIT_GENERATION
                             | "airlock-system-source"
                             | "airlock-hermit-scratch"
                     )),
                     "Hermit artifact feature is derived from the admitted backend"
                 );
+                let proposed = path.to_str().context("invalid generation path")?;
                 features.push(Setting {
-                    name: "airlock-hermit-generation".into(),
-                    value: path.to_str().context("invalid generation path")?.into(),
+                    name: HERMIT_GENERATION.into(),
+                    value: retained_generation(&name, proposed).unwrap_or_else(|| proposed.into()),
                 });
                 features.push(Setting {
                     name: "airlock-system-source".into(),
