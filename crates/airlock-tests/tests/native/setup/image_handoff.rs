@@ -338,16 +338,33 @@ fn namespace_image_handoff_and_first_boot() -> Result<()> {
         .spawn()?;
     let complete = setup.peers.path("logs/setup-config.json");
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !complete.exists() && Instant::now() < deadline {
+
+    // A receipt can appear while the setup helper still holds the inherited machine lock.
+    // Wait for the coordinator to start its XML read, then hold the writer open until it dies.
+    use rustix::fs::{Mode, OFlags};
+    let writer = loop {
         if let Some(status) = interrupted.try_wait()? {
             anyhow::bail!("boot exited before the interruption boundary: {status}");
         }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let completed = complete.exists();
+        if Instant::now() >= deadline {
+            break Err(anyhow::anyhow!(
+                "boot did not reach the XML observation boundary"
+            ));
+        }
+        match rustix::fs::open(
+            &fifo,
+            OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(writer) => break Ok(writer),
+            Err(rustix::io::Errno::NXIO) => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => break Err(error.into()),
+        }
+    };
     interrupted.kill()?;
     interrupted.wait()?;
-    anyhow::ensure!(completed, "setup did not reach the interruption boundary");
+    drop(writer?);
+
     let result: Value = serde_json::from_slice(&fs::read(&complete)?)?;
     anyhow::ensure!(
         result["status"] == "passed",
