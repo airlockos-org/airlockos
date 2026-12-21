@@ -11,6 +11,9 @@ pub mod tracing;
 /// Exact physical segment deletion requests derived from complete resource traces.
 pub mod segments;
 
+/// Checked fragment placement, physical accounting and segment transitions.
+pub mod allocation;
+
 /// Conservative mapping observations and exact runtime-pin release permissions.
 pub mod runtime;
 
