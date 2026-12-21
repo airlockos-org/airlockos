@@ -139,7 +139,7 @@ pub(super) fn format(
 }
 
 pub(super) fn newest(entries: &Path) -> Result<String> {
-    let mut choices = Vec::new();
+    let mut newest = None;
     for path in children(entries)? {
         if path.extension().is_none_or(|s| s != "conf") {
             continue;
@@ -154,16 +154,14 @@ pub(super) fn newest(entries: &Path) -> Result<String> {
                 .and_then(|s| s.to_str())
                 .context("invalid entry filename")?
                 .to_owned();
-            choices.push((
+            newest = newest.max(Some((
                 generation(&text, false)?,
                 name.starts_with("airlock-"),
                 name,
-            ));
+            )));
         }
     }
-    choices.sort();
-    choices
-        .pop()
+    newest
         .map(|(_, _, name)| name)
         .context("no normal Airlock boot entry")
 }
@@ -304,26 +302,24 @@ pub(super) fn configure_menu(
         entries.is_dir() && loader.is_file(),
         "systemd-boot files missing from EFI partition"
     );
-    let mut grouped: BTreeMap<(String, u64), Vec<MenuEntry>> = BTreeMap::new();
+    fn preference(entry: &MenuEntry) -> (bool, &Path) {
+        let native = entry
+            .path
+            .file_name()
+            .is_some_and(|s| s.to_string_lossy().starts_with("airlock-"));
+        (!native, &entry.path)
+    }
+    let mut preferred = BTreeMap::new();
     for entry in classified(&entries, store)? {
-        grouped
-            .entry((entry.role.clone(), entry.generation))
-            .or_default()
-            .push(entry);
+        let key = (entry.role.clone(), entry.generation);
+        if preferred
+            .get(&key)
+            .is_none_or(|old| preference(&entry) < preference(old))
+        {
+            preferred.insert(key, entry);
+        }
     }
-    let mut selected = Vec::new();
-    for choices in grouped.values_mut() {
-        choices.sort_by_key(|entry| {
-            (
-                !entry
-                    .path
-                    .file_name()
-                    .is_some_and(|s| s.to_string_lossy().starts_with("airlock-")),
-                entry.path.clone(),
-            )
-        });
-        selected.push(choices.remove(0));
-    }
+    let mut selected: Vec<_> = preferred.into_values().collect();
     selected.sort_by_key(|entry| std::cmp::Reverse(entry.generation));
     let current = selected
         .iter()
