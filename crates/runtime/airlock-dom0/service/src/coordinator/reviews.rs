@@ -149,97 +149,28 @@ impl Coordinator {
     /// Handle a bounded protected review request; only status avoids mutation exclusion.
     pub(crate) fn review_control(&self) -> Result<ReviewReply> {
         let request: ReviewControl = input(65536)?;
-        if let ReviewControl::Status { request_id } = request {
-            let path = self.review_path(&request_id);
-            state::trusted(&path)?;
-            let record: ApprovalRecord = state::read(&path)?;
-            ensure!(record.request_id == request_id, "review identity differs");
-            let mut result = ReviewStatus {
-                approval: record,
-                deployment_phase: None,
-                progress: None,
-                build_progress: None,
-                preparation_progress: None,
-                progress_error: None,
-                lock: lock::status(&self.state.join("lock"))?.map(Into::into),
-            };
-            let progress_dir = self.state.join("progress");
-            match self.current() {
-                Ok(Some(current)) => {
-                    let matches = current.metadata.details.operation.as_ref().is_some_and(|operation|
-                        matches!(&operation.authority, OperationAuthority::Reviewed { request_id, .. } if *request_id == result.approval.request_id));
-                    if matches {
-                        result.deployment_phase = Some(current.phase);
-                        result.progress = review_progress(
-                            &progress_dir.join(current.id.as_str()),
-                            &mut result.progress_error,
-                        );
-                    }
-                }
-                Ok(None) => (),
-                Err(error) => result.progress_error = Some(error.to_string()),
-            }
-            result.build_progress = review_progress(
-                &progress_dir.join(format!("build-{request_id}")),
-                &mut result.progress_error,
-            );
-            result.preparation_progress = review_progress(
-                &progress_dir.join(format!(
-                    "preparation-{revision}",
-                    revision = result.approval.binding.revision
-                )),
-                &mut result.progress_error,
-            );
-            return Ok(ReviewReply::Status(Box::new(result)));
-        }
-
-        if let ReviewControl::Preparation {
-            request_id,
-            revision,
-            lock_hash,
-        } = &request
-        {
-            let _preparation = crate::lock::PreparationLock::acquire(&self.state, false)?;
-            {
-                let _guard = MachineLock::acquire(
-                    &self.state,
-                    "Build preparation",
-                    "Authenticate the controller's preparation lifetime",
-                    MachineOperation::Review,
-                )?;
-                self.approved_review(request_id, revision, lock_hash)?;
-            }
-            airlock_nix_core::artifact::write_message(
-                &mut std::io::stdout().lock(),
-                &PreparationReply::Preparing {
-                    request_id: request_id.clone(),
-                },
-            )?;
-            // EOF releases the kernel lock after success, failure, cancellation or
-            // controller death. There is no persistent lease to expire or recover.
-            let mut extra = [0];
-            ensure!(
-                std::io::stdin().lock().read(&mut extra)? == 0,
-                "unexpected preparation channel payload"
-            );
-            return Ok(ReviewReply::Preparation(PreparationReply::Released {
-                request_id: request_id.clone(),
-            }));
-        }
-
-        let _guard = MachineLock::acquire(
-            &self.state,
-            "Source approval",
-            "Validate or update a source review authorization",
-            MachineOperation::Review,
-        )?;
+        let lock = || {
+            MachineLock::acquire(
+                &self.state,
+                "Source approval",
+                "Validate or update a source review authorization",
+                MachineOperation::Review,
+            )
+        };
         match request {
+            ReviewControl::Status { request_id } => self.review_status(request_id),
+            ReviewControl::Preparation {
+                request_id,
+                revision,
+                lock_hash,
+            } => self.review_preparation(&request_id, &revision, &lock_hash),
             ReviewControl::Context {
                 revision,
                 lock_hash,
                 family,
                 target,
             } => {
+                let _guard = lock()?;
                 let target = match (family, target) {
                     (ReviewFamily::Machine, None) => ReviewTarget::Machine { target: () },
                     (ReviewFamily::Guest, Some(target)) => ReviewTarget::Guest { target },
@@ -319,6 +250,7 @@ impl Coordinator {
                 scope,
                 review_fingerprint,
             } => {
+                let _guard = lock()?;
                 let path = self.review_path(&request_id);
                 state::trusted(&path)?;
                 let mut record: ApprovalRecord = state::read(&path)?;
@@ -348,13 +280,91 @@ impl Coordinator {
                 request_id,
                 revision,
                 lock_hash,
-            } => Ok(ReviewReply::Approval(Box::new(self.approved_review(
-                &request_id,
-                &revision,
-                &lock_hash,
-            )?))),
-            ReviewControl::Status { .. } | ReviewControl::Preparation { .. } => unreachable!(),
+            } => {
+                let _guard = lock()?;
+                Ok(ReviewReply::Approval(Box::new(self.approved_review(
+                    &request_id,
+                    &revision,
+                    &lock_hash,
+                )?)))
+            }
         }
+    }
+    fn review_status(&self, request_id: ReviewId) -> Result<ReviewReply> {
+        let path = self.review_path(&request_id);
+        state::trusted(&path)?;
+        let record: ApprovalRecord = state::read(&path)?;
+        ensure!(record.request_id == request_id, "review identity differs");
+        let mut result = ReviewStatus {
+            approval: record,
+            deployment_phase: None,
+            progress: None,
+            build_progress: None,
+            preparation_progress: None,
+            progress_error: None,
+            lock: lock::status(&self.state.join("lock"))?.map(Into::into),
+        };
+        let progress_dir = self.state.join("progress");
+        match self.current() {
+            Ok(Some(current)) => {
+                let matches = current.metadata.details.operation.as_ref().is_some_and(|operation|
+                        matches!(&operation.authority, OperationAuthority::Reviewed { request_id, .. } if *request_id == result.approval.request_id));
+                if matches {
+                    result.deployment_phase = Some(current.phase);
+                    result.progress = review_progress(
+                        &progress_dir.join(current.id.as_str()),
+                        &mut result.progress_error,
+                    );
+                }
+            }
+            Ok(None) => (),
+            Err(error) => result.progress_error = Some(error.to_string()),
+        }
+        result.build_progress = review_progress(
+            &progress_dir.join(format!("build-{request_id}")),
+            &mut result.progress_error,
+        );
+        result.preparation_progress = review_progress(
+            &progress_dir.join(format!(
+                "preparation-{revision}",
+                revision = result.approval.binding.revision
+            )),
+            &mut result.progress_error,
+        );
+        Ok(ReviewReply::Status(Box::new(result)))
+    }
+    fn review_preparation(
+        &self,
+        request_id: &ReviewId,
+        revision: &GitRevision,
+        lock_hash: &LockHash,
+    ) -> Result<ReviewReply> {
+        let _preparation = crate::lock::PreparationLock::acquire(&self.state, false)?;
+        {
+            let _guard = MachineLock::acquire(
+                &self.state,
+                "Build preparation",
+                "Authenticate the controller's preparation lifetime",
+                MachineOperation::Review,
+            )?;
+            self.approved_review(request_id, revision, lock_hash)?;
+        }
+        airlock_nix_core::artifact::write_message(
+            &mut std::io::stdout().lock(),
+            &PreparationReply::Preparing {
+                request_id: request_id.clone(),
+            },
+        )?;
+        // EOF releases the kernel lock after success, failure, cancellation or
+        // controller death. There is no persistent lease to expire or recover.
+        let mut extra = [0];
+        ensure!(
+            std::io::stdin().lock().read(&mut extra)? == 0,
+            "unexpected preparation channel payload"
+        );
+        Ok(ReviewReply::Preparation(PreparationReply::Released {
+            request_id: request_id.clone(),
+        }))
     }
 
     /// Bind admitted artifacts to an approved source and enforce the actual deployment scope.
