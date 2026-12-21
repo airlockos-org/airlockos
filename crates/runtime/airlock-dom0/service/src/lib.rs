@@ -42,7 +42,7 @@ mod setup;
 
 mod setup_config;
 
-mod state;
+use airlock_dom0_state as state;
 
 mod store;
 

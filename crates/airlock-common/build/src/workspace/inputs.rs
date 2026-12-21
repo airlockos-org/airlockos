@@ -61,6 +61,7 @@ const MANIFESTS: &[(&str, &str)] = manifests![
     "tooling/airlock-dev",
     "tooling/airlock-dev/paths",
     "runtime/airlock-dom0/service",
+    "runtime/airlock-dom0/state",
     "runtime/airlock-sys-ctrl/gui",
     "runtime/airlock-sys-ctrl/service",
     "runtime/airlock-sys-gui/service",

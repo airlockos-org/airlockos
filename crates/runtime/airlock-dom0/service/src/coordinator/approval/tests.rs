@@ -367,8 +367,13 @@ fn crash_worker(path: &Path) -> Result<()> {
 
 /// Cover each distinct handoff boundary, ambiguity, repeated recovery and invalid authority.
 fn scenarios() -> Result<()> {
+    // The service must still enforce dom0 ownership and permissions before replacement.
     let publication = tempfile::tempdir_in("/var/lib/airlock")?;
-    state::test_interrupted_publication(publication.path())?;
+    let path = publication.path().join("record.json");
+    state::save(&path, &json!("original"))?;
+    std::os::unix::fs::symlink(&path, publication.path().join("alias"))?;
+    assert!(state::save(&publication.path().join("alias"), &json!("changed")).is_err());
+    assert_eq!(state::read::<String>(&path)?, "original");
     let fixture = Fixture::new()?;
     let approval = fixture.approval()?;
     let original = state::digest(&json!({

@@ -23,6 +23,7 @@ default = ["qubes"]
 qubes = ["dep:airlock-qubes"]
 
 [dependencies]
+airlock-dom0-state = { path = "../state" }
 airlock-fs = { path = "../../../airlock-common/fs" }
 airlock-boot-core = { path = "../../../airlock-common/boot", features = ["linux"] }
 airlock-firewall-parameters = { path = "../../../airlock-common/firewall-parameters" }

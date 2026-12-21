@@ -198,6 +198,7 @@ version = "0.1.0"
 dependencies = [
  "airlock-boot-core",
  "airlock-deployment-core",
+ "airlock-dom0-state",
  "airlock-firewall-parameters",
  "airlock-fs",
  "airlock-machine-core",
@@ -222,6 +223,19 @@ dependencies = [
  "tempfile",
  "time",
  "udev",
+]
+
+[[package]]
+name = "airlock-dom0-state"
+version = "0.1.0"
+dependencies = [
+ "airlock-fs",
+ "airlock-machine-core",
+ "airlock-nix-core",
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

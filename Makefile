@@ -125,8 +125,8 @@ airlock-dom0-build:
 	cargo build --locked --release --manifest-path crates/Cargo.toml -p airlock-dom0-service
 
 airlock-dom0-check:
-	rustup run $(RUSTFMT_TOOLCHAIN) cargo fmt --manifest-path crates/Cargo.toml -p airlock-dom0-service -- --check
-	cargo clippy --locked --manifest-path crates/Cargo.toml -p airlock-dom0-service --all-targets -- -D warnings
+	rustup run $(RUSTFMT_TOOLCHAIN) cargo fmt --manifest-path crates/Cargo.toml -p airlock-dom0-service -p airlock-dom0-state -- --check
+	cargo clippy --locked --manifest-path crates/Cargo.toml -p airlock-dom0-service -p airlock-dom0-state --all-targets -- -D warnings
 
 .PHONY: rust-fmt-prepare rust-fmt rust-fmt-check rust-doc rust-check
 # Independent source-owned authoring crates use explicitly prepared offline dependencies.
