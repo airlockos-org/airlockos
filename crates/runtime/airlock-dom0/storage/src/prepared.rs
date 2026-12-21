@@ -645,16 +645,7 @@ pub(super) fn prepare_host(
 ) -> Result<PreparedHostReport> {
     let root = output.join("pool");
     progress::phase("Copying prepared guest pool", || {
-        command(
-            "cp",
-            &[
-                "-a",
-                "--sparse=always",
-                &seed.join("pool").to_string_lossy(),
-                &root.to_string_lossy(),
-            ],
-            None,
-        )
+        super::exec::image::copy_pool(&seed.join("pool"), &root)
     })?;
 
     progress::phase("Preparing pool metadata", || {

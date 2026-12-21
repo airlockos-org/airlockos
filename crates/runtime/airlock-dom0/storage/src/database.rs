@@ -37,15 +37,7 @@ pub(super) fn dump(sysroot: &Path) -> Result<String> {
         sysroot.join("nix/var/nix/db/db.sqlite").is_file(),
         "host upper registration database missing"
     );
-    command(
-        "nix-store",
-        &[
-            "--store",
-            &format!("local?root={}", sysroot.display()),
-            "--dump-db",
-        ],
-        None,
-    )
+    super::exec::host::dump_database(&format!("local?root={root}", root = sysroot.display()))
 }
 
 pub(super) fn seed(source: &Path, destination: &Path) -> Result<()> {
@@ -216,33 +208,10 @@ pub(super) fn replace(
     mkdir(&staging)?;
     let store = staging.join("nix/store");
     mkdir_all(&store)?;
-    command(
-        "mount",
-        &[
-            "--bind",
-            &sysroot.join("nix/store").to_string_lossy(),
-            &store.to_string_lossy(),
-        ],
-        None,
-    )?;
-    let result = (|| -> Result<()> {
-        command(
-            "mount",
-            &["-o", "remount,bind,ro", &store.to_string_lossy()],
-            None,
-        )?;
-        command(
-            "nix-store",
-            &[
-                "--store",
-                &format!("local?root={}", staging.display()),
-                "--load-db",
-            ],
-            Some(registration.as_bytes()),
-        )?;
-        Ok(())
-    })();
-    let unmount = command("umount", &[&store.to_string_lossy()], None);
+    super::exec::host::bind(&sysroot.join("nix/store"), &store)?;
+    let result = super::exec::host::read_only(&store)
+        .and_then(|()| super::exec::host::load_database(&staging, registration));
+    let unmount = super::exec::host::unmount(&store);
     result?;
     unmount?;
 

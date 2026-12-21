@@ -681,12 +681,7 @@ pub(super) fn detach(name: &str, deferred: bool) -> Result<bool> {
     if dm_presence(name)? == Presence::Absent {
         return Ok(false);
     }
-    let mut args = vec!["remove"];
-    if deferred {
-        args.push("--deferred");
-    }
-    args.push(name);
-    device_command(&tool("dmsetup", "AIRLOCK_DMSETUP"), &args, None)?;
+    super::exec::remove_map(name, deferred)?;
     Ok(true)
 }
 
@@ -732,32 +727,10 @@ fn attach_geometry(root: &Path, name: &str, size: u64, items: &[MapExtent]) -> R
 
     let mut devices = BTreeMap::new();
     let mut results = Vec::new();
-    let losetup = tool("losetup", "AIRLOCK_LOSETUP");
     for (id, path) in backings {
         pool_path(root, &path)?;
         let path_text = path.to_str().context("invalid backing path")?;
-        let existing = device_command(
-            &losetup,
-            &["-j", path_text, "--output", "NAME", "--noheadings"],
-            None,
-        )?;
-        let device = if let Some(device) = existing
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-        {
-            device_command(&losetup, &["-c", device], None)?;
-            device.to_owned()
-        } else {
-            device_command(
-                &losetup,
-                &["--find", "--show", "--read-only", path_text],
-                None,
-            )?
-            .trim()
-            .to_owned()
-        };
-        ensure!(device.starts_with("/dev/loop"), "invalid loop device");
+        let device = super::exec::attach_loop(path_text)?;
         results.push(AttachedSegment {
             id: id.clone(),
             blob: path,
@@ -777,7 +750,6 @@ fn attach_geometry(root: &Path, name: &str, size: u64, items: &[MapExtent]) -> R
         ));
     }
 
-    let dmsetup = tool("dmsetup", "AIRLOCK_DMSETUP");
     if dm_presence(name)? == Presence::Absent {
         atomic(
             &root.join("runtime").join(format!("{name}.table")),
@@ -785,11 +757,11 @@ fn attach_geometry(root: &Path, name: &str, size: u64, items: &[MapExtent]) -> R
             0o400,
         )?;
         failpoint("mapper-before-create")?;
-        device_command(&dmsetup, &["-r", "create", name], Some(table.as_bytes()))?;
+        super::exec::create_map(name, &table)?;
         failpoint("mapper-after-create")?;
     }
 
-    device_command(&dmsetup, &["mknodes", name], None)?;
+    super::exec::map_nodes(name)?;
     Ok(AttachedMap {
         segments: results,
         device: format!("/dev/mapper/{name}"),
@@ -1275,21 +1247,7 @@ fn build_live_index(
         indexing.update(metrics);
         indexing.complete();
     }
-    command(
-        &tool("mkfs.erofs", "AIRLOCK_MKFS_EROFS"),
-        &[
-            "--quiet",
-            "--tar=ddtaridx",
-            temporary_metadata
-                .to_str()
-                .context("invalid metadata path")?,
-            source
-                .path()
-                .to_str()
-                .context("invalid index source path")?,
-        ],
-        None,
-    )?;
+    super::exec::image::metadata(temporary_metadata, source.path())?;
 
     Ok(reused)
 }
@@ -1325,20 +1283,7 @@ fn build_image_index(
             fifth = &key[20..32]
         );
         super::progress::detail("Building EROFS metadata index");
-        command(
-            &tool("mkfs.erofs", "AIRLOCK_MKFS_EROFS"),
-            &[
-                "--quiet",
-                "--tar=i",
-                "-T",
-                "1",
-                "-U",
-                &uuid,
-                &temporary_metadata.to_string_lossy(),
-                source,
-            ],
-            None,
-        )?;
+        super::exec::image::index(&uuid, temporary_metadata, source)?;
         Ok::<_, anyhow::Error>(())
     };
 

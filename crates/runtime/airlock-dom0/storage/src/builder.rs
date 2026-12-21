@@ -123,23 +123,9 @@ pub(super) fn verify_registration(source: &str, objects: &BTreeMap<String, &Obje
     );
     let ordered: Vec<_> = objects.iter().collect();
     for chunk in ordered.chunks(128) {
-        let mut args = vec![
-            "--extra-experimental-features",
-            "nix-command",
-            "hash",
-            "convert",
-            "--hash-algo",
-            "sha256",
-            "--to",
-            "base16",
-            "--",
-        ];
-        for (_, object) in chunk {
-            let hash = &object.identity.nar_hash;
-            ensure!(hash.len() <= 128, "oversized NAR hash");
-            args.push(hash);
-        }
-        let converted = command("nix", &args, None)?;
+        let converted = super::exec::image::hashes(
+            chunk.iter().map(|(_, obj)| obj.identity.nar_hash.as_str()),
+        )?;
         let hashes: Vec<_> = converted.lines().collect();
         ensure!(
             hashes.len() == chunk.len(),
@@ -440,21 +426,7 @@ pub(super) fn prepare(
     }
     manifest.details.build_seed = seed;
     mkdir(temporary.path().join(".links"))?;
-    command(
-        &tool("mkfs.erofs", "AIRLOCK_MKFS_EROFS"),
-        &[
-            "--quiet",
-            "--incremental=data",
-            "--all-root",
-            "-T",
-            "1",
-            "-U",
-            "00000000-0000-0000-0000-000000000001",
-            image.to_str().context("invalid image path")?,
-            temporary.path().to_str().context("invalid staging path")?,
-        ],
-        None,
-    )?;
+    super::exec::image::builder(&image, temporary.path())?;
     fs::set_permissions(&image, fs::Permissions::from_mode(0o444))?;
     File::open(&image)?.sync_all()?;
     let descriptor = BuilderDescriptor {

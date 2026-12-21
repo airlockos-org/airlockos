@@ -12,8 +12,6 @@ use std::{
     io::{self, BufReader, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
 };
 
 pub(super) const GENERATION_SCHEMA: &str = "airlock.closure-store.generation.v1";
@@ -212,38 +210,6 @@ fn remove_tree(path: &Path, meta: &fs::Metadata) -> Result<()> {
         fs::remove_file(path)?;
     }
     Ok(())
-}
-
-/// Allow long Nix and image operations the same hour as a bulk storage transfer.
-pub(super) fn command(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<String> {
-    timed_command(program, args, input, Duration::from_secs(3600))
-}
-
-/// Mapper and loop operations run inside Qubes volume callbacks under pool exclusion.
-/// A timeout leaves the effect uncertain. The next observation must reconcile the device.
-pub(super) fn device_command(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<String> {
-    timed_command(program, args, input, Duration::from_secs(60))
-}
-
-fn timed_command(
-    program: &str,
-    args: &[&str],
-    input: Option<&[u8]>,
-    timeout: Duration,
-) -> Result<String> {
-    super::progress::command(program, || {
-        let output = airlock_nix_core::runtime::process::run(
-            Command::new(program).args(args),
-            input.map(Vec::from),
-            Some(timeout),
-        )
-        .with_context(|| format!("run {program}"))?;
-        Ok(String::from_utf8(output.checked(program)?)?)
-    })
-}
-
-pub(super) fn tool(name: &str, override_name: &str) -> String {
-    std::env::var(override_name).unwrap_or_else(|_| name.to_owned())
 }
 
 pub(super) fn failpoint(name: &str) -> Result<()> {
@@ -575,34 +541,4 @@ fn pool_validates_late_parents_before_creating_any_directories() -> Result<()> {
     assert!(ensure_pool(root).is_err());
     assert!(!root.join("objects").try_exists()?);
     Ok(())
-}
-
-/// A stalled helper cannot keep a completed callback's pool lock or report success.
-#[test]
-fn stalled_helper_releases_admission_lock() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let lock = root.path().join("admission.lock");
-    let run = || -> Result<String> {
-        let _guard = PoolLock::acquire(&lock)?;
-        timed_command(
-            std::env::current_exe()?
-                .to_str()
-                .context("test binary path")?,
-            &["--exact", "--ignored", "fs::stalled_device"],
-            Some(b"mapper table"),
-            Duration::from_millis(100),
-        )
-    };
-    let error = run().unwrap_err();
-    assert!(format!("{error:#}").contains("timed out"), "{error:#}");
-    let file = File::open(lock)?;
-    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
-    Ok(())
-}
-
-/// Simulate a mapper that accepts input but never acknowledges it within the deadline.
-#[test]
-#[ignore = "subprocess fixture for stalled_helper_releases_admission_lock"]
-fn stalled_device() {
-    std::thread::sleep(Duration::from_secs(3));
 }

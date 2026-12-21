@@ -386,16 +386,8 @@ fn publication_registration(system: &str) -> Result<String> {
     } else {
         airlock_machine_core::host_store::URI
     };
-    let live = command(
-        "nix-store",
-        &["--store", store, "--gc", "--print-live"],
-        None,
-    )?;
-    let records = builder::registration(&command(
-        "nix-store",
-        &["--store", store, "--dump-db"],
-        None,
-    )?)?;
+    let live = super::exec::host::live_paths(store)?;
+    let records = builder::registration(&super::exec::host::dump_database(store)?)?;
     let mut roots: BTreeSet<String> = live.lines().map(str::to_owned).collect();
     roots.insert(system.to_owned());
     for path in children(&Path::new(HOST).join("active/upper"))? {
@@ -423,16 +415,7 @@ pub(super) fn publish_live(system: &str) -> Result<ValidatedHost> {
     mkdir_all(&temporary)?;
 
     let temporary = tempfile::tempdir_in(temporary)?;
-    command(
-        "nix-store",
-        &[
-            "--add-root",
-            &temporary.path().join("root").to_string_lossy(),
-            "--realise",
-            system,
-        ],
-        None,
-    )?;
+    super::exec::host::pin_system(&temporary.path().join("root"), system)?;
     let registration = publication_registration(system)?;
     let _lock = PoolLock::acquire(&root.join("admission.lock"))?;
     let record = publish(root, system, &registration, &[], true)?;

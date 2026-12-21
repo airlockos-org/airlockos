@@ -254,6 +254,7 @@ name = "airlock-dom0-storage"
 version = "0.1.0"
 dependencies = [
  "airlock-deployment-core",
+ "airlock-dom0-process",
  "airlock-dom0-state",
  "airlock-fs",
  "airlock-machine-core",

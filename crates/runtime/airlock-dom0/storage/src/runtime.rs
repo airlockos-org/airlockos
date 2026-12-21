@@ -5,7 +5,7 @@ use super::{fs::*, records::running::SegmentReference};
 use airlock_deployment_core::retention::runtime::{Observation, Phase, ReleaseRequest};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path, process::Command, time::Duration};
+use std::{fs, path::Path};
 
 /// Required identity, lifecycle and physical pins from one validated runtime record.
 #[derive(Deserialize, Serialize)]
@@ -74,7 +74,7 @@ impl Reference {
 }
 
 /// Airlock names use the subset that dmsetup reports without escaping or whitespace loss.
-fn mapper_name(name: &str) -> Result<&str> {
+pub(super) fn mapper_name(name: &str) -> Result<&str> {
     ensure!(
         name.starts_with("airlock-")
             && name.len() < 128
@@ -132,30 +132,7 @@ fn names(bytes: &[u8]) -> Result<Vec<String>> {
 
 /// Enumerate every mapping; a failed point query cannot distinguish absence from an ioctl error.
 fn inventory() -> Result<Vec<String>> {
-    let output = airlock_nix_core::runtime::process::run(
-        Command::new(tool("dmsetup", "AIRLOCK_DMSETUP"))
-            .args([
-                "info",
-                "--columns",
-                "--noheadings",
-                "--unquoted",
-                "--manglename",
-                "hex",
-                "--separator",
-                "|",
-                "--options",
-                "name,major,minor",
-            ])
-            .env("LC_ALL", "C"),
-        None,
-        Some(Duration::from_secs(10)),
-    )?;
-    ensure!(output.status.success(), "mapper inventory query failed");
-    ensure!(
-        output.stderr.is_empty(),
-        "mapper inventory contains diagnostics"
-    );
-    names(&output.stdout)
+    names(&super::exec::inventory()?)
 }
 
 /// Failed spawn, timeout, nonzero exit or invalid output never supplies an empty inventory.

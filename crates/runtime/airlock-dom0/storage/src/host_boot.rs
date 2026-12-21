@@ -93,18 +93,7 @@ pub(super) fn report_failure(sysroot: &Path, error: &anyhow::Error) {
     }
 }
 
-fn bind(source: &Path, target: &Path) -> Result<()> {
-    command(
-        "mount",
-        &[
-            "--bind",
-            &source.to_string_lossy(),
-            &target.to_string_lossy(),
-        ],
-        None,
-    )?;
-    Ok(())
-}
+use super::exec::host::bind;
 
 #[derive(Serialize)]
 struct AssembledBase<'a> {
@@ -209,18 +198,7 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<AssembleReport> 
         map.relocate_backings(host::POOL, &root.to_string_lossy())?;
         let device = map.attach(&root, &format!("airlock-host-{generation}"))?;
         eprintln!("Airlock host store: mounting EROFS base {generation}");
-        command(
-            "mount",
-            &[
-                "-t",
-                "erofs",
-                "-o",
-                &format!("ro,loop,device={device}", device = device.device),
-                &physical(&record.metadata_image)?.to_string_lossy(),
-                &target.to_string_lossy(),
-            ],
-            None,
-        )?;
+        super::exec::host::mount_base(&device.device, &physical(&record.metadata_image)?, &target)?;
         mounts.push(target.clone());
 
         let lower = storage.join("lower");
@@ -240,23 +218,11 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<AssembleReport> 
         )?;
         mounts.push(lower_store);
 
-        command(
-            "nix-store",
-            &[
-                "--store",
-                &format!("local?root={}", lower.display()),
-                "--load-db",
-            ],
-            Some(registration.as_bytes()),
-        )?;
+        super::exec::host::load_database(&lower, &registration)?;
         let db = lower.join("nix/var/nix/db");
         bind(&db, &db)?;
         mounts.push(db.clone());
-        command(
-            "mount",
-            &["-o", "remount,bind,ro", &db.to_string_lossy()],
-            None,
-        )?;
+        super::exec::host::read_only(&db)?;
         let active = storage.join("active");
         mkdir_all(&active)?;
         bind(&generation_root, &active)?;
@@ -295,19 +261,7 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<AssembleReport> 
         write(&pin, &reference, 0o644)?;
         let merged = sysroot.join("nix/store");
         mkdir_all(&merged)?;
-        command(
-            std::env::current_exe()?
-                .to_str()
-                .context("invalid service path")?,
-            &[
-                "storage",
-                "host",
-                "mount-overlay",
-                "--sysroot",
-                &sysroot.to_string_lossy(),
-            ],
-            None,
-        )?;
+        super::exec::host::mount_overlay(sysroot)?;
         mounts.push(merged);
         let own = generation_root.join("nix/var/nix/db/db.sqlite");
         let metadata_source = if own.try_exists()? {
@@ -370,7 +324,7 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<AssembleReport> 
     if let Err(error) = &result {
         report_failure(sysroot, error);
         for path in mounts.iter().rev() {
-            if let Err(error) = command("umount", &[&path.to_string_lossy()], None) {
+            if let Err(error) = super::exec::host::unmount(path) {
                 eprintln!("host mount cleanup failed: {error:#}");
             }
         }

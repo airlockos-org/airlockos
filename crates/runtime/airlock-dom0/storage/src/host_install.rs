@@ -167,41 +167,17 @@ pub(super) fn install(system: &str, profiles: &Path, loader: &Path, pool: &Path)
         "selected host profile unavailable"
     );
     let staged = temporary.path().join("loader");
-    command(
-        "cp",
-        &["-a", &loader.to_string_lossy(), &staged.to_string_lossy()],
-        None,
-    )?;
-    command(
-        "mount",
-        &[
-            "--bind",
-            &copied.to_string_lossy(),
-            &profiles.to_string_lossy(),
-        ],
-        None,
-    )?;
+    use super::exec::host;
+    host::copy_loader(loader, &staged)?;
+    host::bind(&copied, profiles)?;
     let result = (|| -> Result<()> {
-        command(
-            "mount",
-            &[
-                "--bind",
-                &staged.to_string_lossy(),
-                &loader.to_string_lossy(),
-            ],
-            None,
-        )?;
-        let result = command(
-            &format!("{system}/bin/switch-to-configuration"),
-            &["boot"],
-            None,
-        );
-        let unmount = command("umount", &[&loader.to_string_lossy()], None);
+        host::bind(&staged, loader)?;
+        let result = host::install_boot(system);
+        let unmount = host::unmount(loader);
         result?;
-        unmount?;
-        Ok(())
+        unmount
     })();
-    let unmount = command("umount", &[&profiles.to_string_lossy()], None);
+    let unmount = host::unmount(profiles);
     result?;
     unmount?;
     publish_loader(&staged, loader)

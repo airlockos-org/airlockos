@@ -31,8 +31,6 @@ use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
 };
 
 /// Wire declarations shared by the launcher and the locked Qubes worker.
@@ -58,16 +56,7 @@ pub(super) enum WorkerRequest<Observation> {
 }
 
 fn bridge(request: &WorkerRequest<&Snapshot>) -> Result<Snapshot> {
-    let program = std::env::var_os("AIRLOCK_QUBES_OBJECTS_BIN")
-        .map(PathBuf::from)
-        .map(Ok)
-        .unwrap_or_else(std::env::current_exe)?;
-    let output = airlock_nix_core::runtime::process::run(
-        Command::new(&program).args(["storage", "qubes-objects"]),
-        Some(serde_json::to_vec(request)?),
-        Some(Duration::from_secs(120)),
-    )?
-    .checked(&program.to_string_lossy())?;
+    let output = super::exec::qubes_objects(request)?;
     let snapshot: Snapshot = serde_json::from_slice(&output)?;
     let domain = match request {
         WorkerRequest::Snapshot { domain } | WorkerRequest::Install { domain, .. } => domain,
@@ -903,18 +892,7 @@ enum DaemonState {
 }
 
 fn daemon_state() -> Result<DaemonState> {
-    let output = airlock_nix_core::runtime::process::run(
-        Command::new("systemctl").args([
-            "show",
-            "--property=ActiveState",
-            "--value",
-            "qubesd.service",
-        ]),
-        None,
-        Some(Duration::from_secs(60)),
-    )?
-    .checked("inspect qubesd state")?;
-    match std::str::from_utf8(&output)?.trim() {
+    match super::exec::qubesd_state()?.trim() {
         "inactive" | "failed" => Ok(DaemonState::Offline),
         "active" => Ok(DaemonState::Active),
         "activating" | "deactivating" | "reloading" | "maintenance" | "refreshing" => {

@@ -147,6 +147,18 @@ impl Expected {
     }
 }
 
+/// Only the explicit boot-label operation supplies an optional publication program.
+pub(super) struct BootMenu(
+    /// Local administrator's menu publisher.
+    PathBuf,
+);
+
+impl BootMenu {
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
 #[derive(Subcommand)]
 enum Operation {
     Validate {
@@ -263,10 +275,7 @@ pub(super) fn run(command: Request) -> Result<String> {
         Operation::BootLabels { esp, menu } => {
             label_entries(&esp)?;
             if let Some(menu) = menu {
-                ensure!(
-                    std::process::Command::new(menu).status()?.success(),
-                    "boot menu publication failed"
-                );
+                super::exec::menu(BootMenu(menu))?;
             }
             super::cli::reply(HostReply::Labeled { labeled: true })
         }
@@ -437,23 +446,7 @@ fn command_process(
     esp: &Path,
     offline: bool,
 ) -> Result<()> {
-    let service = std::env::current_exe()?;
-    let observation = expected.observation()?;
-    let arguments = airlock_deployment_core::host::isolated_arguments(
-        system,
-        service.to_str().context("invalid service path")?,
-        pool.to_str().context("invalid pool path")?,
-        esp.to_str().context("invalid EFI path")?,
-        offline,
-        observation.as_ref(),
-    )
-    .context("isolated host target differs from checked generation")?;
-    command(
-        "unshare",
-        &arguments.iter().map(String::as_str).collect::<Vec<_>>(),
-        None,
-    )?;
-    Ok(())
+    super::exec::host::isolated_boot(system, pool, esp, offline, expected.observation()?.as_ref())
 }
 
 /// Preserve Xen titles and mark independent NixOS recovery entries during boot installation.

@@ -96,6 +96,8 @@ mod image_cache;
 
 pub mod handoff;
 
+mod exec;
+
 mod fs;
 pub use fs::{copy_record, mkdir_all, replace_record};
 

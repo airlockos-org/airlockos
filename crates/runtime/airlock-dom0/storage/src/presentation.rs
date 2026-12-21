@@ -173,7 +173,7 @@ pub(super) fn clear_saved_default() -> Result<()> {
             .join(format!("{variable}-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"))
             .try_exists()?
         {
-            command("bootctl", &[operation, ""], None)?;
+            super::exec::host::clear_entry(operation)?;
         }
     }
     Ok(())
@@ -375,16 +375,7 @@ pub(super) fn configure_menu(
                 .parent()
                 .context("missing recovery profile parent")?,
         )?;
-        command(
-            nix_env,
-            &[
-                "--profile",
-                &profile.to_string_lossy(),
-                "--set",
-                &recovery.system.to_string_lossy(),
-            ],
-            None,
-        )?;
+        super::exec::host::set_recovery(nix_env, profile, &recovery.system)?;
     }
     for path in children(&entries)? {
         let name = path

@@ -14,11 +14,9 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
-    ffi::{OsStr, OsString},
     fs,
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
-    process::Command,
 };
 
 #[derive(PartialEq, Eq)]
@@ -119,15 +117,15 @@ pub struct VerifiedImageReport {
     /// Successful verification of the selected boot profile.
     status: CheckStatus,
     /// Canonical seed path used for verification.
-    seed: String,
+    pub(super) seed: String,
     /// Exact selected host system path.
-    host: String,
+    pub(super) host: String,
     /// Digest of the complete selected topology document.
-    topology: String,
+    pub(super) topology: String,
     /// Digest of the integrity inventory and host bindings.
     manifest: String,
     /// Selected normal or independent recovery boot profile.
-    profile: &'static str,
+    pub(super) profile: &'static str,
     /// Number of guest boot requirements checked.
     guests: usize,
 }
@@ -254,7 +252,7 @@ impl VerifiedImageSeed {
     }
 
     /// Refuse evidence reuse after a seed file or binding changes.
-    fn ensure_current(&self) -> Result<()> {
+    pub(super) fn ensure_current(&self) -> Result<()> {
         let fingerprints: prepared::Fingerprints = read(&self.seed.join("pool-fingerprints.json"))?;
         let current_files = observations(&self.seed, &fingerprints)?;
         for (path, expected) in &self.observed {
@@ -274,22 +272,6 @@ impl VerifiedImageSeed {
             "verified image binding changed"
         );
         Ok(())
-    }
-
-    /// Execute upstream assembly only while owning the checked seed and its unchanged binding.
-    pub fn assemble(self, program: &OsStr, arguments: &[OsString]) -> Result<VerifiedImageReport> {
-        self.ensure_current()?;
-        let binding = self.evidence.identity();
-        let status = Command::new(program)
-            .args(arguments)
-            .env("AIRLOCK_VERIFIED_IMAGE_SEED", &self.seed)
-            .env("AIRLOCK_VERIFIED_IMAGE_HOST", &binding.host)
-            .env("AIRLOCK_VERIFIED_IMAGE_TOPOLOGY", &binding.topology)
-            .env("AIRLOCK_VERIFIED_IMAGE_PROFILE", profile(binding.profile))
-            .status()
-            .context("run upstream image assembly")?;
-        ensure!(status.success(), "upstream image assembly failed: {status}");
-        Ok(self.report())
     }
 }
 

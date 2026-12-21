@@ -146,31 +146,13 @@ fn verification(
         _ => anyhow::bail!("unsupported verification mode"),
     }
     failpoint("verification-before-command")?;
-    let mut args = vec![
-        "--extra-experimental-features",
-        "nix-command",
-        "store",
-        "verify",
-    ];
-    if recursive {
-        args.push("--recursive");
-    }
-    if mode == "nix-store" {
-        args.push("--no-trust");
-    }
-    args.extend(paths.iter().map(String::as_str));
-    let stdout = command("nix", &args, None)?;
+    let (args, stdout) = super::exec::image::verify(paths, recursive, mode == "nix-store")?;
     failpoint("verification-after-command")?;
     Ok(VerificationReport {
         status: CheckOutcome::Passed,
         evidence: VerificationEvidence {
             mode: Some(Some(mode.into())),
-            command: Some(Some(
-                std::iter::once("nix")
-                    .chain(args)
-                    .map(str::to_owned)
-                    .collect(),
-            )),
+            command: Some(Some(args)),
             stdout: Some(Some(stdout)),
             stderr: Some(Some(String::new())),
             ..VerificationEvidence::default()

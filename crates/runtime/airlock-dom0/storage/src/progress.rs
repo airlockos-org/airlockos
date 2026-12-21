@@ -1,14 +1,15 @@
 //! Build observation stays on stderr and never changes a store receipt or package identity.
 //! One sleeping reporter covers nested phases, including time spent waiting for external tools.
 
-use anyhow::{Context, Result, ensure};
+#[cfg(test)]
+use anyhow::ensure;
+use anyhow::{Context, Result};
 use clap::Args;
 use std::{
     cell::RefCell,
     ffi::OsString,
     io::{self, Write},
     path::Path,
-    process::Command,
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
@@ -23,6 +24,14 @@ pub struct Request {
     // Executable and literal arguments; no shell parsing or extra stdout receipt is introduced.
     #[arg(last = true, required = true, num_args = 1..)]
     command: Vec<OsString>,
+}
+
+impl Request {
+    pub(super) fn tool(&self) -> Result<(&OsString, &[OsString])> {
+        self.command
+            .split_first()
+            .context("missing image assembly tool")
+    }
 }
 
 /// One nested operation, whose counters describe completed work only.
@@ -297,15 +306,8 @@ pub(super) fn command<T>(program: &str, operation: impl FnOnce() -> Result<T>) -
 pub(crate) fn execute(request: Request) -> Result<()> {
     run(&request.label, || {
         phase("Running tool", || {
-            let program = &request.command[0];
-            let status = command(&program.to_string_lossy(), || {
-                Command::new(program)
-                    .args(&request.command[1..])
-                    .status()
-                    .context("run image assembly tool")
-            })?;
-            ensure!(status.success(), "image assembly tool failed: {status}");
-            Ok(())
+            let (program, _) = request.tool()?;
+            command(&program.to_string_lossy(), || super::exec::build(&request))
         })
     })
 }
