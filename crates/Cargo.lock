@@ -193,11 +193,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "airlock-dom0-process"
+version = "0.1.0"
+dependencies = [
+ "airlock-nix-core",
+ "anyhow",
+ "rustix 1.1.5",
+ "tempfile",
+]
+
+[[package]]
 name = "airlock-dom0-service"
 version = "0.1.0"
 dependencies = [
  "airlock-boot-core",
  "airlock-deployment-core",
+ "airlock-dom0-process",
  "airlock-dom0-state",
  "airlock-dom0-storage",
  "airlock-firewall-parameters",

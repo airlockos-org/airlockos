@@ -1,161 +1,29 @@
-//! Run bounded helper processes and clean up their owned descendants.
+//! Authorize helper requests, bind deployment inputs and persist command evidence.
+//! The dedicated process supervisor owns helper lifetimes and output budgets.
 
+use airlock_dom0_process::{self as supervisor, OUTPUT_LIMIT};
+pub(crate) use airlock_dom0_process::{Captured, Files};
 use anyhow::{Context, Result, ensure};
-use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, WaitOptions};
 use serde::Serialize;
-use std::borrow::Cow;
 use std::{
+    borrow::Cow,
     ffi::{OsStr, OsString},
     fs::File,
-    io::Read,
-    os::unix::{fs::FileExt, process::CommandExt},
     path::PathBuf,
-    process::{Child, Command, ExitStatus, Stdio},
-    thread,
+    process::{Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
-const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
-
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
-
 pub use crate::store::ProtocolFailed;
 
-struct OwnedChild {
-    /// Child process owned until its leader and descendants have been reaped.
-    child: Option<Child>,
-    /// Process-group identity retained for cancelling all owned helpers.
-    group: Pid,
-    /// A batch delays orphan cleanup until every sibling process group has stopped.
-    reap_orphans: bool,
-}
-
-/// Own all concurrent helpers before allowing process-wide orphan cleanup.
-#[derive(Default)]
-struct ChildBatch {
-    /// Process groups whose leaders remain owned until completion or cancellation.
-    children: Vec<OwnedChild>,
-}
-
-impl Drop for ChildBatch {
-    fn drop(&mut self) {
-        self.children.clear();
-        let _ = reap_descendants(Instant::now() + CLEANUP_TIMEOUT);
-    }
-}
-
-fn exited(pid: Pid) -> Result<bool> {
-    loop {
-        match rustix::process::waitid(
-            WaitId::Pid(pid),
-            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-        ) {
-            Ok(status) => return Ok(status.is_some()),
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-
-fn reap_descendants(deadline: Instant) -> Result<()> {
-    // Runner owns all helpers in this single-threaded executable. A
-    // subreaper adopts orphaned grandchildren, including ones that called
-    // setsid() and escaped the original process group.
-    let path = format!("/proc/self/task/{}/children", std::process::id());
-    loop {
-        let mut bytes = String::new();
-        File::open(&path)?
-            .take(128 * 1024 + 1)
-            .read_to_string(&mut bytes)?;
-        ensure!(bytes.len() <= 128 * 1024, "too many helper descendants");
-        if bytes.trim().is_empty() {
-            return Ok(());
-        }
-
-        for child in bytes.split_whitespace() {
-            let pid = Pid::from_raw(child.parse()?).context("invalid helper PID")?;
-            // A child PID remains ours, even after exit, until we reap it.
-            match rustix::process::kill_process(pid, Signal::KILL) {
-                Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-                Err(error) => return Err(error.into()),
-            }
-            match rustix::process::waitpid(Some(pid), WaitOptions::NOHANG) {
-                Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-
-        ensure!(
-            Instant::now() < deadline,
-            "helper descendant cleanup timed out"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-impl OwnedChild {
-    fn finish(&mut self) -> Result<ExitStatus> {
-        let deadline = Instant::now() + CLEANUP_TIMEOUT;
-        let child = self.child.as_mut().context("helper already reaped")?;
-        // Keep the leader unreaped until signalling its group. Otherwise its
-        // PID could be reused and a late cleanup could kill an unrelated group.
-        match rustix::process::kill_process_group(self.group, Signal::KILL) {
-            Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-            Err(error) => return Err(error.into()),
-        }
-        let _ = child.kill();
-        while !exited(self.group)? {
-            ensure!(Instant::now() < deadline, "helper cleanup timed out");
-            thread::sleep(Duration::from_millis(10));
-        }
-
-        let status = child.wait()?;
-        self.child = None;
-
-        if self.reap_orphans {
-            reap_descendants(deadline)?;
-        }
-        Ok(status)
-    }
-}
-
-impl Drop for OwnedChild {
-    fn drop(&mut self) {
-        if self.child.is_some() {
-            let _ = self.finish();
-        } else if self.reap_orphans {
-            let _ = reap_descendants(Instant::now() + CLEANUP_TIMEOUT);
-        }
-    }
-}
-
-/// Read a bounded capture file after its process group has stopped writing.
-fn contents(mut file: File) -> Result<Vec<u8>> {
-    use std::io::{Seek, SeekFrom};
-    file.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::new();
-    file.take(OUTPUT_LIMIT).read_to_end(&mut bytes)?;
-
-    Ok(bytes)
-}
-
-/// Observe appended stderr without seeking the file shared with its writer.
-/// The existing frame decoder bounds partial lines; capture limits bound this drain.
-fn drain_progress(
-    file: &File,
-    offset: &mut u64,
-    frames: &mut airlock_nix_core::runtime::progress::Frames,
-) -> Result<()> {
-    let mut buffer = [0; 16384];
-    while *offset <= OUTPUT_LIMIT {
-        let count = file.read_at(&mut buffer, *offset)?;
-        if count == 0 {
-            break;
-        }
-        frames.push(&buffer[..count], false);
-        *offset += count as u64;
-    }
-    Ok(())
+/// Remove ambient staging state before installing the operation's checked environment.
+fn helper(program: &OsStr, args: &[OsString], env: &[(OsString, OsString)]) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_remove("AIRLOCK_STAGED_GENERATIONS")
+        .envs(env.iter().cloned());
+    command
 }
 
 /// The active attempt determines command policy and owns all required evidence.
@@ -186,30 +54,6 @@ pub struct Runner {
     writer: Option<File>,
     // Absent during manual, maintenance and boot operations.
     deployment: std::cell::RefCell<Option<Deployment>>,
-}
-
-/// Output from a helper whose exit, deadline and descendants have all been handled.
-pub struct Captured {
-    /// Bounded standard output retained as bytes, including non-UTF-8 diagnostics.
-    pub stdout: Vec<u8>,
-    /// Bounded standard error, including evidence from unsuccessful helpers.
-    pub stderr: Vec<u8>,
-    /// Reaped exit status; a killed helper may have no numeric exit code.
-    pub status: ExitStatus,
-    /// Whether execution was cancelled for exceeding its deadline or output budget.
-    pub limited: bool,
-}
-
-/// File-backed protocol streams with an explicit payload budget, independent of small text capture.
-pub(crate) struct Files<'a> {
-    /// Optional regular input file; absence supplies an immediate EOF.
-    pub input: Option<&'a std::path::Path>,
-    /// Payload or command output retained without buffering it all in memory.
-    pub output: &'a std::path::Path,
-    /// Separate diagnostics retained on success, failure and timeout.
-    pub errors: &'a std::path::Path,
-    /// Maximum bytes allowed in the payload output; diagnostics retain the text capture budget.
-    pub limit: u64,
 }
 
 /// A host selection whose durable binding write this runner has observed.
@@ -244,73 +88,12 @@ impl Runner {
         for args in arguments {
             self.check_raw(program.as_os_str(), args)?;
         }
-        rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .context("boot worker timeout too large")?;
-        let mut batch = ChildBatch::default();
-        let mut files = Vec::new();
-        for args in arguments {
-            let output = tempfile::tempfile()?;
-            let errors = tempfile::tempfile()?;
-            let child = Command::new(program)
-                .args(args)
-                .env_remove("AIRLOCK_STAGED_GENERATIONS")
-                .envs(environment.iter().cloned())
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(output.try_clone()?))
-                .stderr(Stdio::from(errors.try_clone()?))
-                .process_group(0)
-                .spawn()
-                .with_context(|| {
-                    format!("start boot helper {program}", program = program.display())
-                })?;
-            let group = Pid::from_child(&child);
-            batch.children.push(OwnedChild {
-                child: Some(child),
-                group,
-                reap_orphans: false,
-            });
-            files.push((output, errors));
-        }
-
-        let mut statuses = vec![None; arguments.len()];
-        while statuses.iter().any(Option::is_none) {
-            for (index, child) in batch.children.iter_mut().enumerate() {
-                if statuses[index].is_some() {
-                    continue;
-                }
-                let (output, errors) = &files[index];
-                let limited = Instant::now() >= deadline
-                    || output.metadata()?.len() > OUTPUT_LIMIT
-                    || errors.metadata()?.len() > OUTPUT_LIMIT;
-                if limited || exited(child.group)? {
-                    statuses[index] = Some((child.finish()?, limited));
-                }
-            }
-            if statuses.iter().any(Option::is_none) {
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
-        // No sibling is still running when adopted descendants are inspected and killed.
-        reap_descendants(Instant::now() + CLEANUP_TIMEOUT)?;
-
-        files
-            .into_iter()
-            .zip(statuses)
-            .map(|((output, errors), status)| {
-                let (status, limited) = status.context("missing boot worker status")?;
-                let limited = limited
-                    || output.metadata()?.len() > OUTPUT_LIMIT
-                    || errors.metadata()?.len() > OUTPUT_LIMIT;
-                Ok(Captured {
-                    stdout: contents(output)?,
-                    stderr: contents(errors)?,
-                    status,
-                    limited,
-                })
-            })
-            .collect()
+        let commands = arguments.iter().map(|args| {
+            let mut command = helper(program.as_os_str(), args, environment);
+            command.stdin(Stdio::null());
+            command
+        });
+        supervisor::batch(commands, timeout)
     }
 
     /// Require checked requests for deployment and prepare the mandatory evidence directory.
@@ -655,71 +438,15 @@ impl Runner {
         files: Files<'_>,
     ) -> Result<ExitStatus> {
         self.check_raw(OsStr::new(program), args)?;
-        rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
-        let output = File::create(files.output)?;
-        let errors = File::create(files.errors)?;
-        let input = match files.input {
-            Some(input) => Stdio::from(File::open(input)?),
-            None => Stdio::null(),
-        };
-        let child = Command::new(program)
-            .args(args)
-            .env_remove("AIRLOCK_STAGED_GENERATIONS")
-            .envs(env.iter().cloned())
-            .stdin(input)
-            .stdout(Stdio::from(output.try_clone()?))
-            .stderr(Stdio::from(errors.try_clone()?))
-            .process_group(0)
-            .spawn()
-            .with_context(|| format!("start {program}"))?;
-        let group = Pid::from_child(&child);
-        let mut child = OwnedChild {
-            child: Some(child),
-            group,
-            reap_orphans: true,
-        };
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .context("command timeout too large")?;
-        while !exited(group)? {
-            ensure!(Instant::now() < deadline, "{program}: transfer timed out");
-            ensure!(
-                output.metadata()?.len() <= files.limit && errors.metadata()?.len() <= OUTPUT_LIMIT,
-                "{program}: transfer output limit exceeded"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-        let status = child.finish()?;
-        ensure!(
-            output.metadata()?.len() <= files.limit && errors.metadata()?.len() <= OUTPUT_LIMIT,
-            "{program}: transfer output limit exceeded"
-        );
-        Ok(status)
+        supervisor::files(helper(OsStr::new(program), args, env), timeout, files)
     }
 
     /// Forward a duplex storage protocol without buffering or interpreting its payload.
     pub fn stream(&self, program: &str, args: &[OsString], timeout: Duration) -> Result<()> {
         self.check_raw(OsStr::new(program), args)?;
-        rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
-        let child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .process_group(0)
-            .spawn()?;
-        let group = Pid::from_child(&child);
-        let mut owned = OwnedChild {
-            child: Some(child),
-            group,
-            reap_orphans: true,
-        };
-        let deadline = Instant::now() + timeout;
-        while !exited(group)? {
-            ensure!(Instant::now() < deadline, "{program}: protocol timed out");
-            thread::sleep(Duration::from_millis(20));
-        }
-        if !owned.finish()?.success() {
+        let mut command = Command::new(program);
+        command.args(args);
+        if !supervisor::stream(command, timeout)?.success() {
             return Err(ProtocolFailed.into());
         }
         Ok(())
@@ -795,61 +522,13 @@ impl Runner {
         timeout: Duration,
         env: &[(OsString, OsString)],
     ) -> Result<Captured> {
-        rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
-
-        let output = tempfile::tempfile()?;
-        let errors = tempfile::tempfile()?;
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .stdin(match &self.writer {
-                Some(file) => Stdio::from(file.try_clone()?),
-                None => Stdio::null(),
-            })
-            .stdout(Stdio::from(output.try_clone()?))
-            .stderr(Stdio::from(errors.try_clone()?))
-            .process_group(0);
-        command
-            .env_remove("AIRLOCK_STAGED_GENERATIONS")
-            .envs(env.iter().cloned());
-
-        let child = command
-            .spawn()
-            .with_context(|| format!("start {program}", program = program.to_string_lossy()))?;
-        let group = Pid::from_child(&child);
-        let mut child = OwnedChild {
-            child: Some(child),
-            group,
-            reap_orphans: true,
-        };
-
-        let deadline = Instant::now() + timeout;
-        let mut limited = false;
-        let mut frames = airlock_nix_core::runtime::progress::Frames::default();
-        let mut diagnostic_offset = 0;
-        let status = loop {
-            drain_progress(&errors, &mut diagnostic_offset, &mut frames)?;
-            airlock_nix_core::runtime::progress::heartbeat();
-            if exited(child.group)? {
-                break child.finish()?;
-            }
-            if Instant::now() >= deadline
-                || output.metadata()?.len() > OUTPUT_LIMIT
-                || errors.metadata()?.len() > OUTPUT_LIMIT
-            {
-                limited = true;
-                break child.finish()?;
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
-
-        drain_progress(&errors, &mut diagnostic_offset, &mut frames)?;
-        // A fast helper may exit between polls after exceeding its output budget.
-        limited |=
-            output.metadata()?.len() > OUTPUT_LIMIT || errors.metadata()?.len() > OUTPUT_LIMIT;
-
-        let stdout = contents(output)?;
-        let stderr = contents(errors)?;
+        let mut command = helper(program, args, env);
+        command.stdin(match &self.writer {
+            Some(file) => Stdio::from(file.try_clone()?),
+            None => Stdio::null(),
+        });
+        let start = Instant::now();
+        let captured = supervisor::capture(command, timeout)?;
         if let Some(attempt) = self.deployment.borrow().as_ref() {
             let directory = attempt.commands();
             let id = std::time::SystemTime::now()
@@ -878,22 +557,15 @@ impl Runner {
                 &CommandLog {
                     program: program.to_string_lossy(),
                     args: args.iter().map(|arg| arg.to_string_lossy()).collect(),
-                    status: status.code(),
-                    limited,
-                    stdout: String::from_utf8_lossy(&stdout),
-                    stderr: String::from_utf8_lossy(&stderr),
-                    elapsed_seconds: timeout
-                        .saturating_sub(deadline.saturating_duration_since(Instant::now()))
-                        .as_secs_f64(),
+                    status: captured.status.code(),
+                    limited: captured.limited,
+                    stdout: String::from_utf8_lossy(&captured.stdout),
+                    stderr: String::from_utf8_lossy(&captured.stderr),
+                    elapsed_seconds: start.elapsed().min(timeout).as_secs_f64(),
                 },
             )?;
         }
-        Ok(Captured {
-            stdout,
-            stderr,
-            status,
-            limited,
-        })
+        Ok(captured)
     }
 
     /// Run a helper with default limits and return UTF-8 output only after successful exit.
@@ -910,7 +582,7 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::process::ExitStatusExt;
+    use std::{os::unix::process::ExitStatusExt, thread};
 
     /// Both helpers must enter before the first exits; the later sibling must survive cleanup.
     #[test]

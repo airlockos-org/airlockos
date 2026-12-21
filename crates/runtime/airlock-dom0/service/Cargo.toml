@@ -23,6 +23,7 @@ default = ["qubes"]
 qubes = ["dep:airlock-qubes", "airlock-dom0-storage/qubes"]
 
 [dependencies]
+airlock-dom0-process = { path = "../process" }
 airlock-dom0-state = { path = "../state" }
 airlock-dom0-storage = { path = "../storage", default-features = false }
 airlock-fs = { path = "../../../airlock-common/fs" }

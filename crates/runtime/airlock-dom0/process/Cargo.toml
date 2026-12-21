@@ -1,0 +1,14 @@
+[package]
+publish = false
+name = "airlock-dom0-process"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Bounded helper supervision for the dedicated Airlock dom0 service"
+
+[dependencies]
+airlock-nix-core = { path = "../../../airlock-common/nix", features = ["runtime"] }
+anyhow = "1.0"
+rustix = { version = "1.1", features = ["process"] }
+tempfile = "3.0"
