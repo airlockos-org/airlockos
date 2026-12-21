@@ -451,6 +451,7 @@ fn interrupted_received_segments_recover_without_activation() -> Result<()> {
         "artifact-after-segment-publish",
         "object-after-metadata",
         "artifact-before-generation-commit",
+        "generation-after-manifest",
     ] {
         let store = Store::new()?;
         let output = common::run(
@@ -460,6 +461,7 @@ fn interrupted_received_segments_recover_without_activation() -> Result<()> {
             Some(store.artifact()?),
         )?;
         assert!(!output.status.success(), "{failure}");
+        assert!(manifests(&store)?.is_empty(), "{failure}");
         store.run(&["pool", "recover", "--pool-root", store.pool_text()])?;
         assert!(manifests(&store)?.is_empty());
         store.run(&[
@@ -478,6 +480,52 @@ fn interrupted_received_segments_recover_without_activation() -> Result<()> {
         assert_eq!(receipt["status"], "passed");
         assert_eq!(receipt["activated"], false);
     }
+    Ok(())
+}
+
+/// Once the journal commits, receiver error cleanup must leave recovery enough to finish.
+#[test]
+fn received_generation_survives_interruption_after_journal_commit() -> Result<()> {
+    let store = Store::new()?;
+    let output = common::run(
+        store.receiver().env(
+            "AIRLOCK_CLOSURE_STORE_FAILPOINT",
+            "generation-after-tx-commit",
+        ),
+        Some(store.artifact()?),
+    )?;
+    assert!(!output.status.success());
+    let paths = manifests(&store)?;
+    let [path] = paths.as_slice() else {
+        anyhow::bail!("the committed transaction must retain exactly one manifest");
+    };
+    let pending = read(path)?;
+    assert_eq!(pending["status"], "prepared");
+    let transaction = pending["transaction"]
+        .as_str()
+        .context("missing transaction")?;
+    let journal = read(store.pool.join(format!("transactions/{transaction}.json")))?;
+    assert_eq!(journal["status"], "committed");
+    assert_eq!(journal["activated"], false);
+
+    store.run(&["pool", "recover", "--pool-root", store.pool_text()])?;
+    let committed = read(path)?;
+    assert_eq!(committed["status"], "committed");
+    assert_eq!(committed["transaction"], transaction);
+    assert_eq!(committed["retention"]["retain"], true);
+    assert_eq!(
+        store.run(&[
+            "pool",
+            "describe-generation",
+            "--pool-root",
+            store.pool_text(),
+            "--domain",
+            "usr-home-runtime-store",
+            "--generation",
+            "1",
+        ])?["selected"],
+        false
+    );
     Ok(())
 }
 

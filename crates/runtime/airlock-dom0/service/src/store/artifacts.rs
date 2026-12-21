@@ -3,15 +3,8 @@
 
 use super::records::manifest::{
     GenerationDetails, GenerationKernel, GenerationManifest, GenerationRoot, Retention,
-    Status as ManifestStatus,
 };
-use super::{
-    builder,
-    fs::*,
-    pool_cli, records,
-    records::transaction::{PoolTransaction, Status},
-    root, segments, views,
-};
+use super::{builder, fs::*, pool_cli, records, root, segments, views};
 use airlock_machine_core::model::guest_store_layout;
 use airlock_machine_core::model::{
     GenerationApproval, GenerationProvenance, VerificationEvidence, VerificationReport,
@@ -610,18 +603,10 @@ fn admit(
     let previous = records::current(root, &namespace)?;
     let system = &source.system;
     let tx = transaction(&format!("artifact:{domain}:{generation}:{system}"))?;
-    let tx_path = root.join("transactions").join(format!("{tx}.json"));
-    let path = records::manifest_path(root, &namespace, generation)?;
-    let directory = path.parent().context("missing generation directory")?;
-    mkdir_all(
-        directory
-            .parent()
-            .context("missing generations directory")?,
-    )?;
-    mkdir(directory)?;
-    let mut journal = PoolTransaction::generation_intent(&tx, &namespace, generation, true)?;
-    write(&tx_path, &journal, 0o644)?;
+    let mut publication =
+        records::GenerationPublication::begin(root, &namespace, generation, &tx, true)?;
     let publish = (|| -> Result<(AdmissionReceipt, Option<f64>)> {
+        let directory = publication.directory()?;
         let target = pool_cli::target(None)?;
         // All objects and the final manifest have passed validation. Move each
         // staged segment into the pool once; no package bytes are copied or rehashed.
@@ -733,7 +718,7 @@ fn admit(
             previous_generation: Some(previous.map(GenerationId::try_from).transpose()?),
             created_at: Some(Some(now())),
         };
-        let mut generation_manifest = GenerationManifest::prepared(
+        let generation_manifest = GenerationManifest::prepared(
             &namespace,
             generation,
             &tx,
@@ -750,11 +735,7 @@ fn admit(
             )?;
         }
         failpoint("artifact-before-generation-commit")?;
-        write(&path, &generation_manifest, 0o644)?;
-        journal.commit_generation(&path, false)?;
-        write(&tx_path, &journal, 0o644)?;
-        generation_manifest.status = ManifestStatus::Committed;
-        write(&path, &generation_manifest, 0o644)?;
+        let (path, _) = publication.commit(generation_manifest, false)?;
         let package_fragments = fragments
             .iter()
             .filter(|(name, _)| name.as_str() != "root.sparse");
@@ -790,7 +771,7 @@ fn admit(
                 previous_generation: Some(previous.map(GenerationId::try_from).transpose()?),
                 activated: false,
                 retained: true,
-                manifest: path.clone(),
+                manifest: path,
                 system: source.system.clone(),
                 root_source: source.root_source.as_ref().into(),
                 root_artifact: descriptor.clone(),
@@ -807,14 +788,7 @@ fn admit(
         ))
     })();
     if publish.is_err() {
-        // Committed transactions remain recoverable if only the final manifest write failed.
-        let mut saved = PoolTransaction::read(root, &tx_path)?;
-        saved.check_generation(&tx, &namespace, generation)?;
-        if saved.status != Status::Committed {
-            saved.abort()?;
-            write(&tx_path, &saved, 0o644)?;
-            remove(directory)?;
-        }
+        publication.abort_if_pending()?;
     }
     publish
 }

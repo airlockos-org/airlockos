@@ -166,7 +166,7 @@ impl PoolTransaction {
     }
 
     /// Reserve the exact generation before publishing its artifacts.
-    pub(in crate::store) fn generation_intent(
+    pub(super) fn generation_intent(
         id: &str,
         domain: &str,
         generation: u64,
@@ -190,11 +190,7 @@ impl PoolTransaction {
     }
 
     /// Mark the already reserved generation committed with its exact manifest.
-    pub(in crate::store) fn commit_generation(
-        &mut self,
-        path: &Path,
-        activated: bool,
-    ) -> Result<()> {
+    pub(super) fn commit_generation(&mut self, path: &Path, activated: bool) -> Result<()> {
         ensure!(
             self.kind.is_none() && self.status == Status::Preparing,
             "no pending generation transaction"

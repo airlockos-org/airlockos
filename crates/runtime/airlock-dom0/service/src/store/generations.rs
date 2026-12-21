@@ -4,10 +4,9 @@
 use super::records::{
     RetirementEvidence, RetirementReceipt, RetirementStatus,
     manifest::{
-        GenerationDetails, GenerationKernel, GenerationManifest, GenerationRoot, Retention, Status,
+        GenerationDetails, GenerationKernel, GenerationManifest, GenerationRoot, Retention,
         StoreView,
     },
-    transaction::PoolTransaction,
 };
 use super::{
     GenerationMatch, GenerationMatchOutcome, GenerationMatchSchema, fs::*, records, root, segments,
@@ -199,22 +198,9 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
     let generation = records::next(root, args.domain)?;
     let previous = records::current(root, args.domain)?;
     let transaction = transaction(&format!("{}:{generation}:{}", args.domain, args.system))?;
-    let tx_path = root
-        .join("transactions")
-        .join(format!("{transaction}.json"));
-    let manifest_path = records::manifest_path(root, args.domain, generation)?;
-    let generation_dir = manifest_path
-        .parent()
-        .context("missing generation parent")?;
-    mkdir_all(
-        generation_dir
-            .parent()
-            .context("missing generations directory")?,
-    )?;
-    mkdir(generation_dir)?;
-    let mut journal =
-        PoolTransaction::generation_intent(&transaction, args.domain, generation, false)?;
-    write(&tx_path, &journal, 0o644)?;
+    let mut publication =
+        records::GenerationPublication::begin(root, args.domain, generation, &transaction, false)?;
+    let generation_dir = publication.directory()?;
     failpoint("admit-after-tx-create")?;
 
     let paths = store_paths(args.source, args.system)?;
@@ -362,7 +348,7 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         previous_generation: Some(previous.map(TryInto::try_into).transpose()?),
         created_at: Some(Some(now())),
     };
-    let mut manifest = GenerationManifest::prepared(
+    let manifest = GenerationManifest::prepared(
         args.domain,
         generation,
         &transaction,
@@ -371,16 +357,7 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         Retention::new(args.retain),
         details,
     )?;
-    failpoint("generation-before-manifest")?;
-    write(&manifest_path, &manifest, 0o644)?;
-    failpoint("generation-after-manifest")?;
-    journal.commit_generation(&manifest_path, args.activate)?;
-    write(&tx_path, &journal, 0o644)?;
-    failpoint("generation-after-tx-commit")?;
-
-    manifest.status = Status::Committed;
-    write(&manifest_path, &manifest, 0o644)?;
-    failpoint("generation-after-manifest-commit")?;
+    let (manifest_path, manifest) = publication.commit(manifest, args.activate)?;
     if args.activate {
         records::select(root, args.domain, generation)?;
     }
