@@ -208,6 +208,95 @@ pub(super) fn reference_closure(
     Ok(needed)
 }
 
+pub(super) fn descriptor_path(root: &Path, role: &str) -> PathBuf {
+    root.join("builders").join(format!("{role}.json"))
+}
+
+/// Reuse a committed builder or admit a successor with its registration and seed lineage.
+pub(super) fn refresh(
+    root: &Path,
+    role: &str,
+    host_registration: &str,
+    incremental: bool,
+    seed_role: Option<&str>,
+    seed_metadata: Option<&Path>,
+) -> Result<BuilderDescriptor> {
+    BuilderSchema::for_role(role)?;
+    let fresh = !descriptor_path(root, role).try_exists()?;
+    let source = if fresh {
+        seed_role.unwrap_or(role)
+    } else {
+        role
+    };
+    BuilderSchema::for_role(source)?;
+    let descriptor_path = descriptor_path(root, source);
+    pool_path(root, &descriptor_path)?;
+    let previous: BuilderDescriptor = read(&descriptor_path)?;
+    previous.identity.check_role(source)?;
+    let namespace = previous.identity.domain.as_str();
+    let generation = previous.identity.generation.get();
+    let old_path = records::manifest_path(root, namespace, generation)?;
+    let old = records::load_generation(root, namespace, generation)?;
+    ensure!(
+        old.details.builder.as_ref() == Some(&previous),
+        "builder descriptor differs from committed generation"
+    );
+    let directory = old_path.parent().context("missing old builder directory")?;
+    let registration = merge(&[
+        &fs::read_to_string(directory.join("registration"))?,
+        host_registration,
+    ])?;
+    let old_seed = directory.join("build-seed.json");
+    let seed = seed_metadata.unwrap_or(&old_seed);
+    let seed_bytes = if seed.try_exists()? {
+        Some(fs::read(seed)?)
+    } else {
+        None
+    };
+    let old_seed_bytes = if old_seed.try_exists()? {
+        Some(fs::read(&old_seed)?)
+    } else {
+        None
+    };
+    let same_seed = seed_metadata.is_none() || seed_bytes == old_seed_bytes;
+    if !fresh
+        && same_seed
+        && previous.identity.registration_sha256.as_str() == hex(&Sha256::digest(&registration))
+    {
+        return Ok(previous);
+    }
+    let result = super::host::admit_registered(
+        root,
+        &format!("{role}-build-store"),
+        old.system.as_str(),
+        &registration,
+        incremental,
+        Some(&old.store.binding),
+    )?;
+
+    let manifest = &result.manifest;
+    if let Some(bytes) = &seed_bytes {
+        atomic(
+            &manifest
+                .parent()
+                .context("missing builder directory")?
+                .join("build-seed.json"),
+            bytes,
+            0o444,
+        )?;
+    }
+    prepare(
+        root,
+        &result.manifest,
+        &manifest
+            .parent()
+            .context("missing new builder directory")?
+            .join("registration"),
+        Some(&directory.join("flake-inputs.json")),
+        if fresh { None } else { Some(&previous) },
+    )
+}
+
 pub(super) fn prepare(
     root: &Path,
     path: &Path,
@@ -380,11 +469,7 @@ pub(super) fn prepare(
     }
     write(path, &manifest, 0o644)?;
     records::running(root, &domain, generation.get(), "builder-persistent", true)?;
-    write(
-        &root.join("builders").join(format!("{role}.json")),
-        &descriptor,
-        0o644,
-    )?;
+    write(&descriptor_path(root, role), &descriptor, 0o644)?;
     Ok(descriptor)
 }
 
@@ -398,7 +483,7 @@ pub(super) fn volume_configs(
         ["sys-ctrl", "usr-assistant"].contains(&role),
         "invalid builder role"
     );
-    let descriptor_path = root.join("builders").join(format!("{role}.json"));
+    let descriptor_path = descriptor_path(root, role);
     if !descriptor_path.try_exists()? {
         return Ok(None);
     }
@@ -564,7 +649,7 @@ pub(super) fn release_predecessors(
     descriptor.identity.check_role(role)?;
     let domain = descriptor.identity.domain.as_str();
     let current = records::load_generation(root, domain, descriptor.identity.generation.get())?;
-    let descriptor_path = root.join("builders").join(format!("{role}.json"));
+    let descriptor_path = descriptor_path(root, role);
     pool_path(root, &descriptor_path)?;
     ensure!(
         current.details.builder.as_ref() == Some(descriptor)

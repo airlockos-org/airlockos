@@ -160,7 +160,7 @@ pub(super) fn summary(root: &Path) -> Result<CacheSummary> {
     let mut unique = BTreeMap::new();
     let mut logical_objects = 0u64;
     for role in ["sys-ctrl", "usr-assistant"] {
-        let path = root.join("builders").join(format!("{role}.json"));
+        let path = builder::descriptor_path(root, role);
         if !path.try_exists()? {
             continue;
         }
@@ -280,7 +280,7 @@ pub(super) fn completed_at(
         ("sys-ctrl", &receipt.build_publication.views.controller),
         ("usr-assistant", &receipt.build_publication.views.assistant),
     ] {
-        let descriptor = root.join("builders").join(format!("{role}.json"));
+        let descriptor = builder::descriptor_path(root, role);
         if !descriptor.try_exists()? {
             return Ok(false);
         }

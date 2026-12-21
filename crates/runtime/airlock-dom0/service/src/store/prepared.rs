@@ -708,13 +708,9 @@ pub(super) fn prepare_host(
     })?;
 
     for role in ["sys-ctrl", "usr-assistant"] {
-        if root
-            .join("builders")
-            .join(format!("{role}.json"))
-            .try_exists()?
-        {
+        if builder::descriptor_path(&root, role).try_exists()? {
             progress::phase(&format!("Preparing {role}-build-store"), || {
-                host::refresh_builder(
+                builder::refresh(
                     &root,
                     role,
                     builder_registration

@@ -14,10 +14,7 @@ use super::{
     views::{self, ViewBinding},
 };
 use airlock_machine_core::model::guest_store_layout;
-use airlock_nix_core::{
-    build_cache::{BuilderDescriptor, BuilderSchema},
-    store_path::StorePath,
-};
+use airlock_nix_core::store_path::StorePath;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -211,7 +208,7 @@ pub(super) fn validate_record(
     })
 }
 
-fn admit(
+pub(super) fn admit_registered(
     root: &Path,
     domain: &str,
     system: &str,
@@ -306,7 +303,7 @@ pub(super) fn publish(
         None
     };
 
-    let result = admit(
+    let result = admit_registered(
         root,
         "dom0",
         system,
@@ -376,93 +373,6 @@ pub(super) fn publish(
         write(&path, &selected, 0o644)?;
     }
     validate(root, root, system, false)
-}
-
-pub(super) fn refresh_builder(
-    root: &Path,
-    role: &str,
-    host_registration: &str,
-    incremental: bool,
-    seed_role: Option<&str>,
-    seed_metadata: Option<&Path>,
-) -> Result<BuilderDescriptor> {
-    BuilderSchema::for_role(role)?;
-    let fresh = !root
-        .join("builders")
-        .join(format!("{role}.json"))
-        .try_exists()?;
-    let source = if fresh {
-        seed_role.unwrap_or(role)
-    } else {
-        role
-    };
-    BuilderSchema::for_role(source)?;
-    let descriptor_path = root.join("builders").join(format!("{source}.json"));
-    pool_path(root, &descriptor_path)?;
-    let previous: BuilderDescriptor = read(&descriptor_path)?;
-    previous.identity.check_role(source)?;
-    let namespace = previous.identity.domain.as_str();
-    let generation = previous.identity.generation.get();
-    let old_path = records::manifest_path(root, namespace, generation)?;
-    let old = records::load_generation(root, namespace, generation)?;
-    ensure!(
-        old.details.builder.as_ref() == Some(&previous),
-        "builder descriptor differs from committed generation"
-    );
-    let directory = old_path.parent().context("missing old builder directory")?;
-    let registration = builder::merge(&[
-        &fs::read_to_string(directory.join("registration"))?,
-        host_registration,
-    ])?;
-    let old_seed = directory.join("build-seed.json");
-    let seed = seed_metadata.unwrap_or(&old_seed);
-    let seed_bytes = if seed.try_exists()? {
-        Some(fs::read(seed)?)
-    } else {
-        None
-    };
-    let old_seed_bytes = if old_seed.try_exists()? {
-        Some(fs::read(&old_seed)?)
-    } else {
-        None
-    };
-    let same_seed = seed_metadata.is_none() || seed_bytes == old_seed_bytes;
-    if !fresh
-        && same_seed
-        && previous.identity.registration_sha256.as_str() == hex(&Sha256::digest(&registration))
-    {
-        return Ok(previous);
-    }
-    let result = admit(
-        root,
-        &format!("{role}-build-store"),
-        old.system.as_str(),
-        &registration,
-        incremental,
-        Some(&old.store.binding),
-    )?;
-
-    let manifest = &result.manifest;
-    if let Some(bytes) = &seed_bytes {
-        atomic(
-            &manifest
-                .parent()
-                .context("missing builder directory")?
-                .join("build-seed.json"),
-            bytes,
-            0o444,
-        )?;
-    }
-    builder::prepare(
-        root,
-        &result.manifest,
-        &manifest
-            .parent()
-            .context("missing new builder directory")?
-            .join("registration"),
-        Some(&directory.join("flake-inputs.json")),
-        if fresh { None } else { Some(&previous) },
-    )
 }
 
 fn publication_registration(system: &str) -> Result<String> {
@@ -535,8 +445,8 @@ pub(super) fn publish_live(system: &str) -> Result<ValidatedHost> {
             &directory.join("seed-metadata.sqlite"),
         )?;
     }
-    refresh_builder(root, "sys-ctrl", &registration, true, None, None)?;
-    refresh_builder(
+    builder::refresh(root, "sys-ctrl", &registration, true, None, None)?;
+    builder::refresh(
         root,
         "usr-assistant",
         &registration,

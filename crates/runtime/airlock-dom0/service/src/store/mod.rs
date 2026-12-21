@@ -194,7 +194,7 @@ fn publish_build_cache(
             gate.executing(attempt, binding),
             "build publication binding changed"
         );
-        let view = host::refresh_builder(root, role, registration, true, seed, None)?;
+        let view = builder::refresh(root, role, registration, true, seed, None)?;
         // Each descriptor points only to an already committed, pinned, reference-complete
         // generation. A second-role failure leaves the first valid and retryable.
         anyhow::Ok(view)
