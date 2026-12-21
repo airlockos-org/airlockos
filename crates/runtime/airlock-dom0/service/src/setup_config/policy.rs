@@ -300,7 +300,7 @@ pub(super) struct Paths {
 impl Paths {
     /// Select the configured target and its setup-local informational preview.
     pub(super) fn configured(logs: &Path) -> Result<Self> {
-        let target = configured_target()?;
+        let target = crate::config::managed_policy()?;
         let name = target
             .file_name()
             .and_then(|name| name.to_str())
@@ -338,22 +338,6 @@ impl Paths {
     fn canonical(&self) -> Result<Self> {
         Self::new(&coordinate(self.target())?, &coordinate(self.rendered())?)
     }
-}
-
-/// The installed daemon path contract; explicit overrides retain the administrative trust boundary.
-fn configured_target() -> Result<PathBuf> {
-    let directory = std::env::var_os("AIRLOCK_QUBES_POLICY_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| airlock_machine_core::services::policy_directory().into());
-    let name = std::env::var("AIRLOCK_QUBES_MANAGED_POLICY_FILE")
-        .unwrap_or_else(|_| airlock_machine_core::services::policy_filename().into());
-    ensure!(
-        Path::new(&name)
-            .file_name()
-            .is_some_and(|filename| filename == name.as_str()),
-        "invalid managed policy filename"
-    );
-    Ok(directory.join(name))
 }
 
 /// Refresh even an unchanged file: a previous attempt may have crashed after rename or failed reload.
@@ -435,7 +419,7 @@ fn reconcile_paths(
 pub(super) fn reconcile(policy: PolicyInput, paths: &Paths, apply: bool) -> Result<bool> {
     // Preserve the installed daemon's path check for both setup and explicit administrative callers.
     ensure!(
-        coordinate(paths.target())? == coordinate(&configured_target()?)?,
+        coordinate(paths.target())? == coordinate(&crate::config::managed_policy()?)?,
         "policy target differs from the configured daemon policy file"
     );
     reconcile_paths(policy, paths, apply, &mut Systemd, &|_| Ok(()))

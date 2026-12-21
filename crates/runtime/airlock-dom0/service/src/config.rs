@@ -28,6 +28,8 @@ pub(crate) mod current;
 
 mod policy_paths;
 
+pub(crate) use policy_paths::managed_policy;
+
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
@@ -48,10 +50,10 @@ enum Action {
         #[arg(long, default_value = "/etc/qubes/policy.d")]
         static_dir: PathBuf,
         /// Runtime policy directory owned by dom0.
-        #[arg(long, default_value = "/var/lib/airlock/qubes-policy.d")]
+        #[arg(long, default_value = airlock_machine_core::services::policy_directory())]
         runtime_dir: PathBuf,
         /// Single managed policy filename preserved during refresh.
-        #[arg(long, default_value = "90-airlock.policy")]
+        #[arg(long, default_value = airlock_machine_core::services::policy_filename())]
         managed_file: String,
     },
     /// Observe configuration, durable records and Qubes state without granting control authority.

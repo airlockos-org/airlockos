@@ -717,14 +717,7 @@ pub(super) fn observe() -> Result<StatusDocument> {
         .qrexec_policy
         .and_then(|policy| policy.rules)
         .map_or(0, |rules| rules.len());
-    let policy = path(
-        "AIRLOCK_QUBES_POLICY_DIR",
-        "/var/lib/airlock/qubes-policy.d",
-    )
-    .join(path(
-        "AIRLOCK_QUBES_MANAGED_POLICY_FILE",
-        "90-airlock.policy",
-    ));
+    let policy = super::managed_policy()?;
     let policy_text = fs::read_to_string(&policy).ok();
     let rule_count = policy_text
         .as_deref()

@@ -472,14 +472,7 @@ impl Coordinator {
                 }
             }
         }
-        let policy = configured_path(
-            "AIRLOCK_QUBES_POLICY_DIR",
-            airlock_machine_core::services::policy_directory(),
-        )?
-        .join(
-            std::env::var("AIRLOCK_QUBES_MANAGED_POLICY_FILE")
-                .unwrap_or_else(|_| airlock_machine_core::services::policy_filename().into()),
-        );
+        let policy = crate::config::managed_policy()?;
         let mut policy_bytes = Vec::new();
         fs::File::open(policy)?
             .take(state::LIMIT + 1)
