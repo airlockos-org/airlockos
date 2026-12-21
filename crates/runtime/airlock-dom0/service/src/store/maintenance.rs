@@ -482,7 +482,6 @@ pub(super) fn gc(
     let protected = pool_inventory
         .with_references(references)
         .context("invalid collection protections")?;
-    let previously_traced = live.generations.clone();
     let mut requests = Vec::new();
     for ((domain, number), (_, manifest)) in &live.manifests {
         let candidate = Candidate {
@@ -494,19 +493,12 @@ pub(super) fn gc(
         };
         if let Some(request) = protected.reclaim(candidate) {
             requests.push(request);
-        } else {
-            live.generations.insert((domain.clone(), *number));
+        } else if live.generations.insert((domain.clone(), *number)) {
+            // An additional machine pin also retains the objects and views.
+            live.sources
+                .manifests
+                .push(tracing::manifest(root, manifest)?);
         }
-    }
-    // Explicit machine references retain objects and views as well as generation records.
-    for key in live.generations.difference(&previously_traced) {
-        let (_, manifest) = live
-            .manifests
-            .get(key)
-            .context("protected generation missing")?;
-        live.sources
-            .manifests
-            .push(tracing::manifest(root, manifest)?);
     }
     // Decode every surviving root before any deletion, including inactive manifests
     // retained for recovery. Invalid roots must not be discovered after object removal.
