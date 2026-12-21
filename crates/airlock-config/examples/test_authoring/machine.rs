@@ -416,6 +416,36 @@ fn machine_expression_5(
         })
 }
 
+/// Evaluate the common host inputs with at most one inspection mode enabled.
+fn evaluate_host(
+    arguments: &NixValue,
+    bindings: &NixValue,
+    lib: &NixValue,
+    nixpkgs: &NixValue,
+    apps: &NixValue,
+    mode: Option<&'static str>,
+) -> NixValue {
+    let mut inputs = vec![("lib", lib.clone()), ("nixpkgs", nixpkgs.clone())];
+    for name in [
+        "nixpkgsSource",
+        "qubesSource",
+        "libvirtSource",
+        "hermitSource",
+        "machine",
+        "generated",
+        "variant",
+        "revision",
+    ] {
+        inputs.push((name, arguments.clone().select(name)));
+    }
+    inputs.push(("entries", bindings.clone().select("entries")));
+    inputs.push(("apps", apps.clone()));
+    if let Some(flag) = mode {
+        inputs.push((flag, NixValue::from(true)));
+    }
+    host::expression().call(NixValue::record(inputs))
+}
+
 /// Build the machine expression contribution using the caller supplied deferred values.
 fn machine_expression_6(bindings_2: NixValue, captures: Bindings) -> NixValue {
     let apps_source = captures.get("apps_source");
@@ -428,30 +458,14 @@ fn machine_expression_6(bindings_2: NixValue, captures: Bindings) -> NixValue {
 
     {
         let field_entries = {
-            let when_true = host::expression().call(NixValue::record([
-                ("lib", lib.clone()),
-                ("nixpkgs", nixpkgs.clone()),
-                (
-                    "nixpkgsSource",
-                    arguments_1.clone().select("nixpkgsSource").clone(),
-                ),
-                (
-                    "qubesSource",
-                    arguments_1.clone().select("qubesSource").clone(),
-                ),
-                (
-                    "libvirtSource",
-                    arguments_1.clone().select("libvirtSource").clone(),
-                ),
-                ("hermitSource", arguments_1.clone().select("hermitSource")),
-                ("machine", arguments_1.clone().select("machine").clone()),
-                ("generated", arguments_1.clone().select("generated").clone()),
-                ("variant", arguments_1.clone().select("variant").clone()),
-                ("revision", arguments_1.clone().select("revision").clone()),
-                ("entries", bindings_2.clone().select("entries").clone()),
-                ("apps", apps_source.clone()),
-                ("vmEntriesOnly", NixValue::from(true)),
-            ]));
+            let when_true = evaluate_host(
+                &arguments_1,
+                &bindings_2,
+                &lib,
+                &nixpkgs,
+                &apps_source,
+                Some("vmEntriesOnly"),
+            );
 
             let when_false = {
                 let when_true = NixValue::record([
@@ -767,141 +781,35 @@ fn machine_expression_9(
     nixpkgs: NixValue,
 ) -> NixValue {
     {
-        let when_true = host::expression().call(NixValue::record([
-            ("lib", lib.clone()),
-            ("nixpkgs", nixpkgs.clone()),
-            (
-                "nixpkgsSource",
-                arguments_1.clone().select("nixpkgsSource").clone(),
-            ),
-            (
-                "qubesSource",
-                arguments_1.clone().select("qubesSource").clone(),
-            ),
-            (
-                "libvirtSource",
-                arguments_1.clone().select("libvirtSource").clone(),
-            ),
-            ("hermitSource", arguments_1.clone().select("hermitSource")),
-            ("machine", arguments_1.clone().select("machine").clone()),
-            ("generated", arguments_1.clone().select("generated").clone()),
-            ("variant", arguments_1.clone().select("variant").clone()),
-            ("revision", arguments_1.clone().select("revision").clone()),
-            ("entries", bindings_2.clone().select("entries").clone()),
-            ("apps", apps_source.clone()),
-            ("physicalOnly", NixValue::from(true)),
-        ]));
+        let host_mode = |mode| {
+            evaluate_host(
+                &arguments_1,
+                &bindings_2,
+                &lib,
+                &nixpkgs,
+                &apps_source,
+                mode,
+            )
+        };
+        let when_true = host_mode(Some("physicalOnly"));
 
         let when_false = {
-            let when_true = host::expression().call(NixValue::record([
-                ("lib", lib.clone()),
-                ("nixpkgs", nixpkgs.clone()),
-                (
-                    "nixpkgsSource",
-                    arguments_1.clone().select("nixpkgsSource").clone(),
-                ),
-                (
-                    "qubesSource",
-                    arguments_1.clone().select("qubesSource").clone(),
-                ),
-                (
-                    "libvirtSource",
-                    arguments_1.clone().select("libvirtSource").clone(),
-                ),
-                ("hermitSource", arguments_1.clone().select("hermitSource")),
-                ("machine", arguments_1.clone().select("machine").clone()),
-                ("generated", arguments_1.clone().select("generated").clone()),
-                ("variant", arguments_1.clone().select("variant").clone()),
-                ("revision", arguments_1.clone().select("revision").clone()),
-                ("entries", bindings_2.clone().select("entries").clone()),
-                ("apps", apps_source.clone()),
-                ("desktopDetails", NixValue::from(true)),
-            ]));
+            let when_true = host_mode(Some("desktopDetails"));
 
             let when_false = {
-                let when_true = host::expression().call(NixValue::record([
-                    ("lib", lib.clone()),
-                    ("nixpkgs", nixpkgs.clone()),
-                    (
-                        "nixpkgsSource",
-                        arguments_1.clone().select("nixpkgsSource").clone(),
-                    ),
-                    (
-                        "qubesSource",
-                        arguments_1.clone().select("qubesSource").clone(),
-                    ),
-                    (
-                        "libvirtSource",
-                        arguments_1.clone().select("libvirtSource").clone(),
-                    ),
-                    ("hermitSource", arguments_1.clone().select("hermitSource")),
-                    ("machine", arguments_1.clone().select("machine").clone()),
-                    ("generated", arguments_1.clone().select("generated").clone()),
-                    ("variant", arguments_1.clone().select("variant").clone()),
-                    ("revision", arguments_1.clone().select("revision").clone()),
-                    ("entries", bindings_2.clone().select("entries").clone()),
-                    ("apps", apps_source.clone()),
-                    ("desktopOnly", NixValue::from(true)),
-                ]));
+                let when_true = host_mode(Some("desktopOnly"));
 
                 let when_false = {
-                    let when_true = host::expression().call(NixValue::record([
-                        ("lib", lib.clone()),
-                        ("nixpkgs", nixpkgs.clone()),
-                        (
-                            "nixpkgsSource",
-                            arguments_1.clone().select("nixpkgsSource").clone(),
-                        ),
-                        (
-                            "qubesSource",
-                            arguments_1.clone().select("qubesSource").clone(),
-                        ),
-                        (
-                            "libvirtSource",
-                            arguments_1.clone().select("libvirtSource").clone(),
-                        ),
-                        ("hermitSource", arguments_1.clone().select("hermitSource")),
-                        ("machine", arguments_1.clone().select("machine").clone()),
-                        ("generated", arguments_1.clone().select("generated").clone()),
-                        ("variant", arguments_1.clone().select("variant").clone()),
-                        ("revision", arguments_1.clone().select("revision").clone()),
-                        ("entries", bindings_2.clone().select("entries").clone()),
-                        ("apps", apps_source.clone()),
-                        ("policyOnly", NixValue::from(true)),
-                    ]));
+                    let when_true = host_mode(Some("policyOnly"));
 
                     let when_false = {
-                        let when_true = host::expression()
-                            .call(NixValue::record([
-                                ("lib", lib.clone()),
-                                ("nixpkgs", nixpkgs.clone()),
-                                (
-                                    "nixpkgsSource",
-                                    arguments_1.clone().select("nixpkgsSource").clone(),
-                                ),
-                                (
-                                    "qubesSource",
-                                    arguments_1.clone().select("qubesSource").clone(),
-                                ),
-                                (
-                                    "libvirtSource",
-                                    arguments_1.clone().select("libvirtSource").clone(),
-                                ),
-                                ("hermitSource", arguments_1.clone().select("hermitSource")),
-                                ("machine", arguments_1.clone().select("machine").clone()),
-                                ("generated", arguments_1.clone().select("generated").clone()),
-                                ("variant", arguments_1.clone().select("variant").clone()),
-                                ("revision", arguments_1.clone().select("revision").clone()),
-                                ("entries", bindings_2.clone().select("entries").clone()),
-                                ("apps", apps_source.clone()),
-                            ]))
-                            .merge_attrs(field(
-                                ["vms"],
-                                lib.clone()
-                                    .select_segments(["mapAttrs"])
-                                    .call(NixValue::function(|_| inspect.clone()))
-                                    .call(bindings_2.clone().select("entries").clone()),
-                            ));
+                        let when_true = host_mode(None).merge_attrs(field(
+                            ["vms"],
+                            lib.clone()
+                                .select_segments(["mapAttrs"])
+                                .call(NixValue::function(|_| inspect.clone()))
+                                .call(bindings_2.clone().select("entries").clone()),
+                        ));
 
                         let when_false = {
                             let when_true = bindings_2
