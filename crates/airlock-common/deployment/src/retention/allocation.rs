@@ -55,6 +55,37 @@ pub fn place(used: u64, size: u64, target: u64) -> (out: Option<Placement>)
     Some(Placement { offset, end, rollover, oversized: size > target, seal: end >= target })
 }
 
+/// Select a fresh numeric identity from both blob and metadata names.
+/// Exhaustion and an invalid capacity authorize no reservation.
+pub fn reserve(existing: &[u64], target: u64) -> (out: Option<u64>)
+    ensures out.is_some() ==> {
+        &&& target >= 512 && out.unwrap() > 0
+        &&& forall|i: int| 0 <= i < existing.len() ==> #[trigger] existing@[i] < out.unwrap()
+        &&& existing.len() == 0 ==> out.unwrap() == 1
+        &&& existing.len() > 0 ==> exists|i: int| 0 <= i < existing.len()
+            && #[trigger] existing@[i] as int + 1 == out.unwrap()
+    },
+{
+    if target < 512 { return None; }
+    let mut largest = 0u64;
+    let mut i = 0;
+    while i < existing.len()
+        invariant i <= existing.len(),
+            i == 0 ==> largest == 0,
+            forall|j: int| 0 <= j < i ==> #[trigger] existing@[j] <= largest,
+            i > 0 ==> exists|j: int| 0 <= j < i && #[trigger] existing@[j] == largest,
+        decreases existing.len() - i,
+    {
+        let id = existing[i];
+        if id >= largest {
+            largest = id;
+            assert(existing@[i as int] == largest);
+        }
+        i += 1;
+    }
+    largest.checked_add(1)
+}
+
 /// Physical coordinates of a recorded member.
 #[derive(Clone, Copy)]
 pub struct Range {
@@ -111,16 +142,24 @@ pub open spec fn consistent(a: Accounting, rows: Seq<Range>) -> bool {
 pub struct Inventory {
     // Validated totals from the original record.
     accounting: Accounting,
+    // Proof-only prefix retained through append planning without a second runtime copy.
+    _members: Ghost<Seq<Range>>,
 }
 
 impl Inventory {
+    #[verifier::type_invariant]
+    closed spec fn checked(&self) -> bool { consistent(self.accounting, self._members@) }
+
+    /// Exact original physical ranges, erased at runtime.
+    pub closed spec fn ranges(&self) -> Seq<Range> { self._members@ }
+
     /// Original recorded totals.
     pub closed spec fn totals(&self) -> Accounting { self.accounting }
 
     /// Check the complete inventory without reading any package payload.
     #[allow(clippy::manual_is_multiple_of, reason = "Verus models remainder in alignment proofs")]
     pub fn check(a: Accounting, rows: &[Range]) -> (out: Option<Self>)
-        ensures out.is_some() ==> consistent(a, rows@) && out.unwrap().totals() == a,
+        ensures out.is_some() ==> consistent(a, rows@) && out.unwrap().totals() == a && out.unwrap().ranges() == rows@,
     {
         if a.target < 512 || a.count != rows.len() as u64 || (a.count == 0) != (a.used == 0)
             || a.used % 512 != 0 || a.oversized != (a.used > a.target)
@@ -145,7 +184,7 @@ impl Inventory {
             i += 1;
         }
         if !a.received && end != a.used { return None; }
-        Some(Self { accounting: a })
+        Some(Self { accounting: a, _members: Ghost(rows@) })
     }
 }
 
@@ -164,6 +203,8 @@ pub struct Snapshot {
     pub selected: bool,
     /// The creating transaction was abandoned.
     pub aborted: bool,
+    /// Explicit rollover, compaction, image completion or other seal request.
+    pub close_requested: bool,
 }
 
 /// Safe disposition of a validated segment.
@@ -191,7 +232,7 @@ impl Inventory {
             let a = self.totals();
             let d = out.unwrap();
             &&& d is Appendable ==> s.state is Open && s.length == Some(a.used)
-                && s.writable && s.selected && !s.aborted && !a.received
+                && s.writable && s.selected && !s.aborted && !s.close_requested && !a.received
                 && s.tail == 0 && a.used < a.target
             &&& d is CreateEmpty ==> s.state is Open && s.length.is_none()
                 && a.used == 0 && a.count == 0 && s.tail == 0
@@ -215,7 +256,7 @@ impl Inventory {
                     None => if a.used == 0 && a.count == 0 { Some(Disposition::CreateEmpty) } else { None },
                     Some(n) => {
                         if n < a.used { return None; }
-                        if n != a.used || !s.writable || !s.selected || s.aborted || a.received || a.used >= a.target {
+                        if n != a.used || !s.writable || !s.selected || s.aborted || s.close_requested || a.received || a.used >= a.target {
                             Some(Disposition::Seal(n - a.used))
                         } else {
                             Some(Disposition::Appendable)
@@ -252,6 +293,42 @@ pub struct Append {
     pub count: u64,
 }
 
+/// The resulting inventory contains every prior member unchanged and exactly
+/// one new range. Its recorded size and count agree with the resulting file.
+pub open spec fn published(p: Append, target: u64, size: u64, prior: Seq<Range>) -> bool {
+    let a = Accounting {
+        target, used: p.placement.end, count: p.count, oversized: p.placement.oversized, received: false,
+    };
+    consistent(a, prior.push(Range { offset: p.placement.offset, size }))
+}
+
+proof fn extend(inv: &Inventory, p: Append, size: u64)
+    requires
+        inv.checked(), !inv.totals().received,
+        inv.totals().used < inv.totals().target,
+        p.count == inv.totals().count as int + 1,
+        p.placement.offset % 4096 == 0,
+        inv.totals().used <= p.placement.offset < inv.totals().used as int + 4096,
+        size > 0, size % 512 == 0,
+        p.placement.end == p.placement.offset as int + size,
+        p.placement.end <= inv.totals().target, !p.placement.oversized,
+    ensures published(p, inv.totals().target, size, inv.ranges()),
+{
+    let prior = inv.ranges();
+    let rows = prior.push(Range { offset: p.placement.offset, size });
+    let a = Accounting {
+        target: inv.totals().target, used: p.placement.end, count: p.count, oversized: false, received: false,
+    };
+    assert forall|j: int| 0 <= j < rows.len() implies #[trigger] valid(a, rows, j) by {
+        if j < prior.len() {
+            assert(valid(inv.totals(), prior, j));
+        } else {
+            assert(boundary(rows, j) == inv.totals().used);
+        }
+    }
+    assert(consistent(a, rows));
+}
+
 /// Plan one append. A target change starts a new group, preserving the
 /// previous record's capacity. Oversized objects leave normal selection intact.
 pub fn append(current: Option<(&Inventory, Snapshot)>, size: u64, target: u64) -> (out: Option<Append>)
@@ -268,11 +345,14 @@ pub fn append(current: Option<(&Inventory, Snapshot)>, size: u64, target: u64) -
         &&& p.destination is Fresh ==> current.is_none()
         &&& (p.destination is Current || p.destination is Rotate) ==> {
             let (inv, s) = current.unwrap();
-            &&& current.is_some() && s.state is Open && s.writable && s.selected && !s.aborted
+            &&& current.is_some() && s.state is Open && s.writable && s.selected && !s.aborted && !s.close_requested
             &&& s.length == Some(inv.totals().used) && s.tail == 0 && !inv.totals().received
             &&& (p.destination is Rotate <==> inv.totals().target != target
                 || aligned(inv.totals().used) + size > target)
         }
+        &&& published(p, target, size, if p.destination is Current {
+            current.unwrap().0.ranges()
+        } else { Seq::empty() })
         &&& p.destination is Current ==> p.before == current.unwrap().0.totals().used
             && p.count == current.unwrap().0.totals().count as int + 1
         &&& !(p.destination is Current) ==> p.before == 0 && t.offset == 0 && p.count == 1
@@ -287,9 +367,11 @@ pub fn append(current: Option<(&Inventory, Snapshot)>, size: u64, target: u64) -
             let placement = place(a.used, size, target)?;
             if !placement.rollover {
                 if a.count == u64::MAX { return None; }
-                return Some(Append {
+                let plan = Append {
                     destination: Destination::Current, before: a.used, placement, count: a.count + 1,
-                });
+                };
+                proof { use_type_invariant(inv); extend(inv, plan, size); }
+                return Some(plan);
             }
         }
         Destination::Rotate
@@ -297,7 +379,17 @@ pub fn append(current: Option<(&Inventory, Snapshot)>, size: u64, target: u64) -
         Destination::Fresh
     };
     let placement = place(0, size, target)?;
-    Some(Append { destination, before: 0, placement, count: 1 })
+    let plan = Append { destination, before: 0, placement, count: 1 };
+    proof {
+        let rows = Seq::<Range>::empty().push(Range { offset: placement.offset, size });
+        let a = Accounting {
+            target, used: placement.end, count: 1, oversized: placement.oversized, received: false,
+        };
+        assert(valid(a, rows, 0));
+        assert(consistent(a, rows));
+        assert(published(plan, target, size, Seq::empty()));
+    }
+    Some(plan)
 }
 
 } // verus!

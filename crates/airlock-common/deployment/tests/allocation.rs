@@ -1,7 +1,9 @@
 //! Exercise production segment decisions at capacity, crash and corruption boundaries.
 
 use airlock_deployment_core::retention::{
-    allocation::{Accounting, Destination, Disposition, Inventory, Range, Snapshot, append, place},
+    allocation::{
+        Accounting, Destination, Disposition, Inventory, Range, Snapshot, append, place, reserve,
+    },
     segments::State,
 };
 
@@ -25,7 +27,16 @@ const OPEN: Snapshot = Snapshot {
     tail: 0,
     selected: true,
     aborted: false,
+    close_requested: false,
 };
+
+#[test]
+fn reservations_exclude_every_observed_numeric_identity() {
+    assert_eq!(reserve(&[], 512), Some(1));
+    assert_eq!(reserve(&[10, 1, 10, 4], 512), Some(11));
+    assert_eq!(reserve(&[10, u64::MAX, 4], 512), None);
+    assert_eq!(reserve(&[], 0), None);
+}
 
 #[test]
 fn capacity_is_decided_after_alignment_without_wrapping() {
@@ -164,6 +175,10 @@ fn only_a_complete_selected_open_segment_can_receive_an_append() {
         },
         Snapshot {
             selected: false,
+            ..OPEN
+        },
+        Snapshot {
+            close_requested: true,
             ..OPEN
         },
         Snapshot {
