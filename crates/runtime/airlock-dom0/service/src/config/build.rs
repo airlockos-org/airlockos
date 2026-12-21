@@ -165,6 +165,8 @@ fn validate(kind: &str, source: &Path, requirements: &Requirements) -> Result<()
 
 /// Resolve one selected source; failed builds leave explicit evidence before propagating failure.
 struct Resolver<'a> {
+    // Incrementally published evidence for this invocation, one report per source family.
+    reports: [BuildReport; 3],
     /// Shared command evidence for source-resolution helpers.
     operation: &'a mut Operation,
     /// Selected candidate checkout or generated prepared tree.
@@ -305,13 +307,13 @@ impl Resolver<'_> {
             let receipt = self
                 .operation
                 .file(&format!("config-apply-{family}-builds.json"));
-            let mut builds: BuildReport = crate::state::read(&receipt)?;
-            ensure!(
-                builds.schema == schema,
-                "source build inventory schema differs"
-            );
+            let builds = self
+                .reports
+                .iter_mut()
+                .find(|report| report.schema == schema)
+                .context("unknown source build family")?;
             builds.builds.push(record);
-            io::save(&receipt, &builds)?;
+            io::save(&receipt, builds)?;
             let mut combined = fs::OpenOptions::new().append(true).open(
                 self.operation
                     .file(&format!("config-apply-{family}-builds.log")),
@@ -506,18 +508,20 @@ fn resolve(
         &operation.file("config-apply-system-validated.json"),
         system,
     )?;
-    for schema in [
+    let reports = [
         SourceBuildSchema::Template,
         SourceBuildSchema::LinuxDomain,
         SourceBuildSchema::System,
-    ] {
-        let family = schema.family();
+    ]
+    .map(|schema| BuildReport {
+        schema,
+        builds: Vec::new(),
+    });
+    for report in &reports {
+        let family = report.schema.family();
         io::save(
             &operation.file(&format!("config-apply-{family}-builds.json")),
-            &BuildReport {
-                schema,
-                builds: Vec::new(),
-            },
+            report,
         )?;
         fs::write(
             operation.file(&format!("config-apply-{family}-builds.log")),
@@ -526,6 +530,7 @@ fn resolve(
     }
     let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
     let mut resolver = Resolver {
+        reports,
         operation,
         worktree,
         retained: state.join("sources").join(commit.as_str()),
