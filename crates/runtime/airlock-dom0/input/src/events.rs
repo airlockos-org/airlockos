@@ -2,7 +2,7 @@
 //! Only the selected GUI VM can trigger the fixed local input systemd units.
 
 use super::tool;
-use crate::process::Runner;
+use crate::commands;
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -163,18 +163,18 @@ fn listen(socket: &PathBuf, target: &GuestName, stop: &AtomicBool) -> Result<()>
                         return Ok(());
                     }
                     let action = if active { "start" } else { "stop" };
-                    if let Err(error) = Runner::input_event(active) {
+                    if let Err(error) = commands::input_event(active) {
                         eprintln!("cannot {action} physical input: {error:#}");
                     }
                 } else if subject == target.as_str() {
                     match event.as_str() {
                         "domain-start" => {
-                            if let Err(error) = Runner::input_event(true) {
+                            if let Err(error) = commands::input_event(true) {
                                 eprintln!("cannot connect physical input: {error:#}");
                             }
                         }
                         "domain-shutdown" | "domain-stopped" | "domain-start-failed" => {
-                            if let Err(error) = Runner::input_event(false) {
+                            if let Err(error) = commands::input_event(false) {
                                 eprintln!("cannot release physical input: {error:#}");
                             }
                         }
@@ -197,14 +197,14 @@ pub(super) fn run(target: GuestName, stop: Arc<AtomicBool>) -> Result<()> {
     let _guard = super::runtime_lock("events", &target)?;
 
     // A previous observer may have died without stopping its transports.
-    Runner::input_event(false)?;
+    commands::input_event(false)?;
 
     while !stop.load(Ordering::Relaxed) {
         if let Err(error) = listen(&socket, &target, &stop) {
             eprintln!("input Qubes listener: {error:#}; reconnecting in 5 seconds");
             // Lifecycle observation was lost. Release old senders and require
             // fresh receiver readiness before reconnecting them to a VM instance.
-            if let Err(error) = Runner::input_event(false) {
+            if let Err(error) = commands::input_event(false) {
                 eprintln!("cannot release unobserved physical input: {error:#}");
             }
         }
@@ -215,5 +215,5 @@ pub(super) fn run(target: GuestName, stop: Arc<AtomicBool>) -> Result<()> {
     }
 
     // Intentional listener shutdown also ends lifecycle observation.
-    Runner::input_event(false)
+    commands::input_event(false)
 }

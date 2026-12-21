@@ -88,7 +88,7 @@ fn service(
 
     let name = guest.domain.as_str();
     match kind {
-        Service::Input => crate::input::connect::check(runner, &name.parse()?)?,
+        Service::Input => crate::input::check(&name.parse()?)?,
         kind => {
             use crate::process::GuestProbe;
             let probe = match kind {

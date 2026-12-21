@@ -11,15 +11,11 @@ mod development;
 
 mod evidence;
 
-mod input;
-
 mod maintenance;
 
 mod observe;
 
 mod rpc;
-
-mod sender;
 
 mod setup;
 
@@ -31,10 +27,9 @@ use airlock_dom0_process::helper;
 pub(crate) use boot::guest_unit;
 pub(crate) use deployment::SavedHostBoot;
 pub(crate) use observe::GuestProbe;
-pub(crate) use sender::InputTransport;
 pub(crate) use startup::Startup;
 
-use airlock_dom0_process::{self as supervisor, OUTPUT_LIMIT};
+use airlock_dom0_process as supervisor;
 pub(crate) use airlock_dom0_process::{Captured, Files};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -242,18 +237,7 @@ impl Runner {
 
     /// Interpret captured evidence identically for checked starts and other helpers.
     fn successful(program: &OsStr, captured: Captured) -> Result<String> {
-        let stdout = String::from_utf8(captured.stdout)?;
-        let stderr = String::from_utf8(captured.stderr)?;
-        if captured.limited {
-            let reason =
-                if stdout.len() as u64 >= OUTPUT_LIMIT || stderr.len() as u64 >= OUTPUT_LIMIT {
-                    "exceeded its output limit"
-                } else {
-                    "exceeded its deadline"
-                };
-            anyhow::bail!("{program} {reason}", program = program.to_string_lossy());
-        }
-        if !captured.status.success() {
+        captured.checked_text(program, |stdout| {
             // Storage subcommands send their bounded protocol error on stdout.
             use airlock_nix_core::artifact::protocol::{Failure, Schema};
 
@@ -263,19 +247,8 @@ impl Runner {
             )
             .ok()
             .filter(|report| report.schema == Schema::Error);
-            let detail = report
-                .as_ref()
-                .map(|report| report.error.as_str())
-                .map(|detail| detail.chars().take(4096).collect::<String>())
-                .unwrap_or_else(|| stderr.trim().to_owned());
-            anyhow::bail!(
-                "{program} failed ({status}): {detail}",
-                program = program.to_string_lossy(),
-                status = captured.status
-            );
-        }
-
-        Ok(stdout.trim().to_owned())
+            report.map(|report| report.error.chars().take(4096).collect())
+        })
     }
 
     /// Collect helper evidence even after failure, enforcing the same limits and cleanup as `run`.

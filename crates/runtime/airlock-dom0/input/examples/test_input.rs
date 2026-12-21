@@ -1,17 +1,13 @@
 //! Drive input discovery and sender ownership with inert devices and child processes.
 
-#[path = "../src/input/model.rs"]
+#[path = "../src/model.rs"]
 mod model;
 
 // Use the production transport and environment policy with the inert sender.
-mod input {
-    pub(crate) use crate::model::Node;
-}
+#[path = "../src/sender.rs"]
+mod sender;
 
-#[path = "../src/process/sender.rs"]
-mod process;
-
-#[path = "../src/input/forwarder.rs"]
+#[path = "../src/forwarder.rs"]
 mod forwarder;
 
 use std::{

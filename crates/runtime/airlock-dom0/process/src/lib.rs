@@ -43,6 +43,38 @@ pub struct Captured {
     pub limited: bool,
 }
 
+impl Captured {
+    /// Accept bounded UTF-8 output only after normal success. A protocol may
+    /// supply its own diagnostic from stdout when the command failed.
+    pub fn checked_text(
+        self,
+        program: &std::ffi::OsStr,
+        failure_detail: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<String> {
+        let stdout = String::from_utf8(self.stdout)?;
+        let stderr = String::from_utf8(self.stderr)?;
+        if self.limited {
+            let reason =
+                if stdout.len() as u64 >= OUTPUT_LIMIT || stderr.len() as u64 >= OUTPUT_LIMIT {
+                    "exceeded its output limit"
+                } else {
+                    "exceeded its deadline"
+                };
+            anyhow::bail!("{program} {reason}", program = program.to_string_lossy());
+        }
+        if !self.status.success() {
+            let detail = failure_detail(&stdout).unwrap_or_else(|| stderr.trim().to_owned());
+            anyhow::bail!(
+                "{program} failed ({status}): {detail}",
+                program = program.to_string_lossy(),
+                status = self.status
+            );
+        }
+
+        Ok(stdout.trim().to_owned())
+    }
+}
+
 /// File-backed protocol streams with an explicit payload budget, independent of small text capture.
 pub struct Files<'a> {
     /// Optional regular input file; absence supplies an immediate EOF.

@@ -1,5 +1,5 @@
 //! A single validated evdev forwarding transport. The caller owns the child group.
-use crate::input::Node;
+use crate::model::Node;
 use airlock_dom0_process::helper;
 use airlock_machine_core::services::qrexec::Call;
 use airlock_nix_core::identity::GuestName;

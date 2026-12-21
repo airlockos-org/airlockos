@@ -1,9 +1,17 @@
 //! Physical input crosses from dom0 to the GUI VM through the upstream Qubes proxy.
 //! Device records describe what was observed; they are not an enrollment approval policy.
 
-mod discovery;
+#![warn(missing_docs)]
+#![forbid(unsafe_code)]
 
-pub(crate) mod connect;
+use airlock_dom0_state as state;
+
+mod commands;
+mod discovery;
+mod sender;
+
+mod connect;
+pub use connect::check;
 
 mod events;
 
@@ -12,7 +20,6 @@ mod forwarder;
 mod guard;
 
 mod model;
-pub(crate) use model::Node;
 
 use airlock_nix_core::{
     identity::GuestName,
@@ -25,8 +32,9 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
+/// Command issued by a physical input systemd unit.
 #[derive(Args)]
-pub(crate) struct Request {
+pub struct Request {
     // Local input operation selected by a dedicated dom0 systemd unit.
     #[command(subcommand)]
     action: Action,
@@ -115,11 +123,12 @@ fn runtime_lock(name: &str, target: &GuestName) -> Result<OperationLock> {
     )?)
 }
 
-pub(crate) fn execute(request: Request) -> Result<()> {
+/// Run one physical input operation in a dedicated service process.
+pub fn execute(request: Request) -> Result<()> {
     match request.action {
         Action::BootReady { target, timeout } => connect::boot_ready(&target, timeout),
         Action::Connect { target } => connect::connect(&target),
-        Action::Check { target } => connect::check(&crate::process::Runner::default(), &target),
+        Action::Check { target } => check(&target),
         Action::Discover {
             target,
             qrexec,

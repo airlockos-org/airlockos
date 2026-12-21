@@ -188,7 +188,7 @@ pub(super) fn observe(py: Python<'_>) -> Result<Value> {
     let request = json!({"operation":"install", "domain":"usr-home", "expected":before,
         "pool":{"name":"airlock-closure", "driver":"airlock-closure", "root_dir":root, "revisions_to_keep":0}, "volumes":[volume]});
     let private_rejected =
-        airlock_dom0_service::storage_objects_request(&serde_json::to_vec(&request)?).is_err();
+        airlock_dom0_storage::storage_objects_request(&serde_json::to_vec(&request)?).is_err();
     ensure!(
         private_rejected,
         "worker decoded a writable private-volume request"
@@ -234,7 +234,7 @@ pub(super) fn observe(py: Python<'_>) -> Result<Value> {
                 "Qubes released its database lock before the native guard"
             );
             self.guards.set(self.guards.get() + 1);
-            airlock_dom0_service::storage_objects_policy().authorize(input, observed)
+            airlock_dom0_storage::storage_objects_policy().authorize(input, observed)
         }
 
         fn verify(
@@ -242,7 +242,7 @@ pub(super) fn observe(py: Python<'_>) -> Result<Value> {
             installation: &CheckedInstallation,
             observed: &airlock_machine_core::qubes_snapshot::Snapshot,
         ) -> Result<()> {
-            airlock_dom0_service::storage_objects_policy().verify(installation, observed)
+            airlock_dom0_storage::storage_objects_policy().verify(installation, observed)
         }
     }
     let guard = LockedPolicy {
@@ -253,7 +253,7 @@ pub(super) fn observe(py: Python<'_>) -> Result<Value> {
     let app = open(py, store, false)?;
     let result = storage::on_app(
         &app,
-        airlock_dom0_service::storage_objects_request(&serde_json::to_vec(&request)?)?,
+        airlock_dom0_storage::storage_objects_request(&serde_json::to_vec(&request)?)?,
         &guard,
         &runner,
     );
@@ -278,7 +278,7 @@ pub(super) fn observe(py: Python<'_>) -> Result<Value> {
     let app = open(py, store, false)?;
     let rejected = storage::on_app(
         &app,
-        airlock_dom0_service::storage_objects_request(&serde_json::to_vec(&stale)?)?,
+        airlock_dom0_storage::storage_objects_request(&serde_json::to_vec(&stale)?)?,
         &guard,
         &runner,
     )

@@ -1,7 +1,7 @@
 //! Own each sender through cancellation and reaping without blocking unrelated hotplug work.
 
 use super::model::Node;
-use crate::process::InputTransport;
+use crate::sender::InputTransport;
 use airlock_nix_core::identity::GuestName;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 use std::{

@@ -3,6 +3,39 @@
 use super::*;
 use std::{fs, io::Write, path::Path};
 
+/// A clean exit cannot authorize partial output. Only a normal failure may
+/// carry an application-specific diagnostic instead of the helper's stderr.
+#[test]
+fn checked_text_requires_complete_success() -> Result<()> {
+    use std::{ffi::OsStr, os::unix::process::ExitStatusExt};
+
+    let program = OsStr::new("helper");
+    let outcome = |code, limited| Captured {
+        stdout: b"result\n".to_vec(),
+        stderr: b"failure\n".to_vec(),
+        status: ExitStatus::from_raw(code << 8),
+        limited,
+    };
+    assert_eq!(
+        outcome(0, false).checked_text(program, |_| unreachable!())?,
+        "result"
+    );
+    assert!(
+        outcome(0, true)
+            .checked_text(program, |_| unreachable!())
+            .is_err()
+    );
+    let generic = outcome(1, false)
+        .checked_text(program, |_| None)
+        .unwrap_err();
+    assert!(generic.to_string().ends_with("failure"));
+    let protocol = outcome(1, false)
+        .checked_text(program, |s| Some(format!("protocol {s}")))
+        .unwrap_err();
+    assert!(protocol.to_string().ends_with("protocol result\n"));
+    Ok(())
+}
+
 /// The subprocess test binary supplies controlled output and process lifetimes.
 fn fixture(action: &str, root: &Path) -> Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);

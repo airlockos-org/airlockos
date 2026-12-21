@@ -125,8 +125,8 @@ airlock-dom0-build:
 	cargo build --locked --release --manifest-path crates/Cargo.toml -p airlock-dom0-service
 
 airlock-dom0-check:
-	rustup run $(RUSTFMT_TOOLCHAIN) cargo fmt --manifest-path crates/Cargo.toml -p airlock-dom0-service -p airlock-dom0-gpu -p airlock-dom0-hermit -p airlock-dom0-process -p airlock-dom0-state -p airlock-dom0-storage -- --check
-	cargo clippy --locked --manifest-path crates/Cargo.toml -p airlock-dom0-service -p airlock-dom0-gpu -p airlock-dom0-hermit -p airlock-dom0-process -p airlock-dom0-state -p airlock-dom0-storage --all-targets -- -D warnings
+	rustup run $(RUSTFMT_TOOLCHAIN) cargo fmt --manifest-path crates/Cargo.toml -p airlock-dom0-service -p airlock-dom0-gpu -p airlock-dom0-hermit -p airlock-dom0-input -p airlock-dom0-process -p airlock-dom0-state -p airlock-dom0-storage -- --check
+	cargo clippy --locked --manifest-path crates/Cargo.toml -p airlock-dom0-service -p airlock-dom0-gpu -p airlock-dom0-hermit -p airlock-dom0-input -p airlock-dom0-process -p airlock-dom0-state -p airlock-dom0-storage --all-targets -- -D warnings
 
 .PHONY: rust-fmt-prepare rust-fmt rust-fmt-check rust-doc rust-check
 # Independent source-owned authoring crates use explicitly prepared offline dependencies.
@@ -251,7 +251,7 @@ runtime-config-build:
 # Cargo owns dependency/feature resolution for process-boundary test drivers too.
 .PHONY: native-test-fixtures-build
 native-test-fixtures-build:
-	cargo build --locked --profile $(NATIVE_BUILD_PROFILE) --manifest-path crates/Cargo.toml -p airlock-dom0-service --example test_input
+	cargo build --locked --profile $(NATIVE_BUILD_PROFILE) --manifest-path crates/Cargo.toml -p airlock-dom0-input --example test_input
 
 .PHONY: image-tools-build
 IMAGE_TOOLS_DIR ?= $(CARGO_TARGET_DIR)/$(if $(filter dev,$(NATIVE_BUILD_PROFILE)),debug,$(NATIVE_BUILD_PROFILE))
@@ -508,7 +508,7 @@ native-integration-build:
 	@mkdir -p "$(dir $(NATIVE_TEST_RECEIPT))"
 	cargo build --locked --manifest-path crates/Cargo.toml -p airlock-store-segment -p airlock-nix-core -p airlock-dom0-service -p airlock-cli -p airlock-config -p airlock-image -p airlock-tests -p airlock-qubes-python -p airlock-vm-service -p airlock-sys-gui-service -p airlock-sys-gui-setup -p airlock-sys-ctrl-gui -p airlock-sys-ctrl-service -p airlock-dev -p airlock-diagnostics --features airlock-diagnostics/runtime
 	"$(dir $(NATIVE_TEST_RUNNER))airlock-dev" --repository-root "$(CURDIR)" ctrl-artifact record --binary "$(dir $(NATIVE_TEST_RUNNER))airlock-sys-ctrl-gui"
-	cargo build --locked --manifest-path crates/Cargo.toml -p airlock-dom0-service --example test_input -p airlock-config --example test_fixtures --example candidate_fixture -p airlock-tests --example qubes_objects
+	cargo build --locked --manifest-path crates/Cargo.toml -p airlock-dom0-input --example test_input -p airlock-config --example test_fixtures --example candidate_fixture -p airlock-tests --example qubes_objects
 	"$(dir $(NATIVE_TEST_RUNNER))airlock-test-peer" prepare-memory "$(CURDIR)/crates/patches/qubes-linux-utils/memory-accounting.h" "$(dir $(NATIVE_TEST_RUNNER))memory-accounting.so"
 	"$(dir $(NATIVE_TEST_RUNNER))airlock-test-peer" prepare-gui-tests "$(CURDIR)/crates/patches" "$(dir $(NATIVE_TEST_RUNNER))gui-c-fixtures"
 	cargo test --workspace --all-features --locked --manifest-path crates/Cargo.toml --no-run --message-format=json > "$(NATIVE_TEST_RECEIPT)"

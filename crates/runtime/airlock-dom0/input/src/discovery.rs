@@ -179,7 +179,7 @@ pub(super) fn run(
         !stop.load(Ordering::Relaxed),
         "input discovery was cancelled during initialization"
     );
-    crate::process::Runner::input_discovered(notify)?;
+    crate::commands::input_discovered(notify)?;
 
     while !stop.load(Ordering::Relaxed) {
         let mut fds = [PollFd::new(&socket, PollFlags::IN)];

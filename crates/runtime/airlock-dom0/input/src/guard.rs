@@ -2,7 +2,8 @@
 //! A bound driver is evidence of initialization, never proof that physical input works.
 
 use super::tool;
-use crate::{model::BootId, process::Runner, state};
+use crate::{commands, state};
+use airlock_machine_core::model::{self, BootId};
 use airlock_nix_core::state::{OperationKind, OperationOwner, StateStore};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -86,8 +87,8 @@ impl Guard {
             "AIRLOCK_INPUT_CONTROLLER",
             "/sys/bus/platform/drivers/i8042",
         ));
-        crate::model::absolute(root.to_str().context("non-UTF-8 input log path")?)?;
-        crate::model::absolute(
+        model::absolute(root.to_str().context("non-UTF-8 input log path")?)?;
+        model::absolute(
             controller
                 .to_str()
                 .context("non-UTF-8 input controller path")?,
@@ -194,7 +195,7 @@ impl Guard {
         state::save(&self.path(), report)?;
         println!("{}", serde_json::to_string(report)?);
 
-        Runner::rebind_input()?;
+        commands::rebind_input()?;
         let deadline = Instant::now() + Duration::from_secs(10);
         while !self.bound()? {
             ensure!(
@@ -309,7 +310,7 @@ fn failures(records: &[JournalRecord]) -> Vec<String> {
 }
 
 fn journal(cursor: Option<&str>) -> Result<Vec<JournalRecord>> {
-    let output = Runner::input_journal(cursor)?;
+    let output = commands::input_journal(cursor)?;
     output
         .lines()
         .filter(|l| !l.is_empty())

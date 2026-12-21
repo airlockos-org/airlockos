@@ -4,53 +4,27 @@
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
-use airlock_dom0_hermit as hermit;
-
-mod boot;
-
 mod admission_adapter;
-
-mod development;
-
-mod coordinator;
-
+mod boot;
 mod config;
-
-use airlock_dom0_gpu as gpu;
-
-mod input;
-
-use airlock_dom0_state::lock;
-
-use airlock_machine_core::model;
-
+mod coordinator;
+mod development;
 mod planning;
-
 mod process;
-
 mod qubes;
-
-mod retention;
-
 mod readiness;
-
+mod retention;
 mod rpc;
-
 mod setup;
-
 mod setup_config;
 
-use airlock_dom0_state as state;
-
-use airlock_dom0_storage as store;
-
-#[cfg(feature = "qubes")]
-pub use store::{storage_objects_policy, storage_objects_request};
-pub use store::{storage_plugin, storage_request};
-
-pub use store::{ValidatedHost, VerifiedImageReport, VerifiedImageSeed};
-
 use airlock_deployment_core::recovery::Mode as RecoveryMode;
+use airlock_dom0_gpu as gpu;
+use airlock_dom0_hermit as hermit;
+use airlock_dom0_input as input;
+use airlock_dom0_state::{self as state, lock};
+use airlock_dom0_storage as store;
+use airlock_machine_core::model;
 use airlock_nix_core::identity::{GuestName, ReviewId};
 use anyhow::Result;
 use clap::{Parser, Subcommand};

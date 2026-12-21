@@ -230,6 +230,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "airlock-dom0-input"
+version = "0.1.0"
+dependencies = [
+ "airlock-dom0-process",
+ "airlock-dom0-state",
+ "airlock-machine-core",
+ "airlock-nix-core",
+ "anyhow",
+ "clap",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "signal-hook",
+ "udev",
+]
+
+[[package]]
 name = "airlock-dom0-process"
 version = "0.1.0"
 dependencies = [
@@ -247,6 +265,7 @@ dependencies = [
  "airlock-deployment-core",
  "airlock-dom0-gpu",
  "airlock-dom0-hermit",
+ "airlock-dom0-input",
  "airlock-dom0-process",
  "airlock-dom0-state",
  "airlock-dom0-storage",
@@ -265,11 +284,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "signal-hook",
  "tar",
  "tempfile",
  "time",
- "udev",
 ]
 
 [[package]]
@@ -605,7 +622,7 @@ dependencies = [
  "airlock-deployment-core",
  "airlock-dev-paths",
  "airlock-dom0-gpu",
- "airlock-dom0-service",
+ "airlock-dom0-storage",
  "airlock-machine-core",
  "airlock-nix-core",
  "airlock-qubes",

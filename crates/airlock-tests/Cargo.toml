@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [features]
 default = ["qubes"]
-qubes = ["dep:airlock-dom0-gpu", "dep:airlock-dom0-service", "airlock-dom0-service/qubes", "dep:airlock-qubes", "dep:pyo3"]
+qubes = ["dep:airlock-dom0-gpu", "dep:airlock-dom0-storage", "airlock-dom0-storage/qubes", "dep:airlock-qubes", "dep:pyo3"]
 
 [[bin]]
 name = "airlock-qubes-probe"
@@ -25,7 +25,7 @@ airlock-dev-paths = { path = "../tooling/airlock-dev/paths" }
 clap = { version = "4.5", features = ["derive"] }
 airlock-nix-core = { path = "../airlock-common/nix", features = ["runtime"] }
 airlock-dom0-gpu = { path = "../runtime/airlock-dom0/gpu", optional = true }
-airlock-dom0-service = { path = "../runtime/airlock-dom0/service", default-features = false, optional = true }
+airlock-dom0-storage = { path = "../runtime/airlock-dom0/storage", default-features = false, optional = true }
 airlock-qubes = { path = "../airlock-common/qubes", optional = true }
 pyo3 = { version = "0.29.0", features = ["auto-initialize"], optional = true }
 anyhow = "1.0"
