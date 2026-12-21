@@ -3,6 +3,8 @@
 
 mod root;
 
+pub mod configuration;
+
 /// Single-pass validation and reusable file metadata for package fragments.
 pub mod fragment;
 

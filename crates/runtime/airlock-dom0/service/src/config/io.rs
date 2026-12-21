@@ -4,7 +4,6 @@ use crate::process::{Files, Runner};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
-    collections::BTreeSet,
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -14,8 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Maximum aggregate candidate archive size accepted or produced by this compatibility protocol.
-const ARCHIVE_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
+pub(super) use airlock_nix_core::artifact::configuration::{ARCHIVE_LIMIT, unpack};
 
 /// Whether a missing qrexec socket warrants a VM start request before waiting.
 pub(super) enum Readiness {
@@ -261,57 +259,6 @@ impl Operation {
         }
         Ok(())
     }
-}
-
-/// Validate exact flat regular members before extracting; duplicates and links are rejected.
-pub(super) fn unpack(
-    source: &Path,
-    destination: &Path,
-    allowed: &[&str],
-    required: &[&str],
-) -> Result<()> {
-    let input = File::open(source)?;
-    ensure!(
-        input.metadata()?.len() <= ARCHIVE_LIMIT,
-        "candidate archive exceeds its size limit"
-    );
-    let mut archive = tar::Archive::new(input);
-    let mut seen = BTreeSet::new();
-    let mut total = 0u64;
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let member = entry.path()?.into_owned();
-        let member = member.to_str().context("non-UTF-8 candidate member")?;
-        ensure!(
-            allowed.contains(&member),
-            "unexpected candidate tar member: {member}"
-        );
-        ensure!(
-            seen.insert(member.to_owned()),
-            "duplicate candidate tar member: {member}"
-        );
-        ensure!(
-            entry.header().entry_type().is_file(),
-            "candidate tar member is not a regular file: {member}"
-        );
-        total = total
-            .checked_add(entry.size())
-            .context("archive size overflow")?;
-        ensure!(
-            total <= ARCHIVE_LIMIT,
-            "candidate contents exceed size limit"
-        );
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(destination.join(member))?;
-        std::io::copy(&mut entry, &mut output)?;
-    }
-    ensure!(
-        required.iter().all(|member| seen.contains(*member)),
-        "candidate tar is missing required members"
-    );
-    Ok(())
 }
 
 /// Extract the last structured service result from interleaved diagnostic lines.

@@ -3,7 +3,6 @@
 use airlock_nix_core::{configuration::CandidateManifest, identity::GitRevision, runtime::process};
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::BTreeSet,
     fs::{self, File},
     io::{Read, Write},
     os::unix::fs::PermissionsExt,
@@ -12,8 +11,7 @@ use std::{
     time::Duration,
 };
 
-/// Hard payload budget for the existing archive-based configuration protocols.
-const LIMIT: u64 = 8 * 1024 * 1024 * 1024;
+pub(super) use airlock_nix_core::artifact::configuration::{ARCHIVE_LIMIT, unpack};
 
 /// Read a nonempty path override, retaining installed defaults without changing process-global environment.
 pub(super) fn path(key: &str, fallback: &Path) -> PathBuf {
@@ -117,61 +115,14 @@ pub(super) fn commit(repo: &Path, message: &str, name: &str, email: &str) -> Res
 pub(super) fn receive(directory: &Path) -> Result<PathBuf> {
     let archive = directory.join("received.tar");
     let copied = std::io::copy(
-        &mut std::io::stdin().lock().take(LIMIT + 1),
+        &mut std::io::stdin().lock().take(ARCHIVE_LIMIT + 1),
         &mut File::create(&archive)?,
     )?;
     ensure!(
-        copied <= LIMIT,
+        copied <= ARCHIVE_LIMIT,
         "configuration input archive exceeds its limit"
     );
     Ok(archive)
-}
-
-/// Extract only enumerated regular-file members, rejecting duplicate names and links.
-pub(super) fn unpack(
-    archive: &Path,
-    directory: &Path,
-    allowed: &[&str],
-    required: &[&str],
-) -> Result<()> {
-    let mut archive = tar::Archive::new(File::open(archive)?);
-    let mut seen = BTreeSet::new();
-    let mut total = 0u64;
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let member = entry.path()?.into_owned();
-        let member = member
-            .to_str()
-            .context("non-UTF-8 configuration archive member")?;
-        // A parent directory entry is unnecessary; callers create enumerated parents themselves.
-        ensure!(
-            allowed.contains(&member),
-            "unexpected configuration tar member: {member}"
-        );
-        ensure!(
-            seen.insert(member.to_owned()) && entry.header().entry_type().is_file(),
-            "duplicate or non-regular configuration tar member: {member}"
-        );
-        total = total
-            .checked_add(entry.size())
-            .context("configuration archive size overflow")?;
-        ensure!(
-            total <= LIMIT,
-            "configuration archive contents exceed their limit"
-        );
-        let path = directory.join(member);
-        fs::create_dir_all(path.parent().context("archive member parent")?)?;
-        let mut output = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
-        std::io::copy(&mut entry, &mut output)?;
-    }
-    ensure!(
-        required.iter().all(|member| seen.contains(*member)),
-        "configuration tar is missing required members"
-    );
-    Ok(())
 }
 
 /// Send only the fixed selected member set as a binary protocol response.
