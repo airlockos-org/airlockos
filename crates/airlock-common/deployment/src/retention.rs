@@ -14,6 +14,9 @@ pub mod segments;
 /// Conservative mapping observations and exact runtime-pin release permissions.
 pub mod runtime;
 
+/// Checked storage geometry, linear targets and attachment decisions.
+pub mod mapping;
+
 /// Exact logical-resource deletion permissions derived from the original immutable trace.
 pub mod logical;
 
