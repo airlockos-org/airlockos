@@ -369,15 +369,7 @@ fn wait(
     let detail = poll::wait(ready, |deadline| {
         attempt += 1;
         writeln!(log, "readiness attempt={attempt}")?;
-        let before = observe_xid(log, domain, deadline)?;
         if let Some(artifact) = artifact {
-            let _ = capture(
-                log,
-                "AIRLOCK_QVM_CHECK",
-                "qvm-check",
-                &["--running", domain],
-                deadline.command_timeout(Duration::from_secs(15))?,
-            )?;
             let observation = (|| -> Result<()> {
                 let output = capture(
                     log,
@@ -417,7 +409,7 @@ fn wait(
                 }
             };
         }
-        if let Some(xid) = before
+        if let Some(xid) = observe_xid(log,domain,deadline)?
             && linux_ready(log, domain, xid, expected, health, deadline)?
         {
             return Ok(Poll::Ready(format!(
