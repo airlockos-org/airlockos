@@ -1004,7 +1004,10 @@ fn effect_requests() -> Result<()> {
     assert!(durable.shutdown(&changed, &target, &no_dependents).is_err());
 
     let commands = fixture.coordinator.state.join("commands");
-    fixture.coordinator.runner.record_to(commands.clone())?;
+    fixture
+        .coordinator
+        .runner
+        .enter_deployment(fixture.coordinator.state.clone())?;
     for program in [
         "qvm-start",
         "/usr/bin/qvm-start",
@@ -1113,7 +1116,7 @@ fn shutdown_requests() -> Result<()> {
     fixture
         .coordinator
         .runner
-        .record_to(fixture.coordinator.state.join("commands"))?;
+        .enter_deployment(fixture.coordinator.state.clone())?;
     let target = "usr-home".parse()?;
     let observation = fixture
         .coordinator
@@ -1151,7 +1154,10 @@ fn shutdown_requests() -> Result<()> {
     let mut durable = fixture.coordinator.publish_intent(&record, checked)?;
     durable.begin(&record)?;
     let commands = fixture.coordinator.state.join("commands");
-    fixture.coordinator.runner.record_to(commands.clone())?;
+    fixture
+        .coordinator
+        .runner
+        .enter_deployment(fixture.coordinator.state.clone())?;
     replies["commands"]["qvm-ls"][0]["stdout"] = json!("sys-gui|Running\nusr-home|Running\n");
     replies["commands"]["qvm-shutdown"][0]["args"] =
         json!(["--force", "--wait", "--timeout", "120", "sys-gui"]);
@@ -1835,7 +1841,10 @@ fn configuration_requests() -> Result<()> {
     state::save(&replies_path, &replies)?;
     let permission = durable.enter_configuration(&fixture.coordinator, &record)?;
     let commands = fixture.coordinator.state.join("commands");
-    fixture.coordinator.runner.record_to(commands.clone())?;
+    fixture
+        .coordinator
+        .runner
+        .enter_deployment(fixture.coordinator.state.clone())?;
     fixture
         .coordinator
         .runner

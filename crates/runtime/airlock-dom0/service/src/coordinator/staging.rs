@@ -127,7 +127,6 @@ impl Coordinator {
     pub(super) fn stage_images(
         &self,
         record: &Record,
-        directory: &Path,
         durable: &super::approval::DurableAuthorization,
         pinned: PinnedGenerations,
     ) -> Result<StagedGenerations> {
@@ -152,7 +151,7 @@ impl Coordinator {
 
         // Legacy admitted helpers consume this projection. Its publication failure stops activation.
         // Current native execution retains `staged` itself and never re-reads the map.
-        state::save(&directory.join("staged.json"), &mapping)?;
+        state::save(&self.runner.staged_path()?, &mapping)?;
         Ok(staged)
     }
 }

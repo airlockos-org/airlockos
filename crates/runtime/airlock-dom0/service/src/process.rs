@@ -9,6 +9,7 @@ use std::{
     fs::File,
     io::Read,
     os::unix::{fs::FileExt, process::CommandExt},
+    path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
@@ -168,14 +169,34 @@ fn drain_progress(
     Ok(())
 }
 
+/// The active attempt determines command policy and owns all required evidence.
+struct Deployment {
+    // Trusted transaction directory selected by the activation coordinator.
+    transaction: PathBuf,
+}
+
+impl Deployment {
+    fn commands(&self) -> PathBuf {
+        self.transaction.join("commands")
+    }
+
+    fn setup(&self) -> PathBuf {
+        self.transaction.join("setup")
+    }
+
+    fn staged(&self) -> PathBuf {
+        self.transaction.join("staged.json")
+    }
+}
+
 /// Bounded helper runner owning each process group through exit and descendant cleanup.
 #[derive(Default)]
 pub struct Runner {
     // Empty locked file inherited as stdin by backend helpers. If their parent dies, its
     // replacement cannot race an already launched helper still issuing a Qubes command.
     writer: Option<File>,
-    // Optional transaction directory for durable helper stdout, stderr and timing evidence.
-    log: std::cell::RefCell<Option<std::path::PathBuf>>,
+    // Absent during manual, maintenance and boot operations.
+    deployment: std::cell::RefCell<Option<Deployment>>,
 }
 
 /// Output from a helper whose exit, deadline and descendants have all been handled.
@@ -303,18 +324,32 @@ impl Runner {
             .collect()
     }
 
-    /// Enter deployment execution and record subsequent helper evidence.
-    /// Direct lifecycle commands require checked requests, including through capture/stream.
-    pub fn record_to(&self, path: std::path::PathBuf) -> Result<()> {
-        crate::state::directory(&path)?;
-        *self.log.borrow_mut() = Some(path);
+    /// Require checked requests for deployment and prepare the mandatory evidence directory.
+    pub(crate) fn enter_deployment(&self, transaction: PathBuf) -> Result<()> {
+        let attempt = Deployment { transaction };
+        crate::state::directory(&attempt.commands())?;
+        *self.deployment.borrow_mut() = Some(attempt);
         Ok(())
+    }
+
+    fn deploying(&self) -> bool {
+        self.deployment.borrow().is_some()
+    }
+
+    fn attempt(&self) -> Result<std::cell::Ref<'_, Deployment>> {
+        std::cell::Ref::filter_map(self.deployment.borrow(), Option::as_ref)
+            .ok()
+            .context("no active deployment")
+    }
+
+    pub(crate) fn staged_path(&self) -> Result<PathBuf> {
+        Ok(self.attempt()?.staged())
     }
 
     /// Refuse raw deployment lifecycle commands; boot and maintenance retain separate policies.
     fn check_raw(&self, program: &OsStr, args: &[OsString]) -> Result<()> {
         ensure!(
-            self.log.borrow().is_none()
+            !self.deploying()
                 || ![
                     "qvm-start",
                     "qvm-shutdown",
@@ -327,7 +362,7 @@ impl Runner {
             "deployment lifecycle command requires a verified request"
         );
         let name = std::path::Path::new(program).file_name();
-        if self.log.borrow().is_some()
+        if self.deploying()
             && (name == Some(OsStr::new("qvm-device")) || name == Some(OsStr::new("qvm-pci")))
         {
             ensure!(
@@ -338,7 +373,7 @@ impl Runner {
                 "deployment device mutation requires a verified request"
             );
         }
-        if self.log.borrow().is_some() && name == Some(OsStr::new("qvm-volume")) {
+        if self.deploying() && name == Some(OsStr::new("qvm-volume")) {
             ensure!(
                 args.first().is_some_and(|action| ["list", "ls", "info"]
                     .iter()
@@ -352,7 +387,7 @@ impl Runner {
     /// Boot/admission/maintenance host operations cannot bypass a deployment request.
     pub(crate) fn require_separate_host_policy(&self) -> Result<()> {
         ensure!(
-            self.log.borrow().is_none(),
+            !self.deploying(),
             "deployment host mutation requires a verified request"
         );
         Ok(())
@@ -374,7 +409,7 @@ impl Runner {
         root: &str,
     ) -> Result<()> {
         ensure!(
-            self.log.borrow().is_some(),
+            self.deploying(),
             "deployment command journal is not configured"
         );
         let args = request
@@ -394,7 +429,7 @@ impl Runner {
         request: &airlock_deployment_core::retirement::RetirementRequest<'_>,
     ) -> Result<()> {
         ensure!(
-            self.log.borrow().is_some(),
+            self.deploying(),
             "deployment command journal is not configured"
         );
         let mut commands = Vec::new();
@@ -461,7 +496,7 @@ impl Runner {
     /// Run a typed host request through the configured deployment journal.
     fn host_command(&self, program: &str, args: Vec<String>, timeout: Duration) -> Result<String> {
         ensure!(
-            self.log.borrow().is_some(),
+            self.deploying(),
             "deployment command journal is not configured"
         );
         let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
@@ -477,7 +512,7 @@ impl Runner {
         request: airlock_deployment_core::effects::StartRequest<'_>,
     ) -> Result<String> {
         ensure!(
-            self.log.borrow().is_some(),
+            self.deploying(),
             "deployment command journal is not configured"
         );
         let captured = self.capture_inner(
@@ -496,7 +531,7 @@ impl Runner {
         request: airlock_deployment_core::effects::ShutdownRequest<'_>,
     ) -> Result<String> {
         ensure!(
-            self.log.borrow().is_some(),
+            self.deploying(),
             "deployment command journal is not configured"
         );
         let args: Vec<OsString> = request.arguments().into_iter().map(Into::into).collect();
@@ -512,20 +547,13 @@ impl Runner {
 
     /// Transaction-local setup receipts; observation of this path grants no execution authority.
     pub(crate) fn configuration_log_directory(&self) -> Result<std::path::PathBuf> {
-        Ok(self
-            .log
-            .borrow()
-            .as_ref()
-            .context("missing deployment journal")?
-            .parent()
-            .context("missing transaction directory")?
-            .join("setup"))
+        Ok(self.attempt()?.setup())
     }
 
     /// Manual/boot reconciliation cannot dispatch through an active deployment runner.
     pub(crate) fn require_manual_setup(&self) -> Result<()> {
         ensure!(
-            self.log.borrow().is_none(),
+            !self.deploying(),
             "manual setup cannot bypass deployment requests"
         );
         Ok(())
@@ -598,24 +626,17 @@ impl Runner {
 
     /// Fixed transaction-local receipts and staged generations, with no caller-supplied environment.
     fn configuration_environment(&self) -> Result<Vec<(OsString, OsString)>> {
-        let log = self.log.borrow();
-        let transaction = log
-            .as_ref()
-            .context("deployment command journal is not configured")?
-            .parent()
-            .context("missing deployment transaction directory")?;
+        let attempt = self.attempt()?;
         Ok(vec![
-            (
-                "AIRLOCK_LOG_DIR".into(),
-                transaction.join("setup").into_os_string(),
-            ),
+            ("AIRLOCK_LOG_DIR".into(), attempt.setup().into_os_string()),
             (
                 "AIRLOCK_STAGED_GENERATIONS".into(),
-                transaction.join("staged.json").into_os_string(),
+                attempt.staged().into_os_string(),
             ),
             (
                 "AIRLOCK_SETUP_RUN_ID".into(),
-                transaction
+                attempt
+                    .transaction
                     .file_name()
                     .context("missing attempt directory")?
                     .to_owned(),
@@ -840,7 +861,8 @@ impl Runner {
 
         let stdout = contents(output)?;
         let stderr = contents(errors)?;
-        if let Some(directory) = self.log.borrow().as_ref() {
+        if let Some(attempt) = self.deployment.borrow().as_ref() {
+            let directory = attempt.commands();
             let id = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos();
@@ -985,8 +1007,15 @@ mod tests {
         let args = ["pci", "unassign", "usr-assistant", "dom0:01_00.0:*"].map(OsString::from);
         runner.check_raw(OsStr::new("qvm-device"), &args)?;
         let log = tempfile::tempdir()?;
-        // Configure an inert log directly; production requires a root-owned machine directory.
-        *runner.log.borrow_mut() = Some(log.path().join("commands"));
+        *runner.deployment.borrow_mut() = Some(Deployment {
+            transaction: log.path().into(),
+        });
+        assert_eq!(runner.staged_path()?, log.path().join("staged.json"));
+        assert_eq!(
+            runner.configuration_log_directory()?,
+            log.path().join("setup")
+        );
+        assert!(runner.require_manual_setup().is_err());
         assert!(
             runner
                 .check_raw(OsStr::new("/usr/bin/qvm-device"), &args)
@@ -1037,7 +1066,9 @@ mod tests {
             OsStr::new("qvm-remove"),
             &["--force", "vm"].map(OsString::from),
         )?;
-        *runner.log.borrow_mut() = Some("/inert/commands".into());
+        *runner.deployment.borrow_mut() = Some(Deployment {
+            transaction: "/inert".into(),
+        });
         for action in ["import", "resize", "clone", "revert", "extend"] {
             assert!(
                 runner

@@ -374,7 +374,7 @@ impl Coordinator {
             ..
         } = activation;
         let directory = self.state.join("transactions").join(record.id.as_str());
-        self.runner.record_to(directory.join("commands"))?;
+        self.runner.enter_deployment(directory)?;
         r.recheck()?;
         self.publish_phase(record, Phase::Staging, lock)?;
         use airlock_deployment_core::host::Action as HostAction;
@@ -390,7 +390,7 @@ impl Coordinator {
         )?)?;
         self.host_effect(durable.host(record, HostAction::PinController)?)?;
         self.host_effect(durable.host(record, HostAction::InstallController)?)?;
-        let staged = self.stage_images(record, &directory, durable, pinned)?;
+        let staged = self.stage_images(record, durable, pinned)?;
 
         self.publish_phase(record, Phase::HostBootPreparation, lock)?;
         for action in [
@@ -485,10 +485,9 @@ impl Coordinator {
         use airlock_deployment_core::configuration::SetupPhase;
         let expected = ExpectedSetup::for_release(record.id.clone(), activation.release)?;
         let result_path = self
-            .state
-            .join("transactions")
-            .join(record.id.as_str())
-            .join("setup/setup-config.json");
+            .runner
+            .configuration_log_directory()?
+            .join("setup-config.json");
         self.runner
             .configuration_protocol(configuration.batch(record, SetupPhase::Protocol)?)?;
         crate::setup_config::report::clear_result(&result_path)?;
