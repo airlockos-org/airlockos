@@ -13,14 +13,14 @@ use pyo3::{
 fn contract(
     vm: &Bound<'_, PyAny>,
     image: &Descriptor,
-) -> PyResult<airlock_dom0_service::hermit::NetworkContract> {
+) -> PyResult<airlock_dom0_hermit::NetworkContract> {
     let name = vm.getattr("name")?.extract::<String>()?;
     let generation = vm
         .getattr("features")?
         .get_item("airlock-hermit-generation")?
         .extract::<String>()?;
     vm.py()
-        .detach(|| airlock_dom0_service::hermit::network_contract(&name, image, &generation))
+        .detach(|| airlock_dom0_hermit::network_contract(&name, image, &generation))
         .map_err(|error| crate::exception(vm.py(), "QubesException", error))
 }
 

@@ -5,7 +5,7 @@ use std::{
 };
 
 /// Remove ambient staging state before installing the operation's checked environment.
-pub(super) fn helper(program: &OsStr, args: &[OsString], env: &[(OsString, OsString)]) -> Command {
+pub fn helper(program: &OsStr, args: &[OsString], env: &[(OsString, OsString)]) -> Command {
     let mut command = Command::new(program);
     command
         .args(args)

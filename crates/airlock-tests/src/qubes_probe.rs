@@ -267,7 +267,7 @@ fn preflight(py: Python<'_>, payload: &Value) -> Result<Value> {
     let path = "/var/lib/qubes/qubes.xml";
     let before = fs::read(path)?;
     let app = py.import("qubesadmin")?.getattr("Qubes")?.call0()?;
-    use airlock_dom0_service::gpu::{GuiTopology, Phase, Selection, check_assignment};
+    use airlock_dom0_gpu::{GuiTopology, Phase, Selection, check_assignment};
     use airlock_machine_core::gpu::Inventory;
     let selection = Selection::deserialize(&payload["selection"])?;
     let topology = GuiTopology::deserialize(&payload["topology"])?;

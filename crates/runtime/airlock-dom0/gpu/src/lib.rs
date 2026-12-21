@@ -1,6 +1,12 @@
 //! A passed-through GPU belongs to a VM while dom0 validates its assignment and firmware.
 //! These operations preserve Qubes lifecycle control and never reset or reassign PCI devices.
 
+#![warn(missing_docs)]
+#![forbid(unsafe_code)]
+
+use airlock_dom0_state as state;
+use airlock_machine_core::model;
+
 mod assignment;
 
 mod firmware;
@@ -37,8 +43,9 @@ pub enum Phase {
     Start,
 }
 
+/// Host GPU command selected by the service CLI.
 #[derive(Args)]
-pub(crate) struct Request {
+pub struct Request {
     // Host-side GPU operation selected by Nix units or the Qubes extension.
     #[command(subcommand)]
     action: Action,
@@ -320,7 +327,8 @@ pub fn verify_firmware(
     xml::verify(native, report)
 }
 
-pub(crate) fn execute(request: Request) -> Result<()> {
+/// Run one checked GPU operation and emit its result.
+pub fn execute(request: Request) -> Result<()> {
     let reply = match request.action {
         Action::Preflight => {
             let report = preflight::inspect()?;
@@ -332,7 +340,9 @@ pub(crate) fn execute(request: Request) -> Result<()> {
             return Ok(());
         }
         Action::Firmware(args) => serde_json::to_string(&firmware::execute(args)?)?,
-        Action::Qubes => serde_json::to_string(&execute_hook(crate::input_json("-")?)?)?,
+        Action::Qubes => serde_json::to_string(&execute_hook(state::read_request(
+            std::io::stdin().lock(),
+        )?)?)?,
         #[cfg(feature = "qubes")]
         Action::Check {
             config,

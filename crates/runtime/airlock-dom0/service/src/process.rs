@@ -3,8 +3,6 @@
 
 mod boot;
 
-mod command;
-
 mod config;
 
 mod deployment;
@@ -29,8 +27,8 @@ mod startup;
 
 pub(crate) mod storage;
 
+use airlock_dom0_process::helper;
 pub(crate) use boot::guest_unit;
-use command::helper;
 pub(crate) use deployment::SavedHostBoot;
 pub(crate) use observe::GuestProbe;
 pub(crate) use sender::InputTransport;

@@ -1,10 +1,10 @@
-//! Native dom0 operations shared by the command service and upstream Qubes plugins.
+//! Coordinate native dom0 operations and dispatch the command service.
 //! Qubes remains responsible for VM lifecycle, RPC policy and privileged control.
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
-/// Immutable Hermit executable validation at privileged boundaries.
-pub mod hermit;
+
+use airlock_dom0_hermit as hermit;
 
 mod boot;
 
@@ -16,9 +16,7 @@ mod coordinator;
 
 mod config;
 
-pub mod gpu;
-/// Verified root-import admission used by the Qubes event adapter.
-pub use airlock_deployment_core::storage::root_import;
+use airlock_dom0_gpu as gpu;
 
 mod input;
 

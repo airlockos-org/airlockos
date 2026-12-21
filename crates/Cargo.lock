@@ -193,6 +193,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "airlock-dom0-gpu"
+version = "0.1.0"
+dependencies = [
+ "airlock-dom0-state",
+ "airlock-machine-core",
+ "airlock-nix-core",
+ "airlock-qubes",
+ "anyhow",
+ "clap",
+ "quick-xml",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "airlock-dom0-hermit"
+version = "0.1.0"
+dependencies = [
+ "airlock-dom0-process",
+ "airlock-dom0-state",
+ "airlock-dom0-storage",
+ "airlock-firewall-parameters",
+ "airlock-machine-core",
+ "airlock-nix-core",
+ "airlock-qubes-network",
+ "anyhow",
+ "quick-xml",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "shlex 2.0.1",
+]
+
+[[package]]
 name = "airlock-dom0-process"
 version = "0.1.0"
 dependencies = [
@@ -208,6 +245,8 @@ version = "0.1.0"
 dependencies = [
  "airlock-boot-core",
  "airlock-deployment-core",
+ "airlock-dom0-gpu",
+ "airlock-dom0-hermit",
  "airlock-dom0-process",
  "airlock-dom0-state",
  "airlock-dom0-storage",
@@ -226,7 +265,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "shlex 2.0.1",
  "signal-hook",
  "tar",
  "tempfile",
@@ -417,7 +455,9 @@ dependencies = [
 name = "airlock-qubes-python"
 version = "0.1.0"
 dependencies = [
- "airlock-dom0-service",
+ "airlock-deployment-core",
+ "airlock-dom0-gpu",
+ "airlock-dom0-hermit",
  "airlock-dom0-storage",
  "airlock-firewall-parameters",
  "airlock-machine-planning",
@@ -564,6 +604,7 @@ dependencies = [
  "airlock-clipboard-core",
  "airlock-deployment-core",
  "airlock-dev-paths",
+ "airlock-dom0-gpu",
  "airlock-dom0-service",
  "airlock-machine-core",
  "airlock-nix-core",

@@ -73,7 +73,7 @@ impl Context {
     fn original_power(&self, vm: &Bound<'_, PyAny>) -> PyResult<Power> {
         let observed = power(vm)?;
         if let Power::Running { xid } = observed {
-            let boot = airlock_dom0_service::hermit::running_network_boot(
+            let boot = airlock_dom0_hermit::running_network_boot(
                 &self.name,
                 &self.image,
                 &self.generation,
@@ -227,13 +227,9 @@ fn arm(vm: &Bound<'_, PyAny>, image: &Descriptor) -> PyResult<()> {
     };
     let name = vm.getattr("name")?.extract::<String>()?;
     let generation = generation(vm)?;
-    let Some(boot) = airlock_dom0_service::hermit::running_network_boot(
-        &name,
-        image,
-        &generation,
-        u32::from(xid),
-    )
-    .map_err(|error| crate::exception(py, "QubesException", error))?
+    let Some(boot) =
+        airlock_dom0_hermit::running_network_boot(&name, image, &generation, u32::from(xid))
+            .map_err(|error| crate::exception(py, "QubesException", error))?
     else {
         return Ok(());
     };
@@ -625,7 +621,7 @@ fn advance(
                     "recovery start did not produce a running domain",
                 ));
             };
-            let boot = airlock_dom0_service::hermit::running_network_boot(
+            let boot = airlock_dom0_hermit::running_network_boot(
                 &pending.context.name,
                 &pending.context.image,
                 &pending.context.generation,

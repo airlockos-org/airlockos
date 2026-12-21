@@ -6,7 +6,10 @@
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
+mod command;
 mod group;
+
+pub use command::helper;
 
 #[cfg(test)]
 mod tests;

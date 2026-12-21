@@ -20,9 +20,11 @@ path = "src/bin/airlock-boot-journal.rs"
 
 [features]
 default = ["qubes"]
-qubes = ["dep:airlock-qubes", "airlock-dom0-storage/qubes"]
+qubes = ["dep:airlock-qubes", "airlock-dom0-gpu/qubes", "airlock-dom0-storage/qubes"]
 
 [dependencies]
+airlock-dom0-gpu = { path = "../gpu", default-features = false }
+airlock-dom0-hermit = { path = "../hermit" }
 airlock-dom0-process = { path = "../process" }
 airlock-dom0-state = { path = "../state" }
 airlock-dom0-storage = { path = "../storage", default-features = false }
@@ -42,7 +44,6 @@ quick-xml = "0.41"
 rustix = { version = "1.1", features = ["event", "fs", "process", "time"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
-shlex = "2.0.1"
 sha2 = "0.10"
 signal-hook = { version = "0.3", default-features = false }
 udev = "0.9"

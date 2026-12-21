@@ -93,20 +93,4 @@ impl Runner {
 
         boot::guest_checkpoint(domain, phase, detail)
     }
-
-    pub(crate) fn check_clipboard_xid(name: &str, expected: u32) -> Result<()> {
-        // This public Hermit adapter can be hosted in a process with unrelated children.
-        let output = airlock_nix_core::runtime::process::run(
-            helper(OsStr::new("qvm-prefs"), &[], &[]).args(["--", name, "xid"]),
-            None,
-            Some(Duration::from_secs(60)),
-        )?
-        .checked("observe clipboard endpoint")?;
-        let xid = std::str::from_utf8(&output)?.trim();
-        ensure!(
-            xid.parse::<u32>()? == expected,
-            "clipboard endpoint domain changed"
-        );
-        Ok(())
-    }
 }

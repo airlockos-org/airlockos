@@ -1,7 +1,7 @@
 //! Keep a VM stopped across root import, Qubes database publication and dom0 reboot.
 //! These synchronous feature pre-events run inside qubesd before its atomic database save.
 
-use airlock_dom0_service::root_import::{
+use airlock_deployment_core::storage::root_import::{
     BEGIN, FEATURE, FINISH, PENDING, abandoned, can_mark, owns,
 };
 use airlock_nix_core::identity::BootId;

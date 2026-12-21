@@ -1,7 +1,7 @@
 //! Preserve Qubes lifecycle ordering while calling native GPU validation and firmware code.
 
 use crate::argument;
-use airlock_dom0_service::gpu as firmware;
+use airlock_dom0_gpu as firmware;
 use airlock_nix_core::identity::GuestName;
 use airlock_qubes::{descriptor, gpu, values};
 use pyo3::{

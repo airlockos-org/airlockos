@@ -8,8 +8,6 @@ mod input {
     pub(crate) use crate::model::Node;
 }
 
-#[path = "../src/process/command.rs"]
-mod command;
 #[path = "../src/process/sender.rs"]
 mod process;
 

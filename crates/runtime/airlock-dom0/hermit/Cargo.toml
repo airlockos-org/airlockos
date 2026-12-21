@@ -1,0 +1,23 @@
+[package]
+publish = false
+name = "airlock-dom0-hermit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Hermit boot contracts, Xen XML and current execution evidence for Airlock dom0"
+
+[dependencies]
+airlock-dom0-process = { path = "../process" }
+airlock-dom0-state = { path = "../state" }
+airlock-dom0-storage = { path = "../storage", default-features = false }
+airlock-firewall-parameters = { path = "../../../airlock-common/firewall-parameters" }
+airlock-machine-core = { path = "../../../airlock-common/machine" }
+airlock-nix-core = { path = "../../../airlock-common/nix", features = ["runtime"] }
+airlock-qubes-network = { path = "../../../airlock-common/qubes-network" }
+anyhow = "1.0"
+quick-xml = "0.41"
+rustix = { version = "1.1", features = ["process"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+shlex = "2.0.1"

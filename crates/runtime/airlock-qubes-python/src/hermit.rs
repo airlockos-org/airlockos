@@ -208,19 +208,9 @@ fn prepare_boot(vm: &Bound<'_, PyAny>, image: &Descriptor) -> PyResult<()> {
     let nonce = py
         .detach(|| {
             if let Some(upstream) = upstream {
-                airlock_dom0_service::hermit::preparing_with_network(
-                    &name,
-                    image,
-                    &generation,
-                    upstream,
-                )
+                airlock_dom0_hermit::preparing_with_network(&name, image, &generation, upstream)
             } else {
-                airlock_dom0_service::hermit::preparing_with_authority(
-                    &name,
-                    image,
-                    &generation,
-                    authority,
-                )
+                airlock_dom0_hermit::preparing_with_authority(&name, image, &generation, authority)
             }
         })
         .map_err(|error| crate::exception(py, "QubesException", error))?;
@@ -273,7 +263,7 @@ fn refresh_control_policies(vm: &Bound<'_, PyAny>) -> PyResult<()> {
     }
     let name = vm.getattr("name")?.extract::<String>()?;
     let image = artifact(vm)?;
-    if !airlock_dom0_service::hermit::control_boot_matches(&name, &image, xid, challenge.as_bytes())
+    if !airlock_dom0_hermit::control_boot_matches(&name, &image, xid, challenge.as_bytes())
         .map_err(|error| crate::exception(py, "QubesException", error))?
     {
         return Ok(());
@@ -353,13 +343,7 @@ fn invoke(
                     .get_item("airlock-hermit-generation")?
                     .extract::<String>()?;
                 let parameters = py
-                    .detach(|| {
-                        airlock_dom0_service::hermit::parameters_for_boot(
-                            &name,
-                            &image,
-                            &generation,
-                        )
-                    })
+                    .detach(|| airlock_dom0_hermit::parameters_for_boot(&name, &image, &generation))
                     .map_err(|error| crate::exception(py, "QubesException", error))?;
                 if let Some(parameters) = parameters {
                     let encoded =
@@ -409,7 +393,7 @@ fn invoke(
                     "incompatible Hermit guest configuration",
                 ));
             }
-            py.detach(|| airlock_dom0_service::hermit::verify(&image, memory))
+            py.detach(|| airlock_dom0_hermit::verify(&image, memory))
                 .map_err(|error| crate::exception(py, "QubesException", error))?;
             let disk = scratch(&vm)?;
             prepare_scratch(&vm, disk, true)?;
@@ -472,7 +456,7 @@ fn invoke(
                 .map_err(|e| crate::exception(py, "QubesException", e))?;
             let upstream = network::attachment(&vm, &image)?;
             let xml = if let Some(upstream) = upstream {
-                if !airlock_dom0_service::hermit::network_boot_matches(
+                if !airlock_dom0_hermit::network_boot_matches(
                     name.as_str(),
                     &image,
                     &nonce,
@@ -490,7 +474,7 @@ fn invoke(
                     .getattr("features")?
                     .call_method1("get", ("airlock-hermit-log-filter",))?
                     .extract::<Option<String>>()?;
-                airlock_dom0_service::hermit::boot_xml_with_network(
+                airlock_dom0_hermit::boot_xml_with_network(
                     &xml,
                     &image,
                     memory,
@@ -499,7 +483,7 @@ fn invoke(
                     log_filter.as_deref(),
                 )
             } else {
-                airlock_dom0_service::hermit::boot_xml_with_scratch(
+                airlock_dom0_hermit::boot_xml_with_scratch(
                     &xml,
                     &image,
                     memory,
@@ -515,7 +499,7 @@ fn invoke(
         "on_started" => {
             let name = vm.getattr("name")?.extract::<String>()?;
             let xid = vm.getattr("xid")?.extract::<u32>()?;
-            airlock_dom0_service::hermit::started(&name, xid)
+            airlock_dom0_hermit::started(&name, xid)
                 .map_err(|error| crate::exception(py, "QubesException", error))?;
             recovery::observe_running(&vm, &artifact(&vm)?)?;
             vm.getattr("log")?
@@ -528,7 +512,7 @@ fn invoke(
         "on_lifecycle_guard" => recovery::guard(&vm, false)?,
         "on_stopped" | "on_start_failed" => {
             let vm_name = vm.getattr("name")?.extract::<String>()?;
-            airlock_dom0_service::hermit::stopped(&vm_name)
+            airlock_dom0_hermit::stopped(&vm_name)
                 .map_err(|error| crate::exception(py, "QubesException", error))?;
             if name == "on_stopped" {
                 recovery::check(&vm);
