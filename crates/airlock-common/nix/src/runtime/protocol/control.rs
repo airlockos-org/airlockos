@@ -6,6 +6,31 @@ use serde::{Deserialize, Serialize};
 /// Schema label also used by the acknowledgement for asynchronous control operations.
 pub const SCHEMA: &str = "airlock.machine-control.v1";
 
+/// Maximum number of early purge exceptions accepted per prune request.
+pub const MAX_PRUNE_EXCEPTIONS: usize = 100;
+
+/// Check the component syntax common to candidate and retired-data names.
+pub fn record_name(value: &str) -> bool {
+    !value.is_empty()
+        && !matches!(value, "." | "..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+/// A prune exception is also a single filesystem entry passed as a CLI argument.
+pub fn valid_trash_identity(value: &str) -> bool {
+    value.len() <= 255 && !value.starts_with('-') && record_name(value)
+}
+
+#[test]
+fn trash_names_fit_one_argument_and_directory_entry() {
+    assert!(valid_trash_identity(&"a".repeat(255)));
+    for name in ["", ".", "..", "-option", "a/b", &"a".repeat(256)] {
+        assert!(!valid_trash_identity(name));
+    }
+}
+
 /// Versioned request. Senders and the receiver can apply their own checks to path and record identities.
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "schema")]

@@ -3,24 +3,11 @@
 use super::*;
 use crate::model::StorePath;
 use airlock_machine_core::services::qrexec::Observation;
-use airlock_nix_core::runtime::protocol::control::MachineControlRequest;
+use airlock_nix_core::runtime::protocol::control::{
+    MAX_PRUNE_EXCEPTIONS, MachineControlRequest, valid_trash_identity,
+};
 
 pub(super) use airlock_nix_core::runtime::protocol::control::SCHEMA;
-
-/// Restrict each prune-plan exception to a single trash record name.
-fn record_name(name: &str) -> Result<()> {
-    ensure!(
-        !name.is_empty()
-            && name.len() <= 255
-            && !matches!(name, "." | "..")
-            && !name.starts_with('-')
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-        "invalid trash identity"
-    );
-    Ok(())
-}
 
 impl Receiver {
     /// Resolve only canonical store releases, candidate directories and the protected baseline.
@@ -77,9 +64,12 @@ impl Receiver {
 
 /// Encode bounded, individually validated exception identities for the coordinator.
 fn exceptions(args: &mut Vec<String>, identities: Vec<String>) -> Result<()> {
-    ensure!(identities.len() <= 100, "too many early purge identities");
+    ensure!(
+        identities.len() <= MAX_PRUNE_EXCEPTIONS,
+        "too many early purge identities"
+    );
     for identity in identities {
-        record_name(&identity)?;
+        ensure!(valid_trash_identity(&identity), "invalid trash identity");
         args.extend(["--allow-unexpired-trash".into(), identity]);
     }
     Ok(())

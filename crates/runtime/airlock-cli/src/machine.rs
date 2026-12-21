@@ -9,7 +9,10 @@ use airlock_nix_core::{
         process::OwnedChild,
         protocol::{
             Action,
-            control::{MachineControlAction as Control, MachineControlRequest, ReleaseRetention},
+            control::{
+                MAX_PRUNE_EXCEPTIONS, MachineControlAction as Control, MachineControlRequest,
+                ReleaseRetention, record_name, valid_trash_identity,
+            },
         },
         report, require,
     },
@@ -134,14 +137,6 @@ enum Retention {
     False,
 }
 
-fn record_name(value: &str) -> bool {
-    !value.is_empty()
-        && !matches!(value, "." | "..")
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 struct TrashIdentity(
@@ -153,7 +148,7 @@ impl FromStr for TrashIdentity {
     type Err = &'static str;
 
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        if !record_name(value) {
+        if !valid_trash_identity(value) {
             return Err("expected an exact retired-data identity without path separators");
         }
 
@@ -191,8 +186,10 @@ fn invalid(message: &str) -> ! {
 }
 
 fn prune_limit(plan: &Prune) {
-    if plan.allow_unexpired_trash.len() > 100 {
-        invalid("at most 100 --allow-unexpired-trash identities are permitted");
+    if plan.allow_unexpired_trash.len() > MAX_PRUNE_EXCEPTIONS {
+        invalid(&format!(
+            "at most {MAX_PRUNE_EXCEPTIONS} --allow-unexpired-trash identities are permitted"
+        ));
     }
 }
 
