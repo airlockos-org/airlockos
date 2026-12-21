@@ -3,9 +3,18 @@
 use super::{
     NativeConfig, Requests, Session, configuration::KernelPrefs, feature, power, root, store,
 };
-use airlock_deployment_core::storage as verified;
+use airlock_deployment_core::{
+    boot::BootField as SelectedField,
+    storage::{self as verified, BootField, ReceiptField},
+};
 use airlock_machine_core::model::guest_store_layout;
 use anyhow::{Context, Result, ensure};
+
+enum Field {
+    Boot(BootField),
+    RootArtifact,
+    Receipt(ReceiptField),
+}
 
 /// Preserve deferred boot identities and derive every deployment setting from its checked request.
 pub(super) fn publish(
@@ -49,6 +58,16 @@ pub(super) fn publish(
         hash: root_state.hash.clone(),
     };
 
+    let publish = |session: &mut Session, field, program: &str, key: &str, value: &str| {
+        setting(
+            session,
+            authority,
+            accepted.as_ref(),
+            &root_evidence,
+            setup,
+            (field, program, domain, key, value),
+        )
+    };
     if session.apply || exists {
         let deferred = root_state.deferred || store_state.deferred;
         if deferred {
@@ -56,78 +75,111 @@ pub(super) fn publish(
                 session.defer(domain, "domain-system", "source", system)?;
             }
         } else {
-            setting(
+            publish(
                 session,
-                authority,
-                accepted.as_ref(),
-                &root_evidence,
-                setup,
-                ("qvm-prefs", domain, "kernel", kernel_name),
+                Field::Boot(BootField::Kernel),
+                "qvm-prefs",
+                "kernel",
+                kernel_name,
             )?;
             let options = config.kernel_options(prefs)?;
-            setting(
+            publish(
                 session,
-                authority,
-                accepted.as_ref(),
-                &root_evidence,
-                setup,
-                ("qvm-prefs", domain, "kernelopts", &options),
+                Field::Boot(BootField::Kernelopts),
+                "qvm-prefs",
+                "kernelopts",
+                &options,
             )?;
         }
-        setting(
+        publish(
             session,
-            authority,
-            accepted.as_ref(),
-            &root_evidence,
-            setup,
-            ("qvm-features", domain, "airlock-backend", "nix-closure"),
+            Field::Boot(BootField::Backend),
+            "qvm-features",
+            "airlock-backend",
+            "nix-closure",
         )?;
         if !deferred {
-            for (key, value) in [
-                ("airlock-system-source", system),
-                ("airlock-root-source", root),
-                ("airlock-root-artifact", root_state.hash.as_str()),
-                ("airlock-store-source", store),
-                ("airlock-store-mode", mode),
-                ("airlock-store-view-backend", view),
-                ("airlock-store-filesystem", guest_store_layout::FILESYSTEM),
-                ("airlock-store-mountpoint", mount),
-                ("airlock-store-device", device),
-                ("airlock-store-blob-device", blob_device),
-                ("airlock-store-read-only", "True"),
+            for (field, key, value) in [
+                (
+                    Field::Boot(BootField::System),
+                    "airlock-system-source",
+                    system,
+                ),
+                (Field::Boot(BootField::Root), "airlock-root-source", root),
+                (
+                    Field::RootArtifact,
+                    "airlock-root-artifact",
+                    root_state.hash.as_str(),
+                ),
+                (
+                    Field::Boot(BootField::Source),
+                    "airlock-store-source",
+                    store,
+                ),
+                (Field::Boot(BootField::Mode), "airlock-store-mode", mode),
+                (
+                    Field::Boot(BootField::ViewBackend),
+                    "airlock-store-view-backend",
+                    view,
+                ),
+                (
+                    Field::Boot(BootField::Filesystem),
+                    "airlock-store-filesystem",
+                    guest_store_layout::FILESYSTEM,
+                ),
+                (
+                    Field::Boot(BootField::Mountpoint),
+                    "airlock-store-mountpoint",
+                    mount,
+                ),
+                (
+                    Field::Boot(BootField::Device),
+                    "airlock-store-device",
+                    device,
+                ),
+                (
+                    Field::Boot(BootField::BlobDevice),
+                    "airlock-store-blob-device",
+                    blob_device,
+                ),
+                (
+                    Field::Boot(BootField::ReadOnly),
+                    "airlock-store-read-only",
+                    "True",
+                ),
             ] {
-                setting(
-                    session,
-                    authority,
-                    accepted.as_ref(),
-                    &root_evidence,
-                    setup,
-                    ("qvm-features", domain, key, value),
-                )?;
+                publish(session, field, "qvm-features", key, value)?;
             }
             if let Some(result) = &store_state.receipt {
-                for (key, value) in [
+                for (field, key, value) in [
                     (
+                        ReceiptField::Generation,
                         "airlock-store-generation",
                         Some(result.identity.generation.to_string()),
                     ),
-                    ("airlock-store-closure-hash", result.closure_hash.clone()),
                     (
+                        ReceiptField::ClosureHash,
+                        "airlock-store-closure-hash",
+                        result.closure_hash.clone(),
+                    ),
+                    (
+                        ReceiptField::ViewImage,
                         "airlock-store-view-image",
                         result.view_image.clone().or_else(|| result.image.clone()),
                     ),
-                    ("airlock-store-blob-map", result.blob_map.clone()),
-                    ("airlock-store-blob-volume", result.blob_volume.clone()),
+                    (
+                        ReceiptField::BlobMap,
+                        "airlock-store-blob-map",
+                        result.blob_map.clone(),
+                    ),
+                    (
+                        ReceiptField::BlobVolume,
+                        "airlock-store-blob-volume",
+                        result.blob_volume.clone(),
+                    ),
                 ] {
                     if let Some(value) = value.filter(|value| !value.is_empty()) {
-                        setting(
-                            session,
-                            authority,
-                            accepted.as_ref(),
-                            &root_evidence,
-                            setup,
-                            ("qvm-features", domain, key, &value),
-                        )?;
+                        publish(session, Field::Receipt(field), "qvm-features", key, &value)?;
                     }
                 }
             }
@@ -143,20 +195,24 @@ fn setting(
     outcome: Option<&verified::StoreOutcome<'_>>,
     root: &verified::RootArtifact,
     selected: Option<&airlock_deployment_core::boot::SetupRequest<'_>>,
-    proposed: (&str, &str, &str, &str),
+    proposed: (Field, &str, &str, &str, &str),
 ) -> Result<()> {
-    let (program, domain, key, value) = proposed;
+    let (field, program, domain, key, value) = proposed;
     if let Some(selected) = selected {
-        use airlock_deployment_core::boot::BootField;
-        let field = match (program, key) {
-            ("qvm-prefs", "kernel") => Some(BootField::Kernel),
-            ("qvm-features", "airlock-system-source") => Some(BootField::System),
-            ("qvm-features", "airlock-root-source") => Some(BootField::Root),
-            ("qvm-features", "airlock-store-source") => Some(BootField::Store),
+        let identity = match field {
+            Field::Boot(BootField::Kernel) => Some(SelectedField::Kernel),
+            Field::Boot(BootField::System) => Some(SelectedField::System),
+            Field::Boot(BootField::Root) => Some(SelectedField::Root),
+            Field::Boot(BootField::Source) => Some(SelectedField::Store),
             _ => None,
         };
-        if let Some(field) = field {
-            return selected_setting(session, selected, field);
+        if let Some(identity) = identity {
+            let args = selected.setting_arguments(identity);
+            ensure!(
+                selected.setting_program(identity) == program && args == [domain, key, value],
+                "boot setting differs from checked selection"
+            );
+            return session.setting(program, &args[0], &args[1], &args[2]);
         }
     }
     let Some(authority) = authority else {
@@ -171,37 +227,12 @@ fn setting(
         return Ok(());
     }
     let observed = power(session, domain)?;
-    let request = if key == "airlock-root-artifact" {
-        authority.root_setting(root, &observed)
-    } else if let Some(field) = match key {
-        "airlock-store-generation" => Some(verified::ReceiptField::Generation),
-        "airlock-store-closure-hash" => Some(verified::ReceiptField::ClosureHash),
-        "airlock-store-view-image" => Some(verified::ReceiptField::ViewImage),
-        "airlock-store-blob-map" => Some(verified::ReceiptField::BlobMap),
-        "airlock-store-blob-volume" => Some(verified::ReceiptField::BlobVolume),
-        _ => None,
-    } {
-        outcome
+    let request = match field {
+        Field::RootArtifact => authority.root_setting(root, &observed),
+        Field::Receipt(field) => outcome
             .context("missing accepted generation receipt")?
-            .setting(field, &observed)
-    } else {
-        let field = match key {
-            "kernel" => verified::BootField::Kernel,
-            "kernelopts" => verified::BootField::Kernelopts,
-            "airlock-backend" => verified::BootField::Backend,
-            "airlock-system-source" => verified::BootField::System,
-            "airlock-root-source" => verified::BootField::Root,
-            "airlock-store-source" => verified::BootField::Source,
-            "airlock-store-mode" => verified::BootField::Mode,
-            "airlock-store-view-backend" => verified::BootField::ViewBackend,
-            "airlock-store-filesystem" => verified::BootField::Filesystem,
-            "airlock-store-mountpoint" => verified::BootField::Mountpoint,
-            "airlock-store-device" => verified::BootField::Device,
-            "airlock-store-blob-device" => verified::BootField::BlobDevice,
-            "airlock-store-read-only" => verified::BootField::ReadOnly,
-            _ => anyhow::bail!("unclassified native boot setting: {key}"),
-        };
-        authority.setting(field, &observed)
+            .setting(field, &observed),
+        Field::Boot(field) => authority.setting(field, &observed),
     }
     .context("boot setting requires original identity and named halted state")?;
     let args = request.arguments();
@@ -216,15 +247,4 @@ fn setting(
 fn apply_setting(session: &mut Session, request: verified::BootRequest<'_>) -> Result<()> {
     let args = request.arguments();
     session.setting(request.program(), &args[0], &args[1], &args[2])
-}
-
-/// Keep the fixed property/feature key and value selected by the verified request.
-fn selected_setting(
-    session: &mut Session,
-    request: &airlock_deployment_core::boot::SetupRequest<'_>,
-    field: airlock_deployment_core::boot::BootField,
-) -> Result<()> {
-    let program = request.setting_program(field);
-    let args = request.setting_arguments(field);
-    session.setting(program, &args[0], &args[1], &args[2])
 }
