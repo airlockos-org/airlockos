@@ -2,12 +2,16 @@
 //! These advisory plans do not prune storage or run garbage collection.
 
 use crate::{
-    model::{Phase, PruneRecord, Record, ReleasePath, VerifiedGeneration},
+    model::{Phase, PruneRecord, PruneStatus, Record, ReleasePath, VerifiedGeneration},
     state::{self, Release},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Advisory retention choices, kept typed until the user-facing JSON boundary.
 #[derive(Serialize)]
@@ -46,11 +50,42 @@ pub(crate) struct PruneCandidate {
     requires_existing_prune_blocker_checks: bool,
 }
 
-fn pruned(root: &Path, release: &ReleasePath) -> Result<bool> {
+fn journal_directory(root: &Path) -> PathBuf {
+    root.join("pruned-releases")
+}
+
+pub(crate) fn prune_journal(root: &Path, release: &Path) -> PathBuf {
     use sha2::{Digest, Sha256};
-    let key = format!("{:x}", Sha256::digest(release.as_str().as_bytes()));
-    let record: Option<PruneRecord> =
-        state::optional(&root.join("pruned-releases").join(format!("{key}.json")))?;
+    let digest = Sha256::digest(release.as_os_str().as_encoded_bytes());
+    journal_directory(root).join(format!("{digest:x}.json"))
+}
+
+/// Even an unfinished journal blocks use of its release.
+pub(crate) fn prune_started(root: &Path, release: &Path) -> Result<bool> {
+    Ok(prune_journal(root, release).try_exists()?)
+}
+
+pub(crate) fn ensure_no_pruning(root: &Path) -> Result<()> {
+    let dir = journal_directory(root);
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+
+    for entry in fs::read_dir(dir)? {
+        let p = entry?.path();
+        if p.extension().is_some_and(|e| e == "json") {
+            let r: PruneRecord = state::read(&p)?;
+            ensure!(
+                r.status == PruneStatus::Pruned,
+                "unfinished or damaged release pruning; use existing recovery first"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn pruned(root: &Path, release: &ReleasePath) -> Result<bool> {
+    let record: Option<PruneRecord> = state::optional(&prune_journal(root, release.as_path()))?;
     if let Some(r) = record {
         ensure!(r.release == *release, "invalid release pruning record");
         return Ok(true);

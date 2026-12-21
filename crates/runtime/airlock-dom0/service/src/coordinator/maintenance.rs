@@ -381,11 +381,10 @@ impl Coordinator {
 
     pub(super) fn prune_path(&self, path: &str) -> Result<PathBuf> {
         absolute(path)?;
-        let key = format!("{:x}", Sha256::digest(path.as_bytes()));
-        Ok(self
-            .state
-            .join("pruned-releases")
-            .join(format!("{key}.json")))
+        Ok(crate::retention::prune_journal(
+            &self.state,
+            Path::new(path),
+        ))
     }
 
     fn pruning_record(&self, path: &Path) -> Result<Pruning> {

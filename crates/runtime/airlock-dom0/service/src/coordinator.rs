@@ -374,38 +374,15 @@ impl Coordinator {
                 crate::hermit::verify(artifact, domain.prefs.hermit_boot()?.memory_mib())?;
             }
         }
-        let key = format!(
-            "{:x}",
-            Sha256::digest(release.path.as_os_str().as_encoded_bytes())
-        );
         ensure!(
-            !self
-                .state
-                .join("pruned-releases")
-                .join(format!("{key}.json"))
-                .try_exists()?,
+            !crate::retention::prune_started(&self.state, &release.path)?,
             "release was pruned or is being pruned"
         );
         Ok(())
     }
 
     fn ensure_no_pruning(&self) -> Result<()> {
-        let dir = self.state.join("pruned-releases");
-        if !dir.try_exists()? {
-            return Ok(());
-        }
-
-        for entry in fs::read_dir(dir)? {
-            let p = entry?.path();
-            if p.extension().is_some_and(|e| e == "json") {
-                let r: PruneRecord = state::read(&p)?;
-                ensure!(
-                    r.status == PruneStatus::Pruned,
-                    "unfinished or damaged release pruning; use existing recovery first"
-                );
-            }
-        }
-        Ok(())
+        crate::retention::ensure_no_pruning(&self.state)
     }
 
     fn trash(&self) -> Result<Vec<TrashRecord>> {
