@@ -693,44 +693,10 @@ impl Coordinator {
             return Ok(());
         }
 
-        record.generation_verified_at.get_or_insert(state::now());
+        let first_verified_at = *record.generation_verified_at.get_or_insert(state::now());
         self.persist(record)?;
 
-        let maintenance = (|| -> Result<()> {
-            if let Some(policy) = state::optional_configuration::<RetentionPolicy>(Path::new(
-                "/etc/airlock/generation-retention.json",
-            ))? && policy.enabled
-            {
-                let key = state::release_key(r)?;
-                let path = self.state.join("maintenance/verified-generations.json");
-                let mut history = state::optional::<BTreeMap<String, VerifiedGeneration>>(&path)?
-                    .unwrap_or_default();
-                crate::retention::validate_history(&history)?;
-
-                history.entry(key.clone()).or_insert(VerifiedGeneration {
-                    release: ReleasePath::from_path(&r.path)?,
-                    first_verified_at: record
-                        .generation_verified_at
-                        .context("missing verification time")?,
-                });
-                state::save(&path, &history)?;
-
-                let cleaned: Option<maintenance::MaintenanceRequest> =
-                    state::optional(&self.state.join("maintenance/last-cleaned-generation.json"))?;
-                let key = key.parse()?;
-                if cleaned.is_none_or(|request| request.key != key) {
-                    state::save(
-                        &self.state.join("maintenance/pending.json"),
-                        &maintenance::MaintenanceRequest {
-                            key,
-                            requested_at: Some(state::now()),
-                        },
-                    )?;
-                }
-            }
-            Ok(())
-        })();
-
+        let maintenance = self.schedule_maintenance(r, first_verified_at);
         if let Err(error) = maintenance {
             record.metadata.details.maintenance_error = Some(Some(format!("{error:#}")));
         } else {

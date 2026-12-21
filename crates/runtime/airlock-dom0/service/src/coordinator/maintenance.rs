@@ -143,12 +143,12 @@ enum MaintenanceStatus {
 
 /// Verified release identity requested for cleanup, also retained after completion.
 #[derive(Clone, Deserialize, Serialize)]
-pub(super) struct MaintenanceRequest {
+struct MaintenanceRequest {
     /// Canonical digest of the host, setup program and topology.
-    pub(super) key: ConfigurationHash,
+    key: ConfigurationHash,
     /// Wall-clock time at which cleanup was requested, omitted by older writers.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) requested_at: Option<f64>,
+    requested_at: Option<f64>,
 }
 
 /// Durable maintenance intent and progress used when resuming interrupted collection.
@@ -216,6 +216,40 @@ struct PreviewInventory {
 }
 
 impl Coordinator {
+    /// Record the first verification and request cleanup only after deployment is durable.
+    pub(super) fn schedule_maintenance(&self, r: &Release, first_verified_at: f64) -> Result<()> {
+        if let Some(policy) = state::optional_configuration::<RetentionPolicy>(Path::new(
+            "/etc/airlock/generation-retention.json",
+        ))? && policy.enabled
+        {
+            let key = state::release_key(r)?;
+            let path = self.state.join("maintenance/verified-generations.json");
+            let mut history =
+                state::optional::<BTreeMap<String, VerifiedGeneration>>(&path)?.unwrap_or_default();
+            crate::retention::validate_history(&history)?;
+
+            history.entry(key.clone()).or_insert(VerifiedGeneration {
+                release: ReleasePath::from_path(&r.path)?,
+                first_verified_at,
+            });
+            state::save(&path, &history)?;
+
+            let cleaned: Option<MaintenanceRequest> =
+                state::optional(&self.state.join("maintenance/last-cleaned-generation.json"))?;
+            let key = key.parse()?;
+            if cleaned.is_none_or(|request| request.key != key) {
+                state::save(
+                    &self.state.join("maintenance/pending.json"),
+                    &MaintenanceRequest {
+                        key,
+                        requested_at: Some(state::now()),
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn preview_inventory(&self) -> Result<PreviewInventory> {
         let roots = self.release_inventory()?;
         let mut live = BTreeMap::new();
