@@ -1351,6 +1351,40 @@ fn namespace_release_pruning_protects_recovery_references() -> Result<()> {
             .contains(&json!("explicitly retained rollback choice"))
     );
     machine.run(&["release-retain", &old, "--retain", "false"], None, true)?;
+
+    // The inert nix-env peer exits successfully but retains the profile.
+    // A retry must validate the original targets and resume only unfinished work.
+    let host = store("obsolete-host", 2);
+    fs::create_dir(
+        machine
+            .path("view")
+            .join(Path::new(&host).file_name().unwrap()),
+    )?;
+    let profile = machine.path("profiles/system-42-link");
+    symlink(&host, &profile)?;
+    let prune = ["release-prune", &old, "--confirm", &old];
+    error(
+        &machine.run(&prune, None, false)?,
+        "did not remove all generations",
+    );
+    let key = format!("{hash:x}", hash = Sha256::digest(old.as_bytes()));
+    let journal = machine.path(&format!("machine/pruned-releases/{key}.json"));
+    let pending = read(&journal)?;
+    assert_eq!(pending["step"], "profiles");
+    assert_eq!(pending["profile_generations"], json!([42]));
+    let mut invalid = pending.clone();
+    invalid["step"] = json!("roots");
+    save(&journal, &invalid)?;
+    error(&machine.run(&prune, None, false)?, "profile reappeared");
+    save(&journal, &pending)?;
+    fs::remove_file(&profile)?;
+    symlink(HOST, &profile)?;
+    error(
+        &machine.run(&prune, None, false)?,
+        "generation changed during pruning",
+    );
+    assert_eq!(read(&journal)?, pending);
+    fs::remove_file(&profile)?;
     for _ in 0..2 {
         assert_eq!(
             machine.run(&["release-prune", &old, "--confirm", &old], None, true)?["status"],

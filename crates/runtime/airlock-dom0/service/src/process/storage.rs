@@ -272,7 +272,8 @@ impl<'a> Store<'a> {
     }
 
     /// Retire a host view after storage verifies its remaining references.
-    pub(crate) fn retire_host(&self, system: &StorePath) -> Result<()> {
+    pub(crate) fn retire_host(&self, request: crate::coordinator::UnsharedHost<'_>) -> Result<()> {
+        let system = request.system();
         self.call(
             "host",
             &["retire", system.as_str()],

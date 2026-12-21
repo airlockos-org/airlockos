@@ -68,6 +68,7 @@ mod retirement;
 mod gui;
 
 mod maintenance;
+pub(crate) use maintenance::{Profiles, UnsharedHost};
 
 mod migration;
 

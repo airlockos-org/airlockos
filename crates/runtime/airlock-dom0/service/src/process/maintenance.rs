@@ -58,7 +58,11 @@ impl Runner {
         Ok(())
     }
 
-    pub(crate) fn prune_generations(&self, generations: &[u64]) -> Result<()> {
+    pub(crate) fn prune_generations(
+        &self,
+        request: crate::coordinator::Profiles<'_>,
+    ) -> Result<()> {
+        let generations = request.numbers();
         ensure!(!generations.is_empty(), "missing profile generations");
         let mut args: Vec<OsString> =
             ["-p", "/nix/var/nix/profiles/system", "--delete-generations"]
