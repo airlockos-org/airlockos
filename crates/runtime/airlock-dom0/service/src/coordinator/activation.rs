@@ -128,7 +128,7 @@ impl Coordinator {
             "native activation requires a root-owned local candidate"
         );
 
-        let latest = self.current()?;
+        let mut latest = self.current()?;
         if mode == ApplyMode::New
             && let Some(record) = &latest
             && record.phase.verified()
@@ -151,15 +151,15 @@ impl Coordinator {
             );
         }
 
-        let recovery =
-            if mode.is_recovery() {
-                Some(self.recovery_decision(
-                    latest.as_ref().context("no transaction to recover")?,
-                    mode,
-                )?)
-            } else {
-                None
-            };
+        let previous = if mode.is_recovery() {
+            Some(latest.take().context("no transaction to recover")?)
+        } else {
+            None
+        };
+        let previous_attempt = previous.as_ref();
+        let recovery = previous_attempt
+            .map(|record| self.recovery_decision(record, mode))
+            .transpose()?;
         let baseline = if let Some(decision) = &recovery {
             let (target, baseline) = decision.releases();
             ensure!(
@@ -176,8 +176,7 @@ impl Coordinator {
             self.baseline()?
         };
         baseline.trust()?;
-        if recovery.is_some() {
-            let previous = latest.as_ref().context("missing recovery journal")?;
+        if let Some(previous) = previous_attempt {
             self.check_recorded_release(
                 if mode == ApplyMode::Resume {
                     &r
@@ -215,28 +214,14 @@ impl Coordinator {
         }
 
         let mut running = self.deployment_running()?;
-        if mode.is_recovery() {
-            running.extend(
-                latest
-                    .as_ref()
-                    .context("no transaction to recover")?
-                    .plan
-                    .start
-                    .iter()
-                    .cloned(),
-            );
+        if let Some(previous) = previous_attempt {
+            running.extend(previous.plan.start.iter().cloned());
         }
-
         let mut plan = self.base_plan(&baseline, &r, &running, mode == ApplyMode::Rollback)?;
         let actual = self.deployment_running()?;
         plan.stop.retain(|n| actual.contains(n));
         self.supported_apply(&r)?;
-        let copies = self.plan_copies(
-            &mut plan,
-            &baseline,
-            &r,
-            latest.as_ref().filter(|_| mode.is_recovery()),
-        )?;
+        let copies = self.plan_copies(&mut plan, &baseline, &r, previous_attempt)?;
         self.check_restores(&r, &plan)?;
         if let Some(handoff) = &plan.pci_handoff {
             self.check_pci_handoff(handoff, mode.is_recovery())?;
@@ -253,13 +238,11 @@ impl Coordinator {
             );
             plan.start.retain(|n| actual.contains(n));
         }
-        let previous_attempt = latest.as_ref().filter(|_| mode.is_recovery());
+
         let authorization =
             self.authorize(&r, &baseline, &plan, previous_attempt, administrative)?;
         let previous_gui = if mode == ApplyMode::Resume {
-            latest
-                .as_ref()
-                .and_then(|r| r.metadata.details.gui_preserved.as_ref())
+            previous_attempt.and_then(|r| r.metadata.details.gui_preserved.as_ref())
         } else {
             None
         };
@@ -301,10 +284,7 @@ impl Coordinator {
                     administrative: administrative.then_some(true),
                     operation: Some(operation),
                     gui_preserved: Some(snapshots.clone()),
-                    recovery_of: latest
-                        .as_ref()
-                        .filter(|_| mode.is_recovery())
-                        .map(|r| r.id.clone()),
+                    recovery_of: previous_attempt.map(|r| r.id.clone()),
                     ..JournalDetails::default()
                 },
             },
@@ -361,7 +341,7 @@ impl Coordinator {
             return Err(error);
         }
 
-        if let Some(mut old) = latest.filter(|_| mode.is_recovery()) {
+        if let Some(mut old) = previous {
             old.metadata.details.recovered_by = Some(record.id.clone());
             if let Err(error) = state::save(
                 &self
