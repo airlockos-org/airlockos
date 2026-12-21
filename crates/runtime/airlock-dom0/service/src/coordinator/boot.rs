@@ -338,23 +338,8 @@ impl Coordinator {
         let selected = self.selection()?;
         let image_boot = selected.is_none();
         let (setup, inputs, staged) = if let Some(selected) = selected {
-            ensure!(
-                selected.profile == state::profile()?,
-                "selected deployment belongs to another boot profile"
-            );
             let record = boot.context("selected deployment has no boot journal")?;
-            Self::same_intent(&self.record(&selected.transaction)?, &record)?;
-            ensure!(
-                record.phase.verified() && record.release == selected.release,
-                "interrupted or inconsistent deployment selection"
-            );
-            let release = Release::load(selected.release.as_path())?;
-            release.trust()?;
-            self.check_recorded_release(&release, &record)?;
-            ensure!(
-                release.manifest.profile == selected.profile,
-                "selected profile differs"
-            );
+            let release = self.selected_release(&selected, &record)?;
             let staged = if release.manifest.staged_generations.is_empty() {
                 None
             } else {

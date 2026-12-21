@@ -62,6 +62,33 @@ impl<'a> Providers<'a> {
 }
 
 impl Coordinator {
+    /// Bind a fresh boot record to the selected release, independent of any newer pending intent.
+    pub(super) fn selected_release(
+        &self,
+        selected: &Selection,
+        record: &Record,
+    ) -> Result<Release> {
+        ensure!(
+            record.id == selected.transaction
+                && record.phase.verified()
+                && record.release == selected.release,
+            "interrupted or inconsistent deployment selection"
+        );
+        Self::same_intent(&self.record(&selected.transaction)?, record)?;
+        ensure!(
+            selected.profile == state::profile()?,
+            "selected deployment belongs to another boot profile"
+        );
+        let release = Release::load(selected.release.as_path())?;
+        release.trust()?;
+        self.check_recorded_release(&release, record)?;
+        ensure!(
+            release.manifest.profile == selected.profile,
+            "selected profile differs"
+        );
+        Ok(release)
+    }
+
     pub(super) fn check_recorded_release(&self, r: &Release, record: &Record) -> Result<()> {
         ensure!(
             record.release.as_path() == r.path && record.revision == r.manifest.revision,
@@ -487,25 +514,12 @@ impl Coordinator {
         let selected = self.selection()?.context("no selected deployment")?;
         let mut record: Record = state::read(&self.state.join("latest.json"))?;
         ensure!(
-            record.id == selected.transaction
-                && record.phase.verified()
-                && record.release == selected.release
-                && record.previous == selected.previous,
+            record.previous == selected.previous,
             "unfinished or inconsistent selected deployment; inspect recovery state"
         );
-        Self::same_intent(&self.record(&selected.transaction)?, &record)?;
-        let current = self.current()?.context("missing deployment journal")?;
-
-        let r = Release::load(selected.release.as_path())?;
-        r.trust()?;
+        let r = self.selected_release(&selected, &record)?;
         self.ensure_available(&r)?;
-        ensure!(
-            selected.profile == r.manifest.profile
-                && selected.profile == state::profile()?
-                && record.revision == r.manifest.revision,
-            "selected source/profile differs from journal"
-        );
-        self.check_recorded_release(&r, &record)?;
+        let current = self.current()?.context("missing deployment journal")?;
 
         guard.update(Phase::Verifying, Some(&record.id))?;
         let required = self.expected_running(&r, &record)?;
