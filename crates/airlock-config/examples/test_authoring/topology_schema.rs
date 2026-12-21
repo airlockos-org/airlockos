@@ -37,953 +37,334 @@ fn valid() -> NixValue {
     }
 }
 
-/// Construct malformed inputs for distinct closed-schema failure modes.
-fn invalid(case: &str) -> Result<NixValue, String> {
-    {
-        let argument_1 = match case {
-            "missing-appvm-template" => {
-                let field_outputs = NixValue::function_attrs(["self"], |arguments_1| {
-                    (Vec::<(&str, NixValue)>::new(), {
-                        let field_airlock = {
-                            let field_topology = NixValue::builtin("import")
-                                .call(add(
-                                    NixPath::from_source_text(
-                                        arguments_1
-                                            .clone()
-                                            .select("self")
-                                            .clone()
-                                            .select("outPath")
-                                            .into_expr::<String>(),
-                                    )
-                                    .as_expression(),
-                                    NixValue::from("/airlock/topology.nix"),
-                                ))
-                                .select("topology")
-                                .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                                .select_segments(["mkTopology"])
-                                .call(field(["domains", "bad", "label"], NixValue::from("green")));
-
-                            field(["topology"], field_topology)
-                        };
-
-                        field(["airlock"], field_airlock)
-                    })
-                });
-
-                field(["outputs"], field_outputs)
-            }
-            "invalid-label" => {
-                let field_outputs = NixValue::function_attrs(["self"], |arguments_1| {
-                    (Vec::<(&str, NixValue)>::new(), {
-                        let field_airlock = {
-                            let field_topology = NixValue::builtin("import")
-                                .call(add(
-                                    NixPath::from_source_text(
-                                        arguments_1
-                                            .clone()
-                                            .select("self")
-                                            .clone()
-                                            .select("outPath")
-                                            .into_expr::<String>(),
-                                    )
-                                    .as_expression(),
-                                    NixValue::from("/airlock/topology.nix"),
-                                ))
-                                .select("topology")
-                                .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                                .select_segments(["mkTopology"])
-                                .call(field(
-                                    ["domains", "bad"],
-                                    NixValue::record([
-                                        ("template", NixValue::from("airlock-template")),
-                                        ("label", NixValue::from("clear")),
-                                    ]),
-                                ));
-
-                            field(["topology"], field_topology)
-                        };
-
-                        field(["airlock"], field_airlock)
-                    })
-                });
-
-                field(["outputs"], field_outputs)
-            }
-            "unknown-option" => {
-                let field_outputs = NixValue::function_attrs(["self"], |arguments_1| {
-                    (Vec::<(&str, NixValue)>::new(), {
-                        let field_airlock = {
-                            let field_topology = NixValue::builtin("import")
-                                .call(add(
-                                    NixPath::from_source_text(
-                                        arguments_1
-                                            .clone()
-                                            .select("self")
-                                            .clone()
-                                            .select("outPath")
-                                            .into_expr::<String>(),
-                                    )
-                                    .as_expression(),
-                                    NixValue::from("/airlock/topology.nix"),
-                                ))
-                                .select("topology")
-                                .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                                .select_segments(["mkTopology"])
-                                .call(field(
-                                    ["domains", "bad"],
-                                    NixValue::record([
-                                        ("template", NixValue::from("airlock-template")),
-                                        (
-                                            "servies",
-                                            NixValue::record(Vec::<(&str, NixValue)>::new()),
-                                        ),
-                                    ]),
-                                ));
-
-                            field(["topology"], field_topology)
-                        };
-
-                        field(["airlock"], field_airlock)
-                    })
-                });
-
-                field(["outputs"], field_outputs)
-            }
-            "invalid-pci-device-id" => {
-                let field_outputs = NixValue::function_attrs(["self"], |arguments_1| {
-                    (Vec::<(&str, NixValue)>::new(), {
-                        let field_airlock = {
-                            let field_topology = NixValue::builtin("import")
-                                .call(add(
-                                    NixPath::from_source_text(
-                                        arguments_1
-                                            .clone()
-                                            .select("self")
-                                            .clone()
-                                            .select("outPath")
-                                            .into_expr::<String>(),
-                                    )
-                                    .as_expression(),
-                                    NixValue::from("/airlock/topology.nix"),
-                                ))
-                                .select("topology")
-                                .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                                .select_segments(["mkTopology"])
-                                .call(field(
-                                    ["domains", "bad"],
-                                    NixValue::record([
-                                        ("template", NixValue::from("airlock-template")),
-                                        (
-                                            "devices",
-                                            field(
-                                                ["pci"],
-                                                NixValue::list([field(
-                                                    ["id"],
-                                                    NixValue::from("../bad"),
-                                                )]),
-                                            ),
-                                        ),
-                                    ]),
-                                ));
-
-                            field(["topology"], field_topology)
-                        };
-
-                        field(["airlock"], field_airlock)
-                    })
-                });
-
-                field(["outputs"], field_outputs)
-            }
-            "invalid-pci-assignment-mode" => field(
-                ["outputs"],
-                NixValue::function_attrs(["self"], |arguments_1| {
-                    topology_schema_invalid_4(arguments_1)
-                }),
-            ),
-            "template-import-without-source" => {
-                let field_outputs = NixValue::function_attrs(["self"], |arguments_1| {
-                    (Vec::<(&str, NixValue)>::new(), {
-                        let field_airlock = {
-                            let field_topology = NixValue::builtin("import")
-                                .call(add(
-                                    NixPath::from_source_text(
-                                        arguments_1
-                                            .clone()
-                                            .select("self")
-                                            .clone()
-                                            .select("outPath")
-                                            .into_expr::<String>(),
-                                    )
-                                    .as_expression(),
-                                    NixValue::from("/airlock/topology.nix"),
-                                ))
-                                .select("topology")
-                                .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                                .select_segments(["mkTopology"])
-                                .call(field(
-                                    ["templates", "airlock-template", "import"],
-                                    NixValue::from(true),
-                                ));
-
-                            field(["topology"], field_topology)
-                        };
-
-                        field(["airlock"], field_airlock)
-                    })
-                });
-
-                field(["outputs"], field_outputs)
-            }
-            "template-source-and-source-ref" => field(
-                ["outputs"],
-                NixValue::function_attrs(["self"], |arguments_1| {
-                    topology_schema_invalid_6(arguments_1)
-                }),
-            ),
-            "template-invalid-build-ref" => {
-                let field_outputs = NixValue::function_attrs(["self"], |arguments_1| {
-                    (Vec::<(&str, NixValue)>::new(), {
-                        let field_airlock = {
-                            let field_topology = NixValue::builtin("import")
-                                .call(add(
-                                    NixPath::from_source_text(
-                                        arguments_1
-                                            .clone()
-                                            .select("self")
-                                            .clone()
-                                            .select("outPath")
-                                            .into_expr::<String>(),
-                                    )
-                                    .as_expression(),
-                                    NixValue::from("/airlock/topology.nix"),
-                                ))
-                                .select("topology")
-                                .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                                .select_segments(["mkTopology"])
-                                .call(field(
-                                    ["templates", "airlock-template"],
-                                    NixValue::record([
-                                        ("import", NixValue::from(true)),
-                                        ("source", field(["build"], NixValue::from("../bad"))),
-                                    ]),
-                                ));
-
-                            field(["topology"], field_topology)
-                        };
-
-                        field(["airlock"], field_airlock)
-                    })
-                });
-
-                field(["outputs"], field_outputs)
-            }
-            "non-airlock-qrexec-service" => field(
-                ["outputs"],
-                NixValue::function_attrs(["self"], |arguments_1| {
-                    topology_schema_invalid_body(arguments_1)
-                }),
-            ),
-            "reserved-qrexec-service" => field(
-                ["outputs"],
-                NixValue::function_attrs(["self"], |arguments_1| {
-                    topology_schema_invalid_5(arguments_1)
-                }),
-            ),
-            "qrexec-allow-any-source" => field(
-                ["outputs"],
-                NixValue::function_attrs(["self"], |arguments_1| {
-                    topology_schema_invalid_3(arguments_1)
-                }),
-            ),
-            "qrexec-target-dom0" => field(
-                ["outputs"],
-                NixValue::function_attrs(["self"], |arguments_1| {
-                    topology_schema_invalid_2(arguments_1)
-                }),
-            ),
-            "nix-closure-with-template" => {
-                let field_outputs = NixValue::function_attrs(["self"], |arguments_1| {
-                    (Vec::<(&str, NixValue)>::new(), {
-                        let field_airlock = {
-                            let field_topology = NixValue::builtin("import")
-                                .call(add(
-                                    NixPath::from_source_text(
-                                        arguments_1
-                                            .clone()
-                                            .select("self")
-                                            .clone()
-                                            .select("outPath")
-                                            .into_expr::<String>(),
-                                    )
-                                    .as_expression(),
-                                    NixValue::from("/airlock/topology.nix"),
-                                ))
-                                .select("topology")
-                                .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                                .select_segments(["mkTopology"])
-                                .call(field(
-                                    ["domains", "bad"],
-                                    NixValue::record([
-                                        ("template", NixValue::from("airlock-template")),
-                                        ("backend", field(["type"], NixValue::from("nix-closure"))),
-                                    ]),
-                                ));
-
-                            field(["topology"], field_topology)
-                        };
-
-                        field(["airlock"], field_airlock)
-                    })
-                });
-
-                field(["outputs"], field_outputs)
-            }
-            "nix-closure-missing-system" => field(
-                ["outputs"],
-                NixValue::function_attrs(["self"], |arguments_1| {
-                    topology_schema_invalid_7(arguments_1)
-                }),
-            ),
-            "nix-closure-writable-store" => field(
-                ["outputs"],
-                NixValue::function_attrs(["self"], |arguments_1| {
-                    topology_schema_invalid_10(arguments_1)
-                }),
-            ),
-            "nix-closure-unsupported-store-device" => field(
-                ["outputs"],
-                NixValue::function_attrs(["self"], |arguments_1| {
-                    topology_schema_invalid_11(arguments_1)
-                }),
-            ),
-            "nix-closure-missing-root" => field(
-                ["outputs"],
-                NixValue::function_attrs(["self"], |arguments_1| {
-                    topology_schema_invalid_8(arguments_1)
-                }),
-            ),
-            "nix-closure-readonly-root" => field(
-                ["outputs"],
-                NixValue::function_attrs(["self"], |arguments_1| {
-                    topology_schema_invalid_9(arguments_1)
-                }),
-            ),
-            _ => return Err(format!("unknown invalid topology case {case}")),
-        };
-
-        Ok(argument_1)
-    }
-}
-
 /// Emit a valid schema example.
 pub(super) fn expression() -> NixValue {
     valid()
 }
 
-/// Emit a malformed schema example selected by the integration harness.
+/// Select the malformed topology input and apply the same schema import to every case.
 pub(super) fn invalid_expression(case: &str) -> Result<NixValue, String> {
-    invalid(case)
-}
-
-/// Build the topology schema invalid contribution using the caller supplied deferred values.
-fn topology_schema_invalid_body(
-    arguments_1: NixValue,
-) -> (Vec<(&'static str, NixValue)>, NixValue) {
-    (Vec::<(&str, NixValue)>::new(), {
-        let field_airlock = {
-            let field_topology = NixValue::builtin("import")
-                .call(add(
-                    NixPath::from_source_text(
-                        arguments_1
-                            .clone()
-                            .select("self")
-                            .clone()
-                            .select("outPath")
-                            .into_expr::<String>(),
-                    )
-                    .as_expression(),
-                    NixValue::from("/airlock/topology.nix"),
-                ))
-                .select("topology")
-                .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                .select_segments(["mkTopology"])
-                .call(field(
-                    ["qrexecPolicy", "rules"],
-                    NixValue::list([NixValue::record([
-                        ("service", NixValue::from("qubes.Filecopy")),
-                        ("source", NixValue::from("dom0")),
-                        ("target", NixValue::from("vault")),
-                        ("action", NixValue::from("allow")),
-                    ])]),
-                ));
-
-            field(["topology"], field_topology)
-        };
-
-        field(["airlock"], field_airlock)
-    })
-}
-
-/// Build the topology schema invalid contribution using the caller supplied deferred values.
-fn topology_schema_invalid_2(arguments_1: NixValue) -> (Vec<(&'static str, NixValue)>, NixValue) {
-    (Vec::<(&str, NixValue)>::new(), {
-        let field_airlock = {
-            let field_topology = NixValue::builtin("import")
-                .call(add(
-                    NixPath::from_source_text(
-                        arguments_1
-                            .clone()
-                            .select("self")
-                            .clone()
-                            .select("outPath")
-                            .into_expr::<String>(),
-                    )
-                    .as_expression(),
-                    NixValue::from("/airlock/topology.nix"),
-                ))
-                .select("topology")
-                .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                .select_segments(["mkTopology"])
-                .call(field(
-                    ["qrexecPolicy", "rules"],
-                    NixValue::list([NixValue::record([
-                        ("service", NixValue::from("airlock.PolicyProbe")),
-                        ("source", NixValue::from("sys-config-vault")),
-                        ("target", NixValue::from("dom0")),
-                        ("action", NixValue::from("allow")),
-                    ])]),
-                ));
-
-            field(["topology"], field_topology)
-        };
-
-        field(["airlock"], field_airlock)
-    })
-}
-
-/// Build the topology schema invalid contribution using the caller supplied deferred values.
-fn topology_schema_invalid_3(arguments_1: NixValue) -> (Vec<(&'static str, NixValue)>, NixValue) {
-    (Vec::<(&str, NixValue)>::new(), {
-        let field_airlock = {
-            let field_topology = NixValue::builtin("import")
-                .call(add(
-                    NixPath::from_source_text(
-                        arguments_1
-                            .clone()
-                            .select("self")
-                            .clone()
-                            .select("outPath")
-                            .into_expr::<String>(),
-                    )
-                    .as_expression(),
-                    NixValue::from("/airlock/topology.nix"),
-                ))
-                .select("topology")
-                .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                .select_segments(["mkTopology"])
-                .call(field(
-                    ["qrexecPolicy", "rules"],
-                    NixValue::list([NixValue::record([
-                        ("service", NixValue::from("airlock.PolicyProbe")),
-                        ("source", NixValue::from("@anyvm")),
-                        ("target", NixValue::from("sys-config-vault")),
-                        ("action", NixValue::from("allow")),
-                    ])]),
-                ));
-
-            field(["topology"], field_topology)
-        };
-
-        field(["airlock"], field_airlock)
-    })
-}
-
-/// Build the topology schema invalid contribution using the caller supplied deferred values.
-fn topology_schema_invalid_4(arguments_1: NixValue) -> (Vec<(&'static str, NixValue)>, NixValue) {
-    (Vec::<(&str, NixValue)>::new(), {
-        let field_airlock = {
-            let field_topology = NixValue::builtin("import")
-                .call(add(
-                    NixPath::from_source_text(
-                        arguments_1
-                            .clone()
-                            .select("self")
-                            .clone()
-                            .select("outPath")
-                            .into_expr::<String>(),
-                    )
-                    .as_expression(),
-                    NixValue::from("/airlock/topology.nix"),
-                ))
-                .select("topology")
-                .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                .select_segments(["mkTopology"])
-                .call(field(
-                    ["domains", "bad"],
-                    NixValue::record([
-                        ("template", NixValue::from("airlock-template")),
-                        (
-                            "devices",
-                            field(
-                                ["pci"],
-                                NixValue::list([NixValue::record([
-                                    ("id", NixValue::from("00_14.0")),
-                                    ("mode", NixValue::from("manual")),
-                                ])]),
-                            ),
+    let argument: fn(NixValue) -> NixValue = match case {
+        "missing-appvm-template" => |_| field(["domains", "bad", "label"], NixValue::from("green")),
+        "invalid-label" => |_| {
+            field(
+                ["domains", "bad"],
+                NixValue::record([
+                    ("template", NixValue::from("airlock-template")),
+                    ("label", NixValue::from("clear")),
+                ]),
+            )
+        },
+        "unknown-option" => |_| {
+            field(
+                ["domains", "bad"],
+                NixValue::record([
+                    ("template", NixValue::from("airlock-template")),
+                    ("servies", NixValue::record(Vec::<(&str, NixValue)>::new())),
+                ]),
+            )
+        },
+        "invalid-pci-device-id" => |_| {
+            field(
+                ["domains", "bad"],
+                NixValue::record([
+                    ("template", NixValue::from("airlock-template")),
+                    (
+                        "devices",
+                        field(
+                            ["pci"],
+                            NixValue::list([field(["id"], NixValue::from("../bad"))]),
                         ),
-                    ]),
-                ));
+                    ),
+                ]),
+            )
+        },
+        "invalid-pci-assignment-mode" => |_| {
+            field(
+                ["domains", "bad"],
+                NixValue::record([
+                    ("template", NixValue::from("airlock-template")),
+                    (
+                        "devices",
+                        field(
+                            ["pci"],
+                            NixValue::list([NixValue::record([
+                                ("id", NixValue::from("00_14.0")),
+                                ("mode", NixValue::from("manual")),
+                            ])]),
+                        ),
+                    ),
+                ]),
+            )
+        },
+        "template-import-without-source" => |_| {
+            field(
+                ["templates", "airlock-template", "import"],
+                NixValue::from(true),
+            )
+        },
+        "template-source-and-source-ref" => |arguments_1| {
+            let field_templates = {
+                let field_airlock_template = NixValue::record([
+                    ("import", NixValue::from(true)),
+                    (
+                        "source",
+                        add(
+                            NixPath::from_source_text(
+                                arguments_1
+                                    .clone()
+                                    .select("self")
+                                    .clone()
+                                    .select("outPath")
+                                    .into_expr::<String>(),
+                            )
+                            .as_expression(),
+                            NixValue::from("/template-source"),
+                        ),
+                    ),
+                    (
+                        "sourceRef",
+                        field(["build"], NixValue::from("packages.x86_64-linux.template")),
+                    ),
+                ]);
 
-            field(["topology"], field_topology)
-        };
+                field(["airlock-template"], field_airlock_template)
+            };
 
-        field(["airlock"], field_airlock)
-    })
-}
-
-/// Build the topology schema invalid contribution using the caller supplied deferred values.
-fn topology_schema_invalid_5(arguments_1: NixValue) -> (Vec<(&'static str, NixValue)>, NixValue) {
-    (Vec::<(&str, NixValue)>::new(), {
-        let field_airlock = {
-            let field_topology = NixValue::builtin("import")
-                .call(add(
-                    NixPath::from_source_text(
-                        arguments_1
-                            .clone()
-                            .select("self")
-                            .clone()
-                            .select("outPath")
-                            .into_expr::<String>(),
-                    )
-                    .as_expression(),
-                    NixValue::from("/airlock/topology.nix"),
-                ))
-                .select("topology")
-                .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                .select_segments(["mkTopology"])
-                .call(field(
-                    ["qrexecPolicy", "rules"],
-                    NixValue::list([NixValue::record([
-                        ("service", NixValue::from("airlock.Config.ArchiveCandidate")),
-                        ("source", NixValue::from("dom0")),
-                        ("target", NixValue::from("sys-config-vault")),
-                        ("action", NixValue::from("allow")),
-                    ])]),
-                ));
-
-            field(["topology"], field_topology)
-        };
-
-        field(["airlock"], field_airlock)
-    })
-}
-
-/// Build the topology schema invalid contribution using the caller supplied deferred values.
-fn topology_schema_invalid_6(arguments_1: NixValue) -> (Vec<(&'static str, NixValue)>, NixValue) {
-    (Vec::<(&str, NixValue)>::new(), {
-        let field_airlock = {
-            let field_topology = NixValue::builtin("import")
-                .call(add(
-                    NixPath::from_source_text(
-                        arguments_1
-                            .clone()
-                            .select("self")
-                            .clone()
-                            .select("outPath")
-                            .into_expr::<String>(),
-                    )
-                    .as_expression(),
-                    NixValue::from("/airlock/topology.nix"),
-                ))
-                .select("topology")
-                .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                .select_segments(["mkTopology"])
-                .call({
-                    let field_templates = {
-                        let field_airlock_template = NixValue::record([
-                            ("import", NixValue::from(true)),
-                            (
-                                "source",
-                                add(
-                                    NixPath::from_source_text(
-                                        arguments_1
-                                            .clone()
-                                            .select("self")
-                                            .clone()
-                                            .select("outPath")
-                                            .into_expr::<String>(),
-                                    )
-                                    .as_expression(),
-                                    NixValue::from("/template-source"),
-                                ),
-                            ),
+            field(["templates"], field_templates)
+        },
+        "template-invalid-build-ref" => |_| {
+            field(
+                ["templates", "airlock-template"],
+                NixValue::record([
+                    ("import", NixValue::from(true)),
+                    ("source", field(["build"], NixValue::from("../bad"))),
+                ]),
+            )
+        },
+        "non-airlock-qrexec-service" => |_| {
+            field(
+                ["qrexecPolicy", "rules"],
+                NixValue::list([NixValue::record([
+                    ("service", NixValue::from("qubes.Filecopy")),
+                    ("source", NixValue::from("dom0")),
+                    ("target", NixValue::from("vault")),
+                    ("action", NixValue::from("allow")),
+                ])]),
+            )
+        },
+        "reserved-qrexec-service" => |_| {
+            field(
+                ["qrexecPolicy", "rules"],
+                NixValue::list([NixValue::record([
+                    ("service", NixValue::from("airlock.Config.ArchiveCandidate")),
+                    ("source", NixValue::from("dom0")),
+                    ("target", NixValue::from("sys-config-vault")),
+                    ("action", NixValue::from("allow")),
+                ])]),
+            )
+        },
+        "qrexec-allow-any-source" => |_| {
+            field(
+                ["qrexecPolicy", "rules"],
+                NixValue::list([NixValue::record([
+                    ("service", NixValue::from("airlock.PolicyProbe")),
+                    ("source", NixValue::from("@anyvm")),
+                    ("target", NixValue::from("sys-config-vault")),
+                    ("action", NixValue::from("allow")),
+                ])]),
+            )
+        },
+        "qrexec-target-dom0" => |_| {
+            field(
+                ["qrexecPolicy", "rules"],
+                NixValue::list([NixValue::record([
+                    ("service", NixValue::from("airlock.PolicyProbe")),
+                    ("source", NixValue::from("sys-config-vault")),
+                    ("target", NixValue::from("dom0")),
+                    ("action", NixValue::from("allow")),
+                ])]),
+            )
+        },
+        "nix-closure-with-template" => |_| {
+            field(
+                ["domains", "bad"],
+                NixValue::record([
+                    ("template", NixValue::from("airlock-template")),
+                    ("backend", field(["type"], NixValue::from("nix-closure"))),
+                ]),
+            )
+        },
+        "nix-closure-missing-system" => |_| {
+            field(
+                ["domains", "bad", "backend"],
+                NixValue::record([
+                    ("type", NixValue::from("nix-closure")),
+                    ("kernel", field(["name"], NixValue::from("6.12.64-1.fc41"))),
+                    (
+                        "root",
+                        field(
+                            ["sourceRef", "build"],
+                            NixValue::from("packages.x86_64-linux.bad-root"),
+                        ),
+                    ),
+                    (
+                        "store",
+                        field(
+                            ["sourceRef", "build"],
+                            NixValue::from("packages.x86_64-linux.bad-store"),
+                        ),
+                    ),
+                ]),
+            )
+        },
+        "nix-closure-writable-store" => |_| {
+            field(
+                ["domains", "bad", "backend"],
+                NixValue::record([
+                    ("type", NixValue::from("nix-closure")),
+                    (
+                        "system",
+                        field(
+                            ["sourceRef", "build"],
+                            NixValue::from("nixosConfigurations.bad.config.system.build.toplevel"),
+                        ),
+                    ),
+                    ("kernel", field(["name"], NixValue::from("6.12.64-1.fc41"))),
+                    (
+                        "root",
+                        field(
+                            ["sourceRef", "build"],
+                            NixValue::from("packages.x86_64-linux.bad-root"),
+                        ),
+                    ),
+                    (
+                        "store",
+                        NixValue::record([
                             (
                                 "sourceRef",
-                                field(["build"], NixValue::from("packages.x86_64-linux.template")),
+                                field(["build"], NixValue::from("packages.x86_64-linux.bad-store")),
                             ),
-                        ]);
-
-                        field(["airlock-template"], field_airlock_template)
-                    };
-
-                    field(["templates"], field_templates)
-                });
-
-            field(["topology"], field_topology)
-        };
-
-        field(["airlock"], field_airlock)
-    })
-}
-
-/// Build the topology schema invalid contribution using the caller supplied deferred values.
-fn topology_schema_invalid_7(arguments_1: NixValue) -> (Vec<(&'static str, NixValue)>, NixValue) {
-    (Vec::<(&str, NixValue)>::new(), {
-        let field_airlock = {
-            let field_topology = NixValue::builtin("import")
-                .call(add(
-                    NixPath::from_source_text(
-                        arguments_1
-                            .clone()
-                            .select("self")
-                            .clone()
-                            .select("outPath")
-                            .into_expr::<String>(),
-                    )
-                    .as_expression(),
-                    NixValue::from("/airlock/topology.nix"),
-                ))
-                .select("topology")
-                .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                .select_segments(["mkTopology"])
-                .call({
-                    let field_domains = {
-                        let field_bad = {
-                            let field_backend = NixValue::record([
-                                ("type", NixValue::from("nix-closure")),
-                                ("kernel", field(["name"], NixValue::from("6.12.64-1.fc41"))),
-                                (
-                                    "root",
-                                    field(
-                                        ["sourceRef", "build"],
-                                        NixValue::from("packages.x86_64-linux.bad-root"),
-                                    ),
-                                ),
-                                (
-                                    "store",
-                                    field(
-                                        ["sourceRef", "build"],
-                                        NixValue::from("packages.x86_64-linux.bad-store"),
-                                    ),
-                                ),
-                            ]);
-
-                            field(["backend"], field_backend)
-                        };
-
-                        field(["bad"], field_bad)
-                    };
-
-                    field(["domains"], field_domains)
-                });
-
-            field(["topology"], field_topology)
-        };
-
-        field(["airlock"], field_airlock)
-    })
-}
-
-/// Build the topology schema invalid contribution using the caller supplied deferred values.
-fn topology_schema_invalid_8(arguments_1: NixValue) -> (Vec<(&'static str, NixValue)>, NixValue) {
-    (Vec::<(&str, NixValue)>::new(), {
-        let field_airlock =
-            {
-                let field_topology = NixValue::builtin("import")
-                .call(add(
-                    NixPath::from_source_text(
-                        arguments_1
-                            .clone()
-                            .select("self")
-                            .clone()
-                            .select("outPath")
-                            .into_expr::<String>(),
-                    )
-                    .as_expression(),
-                    NixValue::from("/airlock/topology.nix"),
-                )).select("topology").call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                .select_segments(["mkTopology"])
-                .call({
-                    let field_domains = {
-                        let field_bad = {
-                            let field_backend = NixValue::record([
-                                ("type", NixValue::from("nix-closure")),
-                                (
-                                    "system",
-                                    field(
-                                        ["sourceRef", "build"],
-                                        NixValue::from(
-                                            "nixosConfigurations.bad.config.system.build.toplevel",
-                                        ),
-                                    ),
-                                ),
-                                ("kernel", field(["name"], NixValue::from("6.12.64-1.fc41"))),
-                                (
-                                    "store",
-                                    field(
-                                        ["sourceRef", "build"],
-                                        NixValue::from("packages.x86_64-linux.bad-store"),
-                                    ),
-                                ),
-                            ]);
-
-                            field(["backend"], field_backend)
-                        };
-
-                        field(["bad"], field_bad)
-                    };
-
-                    field(["domains"], field_domains)
-                });
-
-                field(["topology"], field_topology)
-            };
-
-        field(["airlock"], field_airlock)
-    })
-}
-
-/// Build the topology schema invalid contribution using the caller supplied deferred values.
-fn topology_schema_invalid_9(arguments_1: NixValue) -> (Vec<(&'static str, NixValue)>, NixValue) {
-    (Vec::<(&str, NixValue)>::new(), {
-        let field_airlock = {
-            let field_topology = {
-                let argument_1 = {
-                    let field_domains = {
-                        let field_bad = {
-                            let field_backend = NixValue::record([
-                                ("type", NixValue::from("nix-closure")),
-                                (
-                                    "system",
-                                    field(
-                                        ["sourceRef", "build"],
-                                        NixValue::from(
-                                            "nixosConfigurations.bad.config.system.build.toplevel",
-                                        ),
-                                    ),
-                                ),
-                                ("kernel", field(["name"], NixValue::from("6.12.64-1.fc41"))),
-                                (
-                                    "root",
-                                    NixValue::record([
-                                        (
-                                            "sourceRef",
-                                            field(
-                                                ["build"],
-                                                NixValue::from("packages.x86_64-linux.bad-root"),
-                                            ),
-                                        ),
-                                        ("readOnly", NixValue::from(true)),
-                                    ]),
-                                ),
-                                (
-                                    "store",
-                                    field(
-                                        ["sourceRef", "build"],
-                                        NixValue::from("packages.x86_64-linux.bad-store"),
-                                    ),
-                                ),
-                            ]);
-
-                            field(["backend"], field_backend)
-                        };
-
-                        field(["bad"], field_bad)
-                    };
-
-                    field(["domains"], field_domains)
-                };
-
-                NixValue::builtin("import")
-                    .call(add(
-                        NixPath::from_source_text(
-                            arguments_1
-                                .clone()
-                                .select("self")
-                                .clone()
-                                .select("outPath")
-                                .into_expr::<String>(),
-                        )
-                        .as_expression(),
-                        NixValue::from("/airlock/topology.nix"),
-                    ))
-                    .select("topology")
-                    .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                    .select_segments(["mkTopology"])
-                    .call(argument_1)
-            };
-
-            field(["topology"], field_topology)
-        };
-
-        field(["airlock"], field_airlock)
-    })
-}
-
-/// Build the topology schema invalid contribution using the caller supplied deferred values.
-fn topology_schema_invalid_10(arguments_1: NixValue) -> (Vec<(&'static str, NixValue)>, NixValue) {
-    (Vec::<(&str, NixValue)>::new(), {
-        let field_airlock = {
-            let field_topology = {
-                let argument_1 = {
-                    let field_domains = {
-                        let field_bad = {
-                            let field_backend = NixValue::record([
-                                ("type", NixValue::from("nix-closure")),
-                                (
-                                    "system",
-                                    field(
-                                        ["sourceRef", "build"],
-                                        NixValue::from(
-                                            "nixosConfigurations.bad.config.system.build.toplevel",
-                                        ),
-                                    ),
-                                ),
-                                ("kernel", field(["name"], NixValue::from("6.12.64-1.fc41"))),
-                                (
-                                    "root",
-                                    field(
-                                        ["sourceRef", "build"],
-                                        NixValue::from("packages.x86_64-linux.bad-root"),
-                                    ),
-                                ),
-                                (
-                                    "store",
-                                    NixValue::record([
-                                        (
-                                            "sourceRef",
-                                            field(
-                                                ["build"],
-                                                NixValue::from("packages.x86_64-linux.bad-store"),
-                                            ),
-                                        ),
-                                        ("readOnly", NixValue::from(false)),
-                                    ]),
-                                ),
-                            ]);
-
-                            field(["backend"], field_backend)
-                        };
-
-                        field(["bad"], field_bad)
-                    };
-
-                    field(["domains"], field_domains)
-                };
-
-                NixValue::builtin("import")
-                    .call(add(
-                        NixPath::from_source_text(
-                            arguments_1
-                                .clone()
-                                .select("self")
-                                .clone()
-                                .select("outPath")
-                                .into_expr::<String>(),
-                        )
-                        .as_expression(),
-                        NixValue::from("/airlock/topology.nix"),
-                    ))
-                    .select("topology")
-                    .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                    .select_segments(["mkTopology"])
-                    .call(argument_1)
-            };
-
-            field(["topology"], field_topology)
-        };
-
-        field(["airlock"], field_airlock)
-    })
-}
-
-/// Build the topology schema invalid contribution using the caller supplied deferred values.
-fn topology_schema_invalid_11(arguments_1: NixValue) -> (Vec<(&'static str, NixValue)>, NixValue) {
-    (Vec::<(&str, NixValue)>::new(), {
-        let field_airlock = {
-            let field_topology = {
-                let argument_1 = {
-                    let field_domains = {
-                        let field_bad = {
-                            let field_backend = NixValue::record([
-                                ("type", NixValue::from("nix-closure")),
-                                (
-                                    "system",
-                                    field(
-                                        ["sourceRef", "build"],
-                                        NixValue::from(
-                                            "nixosConfigurations.bad.config.system.build.toplevel",
-                                        ),
-                                    ),
-                                ),
-                                ("kernel", field(["name"], NixValue::from("6.12.64-1.fc41"))),
-                                (
-                                    "root",
-                                    field(
-                                        ["sourceRef", "build"],
-                                        NixValue::from("packages.x86_64-linux.bad-root"),
-                                    ),
-                                ),
-                                (
-                                    "store",
-                                    NixValue::record([
-                                        (
-                                            "sourceRef",
-                                            field(
-                                                ["build"],
-                                                NixValue::from("packages.x86_64-linux.bad-store"),
-                                            ),
-                                        ),
-                                        ("device", NixValue::from("/dev/xvdf")),
-                                    ]),
-                                ),
-                            ]);
-
-                            field(["backend"], field_backend)
-                        };
-
-                        field(["bad"], field_bad)
-                    };
-
-                    field(["domains"], field_domains)
-                };
-
-                NixValue::builtin("import")
-                    .call(add(
-                        NixPath::from_source_text(
-                            arguments_1
-                                .clone()
-                                .select("self")
-                                .clone()
-                                .select("outPath")
-                                .into_expr::<String>(),
-                        )
-                        .as_expression(),
-                        NixValue::from("/airlock/topology.nix"),
-                    ))
-                    .select("topology")
-                    .call(arguments_1.clone().select("self.inputs.nixpkgs.lib"))
-                    .select_segments(["mkTopology"])
-                    .call(argument_1)
-            };
-
-            field(["topology"], field_topology)
-        };
-
-        field(["airlock"], field_airlock)
-    })
+                            ("readOnly", NixValue::from(false)),
+                        ]),
+                    ),
+                ]),
+            )
+        },
+        "nix-closure-unsupported-store-device" => |_| {
+            field(
+                ["domains", "bad", "backend"],
+                NixValue::record([
+                    ("type", NixValue::from("nix-closure")),
+                    (
+                        "system",
+                        field(
+                            ["sourceRef", "build"],
+                            NixValue::from("nixosConfigurations.bad.config.system.build.toplevel"),
+                        ),
+                    ),
+                    ("kernel", field(["name"], NixValue::from("6.12.64-1.fc41"))),
+                    (
+                        "root",
+                        field(
+                            ["sourceRef", "build"],
+                            NixValue::from("packages.x86_64-linux.bad-root"),
+                        ),
+                    ),
+                    (
+                        "store",
+                        NixValue::record([
+                            (
+                                "sourceRef",
+                                field(["build"], NixValue::from("packages.x86_64-linux.bad-store")),
+                            ),
+                            ("device", NixValue::from("/dev/xvdf")),
+                        ]),
+                    ),
+                ]),
+            )
+        },
+        "nix-closure-missing-root" => |_| {
+            field(
+                ["domains", "bad", "backend"],
+                NixValue::record([
+                    ("type", NixValue::from("nix-closure")),
+                    (
+                        "system",
+                        field(
+                            ["sourceRef", "build"],
+                            NixValue::from("nixosConfigurations.bad.config.system.build.toplevel"),
+                        ),
+                    ),
+                    ("kernel", field(["name"], NixValue::from("6.12.64-1.fc41"))),
+                    (
+                        "store",
+                        field(
+                            ["sourceRef", "build"],
+                            NixValue::from("packages.x86_64-linux.bad-store"),
+                        ),
+                    ),
+                ]),
+            )
+        },
+        "nix-closure-readonly-root" => |_| {
+            field(
+                ["domains", "bad", "backend"],
+                NixValue::record([
+                    ("type", NixValue::from("nix-closure")),
+                    (
+                        "system",
+                        field(
+                            ["sourceRef", "build"],
+                            NixValue::from("nixosConfigurations.bad.config.system.build.toplevel"),
+                        ),
+                    ),
+                    ("kernel", field(["name"], NixValue::from("6.12.64-1.fc41"))),
+                    (
+                        "root",
+                        NixValue::record([
+                            (
+                                "sourceRef",
+                                field(["build"], NixValue::from("packages.x86_64-linux.bad-root")),
+                            ),
+                            ("readOnly", NixValue::from(true)),
+                        ]),
+                    ),
+                    (
+                        "store",
+                        field(
+                            ["sourceRef", "build"],
+                            NixValue::from("packages.x86_64-linux.bad-store"),
+                        ),
+                    ),
+                ]),
+            )
+        },
+        _ => return Err(format!("unknown invalid topology case {case}")),
+    };
+    let outputs = NixValue::function_attrs(["self"], |inputs| {
+        let root = NixPath::from_source_text(
+            inputs
+                .clone()
+                .select("self")
+                .select("outPath")
+                .into_expr::<String>(),
+        );
+        let topology = NixValue::builtin("import")
+            .call(add(
+                root.as_expression(),
+                NixValue::from("/airlock/topology.nix"),
+            ))
+            .select("topology")
+            .call(inputs.clone().select("self.inputs.nixpkgs.lib"))
+            .select_segments(["mkTopology"])
+            .call(argument(inputs));
+        (
+            Vec::<(&str, NixValue)>::new(),
+            field(["airlock", "topology"], topology),
+        )
+    });
+    Ok(field(["outputs"], outputs))
 }
 
 /// Build the topology schema valid contribution using the caller supplied deferred values.
