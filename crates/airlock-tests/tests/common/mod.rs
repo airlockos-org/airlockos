@@ -6,7 +6,8 @@ pub mod peers;
 
 pub mod desktop;
 
-use airlock_vm_service::support::{self, Input, Output};
+pub use airlock_tests::process::{json, run};
+use airlock_vm_service::support::Output;
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
@@ -136,11 +137,6 @@ pub fn peer_link(directory: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Run a child with bounded pipes, process-group cleanup and a finite deadline.
-pub fn run(command: &mut Command, input: Option<Vec<u8>>) -> Result<Output> {
-    support::run(command, input.map(Input::bytes), Duration::from_secs(30))
-}
-
 /// Supply a complete archive as a regular file so an early rejection can retain its real exit status and diagnostics.
 pub fn run_file(command: &mut Command, bytes: &[u8]) -> Result<Output> {
     use std::io::{Seek, Write};
@@ -156,11 +152,6 @@ pub fn run_file(command: &mut Command, bytes: &[u8]) -> Result<Output> {
         stdout: fs::read(temporary.path().join("stdout.log"))?,
         stderr: fs::read(temporary.path().join("stderr.log"))?,
     })
-}
-
-/// Decode a successful process reply and retain its diagnostics on failure.
-pub fn json(command: &mut Command, input: Option<Vec<u8>>) -> Result<serde_json::Value> {
-    serde_json::from_slice(&run(command, input)?.checked()?).context("decode native reply")
 }
 
 /// Poll observable state, with a bounded deadline instead of a fixed scheduling assumption.
