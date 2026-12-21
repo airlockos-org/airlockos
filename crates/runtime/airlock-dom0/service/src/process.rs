@@ -74,8 +74,16 @@ pub(crate) struct SavedHostBoot<'a>(airlock_deployment_core::host::BoundBoot<'a>
 
 impl SavedHostBoot<'_> {
     /// Journal the same binding that the verified storage command will require on disk.
-    pub(crate) fn digest(&self) -> Result<airlock_nix_core::identity::LockHash> {
-        Ok(self.0.digest().parse()?)
+    pub(crate) fn digest_for(
+        &self,
+        intent: &crate::model::DeploymentIntent,
+    ) -> Result<airlock_nix_core::identity::LockHash> {
+        let target = crate::state::deployment_target(&intent.release, &intent.release_fingerprint)?;
+        let digest = self
+            .0
+            .digest_for(intent.id.as_str(), &target)
+            .context("saved boot binding belongs to a different deployment")?;
+        Ok(digest.parse()?)
     }
 }
 

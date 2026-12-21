@@ -173,11 +173,18 @@ impl BoundBoot<'_> {
     /// Canonical identity shared by the journal and the storage command.
     pub closed spec fn binding_digest(&self) -> Seq<char> { self.digest@ }
 
-    /// Record this exact digest before dispatching the switch.
-    pub fn digest(&self) -> (hash: &str)
-        ensures hash@ == self.binding_digest(),
-    { self.digest.as_str() }
-
+    /// Only the attempt and fingerprinted target that produced this binding may journal it.
+    pub fn digest_for(&self, attempt: &str, target: &str) -> (out: Option<&str>)
+        ensures
+            out.is_some() == (attempt@ == self@.1 && target@ == self@.2),
+            out.is_some() ==> out.unwrap()@ == self.binding_digest(),
+    {
+        if self.request.attempt.as_str() == attempt && self.request.target.as_str() == target {
+            Some(self.digest.as_str())
+        } else {
+            None
+        }
+    }
 
     /// Return the same approved storage helper that acknowledged the binding.
     pub fn program(&self) -> (s: &str)

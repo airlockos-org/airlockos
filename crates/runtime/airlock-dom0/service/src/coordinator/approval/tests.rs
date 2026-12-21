@@ -1913,6 +1913,15 @@ fn configuration_requests() -> Result<()> {
             .enter_configuration(&fixture.coordinator, &mut deployment, &mut lock)
             .is_err()
     );
+    for phase in [Phase::Complete, Phase::RebootRequired] {
+        assert!(
+            fixture
+                .coordinator
+                .publish_phase(&mut deployment, phase, &mut lock)
+                .is_err()
+        );
+        assert_eq!(deployment.record().progress.phase, Phase::Preflight);
+    }
     let mut dispatch = durable.begin(deployment.record())?;
     assert!(
         dispatch

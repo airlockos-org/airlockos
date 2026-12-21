@@ -358,6 +358,9 @@ fn host_selection_requires_verified_guests_and_their_saved_generations() {
     };
     assert!(saved(&stale, "attempt", target, &pins).is_none());
     let selected = saved(&observed(), "attempt", target, &pins).unwrap();
+    assert_eq!(selected.digest_for("attempt", target), Some("binding"));
+    assert!(selected.digest_for("other", target).is_none());
+    assert!(selected.digest_for("attempt", "other").is_none());
     let mut expected = args;
     expected.pop();
     expected[2] = "select".into();

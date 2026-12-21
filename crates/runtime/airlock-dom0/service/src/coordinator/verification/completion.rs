@@ -19,7 +19,7 @@ pub(in crate::coordinator) struct VerifiedDeployment {
 
 impl VerifiedDeployment {
     /// Bind the observations returned by verification to the booted release and dom0.
-    pub(super) fn observe(
+    pub(in crate::coordinator) fn observe(
         &self,
         coordinator: &Coordinator,
         release: &Release,
@@ -115,19 +115,5 @@ impl Coordinator {
             boot,
             observed,
         })
-    }
-
-    /// Publish success and enable maintenance only after rechecking completion evidence.
-    pub(in crate::coordinator) fn complete_deployment(
-        &self,
-        release: &Release,
-        deployment: &mut Deployment,
-        lock: &mut MachineLock,
-        verified: &VerifiedDeployment,
-    ) -> Result<()> {
-        release.recheck()?;
-        let phase = verified.observe(self, release, deployment)?;
-        self.publish_phase(deployment, phase, lock)?;
-        self.record_verified(release, deployment, verified)
     }
 }

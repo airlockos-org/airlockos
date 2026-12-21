@@ -67,6 +67,33 @@ impl Coordinator {
         phase: Phase,
         lock: &mut MachineLock,
     ) -> Result<()> {
+        ensure!(
+            !phase.verified(),
+            "verified phase requires completion evidence"
+        );
+        self.write_phase(deployment, phase, lock)
+    }
+
+    /// Publish success and enable maintenance only after rechecking completion evidence.
+    pub(super) fn complete_deployment(
+        &self,
+        release: &Release,
+        deployment: &mut Deployment,
+        lock: &mut MachineLock,
+        verified: &verification::VerifiedDeployment,
+    ) -> Result<()> {
+        release.recheck()?;
+        let phase = verified.observe(self, release, deployment)?;
+        self.write_phase(deployment, phase, lock)?;
+        self.record_verified(release, deployment, verified)
+    }
+
+    fn write_phase(
+        &self,
+        deployment: &mut Deployment,
+        phase: Phase,
+        lock: &mut MachineLock,
+    ) -> Result<()> {
         deployment.progress_mut().phase = phase;
         lock.update(phase, Some(&deployment.intent().id))?;
         self.journal().persist(deployment.record())
@@ -87,7 +114,13 @@ impl Coordinator {
         deployment: &mut Deployment,
         saved: crate::process::SavedHostBoot<'a>,
     ) -> Result<JournaledBoot<'a>> {
-        deployment.progress_mut().details.boot_binding = Some(saved.digest()?);
+        ensure!(
+            deployment.record().progress.phase == Phase::HostBootSelection
+                && deployment.record().progress.details.boot_binding.is_none(),
+            "boot selection requires an unarmed deployment journal"
+        );
+        let digest = saved.digest_for(deployment.intent())?;
+        deployment.progress_mut().details.boot_binding = Some(digest);
         self.journal().persist(deployment.record())?;
         Ok(JournaledBoot { saved })
     }

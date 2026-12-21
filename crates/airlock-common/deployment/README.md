@@ -6,6 +6,12 @@ requests for configuration, storage and VM lifecycle changes. It performs no I/O
 [Machine planning](../machine-planning/README.md) independently calculates required
 effects; a required effect acquires no permission merely by being planned.
 
+The [activation engine](src/engine.rs) sequences fresh deployment, resume and
+rollback. It advances on acknowledgments from the [dom0 interpreter](../../runtime/airlock-dom0/service/src/coordinator/activation.rs).
+After a crash, [recovery](src/recovery.rs) checks the journal and the selected
+release before choosing verification or a new authorized attempt. An uncertain
+boot selection leaves the recorded binding available to recovery.
+
 The coordinator's [approval adapter](../../runtime/airlock-dom0/service/src/coordinator/approval.rs)
 authenticates records and carries owned authority from a reviewed plan through
 durable publication to the Qubes adapter. Authority values cannot be cloned or

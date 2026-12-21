@@ -97,9 +97,18 @@
 //! publication succeeds, then `ApprovalSaved` after the required approval update
 //! succeeds. For administrative/review-disabled policies no approval
 //! projection is required. Publication errors emit interruption and return no token.
-//! `activate` calls `begin` before external execution and its caller reports verified
-//! completion or uncertainty. The intent binding hashes the entire preflight record,
+//! [`engine::Engine::begin`] consumes readiness before the first command.
+//! The intent binding hashes the entire preflight record,
 //! including attempt, candidate, baseline, operation authority and effect plan.
+//!
+//! The [activation engine](engine) owns the order of effects for fresh attempts,
+//! resumes and rollbacks. Every transition satisfies `valid_step` for the optional
+//! work fixed at preflight. Only acknowledgment of the binding journal
+//! permits boot selection. A lost reply from that barrier onward leaves recovery
+//! in charge of the durable outcome. Only acknowledged outcome publication reaches
+//! `Done`. The dom0 adapter supplies the route, checks the outstanding command at
+//! resource dispatch and reports evidence from actual I/O. These adapter duties
+//! remain outside the transition proof.
 //!
 //! `Targets::reviewed` calls the full review predicate and checks every lifecycle
 //! target against both the plan's affected VMs and the original approved scope.
