@@ -92,12 +92,10 @@ pub(super) fn format(
         .timestamp
         .filter(|time| *time > 0)
         .context("invalid boot timestamp")?;
-    let date = command(
-        "date",
-        &["-u", "-d", &format!("@{timestamp}"), "+%Y-%m-%d_%H:%M"],
-        None,
+    let date = time::OffsetDateTime::from_unix_timestamp(timestamp.try_into()?)?.format(
+        &time::format_description::parse_borrowed::<2>("[year]-[month]-[day]_[hour]:[minute]")?,
     )?;
-    let label = format!("{}-{}", date.trim(), &revision_text[..7]);
+    let label = format!("{date}-{short}", short = &revision_text[..7]);
     let mut lines = vec![
         format!(
             "title Airlock ({}{label})",
@@ -432,4 +430,22 @@ pub(super) fn configure_menu(
         default: name.into(),
         entries: selected,
     }))
+}
+
+#[test]
+fn boot_label_uses_utc_and_rejects_invalid_timestamps() -> Result<()> {
+    let label = |timestamp| {
+        let source = BootSource {
+            revision: "abcdef0123456789abcdef0123456789abcdef01".parse()?,
+            timestamp: Some(timestamp),
+        };
+        format("", 1, "normal", "/nix/store/system", Some(&source))
+    };
+    assert_eq!(
+        label(86_400)?.lines().next(),
+        Some("title Airlock (1970-01-02_00:00-abcdef0)")
+    );
+    assert!(label(0).is_err());
+    assert!(label(u64::MAX).is_err());
+    Ok(())
 }
