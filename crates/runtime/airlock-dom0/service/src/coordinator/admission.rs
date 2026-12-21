@@ -34,6 +34,40 @@ struct Admission {
     release_fingerprint: ReleaseFingerprint,
 }
 
+pub(super) fn expected_guests(
+    r: &Release,
+    roots: &BTreeMap<GuestName, RootDescriptor>,
+) -> Result<BTreeMap<GuestName, ExpectedAdmission>> {
+    let mut guests = BTreeMap::new();
+    for (name, d) in &r.topology.domains {
+        if d.backend.hermit().is_some() {
+            continue;
+        }
+        let native = d.backend.nixos()?;
+        guests.insert(
+            name.clone(),
+            ExpectedAdmission {
+                domain: name.clone(),
+                system: d.backend.system.source.clone(),
+                closure_source: native.store.source.clone(),
+                root_source: native.root.source.clone(),
+                kernel_name: native.kernel.name.clone(),
+                source_revision: r.manifest.revision.clone(),
+                lock_hash: r.manifest.lock_hash.clone(),
+                root_artifact: roots
+                    .get(name)
+                    .context("candidate root inventory differs from domains")?
+                    .clone(),
+            },
+        );
+    }
+    ensure!(
+        guests.len() == roots.len(),
+        "candidate root inventory differs from domains"
+    );
+    Ok(guests)
+}
+
 impl Coordinator {
     fn admission_state(&self) -> Result<AdmissionState> {
         let latest: Option<Record> = self.current()?;
@@ -72,16 +106,7 @@ impl Coordinator {
         );
         let roots: BTreeMap<GuestName, RootDescriptor> =
             state::read(&r.path.join("root-artifacts.json"))?;
-        ensure!(
-            roots.keys().collect::<BTreeSet<_>>()
-                == r.topology
-                    .domains
-                    .iter()
-                    .filter(|(_, d)| d.backend.hermit().is_none())
-                    .map(|(name, _)| name)
-                    .collect(),
-            "candidate root inventory differs from domains"
-        );
+        let guests = expected_guests(&r, &roots)?;
         for (name, refs) in planning::dependencies(&r.topology, false)? {
             ensure!(
                 refs.iter().all(|n| r.topology.domains.contains_key(n)),
@@ -89,33 +114,11 @@ impl Coordinator {
             );
         }
         let plan = self.plan(&r)?;
-        let mut guests = BTreeMap::new();
-        for (name, d) in &r.topology.domains {
-            if d.backend.hermit().is_some() {
-                continue;
-            }
-            roots[name].validate()?;
+        for guest in guests.values() {
+            guest.root_artifact.validate()?;
             ensure!(
-                d.backend
-                    .nixos()?
-                    .root
-                    .source
-                    .as_str()
-                    .ends_with("/root.img"),
+                guest.root_source.as_str().ends_with("/root.img"),
                 "invalid candidate root source"
-            );
-            guests.insert(
-                name.clone(),
-                ExpectedAdmission {
-                    domain: name.clone(),
-                    system: d.backend.system.source.clone(),
-                    closure_source: d.backend.nixos()?.store.source.clone(),
-                    root_source: d.backend.nixos()?.root.source.clone(),
-                    kernel_name: d.backend.nixos()?.kernel.name.clone(),
-                    source_revision: r.manifest.revision.clone(),
-                    lock_hash: r.manifest.lock_hash.clone(),
-                    root_artifact: roots[name].clone(),
-                },
             );
         }
         let record = Admission {

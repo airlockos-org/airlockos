@@ -8,9 +8,7 @@ use crate::store::HostReceiptExt;
 use super::*;
 use crate::{model::MachineBinding, store::AdmissionReceipt};
 use airlock_nix_core::{
-    admission::{BoundSet, ExpectedAdmission},
-    identity::BaselineFingerprint,
-    root_artifact::RootDescriptor,
+    admission::BoundSet, identity::BaselineFingerprint, root_artifact::RootDescriptor,
 };
 use receipt::{CheckedAdmission, GenerationBinding};
 
@@ -172,42 +170,14 @@ impl Coordinator {
         );
         let roots: BTreeMap<GuestName, RootDescriptor> =
             state::read(&r.path.join("root-artifacts.json"))?;
-        let linux: BTreeSet<_> = r
-            .topology
-            .domains
-            .iter()
-            .filter(|(_, d)| d.backend.hermit().is_none())
-            .map(|(name, _)| name)
-            .collect();
+        let requirements = super::admission::expected_guests(&r, &roots)?;
         ensure!(
-            receipts.keys().collect::<BTreeSet<_>>() == linux
-                && roots.keys().collect::<BTreeSet<_>>() == linux,
+            receipts.keys().eq(requirements.keys()),
             "admission receipts or root catalog differ from guests"
         );
         let mut manifest = r.manifest.clone();
         manifest.guest_provenance.clear();
         manifest.staged_generations.clear();
-        let requirements: BTreeMap<_, _> = r
-            .topology
-            .domains
-            .iter()
-            .filter(|(_, d)| d.backend.hermit().is_none())
-            .map(|(name, d)| {
-                Ok((
-                    name.clone(),
-                    ExpectedAdmission {
-                        domain: name.clone(),
-                        system: d.backend.system.source.clone(),
-                        closure_source: d.backend.nixos()?.store.source.clone(),
-                        root_source: d.backend.nixos()?.root.source.clone(),
-                        kernel_name: d.backend.nixos()?.kernel.name.clone(),
-                        source_revision: r.manifest.revision.clone(),
-                        lock_hash: r.manifest.lock_hash.clone(),
-                        root_artifact: roots[name].clone(),
-                    },
-                ))
-            })
-            .collect::<Result<_>>()?;
         manifest.guest_root_artifacts = roots;
         let expected = requirements
             .values()
