@@ -9,7 +9,6 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::Path,
-    time::Duration,
 };
 
 const COPY_LIMIT: u64 = 64 * 1024 * 1024;
@@ -124,44 +123,9 @@ impl Supervisor {
         state::directory(&destination)?;
         self.copy_diagnostics(id, &destination)?;
 
-        let mut commands = vec![
-            ("xl-list.txt", "xl", vec!["list", "-l"]),
-            ("xl-dmesg.txt", "xl", vec!["dmesg"]),
-            (
-                "qvm-ls.txt",
-                "qvm-ls",
-                vec!["--raw-data", "--fields", "NAME,STATE,XID"],
-            ),
-            (
-                "failed-units.txt",
-                "systemctl",
-                vec!["--failed", "--no-pager"],
-            ),
-            ("memory.txt", "free", vec!["-h"]),
-        ];
-        let journal_id = journal.map(ToString::to_string);
-        let mut journal_args = vec!["--boot"];
-        if let Some(id) = journal_id.as_deref() {
-            journal_args.push(id);
-        }
-        journal_args.push("--no-pager");
-        commands.push(("journal.txt", "journalctl", journal_args));
-
-        let runner = Runner::default();
-        for (name, program, args) in commands {
-            let arguments = args.iter().map(Into::into).collect::<Vec<_>>();
-            let text = match runner.capture(program, &arguments, Duration::from_secs(30), &[]) {
-                Ok(captured) => format!(
-                    "exit={} limited={} command={program} {args:?}\n{}{}",
-                    captured.status,
-                    captured.limited,
-                    String::from_utf8_lossy(&captured.stdout),
-                    String::from_utf8_lossy(&captured.stderr)
-                ),
-                Err(error) => format!("command={program} {args:?} error={error:#}\n"),
-            };
-            publish(&destination.join(name), text.as_bytes())?;
-        }
+        Runner::diagnostics(journal, |name, text| {
+            publish(&destination.join(name), text.as_bytes())
+        })?;
         Ok(())
     }
 }

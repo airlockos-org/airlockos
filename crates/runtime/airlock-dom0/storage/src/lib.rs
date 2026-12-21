@@ -132,7 +132,7 @@ mod views;
 
 pub use airlock_deployment_core::attachment::runtime_namespace;
 
-pub use cli::{Command, DaemonCommand, execute};
+pub use cli::{Command, DaemonAction, DaemonCommand, execute};
 
 /// Completed storage step reported to the build publication journal.
 pub enum BuildPublicationObservation<'a> {

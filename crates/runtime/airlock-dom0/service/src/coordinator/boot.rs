@@ -6,13 +6,33 @@ use airlock_deployment_core::boot::{DomainState, Handoff, Reuse};
 use airlock_machine_core::boot::{BootInputs, startup::ParallelStart};
 
 mod background;
+pub(crate) use background::ReadyBatch;
+
+/// Constructed only after binding boot arguments to the selected release.
+pub(crate) struct SetupLaunch<'a> {
+    // Program from the same selection as the serialized topology.
+    selected: &'a BootSelection,
+    // Scope and checked generation handoff.
+    args: &'a [OsString],
+    // Invocation and log identity.
+    environment: Vec<(OsString, OsString)>,
+}
+
+impl SetupLaunch<'_> {
+    pub(crate) fn program(&self) -> &str {
+        self.selected.setup.as_str()
+    }
+    pub(crate) fn args(&self) -> &[OsString] {
+        self.args
+    }
+    pub(crate) fn environment(&self) -> &[(OsString, OsString)] {
+        &self.environment
+    }
+}
 
 mod phase;
 
-use crate::{
-    setup_config::report::{self, ExpectedSetup},
-    state::public_save,
-};
+use crate::{setup_config::report::ExpectedSetup, state::public_save};
 use airlock_nix_core::identity::LockHash;
 use phase::ReadyPhase;
 use serde::{Deserialize, Serialize};
@@ -20,11 +40,6 @@ use std::os::unix::fs::MetadataExt;
 
 /// Bound simultaneous guest boots to avoid exhausting memory during startup.
 const BOOT_START_CONCURRENCY: usize = 2;
-
-/// Name the systemd-owned readiness helper; the validated guest name needs no instance escaping.
-fn guest_unit(name: &GuestName) -> String {
-    format!("airlock-boot-guest@{name}.service")
-}
 
 /// Warm the default controller after its assistant without inventing a provider relationship.
 /// Real provider dependencies take precedence: an assistant that depends on the
@@ -599,13 +614,16 @@ impl Coordinator {
         expected: &ExpectedSetup,
         log: &Path,
     ) -> Result<PathBuf> {
-        let program = selected.setup.as_str();
         let path = log.join("setup-config.json");
-        self.runner.boot_setup_protocol(program)?;
-        report::clear_result(&path)?;
         env.push(("AIRLOCK_SETUP_RUN_ID".into(), expected.run().into()));
-        self.runner
-            .run(program, args, Duration::from_secs(1800), &env)?;
+        self.runner.boot_setup(
+            SetupLaunch {
+                selected,
+                args,
+                environment: env,
+            },
+            &path,
+        )?;
         Ok(path)
     }
 
@@ -664,14 +682,7 @@ impl Coordinator {
         let reused = self.boot_cached(&selected, &names)?;
         if gui {
             public_save(&runtime.join("topology.json"), selected.inputs.raw())?;
-            for unit in [
-                "qubes-db-dom0.service",
-                "qubesd.service",
-                "qubes-qrexec-policy-daemon.service",
-            ] {
-                self.runner
-                    .text("systemctl", &["is-active", "--quiet", unit])?;
-            }
+            self.runner.require_boot_services()?;
             if reused && let Ok(device) = std::env::var("AIRLOCK_SETUP_CONFIG_STATUS_DEVICE") {
                 let _ = fs::write(
                     device,
@@ -758,19 +769,8 @@ impl Coordinator {
     fn join_boot_guest(&self, name: &GuestName) -> Result<bool> {
         let deadline =
             Instant::now() + Duration::from_secs(airlock_machine_core::boot::GUEST_HELPER_SECONDS);
-        let unit = guest_unit(name);
         loop {
-            let properties = self.runner.run(
-                "systemctl",
-                &[
-                    "show".into(),
-                    "--property=ActiveState".into(),
-                    "--property=Job".into(),
-                    unit.as_str().into(),
-                ],
-                Duration::from_secs(10),
-                &[],
-            )?;
+            let properties = self.runner.boot_job(name)?;
             let state = properties
                 .lines()
                 .find_map(|line| line.strip_prefix("ActiveState="))
@@ -784,7 +784,10 @@ impl Coordinator {
                 "active" => return Ok(true),
                 "inactive" if !queued => return Ok(false),
                 "activating" | "inactive" => {}
-                state => bail!("{name} startup unit is {state}; inspect {unit}"),
+                state => bail!(
+                    "{name} startup unit is {state}; inspect {unit}",
+                    unit = crate::process::guest_unit(name)
+                ),
             }
             ensure!(Instant::now() < deadline, "{name} startup unit timed out");
             std::thread::sleep(Duration::from_millis(100));
@@ -801,14 +804,8 @@ impl Coordinator {
     ) -> Result<()> {
         let home = pair.home();
         let assistant = pair.assistant();
-        self.runner
-            .text("systemctl", &["start", "--no-block", &guest_unit(home)])?;
-        if let Err(error) = check(assistant).and_then(|()| {
-            self.runner.text(
-                "systemctl",
-                &["start", "--no-block", &guest_unit(assistant)],
-            )
-        }) {
+        self.runner.schedule_guest(home)?;
+        if let Err(error) = check(assistant).and_then(|()| self.runner.schedule_guest(assistant)) {
             eprintln!("could not schedule early {assistant}: {error:#}");
             crate::boot::guest_checkpoint(
                 assistant,
@@ -866,15 +863,7 @@ impl Coordinator {
             {
                 self.start_parallel(pair, selected.inputs.topology(), check)?;
             } else {
-                self.runner.run(
-                    "airlock-start-qube-ready",
-                    &[
-                        name.as_str().into(),
-                        runtime.join("topology.json").into_os_string(),
-                    ],
-                    Duration::from_secs(airlock_machine_core::boot::GUEST_HELPER_SECONDS),
-                    &[],
-                )?;
+                self.runner.foreground_guest(name, &runtime)?;
             }
             phase.recheck(&self.runner, &selected.identity)?;
         }

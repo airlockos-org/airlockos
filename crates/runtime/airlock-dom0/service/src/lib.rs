@@ -365,10 +365,7 @@ fn run(args: Args) -> Result<Option<Vec<u8>>> {
             Ok(None)
         }
         Action::Storage { command } => {
-            store::execute(command, |action, unit| {
-                process::Runner::default().text("systemctl", &[action, unit])?;
-                Ok(())
-            })?;
+            store::execute(command, process::Runner::qubesd)?;
             Ok(None)
         }
         Action::BootSetup {

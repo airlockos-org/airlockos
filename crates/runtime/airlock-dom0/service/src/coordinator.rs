@@ -297,26 +297,10 @@ impl Coordinator {
                     "trashed VM power state is unknown: {name}"
                 );
                 if !power.is_halted() {
-                    self.runner.run(
-                        "qvm-shutdown",
-                        &[
-                            "--wait".into(),
-                            "--timeout".into(),
-                            "120".into(),
-                            name.as_str().into(),
-                        ],
-                        Duration::from_secs(150),
-                        &[],
-                    )?;
+                    self.runner.stop_trashed(name)?;
                     bail!("trashed VM was running and has been stopped: {name}");
                 }
-                self.runner
-                    .text("qvm-prefs", &[name.as_str(), "autostart", "False"])?;
-                let tags = self.runner.tags(name)?;
-                if !tags.lines().any(|t| t == "airlock-retired") {
-                    self.runner
-                        .text("qvm-tags", &[name.as_str(), "add", "airlock-retired"])?;
-                }
+                self.runner.mark_trashed(name)?;
             }
         }
         Ok(())

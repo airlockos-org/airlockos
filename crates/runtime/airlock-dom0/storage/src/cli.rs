@@ -55,9 +55,31 @@ pub(super) fn reply(value: impl serde::Serialize) -> Result<String> {
     Ok(serde_json::to_string(&value)?)
 }
 
+/// The only service transitions available during offline volume work.
+#[derive(Clone, Copy)]
+pub enum DaemonAction {
+    /// Restore qubesd after a completed or interrupted transition.
+    Start,
+    /// Stop qubesd before changing offline storage.
+    Stop,
+}
+
+impl DaemonAction {
+    /// Systemd action and service shared by command evidence and dispatch.
+    pub fn arguments(self) -> [&'static str; 2] {
+        [
+            match self {
+                Self::Start => "start",
+                Self::Stop => "stop",
+            },
+            "qubesd.service",
+        ]
+    }
+}
+
 /// Run one systemctl action on qubesd with the service's bounded subprocess runner.
 /// Storage checks the resulting daemon state independently.
-pub type DaemonCommand = fn(action: &str, unit: &str) -> Result<()>;
+pub type DaemonCommand = fn(action: DaemonAction) -> Result<()>;
 
 /// Execute one operation while keeping artifact protocol output owned by its receiver.
 pub fn execute(command: Command, daemon: DaemonCommand) -> Result<()> {

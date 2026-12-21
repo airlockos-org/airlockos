@@ -37,6 +37,7 @@ impl Coordinator {
     pub(super) fn pin(&self, name: &str, path: &Path) -> Result<()> {
         ensure!(
             !name.is_empty()
+                && !matches!(name, "." | "..")
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
@@ -44,17 +45,7 @@ impl Coordinator {
         );
         let roots = self.state.join("roots");
         state::directory(&roots)?;
-        self.runner.run(
-            "nix-store",
-            &[
-                "--add-root".into(),
-                roots.join(name).into_os_string(),
-                "--realise".into(),
-                path.as_os_str().into(),
-            ],
-            Duration::from_secs(600),
-            &[],
-        )?;
+        self.runner.pin_candidate(&roots.join(name), path)?;
         airlock_fs::sync_published_parent(&roots.join(name))?;
         Ok(())
     }
@@ -375,7 +366,7 @@ impl Coordinator {
     }
 
     pub(super) fn preparation_state(&self) -> Result<BaselineFingerprint> {
-        let live = self.runner.text("nix-store", &["--gc", "--print-live"])?;
+        let live = self.runner.live_paths()?;
         #[derive(serde::Serialize)]
         struct PreparationState<'a> {
             // Currently selected release and transaction.

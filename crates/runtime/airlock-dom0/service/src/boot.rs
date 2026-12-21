@@ -18,7 +18,8 @@ use airlock_nix_core::identity::GuestName;
 use airlock_nix_core::state::{OperationKind, OperationLock, OperationOwner, StateStore};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
-use model::{Attempt, AttemptId, Current};
+pub(crate) use model::AttemptId;
+use model::{Attempt, Current};
 use serde::Serialize;
 use std::{
     fs::{self, File, OpenOptions},
@@ -483,43 +484,7 @@ impl Supervisor {
 
         // Clear only failed early jobs. The background coordinator will retry them
         // through its normal readiness helper; running jobs remain owned by systemd.
-        let runner = Runner::default();
-        let failed = runner.capture(
-            "systemctl",
-            &[
-                "is-failed".into(),
-                "--quiet".into(),
-                "airlock-boot-guest@usr-assistant.service".into(),
-            ],
-            Duration::from_secs(10),
-            &[],
-        )?;
-        ensure!(
-            !failed.limited,
-            "checking assistant startup unit exceeded limits"
-        );
-        if failed.status.success() {
-            runner.run(
-                "systemctl",
-                &[
-                    "reset-failed".into(),
-                    "airlock-boot-guest@usr-assistant.service".into(),
-                ],
-                Duration::from_secs(10),
-                &[],
-            )?;
-        }
-
-        Runner::default().run(
-            "systemctl",
-            &[
-                "--no-block".into(),
-                "restart".into(),
-                "airlock-machine-autostart.service".into(),
-            ],
-            Duration::from_secs(10),
-            &[],
-        )?;
+        Runner::retry_background()?;
         self.write(
             value,
             "services",

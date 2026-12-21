@@ -803,18 +803,11 @@ impl Coordinator {
                     link.is_symlink() && resolved(&link)? == record.preview.host.as_str(),
                     "Nix profile generation changed during pruning"
                 );
-                generations.push(number.to_string());
+                generations.push(*number);
             }
         }
         if !generations.is_empty() {
-            let mut args: Vec<OsString> =
-                ["-p", "/nix/var/nix/profiles/system", "--delete-generations"]
-                    .into_iter()
-                    .map(Into::into)
-                    .collect();
-            args.extend(generations.into_iter().map(Into::into));
-            self.runner
-                .run("nix-env", &args, Duration::from_secs(600), &[])?;
+            self.runner.prune_generations(&generations)?;
         }
         if !record.preview.profile_generations.is_empty()
             && let Some(selected) = self.journal().selection()?

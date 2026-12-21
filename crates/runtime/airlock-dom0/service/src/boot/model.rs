@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, fmt, str::FromStr};
 /// A boot identity that can safely select one attempt directory and journal boot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub(super) struct AttemptId(
+pub(crate) struct AttemptId(
     // Single validated path component identifying a kernel boot attempt.
     String,
 );

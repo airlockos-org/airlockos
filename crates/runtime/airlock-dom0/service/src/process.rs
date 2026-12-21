@@ -1,7 +1,10 @@
 //! Authorize helper requests, bind deployment inputs and persist command evidence.
 //! The dedicated process supervisor owns helper lifetimes and output budgets.
 
+mod boot;
+pub(crate) use boot::guest_unit;
 mod evidence;
+mod maintenance;
 mod setup;
 
 mod observe;
@@ -101,7 +104,7 @@ impl Runner {
 
     /// Run independent boot helpers together, bounding output and cleaning every group before return.
     /// Each helper is a separate process so its own Runner can retain sequential descendant ownership.
-    pub(crate) fn boot_workers(
+    fn boot_workers(
         &self,
         program: &std::path::Path,
         arguments: &[Vec<OsString>],
@@ -162,7 +165,7 @@ impl Runner {
     }
 
     /// Require the current protocol for the admitted boot helper.
-    pub(crate) fn boot_setup_protocol(&self, program: &str) -> Result<()> {
+    fn boot_setup_protocol(&self, program: &str) -> Result<()> {
         self.require_local()?;
         let captured = self.capture_inner(
             OsStr::new(program),

@@ -26,7 +26,7 @@ impl ReadyGuest {
 }
 
 /// A batch of stopped guests whose providers have passed readiness in this run.
-struct ReadyBatch {
+pub(crate) struct ReadyBatch {
     // The only guests admitted for parallel dispatch at this step.
     guests: Vec<GuestName>,
 }
@@ -120,6 +120,10 @@ pub(super) fn start(
 }
 
 impl ReadyBatch {
+    pub(crate) fn guests(&self) -> &[GuestName] {
+        &self.guests
+    }
+
     /// Consume this admission and return names only after every helper succeeds.
     fn run(
         self,
@@ -127,27 +131,11 @@ impl ReadyBatch {
         providers: &verification::Providers<'_>,
         topology_path: &Path,
     ) -> Result<Vec<ReadyGuest>> {
-        let arguments = self
-            .guests
-            .iter()
-            .map(|name| {
-                vec![
-                    "start-qube-ready".into(),
-                    name.as_str().into(),
-                    topology_path.as_os_str().to_owned(),
-                ]
-            })
-            .collect::<Vec<_>>();
         // Completion of an earlier batch establishes order, not continued liveness.
         for guest in &self.guests {
             providers.require(coordinator, guest)?;
         }
-        let outputs = coordinator.runner.boot_workers(
-            &std::env::current_exe()?,
-            &arguments,
-            Duration::from_secs(airlock_machine_core::boot::GUEST_HELPER_SECONDS),
-            &[],
-        )?;
+        let outputs = coordinator.runner.ready_guests(&self, topology_path)?;
         ensure!(
             outputs.len() == self.guests.len(),
             "missing guest readiness result"

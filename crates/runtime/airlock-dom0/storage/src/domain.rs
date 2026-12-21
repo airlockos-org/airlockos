@@ -14,11 +14,11 @@ use super::{
     generations::{self, Admission},
     pool_cli, prepared, records, runtime_namespace,
 };
-use crate::DaemonCommand;
 use crate::model::{
     GenerationReceipt, ImmutableVolumeDeclaration, InstallationObservations, InstallationSchema,
     InstalledStorageReceipt, StorageIdentity, guest_store_layout,
 };
+use crate::{DaemonAction, DaemonCommand};
 use airlock_machine_core::qubes_snapshot::SnapshotCheck;
 use airlock_nix_core::{
     build_cache::BuilderDescriptor,
@@ -913,7 +913,8 @@ fn active() -> Result<bool> {
     Ok(daemon_state()? != DaemonState::Offline)
 }
 
-fn systemctl(action: &str, daemon: DaemonCommand) -> Result<()> {
+fn systemctl(request: DaemonAction, daemon: DaemonCommand) -> Result<()> {
+    let [action, service] = request.arguments();
     #[derive(Serialize)]
     struct ServiceEvent<'a> {
         /// Phase of the systemd command.
@@ -926,11 +927,11 @@ fn systemctl(action: &str, daemon: DaemonCommand) -> Result<()> {
 
     let mut event = ServiceEvent {
         event: "service-command-start",
-        service: "qubesd.service",
+        service,
         action,
     };
     eprintln!("{}", serde_json::to_string(&event)?);
-    let result = daemon(action, event.service);
+    let result = daemon(request);
     event.event = if result.is_ok() {
         "service-command-finish"
     } else {
@@ -938,7 +939,7 @@ fn systemctl(action: &str, daemon: DaemonCommand) -> Result<()> {
     };
     eprintln!("{}", serde_json::to_string(&event)?);
     result?;
-    let expected = if action == "stop" {
+    let expected = if matches!(request, DaemonAction::Stop) {
         DaemonState::Offline
     } else {
         DaemonState::Active
@@ -979,7 +980,7 @@ pub(super) fn restore_daemon(state_root: &Path, daemon: DaemonCommand) -> Result
         intent == RestartIntent::qubesd(),
         "invalid qubesd restart intent"
     );
-    systemctl("start", daemon)?;
+    systemctl(DaemonAction::Start, daemon)?;
     fs::remove_file(&pending)?;
     sync_dir(pending.parent().context("restart record has no parent")?)
 }
@@ -999,13 +1000,13 @@ fn with_qubesd_stopped<T>(
     // also restores it after a previous process was interrupted.
     write(&pending, &RestartIntent::qubesd(), 0o600)?;
     let stopped = if was_active {
-        systemctl("stop", daemon)
+        systemctl(DaemonAction::Stop, daemon)
     } else {
         Ok(())
     };
     // Even a failed or timed-out stop may have taken effect. Always request start.
     let result = stopped.and_then(|()| operation());
-    let restarted = systemctl("start", daemon).and_then(|()| {
+    let restarted = systemctl(DaemonAction::Start, daemon).and_then(|()| {
         fs::remove_file(&pending)?;
         sync_dir(pending.parent().context("restart record has no parent")?)
     });
