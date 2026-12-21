@@ -3,8 +3,9 @@
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
-        CandidateManifest, CandidateSchema, CheckKind, CheckOutcome, StagingImportReceipt,
-        StagingImportSchema, StagingImportStatus, ValidationRecord,
+        CANDIDATE_MEMBERS, CandidateManifest, CandidateSchema, CheckKind, CheckOutcome,
+        REQUIRED_CANDIDATE_MEMBERS, StagingImportReceipt, StagingImportSchema, StagingImportStatus,
+        ValidationRecord,
     },
     identity::GitRevision,
 };
@@ -270,15 +271,12 @@ pub(super) fn validate(config: &Config, contract: &std::path::Path) -> Result<()
         return Err(error);
     }
     let unpack = tempfile::tempdir()?;
-    let members = [
-        "config.bundle",
-        "validation.json",
-        "manifest.json",
-        "topology.json",
-        "system.json",
-        "prepared-source.tar",
-    ];
-    io::unpack(&validated, unpack.path(), &members, &members[..5])?;
+    io::unpack(
+        &validated,
+        unpack.path(),
+        CANDIDATE_MEMBERS,
+        REQUIRED_CANDIDATE_MEMBERS,
+    )?;
     let mut evidence: ValidationRecord = airlock_nix_core::state::read_json(
         &unpack.path().join("validation.json"),
         16 * 1024 * 1024,

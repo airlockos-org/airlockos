@@ -17,6 +17,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Validated candidate archive in wire order. Only the final prepared source is optional.
+pub const CANDIDATE_MEMBERS: &[&str] = &[
+    "config.bundle",
+    "validation.json",
+    "manifest.json",
+    "topology.json",
+    "system.json",
+    "prepared-source.tar",
+];
+
+/// Required files exported even when the validator omits the prepared source.
+pub const REQUIRED_CANDIDATE_MEMBERS: &[&str] = CANDIDATE_MEMBERS.split_last().unwrap().1;
+
 pub mod system;
 
 pub mod vault;

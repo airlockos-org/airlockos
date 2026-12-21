@@ -6,9 +6,9 @@ use super::{Config, HistoricalValidation, io, workspace};
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
-        ArchiveSummary, CandidateDocuments, CandidateFiles, SourceBuildSchema,
-        SubmittedConfiguration, ValidatedConfiguration, ValidationRecord, ValidationSchema,
-        file_hash,
+        ArchiveSummary, CANDIDATE_MEMBERS, CandidateDocuments, CandidateFiles,
+        REQUIRED_CANDIDATE_MEMBERS, SourceBuildSchema, SubmittedConfiguration,
+        ValidatedConfiguration, ValidationRecord, ValidationSchema, file_hash,
         references::ReferenceReport,
         setup::SetupSummary,
         system::{ApplyReceipt, ApplyStatus},
@@ -29,16 +29,6 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-
-/// Candidate wire artifacts; only the optional prepared source may be absent.
-const CANDIDATE: &[&str] = &[
-    "config.bundle",
-    "validation.json",
-    "manifest.json",
-    "topology.json",
-    "system.json",
-    "prepared-source.tar",
-];
 
 /// Required deployment documents already accepted by the vault protocol.
 const DOCUMENTS: &[(&str, Option<&str>)] = &[
@@ -431,7 +421,12 @@ fn publish_snapshot(
 pub(super) fn candidate(config: &Config) -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let archive = io::receive(temporary.path())?;
-    io::unpack(&archive, temporary.path(), CANDIDATE, &CANDIDATE[..5])?;
+    io::unpack(
+        &archive,
+        temporary.path(),
+        CANDIDATE_MEMBERS,
+        REQUIRED_CANDIDATE_MEMBERS,
+    )?;
     let revision = io::bundle(temporary.path())?.commit;
     let validation: ValidationRecord = airlock_nix_core::state::read_json(
         &temporary.path().join("validation.json"),
@@ -468,7 +463,7 @@ pub(super) fn candidate(config: &Config) -> Result<()> {
     let _writer = writer(&repo)?;
     let destination = repo.join("candidates").join(revision.as_str());
     fs::create_dir_all(&destination)?;
-    for file in CANDIDATE.iter().chain(
+    for file in CANDIDATE_MEMBERS.iter().chain(
         [
             "bundle-verify.log",
             "snapshot-git-clone.log",

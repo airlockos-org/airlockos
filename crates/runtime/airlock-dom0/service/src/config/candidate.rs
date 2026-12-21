@@ -4,8 +4,9 @@
 use super::io::{self, Operation};
 use airlock_nix_core::{
     configuration::{
-        CandidateDocuments, CandidateFiles, CandidateManifest, SubmittedConfiguration,
-        ValidatedConfiguration, ValidationRecord, file_hash,
+        CANDIDATE_MEMBERS, CandidateDocuments, CandidateFiles, CandidateManifest,
+        REQUIRED_CANDIDATE_MEMBERS, SubmittedConfiguration, ValidatedConfiguration,
+        ValidationRecord, file_hash,
     },
     identity::ConfigurationHash,
 };
@@ -15,16 +16,6 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
-
-/// Only these flat regular files may cross the existing validated-candidate channel.
-const MEMBERS: &[&str] = &[
-    "config.bundle",
-    "validation.json",
-    "manifest.json",
-    "topology.json",
-    "system.json",
-    "prepared-source.tar",
-];
 
 /// Private source snapshot and checked document evidence for one candidate.
 pub(super) struct Candidate {
@@ -99,7 +90,12 @@ impl Candidate {
                 "validated candidate archive changed after archival"
             );
         }
-        io::unpack(&snapshot, directory.path(), MEMBERS, &MEMBERS[..5])?;
+        io::unpack(
+            &snapshot,
+            directory.path(),
+            CANDIDATE_MEMBERS,
+            REQUIRED_CANDIDATE_MEMBERS,
+        )?;
         let record: ValidationRecord =
             crate::state::read(&directory.path().join("validation.json"))?;
         let repo = directory.path().join("verify.git");

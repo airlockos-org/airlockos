@@ -4,8 +4,9 @@ use super::{Config, io};
 use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{
-        ArtifactHashes, CheckKind, CheckOutcome, PreparedArchive, PreparedSource, ValidationCheck,
-        ValidationCheckEvidence, ValidationRecord, ValidationSchema, ValidatorRole, file_hash,
+        ArtifactHashes, CANDIDATE_MEMBERS, CheckKind, CheckOutcome, PreparedArchive,
+        PreparedSource, REQUIRED_CANDIDATE_MEMBERS, ValidationCheck, ValidationCheckEvidence,
+        ValidationRecord, ValidationSchema, ValidatorRole, file_hash,
         system::{Dom0, SourceDescriptor, SystemConfiguration, activation_path, direct_path},
         topology::EvaluatedTopology,
     },
@@ -523,15 +524,10 @@ pub(super) fn execute(config: &Config) -> Result<()> {
         "candidate validation failed: {record}",
         record = serde_json::to_string(&record)?
     );
-    let mut members = vec![
-        "config.bundle",
-        "validation.json",
-        "manifest.json",
-        "topology.json",
-        "system.json",
-    ];
-    if prepared_source {
-        members.push("prepared-source.tar");
-    }
-    io::export(directory, &members)
+    let members = if prepared_source {
+        CANDIDATE_MEMBERS
+    } else {
+        REQUIRED_CANDIDATE_MEMBERS
+    };
+    io::export(directory, members)
 }
