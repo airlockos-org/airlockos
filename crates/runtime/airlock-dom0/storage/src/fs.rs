@@ -385,6 +385,29 @@ impl PoolLock {
     }
 }
 
+/// Keep the admission lock tied to the root that was actually opened.
+pub(super) struct LockedPool {
+    // Command input shared by every phase of a pool operation.
+    root: PathBuf,
+    // The descriptor must survive all observations, writes and cleanup.
+    _admission: PoolLock,
+}
+
+impl LockedPool {
+    pub(super) fn open(root: PathBuf) -> Result<Self> {
+        ensure_pool(&root)?;
+        let admission = PoolLock::acquire(&root.join("admission.lock"))?;
+        Ok(Self {
+            root,
+            _admission: admission,
+        })
+    }
+
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
 pub(super) fn ensure_pool(root: &Path) -> Result<()> {
     const DIRECTORIES: &[&str] = &[
         "objects/metadata",

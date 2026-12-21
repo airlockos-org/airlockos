@@ -4,7 +4,8 @@
 use super::{
     fs::*,
     generations::{self, Admission},
-    maintenance, records, views,
+    maintenance::Compaction,
+    records, views,
 };
 use airlock_machine_core::model::guest_store_layout;
 use anyhow::{Result, ensure};
@@ -263,15 +264,14 @@ pub(super) fn run(command: Request) -> Result<String> {
         | Operation::Compact { pool, .. } => pool,
         Operation::Status(p) | Operation::Recover(p) => p,
     };
-    let root = pool.pool_root.clone();
-    ensure_pool(&root)?;
-    let _lock = PoolLock::acquire(&root.join("admission.lock"))?;
+    let pool = LockedPool::open(pool.pool_root.clone())?;
+    let root = pool.root();
     match command.operation {
         Operation::Admit(args) => {
             let id = args.identity;
             let previous = args
                 .previous_generation
-                .map(|generation| records::load_generation(&root, &id.domain, generation))
+                .map(|generation| records::load_generation(root, &id.domain, generation))
                 .transpose()?;
             let physical = args.physical_store_root.unwrap_or_else(physical_store);
             let source = if id.closure_source.starts_with("/nix/store/") {
@@ -280,7 +280,7 @@ pub(super) fn run(command: Request) -> Result<String> {
                 PathBuf::from(&id.closure_source)
             };
             super::cli::reply(generations::admit(&Admission {
-                pool: &root,
+                pool: root,
                 domain: &id.domain,
                 system: &id.system,
                 source: &source,
@@ -301,7 +301,7 @@ pub(super) fn run(command: Request) -> Result<String> {
             })?)
         }
         Operation::FindGeneration(id) => super::cli::reply(generations::find(
-            &root,
+            root,
             &id.domain,
             &id.system,
             &id.closure_source,
@@ -310,39 +310,39 @@ pub(super) fn run(command: Request) -> Result<String> {
             &id.approved_by,
         )?),
         Operation::LoadGeneration(g) => {
-            super::cli::reply(generations::load(&root, &root, &g.domain, g.generation)?)
+            super::cli::reply(generations::load(root, root, &g.domain, g.generation)?)
         }
         Operation::DescribeGeneration(g) => {
-            super::cli::reply(generations::describe(&root, &g.domain, g.generation)?)
+            super::cli::reply(generations::describe(root, &g.domain, g.generation)?)
         }
         Operation::GuestAccount {
             generation: g,
             system,
         } => {
-            let manifest = records::load_generation(&root, &g.domain, g.generation)?;
+            let manifest = records::load_generation(root, &g.domain, g.generation)?;
             ensure!(
                 manifest.system == system,
                 "guest account generation system differs"
             );
-            let view = views::verified_attachment(&root, &manifest.store.binding)?;
-            super::cli::reply(super::account::read(&root, &view, &system)?)
+            let view = views::verified_attachment(root, &manifest.store.binding)?;
+            super::cli::reply(super::account::read(root, &view, &system)?)
         }
-        Operation::Switch(g) => generations::switch(&root, &g.domain, g.generation, false),
-        Operation::Rollback(g) => generations::switch(&root, &g.domain, g.generation, true),
+        Operation::Switch(g) => generations::switch(root, &g.domain, g.generation, false),
+        Operation::Rollback(g) => generations::switch(root, &g.domain, g.generation, true),
         Operation::AttachBlobView(g) => {
-            super::cli::reply(views::attach(&root, &g.domain, g.generation)?)
+            super::cli::reply(views::attach(root, &g.domain, g.generation)?)
         }
         Operation::DetachBlobView(g) => {
-            super::cli::reply(views::detach_generation(&root, &g.domain, g.generation)?)
+            super::cli::reply(views::detach_generation(root, &g.domain, g.generation)?)
         }
         Operation::RetireGeneration(g) => {
-            super::cli::reply(generations::retire(&root, &g.domain, g.generation)?)
+            super::cli::reply(generations::retire(root, &g.domain, g.generation)?)
         }
         Operation::ReleaseAutomatic {
             generation: g,
             protections,
         } => super::cli::reply(generations::release_automatic(
-            &root,
+            root,
             &g.domain,
             g.generation,
             protections.decode(),
@@ -351,7 +351,7 @@ pub(super) fn run(command: Request) -> Result<String> {
             generation: g,
             retain,
         } => super::cli::reply(generations::retention(
-            &root,
+            root,
             &g.domain,
             g.generation,
             retain,
@@ -360,7 +360,7 @@ pub(super) fn run(command: Request) -> Result<String> {
             generation: g,
             volume,
         } => super::cli::reply(records::running(
-            &root,
+            root,
             &g.domain,
             g.generation,
             &volume,
@@ -370,7 +370,7 @@ pub(super) fn run(command: Request) -> Result<String> {
             generation: g,
             volume,
         } => super::cli::reply(records::running(
-            &root,
+            root,
             &g.domain,
             g.generation,
             &volume,
@@ -382,22 +382,18 @@ pub(super) fn run(command: Request) -> Result<String> {
             generation,
             ..
         } => super::cli::reply(generations::resolve_root(
-            &root,
+            root,
             &domain,
             &root_source,
             generation,
         )?),
-        Operation::Status(_) => super::cli::reply(maintenance::status(&root)?),
-        Operation::Recover(_) => super::cli::reply(super::segments::with_verification(|| {
-            maintenance::recover(&root)
-        })?),
+        Operation::Status(_) => super::cli::reply(pool.status()?),
+        Operation::Recover(_) => super::cli::reply(pool.recover()?),
         Operation::Gc {
             keep_generations,
             protections,
             ..
-        } => super::cli::reply(super::segments::with_verification(|| {
-            maintenance::gc(&root, keep_generations, protections.decode())
-        })?),
+        } => super::cli::reply(pool.collect(keep_generations, protections.decode())?),
         Operation::Compact {
             dry_run,
             threshold_percent,
@@ -405,15 +401,12 @@ pub(super) fn run(command: Request) -> Result<String> {
             keep_generations,
             segment_target_bytes,
             ..
-        } => super::cli::reply(super::segments::with_verification(|| {
-            maintenance::compact(
-                &root,
-                keep_generations,
-                threshold_percent,
-                max_segments,
-                target(segment_target_bytes)?,
-                dry_run,
-            )
+        } => super::cli::reply(pool.compact(Compaction {
+            keep: keep_generations,
+            threshold: threshold_percent,
+            maximum: max_segments,
+            target: target(segment_target_bytes)?,
+            dry_run,
         })?),
     }
 }
