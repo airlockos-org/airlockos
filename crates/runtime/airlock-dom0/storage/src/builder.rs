@@ -322,6 +322,13 @@ pub(super) fn prepare(
             == expected,
         "builder registration differs from frozen view"
     );
+    if let Some(expected) = &manifest.details.registration_sha256 {
+        ensure!(
+            hex(&Sha256::digest(&registration_bytes)) == expected.as_str(),
+            "builder registration changed after admission"
+        );
+    }
+
     let seed_path = registration_source
         .parent()
         .context("missing builder source directory")?

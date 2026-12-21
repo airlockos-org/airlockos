@@ -6,6 +6,7 @@ use airlock_nix_core::identity::FileHash;
 use records::transaction::{PoolTransaction, Status};
 use serde::Deserialize;
 
+/// Admit a builder registration with no boot selection rights.
 pub(crate) fn admit_registered(
     root: &Path,
     domain: &str,
@@ -194,7 +195,7 @@ impl BootPlan {
 
     fn verify(&self, root: &Path) -> Result<ValidatedHost> {
         let checked = validate(root, root, self.system.as_str(), false)?;
-        let mut expected = checked.receipt().clone();
+        let expected = checked.receipt();
         let pending = self.path(root)?;
         if pending.try_exists()? {
             let saved: Pending = read(&pending)?;
@@ -207,6 +208,15 @@ impl BootPlan {
             );
         }
 
+        self.check_choices(root, &checked)?;
+        sync_dir(&root.join("host/boots"))?;
+        sync_dir(&root.join("host"))?;
+        self.clear(root)?;
+        Ok(checked)
+    }
+
+    fn check_choices(&self, root: &Path, checked: &ValidatedHost) -> Result<()> {
+        let mut expected = checked.receipt().clone();
         ensure!(
             expected.registration_sha256 == self.registration_sha256,
             "published registration differs from request"
@@ -224,10 +234,7 @@ impl BootPlan {
                 "inconsistent host boot set"
             );
         }
-        sync_dir(&root.join("host/boots"))?;
-        sync_dir(&root.join("host"))?;
-        self.clear(root)?;
-        Ok(checked)
+        Ok(())
     }
 
     fn expose(&self, root: &Path, mut record: HostReceipt) -> Result<()> {
@@ -261,6 +268,7 @@ impl BootPlan {
     }
 }
 
+/// Resume a matching host intent or publish a new retained boot set.
 pub(crate) fn publish(
     root: &Path,
     system: &str,
@@ -390,4 +398,46 @@ pub(crate) fn publish(
     failpoint("host-before-boot-record")?;
     plan.expose(root, record)?;
     plan.verify(root)
+}
+
+/// Authenticate the entire installed boot set against one retained primary.
+/// Sibling records must be identical except for the selected system.
+pub(crate) fn verified_seed(root: &Path) -> Result<ValidatedHost> {
+    let aliases = root.join("host/aliases.json");
+    pool_path(root, &aliases)?;
+    let aliases: HostAliases = read(&aliases)?;
+    let paths = children(&root.join("host/boots"))?;
+    let first = read_boot_record(root, paths.first().context("empty host boot set")?)?;
+    let manifest = records::load_generation(root, "dom0", first.generation.get())?;
+    let system = manifest.system;
+    let choices = boot_choices(system.as_str(), &aliases)?;
+    ensure!(
+        paths.len() == choices.len() && children(&root.join("host/pending"))?.is_empty(),
+        "incomplete host boot publication"
+    );
+    let plan = BootPlan {
+        system,
+        choices,
+        registration_sha256: manifest
+            .details
+            .registration_sha256
+            .context("unregistered host publication")?,
+    };
+    let checked = validate(root, Path::new(POOL), plan.system.as_str(), false)?;
+    plan.check_choices(root, &checked)?;
+    Ok(checked)
+}
+
+/// Derive every bootable system from specialisations of the exact primary.
+pub(crate) fn boot_choices(system: &str, choices: &HostAliases) -> Result<BTreeSet<StorePath>> {
+    for alias in choices.keys() {
+        let specialisation = alias
+            .strip_prefix(system)
+            .and_then(|suffix| suffix.strip_prefix("/specialisation/"))
+            .context("boot alias must belong to the configured host system")?;
+        component(specialisation)?;
+    }
+    let mut systems: BTreeSet<_> = choices.values().cloned().collect();
+    systems.insert(system.parse()?);
+    Ok(systems)
 }

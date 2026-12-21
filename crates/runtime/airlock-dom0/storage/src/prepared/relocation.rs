@@ -239,3 +239,31 @@ pub(crate) fn relocate_pool(root: &Path, old: &Path, new: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_foreign_coordinates_and_malformed_opaque_indexes() -> Result<()> {
+        let pool = tempfile::tempdir()?;
+        let root = pool.path();
+        let old = Path::new("/pool");
+        let new = Path::new("/installed");
+        let fragment = root.join("objects/blob-metadata/member.json");
+        for name in ["/pool-other/objects", "/pool/../other", "relative"] {
+            write(
+                &fragment,
+                &serde_json::json!({"locations":[{"segment_blob":name}]}),
+                0o644,
+            )?;
+            let before = fs::read(&fragment)?;
+            assert!(relocate_pool(root, old, new).is_err());
+            assert_eq!(fs::read(&fragment)?, before);
+        }
+        fs::remove_file(fragment)?;
+        fs::write(root.join("unknown.json"), b"{")?;
+        assert!(relocate_pool(root, old, new).is_err());
+        Ok(())
+    }
+}

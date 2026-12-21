@@ -246,7 +246,7 @@ fn validate_view(
 
 mod publication;
 
-pub(super) use publication::{BootPlan, admit_registered, publish};
+pub(super) use publication::{BootPlan, admit_registered, boot_choices, publish, verified_seed};
 
 fn publication_registration(system: &str) -> Result<String> {
     // The QEMU carrier installs a regular local store. USB hosts open the

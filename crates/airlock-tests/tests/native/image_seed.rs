@@ -332,6 +332,16 @@ fn prepared_image_verification_deduplicates_shared_files() -> Result<()> {
         );
         assert!(error.contains(shared), "{error}");
     }
+    // The first descriptor also covers the shared blob. Its presence there
+    // cannot cover up an omission from the second variant.
+    let mut incomplete = second.clone();
+    incomplete["files"].as_object_mut().unwrap().remove(shared);
+    fs::write(&second_path, serde_json::to_vec(&incomplete)?)?;
+    assert!(!seed.outputs()?.status.success());
+    let mut misbound = second.clone();
+    misbound["system"] = first["system"].clone();
+    fs::write(&second_path, serde_json::to_vec(&misbound)?)?;
+    assert!(!seed.outputs()?.status.success());
     fs::write(second_path, serde_json::to_vec(&second)?)?;
 
     fs::set_permissions(&blob, fs::Permissions::from_mode(0o600))?;
@@ -829,17 +839,14 @@ fn failed_host_image_preparation_keeps_input_immutable() -> Result<()> {
     Ok(())
 }
 
-/// Every requested host boot choice becomes visible together. Reusing an
-/// interrupted private pool must resume the committed generation exactly once.
-#[test]
-fn host_publication_recovers_the_complete_registered_boot_set() -> Result<()> {
+/// Produce a sealed guest pool, shared package cache and two host choices.
+fn host_inputs() -> Result<Seed> {
     let mut seed = Seed::create(true)?;
     let cache = seed.cache(None)?;
     let root = seed.store.temporary.path();
     seed.installed = PathBuf::from("/var/lib/airlock/closure-store");
     let guest = root.join("guest");
     fs::create_dir(&guest)?;
-    let registration = root.join("builder-closure/registration");
     let choices = root.join("choices.json");
     let system = &seed.store.system;
     let alias = format!("{system}/specialisation/alternate");
@@ -855,17 +862,49 @@ fn host_publication_recovers_the_complete_registered_boot_set() -> Result<()> {
         None,
     )?
     .checked()?;
-    let prepare = |input: &Path, output: &Path| {
-        let mut cmd = seed.store.command(&["image", "prepare-host"]);
-        cmd.arg(input)
-            .arg(output)
-            .arg(&registration)
-            .arg(system)
-            .arg(&choices)
-            .arg("--cache")
-            .arg(&cache);
-        cmd
-    };
+    Ok(seed)
+}
+
+fn host_command(seed: &Seed, input: &Path, output: &Path) -> Command {
+    let root = seed.store.temporary.path();
+    let mut cmd = seed.store.command(&["image", "prepare-host"]);
+    cmd.arg(input)
+        .arg(output)
+        .arg(root.join("builder-closure/registration"))
+        .arg(&seed.store.system)
+        .arg(root.join("choices.json"))
+        .arg("--cache")
+        .arg(root.join("artifact-cache/manifest.json"));
+    cmd
+}
+
+/// Every requested host boot choice becomes visible together. Reusing an
+/// interrupted private pool must resume the committed generation exactly once.
+#[test]
+fn host_publication_recovers_the_complete_registered_boot_set() -> Result<()> {
+    let seed = host_inputs()?;
+    let root = seed.store.temporary.path();
+    let registration = root.join("builder-closure/registration");
+    let guest = root.join("guest");
+    let prepare = |input: &Path, output: &Path| host_command(&seed, input, output);
+    for failure in [
+        "image-after-seal",
+        "image-after-relocation",
+        "image-before-receipt",
+    ] {
+        let output = root.join(failure);
+        let failed = common::run(
+            prepare(&guest, &output).env("AIRLOCK_CLOSURE_STORE_FAILPOINT", failure),
+            None,
+        )?;
+        assert!(!failed.status.success());
+        assert!(!output.join("receipt.json").exists());
+        assert_eq!(
+            output.join("pool-fingerprints.json").exists(),
+            failure == "image-before-receipt"
+        );
+    }
+
     for failure in [
         "host-after-registration",
         "generation-after-tx-commit",
@@ -948,28 +987,43 @@ fn host_publication_recovers_the_complete_registered_boot_set() -> Result<()> {
 /// Removing the bootstrap store keeps only an independent, verified recovery closure and refuses unpublished or misbound entries.
 #[test]
 fn bootstrap_store_removal_preserves_only_verified_recovery() -> Result<()> {
-    for damage in ["", "unpublished", "wrong-system"] {
-        let store = Store::new()?;
-        let root = store.temporary.path().join("image");
-        let host = "/nix/store/00000000000000000000000000000000-host";
-        let recovery = "/nix/store/11111111111111111111111111111111-recovery";
+    let seed = host_inputs()?;
+    let store = &seed.store;
+    let temp = store.temporary.path();
+    let host = store.system.as_str();
+    let recovery = seed.specs[1]["system"].as_str().unwrap();
+    for damage in [
+        "",
+        "unpublished",
+        "wrong-system",
+        "registration",
+        "missing-choice",
+        "preserved",
+    ] {
+        let root = temp.join(format!("image-{damage}"));
+        let prepared = temp.join(format!("prepared-{damage}"));
+        common::run(
+            &mut host_command(&seed, &temp.join("guest"), &prepared),
+            None,
+        )?
+        .checked()?;
         for logical in [host, recovery] {
             let path = root.join(logical.trim_start_matches('/'));
             fs::create_dir_all(&path)?;
             fs::write(path.join("payload"), logical)?;
         }
         let pool = root.join("var/lib/airlock/closure-store");
-        fs::create_dir_all(pool.join("host/boots"))?;
-        fs::write(
-            pool.join("generation.json"),
-            serde_json::to_vec(&json!({"store": {"paths": [host, recovery]}}))?,
-        )?;
-        fs::write(
-            pool.join("host/boots/host.json"),
-            serde_json::to_vec(
-                &json!({"manifest": "/var/lib/airlock/closure-store/generation.json", "system": host, "generation": 1}),
-            )?,
-        )?;
+        fs::create_dir_all(pool.parent().unwrap())?;
+        fs::rename(prepared.join("pool"), &pool)?;
+        if damage == "registration" {
+            fs::remove_file(pool.join("domains/dom0/generations/1/registration"))?;
+        }
+        if damage == "missing-choice" {
+            let alias = Path::new(seed.specs[0]["system"].as_str().unwrap())
+                .file_name()
+                .unwrap();
+            fs::remove_file(pool.join("host/boots").join(alias).with_extension("json"))?;
+        }
         let marker = root
             .join(recovery.trim_start_matches('/'))
             .join("etc/airlock");
@@ -1000,14 +1054,15 @@ fn bootstrap_store_removal_preserves_only_verified_recovery() -> Result<()> {
         }
         let paths = root.join("recovery-paths");
         fs::write(&paths, format!("{recovery}\n"))?;
-        let result = common::run(
-            store
-                .command(&["image", "install-host"])
-                .arg(&root)
-                .arg(paths)
-                .arg(recovery),
-            None,
-        )?;
+        let mut command = store.command(&["image", "install-host"]);
+        command.arg(&root).arg(paths).arg(recovery);
+        if damage == "preserved" {
+            command.env(
+                "AIRLOCK_CLOSURE_STORE_FAILPOINT",
+                "image-after-recovery-preserved",
+            );
+        }
+        let result = common::run(&mut command, None)?;
         if damage.is_empty() {
             result.checked()?;
             assert_eq!(fs::read_dir(root.join("nix/store"))?.count(), 0);
@@ -1021,7 +1076,20 @@ fn bootstrap_store_removal_preserves_only_verified_recovery() -> Result<()> {
         } else {
             assert!(!result.status.success());
             assert!(root.join(host.trim_start_matches('/')).exists());
-            assert!(root.join(recovery.trim_start_matches('/')).exists());
+            assert!(
+                !root
+                    .join("var/lib/airlock/host-store-install.json")
+                    .exists()
+            );
+            if damage == "preserved" {
+                assert!(
+                    root.join("var/lib/airlock/recovery-store")
+                        .join(Path::new(recovery).file_name().unwrap())
+                        .is_dir()
+                );
+            } else {
+                assert!(root.join(recovery.trim_start_matches('/')).exists());
+            }
         }
     }
     Ok(())
