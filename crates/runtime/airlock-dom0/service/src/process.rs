@@ -170,6 +170,20 @@ impl Runner {
                 "deployment device mutation requires a verified request"
             );
         }
+        if self.deploying()
+            && matches!(
+                name.and_then(OsStr::to_str),
+                Some("qvm-prefs" | "qvm-features" | "qvm-service")
+            )
+        {
+            ensure!(
+                args.len() == 2
+                    && args
+                        .iter()
+                        .all(|word| !word.is_empty() && !word.as_encoded_bytes().starts_with(b"-")),
+                "deployment setting mutation requires a verified request"
+            );
+        }
         if self.deploying() && name == Some(OsStr::new("qvm-volume")) {
             ensure!(
                 args.first().is_some_and(|action| ["list", "ls", "info"]
@@ -745,6 +759,31 @@ mod tests {
                 .is_err()
         );
         assert!(!log.path().join("out").exists());
+        Ok(())
+    }
+
+    /// Generic deployment helpers may only observe one named VM setting.
+    #[test]
+    fn raw_deployment_settings_are_read_only() -> Result<()> {
+        let runner = Runner::default();
+        *runner.deployment.borrow_mut() = Some(Deployment {
+            transaction: "/inert".into(),
+        });
+        for command in ["qvm-prefs", "/usr/bin/qvm-features", "qvm-service"] {
+            let name = OsStr::new(command);
+            runner.check_raw(name, &["vm", "key"].map(OsString::from))?;
+            for args in [
+                &["vm", "key", "value"][..],
+                &["--delete", "vm"],
+                &["vm", "--reset"],
+            ] {
+                assert!(
+                    runner
+                        .check_raw(name, &args.iter().map(OsString::from).collect::<Vec<_>>())
+                        .is_err()
+                );
+            }
+        }
         Ok(())
     }
 

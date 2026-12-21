@@ -180,9 +180,7 @@ fn assign(session: &mut Session, domain: &str, assignment: &PciAssignment) -> Re
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
     if session.apply && matching == "port" {
-        let current = session
-            .command("qvm-device", &["pci", "list", "--assignments", backend])
-            .unwrap_or_default();
+        let current = session.command("qvm-device", &["pci", "list", "--assignments", backend])?;
         if current.lines().any(|line| {
             line.split_whitespace().next() == Some(&target)
                 && line.contains(&format!("*{domain} ({mode}"))
@@ -210,7 +208,7 @@ fn assign(session: &mut Session, domain: &str, assignment: &PciAssignment) -> Re
     session.count("devices_changed")?;
     let value = format!("{target} mode={mode} match={matching}");
     session.action("domain-device", "assign", domain, "pci", &value)?;
-    if session.apply && session.state(domain).is_ok_and(|state| state == "Running") {
+    if session.running(domain)? {
         session.defer(domain, "domain-device", "pci", &value)?;
     }
     Ok(())

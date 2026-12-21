@@ -48,6 +48,7 @@ fn settings<T>(
         .map(|(key, value)| {
             ensure!(
                 !key.is_empty()
+                    && !key.starts_with('-')
                     && key
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)),
@@ -80,24 +81,31 @@ pub(crate) fn deployment_definitions(
                 || release
                     .topology
                     .domains
-                    .get(name)?
+                    .get(name)
+                    .context("missing deployment domain")?
                     .backend
                     .hermit()
                     .is_none()
             {
-                return None;
+                return Ok(None);
             }
-            let current = runner
-                .text("qvm-features", &[name.as_str(), HERMIT_GENERATION])
-                .ok()?;
-            (current != proposed
+            let Some(current) = super::runtime::setting_value(
+                runner,
+                "qvm-features",
+                name.as_str(),
+                HERMIT_GENERATION,
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok((current != proposed
                 && crate::hermit::matching_generation(
                     machine,
                     name,
                     &release.topology,
                     Path::new(&current),
                 ))
-            .then_some(current)
+            .then_some(current))
         },
     )
 }
@@ -113,14 +121,14 @@ pub(crate) fn definitions<'de>(
         TopologyDomains::<DeclaredDomain>::deserialize(topology)?,
         program,
         path,
-        |_, _| None,
+        |_, _| Ok(None),
     )
 }
 
 /// Read a bounded topology directly into the declaration needed by domain setup.
 pub(super) fn definitions_from_path(program: &str, path: &Path) -> Result<Vec<Definition>> {
     resolve(crate::state::configuration(path)?, program, path, |_, _| {
-        None
+        Ok(None)
     })
 }
 
@@ -128,7 +136,7 @@ fn resolve(
     topology: TopologyDomains<DeclaredDomain>,
     program: &str,
     path: &Path,
-    retained_generation: impl Fn(&GuestName, &str) -> Option<String>,
+    retained_generation: impl Fn(&GuestName, &str) -> Result<Option<String>>,
 ) -> Result<Vec<Definition>> {
     topology
         .domains
@@ -193,7 +201,7 @@ fn resolve(
                 let proposed = path.to_str().context("invalid generation path")?;
                 features.push(Setting {
                     name: HERMIT_GENERATION.into(),
-                    value: retained_generation(&name, proposed).unwrap_or_else(|| proposed.into()),
+                    value: retained_generation(&name, proposed)?.unwrap_or_else(|| proposed.into()),
                 });
                 features.push(Setting {
                     name: "airlock-system-source".into(),

@@ -259,6 +259,36 @@ fn setup_completion_requires_every_configured_vm_task() -> Result<()> {
     Ok(())
 }
 
+/// Query failures must never be treated as a missing preference that needs writing.
+#[test]
+fn setup_does_not_write_after_a_failed_setting_read() -> Result<()> {
+    let mut desired = topology();
+    desired["domains"]["app"] = domain("green", Value::Null);
+    let mut setup = Setup::new(desired, json!({"app":{}}), json!({}))?;
+    setup.peers.rules(
+        "qvm-prefs",
+        json!([{"argc":2,"exit":1,"stderr":"transport failed"},{"argc":3}]),
+    )?;
+    let result = setup.command("--apply")?.output()?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("transport failed"));
+    assert!(
+        !setup
+            .peers
+            .calls()?
+            .iter()
+            .any(|call| call["command"] == "qvm-prefs"
+                && call["args"].as_array().unwrap().len() == 3)
+    );
+    assert!(
+        !setup
+            .peers
+            .path("logs/task-app-configuration.json")
+            .exists()
+    );
+    Ok(())
+}
+
 /// A successful create reply alone cannot establish the new VM's power state.
 #[test]
 fn setup_does_not_complete_a_guest_missing_from_the_live_inventory() -> Result<()> {

@@ -38,10 +38,10 @@ pub(super) fn reconcile(
         ..
     } = *config;
     let mode = mode.as_str();
-    let current_mode = feature(session, domain, "airlock-store-mode")
+    let current_mode = feature(session, domain, "airlock-store-mode")?
         .filter(|mode| !mode.is_empty())
         .unwrap_or_else(|| guest_store_layout::MODE.into());
-    let store_current = feature(session, domain, "airlock-store-source").as_deref() == Some(store)
+    let store_current = feature(session, domain, "airlock-store-source")?.as_deref() == Some(store)
         && current_mode == mode;
     let store_deferred = !store_current && session.running(domain)?;
     let mut store_result: Option<InstalledStorageReceipt> = None;

@@ -145,14 +145,57 @@ pub(super) fn power_row<'a>(output: &'a str, domain: &str) -> Result<&'a str> {
             found = Some(state);
         }
     }
-    found.context("VM power state is missing")
+    let state = found.context("VM power state is missing")?;
+    ensure!(
+        airlock_deployment_core::inventory::PowerState::classify(state).is_known(),
+        "VM power state is unknown"
+    );
+    Ok(state)
+}
+
+/// Observe a declared VM setting using the caller's command policy.
+pub(super) fn setting_value(
+    runner: &Runner,
+    program: &str,
+    domain: &str,
+    key: &str,
+) -> Result<Option<String>> {
+    observed_setting(
+        program,
+        runner.capture(
+            program,
+            &[domain.into(), key.into()],
+            Duration::from_secs(60),
+            &[],
+        )?,
+    )
+}
+
+/// Only a silent exit 1 denotes an unset Qubes key. Timeouts, failed transports
+/// and diagnostics must never turn an unreadable value into a request to write.
+fn observed_setting(program: &str, output: crate::process::Captured) -> Result<Option<String>> {
+    if !output.limited
+        && output.status.code() == Some(1)
+        && output.stdout.is_empty()
+        && output.stderr.is_empty()
+    {
+        return Ok(None);
+    }
+    Session::output(program, output).map(Some)
 }
 
 impl Session {
     /// Initialize a receipt and reset only this invocation's fixed evidence files.
     pub fn new(topology: &Path, apply: bool, scope: Scope, phase: Phase) -> Result<Self> {
         let directory = path("AIRLOCK_LOG_DIR", "/var/log/airlock");
-        Self::at(topology, apply, scope, phase, directory)
+        Self::at(
+            topology,
+            apply,
+            scope,
+            phase,
+            directory,
+            super::report::invocation_id()?,
+        )
     }
 
     /// Initialize an isolated child receipt without mutating the caller's environment.
@@ -162,6 +205,7 @@ impl Session {
         scope: Scope,
         phase: Phase,
         directory: PathBuf,
+        run_id: crate::model::TransactionId,
     ) -> Result<Self> {
         // Decode before opening/truncating evidence: retain the actual read error.
         let mut decoded = SetupTopology {
@@ -197,7 +241,7 @@ impl Session {
             mode: if apply { Mode::Apply } else { Mode::Plan },
             scope,
             phase,
-            run_id: super::report::invocation_id()?,
+            run_id,
             topology_hash: super::report::fingerprint(&decoded.snapshot)?,
             counts: Counts::default(),
             live_actions: Vec::new(),
@@ -239,27 +283,25 @@ impl Session {
         Self::output(program, output)
     }
 
-    /// qvm-features reports a missing key with a silent exit 1. Transport and daemon errors
-    /// cannot be treated as permission to reuse an apparently current disk.
-    pub(super) fn start_prohibition(&mut self, domain: &str) -> Result<String> {
+    /// Plan mode does not consult live VM settings.
+    pub(super) fn read_setting(&mut self, program: &str, args: &[&str]) -> Result<Option<String>> {
         if !self.apply {
-            return Ok(String::new());
+            return Ok(None);
         }
-        let output = self.capture(
-            "qvm-features",
-            &[
-                domain,
-                airlock_deployment_core::storage::root_import::FEATURE,
-            ],
-        )?;
-        if !output.limited
-            && output.status.code() == Some(1)
-            && output.stdout.is_empty()
-            && output.stderr.is_empty()
-        {
-            return Ok(String::new());
-        }
-        Self::output("qvm-features", output)
+        observed_setting(program, self.capture(program, args)?)
+    }
+
+    /// An absent key clears the start restriction. A failed read cannot clear it.
+    pub(super) fn start_prohibition(&mut self, domain: &str) -> Result<String> {
+        Ok(self
+            .read_setting(
+                "qvm-features",
+                &[
+                    domain,
+                    airlock_deployment_core::storage::root_import::FEATURE,
+                ],
+            )?
+            .unwrap_or_default())
     }
 
     fn capture(&mut self, program: &str, args: &[&str]) -> Result<crate::process::Captured> {
@@ -353,14 +395,12 @@ impl Session {
         if !self.apply {
             return Ok(false);
         }
-        let state = airlock_deployment_core::inventory::PowerState::classify(&self.state(domain)?);
-        ensure!(state.is_known(), "VM power state is unknown");
-        Ok(!state.is_halted())
+        Ok(self.state(domain)? != "Halted")
     }
 
     /// Preserve a storage-change restart requirement without changing the live boot identity.
     pub fn defer(&mut self, domain: &str, kind: &str, field: &str, value: &str) -> Result<()> {
-        let state = self.state(domain).unwrap_or_default();
+        let state = self.state(domain)?;
         let mut event = SetupEvent {
             kind: Some(kind.into()),
             domain: Some(domain.into()),
@@ -382,8 +422,9 @@ impl Session {
 
     /// Reconcile a derived boot property or feature, retaining existing restart evidence.
     pub fn setting(&mut self, program: &str, domain: &str, key: &str, value: &str) -> Result<()> {
-        if self.apply
-            && self.command(program, &[domain, key]).is_ok_and(|current| {
+        if self
+            .read_setting(program, &[domain, key])?
+            .is_some_and(|current| {
                 airlock_deployment_core::configuration::value_matches(value, Some(&current))
             })
         {
@@ -402,9 +443,12 @@ impl Session {
             "domain-pref"
         };
         let mut event = self.action(kind, "set", domain, key, value)?;
-        if self.apply && self.state(domain).is_ok_and(|state| state == "Running") {
+        if self.apply
+            && let state = self.state(domain)?
+            && state != "Halted"
+        {
             event.require_restart();
-            event.state = Some("Running".into());
+            event.state = Some(state);
             self.result.restart_actions.push(event.clone());
             self.result.restart_required = true;
             super::report::append(
@@ -447,6 +491,7 @@ mod tests {
             "b|Running\nb|Halted",
             "b|",
             "b|Halted|Running",
+            "b|Unknown",
             "bad\nb|Halted",
         ] {
             assert!(power_row(rows, "b").is_err(), "{rows}");
@@ -468,6 +513,7 @@ mod tests {
             Scope::All,
             Phase::All,
             temporary.path().join("logs"),
+            "123".to_owned().try_into()?,
         )?;
         let report = serde_json::to_value(&session.result)?;
         assert_eq!(
@@ -491,9 +537,16 @@ mod tests {
         let evidence = logs.join("setup-config-live-actions.jsonl");
         fs::write(&evidence, "previous evidence\n")?;
         fs::write(&topology, b"{broken")?;
-        let error = Session::at(&topology, true, Scope::All, Phase::All, logs)
-            .err()
-            .context("invalid input accepted")?;
+        let error = Session::at(
+            &topology,
+            true,
+            Scope::All,
+            Phase::All,
+            logs,
+            "123".to_owned().try_into()?,
+        )
+        .err()
+        .context("invalid input accepted")?;
         assert!(format!("{error:#}").contains("topology.json"));
         assert_eq!(fs::read_to_string(evidence)?, "previous evidence\n");
         Ok(())

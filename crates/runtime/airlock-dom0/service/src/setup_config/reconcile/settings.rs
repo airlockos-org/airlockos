@@ -98,9 +98,7 @@ impl Reconciler<'_> {
             return Ok(());
         }
         let current = if apply {
-            runner
-                .text(program, &[&definition.name, &setting.name])
-                .ok()
+            runtime::setting_value(runner, program, &definition.name, &setting.name)?
         } else {
             None
         };
@@ -132,7 +130,7 @@ impl Reconciler<'_> {
                     return Ok(());
                 };
                 runner.setting_deployment(request)?;
-                false
+                None
             }
             Policy::Local(_) if kind.satisfied(setting, current.as_deref(), explicit) => {
                 return Ok(());

@@ -61,7 +61,7 @@ impl<'a> Local<'a> {
         definition: &Definition,
         kind: Kind,
         setting: &Setting,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         self.change(
             kind.program(),
             &[
@@ -70,11 +70,12 @@ impl<'a> Local<'a> {
                 setting.value.clone(),
             ],
         )?;
-        Ok(self.apply
-            && runtime::power_row(
-                &self.runner.text("qvm-ls", runtime::POWER_QUERY)?,
-                &definition.name,
-            )? == "Running")
+        if !self.apply {
+            return Ok(None);
+        }
+        let raw = self.runner.text("qvm-ls", runtime::POWER_QUERY)?;
+        let state = runtime::power_row(&raw, &definition.name)?;
+        Ok((state != "Halted").then(|| state.to_owned()))
     }
 
     pub(super) fn backend(&self, definition: &Definition) -> Result<SetupReport> {

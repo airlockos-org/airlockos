@@ -129,9 +129,10 @@ pub(super) fn reconcile(
     }
 
     let reason = session.start_prohibition(domain)?;
-    let metadata_matches = feature(session, domain, "airlock-root-source").as_deref() == Some(root)
+    let metadata_matches = feature(session, domain, "airlock-root-source")?.as_deref()
+        == Some(root)
         && (root_hash.is_empty()
-            || feature(session, domain, "airlock-root-artifact").as_deref() == Some(&root_hash));
+            || feature(session, domain, "airlock-root-artifact")?.as_deref() == Some(&root_hash));
     let root_current = root_import::reusable(&reason, metadata_matches);
     let mut installed = None;
     let root_deferred = !root_current && session.running(domain)?;

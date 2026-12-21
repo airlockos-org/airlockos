@@ -288,12 +288,11 @@ fn globals(session: &mut Session, domain_backed: bool) -> Result<()> {
         if session.apply && key == "default_kernel" && !value.is_empty() {
             backend::check_selection(&value)?;
         }
-        if session.apply
-            && session
-                .command("qubes-prefs", &[&key])
-                .is_ok_and(|current| {
-                    airlock_deployment_core::configuration::value_matches(&value, Some(&current))
-                })
+        if session
+            .read_setting("qubes-prefs", &[&key])?
+            .is_some_and(|current| {
+                airlock_deployment_core::configuration::value_matches(&value, Some(&current))
+            })
         {
             let xml = path("AIRLOCK_QUBES_XML", "/var/lib/qubes/qubes.xml");
             if !value.is_empty() || (xml.is_file() && super::xml::explicit(&xml, None, &key)?) {
@@ -654,7 +653,14 @@ mod tests {
             serde_json::to_vec(&json!({"schema":"airlock.qubes-topology.v1","domains":{}}))?,
         )?;
         let logs = temporary.path().join("logs");
-        let mut session = Session::at(&topology, false, Scope::All, Phase::All, logs.clone())?;
+        let mut session = Session::at(
+            &topology,
+            false,
+            Scope::All,
+            Phase::All,
+            logs.clone(),
+            "123".to_owned().try_into()?,
+        )?;
         let target = temporary.path().join("selected.policy");
         let rendered = logs.join("selected.rendered");
         session.policy_paths = policy::Paths::new(&target, &rendered)?;

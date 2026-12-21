@@ -124,7 +124,7 @@ pub(super) fn publish(
     if session.apply || exists {
         let deferred = root_state.deferred || store_state.deferred;
         if deferred {
-            if feature(session, domain, "airlock-system-source").as_deref() != Some(system) {
+            if feature(session, domain, "airlock-system-source")?.as_deref() != Some(system) {
                 session.defer(domain, "domain-system", "source", system)?;
             }
         } else {

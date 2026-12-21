@@ -181,7 +181,7 @@ impl<'a> Reconciler<'a> {
             definition,
             "class",
             &definition.class,
-            false,
+            None,
         )
     }
 
@@ -267,19 +267,19 @@ fn event(
     definition: &Definition,
     field: &str,
     value: &str,
-    restart: bool,
+    active: Option<String>,
 ) -> Result<()> {
     let event = VmAction {
         kind,
         action,
         domain: Some(definition.name.parse()?),
-        restart: Some(restart),
+        restart: Some(active.is_some()),
         field: Some(field.into()),
-        reason: restart.then(|| {
+        reason: active.as_ref().map(|_| {
             "domain is running; restart required for this change to fully take effect".into()
         }),
         value: Some(value.into()),
-        state: restart.then(|| "Running".into()),
+        state: active,
     };
     report::append(directory, "rust-vm-actions.jsonl", &event)
 }

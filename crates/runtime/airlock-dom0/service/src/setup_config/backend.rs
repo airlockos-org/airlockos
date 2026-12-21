@@ -53,12 +53,8 @@ fn physical(source: &str) -> PathBuf {
 }
 
 /// Read one observed feature only in apply mode, keeping plan mode independent of mutable metadata.
-fn feature(session: &mut Session, domain: &str, key: &str) -> Option<String> {
-    if session.apply {
-        session.command("qvm-features", &[domain, key]).ok()
-    } else {
-        None
-    }
+fn feature(session: &mut Session, domain: &str, key: &str) -> Result<Option<String>> {
+    session.read_setting("qvm-features", &[domain, key])
 }
 
 /// Reconcile the native backend without changing a running VM's recorded boot identity prematurely.
@@ -388,8 +384,8 @@ fn checked_task(
         super::report::Scope::Single,
         super::report::Phase::BackendOnly,
         directory,
+        run.clone(),
     )?;
-    session.result.run_id = run.clone();
     session.result.task = Some(super::report::tasks::Task::Vm {
         domain: definition.name.parse()?,
         kind: super::report::tasks::Kind::Backend,
