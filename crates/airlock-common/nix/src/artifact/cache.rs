@@ -29,18 +29,6 @@ pub struct Index {
     pub sha256: String,
 }
 
-/// Require the canonical hexadecimal digest representation used in cached metadata.
-fn digest(value: &str) -> Result<()> {
-    ensure!(
-        value.len() == 64
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-        "invalid cached digest"
-    );
-    Ok(())
-}
-
 // Preserve the original pool layout digest's sorted JSON and Python-compatible separators.
 fn canonical_json(value: &Value) -> Result<String> {
     Ok(match value {
@@ -104,8 +92,8 @@ pub fn index(directory: &Path) -> Result<Index> {
         value.schema == "airlock.store-index.v1",
         "unsupported cached index"
     );
-    digest(&value.layout_sha256)?;
-    digest(&value.sha256)?;
+    airlock_store_packer::validate_digest(&value.layout_sha256)?;
+    airlock_store_packer::validate_digest(&value.sha256)?;
     ensure!(
         fs::symlink_metadata(directory.join("store.erofs"))?.is_file(),
         "cached index is not a regular file"

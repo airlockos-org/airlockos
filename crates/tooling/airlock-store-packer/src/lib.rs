@@ -102,7 +102,7 @@ pub fn create_tar_fragment(source: &Path, target: &Path) -> Result<()> {
 }
 
 /// Require the canonical hexadecimal digest representation used in cached metadata.
-fn digest(value: &str) -> Result<()> {
+pub fn validate_digest(value: &str) -> Result<()> {
     ensure!(
         value.len() == 64
             && value
@@ -122,8 +122,8 @@ pub fn fragment(directory: &Path, logical: &str) -> Result<Fragment> {
         value.schema == "airlock.store-fragment.v1" && value.path == logical,
         "cached fragment identity mismatch"
     );
-    digest(&value.sha256)?;
-    digest(&value.tree_hash)?;
+    validate_digest(&value.sha256)?;
+    validate_digest(&value.tree_hash)?;
     let metadata = fs::symlink_metadata(directory.join("object.tar"))?;
     ensure!(
         metadata.is_file()
