@@ -774,7 +774,7 @@ pub(super) fn find(
     kernel: &str,
     approved_by: &str,
 ) -> Result<GenerationMatch> {
-    let mut matches = Vec::new();
+    let mut newest: Option<(GenerationId, _, _)> = None;
     for path in records::manifests(root)? {
         let manifest: GenerationManifest = read(&path)?;
         if records::checked_commit(root, &manifest)?
@@ -793,12 +793,16 @@ pub(super) fn find(
                 path == records::manifest_path(root, domain, manifest.generation.get())?,
                 "retained manifest names a different generation"
             );
-            matches.push((manifest.generation, path, manifest));
+            if newest
+                .as_ref()
+                .is_none_or(|(generation, _, _)| manifest.generation >= *generation)
+            {
+                newest = Some((manifest.generation, path, manifest));
+            }
         }
     }
-    matches.sort_by_key(|(generation, _, _)| *generation);
     let namespace = domain.parse()?;
-    let Some((generation, path, manifest)) = matches.pop() else {
+    let Some((generation, path, manifest)) = newest else {
         return Ok(GenerationMatch {
             schema: GenerationMatchSchema::V1,
             domain: namespace,
