@@ -292,17 +292,21 @@ fn inventory(
     locations: &physical::Locations,
     references: &BTreeMap<String, Vec<physical::PinDiagnostic>>,
 ) -> Result<Vec<SegmentSummary>> {
+    let mut by_segment = BTreeMap::<&str, (u64, Vec<String>)>::new();
+    for (name, (_, extent)) in locations {
+        let (bytes, entries) = by_segment.entry(&extent.segment_id).or_default();
+        *bytes = bytes
+            .checked_add(extent.size)
+            .context("live segment size overflow")?;
+        entries.push(name.clone());
+    }
     let mut output = Vec::new();
     for id in segments::ids(root)? {
         let path = segments::blob(root, &id)?;
         let metadata = segments::metadata(root, &id)?;
         let value = segments::SegmentRecord::load(root, &id)?;
         let used = segment_retirement::bytes(root, &id)?;
-        let current: Vec<_> = locations
-            .iter()
-            .filter(|(_, (_, extent))| extent.segment_id == id)
-            .collect();
-        let live: u64 = current.iter().map(|(_, (_, extent))| extent.size).sum();
+        let (live, current_live_entries) = by_segment.remove(id.as_str()).unwrap_or_default();
         let refs = references.get(&id).map(Vec::as_slice).unwrap_or_default();
         let utilization_percent = if used == 0 {
             100.0
@@ -320,7 +324,7 @@ fn inventory(
             used_bytes: used,
             object_count: value.details.object_count,
             current_live_bytes: live,
-            current_live_entries: current.iter().map(|(name, _)| name.to_string()).collect(),
+            current_live_entries,
             dead_bytes: used.saturating_sub(live),
             utilization_percent,
             physical_reference_count: refs.len(),
@@ -329,6 +333,10 @@ fn inventory(
             reference_count: refs.len(),
         });
     }
+    ensure!(
+        by_segment.is_empty(),
+        "live object references an unknown segment"
+    );
     Ok(output)
 }
 
@@ -806,10 +814,12 @@ pub(super) fn compact(
     let mut new_segments = BTreeSet::new();
     let mut copied = 0;
     for candidate in &candidates {
-        for (name, (original, old)) in &live_locations {
-            if old.segment_id != candidate.id {
-                continue;
-            }
+        for name in &candidate.current_live_entries {
+            let (original, old) = live_locations.get(name).context("missing live object")?;
+            ensure!(
+                old.segment_id == candidate.id,
+                "compaction segment mismatch"
+            );
             let plan = relocation::plan(root, name, original, old, &tx)?;
             let mut temporary = tempfile::NamedTempFile::new_in(root.join("tmp"))?;
             let mut source = File::open(&old.segment_blob)?;
