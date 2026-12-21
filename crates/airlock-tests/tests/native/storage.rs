@@ -492,14 +492,20 @@ fn interrupted_segment_writes_preserve_published_bytes_and_recover_once() -> Res
             assert!(tail > 0, "{failure}");
         }
         let recover = || store.run(&["pool", "recover", "--pool-root", store.pool_text()]);
-        recover()?;
+        let repaired = recover()?;
+        if tail > 0 {
+            assert_eq!(repaired["unpublished_segment_bytes"][&id], tail);
+            assert_eq!(repaired["sealed_interrupted_segments"], json!([id]));
+        }
         let after = read(&header)?;
         assert_eq!(after["sealed"], true, "{failure}");
         assert_eq!(after["objects"], before["objects"]);
         assert_eq!(after["used_bytes"], original.len());
         assert_eq!(after["unpublished_bytes"], tail);
         assert!(!pointer.exists());
-        recover()?;
+        let retry = recover()?;
+        assert_eq!(retry["unpublished_segment_bytes"], json!({}));
+        assert_eq!(retry["sealed_interrupted_segments"], json!([]));
         assert_eq!(read(&header)?, after);
         store.admit(true)?;
         assert_ne!(fs::read_to_string(&pointer)?.trim(), id);

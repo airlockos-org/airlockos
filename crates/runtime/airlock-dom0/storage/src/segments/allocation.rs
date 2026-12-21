@@ -3,14 +3,17 @@
 //! A failed append leaves the last recorded prefix intact for recovery.
 
 use super::{Extent, SegmentHeader, SegmentRecord, blob, ids, metadata, record, segment_id};
-use crate::fs::*;
+use crate::{
+    fs::*,
+    records::transaction::{PoolTransaction, Status},
+};
 use airlock_deployment_core::retention::allocation::{
     self, Destination, Disposition, Inventory, Snapshot,
 };
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -21,8 +24,11 @@ use std::{
 pub(crate) fn selected(root: &Path) -> Result<Option<String>> {
     let path = root.join("objects/current-segment");
     pool_path(root, &path)?;
-    let id = match fs::read_to_string(&path) {
-        Ok(id) => id.trim().to_owned(),
+    let id = match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            ensure!(meta.is_file(), "invalid current segment pointer");
+            fs::read_to_string(&path)?.trim().to_owned()
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
@@ -222,9 +228,20 @@ pub(crate) fn seal(root: &Path, id: &str, transaction: &str, reason: &str) -> Re
     }
 }
 
+/// Physical repairs completed during a single recovery pass.
+#[derive(Default, serde::Serialize)]
+pub(crate) struct SegmentRecovery {
+    // Open segments sealed because the transaction that created them aborted.
+    sealed_aborted_segments: Vec<String>,
+    // Open segments closed after interrupted creation, writes or sealing.
+    sealed_interrupted_segments: Vec<String>,
+    // Bytes excluded from membership on this pass, retained until normal reclamation.
+    unpublished_segment_bytes: BTreeMap<String, u64>,
+}
+
 /// Inspect all allocations, including interrupted writes to a segment created
 /// by an earlier transaction. Sealed deletion remnants belong to GC.
-pub(crate) fn recover_segments(root: &Path, aborted: &BTreeSet<String>) -> Result<Vec<String>> {
+pub(crate) fn recover_segments(root: &Path, aborted: &BTreeSet<String>) -> Result<SegmentRecovery> {
     let _lock = PoolLock::acquire(&root.join("objects/segments.lock"))?;
     let current = selected(root)?;
     let all = ids(root)?;
@@ -232,7 +249,7 @@ pub(crate) fn recover_segments(root: &Path, aborted: &BTreeSet<String>) -> Resul
         current.as_ref().is_none_or(|id| all.contains(id)),
         "selected segment is missing"
     );
-    let mut sealed = Vec::new();
+    let mut repaired = SegmentRecovery::default();
     for id in all {
         let record = SegmentRecord::load(root, &id)?;
         let tx = record
@@ -262,11 +279,16 @@ pub(crate) fn recover_segments(root: &Path, aborted: &BTreeSet<String>) -> Resul
             "recovery-after-interruption"
         };
         close(root, record, tail, &tx, reason)?;
+        if tail > 0 {
+            repaired.unpublished_segment_bytes.insert(id.clone(), tail);
+        }
         if abandoned {
-            sealed.push(id);
+            repaired.sealed_aborted_segments.push(id);
+        } else {
+            repaired.sealed_interrupted_segments.push(id);
         }
     }
-    Ok(sealed)
+    Ok(repaired)
 }
 
 /// A selected record, its checked totals and the observation taken under the same lock.
@@ -280,10 +302,26 @@ struct Current {
 }
 
 impl Current {
-    fn load(root: &Path, id: &str) -> Result<Self> {
+    fn load(root: &Path, id: &str, transaction: &str) -> Result<Self> {
         let record = SegmentRecord::load(root, id)?;
         let inventory = record.inventory()?;
-        let snapshot = record.snapshot(true, false, false)?;
+        // A prior worker may already have cancelled its transaction. The
+        // current worker holds exclusion for its own in-progress admissions.
+        let creator = record
+            .details
+            .created_by_transaction
+            .as_deref()
+            .context("missing segment transaction")?;
+        let aborted = if creator == transaction {
+            false
+        } else {
+            let path = root
+                .join("transactions")
+                .join(format!("{}.json", component(creator)?));
+            pool_path(root, &path)?;
+            path.try_exists()? && PoolTransaction::read(root, &path)?.status == Status::Aborted
+        };
+        let snapshot = record.snapshot(true, aborted, false)?;
         Ok(Self {
             record,
             inventory,
@@ -328,7 +366,7 @@ pub(crate) fn append(
         None
     } else {
         selected(root)?
-            .map(|id| Current::load(root, &id))
+            .map(|id| Current::load(root, &id, transaction))
             .transpose()?
     };
     let evidence = current.as_ref().map(|c| (&c.inventory, c.snapshot));

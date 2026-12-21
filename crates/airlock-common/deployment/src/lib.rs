@@ -397,9 +397,23 @@
 //! bytes: they are repaired from independently verified current canonical bytes. Checked per-entry map
 //! refresh preserves the original object, logical offset, pool, fragment length and digest. Running
 //! references keep their original physical pins, and explicit host/builder file-map pins skip refresh.
-//! Copy/append/hash execution, decoded-record fingerprinting, atomic publication order and durability,
-//! complete map assembly, and discovery of pinned maps remain tested adapter obligations. These request
-//! contracts do not prove the full filesystem crash protocol or append allocator correct.
+//!
+//! [Segment allocation](retention::allocation) derives a fresh number from the supplied inventory
+//! and plans page-aligned writes with bounded ends. Each ordinary append extends the exact checked
+//! prefix by one member. Rollover starts a new group, and a fragment larger than the target occupies
+//! a dedicated segment. Received groups can omit staged packages already present in the pool.
+//! Their ranges must remain ordered, disjoint and within the published length.
+//!
+//! Only a selected, writable open segment with matching physical and published lengths can accept
+//! an ordinary append. Recovery can complete an empty reservation or seal an interrupted suffix
+//! outside the published membership. A missing sealed blob remains subject to separate reclamation
+//! checks. [Mapping](retention::mapping) translates admitted ranges to linear sectors and requires
+//! exact read-only kernel evidence before activation.
+//!
+//! The adapter owns inventory completeness, lock exclusion, truthful file and device observations,
+//! copy and hash execution, publication order, durability and discovery of pinned maps. Failure
+//! injection exercises the filesystem protocol across interrupted writes, seals and publication.
+//!
 //! Admission wire records are shared by sender and receiver; decoding a receipt alone produces no
 //! authority. The production authentication gate compares guest/runtime namespace, generation, manifest,
 //! system, complete root identity, kernel, closure hash and provenance with independent committed storage.

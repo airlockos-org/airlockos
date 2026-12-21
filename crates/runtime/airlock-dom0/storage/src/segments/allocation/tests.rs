@@ -111,3 +111,21 @@ fn fixed_publication_checks_the_entire_group_before_moving_any_bytes() -> Result
     );
     Ok(())
 }
+
+#[test]
+fn aborted_owner_requires_recovery_before_reuse() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let source = source(root, 512)?;
+    let first = append(root, &source, "one", "old", 8192)?;
+    let mut tx = PoolTransaction::compaction_intent("old", vec![]);
+    tx.abort()?;
+    write(&root.join("transactions/old.json"), &tx, 0o644)?;
+    assert!(append(root, &source, "two", "next", 8192).is_err());
+    assert_eq!(fs::metadata(&first.segment_blob)?.len(), 512);
+    let report = recover_segments(root, &BTreeSet::from(["old".to_owned()]))?;
+    assert_eq!(report.sealed_aborted_segments, [first.segment_id.as_str()]);
+    let other = append(root, &source, "two", "next", 8192)?;
+    assert_ne!(other.segment_id, first.segment_id);
+    Ok(())
+}

@@ -35,8 +35,9 @@ pub(crate) struct RecoveryReport {
     removed_incomplete_generations: Vec<PathBuf>,
     /// Runtime references released after reconciling attachment state.
     removed_runtime_refs: Vec<PathBuf>,
-    /// Open segments sealed after their owning transaction aborted.
-    sealed_aborted_segments: Vec<String>,
+    /// Completed seals and bytes preserved outside the published membership.
+    #[serde(flatten)]
+    segments: segments::SegmentRecovery,
     /// Objects whose published fragment metadata was reconciled.
     reconciled_objects: Vec<String>,
     /// Canonical view maps refreshed after repair.
@@ -103,7 +104,7 @@ pub(super) fn recover(root: &Path) -> Result<RecoveryReport> {
         remove(&path)?;
     }
     let removed_runtime = release_runtime(root)?;
-    let sealed = segments::recover_segments(root, &journal.aborted_ids)?;
+    let segments = segments::recover_segments(root, &journal.aborted_ids)?;
     let removed = remove_incomplete(root, &protected, &journal.aborted_ids)?;
     let reconciled = reconcile_fragments(root)?;
     let refreshed = relocation::refresh_maps(root)?;
@@ -115,7 +116,7 @@ pub(super) fn recover(root: &Path) -> Result<RecoveryReport> {
         finalized_generations: journal.finalized,
         removed_incomplete_generations: removed,
         removed_runtime_refs: removed_runtime,
-        sealed_aborted_segments: sealed,
+        segments,
         reconciled_objects: reconciled,
         refreshed_blob_maps: refreshed,
     })

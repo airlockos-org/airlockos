@@ -20,7 +20,9 @@ use std::{
 
 mod allocation;
 
-pub(super) use allocation::{accounted_length, append, recover_segments, seal, selected};
+pub(super) use allocation::{
+    SegmentRecovery, accounted_length, append, recover_segments, seal, selected,
+};
 
 mod image;
 
