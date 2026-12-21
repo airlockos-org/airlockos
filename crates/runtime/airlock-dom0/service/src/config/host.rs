@@ -145,7 +145,7 @@ fn publish_pending(operation: &Operation, plan: &SystemPlan, started: bool) -> R
         "host activation has not been attempted"
     };
     io::save(
-        &operation.file("config-system-apply.json"),
+        &operation.file(super::Generation::System.receipt()),
         &ApplyReceipt {
             schema: ApplySchema::V1,
             status,
@@ -197,7 +197,7 @@ pub(super) fn execute_locked(system_path: &Path, _guard: &fs::File) -> Result<()
     );
     let current_link = io::path("AIRLOCK_HOST_CURRENT_SYSTEM_LINK", "/run/current-system");
     fs::create_dir_all(&state)?;
-    super::advance(&state, "config-system-apply.json")?;
+    super::Generation::System.advance(&state)?;
     fs::create_dir_all(&etc)?;
     io::save(&operation.file("config-apply-system-plan.json"), plan)?;
     io::save(&state.join("last-system.json"), &document)?;
@@ -397,7 +397,10 @@ pub(super) fn execute_locked(system_path: &Path, _guard: &fs::File) -> Result<()
     }
     receipt.systemd_actions_result =
         Some(crate::state::read(&operation.file("config-system-systemd-actions.json")).ok());
-    io::save(&operation.file("config-system-apply.json"), &receipt)?;
+    io::save(
+        &operation.file(super::Generation::System.receipt()),
+        &receipt,
+    )?;
     let mut saved_receipt = serde_json::to_vec_pretty(&receipt)?;
     saved_receipt.push(b'\n');
     crate::store::replace_record(&state.join("last-apply.json"), &saved_receipt, 0o600)?;

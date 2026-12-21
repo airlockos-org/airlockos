@@ -136,12 +136,45 @@ pub(crate) fn writer(state: &std::path::Path) -> Result<std::fs::File> {
     Ok(guard)
 }
 
-/// Invalidate proofs held in every log directory before changing shared state.
-pub(crate) fn advance(state: &std::path::Path, stage: &str) -> Result<()> {
-    use std::io::Read;
-    let mut token = [0; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
-    crate::store::replace_record(&state.join(format!("{stage}.generation")), &token, 0o600)
+/// Independent shared state whose mutation supersedes earlier apply proofs.
+#[derive(Clone, Copy)]
+pub(crate) enum Generation {
+    Setup,
+    System,
+}
+
+impl Generation {
+    const fn receipt(self) -> &'static str {
+        match self {
+            Self::Setup => "setup-config.json",
+            Self::System => "config-system-apply.json",
+        }
+    }
+
+    fn path(self, state: &std::path::Path) -> PathBuf {
+        state.join(format!("{receipt}.generation", receipt = self.receipt()))
+    }
+
+    fn exists(self, state: &std::path::Path) -> Result<bool> {
+        Ok(self.path(state).try_exists()?)
+    }
+
+    fn hash(
+        self,
+        state: &std::path::Path,
+    ) -> Result<airlock_nix_core::identity::ConfigurationHash> {
+        Ok(airlock_nix_core::configuration::file_hash(
+            &self.path(state),
+        )?)
+    }
+
+    /// Invalidate proofs held in every log directory before changing shared state.
+    pub(crate) fn advance(self, state: &std::path::Path) -> Result<()> {
+        use std::io::Read;
+        let mut token = [0; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
+        crate::store::replace_record(&self.path(state), &token, 0o600)
+    }
 }
 
 /// Mark the complete group unavailable before any member changes. Only a
@@ -157,4 +190,23 @@ fn publish_group(
     std::fs::remove_file(&marker)?;
     airlock_fs::sync_published_parent(&marker)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_changes_only_supersede_their_own_proofs() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let state = directory.path();
+        assert!(!Generation::Setup.exists(state)?);
+        Generation::Setup.advance(state)?;
+        let first = Generation::Setup.hash(state)?;
+        Generation::System.advance(state)?;
+        assert_eq!(Generation::Setup.hash(state)?, first);
+        Generation::Setup.advance(state)?;
+        assert_ne!(Generation::Setup.hash(state)?, first);
+        Ok(())
+    }
 }

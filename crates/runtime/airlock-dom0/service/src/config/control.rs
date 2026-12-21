@@ -189,7 +189,7 @@ fn rollback() -> Result<()> {
     fs::create_dir_all(&state)?;
     let lock = File::open(&state)?;
     lock.try_lock().context("host activation already running")?;
-    super::advance(&state, "config-system-apply.json")?;
+    super::Generation::System.advance(&state)?;
     let current = fs::canonicalize(&profile).context("observe host profile before rollback")?;
     let mut target = PathBuf::new();
     let mut method = "state";

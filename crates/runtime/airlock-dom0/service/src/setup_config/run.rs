@@ -421,7 +421,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
     let guard =
         if persist && request.apply && matches!(operation, Operation::All | Operation::Finish) {
             let guard = crate::config::writer(&state)?;
-            crate::config::advance(&state, "setup-config.json")?;
+            crate::config::Generation::Setup.advance(&state)?;
             Some(guard)
         } else {
             None

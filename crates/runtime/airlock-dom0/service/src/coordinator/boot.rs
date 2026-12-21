@@ -750,7 +750,7 @@ impl Coordinator {
             let combined = gui_result.combined(&result, &report)?;
             let state = system()?;
             let _guard = crate::config::writer(&state)?;
-            crate::config::advance(&state, "setup-config.json")?;
+            crate::config::Generation::Setup.advance(&state)?;
             crate::config::current::Setup::Boot {
                 topology: selected.inputs.raw(),
                 report: &combined,

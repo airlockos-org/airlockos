@@ -641,7 +641,7 @@ pub(super) fn observe() -> Result<StatusDocument> {
     };
     let setup_path = path(
         "AIRLOCK_CONFIG_STATUS_SETUP_JSON",
-        logs.join("setup-config.json"),
+        logs.join(super::Generation::Setup.receipt()),
     );
     let current_setup_path = path(
         "AIRLOCK_CONFIG_STATUS_CURRENT_SETUP_JSON",
@@ -650,7 +650,7 @@ pub(super) fn observe() -> Result<StatusDocument> {
     let setup_log: Option<SetupEvidence> = read(&setup_path);
     let current_setup = read(&current_setup_path);
     let (setup_source, setup) = if setup_log.is_some()
-        && (current_setup.is_none() || !state.join("setup-config.json.generation").try_exists()?)
+        && (current_setup.is_none() || !super::Generation::Setup.exists(&state)?)
     {
         ("log", &setup_log)
     } else {

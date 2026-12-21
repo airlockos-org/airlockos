@@ -1,7 +1,7 @@
 //! Stage the existing configuration apply protocol without evaluating source or dispatching effects in shell.
 
 use super::{
-    archive, build,
+    Generation, archive, build,
     candidate::{self, Candidate},
     host,
     io::{self, Operation},
@@ -87,7 +87,7 @@ const ARTIFACTS: &[(&str, &str, &str)] = &[
     ),
     (
         "system_apply",
-        "config-system-apply.json",
+        Generation::System.receipt(),
         "system-apply.json",
     ),
     (
@@ -132,7 +132,7 @@ const ARTIFACTS: &[(&str, &str, &str)] = &[
         "resolution.json",
     ),
     ("archive", "config-archive.json", "archive.json"),
-    ("setup", "setup-config.json", "setup.json"),
+    ("setup", Generation::Setup.receipt(), "setup.json"),
 ];
 
 /// Fixed diagnostic filenames retained with every deployment archive.
@@ -270,8 +270,8 @@ impl DeploymentDetails {
         let file = |name| operation.file(name);
         Self {
             archive: crate::state::read(&file("config-archive.json")).ok(),
-            setup: crate::state::read(&file("setup-config.json")).ok(),
-            system_apply: crate::state::read(&file("config-system-apply.json")).ok(),
+            setup: crate::state::read(&file(Generation::Setup.receipt())).ok(),
+            system_apply: crate::state::read(&file(Generation::System.receipt())).ok(),
             systemd_actions: crate::state::read(&file("config-system-systemd-actions.json")).ok(),
             nix_domain_builds: crate::state::read(&file("config-apply-nix-domain-builds.json"))
                 .ok(),
@@ -384,7 +384,7 @@ pub(super) struct ApplyReport {
 
 impl Apply {
     /// Bind a successful stage to the exact resolved candidate and its output receipt.
-    fn stage_evidence(&self, receipt: &str) -> Result<Vec<u8>> {
+    fn stage_evidence(&self, stage: Generation) -> Result<Vec<u8>> {
         use airlock_nix_core::configuration::file_hash;
 
         let hashes = [
@@ -392,42 +392,40 @@ impl Apply {
             "config-apply-resolution.json",
             "config-apply-topology.json",
             "config-apply-system.json",
-            receipt,
+            stage.receipt(),
         ]
         .map(|name| file_hash(&self.operation.file(name)))
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
         let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
-        let generation = file_hash(&state.join(format!("{receipt}.generation")))?;
+        let generation = stage.hash(&state)?;
         Ok(serde_json::to_vec(&(hashes, generation))?)
     }
 
+    fn proof(&self, stage: Generation) -> PathBuf {
+        self.operation
+            .file(&format!("{receipt}.completed", receipt = stage.receipt()))
+    }
+
     /// Compare both the captured inputs and the current shared generation.
-    fn require_current(&self, receipt: &str) -> Result<()> {
-        let proof = self.operation.file(&format!("{receipt}.completed"));
+    fn require_current(&self, stage: Generation) -> Result<()> {
+        let proof = self.proof(stage);
         ensure!(
-            candidate::bytes(&proof)? == self.stage_evidence(receipt)?,
-            "missing or stale stage evidence for {receipt}"
+            candidate::bytes(&proof)? == self.stage_evidence(stage)?,
+            "missing or stale stage evidence for {receipt}",
+            receipt = stage.receipt()
         );
         Ok(())
     }
 
     /// Invalidate previous evidence durably before a new attempt can change anything.
-    fn invalidate(&self, receipt: &str) -> Result<()> {
-        crate::store::replace_record(
-            &self.operation.file(&format!("{receipt}.completed")),
-            b"",
-            0o600,
-        )
+    fn invalidate(&self, stage: Generation) -> Result<()> {
+        crate::store::replace_record(&self.proof(stage), b"", 0o600)
     }
 
     /// Record only successful helper returns. A crash before publication requires a fresh stage.
-    fn completed(&self, receipt: &str) -> Result<()> {
-        crate::store::replace_record(
-            &self.operation.file(&format!("{receipt}.completed")),
-            &self.stage_evidence(receipt)?,
-            0o600,
-        )
+    fn completed(&self, stage: Generation) -> Result<()> {
+        crate::store::replace_record(&self.proof(stage), &self.stage_evidence(stage)?, 0o600)
     }
 
     /// Publish the compatibility apply receipt with both paths and embedded observations.
@@ -578,7 +576,7 @@ impl Apply {
         let program = io::setting("AIRLOCK_SETUP_CONFIG_COMMAND", "airlock-setup-config");
         host::pending(&inputs.system(), false)?;
         io::save(
-            &self.operation.file("setup-config.json"),
+            &self.operation.file(Generation::Setup.receipt()),
             &SetupSummary {
                 schema: SetupSchema::V1,
                 status: ApplyStatus::Unknown,
@@ -601,7 +599,8 @@ impl Apply {
             // This caller publishes the checked topology after setup completes.
             &[("AIRLOCK_SETUP_CONFIG_PERSIST_STATE".into(), "0".into())],
         );
-        let receipt: SetupSummary = crate::state::read(&self.operation.file("setup-config.json"))?;
+        let receipt: SetupSummary =
+            crate::state::read(&self.operation.file(Generation::Setup.receipt()))?;
         ensure!(
             result.is_ok() && receipt.status == ApplyStatus::Passed,
             "setup-config failed"
@@ -610,7 +609,7 @@ impl Apply {
         super::current::Setup::Apply {
             topology: &topology,
             validated: &self.operation.file("config-apply-topology-validated.json"),
-            report: &self.operation.file("setup-config.json"),
+            report: &self.operation.file(Generation::Setup.receipt()),
         }
         .publish(&state)?;
         Ok(())
@@ -780,9 +779,6 @@ enum Stage {
 /// Run the existing stage pipeline and preserve a failed result without inventing successful effects.
 pub(super) fn execute(request: Request) -> Result<()> {
     ensure!(request.apply, "configuration apply requires --apply");
-    const SETUP: &str = "setup-config.json";
-    const SYSTEM: &str = "config-system-apply.json";
-
     let operation = Operation::new("config-apply")?;
     let lock = fs::File::open(operation.file("."))?;
     lock.try_lock()
@@ -807,9 +803,9 @@ pub(super) fn execute(request: Request) -> Result<()> {
         apply.operation.control_domain()?;
         if stage != Stage::Deploy {
             if stage != Stage::System {
-                apply.invalidate(SETUP)?;
+                apply.invalidate(Generation::Setup)?;
             }
-            apply.invalidate(SYSTEM)?;
+            apply.invalidate(Generation::System)?;
         }
         let archived = apply.candidate(stage)?;
         if stage == Stage::Archive {
@@ -830,42 +826,43 @@ pub(super) fn execute(request: Request) -> Result<()> {
         let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
         let guard = super::writer(&state)?;
         if matches!(stage, Stage::Full | Stage::Setup) {
-            super::advance(&state, SETUP)?;
+            Generation::Setup.advance(&state)?;
             if let Err(error) = apply.setup(&inputs) {
                 apply.archive(CheckStatus::Failed, "setup-config failed")?;
                 return Err(error);
             }
-            apply.completed(SETUP)?;
+            apply.completed(Generation::Setup)?;
         }
         if stage == Stage::Setup {
             return Ok(stage);
         }
         // A standalone host stage can run without setup. If this attempt has
         // a completed setup, check it before allowing any host side effects.
-        let setup_proof = apply.operation.file(&format!("{SETUP}.completed"));
+        let setup_proof = apply.proof(Generation::Setup);
         if stage == Stage::System && setup_proof.try_exists()? && setup_proof.metadata()?.len() > 0
         {
-            apply.require_current(SETUP)?;
+            apply.require_current(Generation::Setup)?;
         }
         if matches!(stage, Stage::Full | Stage::System) {
             if let Err(error) = host::execute_locked(&inputs.system(), &guard) {
                 apply.archive(CheckStatus::Failed, "system apply failed")?;
                 return Err(error.context("system apply failed"));
             }
-            apply.completed(SYSTEM)?;
+            apply.completed(Generation::System)?;
         }
         if stage == Stage::System {
             return Ok(stage);
         }
-        apply.require_current(SETUP)?;
-        apply.require_current(SYSTEM)?;
-        let setup: SetupSummary = crate::state::read(&apply.operation.file("setup-config.json"))?;
+        apply.require_current(Generation::Setup)?;
+        apply.require_current(Generation::System)?;
+        let setup: SetupSummary =
+            crate::state::read(&apply.operation.file(Generation::Setup.receipt()))?;
         ensure!(
             setup.status == ApplyStatus::Passed,
             "setup-config.json status is not passed"
         );
         let host: ApplyReceipt =
-            crate::state::read(&apply.operation.file("config-system-apply.json"))?;
+            crate::state::read(&apply.operation.file(Generation::System.receipt()))?;
         ensure!(
             host.status == ApplyStatus::Passed,
             "config-system-apply.json status is not passed"
