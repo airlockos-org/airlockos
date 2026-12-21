@@ -698,44 +698,33 @@ impl Apply {
         record.artifacts.insert("apply".into(), "apply.json".into());
         io::save(&self.operation.file("config-deployment.json"), &record)?;
         self.receipt(status, reason)?;
-        let temporary = tempfile::tempdir()?;
-        let directory = temporary.path();
-        fs::create_dir(directory.join("logs"))?;
-        for (_, file, member) in ARTIFACTS {
-            let content = match fs::read(self.operation.file(file)) {
-                Ok(value) => value,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(error) => return Err(error.into()),
-            };
-            fs::write(directory.join(member), content)?;
-        }
-        for (_, file, member) in LOGS {
-            let content = match fs::read(self.operation.file(file)) {
-                Ok(value) => value,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(error) => return Err(error.into()),
-            };
-            fs::write(directory.join("logs").join(member), content)?;
-        }
-        fs::copy(
-            self.operation.file("config-deployment.json"),
-            directory.join("deployment.json"),
-        )?;
-        fs::copy(
-            self.operation.file("config-apply.json"),
-            directory.join("apply.json"),
-        )?;
+        let deployment = fs::read(self.operation.file("config-deployment.json"))?;
+        let apply = fs::read(self.operation.file("config-apply.json"))?;
         let archive = self.operation.file("config-deployment.tar");
         let mut tar = tar::Builder::new(fs::File::create(&archive)?);
-        for member in ["deployment.json", "apply.json"]
-            .into_iter()
-            .chain(ARTIFACTS.iter().map(|(_, _, member)| *member))
-        {
-            tar.append_path_with_name(directory.join(member), member)?;
-        }
-        for (_, _, member) in LOGS {
-            let name = format!("logs/{member}");
-            tar.append_path_with_name(directory.join(&name), &name)?;
+        let mtime = time::OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .try_into()?;
+        let mut append = |name: &str, bytes: &[u8]| -> Result<()> {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o600);
+            header.set_mtime(mtime);
+            header.set_size(bytes.len().try_into()?);
+            tar.append_data(&mut header, name, bytes)?;
+            Ok(())
+        };
+        append("deployment.json", &deployment)?;
+        append("apply.json", &apply)?;
+        for (prefix, files) in [("", ARTIFACTS), ("logs/", LOGS)] {
+            for (_, file, member) in files {
+                let content = match fs::read(self.operation.file(file)) {
+                    Ok(value) => value,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(error) => return Err(error.into()),
+                };
+                append(&format!("{prefix}{member}"), &content)?;
+            }
         }
         tar.finish()?;
         drop(tar);
