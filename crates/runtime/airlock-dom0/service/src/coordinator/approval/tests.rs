@@ -126,7 +126,7 @@ impl Fixture {
             authorization.recover(
                 &id,
                 self.coordinator
-                    .recovery_decision(previous, ApplyMode::Resume)?,
+                    .recovery_decision(previous, airlock_deployment_core::recovery::Mode::Resume)?,
             )?
         } else {
             authorization.operation(&id)?
@@ -557,7 +557,7 @@ fn rollback_before_selection() -> Result<()> {
     fixture.coordinator.publish_intent(&record, checked)?;
     let decision = fixture
         .coordinator
-        .recovery_decision(&record, ApplyMode::Rollback)?;
+        .recovery_decision(&record, airlock_deployment_core::recovery::Mode::Rollback)?;
     let baseline = Release::load(Path::new(decision.releases().1.path()))?;
     let running = BTreeSet::from(["usr-home".parse()?]);
     let plan = fixture
@@ -1406,9 +1406,10 @@ fn verified_adapter() -> Result<()> {
     )?;
     let mut substituted = record.clone();
     substituted.intent.plan.start.push("usr-home".parse()?);
-    let decision = fixture
-        .coordinator
-        .recovery_decision(&substituted, ApplyMode::Resume)?;
+    let decision = fixture.coordinator.recovery_decision(
+        &substituted,
+        airlock_deployment_core::recovery::Mode::Resume,
+    )?;
     assert!(checked.recover(&attempt, decision).is_err());
     for field in [
         "configure",

@@ -70,13 +70,8 @@ impl Coordinator {
     pub(super) fn recovery_decision(
         &self,
         record: &Record,
-        mode: ApplyMode,
+        mode: recovery::Mode,
     ) -> Result<RecoveryDecision> {
-        let mode = match mode {
-            ApplyMode::Resume => recovery::Mode::Resume,
-            ApplyMode::Rollback => recovery::Mode::Rollback,
-            ApplyMode::New => bail!("recovery mode required"),
-        };
         let selected = self
             .journal()
             .selection()?

@@ -36,6 +36,8 @@ mod firewall_parameters;
 
 mod topology_edit;
 
+mod preflight;
+
 mod activation;
 
 mod deployment;

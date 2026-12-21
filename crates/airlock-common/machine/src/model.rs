@@ -894,24 +894,6 @@ pub struct Selection {
     pub profile: MachineProfile,
 }
 
-/// Recovery authority comes from a checked journal, never a JSON flag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ApplyMode {
-    /// Begin a newly authorized activation transaction.
-    New,
-    /// Continue the recorded transaction after an interruption.
-    Resume,
-    /// Restore the previous recorded machine selection.
-    Rollback,
-}
-
-impl ApplyMode {
-    /// Return whether the operation continues or rolls back an existing journal.
-    pub fn is_recovery(self) -> bool {
-        self != Self::New
-    }
-}
-
 /// Last attempted activation stage; an interrupted phase does not attest completion of its effects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

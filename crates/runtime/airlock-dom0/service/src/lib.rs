@@ -54,11 +54,12 @@ pub use store::{storage_plugin, storage_request};
 
 pub use store::{ValidatedHost, VerifiedImageReport, VerifiedImageSeed};
 
+use airlock_deployment_core::recovery::Mode as RecoveryMode;
 use airlock_nix_core::identity::{GuestName, ReviewId};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use coordinator::Coordinator;
-use model::{ApplyMode, Record, StorePath};
+use model::{Record, StorePath};
 use std::{
     collections::BTreeSet,
     io::{self, Write},
@@ -475,21 +476,16 @@ fn run(args: Args) -> Result<Option<Vec<u8>>> {
         }
         Action::GuestApply { receipt } => {
             let path = c.guest_candidate(input_json(&receipt)?)?;
-            reply(c.apply(&path, ApplyMode::New, None, false)?)
+            reply(c.apply(&path, None, false)?)
         }
         Action::Apply {
             release,
             expected_state,
             administrative,
-        } => reply(c.apply(
-            &release,
-            ApplyMode::New,
-            expected_state.as_deref(),
-            administrative,
-        )?),
+        } => reply(c.apply(&release, expected_state.as_deref(), administrative)?),
         Action::Verify => reply(c.verify()?),
-        Action::Resume => reply(c.recover(ApplyMode::Resume)?),
-        Action::Rollback => reply(c.recover(ApplyMode::Rollback)?),
+        Action::Resume => reply(c.recover(RecoveryMode::Resume)?),
+        Action::Rollback => reply(c.recover(RecoveryMode::Rollback)?),
         Action::GenerationRetentionPlan => reply(c.generation_plan()?),
         Action::InspectRelease { release } => {
             let r = state::Release::load(&release)?;

@@ -1,5 +1,5 @@
+use super::preflight::Prepared;
 use super::*;
-use crate::store::HostReceiptExt;
 
 use airlock_nix_core::runtime::progress;
 
@@ -26,292 +26,30 @@ impl Coordinator {
         self.journal().persist(deployment.record())
     }
 
-    pub(super) fn supported_apply(&self, r: &Release) -> Result<()> {
-        if r.manifest.guest_transport == Some(GuestTransport::DirectPoolV1) {
-            ensure!(
-                r.manifest
-                    .staged_generations
-                    .keys()
-                    .collect::<BTreeSet<_>>()
-                    == r.topology
-                        .domains
-                        .iter()
-                        .filter(|(_, domain)| domain.backend.hermit().is_none())
-                        .map(|(name, _)| name)
-                        .collect(),
-                "direct release is missing admitted generations"
-            );
-        }
-
-        let transport = r
-            .manifest
-            .source_release
-            .as_ref()
-            .unwrap_or(&r.manifest.host);
-        ensure!(
-            Path::new(transport.as_str()).is_dir() && Path::new(r.manifest.host.as_str()).is_dir(),
-            "candidate host and transport must already exist; dom0 does not build them"
-        );
-
-        self.ensure_no_pruning()?;
-        for (name, generation) in &r.manifest.staged_generations {
-            self.validate_generation(r, name, *generation, false)?;
-        }
-
-        if let Some(expected) = &r.manifest.host_pool {
-            let actual = self.store().validate_host(&r.manifest.host)?;
-            ensure!(
-                expected.binding()? == actual.binding()?,
-                "prepared host view differs from release"
-            );
-        }
-        Ok(())
-    }
-
-    /// Activate an admitted, source-approved release under the whole-machine lock.
-    ///
-    /// Record durable phases before disruption; return a journal outcome without rebooting the host.
-    pub fn apply(
-        &self,
-        path: &Path,
-        mode: ApplyMode,
-        expected: Option<&str>,
-        administrative: bool,
-    ) -> Result<Record> {
-        let mut lock = MachineLock::acquire(
-            &self.state,
-            "Deployment",
-            "Activate approved machine configuration",
-            if mode.is_recovery() {
-                MachineOperation::Recover
-            } else {
-                MachineOperation::Apply
-            },
-        )?;
-        if let Some(expected) = expected {
-            ensure!(
-                self.preparation_state()?.as_str() == expected,
-                "prepared candidate is stale; run machine-plan again"
-            );
-        }
-        if administrative {
-            ensure!(
-                rustix::process::geteuid().is_root()
-                    && Path::new("/etc/airlock/dev-mode").is_file(),
-                "administrative repair requires dom0 root in development mode"
-            );
-        }
-        let path = if administrative && path.starts_with("/nix/store") {
-            self.local_candidate(path)?
-        } else {
-            path.to_owned()
-        };
-        self.apply_locked(&path, mode, &mut lock, administrative)
-    }
-
-    fn apply_locked(
-        &self,
-        path: &Path,
-        mode: ApplyMode,
-        lock: &mut MachineLock,
-        administrative: bool,
-    ) -> Result<Record> {
-        lock.update(Phase::Preflight, None)?;
-        let r = Release::load(path)?;
-        r.trust()?;
-        self.ensure_available(&r)?;
-        ensure!(
-            r.path.starts_with(self.state.join("candidates"))
-                || (mode.is_recovery() && r.path == self.state.join("baseline")),
-            "native activation requires a root-owned local candidate"
-        );
-
-        let mut latest = self.journal().current()?;
-        if mode == ApplyMode::New
-            && let Some(record) = &latest
-            && record.progress.phase.verified()
-            && record.intent.release.as_path() == r.path
-        {
-            ensure!(
-                self.journal()
-                    .selection()?
-                    .as_ref()
-                    .is_some_and(|s| record.intent.id == s.transaction),
-                "older deployment is unfinished; resume or roll back the interrupted update"
-            );
-            return self.verify_locked(lock);
-        }
-        if mode == ApplyMode::New
-            && let Some(record) = &latest
-        {
-            ensure!(
-                record.progress.phase == Phase::Complete,
-                "older deployment is unfinished or requires reboot; resolve it before a new apply"
-            );
-        }
-
-        let previous = if mode.is_recovery() {
-            Some(latest.take().context("no transaction to recover")?)
-        } else {
-            None
-        };
-        let previous_attempt = previous.as_ref();
-        let recovery = previous_attempt
-            .map(|record| self.recovery_decision(record, mode))
-            .transpose()?;
-        let baseline = if let Some(decision) = &recovery {
-            let (target, baseline) = decision.releases();
-            ensure!(
-                target.matches(&super::recovery::release(&r)?),
-                "recovery target differs from recorded release"
-            );
-            let loaded = Release::load(Path::new(baseline.path()))?;
-            ensure!(
-                baseline.matches(&super::recovery::release(&loaded)?),
-                "recovery baseline changed"
-            );
-            loaded
-        } else {
-            self.baseline()?
-        };
-        baseline.trust()?;
-        if let Some(previous) = previous_attempt {
-            self.check_recorded_release(
-                if mode == ApplyMode::Resume {
-                    &r
-                } else {
-                    &baseline
-                },
-                previous,
-            )?;
-        }
-        ensure!(
-            r.manifest.profile == state::profile()?
-                && baseline.manifest.profile == r.manifest.profile,
-            "deployment profile differs from booted profile"
-        );
-        if mode == ApplyMode::New {
-            ensure!(
-                state::host()? == baseline.manifest.host,
-                "baseline host is not running; verify the older deployment first"
-            );
-            if let Some(selected) = self.journal().selection()? {
-                ensure!(
-                    latest
-                        .as_ref()
-                        .is_some_and(|r| r.intent.id == selected.transaction
-                            && r.intent.release == selected.release),
-                    "selected and latest transaction differ"
-                );
-                self.check_recorded_release(
-                    &baseline,
-                    latest.as_ref().context("missing baseline journal")?,
-                )?;
-            }
-        }
-        if mode == ApplyMode::New {
-            self.verify_topology(&baseline, &self.deployment_running()?)?;
-        }
-
-        let mut running = self.deployment_running()?;
-        if let Some(previous) = previous_attempt {
-            running.extend(previous.intent.plan.start.iter().cloned());
-        }
-        let mut plan = self.base_plan(&baseline, &r, &running, mode == ApplyMode::Rollback)?;
-        let actual = self.deployment_running()?;
-        plan.stop.retain(|n| actual.contains(n));
-        self.supported_apply(&r)?;
-        let copies = self.plan_copies(&mut plan, &baseline, &r, previous_attempt)?;
-        self.check_restores(&r, &plan)?;
-        if let Some(handoff) = &plan.pci_handoff {
-            self.check_pci_handoff(handoff, mode.is_recovery())?;
-        }
-        let fingerprint = r.fingerprint();
-
-        if let Some(repair) = &r.manifest.host_repair {
-            ensure!(
-                administrative
-                    && repair.baseline_host == state::host()?
-                    && repair.topology_hash.as_str() == baseline.topology_digest()?
-                    && baseline.same_topology(&r),
-                "host repair requires administrative access and an unchanged live baseline"
-            );
-            plan.start.retain(|n| actual.contains(n));
-        }
-
-        let authorization =
-            self.authorize(&r, &baseline, &plan, previous_attempt, administrative)?;
-        let previous_gui = if mode == ApplyMode::Resume {
-            previous_attempt.and_then(|r| r.intent.gui_preserved.as_ref())
-        } else {
-            None
-        };
-
-        let snapshots = self.gui_snapshot(&plan, previous_gui)?;
-        let id = TransactionId::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)?
-                .as_nanos()
-                .to_string(),
-        )?;
-        let authorization = if let Some(decision) = recovery {
-            authorization.recover(&id, decision)?
-        } else {
-            authorization.operation(&id)?
-        };
-        let operation = authorization.record()?;
-
-        let mut intent = DeploymentIntent {
-            id,
-            boot_id: state::boot_id()?,
-            release: ReleasePath::from_path(&r.path)?,
-            previous: ReleasePath::from_path(&baseline.path)?,
-            revision: r.manifest.revision.clone(),
-            plan,
-            native_coordinator: NativeVersion::V3,
-            release_fingerprint: fingerprint.clone(),
-            previous_fingerprint: baseline.fingerprint().clone(),
-            administrative: administrative.then_some(true),
-            operation,
-            gui_preserved: Some(snapshots),
-            recovery_of: previous_attempt.map(|r| r.intent.id.clone()),
-            guest_generations: Vec::new(),
-        };
-        let pinned = self.pin_images(
-            &r,
-            &mut intent,
-            previous_attempt.map(|r| &r.intent),
-            authorization.storage_plan(),
-        )?;
+    pub(super) fn run_attempt(&self, prepared: Prepared, lock: &mut MachineLock) -> Result<Record> {
+        let Prepared {
+            release: r,
+            baseline,
+            copies,
+            previous,
+            mut deployment,
+            authorization,
+            pinned,
+        } = prepared;
         // Finish fallible observation before consuming approval. From publication
         // onward, even an uncertain write failure is recovered through the protected deployment journal.
         r.recheck()?;
         baseline.recheck()?;
-        lock.update(Phase::Preflight, Some(&intent.id))?;
-        let mut deployment = Deployment::new(Record {
-            intent,
-            progress: DeploymentProgress::preflight(),
-        })?;
+        lock.update(Phase::Preflight, Some(&deployment.intent().id))?;
         let mut durable = self.publish_intent(deployment.record(), authorization)?;
-        let _recording = match progress::record_to(
-            &self
-                .state
-                .join("progress")
-                .join(deployment.intent().id.as_str()),
-        ) {
-            Ok(recording) => Some(recording),
-            Err(error) => {
-                eprintln!("progress recording unavailable: {error}");
-                None
-            }
-        };
+        let _recording = self.progress(deployment.intent().id.as_str());
         let result = progress::phase("activation", || {
             self.activate(
                 Activation {
                     release: &r,
                     baseline: &baseline,
                     copies: &copies,
-                    recovery: mode.is_recovery(),
+                    recovery: previous.is_some(),
                 },
                 &mut deployment,
                 lock,
@@ -568,42 +306,5 @@ impl Coordinator {
         self.runner.select_host_boot(saved)?;
 
         self.complete_deployment(r, deployment, lock, verified)
-    }
-
-    /// Lock before selecting the recorded native transaction, then resume it or restore its baseline.
-    pub fn recover(&self, mode: ApplyMode) -> Result<Record> {
-        let mut lock = MachineLock::acquire(
-            &self.state,
-            "Deployment recovery",
-            "Recover the recorded machine transaction",
-            MachineOperation::Recover,
-        )?;
-
-        let latest = self
-            .journal()
-            .current()?
-            .context("no transaction to recover")?;
-        ensure!(mode.is_recovery(), "recovery mode required");
-        let decision = self.recovery_decision(&latest, mode)?;
-        if matches!(
-            decision.action(),
-            airlock_deployment_core::recovery::Action::Verify
-        ) {
-            return self.verify_locked(&mut lock);
-        }
-        ensure!(
-            latest.progress.phase != Phase::Complete,
-            "no unfinished deployment to recover"
-        );
-
-        let target = PathBuf::from(decision.releases().0.path());
-        let administrative = latest.intent.administrative.unwrap_or(false);
-        if administrative {
-            ensure!(
-                Path::new("/etc/airlock/dev-mode").is_file(),
-                "administrative recovery requires development mode"
-            );
-        }
-        self.apply_locked(&target, mode, &mut lock, administrative)
     }
 }
