@@ -873,9 +873,20 @@ fn boot_xml_context(
     let mut domains = 0;
     let mut cpus = 0;
     let mut disks = 0;
-    let mut disk_fields = 0_u8;
+    use std::collections::BTreeSet;
+    let mut disk_fields = BTreeSet::new();
+    if disk_source.is_some() {
+        disk_fields.extend(["driver", "source", "target", "script"]);
+    }
+
     let mut interfaces = 0;
-    let mut network_fields = 0_u8;
+    let mut network_fields = BTreeSet::new();
+    if let Some(network) = network {
+        network_fields.extend(["mac", "backenddomain", "script", "ipv4"]);
+        if network.address6.is_some() {
+            network_fields.insert("ipv6");
+        }
+    }
     loop {
         let event = reader.read_event()?;
         match &event {
@@ -917,49 +928,46 @@ fn boot_xml_context(
                     let network = network.context("undeclared network interface")?;
                     let address = network.address.to_string();
                     let address6 = network.address6.map(|address| address.to_string());
-                    let (bit, key, expected) = match name.as_str() {
-                        "mac" => (1, "address", network.mac.as_str()),
-                        "backenddomain" => (2, "name", network.provider.as_str()),
-                        "script" => (4, "path", "vif-route-qubes"),
+                    let (field, key, expected) = match name.as_str() {
+                        "mac" => (name.as_str(), "address", network.mac.as_str()),
+                        "backenddomain" => (name.as_str(), "name", network.provider.as_str()),
+                        "script" => (name.as_str(), "path", "vif-route-qubes"),
                         "ip" if attributes.get("family").map(String::as_str) == Some("ipv6") => (
-                            16,
+                            "ipv6",
                             "address",
                             address6.as_deref().context("undeclared IPv6 attachment")?,
                         ),
-                        "ip" => (8, "address", address.as_str()),
+                        "ip" => ("ipv4", "address", address.as_str()),
                         _ => anyhow::bail!("unsupported Hermit network option"),
                     };
                     ensure!(
                         matches!(event, Event::Empty(_))
-                            && network_fields & bit == 0
-                            && attributes.len() == (if bit == 16 { 2 } else { 1 })
+                            && network_fields.remove(field)
+                            && attributes.len() == (if field == "ipv6" { 2 } else { 1 })
                             && attributes.get(key).map(String::as_str) == Some(expected),
                         "network interface differs from captured Qubes relationship"
                     );
-                    network_fields |= bit;
                 } else if path.iter().any(|part| part == "interface") {
                     anyhow::bail!("nested Hermit network option");
                 }
                 if path == ["domain", "devices", "disk"] {
-                    let (bit, key, expected) = match name.as_str() {
-                        "driver" => (1, "name", "phy"),
+                    let (key, expected) = match name.as_str() {
+                        "driver" => ("name", "phy"),
                         "source" => (
-                            2,
                             "dev",
                             disk_source.as_deref().context("undeclared Hermit disk")?,
                         ),
-                        "target" => (4, "dev", "xvdc"),
-                        "script" => (8, "path", "/etc/xen/scripts/qubes-block"),
+                        "target" => ("dev", "xvdc"),
+                        "script" => ("path", "/etc/xen/scripts/qubes-block"),
                         _ => anyhow::bail!("unsupported Hermit scratch disk option"),
                     };
                     ensure!(
                         matches!(event, Event::Empty(_))
-                            && disk_fields & bit == 0
+                            && disk_fields.remove(name.as_str())
                             && attributes.len() == 1
                             && attributes.get(key).map(String::as_str) == Some(expected),
                         "Hermit scratch disk differs from the approved Qubes device"
                     );
-                    disk_fields |= bit;
                 } else if path.iter().any(|part| part == "disk") {
                     anyhow::bail!("nested Hermit disk option");
                 }
@@ -1099,14 +1107,9 @@ fn boot_xml_context(
             && current_memories == 1
             && cpus == 1
             && disks == usize::from(disk_source.is_some())
-            && (disk_source.is_none() || disk_fields == 15)
+            && disk_fields.is_empty()
             && interfaces == usize::from(network.is_some())
-            && network_fields
-                == network.map_or(0, |network| if network.address6.is_some() {
-                    31
-                } else {
-                    15
-                })
+            && network_fields.is_empty()
             && path.is_empty(),
         "incomplete Hermit XML"
     );
