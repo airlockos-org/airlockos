@@ -403,10 +403,7 @@ impl PoolLock {
 }
 
 pub(super) fn ensure_pool(root: &Path) -> Result<()> {
-    // Validate every structural parent before creating any missing directory.
-    // A corrupt pool must not redirect privileged writes outside its root.
-    for part in [
-        "MANIFEST.json",
+    const DIRECTORIES: &[&str] = &[
         "objects/metadata",
         "objects/blob-metadata",
         "objects/file-indexes",
@@ -417,10 +414,14 @@ pub(super) fn ensure_pool(root: &Path) -> Result<()> {
         "running",
         "transactions",
         "tmp",
-        "root-artifacts",
-        "builders",
-        "host",
-    ] {
+    ];
+    // Validate every structural parent before creating any missing directory.
+    // A corrupt pool must not redirect privileged writes outside its root.
+    for part in ["MANIFEST.json"]
+        .into_iter()
+        .chain(DIRECTORIES.iter().copied())
+        .chain(["root-artifacts", "builders", "host"])
+    {
         pool_path(root, &root.join(part))?;
     }
     ensure!(
@@ -494,18 +495,7 @@ pub(super) fn ensure_pool(root: &Path) -> Result<()> {
             "unsupported pool data layout"
         );
     }
-    for part in [
-        "objects/metadata",
-        "objects/blob-metadata",
-        "objects/file-indexes",
-        "objects/segments",
-        "domains",
-        "views/by-closure",
-        "runtime",
-        "running",
-        "transactions",
-        "tmp",
-    ] {
+    for part in DIRECTORIES {
         mkdir_all(root.join(part))?;
     }
     if !manifest.try_exists()? {
@@ -558,4 +548,14 @@ pub(super) fn relative_path(source: &Path, directory: &Path) -> Result<PathBuf> 
         path.push(part.as_os_str());
     }
     Ok(path)
+}
+
+#[test]
+fn pool_validates_late_parents_before_creating_any_directories() -> Result<()> {
+    let pool = tempfile::tempdir()?;
+    let root = pool.path();
+    std::os::unix::fs::symlink("/", root.join("tmp"))?;
+    assert!(ensure_pool(root).is_err());
+    assert!(!root.join("objects").try_exists()?);
+    Ok(())
 }
