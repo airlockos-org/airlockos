@@ -5,3 +5,4 @@
 {"id":"5e70e4b5-1491-4a04-abef-8b49e91a1847","title":"preserve-consistency-across-related-state","file_extensions":["rs"]}
 {"id":"86668f2d-0d49-4bc4-aebe-49bc11167423","title":"reuse-existing-implementations","file_extensions":["rs","toml"]}
 {"id":"95ae729d-6af5-4114-a3c6-699c103b5f97","title":"keep-code-simple","file_extensions":["rs","toml"]}
+{"id":"64fa2b2a-4322-4a5c-ab91-4c70cc8bebc9","title":"keep-responsibilities-cohesive","file_extensions":["rs","toml"]}
