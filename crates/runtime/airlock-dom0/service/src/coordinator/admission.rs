@@ -70,7 +70,7 @@ pub(super) fn expected_guests(
 
 impl Coordinator {
     fn admission_state(&self) -> Result<AdmissionState> {
-        let latest: Option<Record> = self.current()?;
+        let latest: Option<Record> = self.journal().current()?;
         if let Some(record) = &latest {
             ensure!(
                 record.progress.phase == Phase::Complete,
@@ -78,7 +78,7 @@ impl Coordinator {
             );
         }
         Ok(AdmissionState {
-            selection: self.selection()?,
+            selection: self.journal().selection()?,
             latest,
         })
     }

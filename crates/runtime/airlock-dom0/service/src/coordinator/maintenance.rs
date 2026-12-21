@@ -185,18 +185,6 @@ struct MaintenanceJournal {
     error: Option<String>,
 }
 
-fn entries(path: &Path) -> Result<Vec<PathBuf>> {
-    if !path.try_exists()? {
-        return Ok(Vec::new());
-    }
-    state::trusted(path)?;
-    let mut entries = fs::read_dir(path)?
-        .map(|e| e.map(|e| e.path()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort();
-    Ok(entries)
-}
-
 fn path_text(path: &Path) -> Result<String> {
     Ok(path.to_str().context("non-UTF-8 state path")?.into())
 }
@@ -317,7 +305,7 @@ impl Coordinator {
             });
         }
 
-        for record in self.deployment_records()? {
+        for record in self.journal().records()? {
             for saved in staging::retained_snapshots(&record.intent)? {
                 let state = self.protection_state(saved.release.as_str())?;
                 if matches!(state, ReleaseState::Present) {
@@ -357,27 +345,6 @@ impl Coordinator {
             .context("invalid build preparation protections")
     }
 
-    /// Include current intent even when its historical projection was not published.
-    fn deployment_records(&self) -> Result<Vec<Record>> {
-        let current = self.current()?;
-        let mut records = Vec::new();
-        for path in entries(&self.state.join("transactions"))? {
-            if current.as_ref().is_some_and(|r| {
-                path.file_name().and_then(|n| n.to_str()) == Some(r.intent.id.as_str())
-            }) {
-                continue;
-            }
-            let record: Record = state::read(&path.join("status.json"))?;
-            ensure!(
-                path.file_name().and_then(|n| n.to_str()) == Some(record.intent.id.as_str()),
-                "transaction identity differs from history filename"
-            );
-            records.push(record);
-        }
-        records.extend(current);
-        Ok(records)
-    }
-
     pub(super) fn prune_path(&self, path: &str) -> Result<PathBuf> {
         absolute(path)?;
         Ok(crate::retention::prune_journal(
@@ -415,7 +382,7 @@ impl Coordinator {
 
     pub(super) fn release_inventory(&self) -> Result<BTreeMap<String, Vec<String>>> {
         let mut releases: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for record in self.deployment_records()? {
+        for record in self.journal().records()? {
             releases
                 .entry(record.intent.release.to_string())
                 .or_default();
@@ -437,7 +404,7 @@ impl Coordinator {
                 .entry(path_text(&self.state.join("baseline"))?)
                 .or_default();
         }
-        for root in entries(&self.state.join("roots"))? {
+        for root in state::trusted_entries(&self.state.join("roots"))? {
             let name = root
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -498,7 +465,7 @@ impl Coordinator {
         }
         let root = Path::new("/nix/var/nix/profiles");
         let mut result = BTreeMap::new();
-        for p in entries(root)? {
+        for p in state::trusted_entries(root)? {
             let name = p
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -578,7 +545,7 @@ impl Coordinator {
                 );
             }
         }
-        if let Some(selection) = self.selection()? {
+        if let Some(selection) = self.journal().selection()? {
             for (label, path) in [
                 ("release", selection.release),
                 ("previous", selection.previous),
@@ -624,7 +591,7 @@ impl Coordinator {
         {
             blockers.insert("explicitly retained rollback choice".into());
         }
-        for record in self.deployment_records()? {
+        for record in self.journal().records()? {
             let reviewed = matches!(&record.intent.operation.authority, OperationAuthority::Reviewed { release: approved, .. } if approved.as_str() == release);
             if !record.progress.phase.verified()
                 && record.progress.details.recovered_by.is_none()
@@ -850,7 +817,7 @@ impl Coordinator {
                 .run("nix-env", &args, Duration::from_secs(600), &[])?;
         }
         if !record.preview.profile_generations.is_empty()
-            && let Some(selected) = self.selection()?
+            && let Some(selected) = self.journal().selection()?
         {
             let host = Release::load(selected.release.as_path())?.manifest.host;
             self.store().install_host_boot(&host)?;
@@ -976,9 +943,13 @@ impl Coordinator {
             })));
         };
         let selected = self
+            .journal()
             .selection()?
             .context("no selected machine generation")?;
-        let status = self.current()?.context("missing deployment journal")?;
+        let status = self
+            .journal()
+            .current()?
+            .context("missing deployment journal")?;
         let r = Release::load(selected.release.as_path())?;
         ensure!(
             status.intent.id == selected.transaction

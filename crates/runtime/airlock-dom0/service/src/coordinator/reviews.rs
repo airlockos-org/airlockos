@@ -67,12 +67,13 @@ impl Coordinator {
     }
 
     pub(super) fn review_baseline(&self) -> Result<(Release, BaselineFingerprint)> {
-        if let Some(latest) = self.current()? {
+        if let Some(latest) = self.journal().current()? {
             ensure!(
                 latest.progress.phase == Phase::Complete,
                 "finish or recover the older deployment and required reboot before reviewing new source"
             );
             let selected = self
+                .journal()
                 .selection()?
                 .context("completed deployment has no selection")?;
             ensure!(
@@ -112,7 +113,7 @@ impl Coordinator {
         }
 
         Ok(state::digest_record(&ReviewBaseline {
-            selection: self.selection()?,
+            selection: self.journal().selection()?,
             boot_id: state::boot_id()?,
             host: state::host()?,
             revision: &baseline.manifest.revision,
@@ -306,7 +307,7 @@ impl Coordinator {
             lock: lock::status(&self.state.join("lock"))?.map(Into::into),
         };
         let progress_dir = self.state.join("progress");
-        match self.current() {
+        match self.journal().current() {
             Ok(Some(current)) => {
                 let matches = matches!(&current.intent.operation.authority, OperationAuthority::Reviewed { request_id, .. } if *request_id == result.approval.request_id);
                 if matches {

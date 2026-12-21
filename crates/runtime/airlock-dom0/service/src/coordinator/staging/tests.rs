@@ -28,14 +28,14 @@ fn journal_identity_includes_retained_pins_and_excludes_progress() -> Result<()>
     progress.details.failed_phase = Some(Phase::Staging);
     progress.details.error = Some("stage interrupted".into());
     let mut latest: Record = serde_json::from_value(serde_json::to_value(attempt.record())?)?;
-    Coordinator::same_intent(&previous, &latest)?;
+    state::same_intent(&previous, &latest)?;
 
     latest.intent.guest_generations[1]
         .entries
         .push(GuestGenerationEntry::NonNative {
             domain: "usr-home".parse()?,
         });
-    assert!(Coordinator::same_intent(&previous, &latest).is_err());
+    assert!(state::same_intent(&previous, &latest).is_err());
     Ok(())
 }
 

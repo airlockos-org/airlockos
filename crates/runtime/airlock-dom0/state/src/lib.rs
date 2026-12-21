@@ -3,6 +3,9 @@
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
+mod journal;
+pub use journal::{Journal, same_intent};
+
 mod release;
 pub use release::{Release, release_key};
 
@@ -205,6 +208,19 @@ pub fn trusted(path: &Path) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// List a trusted state directory in stable path order. A missing directory is empty.
+pub fn trusted_entries(path: &Path) -> Result<Vec<PathBuf>> {
+    if !path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    trusted(path)?;
+    let mut entries = fs::read_dir(path)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort();
+    Ok(entries)
 }
 
 /// Create and sync trusted state directories, rejecting unsafe existing ancestors.

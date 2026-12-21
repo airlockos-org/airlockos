@@ -24,9 +24,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// Protected update journal. Early boot publishes its own view in latest.json.
-pub(crate) const DEPLOYMENT_INTENT: &str = "deployment-intent.json";
-
 /// Dom0 state directory and helper runner for machine planning, activation and verification.
 pub struct Coordinator {
     /// Trusted dom0 directory holding selections, journal entries and lock metadata.
@@ -75,26 +72,6 @@ mod recovery;
 
 mod baseline;
 
-/// Fresh journal pair under the machine lock. A fallback may leave a different intent pending.
-struct DeploymentJournals {
-    // Attempt retained across a boot selection change.
-    intent: Option<Record>,
-    // Latest boot projection, absent when returning to the image baseline.
-    boot: Option<Record>,
-}
-
-impl DeploymentJournals {
-    fn after_fallback(&self, attempt: &TransactionId, selected: Option<&str>) -> bool {
-        self.intent.as_ref().is_some_and(|pending| {
-            &pending.intent.id == attempt && pending.progress.phase != Phase::Complete
-        }) && self.boot.as_ref().map(|b| b.intent.id.as_str()) == selected
-            && self
-                .boot
-                .as_ref()
-                .is_none_or(|b| &b.intent.id != attempt && b.progress.phase.verified())
-    }
-}
-
 impl Coordinator {
     /// Keep observation failures separate from storage and source-approval decisions.
     fn progress(&self, name: &str) -> Option<airlock_nix_core::runtime::progress::Recording> {
@@ -121,108 +98,21 @@ impl Coordinator {
         }
     }
 
-    /// Read the current selection, rejecting invalid absolute release paths.
-    pub fn selection(&self) -> Result<Option<Selection>> {
-        let selection: Option<Selection> = state::optional(&self.state.join("selection.json"))?;
-        Ok(selection)
-    }
-
-    fn deployment_journals(&self) -> Result<DeploymentJournals> {
-        let boot: Option<Record> = state::optional(&self.state.join("latest.json"))?;
-        let mut intent: Option<Record> = state::optional(&self.state.join(DEPLOYMENT_INTENT))?;
-        if let (Some(pending), Some(selected)) = (&mut intent, &boot)
-            && pending.intent.id == selected.intent.id
-        {
-            Self::same_intent(pending, selected)?;
-            // Stage one can finish an armed host selection after a lost loader reply.
-            // Only that transition projects progress back onto the retained attempt.
-            if pending.progress.phase == Phase::HostBootSelection
-                && selected.progress.phase == Phase::RebootRequired
-                && pending.progress.details.boot_binding.is_some()
-                && pending.progress.details.boot_binding == selected.progress.details.boot_binding
-                && pending.progress.verified_at.is_some()
-                && pending.progress.verified_at == selected.progress.verified_at
-            {
-                pending.progress.phase = Phase::RebootRequired;
-                pending
-                    .progress
-                    .host_selected
-                    .clone_from(&selected.progress.host_selected);
-            }
-        }
-        Ok(DeploymentJournals { intent, boot })
-    }
-
-    /// Read authoritative current intent, rejecting damage and conflicting identities.
-    fn current(&self) -> Result<Option<Record>> {
-        let DeploymentJournals { intent, boot } = self.deployment_journals()?;
-        let saved = intent.is_some();
-        let current = airlock_deployment_core::recovery::current_attempt(
-            intent.map(|r| (r.progress.phase == Phase::Complete, r)),
-            boot,
-        );
-        let Some(record) = &current else {
-            let transactions = self.state.join("transactions");
-            ensure!(
-                self.selection()?.is_none()
-                    && (saved
-                        || !transactions.try_exists()?
-                        || fs::read_dir(transactions)?.next().is_none()),
-                "missing authoritative deployment journal; inspect retained history"
-            );
-            return Ok(None);
-        };
-        let history = self
-            .state
-            .join("transactions")
-            .join(record.intent.id.as_str())
-            .join("status.json");
-        if let Some(copy) = state::optional::<Record>(&history)? {
-            Self::same_intent(record, &copy)?;
-        }
-        Ok(current)
-    }
-
-    /// Progress may lag in the history copy; immutable intent must never disagree.
-    pub(crate) fn same_intent(current: &Record, copy: &Record) -> Result<()> {
-        ensure!(
-            serde_json::to_value(&current.intent)? == serde_json::to_value(&copy.intent)?,
-            "deployment journal identities disagree"
-        );
-        Ok(())
-    }
-
-    fn record(&self, id: &TransactionId) -> Result<Record> {
-        // Current progress is authoritative in the deployment journal. Its history copy may
-        // lag if publication was interrupted; never recover from that stale copy.
-        if let Some(current) = self.current()?
-            && &current.intent.id == id
-        {
-            return Ok(current);
-        }
-        let r: Record = state::read(
-            &self
-                .state
-                .join("transactions")
-                .join(id.as_str())
-                .join("status.json"),
-        )?;
-        ensure!(
-            &r.intent.id == id,
-            "transaction identity differs from filename"
-        );
-        Ok(r)
+    fn journal(&self) -> state::Journal<'_> {
+        state::Journal::new(&self.state)
     }
 
     /// Report the selected release, current transaction and machine-lock diagnostics.
     pub fn status(&self) -> Result<MachineStatus> {
-        let latest = self.current()?;
+        let journal = self.journal();
+        let latest = journal.current()?;
         let current = state::host()?;
-        let selection = self.selection()?;
+        let selection = journal.selection()?;
         let matches_selection = selection
             .as_ref()
             .map(|s| -> Result<_> {
-                Ok(self.record(&s.transaction)?.progress.host_selected.as_ref() == Some(&current))
+                let record = journal.record(&s.transaction)?;
+                Ok(record.progress.host_selected.as_ref() == Some(&current))
             })
             .transpose()?;
         let mut observation = MachineStatusObservations {
@@ -273,10 +163,13 @@ impl Coordinator {
     }
 
     fn baseline(&self) -> Result<Release> {
-        if self.selection()?.is_none() && !self.state.join("baseline/release.json").try_exists()? {
+        if self.journal().selection()?.is_none()
+            && !self.state.join("baseline/release.json").try_exists()?
+        {
             self.initialize_baseline()?;
         }
         let path = self
+            .journal()
             .selection()?
             .map(|s| s.release)
             .map(Ok)
@@ -568,53 +461,6 @@ impl Coordinator {
         Ok(())
     }
 
-    fn persist(&self, record: &Record) -> Result<()> {
-        self.persist_with(record, &mut |path, value| state::save(path, value))
-    }
-
-    /// Publish current intent first; history is a repairable projection.
-    /// Archive the prior current record before replacing it with another attempt.
-    fn persist_with(
-        &self,
-        record: &Record,
-        save: &mut impl FnMut(&Path, &Record) -> Result<()>,
-    ) -> Result<()> {
-        let latest = self.state.join("latest.json");
-        let history = |id: &TransactionId| {
-            self.state
-                .join("transactions")
-                .join(id.as_str())
-                .join("status.json")
-        };
-        let previous = self.current()?;
-        if previous
-            .as_ref()
-            .is_none_or(|saved| saved.intent.id != record.intent.id)
-        {
-            ensure!(
-                !history(&record.intent.id).try_exists()?,
-                "transaction identity was already used"
-            );
-        }
-        if let Some(previous) = previous {
-            if previous.intent.id != record.intent.id {
-                save(&history(&previous.intent.id), &previous)?;
-            } else {
-                Self::same_intent(&previous, record)?;
-            }
-        }
-        let intent = self.state.join(DEPLOYMENT_INTENT);
-        if record.progress.phase != Phase::Complete {
-            save(&intent, record)?;
-        }
-        save(&latest, record)?;
-        save(&history(&record.intent.id), record)?;
-        if record.progress.phase == Phase::Complete {
-            save(&intent, record)?;
-        }
-        Ok(())
-    }
-
     fn record_verified(
         &self,
         r: &Release,
@@ -643,7 +489,7 @@ impl Coordinator {
             .progress_mut()
             .generation_verified_at
             .get_or_insert(state::now());
-        self.persist(deployment.record())?;
+        self.journal().persist(deployment.record())?;
 
         let maintenance = self.schedule_maintenance(r, first_verified_at);
         if let Err(error) = maintenance {
@@ -652,7 +498,7 @@ impl Coordinator {
             deployment.progress_mut().details.maintenance_error = None;
         }
 
-        self.persist(deployment.record())
+        self.journal().persist(deployment.record())
     }
 
     /// Observe retired VM records without taking a writer lock or repairing data.

@@ -74,7 +74,7 @@ impl Coordinator {
                 && record.intent.release == selected.release,
             "interrupted or inconsistent deployment selection"
         );
-        Self::same_intent(&self.record(&selected.transaction)?, record)?;
+        state::same_intent(&self.journal().record(&selected.transaction)?, record)?;
         ensure!(
             selected.profile == state::profile()?,
             "selected deployment belongs to another boot profile"
@@ -501,7 +501,7 @@ impl Coordinator {
             "Verify selected and running generations",
             MachineOperation::Verify,
         )?;
-        if self.selection()?.is_none() {
+        if self.journal().selection()?.is_none() {
             return Ok(VerificationReply::Image(Box::new(
                 self.verify_image_baseline()?,
             )));
@@ -512,15 +512,21 @@ impl Coordinator {
     }
 
     pub(super) fn verify_locked(&self, guard: &mut MachineLock) -> Result<Record> {
-        let selected = self.selection()?.context("no selected deployment")?;
-        let record: Record = state::read(&self.state.join("latest.json"))?;
+        let selected = self
+            .journal()
+            .selection()?
+            .context("no selected deployment")?;
+        let record: Record = state::read(&self.journal().latest_path())?;
         ensure!(
             record.intent.previous == selected.previous,
             "unfinished or inconsistent selected deployment; inspect recovery state"
         );
         let r = self.selected_release(&selected, &record)?;
         self.ensure_available(&r)?;
-        let current = self.current()?.context("missing deployment journal")?;
+        let current = self
+            .journal()
+            .current()?
+            .context("missing deployment journal")?;
 
         guard.update(Phase::Verifying, Some(&record.intent.id))?;
         let required = self.expected_running(&r, &record)?;

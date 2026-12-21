@@ -13,7 +13,7 @@ use airlock_nix_core::{
 impl Coordinator {
     /// Read the selected topology and correlate settings with a stable running Xen identity.
     pub(super) fn firewall_parameters_status(&self) -> Result<MachineFirewallStatus> {
-        let release = match self.selection()? {
+        let release = match self.journal().selection()? {
             Some(selection) => Some(Release::load(selection.release.as_path())?),
             None => self.image_baseline()?.release,
         };

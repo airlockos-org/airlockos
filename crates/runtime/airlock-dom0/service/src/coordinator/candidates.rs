@@ -393,10 +393,11 @@ impl Coordinator {
             booted_host: StorePath,
         }
 
+        let journal = self.journal();
         Ok(state::digest_record(&PreparationState {
-            selection: self.selection()?,
-            latest: state::optional(&self.state.join("latest.json"))?,
-            deployment_intent: state::optional(&self.state.join(DEPLOYMENT_INTENT))?,
+            selection: journal.selection()?,
+            latest: state::optional(&journal.latest_path())?,
+            deployment_intent: state::optional(&journal.intent_path())?,
             running: self.running()?,
             host_live_paths: live.lines().collect(),
             booted_host: state::host()?,

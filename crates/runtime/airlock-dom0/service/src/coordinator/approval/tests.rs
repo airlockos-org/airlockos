@@ -399,7 +399,7 @@ fn scenarios() -> Result<()> {
         }))?
     );
     let original = state::digest(&json!({
-        "selection": fixture.coordinator.selection()?,
+        "selection": fixture.coordinator.journal().selection()?,
         "boot_id": state::boot_id()?,
         "host": state::host()?,
         "revision": baseline.manifest.revision,
@@ -464,7 +464,7 @@ fn scenarios() -> Result<()> {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        let mut current = fixture.coordinator.current()?;
+        let mut current = fixture.coordinator.journal().current()?;
         assert_eq!(current.is_some(), boundary > 0 || uncertain);
         if current.is_none() {
             assert_eq!(fixture.approval()?.status, ApprovalStatus::Approved);
@@ -478,6 +478,7 @@ fn scenarios() -> Result<()> {
             durable.activate_pinned(&Deployment::new(record.clone())?, pinned)?;
             let saved = fixture
                 .coordinator
+                .journal()
                 .current()?
                 .context("published intent missing")?;
             assert_eq!(saved.intent.id, record.intent.id);
@@ -507,14 +508,20 @@ fn scenarios() -> Result<()> {
             record.progress.details.error = Some("external outcome requires reconciliation".into());
             durable.finish(false);
             assert!(durable.check(&record).is_err());
-            fixture.coordinator.persist(&record)?;
+            fixture.coordinator.journal().persist(&record)?;
             current = Some(record);
         }
         let mut complete = current.context("recovered record missing")?;
         complete.progress.phase = Phase::Complete;
-        fixture.coordinator.persist(&complete)?;
+        fixture.coordinator.journal().persist(&complete)?;
         assert_eq!(
-            fixture.coordinator.current()?.unwrap().progress.phase,
+            fixture
+                .coordinator
+                .journal()
+                .current()?
+                .unwrap()
+                .progress
+                .phase,
             Phase::Complete
         );
     }
@@ -525,12 +532,12 @@ fn scenarios() -> Result<()> {
     selecting.progress.phase = Phase::HostBootSelection;
     selecting.progress.verified_at = Some(42.0);
     selecting.progress.details.boot_binding = Some("a".repeat(64).parse()?);
-    fixture.coordinator.persist(&selecting)?;
+    fixture.coordinator.journal().persist(&selecting)?;
     let mut boot = selecting.clone();
     boot.progress.phase = Phase::RebootRequired;
     state::save(&fixture.coordinator.state.join("latest.json"), &boot)?;
-    let current = fixture.coordinator.current()?.unwrap();
-    Coordinator::same_intent(&current, &selecting)?;
+    let current = fixture.coordinator.journal().current()?.unwrap();
+    state::same_intent(&current, &selecting)?;
     assert_eq!(current.progress.phase, Phase::RebootRequired);
     damaged_records()?;
     recovery_publication()?;
@@ -945,7 +952,7 @@ fn effect_requests() -> Result<()> {
             .publish_intent(&substituted, checked)
             .is_err()
     );
-    assert!(fixture.coordinator.current()?.is_none());
+    assert!(fixture.coordinator.journal().current()?.is_none());
 
     let (_, checked) = fixture.intent_plan(None, "200", record.intent.plan.clone())?;
     let mut durable = fixture.coordinator.publish_intent(&record, checked)?;
@@ -1565,6 +1572,7 @@ fn recovery_publication() -> Result<()> {
         assert!(result.is_err());
         let current = fixture
             .coordinator
+            .journal()
             .current()?
             .context("lost recovery intent")?;
         assert_eq!(current.intent.operation, old.intent.operation);
@@ -1591,7 +1599,7 @@ fn started_without_intent() -> Result<()> {
         &fixture.coordinator.review_path(&fixture.request),
         &approval,
     )?;
-    assert!(fixture.coordinator.current()?.is_none());
+    assert!(fixture.coordinator.journal().current()?.is_none());
     assert!(
         fixture
             .coordinator
@@ -1676,7 +1684,12 @@ fn damaged_records() -> Result<()> {
         .join("transactions/100/status.json");
     state::unlink(&history)?;
     assert_eq!(
-        fixture.coordinator.record(&record.intent.id)?.intent.id,
+        fixture
+            .coordinator
+            .journal()
+            .record(&record.intent.id)?
+            .intent
+            .id,
         record.intent.id
     );
     assert!(
@@ -1685,13 +1698,14 @@ fn damaged_records() -> Result<()> {
             .release_inventory()?
             .contains_key(record.intent.release.as_str())
     );
-    fixture.coordinator.persist(&record)?;
+    fixture.coordinator.journal().persist(&record)?;
     let mut old = record.clone();
     old.progress.phase = Phase::Failed;
     state::save(&history, &old)?;
     assert_eq!(
         fixture
             .coordinator
+            .journal()
             .record(&record.intent.id)?
             .progress
             .phase,
@@ -1699,20 +1713,20 @@ fn damaged_records() -> Result<()> {
     );
     old.intent.release = "/different/candidate".parse()?;
     state::save(&history, &old)?;
-    assert!(fixture.coordinator.current().is_err());
+    assert!(fixture.coordinator.journal().current().is_err());
     fs::write(&history, b"{")?;
-    assert!(fixture.coordinator.current().is_err());
+    assert!(fixture.coordinator.journal().current().is_err());
     state::save(&history, &record)?;
     let latest = fixture.coordinator.state.join("latest.json");
     state::unlink(&latest)?;
     assert_eq!(
-        fixture.coordinator.current()?.unwrap().intent.id,
+        fixture.coordinator.journal().current()?.unwrap().intent.id,
         record.intent.id
     );
-    state::unlink(&fixture.coordinator.state.join(DEPLOYMENT_INTENT))?;
-    assert!(fixture.coordinator.current().is_err());
+    state::unlink(&fixture.coordinator.journal().intent_path())?;
+    assert!(fixture.coordinator.journal().current().is_err());
     fs::write(&latest, b"{")?;
-    assert!(fixture.coordinator.current().is_err());
+    assert!(fixture.coordinator.journal().current().is_err());
     state::save(&latest, &record)?;
     fs::write(fixture.coordinator.review_path(&fixture.request), b"{")?;
     assert!(fixture.intent(Some(&record), "101").is_err());
@@ -1838,14 +1852,20 @@ fn configuration_requests() -> Result<()> {
             .is_err_and(|error| error.to_string().contains("shutdown is incomplete"))
     );
     assert_eq!(
-        fixture.coordinator.current()?.unwrap().progress.phase,
+        fixture
+            .coordinator
+            .journal()
+            .current()?
+            .unwrap()
+            .progress
+            .phase,
         Phase::Preflight
     );
     replies["commands"]["qvm-ls"][0]["stdout"] = json!("usr-home|Halted\n");
     state::save(&replies_path, &replies)?;
     let permission =
         durable.enter_configuration(&fixture.coordinator, &mut deployment, &mut lock)?;
-    let published = fixture.coordinator.current()?.unwrap();
+    let published = fixture.coordinator.journal().current()?.unwrap();
     assert_eq!(published.progress.phase, Phase::Configuring);
     assert_eq!(permission.attempt(), &published.intent.id);
     let commands = fixture.coordinator.state.join("commands");

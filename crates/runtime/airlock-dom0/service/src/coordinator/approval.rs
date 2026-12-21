@@ -980,10 +980,11 @@ impl Coordinator {
                 IntentBinding::new(state::digest(&serde_json::to_value(record)?)?),
             )
             .context("authorized operation or plan differs from intent")?;
-        self.persist_with(record, &mut |path, record| {
-            save(path, IntentWrite::Journal(record))
-        })
-        .inspect_err(|_| durable.advance(Event::Interrupted))?;
+        self.journal()
+            .write_projections(record, |path, record| {
+                save(path, IntentWrite::Journal(record))
+            })
+            .inspect_err(|_| durable.advance(Event::Interrupted))?;
         durable.advance(Event::IntentSaved);
 
         if let Some(mut approval) = authorization.approval {

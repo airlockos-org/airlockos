@@ -230,7 +230,7 @@ fn fallback_preserves_legacy_update_at_every_boot_write() -> Result<()> {
         restore_receipt(fixture.root.path(), &fixture.receipt)?;
         restore_receipt(fixture.root.path(), &fixture.receipt)?;
         assert_eq!(
-            state::read::<Value>(&machine.join(crate::coordinator::DEPLOYMENT_INTENT))?,
+            state::read::<Value>(&state::Journal::new(&machine).intent_path())?,
             pending
         );
         assert_eq!(
@@ -418,11 +418,7 @@ fn image_binding_and_bootstrap_exception_do_not_invent_a_transaction() -> Result
         restore_receipt(fixture.root.path(), &fixture.receipt)?;
         assert!(!fixture.machine().join("selection.json").exists());
         assert_eq!(
-            state::read::<Value>(
-                &fixture
-                    .machine()
-                    .join(crate::coordinator::DEPLOYMENT_INTENT)
-            )?,
+            state::read::<Value>(&state::Journal::new(&fixture.machine()).intent_path())?,
             pending
         );
         assert!(!fixture.machine().join("latest.json").exists());
@@ -434,11 +430,7 @@ fn image_binding_and_bootstrap_exception_do_not_invent_a_transaction() -> Result
     assert!(restore_receipt(fixture.root.path(), &initial).is_err());
     fs::remove_file(fixture.storage().join("boot-staged.json"))?;
     assert!(restore_receipt(fixture.root.path(), &initial).is_err());
-    fs::remove_file(
-        fixture
-            .machine()
-            .join(crate::coordinator::DEPLOYMENT_INTENT),
-    )?;
+    fs::remove_file(state::Journal::new(&fixture.machine()).intent_path())?;
     restore_receipt(fixture.root.path(), &initial)?;
     write(
         &fixture.machine().join("latest.json"),
@@ -468,7 +460,7 @@ fn first_update_survives_a_cut_before_the_initial_checkpoint() -> Result<()> {
         restore_receipt(fixture.root.path(), &initial)?;
         assert!(!machine.join("latest.json").exists());
         assert_eq!(
-            state::read::<Value>(&machine.join(crate::coordinator::DEPLOYMENT_INTENT))?,
+            state::read::<Value>(&state::Journal::new(&machine).intent_path())?,
             pending
         );
     }

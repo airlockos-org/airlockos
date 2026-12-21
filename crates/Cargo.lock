@@ -229,6 +229,7 @@ dependencies = [
 name = "airlock-dom0-state"
 version = "0.1.0"
 dependencies = [
+ "airlock-deployment-core",
  "airlock-fs",
  "airlock-machine-core",
  "airlock-nix-core",

@@ -12,7 +12,7 @@ use crate::store::HostReceiptExt;
 
 use super::{HostReceipt, fs::*, host, records};
 use crate::{
-    model::{Phase, Record, ReleaseFingerprint, Selection},
+    model::{Phase, ReleaseFingerprint, Selection},
     state,
 };
 use airlock_deployment_core::host::boot::{self, Effect, Restoration, RestoreRequest};
@@ -111,12 +111,8 @@ fn evidence(
 ) -> Result<(boot::Release, Generations)> {
     let release = state::Release::load(&release_path(machine, logical_machine, selection)?)?;
     let staged: Generations = state::read(&release.path.join("staged.json"))?;
-    let status: wire::JournalEvidence = state::read(
-        &machine
-            .join("transactions")
-            .join(selection.transaction.as_str())
-            .join("status.json"),
-    )?;
+    let status: wire::JournalEvidence =
+        state::read(&state::Journal::new(machine).history_path(&selection.transaction))?;
 
     let fingerprint = release.fingerprint();
     Ok((
@@ -223,7 +219,7 @@ fn publish_snapshot(
     publication: Publication,
 ) -> Result<Option<BootBinding>> {
     let boot = receipt.observation()?;
-    let selection: Option<Selection> = state::optional(&machine.join("selection.json"))?;
+    let selection = state::Journal::new(machine).selection()?;
     let (release, staged) = if let Some(selection) = &selection {
         // A live selection for another host cannot replace the running host's fallback.
         if matches!(publication, Publication::Checkpoint) {
@@ -327,34 +323,6 @@ pub(super) fn restore(sysroot: &Path, checked: &super::ValidatedHost) -> Result<
     restore_with(sysroot, checked.receipt(), |_| Ok(()))
 }
 
-/// Adopt the existing journal before a boot can replace its projection. Keep the
-/// complete wire document so older installations retain extension fields too.
-fn preserve_deployment(machine: &Path) -> Result<Option<Record>> {
-    let intent = machine.join(crate::coordinator::DEPLOYMENT_INTENT);
-    let saved: Option<Record> = state::optional(&intent)?;
-    let Some(document) = state::optional::<serde_json::Value>(&machine.join("latest.json"))? else {
-        return Ok(saved);
-    };
-    let record: Record = serde_json::from_value(document.clone())?;
-    if let Some(previous) = &saved {
-        if previous.intent.id == record.intent.id {
-            crate::coordinator::Coordinator::same_intent(previous, &record)?;
-        }
-        if previous.progress.phase != Phase::Complete || record.progress.phase == Phase::Complete {
-            return Ok(saved);
-        }
-    }
-    let history = machine
-        .join("transactions")
-        .join(record.intent.id.as_str())
-        .join("status.json");
-    if let Some(copy) = state::optional(&history)? {
-        crate::coordinator::Coordinator::same_intent(&record, &copy)?;
-    }
-    write(&intent, &document, 0o600)?;
-    Ok(Some(record))
-}
-
 /// Boot restoration can stop between durable writes or while the controller link awaits sync.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RestoreBoundary {
@@ -372,16 +340,18 @@ fn restore_with(
 ) -> Result<()> {
     let storage = sysroot.join(host::HOST.trim_start_matches('/'));
     let machine = sysroot.join(host::MACHINE.trim_start_matches('/'));
+    let journal = state::Journal::new(&machine);
+    let preserve = || journal.preserve_for_boot(|path, document| write(path, document, 0o600));
     let boot = receipt.observation()?;
     let path = binding_path(&storage, receipt);
     let Some(binding) = state::optional::<BootBinding>(&path)? else {
         ensure!(
             receipt.generation.get() == 1
-                && state::optional::<Selection>(&machine.join("selection.json"))?.is_none()
+                && journal.selection()?.is_none()
                 && state::optional::<Generations>(&storage.join("boot-staged.json"))?.is_none(),
             "host generation has no machine boot binding"
         );
-        if let Some(record) = preserve_deployment(&machine)? {
+        if let Some(record) = preserve()? {
             let baseline = state::Release::load(&machine.join("baseline"))?;
             let image = Path::new(host::MACHINE).join("baseline");
             let phase = if record.progress.phase == Phase::Failed {
@@ -400,7 +370,7 @@ fn restore_with(
                             && record.intent.release_fingerprint == *baseline.fingerprint())),
                 "unbound initial dom0 differs from the deployment baseline"
             );
-            publish(&machine.join("latest.json"), None)?;
+            publish(&journal.latest_path(), None)?;
         }
         // Initial images may precede machine transactions. No restoration authority is created.
         return Ok(());
@@ -422,10 +392,7 @@ fn restore_with(
         let pool = sysroot.join(host::POOL.trim_start_matches('/'));
         write(&pool.join("host/selected.json"), receipt, 0o644)?;
         boundary(RestoreBoundary::Completed(1))?;
-        let status = machine
-            .join("transactions")
-            .join(&release.status.attempt)
-            .join("status.json");
+        let status = journal.history_path(&release.status.attempt.clone().try_into()?);
         atomic(&status, release.status.document.as_bytes(), 0o600)?;
         boundary(RestoreBoundary::Completed(2))?;
         completed = 2;
@@ -434,7 +401,7 @@ fn restore_with(
         .context("inconsistent or incomplete machine boot binding; use independent recovery")?;
 
     mkdir_all(&machine)?;
-    preserve_deployment(&machine)?;
+    preserve()?;
     while let Some(effect) = plan.next_effect() {
         apply(&machine, &storage, effect, || {
             boundary(RestoreBoundary::ControllerRenamed).map_err(std::io::Error::other)
@@ -453,9 +420,10 @@ fn apply(
     request: RestoreRequest,
     before_controller_sync: impl FnOnce() -> std::io::Result<()>,
 ) -> Result<()> {
+    let journal = state::Journal::new(machine);
     match request.into_effect() {
-        Effect::Selection(document) => publish(&machine.join("selection.json"), document),
-        Effect::Latest(document) => publish(&machine.join("latest.json"), document),
+        Effect::Selection(document) => publish(&journal.selection_path(), document),
+        Effect::Latest(document) => publish(&journal.latest_path(), document),
         Effect::Guests(document) => publish(&storage.join("boot-staged.json"), Some(document)),
         Effect::Controller(system) => {
             let target = Path::new(&system).join("sw/bin/airlock-dom0-service");

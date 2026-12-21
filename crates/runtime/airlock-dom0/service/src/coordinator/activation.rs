@@ -23,7 +23,7 @@ impl Coordinator {
     ) -> Result<()> {
         deployment.progress_mut().phase = phase;
         lock.update(phase, Some(&deployment.intent().id))?;
-        self.persist(deployment.record())
+        self.journal().persist(deployment.record())
     }
 
     pub(super) fn supported_apply(&self, r: &Release) -> Result<()> {
@@ -126,14 +126,15 @@ impl Coordinator {
             "native activation requires a root-owned local candidate"
         );
 
-        let mut latest = self.current()?;
+        let mut latest = self.journal().current()?;
         if mode == ApplyMode::New
             && let Some(record) = &latest
             && record.progress.phase.verified()
             && record.intent.release.as_path() == r.path
         {
             ensure!(
-                self.selection()?
+                self.journal()
+                    .selection()?
                     .as_ref()
                     .is_some_and(|s| record.intent.id == s.transaction),
                 "older deployment is unfinished; resume or roll back the interrupted update"
@@ -194,7 +195,7 @@ impl Coordinator {
                 state::host()? == baseline.manifest.host,
                 "baseline host is not running; verify the older deployment first"
             );
-            if let Some(selected) = self.selection()? {
+            if let Some(selected) = self.journal().selection()? {
                 ensure!(
                     latest
                         .as_ref()
@@ -337,17 +338,10 @@ impl Coordinator {
 
         if let Some(mut old) = previous {
             old.progress.details.recovered_by = Some(deployment.intent().id.clone());
-            if let Err(error) = state::save(
-                &self
-                    .state
-                    .join("transactions")
-                    .join(old.intent.id.as_str())
-                    .join("status.json"),
-                &old,
-            ) {
+            if let Err(error) = state::save(&self.journal().history_path(&old.intent.id), &old) {
                 deployment.progress_mut().details.recovery_history_error =
                     Some(Some(format!("{error:#}")));
-                self.persist(deployment.record())?;
+                self.journal().persist(deployment.record())?;
             }
         }
 
@@ -428,7 +422,7 @@ impl Coordinator {
             transaction: deployment.intent().id.clone(),
             profile: r.manifest.profile.clone(),
         };
-        state::save(&self.state.join("selection.json"), &selection)?;
+        state::save(&self.journal().selection_path(), &selection)?;
 
         self.publish_phase(deployment, Phase::Stopping, lock)?;
         for name in &deployment.intent().plan.stop {
@@ -570,7 +564,7 @@ impl Coordinator {
         deployment.progress_mut().host_running = Some(running);
         deployment.progress_mut().verified_at = Some(state::now());
         deployment.progress_mut().details.boot_binding = Some(saved.digest()?);
-        self.persist(deployment.record())?;
+        self.journal().persist(deployment.record())?;
         self.runner.select_host_boot(saved)?;
 
         self.complete_deployment(r, deployment, lock, verified)
@@ -585,7 +579,10 @@ impl Coordinator {
             MachineOperation::Recover,
         )?;
 
-        let latest = self.current()?.context("no transaction to recover")?;
+        let latest = self
+            .journal()
+            .current()?
+            .context("no transaction to recover")?;
         ensure!(mode.is_recovery(), "recovery mode required");
         let decision = self.recovery_decision(&latest, mode)?;
         if matches!(

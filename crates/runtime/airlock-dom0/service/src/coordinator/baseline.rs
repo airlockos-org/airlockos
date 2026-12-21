@@ -110,10 +110,10 @@ impl Coordinator {
 
     /// Verify a boot-created image snapshot without creating deployment history or initializing state.
     pub(super) fn verify_image_baseline(&self) -> Result<BaselineVerification> {
-        self.current()?;
+        self.journal().current()?;
         ensure!(
-            state::optional::<Record>(&self.state.join("latest.json"))?.is_none()
-                && self.selection()?.is_none(),
+            state::optional::<Record>(&self.journal().latest_path())?.is_none()
+                && self.journal().selection()?.is_none(),
             "deployment history exists without a selection; inspect recovery state before verifying the image baseline"
         );
         let boot = state::boot_id()?;

@@ -265,7 +265,7 @@ pub(crate) fn plan(root: &Path) -> Result<RetentionPlan> {
         }
     }
 
-    let selection: Option<crate::model::Selection> = state::optional(&root.join("selection.json"))?;
+    let selection = state::Journal::new(root).selection()?;
     let current = state::host()?;
     let mut retained = Vec::new();
     let mut candidates = Vec::new();

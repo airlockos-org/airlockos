@@ -78,9 +78,10 @@ impl Coordinator {
             ApplyMode::New => bail!("recovery mode required"),
         };
         let selected = self
+            .journal()
             .selection()?
             .map(|s| -> Result<_> {
-                let saved = self.record(&s.transaction)?;
+                let saved = self.journal().record(&s.transaction)?;
                 let loaded = Release::load(s.release.as_path())?;
                 loaded.trust()?;
                 self.check_recorded_release(&loaded, &saved)?;
@@ -97,10 +98,10 @@ impl Coordinator {
             })
             .transpose()?;
         let bootstrap = self.state.join("baseline");
-        let reconcile = if self.deployment_journals()?.after_fallback(
+        let reconcile = if self.journal().after_fallback(
             &record.intent.id,
             selected.as_ref().map(|s| s.attempt.as_str()),
-        ) {
+        )? {
             RecoveryDecision::after_fallback
         } else {
             RecoveryDecision::reconcile

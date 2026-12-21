@@ -407,7 +407,7 @@ impl Coordinator {
             MachineOperation::Purge,
         )?;
         self.ensure_no_pruning()?;
-        if let Some(latest) = self.current()? {
+        if let Some(latest) = self.journal().current()? {
             ensure!(
                 latest.progress.phase.verified(),
                 "unfinished deployment; resume or rollback first"
@@ -447,7 +447,7 @@ impl Coordinator {
                 "retained deployment still references VM {name}"
             );
         }
-        if let Some(selected) = self.selection()? {
+        if let Some(selected) = self.journal().selection()? {
             for release in [&selected.release, &selected.previous] {
                 ensure!(
                     !planning::references_domain(

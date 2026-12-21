@@ -322,14 +322,14 @@ pub(crate) struct BootStart {
 
 impl Coordinator {
     fn boot_selection(&self, setup: StoreFile, topology: &Path) -> Result<BootSelection> {
-        let boot: Option<Record> = state::optional(&self.state.join("latest.json"))?;
+        let boot: Option<Record> = state::optional(&self.journal().latest_path())?;
         if let Some(record) = &boot {
             ensure!(
                 record.progress.phase.verified(),
                 "interrupted deployment; resume or rollback in recovery"
             );
         }
-        let selected = self.selection()?;
+        let selected = self.journal().selection()?;
         let image_boot = selected.is_none();
         let (setup, inputs, staged) = if let Some(selected) = selected {
             let record = boot.context("selected deployment has no boot journal")?;
@@ -988,7 +988,7 @@ impl Coordinator {
         let baseline = self.baseline()?;
         let observed =
             self.verify_topology(&baseline, &starts.iter().chain(required).cloned().collect())?;
-        if self.selection()?.is_some() {
+        if self.journal().selection()?.is_some() {
             self.verify_locked(&mut guard)?;
         }
         Ok(BootStart {

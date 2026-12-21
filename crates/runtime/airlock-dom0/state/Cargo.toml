@@ -8,6 +8,7 @@ publish = false
 description = "Trusted machine state and release snapshots for Airlock dom0"
 
 [dependencies]
+airlock-deployment-core = { path = "../../../airlock-common/deployment" }
 airlock-fs = { path = "../../../airlock-common/fs" }
 airlock-machine-core = { path = "../../../airlock-common/machine" }
 airlock-nix-core = { path = "../../../airlock-common/nix", features = ["runtime"] }
