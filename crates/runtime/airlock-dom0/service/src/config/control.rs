@@ -86,8 +86,25 @@ fn print_failure(operation: &str, reason: &str) -> Result<()> {
     Ok(())
 }
 
+struct Submission {
+    // Log directory and failure response label.
+    operation: &'static str,
+    // Fixed executable for this action.
+    program: &'static str,
+    // Mode accepted by that executable.
+    flag: &'static str,
+    // Expected evidence in the operation directory.
+    receipt: &'static str,
+}
+
 /// Run only the fixed validator/apply helper; return its persisted receipt even when it fails.
-fn submit(action: Action, operation: &str, replied: &mut bool) -> Result<()> {
+fn submit(submission: &Submission, replied: &mut bool) -> Result<()> {
+    let Submission {
+        operation,
+        program,
+        flag,
+        receipt,
+    } = *submission;
     let temporary = tempfile::tempdir()?;
     let candidate = temporary.path().join("candidate.tar");
     input(&candidate)?;
@@ -99,20 +116,11 @@ fn submit(action: Action, operation: &str, replied: &mut bool) -> Result<()> {
         &[],
     )?;
     let directory = directory(operation)?;
-    let (program, receipt) = match action {
-        Action::Check => ("airlock-config-archive-candidate", "config-archive.json"),
-        Action::Apply => ("airlock-config-apply", "config-apply.json"),
-        _ => unreachable!(),
-    };
-    let mut args = vec!["--candidate-tar".into(), candidate.into_os_string()];
-    args.push(
-        if matches!(action, Action::Check) {
-            "--validate-only"
-        } else {
-            "--apply"
-        }
-        .into(),
-    );
+    let mut args = vec![
+        "--candidate-tar".into(),
+        candidate.into_os_string(),
+        flag.into(),
+    ];
     for (key, default, flag) in [
         (
             "AIRLOCK_CONFIG_STAGING_VM",
@@ -307,22 +315,27 @@ fn rollback() -> Result<()> {
 
 /// Keep the four existing entry points and report early input errors in the existing JSON protocol.
 pub(super) fn execute(action: Action) -> Result<()> {
-    if matches!(action, Action::Status) {
-        return Err(Command::new("airlock-config-status").exec().into());
-    }
-    if matches!(action, Action::Rollback) {
-        return rollback();
-    }
-    let operation = if matches!(action, Action::Check) {
-        "check"
-    } else {
-        "apply"
+    let submission = match action {
+        Action::Status => return Err(Command::new("airlock-config-status").exec().into()),
+        Action::Rollback => return rollback(),
+        Action::Check => Submission {
+            operation: "check",
+            program: "airlock-config-archive-candidate",
+            flag: "--validate-only",
+            receipt: "config-archive.json",
+        },
+        Action::Apply => Submission {
+            operation: "apply",
+            program: "airlock-config-apply",
+            flag: "--apply",
+            receipt: "config-apply.json",
+        },
     };
     let mut replied = false;
-    let result = submit(action, operation, &mut replied);
+    let result = submit(&submission, &mut replied);
     if let Err(error) = &result {
         if !replied {
-            print_failure(operation, &format!("{error:#}"))?;
+            print_failure(submission.operation, &format!("{error:#}"))?;
         }
         eprintln!("airlock config control failed: {error:#}");
     }
