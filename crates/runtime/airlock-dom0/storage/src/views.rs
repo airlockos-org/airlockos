@@ -300,6 +300,20 @@ impl MapRows {
 }
 
 impl MapGeometry {
+    /// Decode exactly the host map bytes authenticated by the boot receipt.
+    pub(super) fn authenticated(root: &Path, path: &Path, expected: &FileHash) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+
+        pool_path(root, path)?;
+        ensure!(path.is_file(), "missing host blob map");
+        let bytes = fs::read(path)?;
+        ensure!(
+            hex(&Sha256::digest(&bytes)) == expected.as_str(),
+            "host blob_map checksum mismatch"
+        );
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
     /// Translate installed host backing paths to their physical pool prefix.
     pub(super) fn relocate_backings(&mut self, old: &str, new: &str) -> Result<()> {
         for item in &mut self.rows.extents {
@@ -1393,7 +1407,14 @@ mod image_index_tests {
         assert_eq!(cache::layout_hash(&typed.logical_layout()?)?, logical_hash);
 
         let relocated = fixture.path().join("relocated");
-        let mut geometry = MapGeometry::deserialize(&map)?;
+        let expected = hash(path)?.parse()?;
+        let mut geometry = MapGeometry::authenticated(&root, path, &expected)?;
+        let mut changed = map.clone();
+        changed["extents"][0]["segment_offset"] = json!(0);
+        write(path, &changed, 0o644)?;
+        assert!(MapGeometry::authenticated(&root, path, &expected).is_err());
+        assert_eq!(geometry.rows.extents[0].segment_offset, 512);
+        write(path, &map, 0o644)?;
         let pins = serde_json::to_value(geometry.references("host-upper")?)?;
         geometry.relocate_backings(&root.to_string_lossy(), &relocated.to_string_lossy())?;
         let mut relocated_wire = map;

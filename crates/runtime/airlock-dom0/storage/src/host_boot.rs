@@ -1,7 +1,7 @@
 //! Assemble only the host generation named by the boot entry, before stage two starts.
 //! Its writable upper and Nix metadata stay independent of every other retained generation.
 
-use super::{builder, database, fs::*, host, host_machine, records, segments, views};
+use super::{builder, database, fs::*, host, host_machine, records, segments};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
@@ -141,7 +141,7 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<AssembleReport> 
             .to_string();
     }
 
-    let checked = host::validate(&root, Path::new(host::POOL), &system, false)?;
+    let (checked, map) = host::boot_view(&root, &system)?;
     let record = checked.receipt();
     let generation = record.generation.get();
     let generation_root = storage.join("generations").join(generation.to_string());
@@ -194,8 +194,6 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<AssembleReport> 
             "host base already mounted"
         );
 
-        let mut map: views::MapGeometry = read(&physical(&record.blob_map)?)?;
-        map.relocate_backings(host::POOL, &root.to_string_lossy())?;
         let device = map.attach(&root, &format!("airlock-host-{generation}"))?;
         eprintln!("Airlock host store: mounting EROFS base {generation}");
         super::exec::host::mount_base(&device.device, &physical(&record.metadata_image)?, &target)?;

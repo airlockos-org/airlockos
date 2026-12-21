@@ -125,6 +125,27 @@ pub(super) fn validate_record(
     path: &Path,
     allow_retired: bool,
 ) -> Result<ValidatedHost> {
+    Ok(validate_view(root, logical, path, allow_retired)?.0)
+}
+
+/// Keep the authenticated map used to check the retention pin through to boot.
+pub(super) fn boot_view(root: &Path, system: &str) -> Result<(ValidatedHost, views::MapGeometry)> {
+    let (checked, mut map) = validate_view(
+        root,
+        Path::new(POOL),
+        &boot_record_path(root, system)?,
+        false,
+    )?;
+    map.relocate_backings(POOL, root.to_str().context("invalid physical pool path")?)?;
+    Ok((checked, map))
+}
+
+fn validate_view(
+    root: &Path,
+    logical: &Path,
+    path: &Path,
+    allow_retired: bool,
+) -> Result<(ValidatedHost, views::MapGeometry)> {
     let receipt = read_boot_record(root, path)?;
     let system = receipt.system.as_str();
     ensure!(
@@ -174,7 +195,6 @@ pub(super) fn validate_record(
             &receipt.metadata_image,
             &receipt.metadata_image_sha256,
         ),
-        ("blob_map", &receipt.blob_map, &receipt.blob_map_sha256),
     ] {
         let path = physical(path)?;
         pool_path(root, &path)?;
@@ -193,7 +213,11 @@ pub(super) fn validate_record(
     let generation = receipt.generation.get();
     let pin_path = records::running_path(root, "dom0", generation, "host-retained")?;
     let pin = records::running::RunningRef::read(root, &pin_path)?;
-    let map: views::MapRows = read(&physical(&receipt.blob_map)?)?;
+    let map = views::MapGeometry::authenticated(
+        root,
+        &physical(&receipt.blob_map)?,
+        &receipt.blob_map_sha256,
+    )?;
     let refs = map.references(&format!("running:dom0:{generation}:host-retained"))?;
     ensure!(
         pin.manifest.as_ref() == Some(&receipt.manifest)
@@ -201,11 +225,14 @@ pub(super) fn validate_record(
             && pin.physical_references.as_ref() == Some(&refs),
         "host retention pin mismatch"
     );
-    Ok(ValidatedHost {
-        receipt,
-        paths,
-        pool: fs::canonicalize(root)?,
-    })
+    Ok((
+        ValidatedHost {
+            receipt,
+            paths,
+            pool: fs::canonicalize(root)?,
+        },
+        map,
+    ))
 }
 
 pub(super) fn admit_registered(
