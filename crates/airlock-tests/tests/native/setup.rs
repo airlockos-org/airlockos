@@ -222,7 +222,13 @@ impl Setup {
 fn setup_completion_requires_every_configured_vm_task() -> Result<()> {
     let mut desired = topology();
     desired["domains"]["app"] = domain("green", Value::Null);
-    let setup = Setup::new(desired, json!({}), json!({}))?;
+    let mut setup = Setup::new(desired, json!({}), json!({}))?;
+    setup.peers.rules(
+        "qvm-create",
+        json!([{"write":{
+            "names":"dom0\napp\n", "states":"dom0|Running\napp|Halted\n"
+        }}]),
+    )?;
     let mut prepare = setup.command("--apply")?;
     prepare
         .arg("--prepare-only")
@@ -250,6 +256,25 @@ fn setup_completion_requires_every_configured_vm_task() -> Result<()> {
     assert!(String::from_utf8_lossy(&result.stderr).contains("setup task"));
     // The failed finish cannot reuse the earlier finalized success.
     assert!(setup.result()?["rust_reconciled"].is_null());
+    Ok(())
+}
+
+/// A successful create reply alone cannot establish the new VM's power state.
+#[test]
+fn setup_does_not_complete_a_guest_missing_from_the_live_inventory() -> Result<()> {
+    let mut desired = topology();
+    desired["domains"]["app"] = domain("green", Value::Null);
+    let setup = Setup::new(desired, json!({}), json!({}))?;
+    let result = setup.command("--apply")?.output()?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("VM power state is missing"));
+    assert!(
+        !setup
+            .peers
+            .path("logs/task-app-configuration.json")
+            .exists()
+    );
+    assert!(!setup.peers.path("state/current-setup.json").exists());
     Ok(())
 }
 

@@ -65,10 +65,7 @@ impl ExpectedSetup {
 
     /// Allocate a fresh boot invocation independently of process ID reuse and wall-clock changes.
     pub(crate) fn fresh(topology: &Value) -> Result<Self> {
-        use std::io::Read;
-        let mut bytes = [0u8; 16];
-        fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-        Self::new(u128::from_ne_bytes(bytes).to_string().try_into()?, topology)
+        Self::new(fresh_id()?, topology)
     }
 
     /// Retain the requested boot partition without confusing it with the whole topology.
@@ -328,29 +325,49 @@ impl Adapter {
         self,
         directory: &Path,
         run: &crate::model::TransactionId,
+        domain: &str,
+        apply: bool,
     ) -> Result<SetupReport> {
         let report: SetupReport = crate::state::read(&directory.join("setup-config.json"))?;
-        let expected = match self {
-            Self::Backend => Phase::BackendOnly,
-            Self::Devices => Phase::DevicesOnly,
+        let (phase, kind) = match self {
+            Self::Backend => (Phase::BackendOnly, tasks::Kind::Backend),
+            Self::Devices => (Phase::DevicesOnly, tasks::Kind::Devices),
         };
+        let task = tasks::Task::Vm {
+            domain: domain.parse()?,
+            kind,
+        };
+        let mode = if apply { Mode::Apply } else { Mode::Plan };
         ensure!(
-            &report.run_id == run && report.phase == expected,
+            &report.run_id == run
+                && report.rust_reconciled.as_ref() == Some(run)
+                && report.phase == phase
+                && report.mode == mode
+                && report.status == CheckStatus::Passed
+                && report.task.as_ref() == Some(&task),
             "unexpected setup helper receipt"
         );
         Ok(report)
     }
 }
 
-/// Derive one fixed helper log directory; arbitrary path components are refused.
-pub(super) fn helper_directory(root: &Path, domain: &str, mode: Adapter) -> Result<PathBuf> {
-    let run = std::env::var("AIRLOCK_SETUP_RUN_ID")
-        .unwrap_or_else(|_| std::process::id().to_string())
-        .try_into()?;
-    helper_directory_for(root, domain, mode, &run)
+/// Children share the explicit parent identity. A standalone invocation gets a fresh ID.
+pub(super) fn invocation_id() -> Result<crate::model::TransactionId> {
+    match std::env::var("AIRLOCK_SETUP_RUN_ID") {
+        Ok(id) => id.try_into(),
+        Err(std::env::VarError::NotPresent) => fresh_id(),
+        Err(error) => Err(error.into()),
+    }
 }
 
-/// In-process deployment helpers use the transaction's explicit invocation identity.
+fn fresh_id() -> Result<crate::model::TransactionId> {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    u128::from_ne_bytes(bytes).to_string().try_into()
+}
+
+/// Allocate one child directory tied to the parent run, VM and responsibility.
 pub(super) fn helper_directory_for(
     root: &Path,
     domain: &str,
@@ -366,11 +383,7 @@ pub(super) fn helper_directory_for(
     let name = mode.name(run, domain);
     let directory = root.join(&name);
     fs::create_dir_all(&directory)?;
-    match fs::remove_file(directory.join("setup-config.json")) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    clear_result(&directory.join("setup-config.json"))?;
     append(root, "rust-setup-helpers.jsonl", &name)?;
     Ok(directory)
 }
@@ -715,10 +728,25 @@ mod tests {
         assert!(!parent.path().join("task-app-backend.json").exists());
         fs::remove_file(root.join("task-app-backend.json"))?;
         let child = helper_directory_for(&root, "app", Adapter::Backend, &report.run_id)?;
+        report.rust_reconciled = Some(report.run_id.clone());
         save(&child.join("setup-config.json"), &report)?;
         let _other = helper_directory_for(&root, "other", Adapter::Devices, &report.run_id)?;
-        Adapter::Backend.receipt(&child, &report.run_id)?;
-        assert!(Adapter::Devices.receipt(&child, &report.run_id).is_err());
+        Adapter::Backend.receipt(&child, &report.run_id, "app", true)?;
+        assert!(
+            Adapter::Devices
+                .receipt(&child, &report.run_id, "app", true)
+                .is_err()
+        );
+        assert!(
+            Adapter::Backend
+                .receipt(&child, &report.run_id, "other", true)
+                .is_err()
+        );
+        assert!(
+            Adapter::Backend
+                .receipt(&child, &report.run_id, "app", false)
+                .is_err()
+        );
         tasks::publish(&child, &report)?;
         assert!(root.join("task-app-backend.json").exists());
         assert!(!child.join("task-app-backend.json").exists());

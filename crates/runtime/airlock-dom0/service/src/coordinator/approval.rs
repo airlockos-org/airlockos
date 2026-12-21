@@ -691,7 +691,7 @@ impl Coordinator {
                 (checked_plan, authority, Some(approval))
             };
 
-        let definitions = crate::setup_config::reconcile::deployment_definitions(
+        let definitions = crate::setup_config::definitions::deployment_definitions(
             &self.runner,
             &self.state,
             release,

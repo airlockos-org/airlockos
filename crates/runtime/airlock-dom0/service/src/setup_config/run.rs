@@ -579,52 +579,27 @@ pub(super) fn execute(request: Request) -> Result<()> {
             return Ok(());
         }
         if !matches!(operation, Operation::Finish) {
-            let mut checked_definitions = None;
-            for (index, domain) in domains.iter().enumerate() {
-                status.show(
-                    3,
-                    &format!(
-                        "VM {index} of {total}: {domain}",
-                        index = index + 1,
-                        total = domains.len()
-                    ),
-                    "Checking the VM and applying its configuration.",
-                );
-                if let Some(selected) = boot
-                    .as_ref()
-                    .map(|boot| boot.get(domain))
-                    .transpose()?
-                    .flatten()
-                {
-                    // Checked boot backends stay in Rust; helper selection cannot be lost in an environment hop.
-                    if checked_definitions.is_none() {
-                        checked_definitions = Some(session.topology.definitions(
-                            request.script.to_str().context("setup script path")?,
-                            &request.topology,
-                        )?);
-                    }
-                    super::reconcile::apply_boot(
-                        &crate::process::Runner::default(),
-                        checked_definitions
-                            .as_deref()
-                            .expect("checked definitions were decoded"),
-                        request.apply,
-                        domain,
-                        selected,
-                    )?;
-                } else {
-                    session.service(&[
-                        "setup-config",
-                        "configure-domain",
-                        "--topology",
-                        request.topology.to_str().context("topology path")?,
-                        "--script",
-                        request.script.to_str().context("setup script path")?,
-                        domain,
-                        if request.apply { "--apply" } else { "--plan" },
-                    ])?;
-                }
-            }
+            let definitions = session.topology.definitions(
+                request.script.to_str().context("setup script path")?,
+                &request.topology,
+            )?;
+            super::reconcile::apply_local(
+                &session,
+                &definitions,
+                &domains,
+                boot.as_ref(),
+                |index, domain| {
+                    status.show(
+                        3,
+                        &format!(
+                            "VM {index} of {total}: {domain}",
+                            index = index + 1,
+                            total = domains.len()
+                        ),
+                        "Checking the VM and applying its configuration.",
+                    );
+                },
+            )?;
         }
         status.show(
             4,

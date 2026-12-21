@@ -93,7 +93,7 @@ impl SetupTopology {
     }
 
     pub(super) fn definitions(&self, program: &str, path: &Path) -> Result<Vec<Definition>> {
-        super::reconcile::definitions(&self.snapshot, program, path)
+        super::definitions::definitions(&self.snapshot, program, path)
     }
 
     pub(super) fn checked_boot(&self, path: &Path, digest: &LockHash) -> Result<BootSetup> {
@@ -197,9 +197,7 @@ impl Session {
             mode: if apply { Mode::Apply } else { Mode::Plan },
             scope,
             phase,
-            run_id: std::env::var("AIRLOCK_SETUP_RUN_ID")
-                .unwrap_or_else(|_| std::process::id().to_string())
-                .try_into()?,
+            run_id: super::report::invocation_id()?,
             topology_hash: super::report::fingerprint(&decoded.snapshot)?,
             counts: Counts::default(),
             live_actions: Vec::new(),

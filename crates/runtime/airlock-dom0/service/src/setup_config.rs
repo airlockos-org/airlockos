@@ -7,6 +7,8 @@ pub(crate) mod backend;
 
 pub(crate) mod devices;
 
+pub(crate) mod definitions;
+
 mod run;
 
 pub(crate) use run::BootInvocation;
@@ -132,16 +134,10 @@ pub(crate) fn execute(request: Request) -> Result<()> {
             plan,
         } => {
             ensure!(apply || plan, "setup requires --apply or --plan");
-            let definitions = reconcile::definitions_from_path(
+            let definitions = definitions::definitions_from_path(
                 script.to_str().context("invalid setup path")?,
                 &topology,
             )?;
-            ensure!(
-                definitions
-                    .iter()
-                    .any(|definition| definition.name == domain.as_str()),
-                "VM is not declared by the topology"
-            );
             reconcile::apply_domain(
                 &crate::process::Runner::default(),
                 &definitions,
