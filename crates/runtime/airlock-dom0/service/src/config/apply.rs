@@ -493,8 +493,8 @@ impl Apply {
     }
 
     /// Retain the archived candidate identity before any later stage is allowed to proceed.
-    fn candidate(&mut self) -> Result<ArchivedConfiguration> {
-        if matches!(self.stage.as_str(), "full" | "archive") {
+    fn candidate(&mut self, stage: Stage) -> Result<ArchivedConfiguration> {
+        if matches!(stage, Stage::Full | Stage::Archive) {
             let mut args = vec![
                 "--staging".into(),
                 self.request.staging.as_str().into(),
@@ -532,7 +532,11 @@ impl Apply {
     }
 
     /// Reauthenticate actual candidate bytes, then resolve in memory or restore an exactly bound staged result.
-    fn resolve(&mut self, archived: &ArchivedConfiguration) -> Result<ResolvedConfiguration> {
+    fn resolve(
+        &mut self,
+        stage: Stage,
+        archived: &ArchivedConfiguration,
+    ) -> Result<ResolvedConfiguration> {
         let archive = self.operation.file("config-candidate-validated.tar");
         let candidate = Candidate::load(
             &mut self.operation,
@@ -545,7 +549,7 @@ impl Apply {
             "archive validation evidence differs from received candidate"
         );
         candidate.copy_source_evidence(&self.operation)?;
-        if !matches!(self.stage.as_str(), "full" | "resolve") {
+        if !matches!(stage, Stage::Full | Stage::Resolve) {
             let record: ResolutionRecord =
                 crate::state::read(&self.operation.file("config-apply-resolution.json"))?;
             let topology = candidate::bytes(&self.operation.file("config-apply-topology.json"))?;
@@ -785,6 +789,16 @@ impl Apply {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Full,
+    Archive,
+    Resolve,
+    Setup,
+    System,
+    Deploy,
+}
+
 /// Run the existing stage pipeline and preserve a failed result without inventing successful effects.
 pub(super) fn execute(request: Request) -> Result<()> {
     ensure!(request.apply, "configuration apply requires --apply");
@@ -802,27 +816,30 @@ pub(super) fn execute(request: Request) -> Result<()> {
         commit: None,
         deployment: String::new(),
     };
-    let result: Result<()> = (|| {
-        ensure!(
-            ["full", "archive", "resolve", "setup", "system", "deploy"]
-                .contains(&apply.stage.as_str()),
-            "unsupported AIRLOCK_CONFIG_APPLY_STAGE: {stage}",
-            stage = apply.stage
-        );
+    let result: Result<Stage> = (|| {
+        let stage = match apply.stage.as_str() {
+            "full" => Stage::Full,
+            "archive" => Stage::Archive,
+            "resolve" => Stage::Resolve,
+            "setup" => Stage::Setup,
+            "system" => Stage::System,
+            "deploy" => Stage::Deploy,
+            other => anyhow::bail!("unsupported AIRLOCK_CONFIG_APPLY_STAGE: {other}"),
+        };
         apply.operation.control_domain()?;
-        if apply.stage != "deploy" {
-            if apply.stage != "system" {
+        if stage != Stage::Deploy {
+            if stage != Stage::System {
                 apply.invalidate(SETUP)?;
             }
             apply.invalidate(SYSTEM)?;
         }
-        let archived = apply.candidate()?;
-        if apply.stage == "archive" {
-            return Ok(());
+        let archived = apply.candidate(stage)?;
+        if stage == Stage::Archive {
+            return Ok(stage);
         }
-        let resolved = apply.resolve(&archived)?;
-        if apply.stage == "resolve" {
-            return Ok(());
+        let resolved = apply.resolve(stage, &archived)?;
+        if stage == Stage::Resolve {
+            return Ok(stage);
         }
         let inputs = resolved.inputs()?;
         ensure!(
@@ -834,39 +851,33 @@ pub(super) fn execute(request: Request) -> Result<()> {
         );
         let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
         let guard = super::writer(&state)?;
-        if matches!(apply.stage.as_str(), "full" | "setup") {
+        if matches!(stage, Stage::Full | Stage::Setup) {
             super::advance(&state, SETUP)?;
-        }
-        if matches!(apply.stage.as_str(), "full" | "setup")
-            && let Err(error) = apply.setup(&inputs)
-        {
-            apply.archive(CheckStatus::Failed, "setup-config failed")?;
-            return Err(error);
-        }
-        if matches!(apply.stage.as_str(), "full" | "setup") {
+            if let Err(error) = apply.setup(&inputs) {
+                apply.archive(CheckStatus::Failed, "setup-config failed")?;
+                return Err(error);
+            }
             apply.completed(SETUP)?;
         }
-        if apply.stage == "setup" {
-            return Ok(());
+        if stage == Stage::Setup {
+            return Ok(stage);
         }
         // A standalone host stage can run without setup. If this attempt has
         // a completed setup, check it before allowing any host side effects.
         let setup_proof = apply.operation.file(&format!("{SETUP}.completed"));
-        if apply.stage == "system" && setup_proof.try_exists()? && setup_proof.metadata()?.len() > 0
+        if stage == Stage::System && setup_proof.try_exists()? && setup_proof.metadata()?.len() > 0
         {
             apply.require_current(SETUP)?;
         }
-        if matches!(apply.stage.as_str(), "full" | "system")
-            && let Err(error) = host::execute_locked(&inputs.system(), &guard)
-        {
-            apply.archive(CheckStatus::Failed, "system apply failed")?;
-            return Err(error.context("system apply failed"));
-        }
-        if matches!(apply.stage.as_str(), "full" | "system") {
+        if matches!(stage, Stage::Full | Stage::System) {
+            if let Err(error) = host::execute_locked(&inputs.system(), &guard) {
+                apply.archive(CheckStatus::Failed, "system apply failed")?;
+                return Err(error.context("system apply failed"));
+            }
             apply.completed(SYSTEM)?;
         }
-        if apply.stage == "system" {
-            return Ok(());
+        if stage == Stage::System {
+            return Ok(stage);
         }
         apply.require_current(SETUP)?;
         apply.require_current(SYSTEM)?;
@@ -881,13 +892,12 @@ pub(super) fn execute(request: Request) -> Result<()> {
             host.status == ApplyStatus::Passed,
             "config-system-apply.json status is not passed"
         );
-        apply.archive(CheckStatus::Passed, "validated config candidate applied")
+        apply.archive(CheckStatus::Passed, "validated config candidate applied")?;
+        Ok(stage)
     })();
     let reason = match &result {
-        Ok(()) if matches!(apply.stage.as_str(), "full" | "deploy") => {
-            "validated config candidate applied".into()
-        }
-        Ok(()) => format!("configuration {stage} stage completed", stage = apply.stage),
+        Ok(Stage::Full | Stage::Deploy) => "validated config candidate applied".into(),
+        Ok(_) => format!("configuration {stage} stage completed", stage = apply.stage),
         Err(error) => error.to_string(),
     };
     let status = if result.is_ok() {
@@ -899,5 +909,5 @@ pub(super) fn execute(request: Request) -> Result<()> {
     if result.is_ok() {
         println!("{receipt}", receipt = serde_json::to_string(&receipt)?);
     }
-    result
+    result.map(|_| ())
 }
