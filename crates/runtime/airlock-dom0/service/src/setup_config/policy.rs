@@ -35,7 +35,6 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
-    time::Duration,
 };
 
 const MARKER: &str = "# Managed by Airlock setup-config.";
@@ -271,23 +270,11 @@ struct Systemd;
 
 impl Service for Systemd {
     fn refresh(&mut self, request: &RefreshRequest, kind: RefreshKind) -> Result<bool> {
-        let args = request
-            .arguments(kind)
-            .into_iter()
-            .map(Into::into)
-            .collect::<Vec<_>>();
-        let output = Runner::default().capture("systemctl", &args, Duration::from_secs(60), &[])?;
-        Ok(!output.limited && output.status.success())
+        Runner::refresh_policy(request, Some(kind))
     }
 
     fn active(&mut self, request: &RefreshRequest) -> Result<bool> {
-        let args = request
-            .active_arguments()
-            .into_iter()
-            .map(Into::into)
-            .collect::<Vec<_>>();
-        let output = Runner::default().capture("systemctl", &args, Duration::from_secs(60), &[])?;
-        Ok(!output.limited && output.status.success())
+        Runner::refresh_policy(request, None)
     }
 }
 

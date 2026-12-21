@@ -2,6 +2,7 @@
 //! The dedicated process supervisor owns helper lifetimes and output budgets.
 
 mod evidence;
+mod setup;
 
 mod observe;
 
@@ -35,6 +36,7 @@ fn helper(program: &OsStr, args: &[OsString], env: &[(OsString, OsString)]) -> C
 }
 
 /// The active attempt determines command policy and owns all required evidence.
+#[derive(Clone)]
 struct Deployment {
     // Trusted transaction directory selected by the activation coordinator.
     transaction: PathBuf,
@@ -82,12 +84,19 @@ mod deployment;
 pub(crate) use deployment::SavedHostBoot;
 
 impl Runner {
-    /// Keep a backend writer's open-file-description lock until its last helper has exited.
-    pub(crate) fn holding_writer(writer: File) -> Self {
-        Self {
-            writer: Some(writer),
-            ..Self::default()
-        }
+    /// A child backend retains the active journal while owning its own writer lock.
+    pub(crate) fn backend_runner(&self) -> Result<Self> {
+        Ok(Self {
+            writer: None,
+            deployment: std::cell::RefCell::new(Some(self.attempt()?.clone())),
+        })
+    }
+
+    /// Retain the open file description across backend helper execution.
+    pub(crate) fn hold_writer(&mut self, writer: File) -> Result<()> {
+        ensure!(self.writer.is_none(), "backend writer already attached");
+        self.writer = Some(writer);
+        Ok(())
     }
 
     /// Run independent boot helpers together, bounding output and cleaning every group before return.
@@ -399,6 +408,10 @@ mod tests {
         *runner.deployment.borrow_mut() = Some(Deployment {
             transaction: log.path().into(),
         });
+        let mut backend = runner.backend_runner()?;
+        backend.hold_writer(tempfile::tempfile()?)?;
+        assert!(backend.require_local().is_err());
+        assert_eq!(backend.staged_path()?, runner.staged_path()?);
         assert_eq!(runner.staged_path()?, log.path().join("staged.json"));
         assert_eq!(
             runner.configuration_log_directory()?,

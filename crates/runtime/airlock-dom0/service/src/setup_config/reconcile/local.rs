@@ -6,7 +6,7 @@ use crate::setup_config::{
     report::{Adapter, SetupReport},
     selection::BootSetup,
 };
-use std::{ffi::OsString, time::Duration};
+use std::ffi::OsString;
 
 /// Boot classification is closed over the supplied scope. An absent VM is an error.
 #[derive(Clone, Copy)]
@@ -115,15 +115,9 @@ impl<'a> Local<'a> {
     }
 
     fn invoke(&self, program: &str, args: &[String], extra: &[(OsString, OsString)]) -> Result<()> {
-        self.runner.require_local()?;
         let mut env = vec![("AIRLOCK_SETUP_RUN_ID".into(), self.run.id.as_str().into())];
         env.extend_from_slice(extra);
-        self.runner.run(
-            program,
-            &args.iter().map(OsString::from).collect::<Vec<_>>(),
-            Duration::from_secs(600),
-            &env,
-        )?;
+        runtime::Invocation::local(self.runner, program, args, env)?;
         Ok(())
     }
 }

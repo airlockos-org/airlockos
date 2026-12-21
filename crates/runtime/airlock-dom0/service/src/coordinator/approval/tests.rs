@@ -1090,11 +1090,24 @@ fn effect_requests() -> Result<()> {
             .start_deployment(dispatch.start(&active, &target)?);
         assert_eq!(result.is_ok(), exit == 0, "command peer: {result:?}");
     }
+    // A self-referential helper fails at exec, before an exit status exists.
+    fs::remove_file(&helper)?;
+    std::os::unix::fs::symlink(&helper, &helper)?;
+    assert!(
+        runner
+            .start_deployment(dispatch.start(&active, &target)?)
+            .is_err()
+    );
+    let mut statuses = Vec::new();
     for entry in fs::read_dir(&commands)? {
         let command: Value = state::read(&entry?.path())?;
         assert_eq!(command["program"], "qvm-start");
         assert_eq!(command["args"], json!(["usr-home"]));
+        assert_eq!(command["status"].is_null(), command["error"].is_string());
+        statuses.push(command["status"].as_i64());
     }
+    statuses.sort();
+    assert_eq!(statuses, [None, Some(0), Some(1)]);
     dispatch.observe(Evidence::Interrupted);
     assert!(dispatch.start(&active, &target).is_err());
     let engine = dispatch.into_engine();

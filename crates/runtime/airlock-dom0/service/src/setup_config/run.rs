@@ -7,6 +7,7 @@ use super::{
     wire::{BackendTag, BootDomain, TopologyDomains},
 };
 use crate::model::{Source, TOPOLOGY_SCHEMA, TemplateBundle};
+use crate::setup_config::runtime::Tool;
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
@@ -307,7 +308,7 @@ fn globals(session: &mut Session, domain_backed: bool) -> Result<()> {
                 continue;
             }
         }
-        session.change("qubes-prefs", &[&key, &value])?;
+        session.change(Tool::Defaults, &[&key, &value])?;
         session.count("prefs_changed")?;
         session.action("global-pref", "set", "", &key, &value)?;
     }
@@ -385,7 +386,7 @@ fn prepare(session: &mut Session, domains: &[String]) -> Result<()> {
             "template source reference was not resolved before setup-config: {name}"
         );
         let names = session.command(
-            "qvm-ls",
+            Tool::List,
             &["--raw-data", "--fields", "NAME", "--no-spinner"],
         )?;
         if names.lines().any(|current| current == name.as_str()) {
@@ -408,7 +409,7 @@ fn prepare(session: &mut Session, domains: &[String]) -> Result<()> {
             args.push("--skip-start");
         }
         args.extend(["post-install", name.as_str(), source]);
-        session.change("qvm-template-postprocess", &args)?;
+        session.change(Tool::Template, &args)?;
         session.count("templates_changed")?;
         session.action("template", "import", name.as_str(), "source", source)?;
     }
@@ -428,9 +429,8 @@ fn prepare(session: &mut Session, domains: &[String]) -> Result<()> {
                 .label
                 .as_deref()
                 .context("missing custom label name")?;
-            let service = path("AIRLOCK_DOM0_SERVICE", "airlock-dom0-service");
             session.change(
-                service.to_str().context("service path")?,
+                Tool::Service,
                 &["setup-config", "ensure-label", label, color],
             )?;
         }
@@ -536,7 +536,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
             "qubesd.service",
             "qubes-qrexec-policy-daemon.service",
         ] {
-            session.command("systemctl", &["is-active", "--quiet", service])?;
+            session.command(Tool::Systemd, &["is-active", "--quiet", service])?;
         }
         ensure!(
             session.topology.schema()? == TOPOLOGY_SCHEMA,

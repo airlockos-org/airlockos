@@ -22,8 +22,99 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    time::Duration,
 };
+
+/// Only this module can seal an invocation with the session's evidence environment.
+pub(crate) struct Invocation<'a> {
+    // The authorized runner cannot be substituted at launch.
+    runner: &'a Runner,
+    // An observation, a verified backend operation, or an explicitly local helper.
+    program: &'a str,
+    // Fully constructed arguments, including the original checked VM and generation.
+    args: Vec<OsString>,
+    // No ambient setup or staging selection is inherited implicitly.
+    environment: Vec<(OsString, OsString)>,
+}
+
+impl<'a> Invocation<'a> {
+    /// Local setup helpers inherit the selected run and any explicit staging.
+    pub(super) fn local(
+        runner: &'a Runner,
+        program: &'a str,
+        args: &[String],
+        environment: Vec<(OsString, OsString)>,
+    ) -> Result<String> {
+        runner.require_local()?;
+        let request = Self {
+            runner,
+            program,
+            args: args.iter().map(OsString::from).collect(),
+            environment,
+        };
+        let output = request.execute()?;
+        Session::output(program, output)
+    }
+
+    pub(crate) fn runner(&self) -> &Runner {
+        self.runner
+    }
+    pub(crate) fn program(&self) -> &str {
+        self.program
+    }
+    pub(crate) fn args(&self) -> &[OsString] {
+        &self.args
+    }
+    pub(crate) fn environment(&self) -> &[(OsString, OsString)] {
+        &self.environment
+    }
+}
+
+/// Tools for explicit local administration only.
+#[derive(Clone, Copy)]
+pub(super) enum Tool {
+    Devices,
+    List,
+    Ip,
+    Defaults,
+    Template,
+    Service,
+    Systemd,
+    Volume,
+    Preferences,
+    Features,
+}
+
+impl Tool {
+    fn program(self) -> Result<std::borrow::Cow<'static, str>> {
+        Ok(match self {
+            Self::Devices => "qvm-device",
+            Self::List => "qvm-ls",
+            Self::Ip => "ip",
+            Self::Defaults => "qubes-prefs",
+            Self::Template => "qvm-template-postprocess",
+            Self::Systemd => "systemctl",
+            Self::Volume => "qvm-volume",
+            Self::Preferences => "qvm-prefs",
+            Self::Features => "qvm-features",
+            Self::Service => {
+                return Ok(path("AIRLOCK_DOM0_SERVICE", "airlock-dom0-service")
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("non-UTF-8 service path"))?
+                    .into());
+            }
+        }
+        .into())
+    }
+
+    pub(super) fn setting(program: &str) -> Result<Self> {
+        match program {
+            "qvm-prefs" => Ok(Self::Preferences),
+            "qvm-features" => Ok(Self::Features),
+            _ => anyhow::bail!("unknown setting tool"),
+        }
+    }
+}
 
 /// Exact topology snapshot with typed views for each setup phase.
 pub(super) struct SetupTopology {
@@ -269,8 +360,19 @@ impl Session {
         })
     }
 
-    /// Retain both helper streams, accepting output only after bounded successful completion.
-    pub fn command(&mut self, program: &str, args: &[&str]) -> Result<String> {
+    /// No general-purpose setup tool can be run by a deployment backend.
+    pub fn command(&mut self, tool: Tool, args: &[&str]) -> Result<String> {
+        self.runner.require_local()?;
+        self.execute(&tool.program()?, args)
+    }
+
+    /// The native adapter owns checked mutation selection and exact command construction.
+    pub(super) fn backend(&mut self, effect: super::backend::Effect<'_>) -> Result<String> {
+        let (program, args) = effect.parts();
+        self.execute(program, args)
+    }
+
+    fn execute(&mut self, program: &str, args: &[&str]) -> Result<String> {
         let output = self.capture(program, args)?;
         Self::output(program, output)
     }
@@ -279,6 +381,17 @@ impl Session {
     pub(super) fn read_setting(&mut self, program: &str, args: &[&str]) -> Result<Option<String>> {
         if !self.apply {
             return Ok(None);
+        }
+        match (program, args) {
+            ("qvm-features" | "qvm-prefs", [domain, key]) => {
+                let _: GuestName = domain.parse()?;
+                ensure!(
+                    !key.is_empty() && !key.starts_with('-'),
+                    "invalid setting key"
+                );
+            }
+            ("qubes-prefs", [_]) => self.runner.require_local()?,
+            _ => anyhow::bail!("invalid setting observation"),
         }
         observed_setting(program, self.capture(program, args)?)
     }
@@ -308,12 +421,15 @@ impl Session {
                 staged.as_os_str().to_owned(),
             ));
         }
-        let output = self.runner.capture(
+        let invocation = Invocation {
+            runner: &self.runner,
             program,
-            &args.iter().map(OsString::from).collect::<Vec<_>>(),
-            Duration::from_secs(600),
-            &environment,
-        )?;
+            args: args.iter().map(OsString::from).collect(),
+            environment,
+        };
+        let output = invocation.execute().inspect_err(|error| {
+            let _ = writeln!(self.log, "launch failed: {error:#}");
+        })?;
         self.log.write_all(&output.stdout)?;
         self.log.write_all(&output.stderr)?;
         Ok(output)
@@ -333,15 +449,16 @@ impl Session {
 
     /// Dispatch an existing dom0 storage/setup API using the selected native helper.
     pub fn service(&mut self, args: &[&str]) -> Result<String> {
-        let program = path("AIRLOCK_DOM0_SERVICE", "airlock-dom0-service");
-        self.command(program.to_str().context("non-UTF-8 service path")?, args)
+        self.command(Tool::Service, args)
     }
 
-    /// Record a mutating request in both modes; only apply mode invokes its adapter.
-    pub fn change(&mut self, program: &str, args: &[&str]) -> Result<()> {
+    /// Only apply mode invokes a local mutation.
+    pub fn change(&mut self, tool: Tool, args: &[&str]) -> Result<()> {
+        self.runner.require_local()?;
         if self.apply {
-            self.command(program, args)?;
+            self.command(tool, args)?;
         } else {
+            let program = tool.program()?;
             writeln!(self.log, "+ {program} {args:?}")?;
         }
         Ok(())
@@ -378,7 +495,7 @@ impl Session {
 
     /// Observe a VM's Qubes state without treating unavailable observations as halted.
     pub fn state(&mut self, domain: &str) -> Result<String> {
-        let output = self.command("qvm-ls", POWER_QUERY)?;
+        let output = self.execute("qvm-ls", POWER_QUERY)?;
         Ok(power_row(&output, domain)?.to_owned())
     }
 
@@ -420,7 +537,17 @@ impl Session {
         key: &str,
         value: &str,
     ) -> Result<()> {
-        self.change(program, &[domain, key, value])?;
+        self.change(Tool::setting(program)?, &[domain, key, value])?;
+        self.setting_evidence(program, domain, key, value)
+    }
+
+    pub(super) fn setting_evidence(
+        &mut self,
+        program: &str,
+        domain: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
         let feature = program == "qvm-features";
         self.count(if feature {
             "features_changed"

@@ -182,9 +182,14 @@ impl<'a> Reconciler<'a> {
     fn configure(&self, index: usize) -> Result<()> {
         let definition = &self.definitions[index];
         let backend = match &self.policy {
-            Policy::Deployment { authority, staged } => {
-                backend::apply_deployment(authority, staged, index, definition, self.run)?
-            }
+            Policy::Deployment { authority, staged } => backend::apply_deployment(
+                self.runner,
+                authority,
+                staged,
+                index,
+                definition,
+                self.run,
+            )?,
             Policy::Local(local) => Some(local.backend(definition)?),
         };
         if backend.is_none() {

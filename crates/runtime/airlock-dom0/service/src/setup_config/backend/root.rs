@@ -1,6 +1,7 @@
 //! Reconcile root imports and private capacity while retaining running-VM deferral.
 
-use super::{NativeConfig, Requests, Session, feature, path, physical, power, resize};
+use super::{Effect, NativeConfig, Requests, Session, feature, path, physical, power, resize};
+use crate::setup_config::runtime::Tool;
 use crate::{setup_config::selection, store::ResolvedRoot};
 use airlock_deployment_core::storage as verified;
 use airlock_nix_core::identity::GuestName;
@@ -52,7 +53,10 @@ impl root_import::RootIo for Session {
 
     fn prohibit(&mut self, domain: &str, attempt: &str) -> Result<()> {
         // Repeat the save on retry. A lost reply can leave qubesd's in-memory value ahead of disk.
-        self.command("qvm-features", &[domain, root_import::BEGIN, attempt])?;
+        self.backend(Effect::new(
+            "qvm-features",
+            &[domain, root_import::BEGIN, attempt],
+        ))?;
         ensure!(
             self.start_prohibition(domain)? == root_import::PENDING,
             "Qubes did not acknowledge the root import prohibition for {domain}"
@@ -65,10 +69,10 @@ impl root_import::RootIo for Session {
     }
 
     fn import(&mut self, _domain: &str, args: &[String]) -> Result<()> {
-        self.command(
+        self.backend(Effect::new(
             "qvm-volume",
             &args.iter().map(String::as_str).collect::<Vec<_>>(),
-        )?;
+        ))?;
         Ok(())
     }
 }
@@ -103,11 +107,18 @@ pub(super) fn reconcile(
             args.extend(["--generation", generation]);
         }
         let record: ResolvedRoot = airlock_nix_core::state::parse_json(
-            (if let Some(args) = selected_args {
-                session.service(&args.iter().map(String::as_str).collect::<Vec<_>>())?
-            } else {
-                session.service(&args)?
-            })
+            {
+                let selected;
+                if let Some(values) = selected_args {
+                    selected = values;
+                    args = selected.iter().map(String::as_str).collect();
+                }
+                if let Some((_, request)) = &requests.deployment {
+                    session.backend(Effect::new(request.program(), &args))?
+                } else {
+                    session.service(&args)?
+                }
+            }
             .as_bytes(),
             Path::new("<resolved-root>"),
         )?;
@@ -153,11 +164,12 @@ pub(super) fn reconcile(
                 "Nix-native root image source is not a file: {root}"
             );
         }
-        let service = path("AIRLOCK_DOM0_SERVICE", "airlock-dom0-service");
-        session.change(
-            service.to_str().context("service path")?,
-            &["storage", "domain", "verify-native-volumes", domain],
-        )?;
+        let verify = ["storage", "domain", "verify-native-volumes", domain];
+        if let Some((_, request)) = &requests.deployment {
+            session.backend(Effect::new(request.program(), &verify))?;
+        } else {
+            session.change(Tool::Service, &verify)?;
+        }
         let image = root_image.to_str().context("root image path")?;
         let artifact = verified::RootArtifact {
             name: domain.into(),
@@ -193,7 +205,7 @@ pub(super) fn reconcile(
             installed = Some(replacement.install(session)?);
         } else {
             session.change(
-                "qvm-volume",
+                Tool::Volume,
                 &args.iter().map(String::as_str).collect::<Vec<_>>(),
             )?;
         }
@@ -221,7 +233,10 @@ pub(super) fn private(
     };
     let mut current_size = None;
     if session.apply {
-        let current = session.command("qvm-volume", &["info", &format!("{domain}:private")]);
+        let current = session.backend(Effect::new(
+            "qvm-volume",
+            &["info", &format!("{domain}:private")],
+        ));
         current_size = current.as_ref().ok().and_then(|current| {
             current.lines().find_map(|line| {
                 let mut words = line.split_whitespace();
@@ -252,7 +267,7 @@ pub(super) fn private(
         resize(session, request)?;
     } else {
         session.change(
-            "qvm-volume",
+            Tool::Volume,
             &["resize", &format!("{domain}:private"), &desired.to_string()],
         )?;
     }

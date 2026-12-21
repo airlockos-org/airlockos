@@ -1,6 +1,7 @@
 //! Materialize a shared store and validate its receipt before deriving boot-setting authority.
 
 use super::{NativeConfig, Requests, Session, feature, install_store, restart_daemon};
+use crate::setup_config::runtime::Tool;
 use crate::{model::InstalledStorageReceipt, setup_config::selection};
 use airlock_deployment_core::storage as verified;
 use airlock_machine_core::model::guest_store_layout;
@@ -135,7 +136,7 @@ pub(super) fn reconcile(
                             .context("storage outcome does not require daemon restoration")?,
                     )?;
                 } else {
-                    session.change("systemctl", &["try-restart", "qubesd.service"])?;
+                    session.change(Tool::Systemd, &["try-restart", "qubesd.service"])?;
                 }
             }
             session.count("qubesd_restarts")?;

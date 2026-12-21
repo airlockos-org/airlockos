@@ -6,6 +6,7 @@ use super::{
     wire::{BootDomain, TopologyDomains},
 };
 use crate::model::{AttachMode, MatchRule, PciAssignment};
+use crate::setup_config::runtime::Tool;
 use airlock_deployment_core::devices::{Assignment, Definition, Matching, Mode, OptionValue};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, bail, ensure};
@@ -26,13 +27,13 @@ fn words(value: &str) -> Vec<String> {
 }
 
 /// Identify PCI interfaces supporting dom0's current default route, or an explicit test override.
-fn recovery_ports(mut command: impl FnMut(&str, &[&str]) -> Result<String>) -> Result<Vec<String>> {
+fn recovery_ports(mut command: impl FnMut(&[&str]) -> Result<String>) -> Result<Vec<String>> {
     if let Ok(value) = std::env::var("AIRLOCK_DOM0_DEFAULT_ROUTE_PCI_DEVICES")
         && !value.is_empty()
     {
         return Ok(words(&value));
     }
-    let routes = command("ip", &["-o", "route", "show", "default"])?;
+    let routes = command(&["-o", "route", "show", "default"])?;
     let mut ports = BTreeSet::new();
     for line in routes.lines() {
         let fields = line.split_whitespace().collect::<Vec<_>>();
@@ -180,7 +181,7 @@ fn assign(session: &mut Session, domain: &str, assignment: &PciAssignment) -> Re
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
     if session.apply && matching == "port" {
-        let current = session.command("qvm-device", &["pci", "list", "--assignments", backend])?;
+        let current = session.command(Tool::Devices, &["pci", "list", "--assignments", backend])?;
         if current.lines().any(|line| {
             line.split_whitespace().next() == Some(&target)
                 && line.contains(&format!("*{domain} ({mode}"))
@@ -204,7 +205,7 @@ fn assign(session: &mut Session, domain: &str, assignment: &PciAssignment) -> Re
         args.extend(["--option", option]);
     }
     args.extend([domain, &target]);
-    session.change("qvm-device", &args)?;
+    session.change(Tool::Devices, &args)?;
     session.count("devices_changed")?;
     let value = format!("{target} mode={mode} match={matching}");
     session.action("domain-device", "assign", domain, "pci", &value)?;
@@ -226,7 +227,7 @@ pub(super) fn reconcile(session: &mut Session, domain: &str) -> Result<()> {
     let auto = definition.automatic(domain);
     if session.apply && (!explicit.is_empty() || auto) {
         let names = session.command(
-            "qvm-ls",
+            Tool::List,
             &["--raw-data", "--fields", "NAME", "--no-spinner"],
         )?;
         ensure!(
@@ -246,9 +247,7 @@ pub(super) fn reconcile(session: &mut Session, domain: &str) -> Result<()> {
             .into_iter()
             .collect::<BTreeSet<_>>();
         if domain == "sys-net" {
-            excluded.extend(recovery_ports(|program, args| {
-                session.command(program, args)
-            })?);
+            excluded.extend(recovery_ports(|args| session.command(Tool::Ip, args))?);
         }
         let devices = devices
             .into_iter()
@@ -320,7 +319,7 @@ pub(crate) fn apply_deployment(
     let raw = runner.setup_power()?;
     let state = super::runtime::power_row(&raw, &definition.name)?;
     let routes = if definition.name == "sys-net" && devices::is_automatic(definition) {
-        recovery_ports(|_, _| runner.default_routes())?
+        recovery_ports(|_| runner.default_routes())?
     } else {
         Vec::new()
     };

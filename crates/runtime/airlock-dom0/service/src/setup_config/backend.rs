@@ -26,6 +26,24 @@ use std::path::{Path, PathBuf};
 
 pub(super) use kernel::{check_selection, install as kernel};
 
+/// Only this adapter and its children can seal a native backend command.
+pub(super) struct Effect<'a> {
+    // Fixed Qubes program or the service from the verified request.
+    program: &'a str,
+    // Exact arguments from the checked effect or named observation.
+    args: &'a [&'a str],
+}
+
+impl<'a> Effect<'a> {
+    fn new(program: &'a str, args: &'a [&'a str]) -> Self {
+        Self { program, args }
+    }
+
+    pub(super) fn parts(&self) -> (&str, &[&str]) {
+        (self.program, self.args)
+    }
+}
+
 /// Borrowed opaque requests keep deployment and selected-boot dispatch tied to their original gates.
 /// Configuration and observations alone cannot construct any of these requests.
 struct Requests<'a> {
@@ -156,17 +174,17 @@ fn reconcile_with(
         );
         artifact
     };
-    let names = session.command(
+    let names = session.backend(Effect::new(
         "qvm-ls",
         &["--raw-data", "--fields", "NAME", "--no-spinner"],
-    )?;
+    ))?;
     let exists = names.lines().any(|name| name == domain);
     if session.apply || exists {
         ensure!(exists, "Rust configuration has not created {domain}");
-        let classes = session.command(
+        let classes = session.backend(Effect::new(
             "qvm-ls",
             &["--raw-data", "--fields", "NAME,CLASS", "--no-spinner"],
-        )?;
+        ))?;
         ensure!(
             classes
                 .lines()
@@ -178,7 +196,7 @@ fn reconcile_with(
     let requests = Requests { deployment, boot };
     let generation_text = generation.map(|generation| generation.to_string());
     if session.apply {
-        session.runner = crate::process::Runner::holding_writer(root::writer(&name)?);
+        session.runner.hold_writer(root::writer(&name)?)?;
     }
     let root_state = root::reconcile(session, &config, generation_text.as_deref(), &requests)?;
     root::private(session, domain, config.private_size, authority)?;
@@ -200,10 +218,10 @@ fn reconcile_with(
         let (domain, attempt) = installed
             .release(!store_state.deferred, &reason)
             .context("root import needs its own start prohibition and published boot settings")?;
-        session.change(
+        session.backend(Effect::new(
             "qvm-features",
             &[&domain, verified::root_import::FINISH, &attempt],
-        )?;
+        ))?;
         ensure!(
             session.start_prohibition(&domain)? != verified::root_import::PENDING,
             "Qubes did not release the root import prohibition for {domain}"
@@ -275,10 +293,12 @@ pub(crate) fn definitions<'de>(
 /// Restore only qubesd when a validated storage outcome requires it.
 fn restart_daemon(session: &mut Session, request: verified::RestartRequest<'_>) -> Result<()> {
     let args = request.arguments();
-    session.change(
-        "systemctl",
-        &args.iter().map(String::as_str).collect::<Vec<_>>(),
-    )
+    session
+        .backend(Effect::new(
+            "systemctl",
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        ))
+        .map(drop)
 }
 
 /// Query the exact named state again immediately before a destructive volume request.
@@ -297,19 +317,21 @@ fn install_kernel(session: &mut Session, request: verified::KernelRequest<'_>) -
 
 /// Decimal rendering cannot substitute a different capacity or volume selector.
 fn resize(session: &mut Session, request: verified::ResizeRequest<'_>) -> Result<()> {
-    session.change(
-        "qvm-volume",
-        &["resize", &request.volume(), &request.size().to_string()],
-    )
+    session
+        .backend(Effect::new(
+            "qvm-volume",
+            &["resize", &request.volume(), &request.size().to_string()],
+        ))
+        .map(drop)
 }
 
 /// The storage service retains admission, locking and offline-attachment safeguards.
 fn install_store(session: &mut Session, request: &verified::StoreRequest<'_>) -> Result<String> {
     let args = super::selection::arguments(request.dispatch_arguments());
-    session.command(
+    session.backend(Effect::new(
         request.program(),
         &args.iter().map(String::as_str).collect::<Vec<_>>(),
-    )
+    ))
 }
 
 /// The checked backend owns the only generation that may be used by this task.
@@ -317,7 +339,10 @@ enum CheckedBackend<'a> {
     /// A boot selection bound to the effective setup topology.
     Boot(&'a airlock_deployment_core::boot::SelectedGeneration),
     /// A storage request from this quiescent deployment.
-    Deployment(verified::staging::StagedBackend<'a>),
+    Deployment(
+        &'a crate::process::Runner,
+        verified::staging::StagedBackend<'a>,
+    ),
 }
 
 /// Reconcile a selected boot generation without passing it through an environment variable.
@@ -335,6 +360,7 @@ pub(super) fn apply_boot(
 
 /// Run native deployment backend reconciliation inside the coordinator, with typed effect gates.
 pub(super) fn apply_deployment(
+    runner: &crate::process::Runner,
     authority: &crate::coordinator::approval::Configuring<'_>,
     staged: &verified::staging::StagedGenerations,
     index: usize,
@@ -349,7 +375,12 @@ pub(super) fn apply_deployment(
         backend.definition().name == definition.name,
         "backend/configuration index differs"
     );
-    checked_task(CheckedBackend::Deployment(staged_backend), definition, run).map(Some)
+    checked_task(
+        CheckedBackend::Deployment(runner, staged_backend),
+        definition,
+        run,
+    )
+    .map(Some)
 }
 
 fn checked_task(
@@ -387,7 +418,8 @@ fn checked_task(
         CheckedBackend::Boot(selected) => {
             reconcile_selected(&mut session, &definition.name, selected)
         }
-        CheckedBackend::Deployment(staged) => {
+        CheckedBackend::Deployment(runner, staged) => {
+            session.runner = runner.backend_runner()?;
             session.staged = None;
             reconcile_with(
                 &mut session,
