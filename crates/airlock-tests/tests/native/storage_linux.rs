@@ -178,7 +178,8 @@ fn privileged_linux_storage() -> Result<()> {
         )?;
         let manifest: Value =
             serde_json::from_slice(&fs::read(receipt["manifest"].as_str().unwrap())?)?;
-        let attachment = linux.run(&[
+        let generation = receipt["generation"].to_string();
+        let attach = [
             "pool",
             "attach-blob-view",
             "--pool-root",
@@ -186,10 +187,17 @@ fn privileged_linux_storage() -> Result<()> {
             "--domain",
             &domain,
             "--generation",
-            &receipt["generation"].to_string(),
-        ])?;
+            &generation,
+        ];
+        let attachment = linux.run(&attach)?;
         let device = attachment["device"].as_str().unwrap().to_owned();
         linux.attached.push(attachment);
+        let reused = linux.run(&attach)?;
+        assert_eq!(reused["device"], device);
+        assert_eq!(
+            reused["segments"],
+            linux.attached.last().unwrap()["segments"]
+        );
         assert_eq!(
             String::from_utf8(
                 common::run(Command::new("blockdev").args(["--getro", &device]), None)?

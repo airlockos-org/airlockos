@@ -353,22 +353,12 @@ pub(crate) fn execute_typed(mut request: LifecycleRequest) -> Result<Option<Path
     } else {
         None
     };
-    // Mapper availability can change while waiting for admission. Observe it only
-    // after acquiring the lock, and only for callbacks that reuse existing devices.
-    let path_exists = matches!(
-        request.definition.view_kind,
-        crate::storage_plugin::ViewKind::ErofsBlobMap
-    ) && matches!(request.action, Action::Verify | Action::BlockDevice)
-        && request
-            .definition
-            .view_path
-            .as_ref()
-            .is_some_and(|path| path.exists());
+    // The cached device path is only a previous result. Reconcile the live
+    // mapping under this lock before returning any blob device.
     let plan = LifecyclePlan::select(
         request.action,
         request.definition.view_kind,
         request.identity.is_some(),
-        path_exists,
     )
     .context("missing domain/generation for blob-map view")?;
     ensure!(

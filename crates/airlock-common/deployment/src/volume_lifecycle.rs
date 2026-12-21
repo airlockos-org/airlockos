@@ -1,5 +1,5 @@
 //! Select immutable-volume callback mutation requests before external execution.
-//! Observed identity and mapper availability are adapter evidence, not authorization.
+//! Every runtime blob-map lookup requires reconciliation, even with a cached device path.
 //! The plan fixes effect ordering and admission-lock requirements for one callback.
 
 use vstd::prelude::*;
@@ -88,7 +88,7 @@ impl ImmutableOptions {
 pub enum Action {
     /// Validate definitions without attaching or pinning a generation.
     Create,
-    /// Validate and reconcile a missing runtime mapper.
+    /// Validate and reconcile the runtime mapper.
     Verify,
     /// Attach a view before publishing its running reference.
     Start,
@@ -141,7 +141,7 @@ pub enum Effect {
 }
 
 /// Intended callback semantics, independent of the executable vector construction.
-pub open spec fn expected(action: Action, kind: ViewKind, identity: bool, path_exists: bool) -> Option<Seq<Effect>> {
+pub open spec fn expected(action: Action, kind: ViewKind, identity: bool) -> Option<Seq<Effect>> {
     match action {
         Action::Immutable => None,
         Action::Create => Some(seq![Effect::Verify]),
@@ -150,7 +150,7 @@ pub open spec fn expected(action: Action, kind: ViewKind, identity: bool, path_e
         Action::Start => if kind is ErofsBlobMap {
             if identity { Some(seq![Effect::Verify, Effect::Attach, Effect::Pin]) } else { None }
         } else { Some(if identity { seq![Effect::Verify, Effect::Pin] } else { seq![Effect::Verify] }) },
-        Action::Verify | Action::BlockDevice => if kind is ErofsBlobMap && !path_exists {
+        Action::Verify | Action::BlockDevice => if kind is ErofsBlobMap {
             if identity { Some(seq![Effect::Verify, Effect::Attach]) } else { None }
         } else { Some(seq![Effect::Verify]) },
     }
@@ -187,9 +187,9 @@ impl View for LifecyclePlan {
 
 impl LifecyclePlan {
     /// Refuse immutable writes and mapper operations without a retained identity.
-    pub fn select(action: Action, kind: ViewKind, identity: bool, path_exists: bool) -> (out: Option<Self>)
-        ensures out.is_some() == expected(action, kind, identity, path_exists).is_some(),
-            out.is_some() ==> out.unwrap()@.0 == expected(action, kind, identity, path_exists).unwrap()
+    pub fn select(action: Action, kind: ViewKind, identity: bool) -> (out: Option<Self>)
+        ensures out.is_some() == expected(action, kind, identity).is_some(),
+            out.is_some() ==> out.unwrap()@.0 == expected(action, kind, identity).unwrap()
                 && out.unwrap()@.1 == lock_required(action, kind, identity),
     {
         if let Action::Immutable = action { return None; }
@@ -206,7 +206,7 @@ impl LifecyclePlan {
             }
         } else {
             effects.push(Effect::Verify);
-            if blob && !create && (start || !path_exists) {
+            if blob && !create {
                 if !identity { return None; }
                 effects.push(Effect::Attach);
             }

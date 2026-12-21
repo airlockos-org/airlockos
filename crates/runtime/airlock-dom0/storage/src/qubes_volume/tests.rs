@@ -86,3 +86,27 @@ fn failed_start_does_not_pin_a_generation() {
     assert!(!root.join("running/usr-home").exists());
     assert!(!root.join("domains/usr-home").exists());
 }
+
+/// An existing cached path alone cannot authorize returning a device.
+#[test]
+fn cached_blob_devices_still_require_a_retained_generation() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("pool");
+    let cached = directory.path().join("cached");
+    let map = directory.path().join("map");
+    fs::write(&cached, "old device").unwrap();
+    fs::write(&map, "{}").unwrap();
+    for action in ["verify", "block-device"] {
+        let request: Request = serde_json::from_value(json!({
+            "action":action, "root":root, "name":"store-data",
+            "view_kind":"erofs-blob-map", "blob_map_path":map,
+            "view_path":cached, "blob_logical_size":4096
+        }))
+        .unwrap();
+        let error = execute(request)
+            .err()
+            .expect("cached device accepted")
+            .to_string();
+        assert!(error.contains("missing domain/generation"), "{error}");
+    }
+}
