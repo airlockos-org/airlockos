@@ -58,6 +58,8 @@ pub(super) struct Validated<'a> {
     pub(super) blob_device: &'a str,
     /// Immutable store location in the guest.
     pub(super) mountpoint: &'a str,
+    /// Exact Nix registration required before this generation commits.
+    pub(super) registration: Option<&'a str>,
     /// Source-specific backing and permissions.
     pub(super) origin: Origin<'a>,
 }
@@ -67,6 +69,8 @@ pub(super) struct Validated<'a> {
 pub(super) enum Origin<'a> {
     /// Verified local source tree and any incremental cache hits.
     Local {
+        /// Boot choices to resume if the host writer is interrupted.
+        boot: Option<&'a super::host::BootPlan>,
         /// Directory containing the verified local package tree.
         physical: &'a Path,
         /// Local authorization to switch after commitment.
@@ -82,8 +86,6 @@ pub(super) enum Origin<'a> {
         groups: BTreeMap<&'a Path, Vec<ReceivedFragment<'a>>>,
         /// Previously published objects matched by tree identity.
         existing: BTreeSet<String>,
-        /// Optional validated builder registration published alongside the view.
-        registration: Option<&'a str>,
         /// Reviewed source revision and transfer schema.
         provenance: GenerationProvenance,
     },
@@ -204,24 +206,39 @@ impl Validated<'_> {
         )?
         .len();
 
-        let provenance = if let Origin::Transfer {
-            registration,
-            provenance,
-            ..
-        } = self.origin
-        {
-            store.observations.image_created = Some(Some(created));
-            store.observations.preparation = Some(Some(preparation.clone()));
-            if let Some(data) = registration {
-                atomic(&directory.join("registration"), data.as_bytes(), 0o444)?;
-            }
-            failpoint("artifact-before-generation-commit")?;
-            Some(provenance)
+        let registration_sha256 = if let Some(data) = self.registration {
+            use sha2::{Digest, Sha256};
+            atomic(&directory.join("registration"), data.as_bytes(), 0o444)?;
+            Some(hex(&Sha256::digest(data)).parse()?)
         } else {
             None
         };
 
+        let provenance = match self.origin {
+            Origin::Transfer { provenance, .. } => {
+                store.observations.image_created = Some(Some(created));
+                store.observations.preparation = Some(Some(preparation.clone()));
+                failpoint("artifact-before-generation-commit")?;
+                Some(provenance)
+            }
+            Origin::Local { boot, .. } => {
+                if let Some(plan) = boot {
+                    plan.reserve(
+                        root,
+                        id,
+                        publication.plan().number(),
+                        registration_sha256
+                            .as_ref()
+                            .context("host registration missing")?,
+                    )?;
+                    failpoint("host-after-registration")?;
+                }
+                None
+            }
+        };
+
         let details = GenerationDetails {
+            registration_sha256,
             root: Some(GenerationRoot {
                 source: Some(self.root_source.into()),
                 artifact: Some(self.artifact),

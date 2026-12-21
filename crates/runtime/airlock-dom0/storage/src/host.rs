@@ -168,6 +168,15 @@ fn validate_view(
         "host receipt names another generation manifest"
     );
     let manifest = records::load_generation(root, "dom0", receipt.generation.get())?;
+    ensure!(
+        receipt.registration == receipt.manifest.with_file_name("registration")
+            && manifest
+                .details
+                .registration_sha256
+                .as_ref()
+                .is_none_or(|hash| hash == &receipt.registration_sha256),
+        "host registration differs from generation"
+    );
     let store = manifest.store;
     ensure!(
         matches_store(&receipt, &store),
@@ -235,172 +244,9 @@ fn validate_view(
     ))
 }
 
-pub(super) fn admit_registered(
-    root: &Path,
-    domain: &str,
-    system: &str,
-    registration: &str,
-    incremental: bool,
-    previous: Option<&ViewBinding>,
-) -> Result<generations::AdmittedGeneration> {
-    let registered = builder::registration(registration)?;
-    ensure!(
-        registered.contains_key(system),
-        "system missing from host/builder registration"
-    );
+mod publication;
 
-    let temporary = tempfile::tempdir_in(root.join("tmp"))?;
-    let paths = format!(
-        "{}\n",
-        registered.keys().cloned().collect::<Vec<_>>().join("\n")
-    );
-    atomic(
-        &temporary.path().join("store-paths"),
-        paths.as_bytes(),
-        0o644,
-    )?;
-    #[derive(Serialize)]
-    struct HostClosureManifest {}
-
-    write(
-        &temporary.path().join("manifest.json"),
-        &HostClosureManifest {},
-        0o644,
-    )?;
-
-    let result = generations::admit(&Admission {
-        pool: root,
-        domain,
-        system,
-        source: temporary.path(),
-        source_identity: &temporary.path().to_string_lossy(),
-        root_source: "",
-        kernel: "",
-        physical: Path::new("/nix/store"),
-        segment_target: SEGMENT_TARGET,
-        verification: if incremental { "incremental" } else { "tree" },
-        approved_by: "dom0",
-        approval_source: "host-publication",
-        activate: false,
-        retain: true,
-        previous_index: previous,
-        device: guest_store_layout::DEVICE,
-        blob_device: guest_store_layout::BLOB_DEVICE,
-        mountpoint: guest_store_layout::MOUNTPOINT,
-    })?;
-
-    let manifest = &result.manifest;
-    atomic(
-        &manifest
-            .parent()
-            .context("missing generation parent")?
-            .join("registration"),
-        registration.as_bytes(),
-        0o444,
-    )?;
-    Ok(result)
-}
-
-pub(super) fn publish(
-    root: &Path,
-    system: &str,
-    registration: &str,
-    systems: &[String],
-    incremental: bool,
-) -> Result<ValidatedHost> {
-    pool_path(root, &root.join("host/boots"))?;
-    if boot_record_path(root, system)?.try_exists()? {
-        return validate(root, root, system, false);
-    }
-
-    let running = root.join("host/running.json");
-    let previous = if running.try_exists()? {
-        let running: HostReceipt = read(&running)?;
-        let old = validate(root, root, running.system.as_str(), false)?;
-        ensure!(
-            running.binding()? == old.receipt().binding()?,
-            "running host receipt differs from its retained record"
-        );
-        Some(
-            read::<GenerationManifest>(&old.receipt().manifest)?
-                .store
-                .binding,
-        )
-    } else {
-        None
-    };
-
-    let result = admit_registered(
-        root,
-        "dom0",
-        system,
-        registration,
-        incremental,
-        previous.as_ref(),
-    )?;
-    let manifest_path = &result.manifest;
-    let generation = result.identity.generation;
-    let manifest = records::load_generation(root, "dom0", generation.get())?;
-
-    let registered = builder::registration(registration)?;
-    ensure!(
-        systems.iter().all(|system| registered.contains_key(system)),
-        "host boot choice absent from admitted closure"
-    );
-    let store = manifest.store;
-    let metadata_image = store
-        .binding
-        .canonical_metadata_image
-        .context("host metadata image missing")?;
-    let blob_map = store.binding.canonical_blob_map;
-    let record = HostReceipt {
-        schema: airlock_machine_core::host_store::HostSchema::V1,
-        system: system.parse()?,
-        generation,
-        manifest: manifest_path.clone(),
-        registration: manifest_path
-            .parent()
-            .context("missing manifest parent")?
-            .join("registration"),
-        registration_sha256: hex(&Sha256::digest(registration)).parse()?,
-        metadata_image_sha256: hash(&metadata_image)?.parse()?,
-        metadata_image,
-        blob_map_sha256: hash(&blob_map)?.parse()?,
-        blob_map,
-        closure_hash: store
-            .closure_hash
-            .context("host closure identity missing")?,
-        retired: None,
-        timings: None,
-        extensions: BTreeMap::new(),
-    };
-
-    records::running(root, "dom0", generation.get(), "host-retained", true)?;
-    let map: views::MapRows = read(&record.blob_map)?;
-    let mut durable: BTreeSet<PathBuf> =
-        map.extents.iter().map(|e| e.segment_blob.clone()).collect();
-    durable.extend([
-        record.registration.clone(),
-        record.metadata_image.clone(),
-        record.blob_map.clone(),
-    ]);
-    for path in durable {
-        File::open(path)?.sync_all()?;
-    }
-    failpoint("host-before-boot-record")?;
-    for choice in systems
-        .iter()
-        .map(String::as_str)
-        .chain(std::iter::once(system))
-    {
-        let mut selected = record.clone();
-        selected.system = choice.parse()?;
-        let path = boot_record_path(root, choice)?;
-        pool_path(root, &path)?;
-        write(&path, &selected, 0o644)?;
-    }
-    validate(root, root, system, false)
-}
+pub(super) use publication::{BootPlan, admit_registered, publish};
 
 fn publication_registration(system: &str) -> Result<String> {
     // The QEMU carrier installs a regular local store. USB hosts open the

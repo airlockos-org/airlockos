@@ -58,6 +58,14 @@ impl GenerationRecovery {
         .with_context(|| format!("inconsistent generation evidence for {domain}/{number}"))?;
         let prepared = if step == Step::Finalize {
             let value = manifest.context("missing prepared manifest")?;
+            if let Some(expected) = &value.details.registration_sha256 {
+                let registration = path.with_file_name("registration");
+                pool_path(root, &registration)?;
+                ensure!(
+                    hash(&registration)? == expected.as_str(),
+                    "generation registration mismatch"
+                );
+            }
             views::verified_attachment(root, &value.store.binding)?;
             verified_root_image(root, value.details.root.as_ref())?;
             Some(Box::new(value))

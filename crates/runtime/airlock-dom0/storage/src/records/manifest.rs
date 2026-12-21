@@ -93,6 +93,13 @@ pub(crate) struct GenerationKernel {
 /// Boot and approval fields associated with a generation and its storage view.
 #[derive(Deserialize, Serialize)]
 pub(crate) struct GenerationDetails {
+    /// Digest of registration installed before this generation's commit decision.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) registration_sha256: Option<airlock_nix_core::identity::FileHash>,
     /// Separate root image selection, absent for manifests with no root record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) root: Option<GenerationRoot>,

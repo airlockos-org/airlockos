@@ -159,13 +159,22 @@ fn verification(
 }
 
 pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
+    admit_paths(args, store_paths(args.source, args.system)?, None, None)
+}
+
+/// Registered local closures supply their validated inventory directly. Publish
+/// registration and any host intent while the generation is still private.
+pub(super) fn admit_paths(
+    args: &Admission<'_>,
+    paths: Vec<String>,
+    registration: Option<&str>,
+    boot: Option<&super::host::BootPlan>,
+) -> Result<AdmittedGeneration> {
     let started = Instant::now();
     let root = args.pool;
     let namespace = PoolNamespace::new(args.domain)?;
     entry(args.system)?;
-
     let system = args.system.parse()?;
-    let paths = store_paths(args.source, args.system)?;
     let mut cached = std::collections::BTreeMap::new();
     if args.verification == "incremental" {
         for path in &paths {
@@ -222,6 +231,7 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
             diagnostics: Default::default(),
         },
         verification: verified,
+        registration,
         target: args.segment_target,
         previous_index: args.previous_index,
         device: args.device,
@@ -229,6 +239,7 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         mountpoint: args.mountpoint,
         origin: super::admission::Origin::Local {
             physical: args.physical,
+            boot,
             activate: args.activate,
             retain: args.retain,
             cached,

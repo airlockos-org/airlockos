@@ -658,10 +658,10 @@ fn admit(
         device: guest_store_layout::DEVICE,
         blob_device: guest_store_layout::BLOB_DEVICE,
         mountpoint: guest_store_layout::MOUNTPOINT,
+        registration: header.build_registration.as_deref(),
         origin: super::admission::Origin::Transfer {
             groups,
             existing,
-            registration: header.build_registration.as_deref(),
             provenance: GenerationProvenance {
                 source_revision: revision.clone(),
                 lock_hash: source.lock_hash.clone(),

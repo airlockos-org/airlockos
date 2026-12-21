@@ -813,6 +813,122 @@ fn failed_host_image_preparation_keeps_input_immutable() -> Result<()> {
     Ok(())
 }
 
+/// Every requested host boot choice becomes visible together. Reusing an
+/// interrupted private pool must resume the committed generation exactly once.
+#[test]
+fn host_publication_recovers_the_complete_registered_boot_set() -> Result<()> {
+    let mut seed = Seed::create(true)?;
+    let cache = seed.cache(None)?;
+    let root = seed.store.temporary.path();
+    seed.installed = PathBuf::from("/var/lib/airlock/closure-store");
+    let guest = root.join("guest");
+    fs::create_dir(&guest)?;
+    let registration = root.join("builder-closure/registration");
+    let choices = root.join("choices.json");
+    let system = &seed.store.system;
+    let alias = format!("{system}/specialisation/alternate");
+    fs::write(
+        &choices,
+        serde_json::to_vec(&json!({(alias):seed.specs[0]["system"]}))?,
+    )?;
+    let specs = root.join("guest-descriptors");
+    common::run(
+        seed.prepare_command(&guest.join("pool"), &specs)?
+            .arg("--cache")
+            .arg(&cache),
+        None,
+    )?
+    .checked()?;
+    let prepare = |input: &Path, output: &Path| {
+        let mut cmd = seed.store.command(&["image", "prepare-host"]);
+        cmd.arg(input)
+            .arg(output)
+            .arg(&registration)
+            .arg(system)
+            .arg(&choices)
+            .arg("--cache")
+            .arg(&cache);
+        cmd
+    };
+    for failure in [
+        "host-after-registration",
+        "generation-after-tx-commit",
+        "host-before-boot-record",
+        "host-after-staged-choice",
+        "host-after-boot-record",
+    ] {
+        let partial = root.join(failure);
+        let result = common::run(
+            prepare(&guest, &partial).env("AIRLOCK_CLOSURE_STORE_FAILPOINT", failure),
+            None,
+        )?;
+        assert!(!result.status.success());
+        let message = format!(
+            "{stdout}{stderr}",
+            stdout = String::from_utf8_lossy(&result.stdout),
+            stderr = String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(message.contains(failure), "{message}");
+        let pool = partial.join("pool");
+        let boots = pool.join("host/boots");
+        if failure == "host-after-boot-record" {
+            assert_eq!(fs::read_dir(boots)?.count(), 2);
+        } else {
+            assert!(!boots.exists());
+        }
+        let generation = pool.join("domains/dom0/generations/1");
+        assert_eq!(
+            fs::read(generation.join("registration"))?,
+            fs::read(&registration)?
+        );
+        assert_eq!(
+            generation.join("manifest.json").exists(),
+            failure != "host-after-registration"
+        );
+        assert!(!partial.join("receipt.json").exists());
+
+        // Image commands require fresh output. Replay the saved pool at the
+        // original physical location, exactly as a live retry would see it.
+        let saved = root.join(format!("saved-{failure}"));
+        fs::rename(&partial, &saved)?;
+        if failure == "generation-after-tx-commit" {
+            let registration_path = saved.join("pool/domains/dom0/generations/1/registration");
+            fs::remove_file(&registration_path)?;
+            fs::write(&registration_path, "corrupt")?;
+            let corrupt = common::run(&mut prepare(&saved, &partial), None)?;
+            assert!(!corrupt.status.success());
+            assert!(!pool.join("host/boots").exists());
+            fs::remove_dir_all(&partial)?;
+            fs::copy(&registration, &registration_path)?;
+        }
+        common::run(&mut prepare(&saved, &partial), None)?.checked()?;
+        let expected = if failure == "host-after-registration" {
+            2
+        } else {
+            1
+        };
+        assert_eq!(
+            fs::read_dir(pool.join("domains/dom0/generations"))?.count(),
+            1
+        );
+        assert_eq!(fs::read_dir(pool.join("host/pending"))?.count(), 0);
+        let boots = fs::read_dir(pool.join("host/boots"))?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(boots.len(), 2);
+        for boot in boots {
+            let record: Value = serde_json::from_slice(&fs::read(boot.path())?)?;
+            assert_eq!(record["generation"], expected);
+        }
+    }
+
+    let completed = root.join("complete");
+    common::run(&mut prepare(&guest, &completed), None)?.checked()?;
+    let pool = completed.join("pool");
+    assert_eq!(fs::read_dir(pool.join("host/boots"))?.count(), 2);
+    assert_eq!(fs::read_dir(pool.join("host/pending"))?.count(), 0);
+    assert!(completed.join("receipt.json").exists());
+    Ok(())
+}
+
 /// Removing the bootstrap store keeps only an independent, verified recovery closure and refuses unpublished or misbound entries.
 #[test]
 fn bootstrap_store_removal_preserves_only_verified_recovery() -> Result<()> {
