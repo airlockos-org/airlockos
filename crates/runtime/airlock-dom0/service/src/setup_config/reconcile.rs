@@ -156,10 +156,7 @@ impl<'a> Reconciler<'a> {
 
     fn create(&self, index: usize) -> Result<()> {
         let definition = &self.definitions[index];
-        let registered = self.runner.text(
-            "qvm-ls",
-            &["--raw-data", "--fields", "NAME", "--no-spinner"],
-        )?;
+        let registered = self.runner.vm_names()?;
         let exists = registered.lines().any(|name| name == definition.name);
         match &self.policy {
             Policy::Deployment { authority, .. } => {

@@ -244,22 +244,11 @@ impl Coordinator {
         // Even a generation-only check must still describe the live provider at dispatch.
         // Hermit uses its own XID checks below.
         let check_instance = domain.backend.hermit().is_none();
-        let fields = if check_instance {
-            "NAME,STATE,XID"
-        } else {
-            "NAME,STATE"
-        };
         let state = |deadline: &Deadline| {
-            self.runner.run(
-                "qvm-ls",
-                &[
-                    "--raw-data".into(),
-                    "--fields".into(),
-                    fields.into(),
-                    name.as_str().into(),
-                ],
+            self.runner.guest_state(
+                name,
+                check_instance,
                 deadline.command_timeout(Duration::from_secs(10))?,
-                &[],
             )
         };
         let running = format!("{name}|Running");
@@ -287,12 +276,7 @@ impl Coordinator {
                         let xid = || -> Result<u32> {
                             Ok(self
                                 .runner
-                                .run(
-                                    "qvm-prefs",
-                                    &[name.as_str().into(), "xid".into()],
-                                    deadline.command_timeout(Duration::from_secs(60))?,
-                                    &[],
-                                )?
+                                .xen_id(name, deadline.command_timeout(Duration::from_secs(60))?)?
                                 .parse()?)
                         };
                         let before = xid()?;
@@ -322,16 +306,10 @@ impl Coordinator {
                     };
                 }
 
-                let args = [
-                    "-d".into(),
-                    name.as_str().into(),
-                    crate::readiness::LINUX_GENERATION.into(),
-                ];
-                let actual: StorePath = match self.runner.run(
-                    "qrexec-client",
-                    &args,
+                let actual: StorePath = match self.runner.guest_probe(
+                    name,
+                    crate::process::GuestProbe::Generation,
                     deadline.command_timeout(Duration::from_secs(10))?,
-                    &[],
                 ) {
                     Ok(s) => s.parse()?,
                     Err(failure) => {
@@ -345,11 +323,10 @@ impl Coordinator {
                 );
                 let healthy = (|| -> Result<()> {
                     for command in &health {
-                        self.runner.run(
-                            "qrexec-client",
-                            &["-d".into(), name.as_str().into(), command.into()],
+                        self.runner.guest_probe(
+                            name,
+                            *command,
                             deadline.command_timeout(Duration::from_secs(15))?,
-                            &[],
                         )?;
                     }
                     ensure!(
@@ -396,7 +373,7 @@ impl Coordinator {
         for (name, d) in &r.topology.domains {
             let selected: StorePath = self
                 .runner
-                .text("qvm-features", &[name.as_str(), "airlock-system-source"])?
+                .feature(name.as_str(), "airlock-system-source")?
                 .parse()?;
             ensure!(
                 selected == d.backend.system.source,
@@ -407,7 +384,7 @@ impl Coordinator {
                 let descriptor = serde_json::to_string(artifact)?;
                 let configured = self
                     .runner
-                    .text("qvm-features", &[name.as_str(), "airlock-hermit-artifact"])?;
+                    .feature(name.as_str(), "airlock-hermit-artifact")?;
                 ensure!(
                     configured == descriptor,
                     "{name}: selected Hermit artifact differs from release"
@@ -434,7 +411,7 @@ impl Coordinator {
             }
             let text = self
                 .runner
-                .text("qvm-features", &[name.as_str(), "airlock-store-generation"])?;
+                .feature(name.as_str(), "airlock-store-generation")?;
             let generation: GenerationId = text
                 .parse()
                 .context("invalid selected storage generation")?;

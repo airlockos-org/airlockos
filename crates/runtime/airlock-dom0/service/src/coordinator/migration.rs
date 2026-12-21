@@ -91,10 +91,7 @@ impl Coordinator {
         Ok((
             PrivateIdentity {
                 domain: name.clone(),
-                uuid: self
-                    .runner
-                    .text("qvm-prefs", &[name.as_str(), "uuid"])?
-                    .parse()?,
+                uuid: self.runner.property(name.as_str(), "uuid")?.parse()?,
                 pool: volume.pool,
                 vid: volume.vid,
             },
@@ -254,9 +251,7 @@ impl Coordinator {
         &self,
         name: &GuestName,
     ) -> Result<airlock_deployment_core::inventory::PowerState> {
-        let inventory = self
-            .runner
-            .text("qvm-ls", &["--raw-data", "--fields", "NAME,STATE"])?;
+        let inventory = self.runner.power_states()?;
         let mut states = inventory
             .lines()
             .filter_map(|line| line.split_once('|'))

@@ -15,6 +15,8 @@ pub(crate) use run::BootInvocation;
 
 mod runtime;
 
+pub(crate) use runtime::POWER_QUERY;
+
 pub(crate) mod selection;
 
 mod status;

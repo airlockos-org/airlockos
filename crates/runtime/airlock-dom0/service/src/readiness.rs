@@ -5,7 +5,7 @@ pub(crate) mod poll;
 
 use crate::{
     boot::{self, GuestState},
-    process::{Captured, Runner},
+    process::{Captured, GuestProbe, Runner},
     setup_config::{BackendTag, BootDomain},
 };
 use airlock_machine_core::boot::{GUEST_READY_SECONDS, GUEST_START_SECONDS};
@@ -117,7 +117,7 @@ pub(crate) fn guest_health(
     expected: &str,
     role: Option<&str>,
     provider: bool,
-) -> Result<Vec<String>> {
+) -> Result<Vec<GuestProbe>> {
     let required = airlock_deployment_core::boot::acceptance::Requirement::new(
         domain.to_string(),
         expected.to_owned(),
@@ -129,10 +129,10 @@ pub(crate) fn guest_health(
     .context("invalid guest readiness requirement or worker role differs from guest identity")?;
     let mut commands = Vec::new();
     if required.worker {
-        commands.push(worker_command(domain.as_str()));
+        commands.push(GuestProbe::Worker);
     }
     if required.network {
-        commands.push(PROVIDER_HEALTH.to_owned());
+        commands.push(GuestProbe::Network);
     }
     Ok(commands)
 }
@@ -152,16 +152,10 @@ pub(crate) fn desktop(request: Desktop) -> Result<()> {
     let mut instance = None;
     poll::wait(Duration::from_secs(request.timeout), |deadline| {
         let result = (|| -> Result<()> {
-            let run = |program: &str, args: &[&str]| {
-                runner.run(
-                    program,
-                    &args.iter().map(OsString::from).collect::<Vec<_>>(),
-                    deadline.command_timeout(Duration::from_secs(15))?,
-                    &[],
-                )
-            };
-            run("qvm-check", &["--running", "sys-gui"])?;
-            let before = run("qvm-ls", &["--raw-data", "--fields", "XID", "sys-gui"])?;
+            let gui: GuestName = "sys-gui".parse()?;
+            let budget = || deadline.command_timeout(Duration::from_secs(15));
+            runner.running_guest(&gui, budget()?)?;
+            let before = runner.running_xid(&gui, budget()?)?;
             ensure!(
                 !before.is_empty()
                     && before.bytes().all(|byte| byte.is_ascii_digit())
@@ -171,22 +165,15 @@ pub(crate) fn desktop(request: Desktop) -> Result<()> {
             let initial = instance.get_or_insert_with(|| before.clone());
             ensure!(*initial == before, "GUI restarted during desktop readiness");
             ensure!(
-                run("qrexec-client", &["-d", "sys-gui", LINUX_GENERATION])? == expected,
+                runner.guest_probe(&gui, GuestProbe::Generation, budget()?)? == expected,
                 "GUI running generation differs from topology"
             );
-            run(
-                "qrexec-client",
-                &[
-                    "-d",
-                    "sys-gui",
-                    "root:/run/current-system/sw/bin/airlock-vm-service boot-health desktop",
-                ],
-            )?;
+            runner.guest_probe(&gui, GuestProbe::Desktop, budget()?)?;
             ensure!(
-                run("qvm-ls", &["--raw-data", "--fields", "XID", "sys-gui"])? == before,
+                runner.running_xid(&gui, budget()?)? == before,
                 "GUI restarted during graphical readiness"
             );
-            run("qvm-check", &["--running", "sys-gui"])?;
+            runner.running_guest(&gui, budget()?)?;
             Ok(())
         })();
         match result {
@@ -300,7 +287,7 @@ fn linux_ready(
     domain: &str,
     before: NonZeroU32,
     expected: &str,
-    health: &[String],
+    health: &[GuestProbe],
     deadline: &Deadline,
 ) -> Result<bool> {
     let output = capture(
@@ -316,11 +303,12 @@ fn linux_ready(
     let actual = std::str::from_utf8(&output.stdout)?.trim_end_matches('\n');
     if actual == expected {
         for command in health {
+            let command = command.payload(&domain.parse()?);
             let result = capture(
                 log,
                 "AIRLOCK_QREXEC_CLIENT",
                 "qrexec-client",
-                &["-d", domain, command],
+                &["-d", domain, &command],
                 deadline.command_timeout(Duration::from_secs(15))?,
             )?;
             if result.limited || !result.status.success() {
@@ -348,7 +336,7 @@ fn wait(
     log: &mut File,
     domain: &str,
     expected: &str,
-    health: &[String],
+    health: &[GuestProbe],
     artifact: Option<&airlock_nix_core::hermit_artifact::Descriptor>,
     start: Duration,
     ready: Duration,

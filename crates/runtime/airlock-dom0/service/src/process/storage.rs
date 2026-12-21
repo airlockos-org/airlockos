@@ -70,15 +70,25 @@ impl<'a> Store<'a> {
     }
 
     fn call(&self, subsystem: &str, args: &[&str], timeout: Duration) -> Result<String> {
-        if subsystem == "host" && args.first() != Some(&"validate") {
-            self.runner.require_separate_host_policy()?;
+        // Only these private, fixed-shape observations can run within an activation.
+        // Mutations during deployment consume their own checked requests instead.
+        if !matches!(
+            (subsystem, args.first().copied()),
+            ("host", Some("validate"))
+                | (
+                    "pool",
+                    Some("describe-generation" | "guest-account" | "find-generation")
+                )
+        ) {
+            self.runner.require_local()?;
         }
         let args = ["storage", subsystem]
             .into_iter()
             .chain(args.iter().copied())
             .map(OsString::from)
             .collect::<Vec<_>>();
-        self.runner.run(&self.service()?, &args, timeout, &[])
+        self.runner
+            .checked_output(&self.service()?, &args, timeout, &[])
     }
 
     fn json<T: DeserializeOwned>(

@@ -11,7 +11,7 @@ use airlock_nix_core::{
     store_path::StorePath,
 };
 use anyhow::{Context, Result, ensure};
-use std::{ffi::OsString, time::Duration};
+use std::time::Duration;
 
 /// Evidence for one selected GUI generation on one live Xen instance.
 struct GuiReady {
@@ -42,35 +42,19 @@ pub(super) struct ReadyPhase<'plan, 'inputs> {
     admission: Admission,
 }
 
-/// Query fixed Qubes tools with a bounded readiness budget; no topology text becomes a command.
-fn query(runner: &Runner, program: &str, arguments: &[&str]) -> Result<String> {
-    runner.run(
-        program,
-        &arguments.iter().map(OsString::from).collect::<Vec<_>>(),
-        Duration::from_secs(airlock_machine_core::boot::GUI_PROBE_SECONDS),
-        &[],
-    )
-}
-
 /// Require the expected generation on the same running Xen instance throughout the observation.
 fn observe(runner: &Runner, expected: &StorePath) -> Result<u32> {
-    query(runner, "qvm-check", &["--running", "sys-gui"])?;
+    let gui: GuestName = "sys-gui".parse()?;
+    let timeout = Duration::from_secs(airlock_machine_core::boot::GUI_PROBE_SECONDS);
+    runner.running_guest(&gui, timeout)?;
     let instance = || -> Result<u32> {
-        let raw = query(
-            runner,
-            "qvm-ls",
-            &["--raw-data", "--fields", "XID", "sys-gui"],
-        )?;
+        let raw = runner.running_xid(&gui, timeout)?;
         let xid = raw.parse::<u32>().context("invalid GUI Xen identity")?;
         ensure!(xid > 0, "invalid GUI Xen identity");
         Ok(xid)
     };
     let before = instance()?;
-    let actual = query(
-        runner,
-        "qrexec-client",
-        &["-d", "sys-gui", crate::readiness::LINUX_GENERATION],
-    )?;
+    let actual = runner.guest_probe(&gui, crate::process::GuestProbe::Generation, timeout)?;
     ensure!(
         actual == expected.as_str(),
         "GUI running generation differs from selected startup plan"
@@ -79,7 +63,7 @@ fn observe(runner: &Runner, expected: &StorePath) -> Result<u32> {
         instance()? == before,
         "GUI restarted during startup readiness"
     );
-    query(runner, "qvm-check", &["--running", "sys-gui"])?;
+    runner.running_guest(&gui, timeout)?;
     Ok(before)
 }
 

@@ -51,10 +51,7 @@ impl Reconciler<'_> {
         if configuration::value_matches("none", Some(&setting.value)) {
             return Ok(true);
         }
-        let registered = self.runner.text(
-            "qvm-ls",
-            &["--raw-data", "--fields", "NAME", "--no-spinner"],
-        )?;
+        let registered = self.runner.vm_names()?;
         if registered.lines().any(|name| name == setting.value) {
             return Ok(true);
         }
@@ -98,7 +95,7 @@ impl Reconciler<'_> {
             return Ok(());
         }
         let current = if apply {
-            runtime::setting_value(runner, program, &definition.name, &setting.name)?
+            runtime::setting_value(runner, selection.kind, &definition.name, &setting.name)?
         } else {
             None
         };
@@ -107,7 +104,7 @@ impl Reconciler<'_> {
         let kind = selection.kind;
         let restart = match &self.policy {
             Policy::Deployment { authority, .. } => {
-                let raw = runner.text("qvm-ls", runtime::POWER_QUERY)?;
+                let raw = runner.setup_power()?;
                 let name = definition.name.as_str();
                 let power = runtime::power_row(&raw, name)?;
                 let Some(request) = authority

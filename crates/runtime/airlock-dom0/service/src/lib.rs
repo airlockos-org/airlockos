@@ -44,8 +44,6 @@ mod setup_config;
 
 use airlock_dom0_state as state;
 
-mod storage_client;
-
 use airlock_dom0_storage as store;
 
 #[cfg(feature = "qubes")]

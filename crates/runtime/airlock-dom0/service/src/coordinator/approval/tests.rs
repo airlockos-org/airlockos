@@ -1049,7 +1049,7 @@ fn effect_requests() -> Result<()> {
         .runner
         .enter_deployment(fixture.coordinator.state.clone())?;
     let runner = &fixture.coordinator.runner;
-    assert!(runner.require_manual_setup().is_err());
+    assert!(runner.require_local().is_err());
     assert!(
         runner
             .enter_deployment(fixture.coordinator.state.join("other"))
@@ -1059,38 +1059,14 @@ fn effect_requests() -> Result<()> {
         runner.configuration_log_directory()?,
         fixture.coordinator.state.join("setup")
     );
-    for program in [
-        "qvm-start",
-        "/usr/bin/qvm-start",
-        "qvm-shutdown",
-        "/usr/bin/qvm-shutdown",
-        "qvm-kill",
-        "/usr/bin/qvm-kill",
-        "qvm-create",
-        "/usr/bin/qvm-create",
-    ] {
-        assert!(
-            fixture
-                .coordinator
-                .runner
-                .run(program, &["usr-home".into()], Duration::from_secs(1), &[])
-                .is_err()
-        );
-        assert!(
-            fixture
-                .coordinator
-                .runner
-                .capture(program, &["usr-home".into()], Duration::from_secs(1), &[])
-                .is_err()
-        );
-        assert!(
-            fixture
-                .coordinator
-                .runner
-                .stream(program, &["usr-home".into()], Duration::from_secs(1))
-                .is_err()
-        );
-    }
+    // Even the regular storage client cannot publish or select through a reviewed run.
+    assert!(
+        fixture
+            .coordinator
+            .store()
+            .publish_host(&fixture.release.manifest.host)
+            .is_err()
+    );
     assert_eq!(fs::read_dir(&commands)?.count(), 0);
 
     // Reuse the repository's inert Rust command peer with literal argument matching.
@@ -1124,7 +1100,7 @@ fn effect_requests() -> Result<()> {
     let engine = dispatch.into_engine();
     durable.finish(&engine);
     drop(_session);
-    runner.require_manual_setup()?;
+    runner.require_local()?;
     assert!(runner.configuration_log_directory().is_err());
 
     assert!(durable.start(&active, &target).is_err());

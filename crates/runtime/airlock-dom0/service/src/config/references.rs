@@ -235,10 +235,7 @@ pub(super) fn validate(topology_path: &Path, output: &Path) -> Result<()> {
         );
     }
     let runner = Runner::default();
-    let observed = runner.text(
-        "qvm-ls",
-        &["--raw-data", "--fields", "NAME", "--no-spinner"],
-    );
+    let observed = runner.vm_names();
     let observed = match observed {
         Ok(value) => value,
         Err(error) => {
@@ -305,7 +302,7 @@ pub(super) fn validate(topology_path: &Path, output: &Path) -> Result<()> {
         let name: GuestName = name.parse()?;
         let name = name.as_str();
         let provides = runner
-            .text("qvm-prefs", &[name, "provides_network"])
+            .property(name, "provides_network")
             .unwrap_or_default();
         if !["True", "true", "1"].contains(&provides.as_str()) {
             problem(
@@ -316,9 +313,7 @@ pub(super) fn validate(topology_path: &Path, output: &Path) -> Result<()> {
             );
         }
         if name == "sys-firewall" {
-            let upstream = runner
-                .text("qvm-prefs", &[name, "netvm"])
-                .unwrap_or_default();
+            let upstream = runner.property(name, "netvm").unwrap_or_default();
             if upstream != "sys-net" {
                 problem(
                     &mut missing,
@@ -339,7 +334,7 @@ pub(super) fn validate(topology_path: &Path, output: &Path) -> Result<()> {
                 continue;
             }
             let provides = runner
-                .text("qvm-prefs", &["sys-net", "provides_network"])
+                .property("sys-net", "provides_network")
                 .unwrap_or_default();
             if !["True", "true", "1"].contains(&provides.as_str()) {
                 problem(
@@ -354,9 +349,7 @@ pub(super) fn validate(topology_path: &Path, output: &Path) -> Result<()> {
                     "stock sys-net does not provide network",
                 );
             }
-            let upstream = runner
-                .text("qvm-prefs", &["sys-net", "netvm"])
-                .unwrap_or_default();
+            let upstream = runner.property("sys-net", "netvm").unwrap_or_default();
             if !["", "none", "None"].contains(&upstream.as_str()) {
                 problem(
                     &mut missing,

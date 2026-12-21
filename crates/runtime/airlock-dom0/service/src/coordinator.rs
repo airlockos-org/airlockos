@@ -6,8 +6,8 @@ use crate::{
     model::*,
     planning,
     process::Runner,
+    process::storage::Store,
     state::{self, Release},
-    storage_client::Store,
 };
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, bail, ensure};
@@ -312,7 +312,7 @@ impl Coordinator {
                 }
                 self.runner
                     .text("qvm-prefs", &[name.as_str(), "autostart", "False"])?;
-                let tags = self.runner.text("qvm-tags", &[name.as_str(), "list"])?;
+                let tags = self.runner.tags(name)?;
                 if !tags.lines().any(|t| t == "airlock-retired") {
                     self.runner
                         .text("qvm-tags", &[name.as_str(), "add", "airlock-retired"])?;
@@ -324,9 +324,7 @@ impl Coordinator {
 
     /// Query Qubes for the set of currently running non-dom0 guests.
     pub fn running(&self) -> Result<BTreeSet<GuestName>> {
-        let output = self
-            .runner
-            .text("qvm-ls", &["--raw-data", "--fields", "NAME,STATE"])?;
+        let output = self.runner.power_states()?;
         let mut result = BTreeSet::new();
         for line in output.lines() {
             let (name, status) = line
@@ -343,9 +341,7 @@ impl Coordinator {
     /// Require stable power observations before selecting deployment lifecycle effects.
     /// General status and boot operations retain their separate Running-only interpretation.
     fn deployment_running(&self) -> Result<BTreeSet<GuestName>> {
-        let output = self
-            .runner
-            .text("qvm-ls", &["--raw-data", "--fields", "NAME,STATE"])?;
+        let output = self.runner.power_states()?;
         deployment_running(&output)
     }
 

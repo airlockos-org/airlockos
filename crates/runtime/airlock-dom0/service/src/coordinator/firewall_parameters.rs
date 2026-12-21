@@ -33,12 +33,12 @@ impl Coordinator {
                 .contains_key(airlock_firewall_parameters::FEATURE)
                 .then_some(parameters);
             let observation = (|| -> Result<Option<airlock_firewall_parameters::Document>> {
-                let before = self.runner.text("qvm-prefs", &[name.as_str(), "xid"])?;
+                let before = self.runner.property(name.as_str(), "xid")?;
                 let xid = u32::try_from(before.parse::<i64>()?)
                     .ok()
                     .filter(|xid| *xid > 0);
                 let effective = crate::hermit::parameter_observation(name.as_str(), xid)?;
-                let after = self.runner.text("qvm-prefs", &[name.as_str(), "xid"])?;
+                let after = self.runner.property(name.as_str(), "xid")?;
                 ensure!(
                     before == after,
                     "firewall Xen identity changed during observation"

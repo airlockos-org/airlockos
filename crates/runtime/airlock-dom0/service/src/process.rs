@@ -1,10 +1,17 @@
 //! Authorize helper requests, bind deployment inputs and persist command evidence.
 //! The dedicated process supervisor owns helper lifetimes and output budgets.
 
+mod evidence;
+
+mod observe;
+
+pub(crate) use observe::GuestProbe;
+
+pub(crate) mod storage;
+
 use airlock_dom0_process::{self as supervisor, OUTPUT_LIMIT};
 pub(crate) use airlock_dom0_process::{Captured, Files};
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
 use std::{
     borrow::Cow,
     ffi::{OsStr, OsString},
@@ -22,6 +29,7 @@ fn helper(program: &OsStr, args: &[OsString], env: &[(OsString, OsString)]) -> C
     command
         .args(args)
         .env_remove("AIRLOCK_STAGED_GENERATIONS")
+        .env_remove("AIRLOCK_SETUP_RUN_ID")
         .envs(env.iter().cloned());
     command
 }
@@ -69,23 +77,9 @@ impl Drop for DeploymentSession<'_> {
     }
 }
 
-/// A host selection whose durable binding write this runner has observed.
-pub(crate) struct SavedHostBoot<'a>(airlock_deployment_core::host::BoundBoot<'a>);
+mod deployment;
 
-impl SavedHostBoot<'_> {
-    /// Journal the same binding that the verified storage command will require on disk.
-    pub(crate) fn digest_for(
-        &self,
-        intent: &crate::model::DeploymentIntent,
-    ) -> Result<airlock_nix_core::identity::LockHash> {
-        let target = crate::state::deployment_target(&intent.release, &intent.release_fingerprint)?;
-        let digest = self
-            .0
-            .digest_for(intent.id.as_str(), &target)
-            .context("saved boot binding belongs to a different deployment")?;
-        Ok(digest.parse()?)
-    }
-}
+pub(crate) use deployment::SavedHostBoot;
 
 impl Runner {
     /// Keep a backend writer's open-file-description lock until its last helper has exited.
@@ -105,10 +99,7 @@ impl Runner {
         timeout: Duration,
         environment: &[(OsString, OsString)],
     ) -> Result<Vec<Captured>> {
-        self.require_separate_host_policy()?;
-        for args in arguments {
-            self.check_raw(program.as_os_str(), args)?;
-        }
+        self.require_local()?;
         let commands = arguments.iter().map(|args| {
             let mut command = helper(program.as_os_str(), args, environment);
             command.stdin(Stdio::null());
@@ -143,63 +134,11 @@ impl Runner {
         Ok(self.attempt()?.staged())
     }
 
-    /// Refuse raw deployment lifecycle commands; boot and maintenance retain separate policies.
-    fn check_raw(&self, program: &OsStr, args: &[OsString]) -> Result<()> {
-        ensure!(
-            !self.deploying()
-                || ![
-                    "qvm-start",
-                    "qvm-shutdown",
-                    "qvm-kill",
-                    "qvm-create",
-                    "qvm-remove"
-                ]
-                .iter()
-                .any(|name| std::path::Path::new(program).file_name() == Some(OsStr::new(name))),
-            "deployment lifecycle command requires a verified request"
-        );
-        let name = std::path::Path::new(program).file_name();
-        if self.deploying()
-            && (name == Some(OsStr::new("qvm-device")) || name == Some(OsStr::new("qvm-pci")))
-        {
-            ensure!(
-                name == Some(OsStr::new("qvm-device"))
-                    && args.get(1).is_some_and(|action| ["list", "ls", "info"]
-                        .iter()
-                        .any(|read| action == OsStr::new(read))),
-                "deployment device mutation requires a verified request"
-            );
-        }
-        if self.deploying()
-            && matches!(
-                name.and_then(OsStr::to_str),
-                Some("qvm-prefs" | "qvm-features" | "qvm-service")
-            )
-        {
-            ensure!(
-                args.len() == 2
-                    && args
-                        .iter()
-                        .all(|word| !word.is_empty() && !word.as_encoded_bytes().starts_with(b"-")),
-                "deployment setting mutation requires a verified request"
-            );
-        }
-        if self.deploying() && name == Some(OsStr::new("qvm-volume")) {
-            ensure!(
-                args.first().is_some_and(|action| ["list", "ls", "info"]
-                    .iter()
-                    .any(|read| action == OsStr::new(read))),
-                "deployment volume mutation requires a verified request"
-            );
-        }
-        Ok(())
-    }
-
-    /// Boot/admission/maintenance host operations cannot bypass a deployment request.
-    pub(crate) fn require_separate_host_policy(&self) -> Result<()> {
+    /// Unreviewed execution is unavailable for the entire lifetime of an activation.
+    pub(crate) fn require_local(&self) -> Result<()> {
         ensure!(
             !self.deploying(),
-            "deployment host mutation requires a verified request"
+            "local operation cannot run through a deployment session"
         );
         Ok(())
     }
@@ -209,216 +148,13 @@ impl Runner {
         &self,
         request: airlock_deployment_core::purge::RemoveRequest<'a>,
     ) -> Result<airlock_deployment_core::purge::PurgeCleanup<'a>> {
-        self.require_manual_setup()?;
+        self.require_local()?;
         crate::qubes::purge_remove(request)
-    }
-
-    /// Keep a checked retirement baseline reachable under its transaction/VM identity.
-    pub(crate) fn retirement_pin(
-        &self,
-        request: airlock_deployment_core::retirement::RetirementPin<'_>,
-        root: &str,
-    ) -> Result<()> {
-        ensure!(
-            self.deploying(),
-            "deployment command journal is not configured"
-        );
-        let args = request
-            .arguments(root)
-            .into_iter()
-            .map(OsString::from)
-            .collect::<Vec<_>>();
-        let captured =
-            self.capture_inner(OsStr::new("nix-store"), &args, Duration::from_secs(60), &[])?;
-        Self::successful(OsStr::new("nix-store"), captured)?;
-        Ok(())
-    }
-
-    /// Apply only fixed reversible VM/tag/retention mutations from a verified request.
-    pub(crate) fn retirement_deployment(
-        &self,
-        request: &airlock_deployment_core::retirement::RetirementRequest<'_>,
-    ) -> Result<()> {
-        ensure!(
-            self.deploying(),
-            "deployment command journal is not configured"
-        );
-        let mut commands = Vec::new();
-        if let Some(args) = request.autostart_arguments() {
-            commands.push(("qvm-prefs", args));
-        }
-        commands.push(("qvm-tags", request.tag_arguments()));
-        if let Some(args) = request.retention_arguments() {
-            commands.push((request.retention_program(), args));
-        }
-        for (program, args) in commands {
-            let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
-            let captured =
-                self.capture_inner(OsStr::new(program), &args, Duration::from_secs(60), &[])?;
-            Self::successful(OsStr::new(program), captured)?;
-        }
-        Ok(())
-    }
-
-    /// Dispatch only verified host/Nix arguments and the adapter captured before publication.
-    pub(crate) fn host_deployment(
-        &self,
-        request: &airlock_deployment_core::host::HostRequest<'_>,
-        root: &str,
-    ) -> Result<String> {
-        use airlock_deployment_core::host::Action;
-        ensure!(
-            !matches!(request.action(), Action::InstallController),
-            "controller publication requires the filesystem adapter"
-        );
-        let timeout = match request.action() {
-            Action::Publish => crate::storage_client::HOST_PUBLICATION_TIMEOUT,
-            Action::InstallBoot => Duration::from_secs(600),
-            _ => Duration::from_secs(60),
-        };
-        self.host_command(request.program(), request.arguments(root), timeout)
-    }
-
-    /// Save the binding and require the storage helper's matching durable-write response.
-    pub(crate) fn save_host_binding<'a>(
-        &self,
-        request: airlock_deployment_core::host::BindingRequest<'a>,
-    ) -> Result<SavedHostBoot<'a>> {
-        let output = self.host_command(
-            request.program(),
-            request.arguments(),
-            Duration::from_secs(60),
-        )?;
-        let saved: crate::store::PublishedHostBinding =
-            serde_json::from_str(&output).context("invalid host binding acknowledgement")?;
-        Ok(SavedHostBoot(saved.confirm(request)?))
-    }
-
-    /// Require both storage and deployment journal acknowledgments before boot selection.
-    pub(crate) fn select_host_boot(
-        &self,
-        journaled: crate::coordinator::JournaledBoot<'_>,
-    ) -> Result<()> {
-        let saved = journaled.into_saved();
-        self.host_command(
-            saved.0.program(),
-            saved.0.arguments(),
-            Duration::from_secs(60),
-        )?;
-        Ok(())
-    }
-
-    /// Run a typed host request through the configured deployment journal.
-    fn host_command(&self, program: &str, args: Vec<String>, timeout: Duration) -> Result<String> {
-        ensure!(
-            self.deploying(),
-            "deployment command journal is not configured"
-        );
-        let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
-        let program = OsStr::new(program);
-        let captured = self.capture_inner(program, &args, timeout, &[])?;
-        Self::successful(program, captured)
-    }
-
-    /// Dispatch the exact checked VM name; there is no independent target or argument input.
-    /// Qubes' faithful execution and any implicit dependency starts are external assumptions.
-    pub fn start_deployment(
-        &self,
-        request: airlock_deployment_core::effects::StartRequest<'_>,
-    ) -> Result<String> {
-        ensure!(
-            self.deploying(),
-            "deployment command journal is not configured"
-        );
-        let captured = self.capture_inner(
-            OsStr::new("qvm-start"),
-            &[request.target().into()],
-            Duration::from_secs(240),
-            &[],
-        )?;
-        Self::successful(OsStr::new("qvm-start"), captured)
-    }
-
-    /// Dispatch the exact checked target and GUI force mode with the existing timeout policy.
-    /// Qubes may kill the same target after 120 seconds; clients are never command targets.
-    pub fn shutdown_deployment(
-        &self,
-        request: airlock_deployment_core::effects::ShutdownRequest<'_>,
-    ) -> Result<String> {
-        ensure!(
-            self.deploying(),
-            "deployment command journal is not configured"
-        );
-        let args: Vec<OsString> = request.arguments().into_iter().map(Into::into).collect();
-
-        let captured = self.capture_inner(
-            OsStr::new("qvm-shutdown"),
-            &args,
-            Duration::from_secs(150),
-            &[],
-        )?;
-        Self::successful(OsStr::new("qvm-shutdown"), captured)
-    }
-
-    /// Transaction-local setup receipts; observation of this path grants no execution authority.
-    pub(crate) fn configuration_log_directory(&self) -> Result<std::path::PathBuf> {
-        Ok(self.attempt()?.setup())
-    }
-
-    /// Manual/boot reconciliation cannot dispatch through an active deployment runner.
-    pub(crate) fn require_manual_setup(&self) -> Result<()> {
-        ensure!(
-            !self.deploying(),
-            "manual setup cannot bypass deployment requests"
-        );
-        Ok(())
-    }
-
-    /// Dispatch only the checked VM creation argv.
-    pub(crate) fn create_deployment(
-        &self,
-        request: airlock_deployment_core::configuration::CreateRequest<'_>,
-    ) -> Result<String> {
-        self.configuration_call("qvm-create", request.arguments())
-    }
-
-    /// Dispatch the fixed tool, target and key/value retained by the verified setting request.
-    pub(crate) fn setting_deployment(
-        &self,
-        request: airlock_deployment_core::configuration::SettingRequest<'_>,
-    ) -> Result<String> {
-        self.configuration_call(request.program(), request.arguments())
-    }
-
-    /// Invoke the approved global setup phase.
-    pub(crate) fn configuration_batch(
-        &self,
-        request: airlock_deployment_core::configuration::BatchRequest<'_>,
-    ) -> Result<String> {
-        self.configuration_call(request.program(), request.arguments())
-    }
-
-    /// Require the current setup protocol before invoking a deployment phase.
-    pub(crate) fn configuration_protocol(
-        &self,
-        request: airlock_deployment_core::configuration::BatchRequest<'_>,
-    ) -> Result<()> {
-        let args = request
-            .arguments()
-            .into_iter()
-            .map(OsString::from)
-            .collect::<Vec<_>>();
-        let captured = self.capture_inner(
-            OsStr::new(request.program()),
-            &args,
-            Duration::from_secs(30),
-            &self.configuration_environment()?,
-        )?;
-        Self::configuration_version(&captured)
     }
 
     /// Require the current protocol for the admitted boot helper.
     pub(crate) fn boot_setup_protocol(&self, program: &str) -> Result<()> {
+        self.require_local()?;
         let captured = self.capture_inner(
             OsStr::new(program),
             &["--protocol".into()],
@@ -439,38 +175,6 @@ impl Runner {
         Ok(())
     }
 
-    /// Fixed transaction-local receipts and staged generations, with no caller-supplied environment.
-    fn configuration_environment(&self) -> Result<Vec<(OsString, OsString)>> {
-        let attempt = self.attempt()?;
-        Ok(vec![
-            ("AIRLOCK_LOG_DIR".into(), attempt.setup().into_os_string()),
-            (
-                "AIRLOCK_STAGED_GENERATIONS".into(),
-                attempt.staged().into_os_string(),
-            ),
-            (
-                "AIRLOCK_SETUP_RUN_ID".into(),
-                attempt
-                    .transaction
-                    .file_name()
-                    .context("missing attempt directory")?
-                    .to_owned(),
-            ),
-        ])
-    }
-
-    /// External execution is trusted; all command parameters have already been fixed by a request.
-    fn configuration_call(&self, program: &str, args: Vec<String>) -> Result<String> {
-        let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
-        let captured = self.capture_inner(
-            OsStr::new(program),
-            &args,
-            Duration::from_secs(600),
-            &self.configuration_environment()?,
-        )?;
-        Self::successful(OsStr::new(program), captured)
-    }
-
     /// Run a file-backed transfer under a deadline and clean up all owned descendants.
     pub(crate) fn files(
         &self,
@@ -480,15 +184,14 @@ impl Runner {
         env: &[(OsString, OsString)],
         files: Files<'_>,
     ) -> Result<ExitStatus> {
-        self.check_raw(OsStr::new(program), args)?;
+        self.require_local()?;
         supervisor::files(helper(OsStr::new(program), args, env), timeout, files)
     }
 
     /// Forward a duplex storage protocol without buffering or interpreting its payload.
     pub fn stream(&self, program: &str, args: &[OsString], timeout: Duration) -> Result<()> {
-        self.check_raw(OsStr::new(program), args)?;
-        let mut command = Command::new(program);
-        command.args(args);
+        self.require_local()?;
+        let command = helper(OsStr::new(program), args, &[]);
         if !supervisor::stream(command, timeout)?.success() {
             return Err(ProtocolFailed.into());
         }
@@ -505,6 +208,18 @@ impl Runner {
     ) -> Result<String> {
         let captured = self.capture(program.as_ref(), args, timeout, env)?;
         Self::successful(program.as_ref(), captured)
+    }
+
+    /// Only callers inside this module may submit an already authorized command.
+    fn checked_output(
+        &self,
+        program: &str,
+        args: &[OsString],
+        timeout: Duration,
+        env: &[(OsString, OsString)],
+    ) -> Result<String> {
+        let program = OsStr::new(program);
+        Self::successful(program, self.capture_inner(program, args, timeout, env)?)
     }
 
     /// Interpret captured evidence identically for checked starts and other helpers.
@@ -553,11 +268,11 @@ impl Runner {
         timeout: Duration,
         env: &[(OsString, OsString)],
     ) -> Result<Captured> {
-        self.check_raw(program.as_ref(), args)?;
+        self.require_local()?;
         self.capture_inner(program.as_ref(), args, timeout, env)
     }
 
-    /// Spawn after the public entry point has selected either a checked request or a raw helper.
+    /// Run only after the adapter has authorized the operation and selected its arguments.
     fn capture_inner(
         &self,
         program: &OsStr,
@@ -571,44 +286,13 @@ impl Runner {
             None => Stdio::null(),
         });
         let start = Instant::now();
-        let captured = supervisor::capture(command, timeout)?;
+        let outcome = supervisor::capture(command, timeout);
         if let Some(attempt) = self.deployment.borrow().as_ref() {
-            let directory = attempt.commands();
-            let id = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos();
-            #[derive(Serialize)]
-            struct CommandLog<'a> {
-                /// Executable supplied to the runner, displayed as text.
-                program: Cow<'a, str>,
-                /// Arguments passed without shell interpretation.
-                args: Vec<Cow<'a, str>>,
-                /// Exit code when the helper exited normally.
-                status: Option<i32>,
-                /// Whether output or runtime limits interrupted the helper.
-                limited: bool,
-                /// Captured standard output with lossy decoding for display.
-                stdout: Cow<'a, str>,
-                /// Captured standard error with lossy decoding for display.
-                stderr: Cow<'a, str>,
-                /// Observed wall time, capped at the configured timeout.
-                elapsed_seconds: f64,
-            }
-
-            crate::state::save(
-                &directory.join(format!("command-{id}.json")),
-                &CommandLog {
-                    program: program.to_string_lossy(),
-                    args: args.iter().map(|arg| arg.to_string_lossy()).collect(),
-                    status: captured.status.code(),
-                    limited: captured.limited,
-                    stdout: String::from_utf8_lossy(&captured.stdout),
-                    stderr: String::from_utf8_lossy(&captured.stderr),
-                    elapsed_seconds: start.elapsed().min(timeout).as_secs_f64(),
-                },
-            )?;
+            attempt
+                .record(program, args, &outcome, start.elapsed())
+                .context("persist deployment command evidence")?;
         }
-        Ok(captured)
+        outcome
     }
 
     /// Run a helper with default limits and return UTF-8 output only after successful exit.
@@ -704,13 +388,14 @@ mod tests {
         Ok(())
     }
 
-    /// Every process entry checks raw device mutations before spawning; maintenance keeps its policy.
+    /// The deployment guard closes every local launch path, even for a new program.
     #[test]
-    fn raw_device_mutations_require_a_deployment_request() -> Result<()> {
+    fn deployment_refuses_local_execution_before_opening_outputs() -> Result<()> {
         let runner = Runner::default();
-        let args = ["pci", "unassign", "usr-assistant", "dom0:01_00.0:*"].map(OsString::from);
-        runner.check_raw(OsStr::new("qvm-device"), &args)?;
         let log = tempfile::tempdir()?;
+        // Temporary directories are not trusted machine roots. The isolated
+        // handoff suite exercises actual session entry and publication.
+        std::fs::create_dir(log.path().join("commands"))?;
         *runner.deployment.borrow_mut() = Some(Deployment {
             transaction: log.path().into(),
         });
@@ -719,109 +404,47 @@ mod tests {
             runner.configuration_log_directory()?,
             log.path().join("setup")
         );
-        assert!(runner.require_manual_setup().is_err());
-        assert!(
-            runner
-                .check_raw(OsStr::new("/usr/bin/qvm-device"), &args)
-                .is_err()
-        );
-        assert!(runner.check_raw(OsStr::new("qvm-pci"), &args).is_err());
-        for action in ["list", "ls", "info"] {
-            runner.check_raw(
-                OsStr::new("qvm-device"),
-                &["pci", action].map(OsString::from),
-            )?;
-        }
-        assert!(
-            runner
-                .capture("qvm-device", &args, Duration::from_secs(1), &[])
-                .is_err()
-        );
-        assert!(
-            runner
-                .stream("qvm-device", &args, Duration::from_secs(1))
-                .is_err()
-        );
-        assert!(
-            runner
-                .files(
-                    "qvm-device",
-                    &args,
-                    Duration::from_secs(1),
-                    &[],
-                    Files {
-                        input: None,
-                        output: &log.path().join("out"),
-                        errors: &log.path().join("err"),
-                        limit: 1024
-                    }
-                )
-                .is_err()
-        );
-        assert!(!log.path().join("out").exists());
-        Ok(())
-    }
-
-    /// Generic deployment helpers may only observe one named VM setting.
-    #[test]
-    fn raw_deployment_settings_are_read_only() -> Result<()> {
-        let runner = Runner::default();
-        *runner.deployment.borrow_mut() = Some(Deployment {
-            transaction: "/inert".into(),
-        });
-        for command in ["qvm-prefs", "/usr/bin/qvm-features", "qvm-service"] {
-            let name = OsStr::new(command);
-            runner.check_raw(name, &["vm", "key"].map(OsString::from))?;
-            for args in [
-                &["vm", "key", "value"][..],
-                &["--delete", "vm"],
-                &["vm", "--reset"],
+        let timeout = Duration::from_secs(1);
+        for name in [
+            "qvm-device",
+            "qvm-volume",
+            "qvm-prefs",
+            "qvm-tags",
+            "qrexec-client",
+            "/usr/bin/qvm-create",
+            "unrecognized",
+            "/bin/sh",
+        ] {
+            for result in [
+                runner.capture(name, &[], timeout, &[]).map(drop),
+                runner.stream(name, &[], timeout),
+                runner.boot_setup_protocol(name),
+                runner
+                    .files(
+                        name,
+                        &[],
+                        timeout,
+                        &[],
+                        Files {
+                            input: None,
+                            output: &log.path().join("out"),
+                            errors: &log.path().join("err"),
+                            limit: 1024,
+                        },
+                    )
+                    .map(drop),
             ] {
                 assert!(
-                    runner
-                        .check_raw(name, &args.iter().map(OsString::from).collect::<Vec<_>>())
-                        .is_err()
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("deployment session")
                 );
             }
         }
-        Ok(())
-    }
-
-    /// Storage mutation and deletion cannot be smuggled through raw deployment process calls.
-    #[test]
-    fn raw_volume_and_remove_commands_require_separate_authority() -> Result<()> {
-        let runner = Runner::default();
-        runner.check_raw(
-            OsStr::new("qvm-remove"),
-            &["--force", "vm"].map(OsString::from),
-        )?;
-        *runner.deployment.borrow_mut() = Some(Deployment {
-            transaction: "/inert".into(),
-        });
-        for action in ["import", "resize", "clone", "revert", "extend"] {
-            assert!(
-                runner
-                    .check_raw(
-                        OsStr::new("/usr/bin/qvm-volume"),
-                        &[action, "vm:private"].map(OsString::from)
-                    )
-                    .is_err()
-            );
-        }
-        for action in ["list", "ls", "info"] {
-            runner.check_raw(
-                OsStr::new("qvm-volume"),
-                &[action, "vm:private"].map(OsString::from),
-            )?;
-        }
-        assert!(
-            runner
-                .check_raw(
-                    OsStr::new("qvm-remove"),
-                    &["--force", "vm"].map(OsString::from)
-                )
-                .is_err()
-        );
+        assert!(!log.path().join("out").exists());
+        assert!(!log.path().join("err").exists());
+        assert_eq!(std::fs::read_dir(log.path().join("commands"))?.count(), 0);
         Ok(())
     }
 

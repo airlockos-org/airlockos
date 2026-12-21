@@ -144,7 +144,7 @@ impl Coordinator {
 
     pub(super) fn registered(&self) -> Result<BTreeSet<GuestName>> {
         self.runner
-            .text("qvm-ls", &["--raw-list"])?
+            .registered_names()?
             .lines()
             .filter(|n| *n != "dom0")
             .map(|n| Ok(n.parse()?))
@@ -152,10 +152,7 @@ impl Coordinator {
     }
 
     pub(super) fn vm_uuid(&self, name: &GuestName) -> Result<BootId> {
-        Ok(self
-            .runner
-            .text("qvm-prefs", &[name.as_str(), "uuid"])?
-            .parse()?)
+        Ok(self.runner.property(name.as_str(), "uuid")?.parse()?)
     }
 
     fn prepare_retirement(
@@ -207,7 +204,7 @@ impl Coordinator {
         }
         let generation: GenerationId = self
             .runner
-            .text("qvm-features", &[name.as_str(), "airlock-store-generation"])?
+            .feature(name.as_str(), "airlock-store-generation")?
             .parse()?;
         let info = self.generation_info(name, generation)?;
         ensure!(
@@ -364,7 +361,7 @@ impl Coordinator {
             verified::Kind::Retire => {
                 let generation: GenerationId = self
                     .runner
-                    .text("qvm-features", &[name.as_str(), "airlock-store-generation"])?
+                    .feature(name.as_str(), "airlock-store-generation")?
                     .parse()?;
                 let info = self.generation_info(name, generation)?;
                 (
@@ -492,14 +489,14 @@ impl Coordinator {
             }
             ensure!(
                 self.runner
-                    .text("qvm-tags", &[name.as_str(), "list"])?
+                    .tags(name)?
                     .lines()
                     .any(|t| t == "airlock-retired"),
                 "retirement tag is missing"
             );
             ensure!(
                 self.runner
-                    .text("qvm-features", &[name.as_str(), "airlock-store-generation"])?
+                    .feature(name.as_str(), "airlock-store-generation")?
                     == record.pool_generation.to_string(),
                 "pool generation differs from trash"
             );
@@ -512,7 +509,7 @@ impl Coordinator {
             let observed = self.retirement_observation(&record, verified::Kind::Retire)?;
             let tags = self
                 .runner
-                .text("qvm-tags", &[name.as_str(), "list"])?
+                .tags(name)?
                 .lines()
                 .map(str::to_owned)
                 .collect::<Vec<_>>();

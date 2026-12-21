@@ -28,7 +28,7 @@ pub(super) struct Local<'a> {
 
 impl<'a> Local<'a> {
     pub(super) fn new(runner: &'a Runner, source: Source<'a>, run: tasks::Run<'a>) -> Result<Self> {
-        runner.require_manual_setup()?;
+        runner.require_local()?;
         Ok(Self {
             runner,
             source,
@@ -57,7 +57,7 @@ impl<'a> Local<'a> {
         if !self.run.apply {
             return Ok(None);
         }
-        let raw = self.runner.text("qvm-ls", runtime::POWER_QUERY)?;
+        let raw = self.runner.setup_power()?;
         let state = runtime::power_row(&raw, &definition.name)?;
         Ok((state != "Halted").then(|| state.to_owned()))
     }
@@ -115,7 +115,7 @@ impl<'a> Local<'a> {
     }
 
     fn invoke(&self, program: &str, args: &[String], extra: &[(OsString, OsString)]) -> Result<()> {
-        self.runner.require_manual_setup()?;
+        self.runner.require_local()?;
         let mut env = vec![("AIRLOCK_SETUP_RUN_ID".into(), self.run.id.as_str().into())];
         env.extend_from_slice(extra);
         self.runner.run(

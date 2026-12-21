@@ -10,9 +10,7 @@ impl Coordinator {
         baseline: &Topology,
         name: &GuestName,
     ) -> Result<ShutdownObservation> {
-        let inventory = self
-            .runner
-            .text("qvm-ls", &["--raw-data", "--fields", "NAME,STATE"])?;
+        let inventory = self.runner.power_states()?;
         let hard = planning::dependencies(baseline, true)?;
         let mut domains = Vec::new();
         for line in inventory.lines() {
@@ -36,7 +34,7 @@ impl Coordinator {
                     .is_some_and(|live| baseline.domains.contains_key(live)),
             };
             if row.needs_probe(name.as_str()) {
-                row.gui_provider = Some(self.runner.text("qvm-prefs", &[live, "guivm"])?);
+                row.gui_provider = Some(self.runner.property(live, "guivm")?);
             }
 
             // No activity filter belongs here: the request gate must see every row,
@@ -61,23 +59,20 @@ impl Coordinator {
 
             for name in clients {
                 ensure!(
-                    self.runner.text("qvm-prefs", &[name.as_str(), "guivm"])? == provider.as_str()
+                    self.runner.property(name.as_str(), "guivm")? == provider.as_str()
                         && self
                             .runner
-                            .text("qvm-features", &[name.as_str(), "airlock-gui-reconnect"])?
+                            .feature(name.as_str(), "airlock-gui-reconnect")?
                             == "1",
                     "{name}: GUI preservation capability changed"
                 );
 
                 let boot_id: BootId = self
                     .runner
-                    .text(
-                        "qrexec-client",
-                        &[
-                            "-d",
-                            name.as_str(),
-                            "user:cat /proc/sys/kernel/random/boot_id",
-                        ],
+                    .guest_probe(
+                        name,
+                        crate::process::GuestProbe::BootId,
+                        Duration::from_secs(60),
                     )?
                     .parse()?;
                 if let Some(old) = previous.and_then(|v| v.get(name)) {
@@ -106,15 +101,7 @@ impl Coordinator {
     ) -> Result<BTreeMap<GuestName, crate::model::GuiReconnectEvidence>> {
         let mut result = BTreeMap::new();
         for (name, snapshot) in snapshots {
-            let row = self.runner.text(
-                "qvm-ls",
-                &[
-                    "--raw-data",
-                    "--fields",
-                    "NAME,XID",
-                    snapshot.provider.as_str(),
-                ],
-            )?;
+            let row = self.runner.gui_identity(&snapshot.provider)?;
             let (provider, xid) = row.split_once('|').context("invalid GUI Xen identity")?;
             ensure!(
                 provider == snapshot.provider.as_str()
@@ -126,34 +113,26 @@ impl Coordinator {
             let deadline = Instant::now() + Duration::from_secs(180);
             let mut connected = false;
             while Instant::now() < deadline {
-                let args = [
-                    "-d".into(),
-                    name.as_str().into(),
-                    "user:cat /proc/sys/kernel/random/boot_id".into(),
-                ];
                 let time = deadline
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_secs(10));
-                if let Ok(boot) = self.runner.run("qrexec-client", &args, time, &[]) {
+                if let Ok(boot) =
+                    self.runner
+                        .guest_probe(name, crate::process::GuestProbe::BootId, time)
+                {
                     ensure!(
                         boot.parse::<BootId>()? == snapshot.boot_id,
                         "{name}: guest restarted during GUI update"
                     );
 
-                    let args = [
-                        "-d".into(),
-                        name.as_str().into(),
-                        "user:cat /run/qubes/gui-reconnect-status".into(),
-                    ];
                     if self
                         .runner
-                        .run(
-                            "qrexec-client",
-                            &args,
+                        .guest_probe(
+                            name,
+                            crate::process::GuestProbe::Reconnect,
                             deadline
                                 .saturating_duration_since(Instant::now())
                                 .min(Duration::from_secs(10)),
-                            &[],
                         )
                         .is_ok_and(|s| s == format!("connected {xid}"))
                     {

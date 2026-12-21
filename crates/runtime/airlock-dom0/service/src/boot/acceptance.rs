@@ -51,23 +51,11 @@ impl Policy {
     }
 }
 
-/// Acceptance resamples existing readiness; it does not spend another full startup polling budget.
-fn probe(runner: &Runner, program: &str, args: &[&str]) -> Result<String> {
-    runner.run(
-        program,
-        &args
-            .iter()
-            .map(std::ffi::OsString::from)
-            .collect::<Vec<_>>(),
-        Duration::from_secs(10),
-        &[],
-    )
-}
-
 /// Read a running guest's Xen identity without requesting startup or repair.
 fn instance(runner: &Runner, boot: &str, name: &str) -> Result<Instance> {
-    probe(runner, "qvm-check", &["--running", name])?;
-    let xid = probe(runner, "qvm-ls", &["--raw-data", "--fields", "XID", name])?;
+    let guest: GuestName = name.parse()?;
+    runner.running_guest(&guest, Duration::from_secs(10))?;
+    let xid = runner.running_xid(&guest, Duration::from_secs(10))?;
     ensure!(
         !xid.is_empty() && xid.bytes().all(|byte| byte.is_ascii_digit()),
         "invalid Xen identity for {name}"
@@ -102,20 +90,14 @@ fn service(
     match kind {
         Service::Input => crate::input::connect::check(runner, &name.parse()?)?,
         kind => {
-            let command = match kind {
-                Service::Desktop => {
-                    "root:/run/current-system/sw/bin/airlock-vm-service boot-health desktop".into()
-                }
-                Service::Worker => crate::readiness::worker_command(name),
-                Service::Network => crate::readiness::PROVIDER_HEALTH.into(),
+            use crate::process::GuestProbe;
+            let probe = match kind {
+                Service::Desktop => GuestProbe::Desktop,
+                Service::Worker => GuestProbe::Worker,
+                Service::Network => GuestProbe::Network,
                 Service::Input => unreachable!(),
             };
-            runner.run(
-                "qrexec-client",
-                &["-d".into(), name.into(), command.into()],
-                Duration::from_secs(15),
-                &[],
-            )?;
+            runner.guest_probe(&name.parse()?, probe, Duration::from_secs(15))?;
         }
     }
     Ok(())
@@ -186,10 +168,10 @@ pub(crate) fn observe(
             crate::hermit::ready(name.as_str(), artifact, before.xid)?;
             topology.domains[name].backend.system.source.to_string()
         } else {
-            probe(
-                &runner,
-                "qrexec-client",
-                &["-d", name.as_str(), crate::readiness::LINUX_GENERATION],
+            runner.guest_probe(
+                name,
+                crate::process::GuestProbe::Generation,
+                Duration::from_secs(10),
             )?
         };
         let mut checked_services = Vec::new();

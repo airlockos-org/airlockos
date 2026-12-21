@@ -317,10 +317,10 @@ pub(crate) fn apply_deployment(
         return Ok(());
     }
     let snapshot = crate::qubes::pci::observe()?;
-    let raw = runner.text("qvm-ls", super::runtime::POWER_QUERY)?;
+    let raw = runner.setup_power()?;
     let state = super::runtime::power_row(&raw, &definition.name)?;
     let routes = if definition.name == "sys-net" && devices::is_automatic(definition) {
-        recovery_ports(|program, args| runner.text(program, args))?
+        recovery_ports(|_, _| runner.default_routes())?
     } else {
         Vec::new()
     };

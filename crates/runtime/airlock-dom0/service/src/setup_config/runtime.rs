@@ -127,7 +127,7 @@ pub(super) fn path(key: &str, default: &str) -> PathBuf {
 }
 
 /// Observe the target again at every decision that depends on its power.
-pub(super) const POWER_QUERY: &[&str] = &["--raw-data", "--fields", "NAME,STATE", "--no-spinner"];
+pub(crate) const POWER_QUERY: &[&str] = &["--raw-data", "--fields", "NAME,STATE", "--no-spinner"];
 
 /// A missing, malformed or duplicate row cannot establish a VM's power state.
 pub(super) fn power_row<'a>(output: &'a str, domain: &str) -> Result<&'a str> {
@@ -156,19 +156,11 @@ pub(super) fn power_row<'a>(output: &'a str, domain: &str) -> Result<&'a str> {
 /// Observe a declared VM setting using the caller's command policy.
 pub(super) fn setting_value(
     runner: &Runner,
-    program: &str,
+    kind: airlock_deployment_core::configuration::Kind,
     domain: &str,
     key: &str,
 ) -> Result<Option<String>> {
-    observed_setting(
-        program,
-        runner.capture(
-            program,
-            &[domain.into(), key.into()],
-            Duration::from_secs(60),
-            &[],
-        )?,
-    )
+    observed_setting(kind.program(), runner.setting(kind, domain, key)?)
 }
 
 /// Only a silent exit 1 denotes an unset Qubes key. Timeouts, failed transports

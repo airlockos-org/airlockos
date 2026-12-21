@@ -91,7 +91,7 @@ pub(crate) fn deployment_definitions(
             }
             let Some(current) = super::runtime::setting_value(
                 runner,
-                "qvm-features",
+                airlock_deployment_core::configuration::Kind::Feature,
                 name.as_str(),
                 HERMIT_GENERATION,
             )?
