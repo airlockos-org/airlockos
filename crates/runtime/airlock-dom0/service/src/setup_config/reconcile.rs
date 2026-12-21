@@ -629,11 +629,7 @@ fn reconcile_setting(
         Kind::Service => &definition.services,
     };
     let setting = &values[selection.setting];
-    let program = match selection.kind {
-        Kind::Property => "qvm-prefs",
-        Kind::Feature => "qvm-features",
-        Kind::Service => "qvm-service",
-    };
+    let program = selection.kind.program();
     if matches!(selection.kind, Kind::Property)
         && setting.name == "netvm"
         && !["none", "None", ""].contains(&setting.value.as_str())
@@ -669,21 +665,12 @@ fn reconcile_setting(
     } else {
         None
     };
-    let property = matches!(selection.kind, Kind::Property)
-        && matches!(setting.name.as_str(), "netvm" | "guivm");
-    let explicit = !property || (apply && explicit_property(&definition.name, &setting.name)?);
+    let explicit = !selection.kind.requires_override(&setting.name)
+        || (apply && explicit_property(&definition.name, &setting.name)?);
     if let Some((authority, _)) = deployment {
-        let raw = runner.text(
-            "qvm-ls",
-            &["--raw-data", "--fields", "NAME,STATE", "--no-spinner"],
-        )?;
-        let rows = raw
-            .lines()
-            .map(|row| row.split_once('|').context("invalid VM power observation"))
-            .collect::<Result<Vec<_>>>()?;
-        let mut matching = rows.iter().filter(|(name, _)| *name == definition.name);
-        let (name, power) = *matching.next().context("missing VM power observation")?;
-        ensure!(matching.next().is_none(), "duplicate VM power observation");
+        let raw = runner.text("qvm-ls", runtime::POWER_QUERY)?;
+        let name = definition.name.as_str();
+        let power = runtime::power_row(&raw, name)?;
         let kind = selection.kind;
         if let Some(request) = authority
             .setting(
@@ -713,7 +700,10 @@ fn reconcile_setting(
                 false,
             )?;
         }
-    } else if !configuration::value_matches(&setting.value, current.as_deref()) || !explicit {
+    } else if !selection
+        .kind
+        .satisfied(setting, current.as_deref(), explicit)
+    {
         manual(
             runner,
             program,
@@ -725,13 +715,10 @@ fn reconcile_setting(
             apply,
         )?;
         let restart = apply
-            && runner
-                .text(
-                    "qvm-ls",
-                    &["--raw-data", "--fields", "NAME,STATE", "--no-spinner"],
-                )?
-                .lines()
-                .any(|line| line == format!("{name}|Running", name = definition.name));
+            && runtime::power_row(
+                &runner.text("qvm-ls", runtime::POWER_QUERY)?,
+                &definition.name,
+            )? == "Running";
         event(
             log,
             event_kind(selection.kind),

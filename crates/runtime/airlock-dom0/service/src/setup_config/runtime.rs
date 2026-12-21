@@ -126,6 +126,28 @@ pub(super) fn path(key: &str, default: &str) -> PathBuf {
     std::env::var_os(key).map_or_else(|| default.into(), PathBuf::from)
 }
 
+/// Observe the target again at every decision that depends on its power.
+pub(super) const POWER_QUERY: &[&str] = &["--raw-data", "--fields", "NAME,STATE", "--no-spinner"];
+
+/// A missing, malformed or duplicate row cannot establish a VM's power state.
+pub(super) fn power_row<'a>(output: &'a str, domain: &str) -> Result<&'a str> {
+    let mut found = None;
+    for line in output.lines() {
+        let (name, state) = line
+            .split_once('|')
+            .context("invalid VM power observation")?;
+        ensure!(
+            !name.is_empty() && !state.is_empty() && !state.contains('|'),
+            "invalid VM power observation"
+        );
+        if name == domain {
+            ensure!(found.is_none(), "VM power state is ambiguous");
+            found = Some(state);
+        }
+    }
+    found.context("VM power state is missing")
+}
+
 impl Session {
     /// Initialize a receipt and reset only this invocation's fixed evidence files.
     pub fn new(topology: &Path, apply: bool, scope: Scope, phase: Phase) -> Result<Self> {
@@ -324,17 +346,8 @@ impl Session {
 
     /// Observe a VM's Qubes state without treating unavailable observations as halted.
     pub fn state(&mut self, domain: &str) -> Result<String> {
-        let output = self.command(
-            "qvm-ls",
-            &["--raw-data", "--fields", "NAME,STATE", "--no-spinner"],
-        )?;
-        let mut rows = output
-            .lines()
-            .filter_map(|line| line.split_once('|'))
-            .filter(|(name, _)| *name == domain);
-        let (_, state) = rows.next().context("VM power state is missing")?;
-        ensure!(rows.next().is_none(), "VM power state is ambiguous");
-        Ok(state.into())
+        let output = self.command("qvm-ls", POWER_QUERY)?;
+        Ok(power_row(&output, domain)?.to_owned())
     }
 
     /// Defer every known active state; missing and unsupported observations are errors.
@@ -427,6 +440,20 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_is_scoped_to_one_unambiguous_guest() {
+        assert_eq!(power_row("a|Running\nb|Halted", "b").unwrap(), "Halted");
+        for rows in [
+            "a|Halted",
+            "b|Running\nb|Halted",
+            "b|",
+            "b|Halted|Running",
+            "bad\nb|Halted",
+        ] {
+            assert!(power_row(rows, "b").is_err(), "{rows}");
+        }
+    }
 
     /// Compatibility diagnostics are projections of selected paths, with no reverse conversion.
     #[test]

@@ -321,3 +321,24 @@ fn power_and_explicit_override_semantics_are_preserved() {
         .is_none()
     );
 }
+
+#[test]
+fn convergence_distinguishes_inherited_connections_from_ordinary_values() {
+    for name in ["netvm", "guivm", "other"] {
+        let setting = Setting {
+            name: name.into(),
+            value: "none".into(),
+        };
+        for kind in [Kind::Property, Kind::Feature, Kind::Service] {
+            assert!(!kind.satisfied(&setting, None, true));
+            assert!(!kind.satisfied(&setting, Some("sys-net"), true));
+            for value in ["", "None", "none"] {
+                assert!(kind.satisfied(&setting, Some(value), true));
+                assert_eq!(
+                    kind.satisfied(&setting, Some(value), false),
+                    !matches!(kind, Kind::Property) || name == "other"
+                );
+            }
+        }
+    }
+}

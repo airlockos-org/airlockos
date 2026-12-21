@@ -107,6 +107,32 @@ pub enum Kind {
     Service,
 }
 
+impl Kind {
+    /// Use the same fixed Qubes tool for reads and authorized writes.
+    pub fn program(self) -> (out: &'static str)
+        ensures out@ == match self { Kind::Property => "qvm-prefs"@,
+            Kind::Feature => "qvm-features"@, Kind::Service => "qvm-service"@ },
+    {
+        match self { Kind::Property => "qvm-prefs", Kind::Feature => "qvm-features", Kind::Service => "qvm-service" }
+    }
+
+    /// Connection properties must be explicit even when their inherited value matches.
+    pub fn requires_override(self, key: &str) -> (required: bool)
+        ensures required == (self is Property && (key@ == "netvm"@ || key@ == "guivm"@)),
+    {
+        matches!(self, Kind::Property) && (key == "netvm" || key == "guivm")
+    }
+
+    /// Shared convergence decision. Authorization and power policy still govern mutation.
+    pub fn satisfied(self, setting: &Setting, current: Option<&str>, explicit: bool) -> (ok: bool)
+        ensures ok == (equal_value(setting.value@, current)
+            && (explicit || !(self is Property && (setting.name@ == "netvm"@ || setting.name@ == "guivm"@)))),
+    {
+        (explicit || !self.requires_override(setting.name.as_str()))
+            && value_matches(setting.value.as_str(), current)
+    }
+}
+
 /// Scope, immutable definitions and full candidate/baseline/plan binding.
 pub ghost struct ConfigurationState {
     /// Targets admitted by the original complete plan check.
@@ -393,9 +419,9 @@ impl<'g> QuiescentConfiguration<'g> {
             Kind::Feature => &domain.features, Kind::Service => &domain.services };
         if selection.setting >= values.len() { return Err(Denial::Index); }
         let setting = &values[selection.setting];
-        let inherited = matches!(selection.kind, Kind::Property)
-            && (setting.name.as_str() == "netvm" || setting.name.as_str() == "guivm") && !observation.explicit;
-        if !inherited && value_matches(setting.value.as_str(), observation.current) { return Ok(None); }
+        if selection.kind.satisfied(setting, observation.current, observation.explicit) {
+            return Ok(None);
+        }
         if !observation.power.is_halted() { return Err(Denial::Running); }
         Ok(Some(SettingRequest { target: domain.name.as_str(), setting, kind: selection.kind, _durable: self.durable }))
     }
@@ -548,7 +574,7 @@ impl<'a> SettingRequest<'a> {
         ensures program@ == match self@.kind { Kind::Property => "qvm-prefs"@,
             Kind::Feature => "qvm-features"@, Kind::Service => "qvm-service"@ },
     {
-        match self.kind { Kind::Property => "qvm-prefs", Kind::Feature => "qvm-features", Kind::Service => "qvm-service" }
+        self.kind.program()
     }
 
     /// Pass exactly the checked VM, declared key and declared value to the adapter.

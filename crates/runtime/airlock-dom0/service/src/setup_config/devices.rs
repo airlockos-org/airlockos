@@ -319,28 +319,15 @@ pub(crate) fn apply_deployment(
         return Ok(());
     }
     let snapshot = crate::qubes::pci::observe()?;
-    let raw = runner.text(
-        "qvm-ls",
-        &["--raw-data", "--fields", "NAME,STATE", "--no-spinner"],
-    )?;
-    let mut rows = raw
-        .lines()
-        .map(|line| {
-            line.split_once('|')
-                .context("invalid device power inventory")
-        })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|(name, _)| *name == definition.name);
-    let (name, state) = rows.next().context("missing device power observation")?;
-    ensure!(rows.next().is_none(), "duplicate device power observation");
+    let raw = runner.text("qvm-ls", super::runtime::POWER_QUERY)?;
+    let state = super::runtime::power_row(&raw, &definition.name)?;
     let routes = if definition.name == "sys-net" && devices::is_automatic(definition) {
         recovery_ports(|program, args| runner.text(program, args))?
     } else {
         Vec::new()
     };
     let observed = devices::Observation {
-        name: name.into(),
+        name: definition.name.clone(),
         power: PowerState::classify(state),
         hardware: snapshot.devices,
         uses: snapshot.uses,
