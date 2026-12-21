@@ -26,10 +26,8 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Read,
-    os::unix::fs::{FileTypeExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    thread,
-    time::{Duration, Instant},
 };
 
 /// Existing configuration apply options; this remains an explicit administrative compatibility path.
@@ -632,52 +630,20 @@ impl Apply {
             "AIRLOCK_CONFIG_DEPLOYMENT_ARCHIVE_SERVICE",
             "airlock.Config.ArchiveDeployment",
         );
-        let runtime = io::path("AIRLOCK_QREXEC_RUN_DIR", "/var/run/qubes");
-        let wait: u64 = io::setting("AIRLOCK_CONFIG_QREXEC_READY_WAIT_SECONDS", "60").parse()?;
         let output = self
             .operation
             .file("config-apply-deployment-archive.stdout.log");
         let errors = self
             .operation
             .file("config-apply-deployment-archive.stderr.log");
-        for attempt in 0..3 {
-            if runtime.is_dir() {
-                let socket = runtime.join(format!("qrexec.{vm}"));
-                let ready = || {
-                    socket
-                        .metadata()
-                        .is_ok_and(|metadata| metadata.file_type().is_socket())
-                };
-                if !ready() {
-                    let _ = self.operation.text("qvm-start", &[vm]);
-                }
-                let deadline = Instant::now()
-                    .checked_add(Duration::from_secs(wait))
-                    .context("qrexec wait is too large")?;
-                while !ready() && Instant::now() < deadline {
-                    thread::sleep(Duration::from_secs(1));
-                }
-                ensure!(ready(), "qrexec endpoint did not become ready for {vm}");
-            }
-            let result = self
-                .operation
-                .rpc(vm, &service, Some(archive), &output, &errors);
-            match result {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    let diagnostic = fs::read_to_string(&errors).unwrap_or_default();
-                    let transient = diagnostic.contains("connect ")
-                        && diagnostic.contains("/qrexec.")
-                        && (diagnostic.contains(": No such file or directory")
-                            || diagnostic.contains(": Connection refused"));
-                    if !transient || attempt == 2 {
-                        return Err(error);
-                    }
-                    thread::sleep(Duration::from_secs(2));
-                }
-            }
-        }
-        unreachable!()
+        self.operation.retry_rpc(
+            io::Readiness::StartIfMissing,
+            vm,
+            &service,
+            Some(archive),
+            &output,
+            &errors,
+        )
     }
 
     /// Archive success or failure before updating the current/last deployment evidence pointers.

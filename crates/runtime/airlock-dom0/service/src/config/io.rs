@@ -8,12 +8,20 @@ use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
+    os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 /// Maximum aggregate candidate archive size accepted or produced by this compatibility protocol.
 const ARCHIVE_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Whether a missing qrexec socket warrants a VM start request before waiting.
+pub(super) enum Readiness {
+    Wait,
+    StartIfMissing,
+}
 
 /// Local operation evidence, separate from approval and durable deployment authority.
 pub(super) struct Operation {
@@ -44,6 +52,60 @@ pub(super) fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 }
 
 impl Operation {
+    /// Retry only transient endpoint connection errors; protocol failures are never treated as success.
+    pub(super) fn retry_rpc(
+        &mut self,
+        readiness: Readiness,
+        vm: &str,
+        service: &str,
+        input: Option<&Path>,
+        output: &Path,
+        errors: &Path,
+    ) -> Result<()> {
+        let runtime = path("AIRLOCK_QREXEC_RUN_DIR", "/var/run/qubes");
+        let default_wait = match readiness {
+            Readiness::Wait => "120",
+            Readiness::StartIfMissing => "60",
+        };
+        let seconds: u64 =
+            setting("AIRLOCK_CONFIG_QREXEC_READY_WAIT_SECONDS", default_wait).parse()?;
+        for attempt in 0..3 {
+            if runtime.is_dir() {
+                let socket = runtime.join(format!("qrexec.{vm}"));
+                let ready = || {
+                    socket
+                        .metadata()
+                        .is_ok_and(|metadata| metadata.file_type().is_socket())
+                };
+                if matches!(readiness, Readiness::StartIfMissing) && !ready() {
+                    let _ = self.text("qvm-start", &[vm]);
+                }
+                let deadline = Instant::now()
+                    .checked_add(Duration::from_secs(seconds))
+                    .context("qrexec wait too large")?;
+                while !ready() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_secs(1));
+                }
+                ensure!(ready(), "qrexec endpoint did not become ready for {vm}");
+            }
+            match self.rpc(vm, service, input, output, errors) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let diagnostic = fs::read_to_string(errors).unwrap_or_default();
+                    let transient = diagnostic.contains("connect ")
+                        && diagnostic.contains("/qrexec.")
+                        && (diagnostic.contains(": No such file or directory")
+                            || diagnostic.contains(": Connection refused"));
+                    if !transient || attempt == 2 {
+                        return Err(error);
+                    }
+                    thread::sleep(Duration::from_secs(2));
+                }
+            }
+        }
+        unreachable!()
+    }
+
     /// Create the fixed log namespace for one installed compatibility command.
     pub fn new(name: &str) -> Result<Self> {
         let directory = path("AIRLOCK_LOG_DIR", "/var/log/airlock");

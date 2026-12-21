@@ -5,60 +5,9 @@ use airlock_nix_core::{
     admission::CheckStatus,
     configuration::{CandidateManifest, StagingImportReceipt},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::Serialize;
-use std::{
-    fs,
-    os::unix::fs::FileTypeExt,
-    path::{Path, PathBuf},
-    thread,
-    time::{Duration, Instant},
-};
-
-/// Retry only transient endpoint connection errors; protocol failures are never treated as success.
-fn rpc(
-    operation: &mut Operation,
-    vm: &str,
-    service: &str,
-    input: Option<&Path>,
-    output: &Path,
-    errors: &Path,
-) -> Result<()> {
-    let runtime = io::path("AIRLOCK_QREXEC_RUN_DIR", "/var/run/qubes");
-    let seconds: u64 = io::setting("AIRLOCK_CONFIG_QREXEC_READY_WAIT_SECONDS", "120").parse()?;
-    for attempt in 0..3 {
-        if runtime.is_dir() {
-            let socket = runtime.join(format!("qrexec.{vm}"));
-            let deadline = Instant::now()
-                .checked_add(Duration::from_secs(seconds))
-                .context("qrexec wait too large")?;
-            let ready = || {
-                socket
-                    .metadata()
-                    .is_ok_and(|metadata| metadata.file_type().is_socket())
-            };
-            while !ready() && Instant::now() < deadline {
-                thread::sleep(Duration::from_secs(1));
-            }
-            ensure!(ready(), "qrexec endpoint did not become ready for {vm}");
-        }
-        match operation.rpc(vm, service, input, output, errors) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                let diagnostic = fs::read_to_string(errors).unwrap_or_default();
-                let transient = diagnostic.contains("connect ")
-                    && diagnostic.contains("/qrexec.")
-                    && (diagnostic.contains(": No such file or directory")
-                        || diagnostic.contains(": Connection refused"));
-                if !transient || attempt == 2 {
-                    return Err(error);
-                }
-                thread::sleep(Duration::from_secs(2));
-            }
-        }
-    }
-    unreachable!()
-}
+use std::{fs, path::PathBuf};
 
 /// Bootstrap outcome and paths to the retained evidence.
 #[derive(Serialize)]
@@ -129,8 +78,8 @@ pub(super) fn execute() -> Result<()> {
             operation.start(vm)?;
         }
         let export_errors = operation.file("config-current-bootstrap-export.stderr.log");
-        rpc(
-            &mut operation,
+        operation.retry_rpc(
+            io::Readiness::Wait,
             &vault,
             &export,
             None,
@@ -152,8 +101,8 @@ pub(super) fn execute() -> Result<()> {
             &manifest,
         )?;
         let import_errors = operation.file("config-current-bootstrap-import.stderr.log");
-        rpc(
-            &mut operation,
+        operation.retry_rpc(
+            io::Readiness::Wait,
             &staging,
             &import,
             Some(&archive),
