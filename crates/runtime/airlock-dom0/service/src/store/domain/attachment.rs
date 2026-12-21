@@ -247,18 +247,24 @@ pub(super) fn check_after(checked: &CheckedInstallation, after: &Snapshot) -> Re
 }
 
 /// Fixed Xen slots for immutable views; writable disks keep their upstream assignments.
+fn frontend(slot: &Slot) -> (&str, &'static str) {
+    let device = match slot {
+        Slot::Store => guest_store_layout::DEVICE,
+        Slot::StoreData => guest_store_layout::BLOB_DEVICE,
+        Slot::BuilderStore => "xvdg",
+        Slot::BuilderData => "xvdh",
+    };
+    (slot.name(), device)
+}
+
+pub(super) fn builder_frontends() -> [(&'static str, &'static str); 2] {
+    [frontend(&Slot::BuilderStore), frontend(&Slot::BuilderData)]
+}
+
 fn frontends(definitions: &[Definition]) -> Vec<(&str, &str)> {
     definitions
         .iter()
-        .map(|definition| {
-            let frontend = match definition.slot {
-                Slot::Store => guest_store_layout::DEVICE,
-                Slot::StoreData => guest_store_layout::BLOB_DEVICE,
-                Slot::BuilderStore => "xvdg",
-                Slot::BuilderData => "xvdh",
-            };
-            (definition.slot.name(), frontend)
-        })
+        .map(|definition| frontend(&definition.slot))
         .collect()
 }
 

@@ -140,7 +140,7 @@ pub(super) fn verify_snapshot(domain: &GuestName, request: SnapshotCheck) -> Res
         ("store-data", guest_store_layout::BLOB_DEVICE),
     ];
     if ["usr-assistant", "sys-ctrl"].contains(&domain.as_str()) {
-        expected.extend([("builder-store", "xvdg"), ("builder-data", "xvdh")]);
+        expected.extend(attachment::builder_frontends());
     }
     snapshot.frontends([], &expected)
 }
@@ -346,7 +346,6 @@ pub(super) fn ensure(args: &Ensure) -> Result<InstalledStorageReceipt> {
     let vm = snapshot(&target.domain)?;
     vm.verify_isolation()?;
     vm.verify_pool(target)?;
-    let mut projected = vec!["store", "store-data"];
     let mut frontends = vec![
         ("store", target.device.as_str()),
         ("store-data", target.blob_device.as_str()),
@@ -354,8 +353,7 @@ pub(super) fn ensure(args: &Ensure) -> Result<InstalledStorageReceipt> {
     if ["usr-assistant", "sys-ctrl"].contains(&target.domain.as_str()) {
         if let Some((configs, descriptor)) = builder_configs(target)? {
             check_builder(target, &vm, &configs, &descriptor)?;
-            projected.extend(["builder-store", "builder-data"]);
-            frontends.extend([("builder-store", "xvdg"), ("builder-data", "xvdh")]);
+            frontends.extend(attachment::builder_frontends());
         } else {
             ensure!(
                 !vm.volumes
@@ -365,7 +363,7 @@ pub(super) fn ensure(args: &Ensure) -> Result<InstalledStorageReceipt> {
             );
         }
     }
-    vm.frontends(projected, &frontends)?;
+    vm.frontends(frontends.iter().map(|&(name, _)| name), &frontends)?;
 
     let source_current = vm.feature("airlock-store-source") == args.source
         && vm.feature("airlock-store-mode") == guest_store_layout::MODE
@@ -722,7 +720,9 @@ fn check_builder(
     for volume in &vm.volumes {
         ensure!(
             !volume.name.starts_with("builder-")
-                || ["builder-store", "builder-data"].contains(&volume.name.as_str()),
+                || attachment::builder_frontends()
+                    .iter()
+                    .any(|&(name, _)| name == volume.name),
             "unsupported builder volume: {}",
             volume.name
         );
@@ -742,7 +742,7 @@ fn check_builder(
     // A changed pair must be one complete, authenticated predecessor. Matching
     // its generation/digest alone must not excuse writable or redirected volumes.
     let current = &vm
-        .volume("builder-store")
+        .volume(airlock_deployment_core::attachment::Slot::BuilderStore.name())
         .context("missing builder metadata")?
         .config;
     #[derive(Deserialize)]
@@ -801,7 +801,7 @@ fn ensure_builder(target: &Target) -> Result<Attachment> {
         return Ok(Attachment::default());
     };
     let attached = check_builder(target, &vm, &configs, &descriptor)?;
-    let frontends = [("builder-store", "xvdg"), ("builder-data", "xvdh")];
+    let frontends = attachment::builder_frontends();
     vm.frontends(
         configs.iter().map(|config| config.name.as_str()),
         &frontends,
