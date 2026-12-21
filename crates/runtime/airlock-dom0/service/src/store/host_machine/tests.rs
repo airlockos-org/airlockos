@@ -533,6 +533,14 @@ fn save_captures_checked_identity_and_refuses_inconsistent_snapshot() -> Result<
         &machine,
         &fixture.receipt
     )?);
+    let mut other_host = fixture.receipt.clone();
+    other_host.system = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-host".parse()?;
+    assert!(!checkpoint_receipt(
+        &fixture.root.path().join("pool"),
+        &fixture.storage(),
+        &machine,
+        &other_host
+    )?);
     write(&release.join("staged.json"), &json!({}), 0o600)?;
     assert!(
         save_receipt(

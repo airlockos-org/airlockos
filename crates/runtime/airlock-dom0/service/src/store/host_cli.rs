@@ -413,27 +413,16 @@ pub(super) fn run(command: Request) -> Result<String> {
                 Operation::CheckpointMachine => {
                     let raw: HostReceipt = read(&pool.join("host/running.json"))?;
                     let checked = host::validate(pool, pool, raw.system.as_str(), false)?;
-                    let record = checked.receipt();
-                    let selection = crate::state::optional::<crate::model::Selection>(
-                        &machine.join("selection.json"),
-                    )?;
-                    let same_host = if let Some(selection) = selection {
-                        let manifest: crate::model::Manifest =
-                            read(&selection.release.as_path().join("release.json"))?;
-                        manifest.host == record.system
-                    } else {
-                        true
-                    };
-                    if !same_host || !host_machine::checkpoint(pool, storage, machine, &checked)? {
-                        host_machine::require_baseline(storage, machine, record)?;
-                        return super::cli::reply(HostReply::Checkpoint {
+                    let reply = match host_machine::checkpoint(pool, storage, machine, &checked)? {
+                        host_machine::Checkpoint::Unchanged => HostReply::Checkpoint {
                             checkpoint: "unchanged",
-                            system: record.system.clone(),
-                        });
-                    }
-                    super::cli::reply(HostReply::Bound {
-                        bound: record.system.to_string(),
-                    })
+                            system: checked.receipt().system.clone(),
+                        },
+                        host_machine::Checkpoint::Bound => HostReply::Bound {
+                            bound: checked.receipt().system.to_string(),
+                        },
+                    };
+                    super::cli::reply(reply)
                 }
                 _ => unreachable!("handled before acquiring pool lock"),
             }

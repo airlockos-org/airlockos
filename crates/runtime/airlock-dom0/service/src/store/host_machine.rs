@@ -168,29 +168,28 @@ pub(super) fn save(
     })
 }
 
+pub(super) enum Checkpoint {
+    Bound,
+    Unchanged,
+}
+
 /// Preserve an existing boot binding when the running host has an unfinished live selection.
 pub(super) fn checkpoint(
     root: &Path,
     storage: &Path,
     machine: &Path,
     checked: &super::ValidatedHost,
-) -> Result<bool> {
-    publish_snapshot(
-        root,
-        storage,
-        machine,
-        checked.receipt(),
-        Publication::Checkpoint,
-    )
-    .map(|binding| binding.is_some())
+) -> Result<Checkpoint> {
+    let receipt = checked.receipt();
+    if publish_snapshot(root, storage, machine, receipt, Publication::Checkpoint)?.is_some() {
+        return Ok(Checkpoint::Bound);
+    }
+    require_baseline(storage, machine, receipt)?;
+    Ok(Checkpoint::Unchanged)
 }
 
 /// An unchanged checkpoint still has to boot once the live deployment files start changing.
-pub(super) fn require_baseline(
-    storage: &Path,
-    machine: &Path,
-    receipt: &HostReceipt,
-) -> Result<()> {
+fn require_baseline(storage: &Path, machine: &Path, receipt: &HostReceipt) -> Result<()> {
     let binding: BootBinding = state::read(&binding_path(storage, receipt))?;
     let release = bound_release(machine, &binding)?;
     ensure!(
@@ -226,6 +225,14 @@ fn publish_snapshot(
     let boot = receipt.observation()?;
     let selection: Option<Selection> = state::optional(&machine.join("selection.json"))?;
     let (release, staged) = if let Some(selection) = &selection {
+        // A live selection for another host cannot replace the running host's fallback.
+        if matches!(publication, Publication::Checkpoint) {
+            let manifest: crate::model::Manifest =
+                read(&selection.release.as_path().join("release.json"))?;
+            if manifest.host != receipt.system {
+                return Ok(None);
+            }
+        }
         let (evidence, staged) = evidence(machine, machine, selection)?;
         (Some(evidence), staged)
     } else {
