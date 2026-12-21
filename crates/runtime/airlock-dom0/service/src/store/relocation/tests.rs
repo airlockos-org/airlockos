@@ -2,6 +2,7 @@
 
 use super::*;
 use serde_json::json;
+use std::fs;
 
 /// One original fragment, identical replacement bytes and an active compaction journal.
 struct Fixture {

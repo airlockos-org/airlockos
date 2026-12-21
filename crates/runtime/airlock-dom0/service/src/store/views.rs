@@ -41,6 +41,69 @@ pub(super) struct MapExtent {
     pub(super) object_sha256: String,
 }
 
+/// Pool exclusion keeps each segment stable throughout construction or relocation.
+fn include_segment(
+    root: &Path,
+    summaries: &mut BTreeMap<String, MapSegment>,
+    id: &str,
+    blob: &Path,
+) -> Result<()> {
+    ensure!(
+        blob == segments::blob(root, id)?,
+        "view blob identity mismatch"
+    );
+    if !summaries.contains_key(id) {
+        let header = segments::SegmentHeader::load(root, id)?;
+        summaries.insert(
+            id.to_owned(),
+            MapSegment {
+                id: id.to_owned(),
+                blob: blob.to_owned(),
+                size: fs::metadata(blob)?.len(),
+                status: header.status,
+                extensions: BTreeMap::new(),
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Only checked replacements can renew admission. Unresolved rows retain their original backing.
+pub(super) fn refresh_map(
+    root: &Path,
+    path: &Path,
+    mut resolve: impl FnMut(&MapExtent) -> Result<Option<MapExtent>>,
+) -> Result<bool> {
+    let mut map: BlobMap = read(path)?;
+    let mut summaries = BTreeMap::new();
+    let mut changed = false;
+    let mut verified = true;
+    for item in &mut map.extents {
+        if let Some(replacement) = resolve(item)? {
+            changed |= (item.segment_id.as_str(), item.segment_offset)
+                != (replacement.segment_id.as_str(), replacement.segment_offset);
+            *item = replacement;
+        } else {
+            verified = false;
+        }
+        include_segment(root, &mut summaries, &item.segment_id, &item.segment_blob)?;
+    }
+
+    let segments: Vec<_> = summaries.into_values().collect();
+    changed |= map.segments.as_deref() != Some(segments.as_slice());
+    if changed {
+        map.segment_count = Some(segments.len());
+        map.segments = Some(segments);
+        map.refreshed_at = Some(now());
+        write(path, &map, 0o444)?;
+    }
+    // Reissue after an interrupted publication even if the map is already current.
+    if verified {
+        map.certify(path)?;
+    }
+    Ok(changed)
+}
+
 /// Physical placement and metadata published together for an EROFS view.
 #[derive(Deserialize, Serialize)]
 pub(super) struct BlobMap {
@@ -171,7 +234,7 @@ impl BlobMap {
     }
 
     /// Record the content and placement identities after checking this map for publication.
-    pub(super) fn certify(&self, path: &Path) -> Result<()> {
+    fn certify(&self, path: &Path) -> Result<()> {
         save_admission(
             path,
             &ViewAdmission {
@@ -1346,18 +1409,12 @@ fn build_view(
             extent.size % 512 == 0 && extent.segment_offset % 512 == 0,
             "object extent not tar aligned"
         );
-        if let std::collections::btree_map::Entry::Vacant(slot) =
-            segments.entry(extent.segment_id.clone())
-        {
-            let segment_meta = segments::SegmentHeader::load(root, &extent.segment_id)?;
-            slot.insert(MapSegment {
-                id: extent.segment_id.clone(),
-                blob: extent.segment_blob.clone(),
-                size: fs::metadata(&extent.segment_blob)?.len(),
-                status: segment_meta.status,
-                extensions: BTreeMap::new(),
-            });
-        }
+        include_segment(
+            root,
+            &mut segments,
+            &extent.segment_id,
+            &extent.segment_blob,
+        )?;
         items.push(MapExtent {
             logical_offset: logical,
             segment_id: extent.segment_id,

@@ -16,8 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
+    collections::BTreeSet,
     path::{Path, PathBuf},
 };
 
@@ -338,11 +337,7 @@ pub(super) fn refresh_maps(root: &Path) -> Result<Vec<PathBuf>> {
         if !path.try_exists()? || pinned.contains(&path) {
             continue;
         }
-        let mut map: views::BlobMap = read(&path)?;
-        let mut segments = BTreeMap::new();
-        let mut changed = false;
-        let mut verified = true;
-        for item in &mut map.extents {
+        if views::refresh_map(root, &path, |item| {
             let meta = segments::object_metadata(root, &item.object)?;
             if meta.try_exists()? {
                 let (value, extent) = physical::object(root, &item.object)?;
@@ -368,40 +363,12 @@ pub(super) fn refresh_maps(root: &Path) -> Result<Vec<PathBuf>> {
                 .context("cannot refresh changed object identity or contents")?;
                 let (target, replacement) = refresh_entry(request)?;
                 ensure!(target == path, "refreshed entry names another view");
-                changed |= (item.segment_id.as_str(), item.segment_offset)
-                    != (replacement.segment_id.as_str(), replacement.segment_offset);
-                *item = replacement;
+                Ok(Some(replacement))
             } else {
-                verified = false;
+                Ok(None)
             }
-            // Unresolved entries keep their original placement and remain in the segment summary.
-            let blob = segments::blob(root, &item.segment_id)?;
-            ensure!(item.segment_blob == blob, "view blob identity mismatch");
-            let meta = segments::SegmentHeader::load(root, &item.segment_id)?;
-            segments.insert(
-                item.segment_id.clone(),
-                views::MapSegment {
-                    id: item.segment_id.clone(),
-                    blob,
-                    size: fs::metadata(&item.segment_blob)?.len(),
-                    status: meta.status,
-                    extensions: Default::default(),
-                },
-            );
-        }
-        let new_segments: Vec<_> = segments.into_values().collect();
-        changed |= map.segments.as_deref() != Some(new_segments.as_slice());
-        if changed {
-            map.segment_count = Some(new_segments.len());
-            map.segments = Some(new_segments);
-            map.refreshed_at = Some(now());
-            write(&path, &map, 0o444)?;
-            refreshed.push(path.clone());
-        }
-        // Every replacement row above passed the relocation identity gate.
-        // Reissue even after an interrupted publication whose map is already current.
-        if verified {
-            map.certify(&path)?;
+        })? {
+            refreshed.push(path);
         }
     }
     Ok(refreshed)
