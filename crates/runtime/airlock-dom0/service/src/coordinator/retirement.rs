@@ -158,7 +158,7 @@ impl Coordinator {
             .parse()?)
     }
 
-    pub(super) fn prepare_retirement(
+    fn prepare_retirement(
         &self,
         baseline: &Release,
         release: &Release,
@@ -276,11 +276,7 @@ impl Coordinator {
         Ok(())
     }
 
-    pub(super) fn retire(
-        &self,
-        mut record: TrashRecord,
-        execution: Execution<'_>,
-    ) -> Result<TrashRecord> {
+    fn retire(&self, mut record: TrashRecord, execution: Execution<'_>) -> Result<TrashRecord> {
         let path = self.trash_path(&record.id)?;
         if let Some(current) = state::optional::<TrashRecord>(&path)? {
             ensure!(
@@ -325,7 +321,7 @@ impl Coordinator {
         Ok(())
     }
 
-    pub(super) fn restore(
+    fn restore(
         &self,
         mut record: TrashRecord,
         release: &Release,
@@ -548,5 +544,72 @@ impl Coordinator {
         record.outcome.purged_at = Some(Some(state::now()));
         state::save(&path, &record)?;
         Ok(record)
+    }
+}
+
+impl Coordinator {
+    pub(super) fn prepare_retirements(
+        &self,
+        durable: &approval::DurableAuthorization,
+        deployment: &Deployment,
+        baseline: &Release,
+        release: &Release,
+    ) -> Result<Vec<TrashRecord>> {
+        let mut retirement = Vec::new();
+        for (index, name) in deployment.intent().plan.retire.iter().enumerate() {
+            retirement.push(self.prepare_retirement(
+                baseline,
+                release,
+                name,
+                Execution {
+                    authority: durable,
+                    deployment,
+                    index,
+                },
+            )?);
+        }
+        Ok(retirement)
+    }
+
+    pub(super) fn retire_guests(
+        &self,
+        durable: &approval::DurableAuthorization,
+        deployment: &Deployment,
+        retirement: Vec<TrashRecord>,
+    ) -> Result<()> {
+        for (index, entry) in retirement.into_iter().enumerate() {
+            self.retire(
+                entry,
+                Execution {
+                    authority: durable,
+                    deployment,
+                    index,
+                },
+            )?;
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn restore_guests(
+        &self,
+        durable: &approval::DurableAuthorization,
+        deployment: &Deployment,
+        release: &Release,
+    ) -> Result<()> {
+        let trash = self.active_trash()?;
+        for (index, name) in deployment.intent().plan.restore.iter().enumerate() {
+            self.restore(
+                trash.get(name).context("missing restore journal")?.clone(),
+                release,
+                Execution {
+                    authority: durable,
+                    deployment,
+                    index,
+                },
+            )?;
+        }
+
+        Ok(())
     }
 }

@@ -506,7 +506,7 @@ fn scenarios() -> Result<()> {
             }
             record.progress.phase = Phase::Failed;
             record.progress.details.error = Some("external outcome requires reconciliation".into());
-            durable.finish(false);
+            durable.operation.advance(Event::Interrupted);
             assert!(durable.check(&record).is_err());
             fixture.coordinator.journal().persist(&record)?;
             current = Some(record);
@@ -1064,7 +1064,7 @@ fn effect_requests() -> Result<()> {
         assert_eq!(command["program"], "qvm-start");
         assert_eq!(command["args"], json!(["usr-home"]));
     }
-    durable.finish(false);
+    durable.operation.advance(Event::Interrupted);
     assert!(durable.start(&active, &target).is_err());
     fs::remove_file(helper)?;
 
@@ -1076,7 +1076,7 @@ fn effect_requests() -> Result<()> {
     recovered.begin(&retry)?;
     assert!(recovered.start(&active, &target).is_err());
     assert_eq!(recovered.start(&resumed, &target)?.target(), "usr-home");
-    recovered.finish(true);
+    recovered.operation.advance(Event::Verified);
     assert!(recovered.start(&resumed, &target).is_err());
     Ok(())
 }
@@ -1122,7 +1122,7 @@ fn shutdown_requests() -> Result<()> {
     let request = durable.shutdown(&active, &target, &observation)?;
     assert!(!request.forced());
     fixture.coordinator.runner.shutdown_deployment(request)?;
-    durable.finish(true);
+    durable.operation.advance(Event::Verified);
     assert!(durable.shutdown(&active, &target, &observation).is_err());
 
     // Review scope must include GUI clients even when start/affected lists omit them.
@@ -1316,7 +1316,7 @@ fn shutdown_requests() -> Result<()> {
             .shutdown_deployment(durable.shutdown(&active, &target, &observed)?)
             .is_err()
     );
-    durable.finish(false);
+    durable.operation.advance(Event::Interrupted);
     assert!(durable.shutdown(&active, &target, &observed).is_err());
 
     let (retry, checked) = fixture.intent_plan(Some(&record), "311", record.intent.plan.clone())?;
@@ -1327,7 +1327,7 @@ fn shutdown_requests() -> Result<()> {
     recovered.begin(&retry)?;
     assert!(recovered.shutdown(&active, &target, &observed).is_err());
     assert!(recovered.shutdown(&resumed, &target, &observed)?.forced());
-    recovered.finish(true);
+    recovered.operation.advance(Event::Verified);
     assert!(recovered.shutdown(&resumed, &target, &observed).is_err());
     let client: GuestName = "usr-home".parse()?;
     let boot: BootId = "11111111-1111-1111-1111-111111111111".parse()?;
@@ -1512,7 +1512,7 @@ fn verified_adapter() -> Result<()> {
     assert!(durable.check(&changed).is_err());
     durable.begin(&record)?;
     assert!(durable.begin(&record).is_err());
-    durable.finish(true);
+    durable.operation.advance(Event::Verified);
     assert!(durable.check(&record).is_err());
 
     // Fresh review mapping still requires explicit reboot approval and the same baseline.
@@ -1898,7 +1898,7 @@ fn configuration_requests() -> Result<()> {
         fixture.coordinator.runner.setting_deployment(request)?;
     }
     assert_eq!(fs::read_dir(commands)?.count(), 4);
-    durable.finish(false);
+    durable.operation.advance(Event::Interrupted);
     assert!(
         durable
             .enter_configuration(&fixture.coordinator, &mut deployment, &mut lock)

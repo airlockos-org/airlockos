@@ -62,8 +62,58 @@ pub(super) fn definition(release: &Release, recovery: bool) -> Result<Definition
 }
 
 impl Coordinator {
+    pub(super) fn stage_host(
+        &self,
+        durable: &approval::DurableAuthorization,
+        deployment: &Deployment,
+        release: &Release,
+    ) -> Result<CheckedGeneration> {
+        self.host_effect(durable.host(deployment, Action::PinHost)?)?;
+        self.host_effect(durable.host(deployment, Action::PinTransport)?)?;
+        let host_generation = self.host_generation(durable.host(
+            deployment,
+            if release.manifest.host_pool.is_some() {
+                Action::Validate
+            } else {
+                Action::Publish
+            },
+        )?)?;
+        self.host_effect(durable.host(deployment, Action::PinController)?)?;
+        self.host_effect(durable.host(deployment, Action::InstallController)?)?;
+        Ok(host_generation)
+    }
+
+    pub(super) fn prepare_boot(
+        &self,
+        durable: &approval::DurableAuthorization,
+        deployment: &Deployment,
+        host_generation: &CheckedGeneration,
+    ) -> Result<()> {
+        for action in [
+            Action::ProtectBoot,
+            Action::Profile,
+            Action::InstallBoot,
+            Action::SealBoot,
+            Action::Checkpoint,
+        ] {
+            let request = if matches!(
+                action,
+                Action::Profile | Action::InstallBoot | Action::SealBoot
+            ) {
+                durable.host_checked(deployment, action, host_generation)?
+            } else {
+                durable.host(deployment, action)?
+            };
+            airlock_nix_core::runtime::progress::phase("activating_host", || {
+                self.host_effect(request)
+            })?;
+        }
+
+        Ok(())
+    }
+
     /// Retain the typed publication/validation result under its exact authorised request.
-    pub(super) fn host_generation(&self, request: HostRequest<'_>) -> Result<CheckedGeneration> {
+    fn host_generation(&self, request: HostRequest<'_>) -> Result<CheckedGeneration> {
         ensure!(
             matches!(request.action(), Action::Publish | Action::Validate),
             "host observation requires publication or validation"
@@ -79,7 +129,7 @@ impl Coordinator {
     }
 
     /// The privileged boundary has no independently supplied host, operation or program argument.
-    pub(super) fn host_effect(&self, request: HostRequest<'_>) -> Result<()> {
+    fn host_effect(&self, request: HostRequest<'_>) -> Result<()> {
         let action = request.action();
         ensure!(
             !matches!(action, Action::Publish | Action::Validate),

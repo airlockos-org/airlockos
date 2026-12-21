@@ -46,3 +46,81 @@ impl Deployment {
         self.record
     }
 }
+
+/// A storage acknowledgment whose exact digest has also reached the deployment journal.
+/// Only this module can issue the single-use input to the boot selection helper.
+pub(crate) struct JournaledBoot<'a> {
+    // The command borrows the checked host generation and live guest evidence.
+    saved: crate::process::SavedHostBoot<'a>,
+}
+
+impl<'a> JournaledBoot<'a> {
+    pub(crate) fn into_saved(self) -> crate::process::SavedHostBoot<'a> {
+        self.saved
+    }
+}
+
+impl Coordinator {
+    pub(super) fn publish_phase(
+        &self,
+        deployment: &mut Deployment,
+        phase: Phase,
+        lock: &mut MachineLock,
+    ) -> Result<()> {
+        deployment.progress_mut().phase = phase;
+        lock.update(phase, Some(&deployment.intent().id))?;
+        self.journal().persist(deployment.record())
+    }
+
+    pub(super) fn save_selection(&self, deployment: &Deployment, release: &Release) -> Result<()> {
+        let selection = Selection {
+            release: deployment.intent().release.clone(),
+            previous: deployment.intent().previous.clone(),
+            transaction: deployment.intent().id.clone(),
+            profile: release.manifest.profile.clone(),
+        };
+        state::save(&self.journal().selection_path(), &selection)
+    }
+
+    pub(super) fn journal_binding<'a>(
+        &self,
+        deployment: &mut Deployment,
+        saved: crate::process::SavedHostBoot<'a>,
+    ) -> Result<JournaledBoot<'a>> {
+        deployment.progress_mut().details.boot_binding = Some(saved.digest()?);
+        self.journal().persist(deployment.record())?;
+        Ok(JournaledBoot { saved })
+    }
+
+    pub(super) fn record_failure(
+        &self,
+        deployment: &mut Deployment,
+        lock: &mut MachineLock,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        let failed = deployment.record().progress.phase;
+        deployment.progress_mut().details.error = Some(format!("{error:#}"));
+        deployment.progress_mut().details.failed_phase = Some(failed);
+        self.publish_phase(deployment, Phase::Failed, lock)
+            .context(format!(
+                "activation failed: {error:#}; failed to record failure"
+            ))
+    }
+
+    pub(super) fn link_recovery(
+        &self,
+        deployment: &mut Deployment,
+        previous: Option<Record>,
+    ) -> Result<()> {
+        if let Some(mut old) = previous {
+            old.progress.details.recovered_by = Some(deployment.intent().id.clone());
+            if let Err(error) = state::save(&self.journal().history_path(&old.intent.id), &old) {
+                deployment.progress_mut().details.recovery_history_error =
+                    Some(Some(format!("{error:#}")));
+                self.journal().persist(deployment.record())?;
+            }
+        }
+
+        Ok(())
+    }
+}

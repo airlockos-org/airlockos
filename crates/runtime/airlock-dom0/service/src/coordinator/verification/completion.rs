@@ -117,17 +117,17 @@ impl Coordinator {
         })
     }
 
-    /// Publish success and enable maintenance only after consuming checked completion evidence.
+    /// Publish success and enable maintenance only after rechecking completion evidence.
     pub(in crate::coordinator) fn complete_deployment(
         &self,
         release: &Release,
         deployment: &mut Deployment,
         lock: &mut MachineLock,
-        verified: VerifiedDeployment,
+        verified: &VerifiedDeployment,
     ) -> Result<()> {
         release.recheck()?;
         let phase = verified.observe(self, release, deployment)?;
         self.publish_phase(deployment, phase, lock)?;
-        self.record_verified(release, deployment, &verified)
+        self.record_verified(release, deployment, verified)
     }
 }

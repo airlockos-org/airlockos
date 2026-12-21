@@ -32,6 +32,7 @@
 use super::*;
 use airlock_deployment_core::{
     effects::{GuiPreservation, ShutdownObservation, ShutdownRequest, StartRequest},
+    engine::{Command as DeploymentCommand, Engine, Route},
     operation::{
         AttemptId, AuthorityBinding, AuthorizedOperation, DurableOperation, IntentBinding,
         OperationId, PlanBinding,
@@ -467,26 +468,33 @@ impl DurableAuthorization {
     }
 
     /// Consume readiness before entering external execution, rejecting token reuse.
-    pub(super) fn begin(&mut self, record: &Record) -> Result<()> {
+    pub(super) fn begin(&mut self, record: &Record) -> Result<Engine> {
         self.check(record)
             .inspect_err(|_| self.operation.advance(Event::Interrupted))?;
-        ensure!(
-            self.operation.begin(
-                &AttemptId::new(record.intent.id.as_str().to_owned()),
-                &IntentBinding::new(state::digest(&serde_json::to_value(record)?)?)
-            ),
-            "durable authorization is not ready"
-        );
-        Ok(())
+        Engine::begin(
+            &mut self.operation,
+            &AttemptId::new(record.intent.id.as_str().to_owned()),
+            &IntentBinding::new(state::digest(&serde_json::to_value(record)?)?),
+            Route {
+                copies: !record.intent.plan.private_copies().is_empty(),
+                reconnect: record
+                    .intent
+                    .gui_preserved
+                    .as_ref()
+                    .is_some_and(|saved| !saved.is_empty()),
+            },
+        )
+        .context("durable authorization is not ready")
     }
 
-    /// Report verification or uncertainty; neither permits another execution.
-    pub(super) fn finish(&mut self, verified: bool) {
-        self.operation.advance(if verified {
-            Event::Verified
-        } else {
-            Event::Interrupted
-        });
+    /// Only the final publication acknowledgment completes the execution gate.
+    pub(super) fn finish(&mut self, engine: &Engine) {
+        self.operation
+            .advance(if engine.command() == DeploymentCommand::Done {
+                Event::Verified
+            } else {
+                Event::Interrupted
+            });
     }
 }
 

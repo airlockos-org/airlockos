@@ -255,8 +255,12 @@ impl Runner {
         Ok(SavedHostBoot(saved.confirm(request)?))
     }
 
-    /// Only the acknowledged write can supply the final deployment boot command.
-    pub(crate) fn select_host_boot(&self, saved: SavedHostBoot<'_>) -> Result<()> {
+    /// Require both storage and deployment journal acknowledgments before boot selection.
+    pub(crate) fn select_host_boot(
+        &self,
+        journaled: crate::coordinator::JournaledBoot<'_>,
+    ) -> Result<()> {
+        let saved = journaled.into_saved();
         self.host_command(
             saved.0.program(),
             saved.0.arguments(),

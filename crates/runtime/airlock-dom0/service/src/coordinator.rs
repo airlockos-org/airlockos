@@ -40,8 +40,11 @@ mod preflight;
 
 mod activation;
 
+mod lifecycle;
+
 mod deployment;
 use deployment::Deployment;
+pub(crate) use deployment::JournaledBoot;
 
 mod staging;
 

@@ -539,7 +539,7 @@ impl Coordinator {
             current.intent.id.as_str(),
             deployment.intent().id.as_str(),
         ) {
-            self.complete_deployment(&r, &mut deployment, guard, verified)?;
+            self.complete_deployment(&r, &mut deployment, guard, &verified)?;
         } else {
             ensure!(
                 verified.observe(self, &r, &mut deployment)? == Phase::Complete,
