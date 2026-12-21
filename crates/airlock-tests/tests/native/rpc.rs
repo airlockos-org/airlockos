@@ -44,6 +44,9 @@ impl Rpc {
         for name in ["machine/candidates/abc", "etc", "release", "view"] {
             fs::create_dir_all(peers.path(name))?;
         }
+        // Model the durable transport root published by machine-bind.
+        fs::create_dir_all(peers.path("machine/roots"))?;
+        symlink(&release, peers.path("machine/roots/pending-abc"))?;
         for entry in fs::read_dir("/nix/store")? {
             let name = entry?.file_name();
             symlink(
@@ -285,6 +288,13 @@ fn namespace_machine_receiver_negotiates_import_and_dispatches_in_order() -> Res
         } else {
             assert!(calls.iter().any(|call| call["args"][0] == "machine-bind"));
             assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call["args"][0] == "plan")
+                    .count(),
+                usize::from(action == "apply")
+            );
+            assert_eq!(
                 calls.iter().any(|call| call["args"][0] == "prepared-check"),
                 action == "plan"
             );
@@ -376,6 +386,18 @@ fn namespace_invalid_transfer_preserves_binding_boundary_and_bounded_errors() ->
             "{damage}"
         );
     }
+    let rpc = Rpc::new()?;
+    let pin = rpc.peers.path("machine/roots/pending-abc");
+    fs::remove_file(&pin)?;
+    symlink("/nix/store", &pin)?;
+    rpc.transfer("plan", false)?;
+    assert!(
+        !rpc.peers
+            .calls()?
+            .iter()
+            .any(|call| call["args"][0] == "prepared-check")
+    );
+
     let mut rpc = Rpc::new()?;
     rpc.config["fail"] = json!("machine-bind");
     rpc.config["failure"] =

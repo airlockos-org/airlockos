@@ -302,10 +302,8 @@ impl Receiver {
         )?;
         let candidate = binding.candidate;
         self.candidate_path(&candidate)?;
-        let plan = self.engine_json(&engine, &["plan", candidate.as_str()], None::<&()>)?;
-        self.bind(header.review_authorization.as_ref(), &candidate)?;
-
-        state::directory(&self.state.join("roots"))?;
+        // machine-bind publishes and syncs this root. Verify its identity before
+        // review binding and before prepared-check snapshots the live store.
         let root = self.state.join("roots").join(format!(
             "pending-{}",
             candidate
@@ -315,16 +313,10 @@ impl Receiver {
                 .to_str()
                 .context("non-UTF-8 candidate")?
         ));
-        process::run(
-            Command::new("nix-store")
-                .arg("--add-root")
-                .arg(&root)
-                .args(["--realise", header.release.as_str()]),
-            None,
-            Some(Duration::from_secs(120)),
-        )?
-        .checked("pin transport release")?;
-        airlock_fs::sync_published_parent(&root)?;
+        ensure!(
+            std::fs::canonicalize(&root)? == Path::new(header.release.as_str()),
+            "pending candidate root differs from imported release"
+        );
         let mut timings = binding.timings;
         timings
             .inventory_validation_seconds
@@ -344,11 +336,15 @@ impl Receiver {
             ..PlanReport::default()
         };
         if action == MachineAction::Plan {
+            // Protected binding checks the candidate plan against the approved scope.
+            self.bind(header.review_authorization.as_ref(), &candidate)?;
             let (token, checked) = self.save_prepared(&header, candidate.clone(), &engine)?;
             let planned = PlannedDeployment::new(checked.plan, report)
                 .for_release(header.release, Some(token));
             return Ok(DeploymentReply::Planned(Box::new(planned)));
         }
+        let plan = self.engine_json(&engine, &["plan", candidate.as_str()], None::<&()>)?;
+        self.bind(header.review_authorization.as_ref(), &candidate)?;
         let planned = PlannedDeployment::new(plan, report).for_release(header.release, None);
         let unit = self.detach(&engine, &["apply", candidate.as_str()])?;
         Ok(DeploymentReply::Started(Box::new(StartedDeployment {
