@@ -753,8 +753,8 @@ fn failed_host_image_preparation_keeps_input_immutable() -> Result<()> {
         fs::write(pool.join(name), "seed")?;
         fs::set_permissions(pool.join(name), fs::Permissions::from_mode(0o444))?;
     }
-    // A neighbouring path shares the prefix but is outside the pool. Preserve its
-    // exact encoding and read-only permissions, while relocating every real match.
+    // Unknown records are opaque even if they contain escaped pool paths.
+    // Only the typed backing field in the placement record moves.
     let unchanged = r#"{"path":"/var/lib/airlock/closure-store-other"}"#;
     fs::write(pool.join("index.json"), unchanged)?;
     fs::set_permissions(pool.join("index.json"), fs::Permissions::from_mode(0o444))?;
@@ -763,6 +763,11 @@ fn failed_host_image_preparation_keeps_input_immutable() -> Result<()> {
         r#"["/var/lib/airlock/closure-store",{"path":"\/var/lib/airlock/closure-store/objects"}]"#,
     )?;
 
+    fs::create_dir_all(pool.join("objects/blob-metadata"))?;
+    fs::write(
+        pool.join("objects/blob-metadata/object.json"),
+        r#"{"locations":[{"segment_blob":"\/var/lib/airlock/closure-store/objects/sealed.blob","note":"/var/lib/airlock/closure-store/objects"}],"path":"/var/lib/airlock/closure-store"}"#,
+    )?;
     fs::set_permissions(pool.join("objects"), fs::Permissions::from_mode(0o555))?;
     fs::set_permissions(&pool, fs::Permissions::from_mode(0o555))?;
     fs::write(root.join("registration"), "invalid registration")?;
@@ -786,9 +791,20 @@ fn failed_host_image_preparation_keeps_input_immutable() -> Result<()> {
         0o444
     );
     assert_eq!(
-        serde_json::from_slice::<Value>(&fs::read(copy.join("paths.json"))?)?,
-        json!([copy, {"path":copy.join("objects")}])
+        fs::read(copy.join("paths.json"))?,
+        fs::read(pool.join("paths.json"))?
     );
+    let placed: Value =
+        serde_json::from_slice(&fs::read(copy.join("objects/blob-metadata/object.json"))?)?;
+    assert_eq!(
+        placed["locations"][0]["segment_blob"],
+        json!(copy.join("objects/sealed.blob"))
+    );
+    assert_eq!(
+        placed["locations"][0]["note"],
+        "/var/lib/airlock/closure-store/objects"
+    );
+    assert_eq!(placed["path"], "/var/lib/airlock/closure-store");
 
     for name in names {
         let path = output.join("pool").join(name);

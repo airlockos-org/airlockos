@@ -214,7 +214,7 @@ pub(super) struct RetirementReceipt {
     generation: GenerationId,
     /// Paths and observations recorded for retirement or discard.
     #[serde(flatten)]
-    evidence: RetirementEvidence,
+    pub(super) evidence: RetirementEvidence,
 }
 
 /// Diagnostic observations recorded alongside the durable retirement state.

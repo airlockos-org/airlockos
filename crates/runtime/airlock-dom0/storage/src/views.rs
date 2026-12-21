@@ -216,6 +216,11 @@ struct MapDetails {
 }
 
 impl BlobMap {
+    /// Metadata image whose installed coordinate follows the relocated pool.
+    pub(super) fn metadata_path_mut(&mut self) -> Option<&mut PathBuf> {
+        self.details.metadata_image.as_mut()?.as_mut()
+    }
+
     /// Resolve the typed logical layout used by cache identity and retention.
     fn logical_layout(&self) -> Result<LogicalLayout> {
         Ok(LogicalLayout {
@@ -276,11 +281,6 @@ pub(super) struct MapGeometry {
     /// Extent layout shared with reference and relocation readers.
     #[serde(flatten)]
     rows: MapRows,
-}
-
-#[cfg(test)]
-fn extents(map: &Value) -> Result<Vec<MapExtent>> {
-    Ok(MapRows::deserialize(map)?.extents)
 }
 
 /// Compare the typed projection against the independently decoded wire layout.
@@ -694,7 +694,7 @@ enum ViewSchema {
 
 /// Manifest kept beside the canonical files and shared by their publisher and reuse path.
 #[derive(Deserialize, Serialize)]
-struct CanonicalView {
+pub(super) struct CanonicalView {
     // Published view format.
     schema: ViewSchema,
     // Complete closure whose objects the view exposes.
@@ -705,12 +705,12 @@ struct CanonicalView {
     view_backend: String,
     // Layout of the backing byte stream.
     external_data_format: String,
-    // Canonical EROFS metadata file shared by equivalent generations.
-    metadata_image: PathBuf,
-    // Canonical address map providing external package bytes.
-    blob_map: PathBuf,
-    // Complete list of retained object names.
-    object_refs: PathBuf,
+    /// Canonical EROFS metadata file shared by equivalent generations.
+    pub(super) metadata_image: PathBuf,
+    /// Canonical address map providing external package bytes.
+    pub(super) blob_map: PathBuf,
+    /// Complete list of retained object names.
+    pub(super) object_refs: PathBuf,
     // Number of indexed objects, excluding the tar trailer.
     object_count: usize,
     // Total size of indexed object bytes, excluding the tar trailer.
@@ -1417,33 +1417,27 @@ mod image_index_tests {
         write(path, &map, 0o644)?;
         let pins = serde_json::to_value(geometry.references("host-upper")?)?;
         geometry.relocate_backings(&root.to_string_lossy(), &relocated.to_string_lossy())?;
-        let mut relocated_wire = map;
-        super::super::prepared::relocate(
-            &mut relocated_wire,
-            &root.to_string_lossy(),
-            &relocated.to_string_lossy(),
-        );
         assert_eq!(
-            serde_json::to_value(&geometry.rows.extents)?,
-            serde_json::to_value(extents(&relocated_wire)?)?,
+            geometry.rows.extents[0].segment_blob,
+            segments::blob(&relocated, "000001")?
         );
         assert_eq!(
             serde_json::to_value(geometry.references("host-upper")?)?,
             pins
         );
         fs::rename(&root, &relocated)?;
-        super::super::prepared::relocate_pool(
-            &relocated,
-            &root.to_string_lossy(),
-            &relocated.to_string_lossy(),
-        )?;
-        let mut store = store;
-        super::super::prepared::relocate(
-            &mut store,
-            &root.to_string_lossy(),
-            &relocated.to_string_lossy(),
+        super::super::prepared::relocate_pool(&relocated, &root, &relocated)?;
+        let mut relocated_binding = binding;
+        relocated_binding.canonical_blob_map =
+            relocated.join("views/by-closure/example/store.blob-map.json");
+        relocated_binding.canonical_metadata_image =
+            Some(relocated.join("views/by-closure/example/store.erofs"));
+        let map: BlobMap = read(&relocated_binding.canonical_blob_map)?;
+        assert_eq!(
+            serde_json::to_value(&geometry.rows.extents)?,
+            serde_json::to_value(map.extents)?
         );
-        assert!(verified_attachment(&relocated, &ViewBinding::deserialize(&store)?).is_ok());
+        assert!(verified_attachment(&relocated, &relocated_binding).is_ok());
         Ok(())
     }
 

@@ -14,7 +14,6 @@ use airlock_machine_core::model::guest_store_layout;
 use airlock_nix_core::{build_cache::BuilderSeed, identity::ClosureHash, store_path::StorePath};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -22,52 +21,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Visit every value, including siblings after the first match. Keys are identifiers.
-pub(super) fn relocate(value: &mut Value, old: &str, new: &str) -> bool {
-    let mut changed = false;
-    match value {
-        Value::String(text) => {
-            if old != new
-                && (text == old || text.strip_prefix(old).is_some_and(|s| s.starts_with('/')))
-            {
-                text.replace_range(..old.len(), new);
-                changed = true;
-            }
-        }
-        Value::Array(values) => {
-            for value in values {
-                changed |= relocate(value, old, new);
-            }
-        }
-        Value::Object(values) => {
-            for value in values.values_mut() {
-                changed |= relocate(value, old, new);
-            }
-        }
-        _ => {}
-    }
-    changed
-}
+mod relocation;
 
-fn json_files(root: &Path) -> Result<Vec<PathBuf>> {
-    Ok(descendants(root)?
-        .into_iter()
-        .filter(|p| p.extension().is_some_and(|s| s == "json") && !p.is_symlink())
-        .collect())
-}
-
-pub(super) fn relocate_pool(root: &Path, old: &str, new: &str) -> Result<()> {
-    for path in json_files(root)? {
-        // Parse every record, including path-free indexes. Escaped JSON strings must
-        // relocate correctly and malformed metadata must still fail the build.
-        let mut value: Value = serde_json::from_slice(&fs::read(&path)?)
-            .with_context(|| format!("read {path}", path = path.display()))?;
-        if relocate(&mut value, old, new) {
-            write(&path, &value, 0o644)?;
-        }
-    }
-    Ok(())
-}
+pub(super) use relocation::relocate_pool;
 
 pub(super) fn seal(root: &Path) -> Result<()> {
     for id in segments::ids(root)? {
@@ -273,7 +229,7 @@ pub(super) fn prepare_pool(
         prepared.push((target, result));
     }
     seal(root)?;
-    relocate_pool(root, &root.to_string_lossy(), &runtime.to_string_lossy())?;
+    relocate_pool(root, root, runtime)?;
     let mut fingerprints = BTreeMap::new();
     for (target, result) in prepared {
         let path = result.manifest;
@@ -667,7 +623,7 @@ pub(super) fn prepare_host(
                 fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
             }
         }
-        relocate_pool(&root, host::POOL, &root.to_string_lossy())?;
+        relocate_pool(&root, Path::new(host::POOL), &root)?;
         Ok(())
     })?;
 
@@ -720,7 +676,7 @@ pub(super) fn prepare_host(
     progress::phase("Sealing unified store", || {
         write(&root.join("host/aliases.json"), choices, 0o644)?;
         seal(&root)?;
-        relocate_pool(&root, &root.to_string_lossy(), host::POOL)?;
+        relocate_pool(&root, &root, Path::new(host::POOL))?;
         for path in children(&root.join("host/boots"))? {
             let mut record = host::read_boot_record(&root, &path)?;
             let blob = root.join(record.blob_map.strip_prefix(host::POOL)?);
