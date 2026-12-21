@@ -22,9 +22,9 @@ pub use airlock_deployment_core::storage::root_import;
 
 mod input;
 
-mod lock;
+use airlock_dom0_state::lock;
 
-mod model;
+use airlock_machine_core::model;
 
 mod planning;
 
@@ -49,7 +49,7 @@ mod store;
 pub use store::{ValidatedHost, VerifiedImageReport, VerifiedImageSeed};
 
 use airlock_nix_core::identity::{GuestName, ReviewId};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use coordinator::Coordinator;
 use model::{ApplyMode, Record, StorePath};
@@ -520,24 +520,11 @@ fn run(args: Args) -> Result<Option<Vec<u8>>> {
 }
 
 fn input_json<T: serde::de::DeserializeOwned>(path: &str) -> Result<T> {
-    use std::io::Read;
     if path != "-" {
         return state::read(std::path::Path::new(path));
     }
 
-    let mut bytes = Vec::new();
-    io::stdin()
-        .lock()
-        .take(state::LIMIT + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= state::LIMIT,
-        "input exceeds size limit"
-    );
-    Ok(airlock_nix_core::state::parse_json(
-        &bytes,
-        std::path::Path::new("<stdin>"),
-    )?)
+    state::read_request(io::stdin().lock())
 }
 
 /// Parse command arguments and report a native dom0 operation.

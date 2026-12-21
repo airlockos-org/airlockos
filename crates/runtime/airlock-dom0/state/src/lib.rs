@@ -3,11 +3,13 @@
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
+pub mod lock;
+
 mod journal;
 pub use journal::{Journal, same_intent};
 
 mod release;
-pub use release::{Release, release_key};
+pub use release::{Release, deployment_target, release_key};
 
 use airlock_machine_core::model::{BootId, MachineProfile, StorePath};
 use airlock_nix_core::state::read_json;
@@ -63,6 +65,18 @@ impl Write for RecordWriter<'_> {
 /// Decode one bounded, duplicate-key-free regular-file record without repairing it.
 pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     read_json(path, LIMIT).with_context(|| format!("read {}", path.display()))
+}
+
+/// Decode a bounded JSON request with the same size and duplicate-key checks as a file.
+pub fn read_request<T: DeserializeOwned>(input: impl std::io::Read) -> Result<T> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    input.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= LIMIT, "input exceeds size limit");
+    Ok(airlock_nix_core::state::parse_json(
+        &bytes,
+        std::path::Path::new("<stdin>"),
+    )?)
 }
 
 /// Decode configuration selected by the caller, resolving NixOS's generation symlinks.

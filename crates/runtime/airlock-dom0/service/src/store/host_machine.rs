@@ -53,7 +53,7 @@ impl PublishedHostBinding {
         } = self.binding;
         ensure!(self.bound == system, "binding response names another host");
         let selection = selection.context("saved boot binding has no deployment")?;
-        let target = crate::model::deployment_target(
+        let target = crate::state::deployment_target(
             &selection.release,
             &release_fingerprint.context("saved boot binding has no release fingerprint")?,
         )?;

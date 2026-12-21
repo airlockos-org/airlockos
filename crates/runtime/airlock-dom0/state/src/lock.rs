@@ -1,11 +1,9 @@
 //! Serialize machine mutations and explain which operation holds exclusion.
 //! The kernel flock is authoritative; owner JSON is only a verified diagnostic.
 
-use crate::{
-    model::{MachineOperation, Phase, TransactionId},
-    state,
-};
+use crate as state;
 use airlock_machine_core::lock_status::{HeldLockStatus, OperationLabel, Owner, PhaseLabel};
+use airlock_machine_core::model::{MachineOperation, Phase, TransactionId};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use serde::Serialize;
@@ -301,7 +299,7 @@ impl Drop for MachineLock {
 /// ownership; reviewed builders hold shared ownership through their qrexec pipe.
 /// Lock ordering is preparation, machine mutation, then pool admission.
 /// flock, process/pipe lifetime and the monotonic clock are trusted adapters.
-pub(crate) struct PreparationLock {
+pub struct PreparationLock {
     // Keep exclusion alive until the operation and inherited helpers have exited.
     _file: File,
 }
@@ -309,7 +307,7 @@ pub(crate) struct PreparationLock {
 impl PreparationLock {
     /// Wait at most fifteen minutes for earlier preparation or maintenance.
     /// No machine lock may be held while calling this function.
-    pub(crate) fn acquire(root: &Path, maintenance: bool) -> Result<Self> {
+    pub fn acquire(root: &Path, maintenance: bool) -> Result<Self> {
         state::directory(root)?;
         let path = root.join("preparation.lock");
         let file = File::from(open(

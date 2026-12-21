@@ -1,7 +1,9 @@
 //! Load release metadata once and preserve complete documents for identity checks.
 
 use crate::{digest, digest_record, immutable_configuration, read, trusted};
-use airlock_machine_core::model::{Manifest, ReleaseFingerprint, StoreFile, StorePath, Topology};
+use airlock_machine_core::model::{
+    Manifest, ReleaseFingerprint, ReleasePath, StoreFile, StorePath, Topology,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,6 +11,14 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+
+/// Fingerprint and path together identify the target independently of a rebuilt plan.
+pub fn deployment_target(
+    release: &ReleasePath,
+    fingerprint: &ReleaseFingerprint,
+) -> anyhow::Result<String> {
+    Ok(serde_json::to_string(&(release, fingerprint))?)
+}
 
 /// Single trusted manifest/topology snapshot and its canonical content fingerprint.
 ///

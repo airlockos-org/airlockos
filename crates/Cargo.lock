@@ -234,6 +234,7 @@ dependencies = [
  "airlock-machine-core",
  "airlock-nix-core",
  "anyhow",
+ "rustix 1.1.5",
  "serde",
  "serde_json",
  "tempfile",

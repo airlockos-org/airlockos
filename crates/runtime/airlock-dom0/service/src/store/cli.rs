@@ -61,7 +61,7 @@ pub(crate) fn execute(command: Command) -> Result<()> {
         Command::BuildProgress(request) => return super::progress::execute(request),
         #[cfg(feature = "qubes")]
         Command::QubesObjects => reply(airlock_qubes::storage::execute(
-            super::domain::objects_from_wire(crate::input_json("-")?)?,
+            super::domain::objects_from_wire(crate::state::read_request(std::io::stdin().lock())?)?,
             super::ObjectsPolicy,
         )?)?,
         Command::QubesInspect => super::qubes_inspect::run()?,

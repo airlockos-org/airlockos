@@ -157,7 +157,7 @@ impl Coordinator {
     }
 }
 
-pub(super) use crate::model::deployment_target as target;
+pub(super) use crate::state::deployment_target as target;
 
 /// Retain both endpoint snapshots across rollback/resume, never an unrelated target or authority.
 pub(super) fn retained_snapshots(intent: &DeploymentIntent) -> Result<&[GuestGenerationSnapshot]> {
