@@ -194,12 +194,7 @@ impl Guard {
         state::save(&self.path(), report)?;
         println!("{}", serde_json::to_string(report)?);
 
-        Runner::default().run(
-            std::env::current_exe()?,
-            &["input".into(), "rebind".into()],
-            Duration::from_secs(20),
-            &[],
-        )?;
+        Runner::rebind_input()?;
         let deadline = Instant::now() + Duration::from_secs(10);
         while !self.bound()? {
             ensure!(
@@ -314,24 +309,7 @@ fn failures(records: &[JournalRecord]) -> Vec<String> {
 }
 
 fn journal(cursor: Option<&str>) -> Result<Vec<JournalRecord>> {
-    let executable = tool("AIRLOCK_INPUT_JOURNALCTL", "journalctl");
-    let runner = Runner::default();
-    runner.run(
-        &executable,
-        &["--sync".into()],
-        Duration::from_secs(10),
-        &[],
-    )?;
-    let mut args = vec![
-        "--boot".into(),
-        "--dmesg".into(),
-        "--no-pager".into(),
-        "--output=json".into(),
-    ];
-    if let Some(cursor) = cursor {
-        args.extend(["--after-cursor".into(), cursor.into()]);
-    }
-    let output = runner.run(&executable, &args, Duration::from_secs(10), &[])?;
+    let output = Runner::input_journal(cursor)?;
     output
         .lines()
         .filter(|l| !l.is_empty())

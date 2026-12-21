@@ -4,8 +4,8 @@
 pub(crate) mod poll;
 
 use crate::{
-    boot::{self, GuestState},
-    process::{Captured, GuestProbe, Runner},
+    boot::GuestState,
+    process::{GuestProbe, Runner, Startup},
     setup_config::{BackendTag, BootDomain},
 };
 use airlock_machine_core::boot::{GUEST_READY_SECONDS, GUEST_START_SECONDS};
@@ -20,7 +20,6 @@ use serde_json::Value;
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::Write,
     num::NonZeroU32,
@@ -208,48 +207,6 @@ fn seconds(key: &str, default: u64) -> Result<Duration> {
     Ok(duration)
 }
 
-/// Run a bounded peer and retain both successful output and failed diagnostics.
-fn capture(
-    log: &mut File,
-    key: &str,
-    default: &str,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<Captured> {
-    let program = path(key, default);
-    writeln!(log, "+ {program} {args:?}", program = program.display())?;
-    let output = Runner::default().capture(
-        program.as_os_str(),
-        &args.iter().map(OsString::from).collect::<Vec<_>>(),
-        timeout,
-        &[],
-    )?;
-    log.write_all(&output.stdout)?;
-    log.write_all(&output.stderr)?;
-    Ok(output)
-}
-
-/// Publish progress locally; fixture overrides retain the existing transport seam.
-fn supervise(phase: GuestState, domain: &GuestName, detail: &str) -> Result<()> {
-    if let Some(program) = std::env::var_os("AIRLOCK_BOOT_SERVICE") {
-        Runner::default().run(
-            program,
-            &[
-                "boot-supervisor".into(),
-                "guest".into(),
-                domain.as_str().into(),
-                phase.as_str().into(),
-                detail.into(),
-            ],
-            Duration::from_secs(60),
-            &[],
-        )?;
-        return Ok(());
-    }
-
-    boot::guest_checkpoint(domain, phase, detail)
-}
-
 /// Match the existing guest probe; each forwarding unit must independently be active.
 pub(crate) const PROVIDER_HEALTH: &str = r#"root:for unit in qubes-antispoof qubes-iptables qubes-firewall qubes-network; do systemctl is-active --quiet "$unit.service" || { echo "Network provider unhealthy: $unit.service" >&2; exit 1; }; done; if test -e /run/qubes-service/network-manager; then systemctl is-active --quiet NetworkManager.service; fi"#;
 
@@ -266,11 +223,9 @@ pub(crate) fn running_xid(domain: &str, row: &str) -> Option<NonZeroU32> {
 
 /// An unsuccessful query or an invalid row supplies no running instance.
 fn observe_xid(log: &mut File, domain: &str, deadline: &Deadline) -> Result<Option<NonZeroU32>> {
-    let output = capture(
+    let output = Startup::State.capture(
         log,
-        "AIRLOCK_QVM_LS",
-        "qvm-ls",
-        &["--raw-data", "--fields", "NAME,STATE,XID", domain],
+        &domain.parse()?,
         deadline.command_timeout(Duration::from_secs(15))?,
     )?;
     if output.limited || !output.status.success() {
@@ -290,11 +245,9 @@ fn linux_ready(
     health: &[GuestProbe],
     deadline: &Deadline,
 ) -> Result<bool> {
-    let output = capture(
+    let output = Startup::Probe(GuestProbe::Generation).capture(
         log,
-        "AIRLOCK_QREXEC_CLIENT",
-        "qrexec-client",
-        &["-d", domain, LINUX_GENERATION],
+        &domain.parse()?,
         deadline.command_timeout(Duration::from_secs(15))?,
     )?;
     if output.limited || !output.status.success() {
@@ -303,12 +256,9 @@ fn linux_ready(
     let actual = std::str::from_utf8(&output.stdout)?.trim_end_matches('\n');
     if actual == expected {
         for command in health {
-            let command = command.payload(&domain.parse()?);
-            let result = capture(
+            let result = Startup::Probe(*command).capture(
                 log,
-                "AIRLOCK_QREXEC_CLIENT",
-                "qrexec-client",
-                &["-d", domain, &command],
+                &domain.parse()?,
                 deadline.command_timeout(Duration::from_secs(15))?,
             )?;
             if result.limited || !result.status.success() {
@@ -341,13 +291,7 @@ fn wait(
     start: Duration,
     ready: Duration,
 ) -> Result<()> {
-    let output = capture(
-        log,
-        "AIRLOCK_QVM_START",
-        "qvm-start",
-        &["--skip-if-running", "--", domain],
-        start,
-    )?;
+    let output = Startup::Start.capture(log, &domain.parse()?, start)?;
     ensure!(
         !output.limited && output.status.success(),
         "{domain} startup failed or timed out"
@@ -359,11 +303,7 @@ fn wait(
         writeln!(log, "readiness attempt={attempt}")?;
         if let Some(artifact) = artifact {
             let observation = (|| -> Result<()> {
-                let output = capture(
-                    log,
-                    "AIRLOCK_QVM_LS",
-                    "qvm-ls",
-                    &["--raw-data", "--fields", "XID", domain],
+                let output = Startup::Xid.capture(log, &domain.parse()?,
                     deadline.command_timeout(Duration::from_secs(10))?,
                 )?;
                 ensure!(
@@ -372,11 +312,7 @@ fn wait(
                 );
                 let xid: u32 = std::str::from_utf8(&output.stdout)?.trim().parse()?;
                 crate::hermit::ready(domain, artifact, xid)?;
-                let after = capture(
-                    log,
-                    "AIRLOCK_QVM_LS",
-                    "qvm-ls",
-                    &["--raw-data", "--fields", "XID", domain],
+                let after = Startup::Xid.capture(log, &domain.parse()?,
                     deadline.command_timeout(Duration::from_secs(10))?,
                 )?;
                 ensure!(
@@ -409,7 +345,7 @@ fn wait(
         "{domain} did not report its expected application readiness within {seconds}s",
         seconds = ready.as_secs()
     ))?;
-    supervise(GuestState::Ready, &domain.parse()?, &detail)
+    Runner::startup_checkpoint(GuestState::Ready, &domain.parse()?, &detail)
 }
 
 /// Preserve per-VM boot evidence and report failures through the existing supervisor.
@@ -477,7 +413,7 @@ pub(crate) fn start(request: Ready) -> Result<()> {
         .append(true)
         .open(directory.join(format!("start-{domain}.log")))?;
     let result = (|| {
-        supervise(
+        Runner::startup_checkpoint(
             GuestState::Starting,
             &request.domain,
             &format!("starting {domain}; expecting {expected}"),
@@ -498,7 +434,8 @@ pub(crate) fn start(request: Ready) -> Result<()> {
     })();
     if let Err(error) = &result {
         writeln!(log, "{error:#}")?;
-        let _ = supervise(GuestState::Failed, &request.domain, &format!("{error:#}"));
+        let _ =
+            Runner::startup_checkpoint(GuestState::Failed, &request.domain, &format!("{error:#}"));
     }
     result
 }
@@ -565,14 +502,9 @@ pub(crate) fn start_providers() -> Result<()> {
             failed.push(name);
             continue;
         }
-        let output = capture(
+        let output = Startup::Provider(&topology).capture(
             &mut log,
-            "AIRLOCK_START_QUBE_READY",
-            "airlock-start-qube-ready",
-            &[
-                name.as_str(),
-                topology.to_str().context("non-UTF-8 topology path")?,
-            ],
+            name,
             seconds("AIRLOCK_QUBE_START_TIMEOUT", GUEST_START_SECONDS)?
                 + seconds("AIRLOCK_QUBE_READY_TIMEOUT", GUEST_READY_SECONDS)?
                 + Duration::from_secs(240),

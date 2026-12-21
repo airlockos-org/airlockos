@@ -12,6 +12,7 @@ mod forwarder;
 mod guard;
 
 mod model;
+pub(crate) use model::Node;
 
 use airlock_nix_core::{
     identity::GuestName,
@@ -94,7 +95,7 @@ fn stopping() -> Result<Arc<AtomicBool>> {
     Ok(stop)
 }
 
-fn tool(key: &str, default: &str) -> std::ffi::OsString {
+pub(crate) fn tool(key: &str, default: &str) -> std::ffi::OsString {
     std::env::var_os(key).unwrap_or_else(|| default.into())
 }
 

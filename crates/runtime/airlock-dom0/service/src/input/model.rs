@@ -9,7 +9,7 @@ use std::{
 
 /// A kernel evdev node; unrelated paths must never enter a sender's local command.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Node {
+pub(crate) struct Node {
     // Absolute /dev/input/eventN path validated at discovery, including hotplug removal.
     path: PathBuf,
 }
@@ -24,7 +24,7 @@ impl Node {
     }
 
     /// Borrow the validated path passed to the upstream sender.
-    pub(super) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }

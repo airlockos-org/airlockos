@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -180,14 +179,7 @@ pub(super) fn run(
         !stop.load(Ordering::Relaxed),
         "input discovery was cancelled during initialization"
     );
-    // Forwarder owns live sender children here. Use the direct-child runner;
-    // dom0's general runner assumes sole ownership of process descendants.
-    airlock_nix_core::runtime::process::run(
-        Command::new(notify).arg("--ready"),
-        None,
-        Some(Duration::from_secs(5)),
-    )?
-    .checked("publish completed input discovery")?;
+    crate::process::Runner::input_discovered(notify)?;
 
     while !stop.load(Ordering::Relaxed) {
         let mut fds = [PollFd::new(&socket, PollFlags::IN)];

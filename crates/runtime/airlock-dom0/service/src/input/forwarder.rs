@@ -1,29 +1,17 @@
 //! Own each sender through cancellation and reaping without blocking unrelated hotplug work.
 
 use super::model::Node;
-use airlock_machine_core::services::qrexec::Call;
+use crate::process::InputTransport;
 use airlock_nix_core::identity::GuestName;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 use std::{
     collections::BTreeMap,
     io,
-    os::unix::process::CommandExt,
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::Child,
     thread,
     time::{Duration, Instant},
 };
-
-/// Construct the direct qrexec command addressed to a running input VM by dom0.
-pub(super) fn input_rpc(call: Call) -> String {
-    let service = call.service();
-    let argument = call.argument();
-    if argument.is_empty() {
-        format!("DEFAULT:QUBESRPC {service} dom0")
-    } else {
-        format!("DEFAULT:QUBESRPC {service}+{argument} dom0")
-    }
-}
 
 struct Sender {
     // Unreaped transport leader; cleared only after process-group cancellation and wait.
@@ -102,32 +90,18 @@ impl Device {
 pub(super) struct Forwarder {
     // Policy-selected GUI VM name, supplied as data rather than shell code.
     target: GuestName,
-    // Fixed absolute dom0 Qubes transport selected by system configuration.
-    qrexec: PathBuf,
-    // UTF-8 sender path safely quoted inside qrexec's local command.
-    sender: PathBuf,
+    // Validated transport and local sender paths.
+    transport: InputTransport,
     // Failed attempts and still-owned processes, indexed by their validated event nodes.
     devices: BTreeMap<Node, Device>,
-}
-
-fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 impl Forwarder {
     /// Prepare an empty owner with fixed absolute transport and sender executables.
     pub(super) fn new(target: GuestName, qrexec: PathBuf, sender: PathBuf) -> io::Result<Self> {
-        if !qrexec.is_absolute() || !sender.is_absolute() || sender.to_str().is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "input transport must be absolute and sender must be an absolute UTF-8 path",
-            ));
-        }
-
         Ok(Self {
             target,
-            qrexec,
-            sender,
+            transport: InputTransport::new(qrexec, sender)?,
             devices: BTreeMap::new(),
         })
     }
@@ -142,23 +116,7 @@ impl Forwarder {
         }
 
         self.devices.insert(node.clone(), Device::Failed);
-        let command = format!(
-            "{} {}",
-            quote(self.sender.to_str().expect("validated sender")),
-            quote(node.path().to_str().expect("validated node"))
-        );
-        let child = Command::new(&self.qrexec)
-            .args([
-                "-d",
-                self.target.as_str(),
-                "-l",
-                &command,
-                &input_rpc(Call::InputDevice),
-            ])
-            .stdin(Stdio::null())
-            .process_group(0)
-            .spawn()?;
-
+        let child = self.transport.spawn(&self.target, &node)?;
         eprintln!("forwarding {} to {}", node.path().display(), self.target);
         self.devices
             .insert(node, Device::Forwarding(Sender { child: Some(child) }));

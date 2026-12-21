@@ -4,7 +4,12 @@
 mod boot;
 pub(crate) use boot::guest_unit;
 mod evidence;
+mod input;
 mod maintenance;
+mod sender;
+pub(crate) use sender::InputTransport;
+mod startup;
+pub(crate) use startup::Startup;
 mod setup;
 
 mod observe;
@@ -21,22 +26,14 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     path::PathBuf,
-    process::{Command, ExitStatus, Stdio},
+    process::{ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
 pub use crate::store::ProtocolFailed;
 
-/// Remove ambient staging state before installing the operation's checked environment.
-fn helper(program: &OsStr, args: &[OsString], env: &[(OsString, OsString)]) -> Command {
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .env_remove("AIRLOCK_STAGED_GENERATIONS")
-        .env_remove("AIRLOCK_SETUP_RUN_ID")
-        .envs(env.iter().cloned());
-    command
-}
+mod command;
+use command::helper;
 
 /// The active attempt determines command policy and owns all required evidence.
 #[derive(Clone)]

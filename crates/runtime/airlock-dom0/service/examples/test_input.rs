@@ -3,6 +3,16 @@
 #[path = "../src/input/model.rs"]
 mod model;
 
+// Use the production transport and environment policy with the inert sender.
+mod input {
+    pub(crate) use crate::model::Node;
+}
+
+#[path = "../src/process/command.rs"]
+mod command;
+#[path = "../src/process/sender.rs"]
+mod process;
+
 #[path = "../src/input/forwarder.rs"]
 mod forwarder;
 

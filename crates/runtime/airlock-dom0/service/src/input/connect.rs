@@ -1,12 +1,10 @@
 //! Enable physical forwarding only after the same running GUI VM answers readiness.
 
-use super::{forwarder::input_rpc, tool};
 use crate::process::Runner;
 use airlock_machine_core::{input::Receiver, services::qrexec::Call};
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    ffi::OsString,
     thread,
     time::{Duration, Instant},
 };
@@ -20,14 +18,9 @@ pub(super) fn boot_ready(target: &GuestName, timeout: Option<u64>) -> Result<()>
     let mut delay = Duration::from_millis(500);
     while deadline.is_none_or(|at| Instant::now() < at) {
         let result = (|| -> Result<()> {
-            runner.run(
-                tool("AIRLOCK_INPUT_SYSTEMCTL", "systemctl"),
-                &["start".into(), "airlock-gui-input-connect.service".into()],
-                deadline.map_or(Duration::from_secs(240), |at| {
-                    at.saturating_duration_since(Instant::now())
-                }),
-                &[],
-            )?;
+            runner.connect_input(deadline.map_or(Duration::from_secs(240), |at| {
+                at.saturating_duration_since(Instant::now())
+            }))?;
             check(&runner, target)?;
             Ok(())
         })();
@@ -55,42 +48,9 @@ pub(super) fn boot_ready(target: &GuestName, timeout: Option<u64>) -> Result<()>
     bail!("{target}: boot input readiness timed out: {error}")
 }
 
-/// Invoke a fixed input helper with bounded output and owned process cleanup.
-fn run(
-    runner: &Runner,
-    key: &str,
-    program: &str,
-    arguments: &[&str],
-    seconds: u64,
-) -> Result<String> {
-    runner.run(
-        tool(key, program),
-        &arguments.iter().map(OsString::from).collect::<Vec<_>>(),
-        Duration::from_secs(seconds),
-        &[],
-    )
-}
-
 /// Check running state before reading the current Xen identity; neither query starts a VM.
 fn instance(runner: &Runner, target: &GuestName) -> Result<String> {
-    run(
-        runner,
-        "AIRLOCK_INPUT_QVM_CHECK",
-        "qvm-check",
-        &["--running", target.as_str()],
-        10,
-    )?;
-    let output = runner.capture(
-        tool("AIRLOCK_INPUT_QVM_LS", "qvm-ls"),
-        &[
-            "--raw-data".into(),
-            "--fields".into(),
-            "XID".into(),
-            target.as_str().into(),
-        ],
-        Duration::from_secs(10),
-        &[],
-    )?;
+    let output = runner.input_instance(target)?;
     ensure!(
         !output.limited && output.status.success(),
         "could not read the running {target} instance: {error}",
@@ -124,54 +84,18 @@ pub(super) fn connect(target: &GuestName) -> Result<()> {
 
 /// Address the observed Xen instance's qrexec socket, never a name that could resolve to a replacement.
 fn notify(runner: &Runner, instance: &str, status: Call) -> Result<()> {
-    let rpc = input_rpc(status);
-    run(
-        runner,
-        "AIRLOCK_INPUT_QREXEC",
-        "qrexec-client",
-        &["-d", instance, "-T", "-w", "5", &rpc],
-        15,
-    )?;
+    runner.notify_input(instance, status)?;
     Ok(())
 }
 
 /// Complete discovery and attached-device registration before explicitly releasing this VM's login.
 fn connect_instance(runner: &Runner, target: &GuestName, before: &str) -> Result<()> {
-    run(
-        runner,
-        "AIRLOCK_INPUT_QREXEC",
-        "qrexec-client",
-        &[
-            "-d",
-            target.as_str(),
-            "-T",
-            "-w",
-            "60",
-            &input_rpc(Call::Receiver),
-        ],
-        65,
-    )?;
+    runner.input_receiver(target, true)?;
     let after = instance(runner, target)?;
     ensure!(after == before, "{target} restarted during input readiness");
 
-    run(
-        runner,
-        "AIRLOCK_INPUT_SYSTEMCTL",
-        "systemctl",
-        &["restart", "airlock-gui-input.target"],
-        30,
-    )?;
-    run(
-        runner,
-        "AIRLOCK_INPUT_SYSTEMCTL",
-        "systemctl",
-        &[
-            "is-active",
-            "--quiet",
-            "airlock-gui-input-discovery.service",
-        ],
-        5,
-    )?;
+    runner.restart_input()?;
+    runner.input_active()?;
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut last_error = None;
     loop {
@@ -205,32 +129,9 @@ fn connect_instance(runner: &Runner, target: &GuestName, before: &str) -> Result
 
 /// Observe the daemon and kernel-registered receivers without starting or restarting anything.
 pub(crate) fn check(runner: &Runner, target: &GuestName) -> Result<()> {
-    run(
-        runner,
-        "AIRLOCK_INPUT_SYSTEMCTL",
-        "systemctl",
-        &[
-            "is-active",
-            "--quiet",
-            "airlock-gui-input-discovery.service",
-        ],
-        5,
-    )?;
+    runner.input_active()?;
     let physical = super::discovery::physical()?;
-    let reply = run(
-        runner,
-        "AIRLOCK_INPUT_QREXEC",
-        "qrexec-client",
-        &[
-            "-d",
-            target.as_str(),
-            "-T",
-            "-w",
-            "5",
-            &input_rpc(Call::Receiver),
-        ],
-        10,
-    )?;
+    let reply = runner.input_receiver(target, false)?;
     let receiver: Receiver =
         serde_json::from_str(&reply).context("invalid input receiver observation")?;
     receiver.covers(&physical).map_err(anyhow::Error::msg)

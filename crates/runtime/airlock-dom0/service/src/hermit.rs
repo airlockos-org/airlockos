@@ -608,14 +608,7 @@ pub(crate) fn endpoint_for(
         (connection.service.as_str(), xid),
         (connection.gui.as_str(), u32::from(authority)),
     ] {
-        let output = std::process::Command::new("qvm-prefs")
-            .args(["--", name, "xid"])
-            .output()?;
-        ensure!(
-            output.status.success()
-                && std::str::from_utf8(&output.stdout)?.trim().parse::<u32>()? == expected,
-            "clipboard endpoint domain changed"
-        );
+        crate::process::Runner::check_clipboard_xid(name, expected)?;
     }
     let path = console(&connection.service);
     crate::state::trusted(&path)?;
