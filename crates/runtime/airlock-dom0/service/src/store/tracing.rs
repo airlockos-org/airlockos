@@ -37,8 +37,9 @@ pub(super) fn manifest(pool: &Path, manifest: &GenerationManifest) -> Result<Man
         .closure_hash
         .as_ref()
         .context("generation closure identity missing")?;
-    let directory = pool.join("views/by-closure").join(closure.as_str());
-    pool_path(pool, &directory)?;
+    let files = views::ViewFiles::canonical(pool, closure);
+    let directory = &files.directory;
+    pool_path(pool, directory)?;
     let binding = &store.binding;
     let metadata_image = binding
         .canonical_metadata_image
@@ -48,13 +49,13 @@ pub(super) fn manifest(pool: &Path, manifest: &GenerationManifest) -> Result<Man
         .canonical_object_refs
         .as_deref()
         .context("generation object references missing")?;
-    for (recorded, name) in [
-        (binding.canonical_blob_map.as_path(), "store.blob-map.json"),
-        (metadata_image, "store.erofs"),
-        (object_refs, "object-refs"),
+    for (recorded, expected) in [
+        (binding.canonical_blob_map.as_path(), &files.blob_path),
+        (metadata_image, &files.metadata),
+        (object_refs, &files.object_refs),
     ] {
         ensure!(
-            recorded == directory.join(name),
+            recorded == expected,
             "generation canonical view identity mismatch"
         );
         pool_path(pool, recorded)?;

@@ -173,7 +173,7 @@ pub(super) fn checked_commit(root: &Path, manifest: &GenerationManifest) -> Resu
                 .store
                 .binding
                 .canonical_blob_map
-                .starts_with(logical.join("views/by-closure")),
+                .starts_with(logical.join(super::views::BY_CLOSURE)),
         "transaction names another generation manifest"
     );
     Ok(true)

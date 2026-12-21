@@ -148,7 +148,7 @@ pub(super) fn resolve<'a>(
             }
             Resource::View(directory) => {
                 if !cached_views.contains_key(directory) {
-                    let path = Path::new(directory).join("store.blob-map.json");
+                    let path = views::map_path(Path::new(directory));
                     pool_path(root, &path)?;
                     let map: views::MapRows = read(&path)?;
                     let extents = map.extents;

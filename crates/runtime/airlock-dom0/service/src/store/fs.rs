@@ -409,7 +409,7 @@ pub(super) fn ensure_pool(root: &Path) -> Result<()> {
         "objects/file-indexes",
         "objects/segments",
         "domains",
-        "views/by-closure",
+        super::views::BY_CLOSURE,
         "runtime",
         "running",
         "transactions",

@@ -315,17 +315,13 @@ pub(super) fn refresh_maps(root: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     let mut paths = Vec::new();
-    for directory in children(&root.join("views/by-closure"))? {
+    for directory in children(&root.join(views::BY_CLOSURE))? {
         pool_path(root, &directory)?;
-        paths.push(directory.join("store.blob-map.json"));
+        paths.push(views::map_path(&directory));
     }
     for manifest in records::manifests(root)? {
-        paths.push(
-            manifest
-                .parent()
-                .context("missing generation parent")?
-                .join("store.blob-map.json"),
-        );
+        let generation = manifest.parent().context("missing generation parent")?;
+        paths.push(views::map_path(generation));
     }
     let mut refreshed = Vec::new();
     for path in paths {

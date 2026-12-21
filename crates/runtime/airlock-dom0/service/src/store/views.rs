@@ -1195,18 +1195,41 @@ impl Drop for IndexMapping<'_> {
     }
 }
 
+pub(super) const BY_CLOSURE: &str = "views/by-closure";
+const METADATA: &str = "store.erofs";
+const BLOB_MAP: &str = "store.blob-map.json";
+const OBJECT_REFS: &str = "object-refs";
+
+pub(super) fn map_path(directory: &Path) -> PathBuf {
+    directory.join(BLOB_MAP)
+}
+
 /// Files published together for a closure and checked again before binding a generation.
-struct ViewFiles {
-    // Canonical directory named by the requested closure.
-    directory: PathBuf,
-    // EROFS metadata referencing the external tar stream.
-    metadata: PathBuf,
-    // Physical extent map for the stream.
-    blob_path: PathBuf,
-    // Ordered membership used by pool accounting.
-    object_refs: PathBuf,
-    // Last file published after all three inputs.
+pub(super) struct ViewFiles {
+    /// Canonical directory named by the requested closure.
+    pub(super) directory: PathBuf,
+    /// EROFS metadata referencing the external tar stream.
+    pub(super) metadata: PathBuf,
+    /// Physical extent map for the stream.
+    pub(super) blob_path: PathBuf,
+    /// Ordered membership used by pool accounting.
+    pub(super) object_refs: PathBuf,
+    /// Last file published after all three inputs.
     view_manifest: PathBuf,
+}
+
+impl ViewFiles {
+    /// Derive expected files independently of any paths persisted in a generation.
+    pub(super) fn canonical(root: &Path, identity: &ClosureHash) -> Self {
+        let directory = root.join(BY_CLOSURE).join(identity.as_str());
+        Self {
+            metadata: directory.join(METADATA),
+            blob_path: map_path(&directory),
+            object_refs: directory.join(OBJECT_REFS),
+            view_manifest: directory.join("manifest.json"),
+            directory,
+        }
+    }
 }
 
 fn build_live_index(
@@ -1553,15 +1576,8 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
         .iter()
         .map(|path| path.parse())
         .collect::<Result<Vec<_>, _>>()?;
-    let directory = root.join("views/by-closure").join(identity.as_str());
-    mkdir_all(&directory)?;
-    let files = ViewFiles {
-        metadata: directory.join("store.erofs"),
-        blob_path: directory.join("store.blob-map.json"),
-        object_refs: directory.join("object-refs"),
-        view_manifest: directory.join("manifest.json"),
-        directory,
-    };
+    let files = ViewFiles::canonical(root, &identity);
+    mkdir_all(&files.directory)?;
     let built = if files.metadata.is_file()
         && files.blob_path.is_file()
         && files.object_refs.is_file()
@@ -1610,20 +1626,20 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
     map.certify(&blob_path)?;
     mkdir_all(generation_dir)?;
     for (name, source) in [
-        ("store.erofs", &metadata),
-        ("store.blob-map.json", &blob_path),
-        ("object-refs", &object_refs),
+        (METADATA, &metadata),
+        (BLOB_MAP, &blob_path),
+        (OBJECT_REFS, &object_refs),
     ] {
         let target = generation_dir.join(name);
         remove(&target)?;
         symlink(relative_path(source, generation_dir)?, target)?;
     }
     sync_dir(generation_dir)?;
-    let image = generation_dir.join("store.erofs");
+    let image = generation_dir.join(METADATA);
     let observations = ViewObservations {
         filesystem: Some(Some(view.filesystem)),
         view_dir: Some(Some(directory)),
-        object_refs: Some(Some(generation_dir.join("object-refs"))),
+        object_refs: Some(Some(generation_dir.join(OBJECT_REFS))),
         object_data_bytes: Some(object_data_bytes),
         object_extent_count: Some(Some(extent_count)),
         segment_count: Some(map.segment_count),
@@ -1663,7 +1679,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
                     .into(),
             ),
             canonical_object_refs: Some(object_refs),
-            blob_map: Some(generation_dir.join("store.blob-map.json")),
+            blob_map: Some(generation_dir.join(BLOB_MAP)),
             blob_logical_size: map.details.logical_size.flatten(),
             blob_volume: Some("store-data".into()),
             object_count: Some(u64::try_from(view.object_count)?),

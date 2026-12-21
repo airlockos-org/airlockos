@@ -25,7 +25,7 @@ fn path(root: &Path, target: &Target) -> Result<PathBuf> {
         Target::View(recorded) => {
             let path = PathBuf::from(recorded);
             ensure!(
-                path.parent() == Some(root.join("views/by-closure").as_path()),
+                path.parent() == Some(root.join(super::views::BY_CLOSURE).as_path()),
                 "view cleanup target is outside its namespace"
             );
             component(
@@ -84,7 +84,7 @@ pub(super) fn prepare<'a>(root: &Path, trace: &'a Trace) -> Result<Vec<DeleteReq
         "objects/metadata",
         "objects/blob-metadata",
         "objects/file-indexes",
-        "views/by-closure",
+        super::views::BY_CLOSURE,
         "root-artifacts",
     ] {
         for candidate in children(&root.join(directory))? {
@@ -109,7 +109,7 @@ pub(super) fn prepare<'a>(root: &Path, trace: &'a Trace) -> Result<Vec<DeleteReq
                         Target::FragmentMetadata(name)
                     }
                 }
-                "views/by-closure" => Target::View(
+                super::views::BY_CLOSURE => Target::View(
                     candidate
                         .to_str()
                         .context("non-UTF-8 view identity")?
