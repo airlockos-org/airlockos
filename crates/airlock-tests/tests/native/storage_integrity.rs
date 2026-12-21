@@ -1132,6 +1132,8 @@ fn pool_verification_and_segment_packing_preserve_admission_boundaries() -> Resu
         .env("AIRLOCK_TEST_NIX_EXIT", "1");
     assert!(!common::run(&mut command, None)?.status.success());
     assert!(manifests(&rejected_pool.join("domains"))?.is_empty());
+    let journals = rejected_pool.join("transactions");
+    assert!(!journals.exists() || fs::read_dir(journals)?.next().is_none());
 
     let store = Store::new()?;
     let mut objects = vec![store.system.clone()];

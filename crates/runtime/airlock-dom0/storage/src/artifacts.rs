@@ -1,13 +1,11 @@
 //! Receive artifacts over a policy-controlled channel and publish inactive retained generations.
 //! Negotiation pins reused extents until the validated manifest and its transaction commit.
 
-use super::records::manifest::{
-    GenerationDetails, GenerationKernel, GenerationManifest, GenerationRoot, Retention,
-};
+use super::records::manifest::GenerationManifest;
 use super::{builder, fs::*, pool_cli, records, root, segments, views};
-use airlock_machine_core::model::guest_store_layout;
 use airlock_machine_core::model::{
     GenerationApproval, GenerationProvenance, VerificationEvidence, VerificationReport,
+    guest_store_layout,
 };
 use airlock_nix_core::artifact::{
     self, MAX_MESSAGE,
@@ -599,202 +597,129 @@ fn admit(
         }
     }
     let namespace = super::runtime_namespace(domain);
-    let generation = records::next(root, &namespace)?;
-    let previous = records::current(root, &namespace)?;
-    let system = &source.system;
-    let tx = transaction(&format!("artifact:{domain}:{generation}:{system}"))?;
-    let plan = airlock_deployment_core::storage::generation::Plan::new(
-        generation, previous, true, false, true,
-    )
-    .context("invalid generation plan")?;
-    let mut publication = records::GenerationPublication::begin(root, &namespace, plan, &tx, true)?;
-    let publish = (|| -> Result<(AdmissionReceipt, Option<f64>)> {
-        let directory = publication.directory()?;
-        let target = pool_cli::target(None)?;
-        // All objects and the final manifest have passed validation. Move each
-        // staged segment into the pool once; no package bytes are copied or rehashed.
-        let mut received = BTreeSet::new();
-        let mut groups: BTreeMap<&Path, Vec<segments::ReceivedFragment<'_>>> = BTreeMap::new();
-        for (path, object) in &objects {
-            if reused.contains_key(&object.identity.path)
-                || segments::reusable(root, path)?.is_some()
-            {
-                continue;
-            }
-            let fragment = fragments
-                .get(&object.identity.fragment)
-                .context("missing requested object")?;
-            groups
-                .entry(&fragment.path)
-                .or_default()
-                .push(segments::ReceivedFragment {
-                    logical: path,
-                    offset: fragment.offset,
-                    size: fragment.size,
-                    identity: fragment
-                        .identity
-                        .as_ref()
-                        .context("missing validated fragment")?,
-                });
+    let mut groups: BTreeMap<&Path, Vec<segments::ReceivedFragment<'_>>> = BTreeMap::new();
+    let mut existing = BTreeSet::new();
+    for (path, object) in &objects {
+        if let Some(saved) = segments::reusable(root, path)? {
+            ensure!(
+                object.tree_hash.as_ref() == Some(saved.tree_hash()),
+                "existing object hash mismatch"
+            );
+            existing.insert(path.clone());
+            continue;
         }
-        for (path, fragments) in groups {
-            received.extend(progress::phase("publishing_segment", || {
-                segments::publish_received(root, path, &fragments, &tx, target)
-            })?);
-        }
-        let mut admitted = 0;
-        let mut reused_count = 0;
-        for (path, object) in &objects {
-            if received.contains(path) {
-                admitted += 1;
-            } else {
-                let existing = segments::reusable(root, path)?
-                    .context("validated object was not published")?;
-                ensure!(
-                    object.tree_hash.as_ref() == Some(existing.tree_hash()),
-                    "existing object hash mismatch"
-                );
-                reused_count += 1;
-            }
-            failpoint("artifact-after-object-import")?;
-        }
-        let paths: Vec<_> = objects.keys().cloned().collect();
-        let closure = closure_hash(
-            &paths,
-            system.as_str(),
-            &source.root_source,
-            &source.kernel_name,
+        ensure!(
+            !reused.contains_key(&object.identity.path),
+            "missing pinned object"
         );
-        let views::MaterializedView {
-            store: mut view,
-            created,
-            preparation,
-        } = progress::phase("indexing_closure", || {
-            views::materialize(views::ViewRequest {
-                root,
-                generation_dir: directory,
-                paths: &paths,
-                closure: &closure,
-                transaction: &tx,
-                target,
-                trusted: &paths.iter().cloned().collect(),
-                previous: None,
-                source: source.closure_source.as_ref(),
-                device: guest_store_layout::DEVICE,
-                blob_device: guest_store_layout::BLOB_DEVICE,
-                mountpoint: guest_store_layout::MOUNTPOINT,
-            })
-        })?;
-        view.observations.image_created = Some(Some(created));
-        view.observations.preparation = Some(Some(preparation));
-        let details = GenerationDetails {
-            root: Some(GenerationRoot {
-                source: Some(source.root_source.to_string()),
-                artifact: Some(descriptor.clone()),
-            }),
-            kernel: Some(GenerationKernel {
-                name: source.kernel_name.to_string(),
-            }),
-            approval: Some(GenerationApproval {
-                approved_by: approved_by.to_owned(),
-                source: source.closure_source.to_string(),
-                transport: Some(AdmissionTransport::Qrexec),
-                diagnostics: Default::default(),
-            }),
-            provenance: Some(GenerationProvenance {
+        let fragment = fragments
+            .get(&object.identity.fragment)
+            .context("missing requested object")?;
+        groups
+            .entry(&fragment.path)
+            .or_default()
+            .push(segments::ReceivedFragment {
+                logical: path,
+                offset: fragment.offset,
+                size: fragment.size,
+                identity: fragment
+                    .identity
+                    .as_ref()
+                    .context("missing validated fragment")?,
+            });
+    }
+
+    let total = objects.len();
+    let published = super::admission::Validated {
+        domain: &namespace,
+        system: source.system.clone(),
+        paths: objects.keys().cloned().collect(),
+        root_source: &source.root_source,
+        artifact: descriptor.clone(),
+        kernel: &source.kernel_name,
+        source: source.closure_source.as_ref(),
+        approval: GenerationApproval {
+            approved_by: approved_by.to_owned(),
+            source: source.closure_source.to_string(),
+            transport: Some(AdmissionTransport::Qrexec),
+            diagnostics: Default::default(),
+        },
+        verification: VerificationReport {
+            status: CheckOutcome::Passed,
+            evidence: VerificationEvidence {
+                mode: Some(Some("transferred-artifact".into())),
+                verified_objects: Some(Some(total)),
+                ..VerificationEvidence::default()
+            },
+            diagnostics: Default::default(),
+        },
+        target: pool_cli::target(None)?,
+        previous_index: None,
+        device: guest_store_layout::DEVICE,
+        blob_device: guest_store_layout::BLOB_DEVICE,
+        mountpoint: guest_store_layout::MOUNTPOINT,
+        origin: super::admission::Origin::Transfer {
+            groups,
+            existing,
+            registration: header.build_registration.as_deref(),
+            provenance: GenerationProvenance {
                 source_revision: revision.clone(),
                 lock_hash: source.lock_hash.clone(),
                 artifact_schema: Some(Some(header.schema)),
                 diagnostics: Default::default(),
-            }),
-            verification: Some(VerificationReport {
-                status: CheckOutcome::Passed,
-                evidence: VerificationEvidence {
-                    mode: Some(Some("transferred-artifact".into())),
-                    verified_objects: Some(Some(paths.len())),
-                    ..VerificationEvidence::default()
-                },
-                diagnostics: Default::default(),
-            }),
-            builder: None,
-            build_seed: None,
-            previous_generation: Some(previous.map(GenerationId::try_from).transpose()?),
-            created_at: Some(Some(now())),
-        };
-        let generation_manifest = GenerationManifest::prepared(
-            &namespace,
-            generation,
-            &tx,
-            system.clone(),
-            view,
-            Retention::new(true),
-            details,
-        )?;
-        if let Some(registration) = header.build_registration.as_deref() {
-            atomic(
-                &directory.join("registration"),
-                registration.as_bytes(),
-                0o444,
-            )?;
-        }
-        failpoint("artifact-before-generation-commit")?;
-        let (path, manifest) = publication.commit(generation_manifest)?;
-        let (observed, activated) = publication.confirm_selection(&manifest)?;
-        let package_fragments = fragments
-            .iter()
-            .filter(|(name, _)| name.as_str() != "root.sparse");
-        let traffic = ArtifactTraffic {
-            objects_total: Some(paths.len()),
-            objects_admitted: Some(admitted),
-            objects_reused: Some(reused_count),
-            objects_transferred: Some(package_fragments.clone().count()),
-            payload_bytes_transferred: Some(
-                package_fragments.map(|(_, fragment)| fragment.size).sum(),
-            ),
-            root_reused: Some(root_reused),
-            root_payload_bytes_transferred: Some(
-                fragments
-                    .get("root.sparse")
-                    .map_or(0, |fragment| fragment.size),
-            ),
-            root_logical_bytes: Some(descriptor.as_ref().map(root::Descriptor::logical_bytes)),
-            root_allocated_bytes: root_image
-                .as_ref()
-                .map(fs::metadata)
-                .transpose()?
-                .map(|metadata| metadata.blocks() * 512),
-        };
-        Ok((
-            AdmissionReceipt {
-                schema: GenerationReceiptSchema::Admission,
-                status: CheckStatus::Passed,
-                transport: AdmissionTransport::Qrexec,
-                domain: source.domain.clone(),
-                generation: generation.try_into()?,
-                current_generation: observed.map(GenerationId::try_from).transpose()?,
-                previous_generation: Some(previous.map(GenerationId::try_from).transpose()?),
-                activated,
-                retained: true,
-                manifest: path,
-                system: source.system.clone(),
-                root_source: source.root_source.as_ref().into(),
-                root_artifact: descriptor.clone(),
-                kernel_name: source.kernel_name.to_string(),
-                closure_hash: closure.try_into()?,
-                source_revision: revision,
-                lock_hash: source.lock_hash.clone(),
-                generation_reused: None,
-                traffic,
-                timings: None,
-                diagnostics: Default::default(),
             },
-            Some(validation_seconds),
-        ))
-    })();
-    if publish.is_err() {
-        publication.abort_if_pending()?;
+        },
     }
-    publish
+    .publish(root)?;
+
+    let package_fragments = fragments
+        .iter()
+        .filter(|(name, _)| name.as_str() != "root.sparse");
+    let traffic = ArtifactTraffic {
+        objects_total: Some(total),
+        objects_admitted: Some(published.added),
+        objects_reused: Some(total - published.added),
+        objects_transferred: Some(package_fragments.clone().count()),
+        payload_bytes_transferred: Some(package_fragments.map(|(_, fragment)| fragment.size).sum()),
+        root_reused: Some(root_reused),
+        root_payload_bytes_transferred: Some(
+            fragments
+                .get("root.sparse")
+                .map_or(0, |fragment| fragment.size),
+        ),
+        root_logical_bytes: Some(descriptor.as_ref().map(root::Descriptor::logical_bytes)),
+        root_allocated_bytes: root_image
+            .as_ref()
+            .map(fs::metadata)
+            .transpose()?
+            .map(|metadata| metadata.blocks() * 512),
+    };
+    Ok((
+        AdmissionReceipt {
+            schema: GenerationReceiptSchema::Admission,
+            status: CheckStatus::Passed,
+            transport: AdmissionTransport::Qrexec,
+            domain: source.domain.clone(),
+            generation: published.manifest.generation,
+            current_generation: published.current,
+            previous_generation: Some(published.previous),
+            activated: published.activated,
+            retained: true,
+            manifest: published.path,
+            system: source.system.clone(),
+            root_source: source.root_source.as_ref().into(),
+            root_artifact: descriptor.clone(),
+            kernel_name: source.kernel_name.to_string(),
+            closure_hash: published.closure.try_into()?,
+            source_revision: revision,
+            lock_hash: source.lock_hash.clone(),
+            generation_reused: None,
+            traffic,
+            timings: None,
+            diagnostics: Default::default(),
+        },
+        Some(validation_seconds),
+    ))
 }
 
 /// Exactly one protected admission scope; ordinary guest transfers may omit a candidate binding.

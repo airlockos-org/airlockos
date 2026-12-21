@@ -47,6 +47,8 @@ mod qubes_volume;
 
 mod domain_cli;
 
+mod admission;
+
 mod artifacts;
 
 mod artifact_cli;

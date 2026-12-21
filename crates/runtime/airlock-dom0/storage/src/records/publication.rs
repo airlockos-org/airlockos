@@ -79,6 +79,11 @@ impl<'a> GenerationPublication<'a> {
         Ok(publication)
     }
 
+    /// Immutable generation identity and retention policy for the manifest.
+    pub(crate) fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
     /// Directory for this generation's view links and optional registration.
     pub(crate) fn directory(&self) -> Result<&Path> {
         self.manifest_path

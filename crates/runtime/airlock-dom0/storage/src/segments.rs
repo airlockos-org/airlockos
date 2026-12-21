@@ -36,7 +36,7 @@ mod record;
 
 mod object;
 
-use object::ObjectAdmission;
+pub(super) use object::ObjectAdmission;
 
 pub(super) use object::{ObjectIdentity, ObjectRecord};
 

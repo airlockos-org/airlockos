@@ -730,6 +730,41 @@ fn received_generation_survives_interruption_after_journal_commit() -> Result<()
     Ok(())
 }
 
+/// A transfer into an active local pool shares object placements and reserves
+/// its own generation without changing the independently selected predecessor.
+#[test]
+fn local_and_received_generations_share_publication_and_reuse() -> Result<()> {
+    let store = Store::new()?;
+    let local = store.admit(true)?;
+    let received = common::json(&mut store.receiver(), Some(store.artifact()?))?;
+    assert_eq!(received["generation"], 2);
+    assert_eq!(received["previous_generation"], local["generation"]);
+    assert_eq!(received["current_generation"], local["generation"]);
+    assert_eq!(received["activated"], false);
+    assert_eq!(received["retained"], true);
+    assert_eq!(received["objects_admitted"], 0);
+    assert_eq!(received["objects_reused"], 1);
+
+    let domain = store.pool.join("domains/usr-home-runtime-store");
+    for (number, active) in [(1, true), (2, false)] {
+        let manifest = read(domain.join(format!("generations/{number}/manifest.json")))?;
+        let id = manifest["transaction"]
+            .as_str()
+            .context("missing transaction")?;
+        let journal = read(store.pool.join(format!("transactions/{id}.json")))?;
+        assert_eq!(journal["generation"], number);
+        assert_eq!(journal["status"], "committed");
+        assert_eq!(journal["activation_requested"], active);
+        assert_eq!(journal["activated"], active);
+    }
+    store.run(&["pool", "recover", "--pool-root", store.pool_text()])?;
+    assert_eq!(
+        fs::read_link(domain.join("current"))?,
+        Path::new("generations/1")
+    );
+    Ok(())
+}
+
 /// A full artifact is retained without changing the selected generation.
 #[test]
 fn full_artifact_is_retained_inactive() -> Result<()> {

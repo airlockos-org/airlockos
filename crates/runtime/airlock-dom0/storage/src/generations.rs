@@ -3,10 +3,7 @@
 
 use super::records::{
     RetirementEvidence, RetirementReceipt, RetirementStatus,
-    manifest::{
-        GenerationDetails, GenerationKernel, GenerationManifest, GenerationRoot, Retention,
-        StoreView,
-    },
+    manifest::{GenerationManifest, GenerationRoot, Retention, StoreView},
 };
 use super::{
     GenerationMatch, GenerationMatchOutcome, GenerationMatchSchema, fs::*, records, root, segments,
@@ -167,32 +164,7 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
     let namespace = PoolNamespace::new(args.domain)?;
     entry(args.system)?;
 
-    let artifact = if args.root_source.is_empty() {
-        None
-    } else {
-        Some(root::admit(
-            root,
-            Path::new(args.root_source),
-            args.physical,
-        )?)
-    };
-
-    let generation = records::next(root, args.domain)?;
-    let previous = records::current(root, args.domain)?;
-    let transaction = transaction(&format!("{}:{generation}:{}", args.domain, args.system))?;
-    let plan = airlock_deployment_core::storage::generation::Plan::new(
-        generation,
-        previous,
-        false,
-        args.activate,
-        args.retain,
-    )
-    .context("invalid generation plan")?;
-    let mut publication =
-        records::GenerationPublication::begin(root, args.domain, plan, &transaction, false)?;
-    let generation_dir = publication.directory()?;
-    failpoint("admit-after-tx-create")?;
-
+    let system = args.system.parse()?;
     let paths = store_paths(args.source, args.system)?;
     let mut cached = std::collections::BTreeMap::new();
     if args.verification == "incremental" {
@@ -224,86 +196,59 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
     )?;
     let verification_seconds = started.elapsed().as_secs_f64();
 
-    let started = Instant::now();
-    let (admitted, reused) = super::progress::phase(
-        &format!("{domain}: admitting objects", domain = args.domain),
-        || {
-            let mut admitted = Vec::new();
-            let mut reused = Vec::new();
+    let artifact = if args.root_source.is_empty() {
+        None
+    } else {
+        Some(root::admit(
+            root,
+            Path::new(args.root_source),
+            args.physical,
+        )?)
+    };
 
-            for (index, path) in paths.iter().enumerate() {
-                super::progress::detail(&format!(
-                    "{index}/{total} objects, {added} added, {reused} reused | {path}",
-                    total = paths.len(),
-                    added = admitted.len(),
-                    reused = reused.len()
-                ));
-                let value = match cached.get(path) {
-                    Some(value) => value.clone(),
-                    None => segments::admit(
-                        root,
-                        path,
-                        args.physical,
-                        &transaction,
-                        args.segment_target,
-                    )?,
-                };
-                if value.admitted {
-                    admitted.push(value);
-                } else {
-                    reused.push(value);
-                }
-            }
-
-            super::progress::detail(&format!(
-                "{total}/{total} objects, {added} added, {reused} reused",
-                total = paths.len(),
-                added = admitted.len(),
-                reused = reused.len()
-            ));
-            Ok((admitted, reused))
+    let total = paths.len();
+    let published = super::admission::Validated {
+        domain: args.domain,
+        system,
+        paths,
+        root_source: args.root_source,
+        artifact,
+        kernel: args.kernel,
+        source: args.source_identity,
+        approval: GenerationApproval {
+            approved_by: args.approved_by.into(),
+            source: args.approval_source.into(),
+            transport: None,
+            diagnostics: Default::default(),
         },
-    )?;
-    let admission_seconds = started.elapsed().as_secs_f64();
-
-    let closure = closure_hash(&paths, args.system, args.root_source, args.kernel);
-
-    let started = Instant::now();
-    let views::MaterializedView {
-        store: view,
-        created: view_created,
-        preparation,
-    } = super::progress::phase(
-        &format!("{domain}: preparing storage index", domain = args.domain),
-        || {
-            views::materialize(views::ViewRequest {
-                root,
-                generation_dir,
-                paths: &paths,
-                closure: &closure,
-                transaction: &transaction,
-                target: args.segment_target,
-                trusted: &cached.keys().cloned().collect(),
-                previous: args.previous_index,
-                source: args.source_identity,
-                device: args.device,
-                blob_device: args.blob_device,
-                mountpoint: args.mountpoint,
-            })
+        verification: verified,
+        target: args.segment_target,
+        previous_index: args.previous_index,
+        device: args.device,
+        blob_device: args.blob_device,
+        mountpoint: args.mountpoint,
+        origin: super::admission::Origin::Local {
+            physical: args.physical,
+            activate: args.activate,
+            retain: args.retain,
+            cached,
         },
-    )?;
+    }
+    .publish(root)?;
 
+    let manifest = published.manifest;
+    let generation = manifest.generation;
+    let view = &manifest.store;
     let timings = AdmissionTimings {
-        preparation,
+        preparation: published.preparation,
         object_verification_seconds: verification_seconds,
-        object_admission_seconds: admission_seconds,
-        view_preparation_seconds: started.elapsed().as_secs_f64(),
+        object_admission_seconds: published.object_seconds,
+        view_preparation_seconds: published.view_seconds,
     };
     let canonical_view_image = view
         .canonical_image
         .clone()
         .context("missing canonical image")?;
-    let view_size = fs::metadata(&canonical_view_image)?.len();
     let view_backend = view
         .view_backend
         .clone()
@@ -317,39 +262,8 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
     let image = view.image.clone().context("missing generation image")?;
     let blob_volume = view.blob_volume.clone();
 
-    let details = GenerationDetails {
-        root: Some(GenerationRoot {
-            source: Some(args.root_source.into()),
-            artifact: Some(artifact),
-        }),
-        kernel: Some(GenerationKernel {
-            name: args.kernel.into(),
-        }),
-        approval: Some(GenerationApproval {
-            approved_by: args.approved_by.into(),
-            source: args.approval_source.into(),
-            transport: None,
-            diagnostics: Default::default(),
-        }),
-        provenance: None,
-        verification: Some(verified),
-        builder: None,
-        build_seed: None,
-        previous_generation: Some(previous.map(TryInto::try_into).transpose()?),
-        created_at: Some(Some(now())),
-    };
-    let manifest = GenerationManifest::prepared(
-        args.domain,
-        generation,
-        &transaction,
-        args.system.parse()?,
-        view,
-        Retention::new(args.retain),
-        details,
-    )?;
-    let (manifest_path, manifest) = publication.commit(manifest)?;
-    let (observed, activated) = publication.confirm_selection(&manifest)?;
-
+    let admitted = published.admitted;
+    let reused = published.reused;
     let read_only = manifest.store.read_only;
     let admitted_count = admitted.len().try_into()?;
     let reused_count = reused.len().try_into()?;
@@ -357,9 +271,9 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         view: (&manifest.store).into(),
         status: Some(CheckStatus::Passed),
         timings: Some(timings),
-        previous_generation: Some(previous.map(TryInto::try_into).transpose()?),
-        current_generation: Some(observed.map(TryInto::try_into).transpose()?),
-        activated: Some(activated),
+        previous_generation: Some(published.previous),
+        current_generation: Some(published.current),
+        activated: Some(published.activated),
         retained: Some(args.retain),
         verification: Some(manifest.details.verification),
         store: Some(manifest.store),
@@ -382,7 +296,7 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         schema: Some(airlock_nix_core::admission::GenerationReceiptSchema::Admission),
         domain: namespace,
         identity: crate::model::StorageIdentity {
-            generation: generation.try_into()?,
+            generation,
             system: args.system.into(),
             root_source: args.root_source.into(),
             source: args.source_identity.into(),
@@ -393,23 +307,23 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
             mountpoint: args.mountpoint.into(),
             view_backend,
         },
-        manifest: manifest_path,
+        manifest: published.path,
         metadata_image,
         blob_map,
         blob_logical_size,
-        closure_hash: closure,
+        closure_hash: published.closure,
         approval_source: None,
         view_image: Some(image.clone()),
         image: Some(image),
         blob_volume,
-        view_created,
+        view_created: published.created,
         measurements: GenerationMeasurements {
             objects: crate::model::GenerationObjectCounts {
-                objects_total: Some(Some(paths.len().try_into()?)),
+                objects_total: Some(Some(total.try_into()?)),
                 objects_admitted: Some(admitted_count),
                 objects_reused: Some(Some(reused_count)),
             },
-            view_size: Some(view_size),
+            view_size: Some(published.view_size),
             root_image: None,
             root_artifact: Some(
                 manifest
