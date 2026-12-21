@@ -923,6 +923,50 @@ pub(super) struct RecoveryReport {
     refreshed_blob_maps: Vec<PathBuf>,
 }
 
+/// An uncommitted directory may predate its manifest. Once present, the manifest
+/// must identify this exact abandoned admission before recovery can remove it.
+fn incomplete_generation<'a>(
+    root: &Path,
+    domain: &'a Path,
+    path: &Path,
+    protected: &BTreeSet<(String, u64)>,
+    aborted_ids: &BTreeSet<String>,
+) -> Result<Option<(&'a str, u64)>> {
+    let manifest_path = path.join("manifest.json");
+    let manifest = if manifest_path.try_exists()? {
+        let manifest: GenerationManifest = read(&manifest_path)?;
+        if records::checked_commit(root, &manifest)? {
+            return Ok(None);
+        }
+        Some(manifest)
+    } else {
+        None
+    };
+    let name = domain
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid generation domain")?;
+    let generation = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid generation id")?
+        .parse()?;
+    ensure!(
+        !protected.contains(&(name.to_owned(), generation)),
+        "recovery cannot discard a selected or running generation"
+    );
+    if let Some(manifest) = &manifest {
+        ensure!(
+            manifest.status == ManifestStatus::Prepared
+                && manifest.domain == name
+                && manifest.generation.get() == generation
+                && aborted_ids.contains(&manifest.transaction),
+            "damaged generation is not an unfinished admission"
+        );
+    }
+    Ok(Some((name, generation)))
+}
+
 pub(super) fn recover(root: &Path) -> Result<RecoveryReport> {
     let mut protected: BTreeSet<(String, u64)> = records::running_refs(root)?
         .into_iter()
@@ -1034,40 +1078,9 @@ pub(super) fn recover(root: &Path) -> Result<RecoveryReport> {
         }
         for path in children(&domain.join("generations"))? {
             pool_path(root, &path)?;
-            let manifest_path = path.join("manifest.json");
-            let manifest: Option<GenerationManifest> = if manifest_path.try_exists()? {
-                Some(read(&manifest_path)?)
-            } else {
-                None
-            };
-            if !manifest
-                .as_ref()
-                .map(|manifest| records::checked_commit(root, manifest))
-                .transpose()?
-                .unwrap_or(false)
+            if let Some((name, generation)) =
+                incomplete_generation(root, &domain, &path, &protected, &aborted_ids)?
             {
-                let name = domain
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .context("invalid generation domain")?;
-                let generation = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .context("invalid generation id")?
-                    .parse()?;
-                ensure!(
-                    !protected.contains(&(name.to_owned(), generation)),
-                    "recovery cannot discard a selected or running generation"
-                );
-                if let Some(manifest) = &manifest {
-                    ensure!(
-                        manifest.status == ManifestStatus::Prepared
-                            && manifest.domain == name
-                            && manifest.generation.get() == generation
-                            && aborted_ids.contains(&manifest.transaction),
-                        "damaged generation is not an unfinished admission"
-                    );
-                }
                 records::forget(root, name, generation, "incomplete-admission")?;
                 removed.push(path);
             }
