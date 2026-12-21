@@ -1132,20 +1132,344 @@ impl Drop for IndexMapping<'_> {
     }
 }
 
-pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> {
+/// Files published together for a closure and checked again before binding a generation.
+struct ViewFiles {
+    // Canonical directory named by the requested closure.
+    directory: PathBuf,
+    // EROFS metadata referencing the external tar stream.
+    metadata: PathBuf,
+    // Physical extent map for the stream.
+    blob_path: PathBuf,
+    // Ordered membership used by pool accounting.
+    object_refs: PathBuf,
+    // Last file published after all three inputs.
+    view_manifest: PathBuf,
+}
+
+fn build_view(
+    request: &ViewRequest<'_>,
+    identity: &ClosureHash,
+    files: &ViewFiles,
+) -> Result<IndexPreparation> {
     let ViewRequest {
         root,
-        generation_dir,
         paths,
         closure,
         transaction,
         target,
         trusted,
         previous,
+        ..
+    } = *request;
+    let ViewFiles {
+        directory,
+        metadata,
+        blob_path,
+        object_refs,
+        view_manifest,
+    } = files;
+
+    if let Some(previous) = previous.filter(|_| !image_build()) {
+        verified_attachment(root, previous)?;
+    }
+    let order: Vec<_> = paths
+        .iter()
+        .map(|path| entry(path).map(str::to_owned))
+        .collect::<Result<_>>()?;
+    // Finish the only append before taking per-segment snapshots. The caller
+    // holds pool exclusion throughout assembly, so these observations stay valid.
+    let eof = segments::eof(root, transaction, target)?;
+    let mut reused = 0;
+    let mut items = Vec::new();
+    let mut segments = BTreeMap::new();
+    let mut logical = 0u64;
+    super::progress::detail("Assembling object map");
+    let mut mapping = airlock_nix_core::runtime::progress::Span::start("assembling_object_map");
+    for name in order
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(".tar-eof"))
+    {
+        let fragment;
+        let record = if name == ".tar-eof" {
+            &eof
+        } else {
+            fragment = read::<segments::FragmentRecord>(&segments::object_metadata(root, name)?)?;
+            &fragment
+        };
+        let extent = record.extent(root, name, !trusted.contains(&format!("/nix/store/{name}")))?;
+        ensure!(
+            extent.size % 512 == 0 && extent.segment_offset % 512 == 0,
+            "object extent not tar aligned"
+        );
+        if let std::collections::btree_map::Entry::Vacant(slot) =
+            segments.entry(extent.segment_id.clone())
+        {
+            let segment_meta = segments::SegmentHeader::load(root, &extent.segment_id)?;
+            slot.insert(MapSegment {
+                id: extent.segment_id.clone(),
+                blob: extent.segment_blob.clone(),
+                size: fs::metadata(&extent.segment_blob)?.len(),
+                status: segment_meta.status,
+                extensions: BTreeMap::new(),
+            });
+        }
+        items.push(MapExtent {
+            logical_offset: logical,
+            segment_id: extent.segment_id,
+            segment_blob: extent.segment_blob,
+            segment_offset: extent.segment_offset,
+            length: extent.size,
+            object: name.to_owned(),
+            object_sha256: extent.sha256,
+        });
+        logical = logical
+            .checked_add(extent.size)
+            .context("logical size overflow")?;
+        let mut metrics = airlock_nix_core::runtime::progress::Metrics::default();
+        metrics.objects_completed = Some(items.len() as u64);
+        metrics.objects_total = Some((order.len() + 1) as u64);
+        metrics.segments_read = Some(segments.len() as u64);
+        mapping.update(metrics);
+    }
+
+    mapping.complete();
+
+    let placements = BlobMap {
+        extents: items,
+        segment_count: Some(segments.len()),
+        segments: Some(segments.into_values().collect()),
+        refreshed_at: None,
+        _legacy_blob: (),
+        details: MapDetails {
+            schema: Some(Some("airlock.closure-store.blob-map.v1".into())),
+            closure_hash: Some(Some(identity.clone())),
+            filesystem: Some(Some("erofs".into())),
+            view_backend: Some(Some(guest_store_layout::BACKEND.into())),
+            external_data_format: Some(Some("posix-tar-index".into())),
+            metadata_image: Some(Some(metadata.clone())),
+            logical_size: Some(Some(logical)),
+            object_count: Some(Some(order.len())),
+            object_data_bytes: Some(Some(logical - 1024)),
+            objects: Some(Some(order.clone())),
+        },
+        extensions: Default::default(),
+    };
+    // Host receipts hash the file bytes, so retain the established sorted encoding.
+    let map = serde_json::to_value(&placements)?;
+    let temporary_metadata = tempfile::NamedTempFile::new_in(directory)?.into_temp_path();
+    let started = std::time::Instant::now();
+    // A VM's system/generation identify its manifest, but do not alter these EROFS bytes.
+    let image_key = image_build()
+        .then(|| cache::layout_hash(&placements.logical_layout()?))
+        .transpose()?;
+    let shared = match &image_key {
+        Some(key) => {
+            super::image_cache::index(key, &temporary_metadata)?
+                || reuse_image_index(key, &temporary_metadata)?
+        }
+        None => false,
+    };
+    if shared {
+        super::progress::detail("Reusing verified shared EROFS index");
+    } else if !image_build() {
+        // Reassemble only file metadata. The external data map contains
+        // exactly this closure, including after replacements and removals.
+        // Cached headers avoid rereading unchanged package fragments and
+        // building temporary loop/device-mapper devices for index input.
+        let mut source = tempfile::NamedTempFile::new_in(root.join("tmp"))?;
+        {
+            let mut archive = tar::Builder::new(std::io::BufWriter::new(source.as_file_mut()));
+            let mut indexing =
+                airlock_nix_core::runtime::progress::Span::start("assembling_file_index");
+            for (completed, item) in placements.extents.iter().enumerate() {
+                let mut metrics = airlock_nix_core::runtime::progress::Metrics::default();
+                metrics.objects_completed = Some(completed as u64);
+                metrics.objects_total = Some(order.len() as u64);
+                metrics.indexes_reused = Some(reused as u64);
+                indexing.update(metrics);
+                if item.object == ".tar-eof" {
+                    continue;
+                }
+                let entries = segments::index(root, &item.object)?;
+                reused += 1;
+                airlock_nix_core::artifact::fragment::append_index(
+                    &mut archive,
+                    &entries,
+                    &item.object,
+                    item.logical_offset,
+                    item.length,
+                )?;
+            }
+            archive.into_inner()?.flush()?;
+            let mut metrics = airlock_nix_core::runtime::progress::Metrics::default();
+            metrics.objects_completed = Some(order.len() as u64);
+            metrics.objects_total = Some(order.len() as u64);
+            metrics.indexes_reused = Some(reused as u64);
+            indexing.update(metrics);
+            indexing.complete();
+        }
+        command(
+            &tool("mkfs.erofs", "AIRLOCK_MKFS_EROFS"),
+            &[
+                "--quiet",
+                "--tar=ddtaridx",
+                temporary_metadata
+                    .to_str()
+                    .context("invalid metadata path")?,
+                source
+                    .path()
+                    .to_str()
+                    .context("invalid index source path")?,
+            ],
+            None,
+        )?;
+    } else {
+        let mut temporary = tempfile::NamedTempFile::new_in(root.join("tmp"))?;
+        let source_mode = std::env::var("AIRLOCK_CLOSURE_STORE_INDEX_SOURCE")
+            .unwrap_or_else(|_| "auto".to_owned());
+        ensure!(
+            ["auto", "file", "dm"].contains(&source_mode.as_str()),
+            "invalid index source mode"
+        );
+
+        let name = format!(
+            "airlock-build-{closure}-{transaction}",
+            closure = &closure[..16],
+            transaction = &transaction[..8]
+        );
+        let use_dm =
+            source_mode == "dm" || (source_mode == "auto" && rustix::process::geteuid().is_root());
+        let mut mapping = if use_dm {
+            Some(IndexMapping::new(
+                root,
+                &name,
+                blob_path,
+                &MapLabels {
+                    closure_hash: placements.details.closure_hash.clone().flatten(),
+                    segments: placements.segments.clone(),
+                },
+                &placements.extents,
+            )?)
+        } else {
+            None
+        };
+        let dm_view = if use_dm {
+            match attach_geometry(root, &name, logical, &placements.extents) {
+                Ok(value) => Some(value),
+                Err(error) if source_mode == "dm" => return Err(error),
+                Err(error) => {
+                    mapping
+                        .as_mut()
+                        .context("missing index pin")?
+                        .release()
+                        .with_context(|| format!("index mapper setup failed: {error:#}"))?;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if dm_view.is_none() {
+            reconstruct(root, logical, &placements.extents, temporary.path())?;
+            temporary.flush()?;
+        }
+
+        let source = dm_view
+            .as_ref()
+            .map(|view| view.device.clone())
+            .unwrap_or_else(|| temporary.path().to_string_lossy().into_owned());
+        let mut args = vec!["--quiet".to_owned(), "--tar=i".to_owned()];
+        if let Some(key) = &image_key {
+            args.extend([
+                "-T".into(),
+                "1".into(),
+                "-U".into(),
+                format!(
+                    "{first}-{second}-{third}-{fourth}-{fifth}",
+                    first = &key[..8],
+                    second = &key[8..12],
+                    third = &key[12..16],
+                    fourth = &key[16..20],
+                    fifth = &key[20..32]
+                ),
+            ]);
+        }
+        args.extend([temporary_metadata.to_string_lossy().into_owned(), source]);
+
+        super::progress::detail("Building EROFS metadata index");
+        let result = command(
+            &tool("mkfs.erofs", "AIRLOCK_MKFS_EROFS"),
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            None,
+        );
+        let cleanup = mapping.as_mut().map(IndexMapping::release).transpose();
+        result?;
+        cleanup?;
+    }
+
+    let reused = if shared { paths.len() } else { reused };
+
+    let preparation = IndexPreparation {
+        index_reused_objects: reused,
+        index_new_objects: paths.len() - reused,
+        index_build_seconds: started.elapsed().as_secs_f64(),
+    };
+    failpoint("view-after-metadata-build")?;
+    airlock_fs::replace_prepared(
+        metadata,
+        airlock_fs::ParentSymlinks::Reject,
+        fs::Permissions::from_mode(0o444),
+        temporary_metadata,
+        || failpoint("view-before-metadata-directory-sync").map_err(std::io::Error::other),
+    )?;
+
+    write(blob_path, &map, 0o444)?;
+    atomic(
+        object_refs,
+        format!("{}\n", order.join("\n")).as_bytes(),
+        0o444,
+    )?;
+    failpoint("view-after-metadata-publish")?;
+    write(
+        view_manifest,
+        &CanonicalView {
+            schema: ViewSchema::V1,
+            closure_hash: identity.clone(),
+            filesystem: "erofs".into(),
+            view_backend: guest_store_layout::BACKEND.into(),
+            external_data_format: "posix-tar-index".into(),
+            metadata_image: metadata.clone(),
+            blob_map: blob_path.clone(),
+            object_refs: object_refs.clone(),
+            object_count: order.len(),
+            object_data_bytes: logical - 1024,
+            read_only: true,
+            image_contains_materialized_store_copy: false,
+            index_depth: 0,
+        },
+        0o644,
+    )?;
+    sync_dir(directory)?;
+    if let Some(key) = image_key {
+        remember_image_index(key, metadata)?;
+    }
+
+    Ok(preparation)
+}
+
+pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> {
+    let ViewRequest {
+        root,
+        generation_dir,
+        paths,
+        closure,
+        target,
         source,
         device,
         blob_device,
         mountpoint,
+        ..
     } = request;
     let identity: ClosureHash = closure.parse()?;
     let store_paths = paths
@@ -1154,309 +1478,31 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
         .collect::<Result<Vec<_>, _>>()?;
     let directory = root.join("views/by-closure").join(identity.as_str());
     mkdir_all(&directory)?;
-    let metadata = directory.join("store.erofs");
-    let blob_path = directory.join("store.blob-map.json");
-    let object_refs = directory.join("object-refs");
-    let view_manifest = directory.join("manifest.json");
-
-    let mut created = false;
-    let mut preparation = IndexPreparation::default();
-    if !metadata.is_file()
-        || !blob_path.is_file()
-        || !object_refs.is_file()
-        || !view_manifest.is_file()
+    let files = ViewFiles {
+        metadata: directory.join("store.erofs"),
+        blob_path: directory.join("store.blob-map.json"),
+        object_refs: directory.join("object-refs"),
+        view_manifest: directory.join("manifest.json"),
+        directory,
+    };
+    let built = if files.metadata.is_file()
+        && files.blob_path.is_file()
+        && files.object_refs.is_file()
+        && files.view_manifest.is_file()
     {
-        let depth = 0;
-        if let Some(previous) = previous.filter(|_| !image_build()) {
-            verified_attachment(root, previous)?;
-        }
-        let order: Vec<_> = paths
-            .iter()
-            .map(|path| entry(path).map(str::to_owned))
-            .collect::<Result<_>>()?;
-        // Finish the only append before taking per-segment snapshots. The caller
-        // holds pool exclusion throughout assembly, so these observations stay valid.
-        let eof = segments::eof(root, transaction, target)?;
-        let mut reused = 0;
-        let mut items = Vec::new();
-        let mut segments = BTreeMap::new();
-        let mut logical = 0u64;
-        super::progress::detail("Assembling object map");
-        let mut mapping = airlock_nix_core::runtime::progress::Span::start("assembling_object_map");
-        for name in order
-            .iter()
-            .map(String::as_str)
-            .chain(std::iter::once(".tar-eof"))
-        {
-            let fragment;
-            let record = if name == ".tar-eof" {
-                &eof
-            } else {
-                fragment =
-                    read::<segments::FragmentRecord>(&segments::object_metadata(root, name)?)?;
-                &fragment
-            };
-            let extent =
-                record.extent(root, name, !trusted.contains(&format!("/nix/store/{name}")))?;
-            ensure!(
-                extent.size % 512 == 0 && extent.segment_offset % 512 == 0,
-                "object extent not tar aligned"
-            );
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                segments.entry(extent.segment_id.clone())
-            {
-                let segment_meta = segments::SegmentHeader::load(root, &extent.segment_id)?;
-                slot.insert(MapSegment {
-                    id: extent.segment_id.clone(),
-                    blob: extent.segment_blob.clone(),
-                    size: fs::metadata(&extent.segment_blob)?.len(),
-                    status: segment_meta.status,
-                    extensions: BTreeMap::new(),
-                });
-            }
-            items.push(MapExtent {
-                logical_offset: logical,
-                segment_id: extent.segment_id,
-                segment_blob: extent.segment_blob,
-                segment_offset: extent.segment_offset,
-                length: extent.size,
-                object: name.to_owned(),
-                object_sha256: extent.sha256,
-            });
-            logical = logical
-                .checked_add(extent.size)
-                .context("logical size overflow")?;
-            let mut metrics = airlock_nix_core::runtime::progress::Metrics::default();
-            metrics.objects_completed = Some(items.len() as u64);
-            metrics.objects_total = Some((order.len() + 1) as u64);
-            metrics.segments_read = Some(segments.len() as u64);
-            mapping.update(metrics);
-        }
+        None
+    } else {
+        Some(build_view(&request, &identity, &files)?)
+    };
 
-        mapping.complete();
-
-        let placements = BlobMap {
-            extents: items,
-            segment_count: Some(segments.len()),
-            segments: Some(segments.into_values().collect()),
-            refreshed_at: None,
-            _legacy_blob: (),
-            details: MapDetails {
-                schema: Some(Some("airlock.closure-store.blob-map.v1".into())),
-                closure_hash: Some(Some(identity.clone())),
-                filesystem: Some(Some("erofs".into())),
-                view_backend: Some(Some(guest_store_layout::BACKEND.into())),
-                external_data_format: Some(Some("posix-tar-index".into())),
-                metadata_image: Some(Some(metadata.clone())),
-                logical_size: Some(Some(logical)),
-                object_count: Some(Some(order.len())),
-                object_data_bytes: Some(Some(logical - 1024)),
-                objects: Some(Some(order.clone())),
-            },
-            extensions: Default::default(),
-        };
-        // Host receipts hash the file bytes, so retain the established sorted encoding.
-        let map = serde_json::to_value(&placements)?;
-        let temporary_metadata = tempfile::NamedTempFile::new_in(&directory)?.into_temp_path();
-        let started = std::time::Instant::now();
-        // A VM's system/generation identify its manifest, but do not alter these EROFS bytes.
-        let image_key = image_build()
-            .then(|| cache::layout_hash(&placements.logical_layout()?))
-            .transpose()?;
-        let shared = match &image_key {
-            Some(key) => {
-                super::image_cache::index(key, &temporary_metadata)?
-                    || reuse_image_index(key, &temporary_metadata)?
-            }
-            None => false,
-        };
-        if shared {
-            super::progress::detail("Reusing verified shared EROFS index");
-        } else if !image_build() {
-            // Reassemble only file metadata. The external data map contains
-            // exactly this closure, including after replacements and removals.
-            // Cached headers avoid rereading unchanged package fragments and
-            // building temporary loop/device-mapper devices for index input.
-            let mut source = tempfile::NamedTempFile::new_in(root.join("tmp"))?;
-            {
-                let mut archive = tar::Builder::new(std::io::BufWriter::new(source.as_file_mut()));
-                let mut indexing =
-                    airlock_nix_core::runtime::progress::Span::start("assembling_file_index");
-                for (completed, item) in placements.extents.iter().enumerate() {
-                    let mut metrics = airlock_nix_core::runtime::progress::Metrics::default();
-                    metrics.objects_completed = Some(completed as u64);
-                    metrics.objects_total = Some(order.len() as u64);
-                    metrics.indexes_reused = Some(reused as u64);
-                    indexing.update(metrics);
-                    if item.object == ".tar-eof" {
-                        continue;
-                    }
-                    let entries = segments::index(root, &item.object)?;
-                    reused += 1;
-                    airlock_nix_core::artifact::fragment::append_index(
-                        &mut archive,
-                        &entries,
-                        &item.object,
-                        item.logical_offset,
-                        item.length,
-                    )?;
-                }
-                archive.into_inner()?.flush()?;
-                let mut metrics = airlock_nix_core::runtime::progress::Metrics::default();
-                metrics.objects_completed = Some(order.len() as u64);
-                metrics.objects_total = Some(order.len() as u64);
-                metrics.indexes_reused = Some(reused as u64);
-                indexing.update(metrics);
-                indexing.complete();
-            }
-            command(
-                &tool("mkfs.erofs", "AIRLOCK_MKFS_EROFS"),
-                &[
-                    "--quiet",
-                    "--tar=ddtaridx",
-                    temporary_metadata
-                        .to_str()
-                        .context("invalid metadata path")?,
-                    source
-                        .path()
-                        .to_str()
-                        .context("invalid index source path")?,
-                ],
-                None,
-            )?;
-        } else {
-            let mut temporary = tempfile::NamedTempFile::new_in(root.join("tmp"))?;
-            let source_mode = std::env::var("AIRLOCK_CLOSURE_STORE_INDEX_SOURCE")
-                .unwrap_or_else(|_| "auto".to_owned());
-            ensure!(
-                ["auto", "file", "dm"].contains(&source_mode.as_str()),
-                "invalid index source mode"
-            );
-
-            let name = format!(
-                "airlock-build-{closure}-{transaction}",
-                closure = &closure[..16],
-                transaction = &transaction[..8]
-            );
-            let use_dm = source_mode == "dm"
-                || (source_mode == "auto" && rustix::process::geteuid().is_root());
-            let mut mapping = if use_dm {
-                Some(IndexMapping::new(
-                    root,
-                    &name,
-                    &blob_path,
-                    &MapLabels {
-                        closure_hash: placements.details.closure_hash.clone().flatten(),
-                        segments: placements.segments.clone(),
-                    },
-                    &placements.extents,
-                )?)
-            } else {
-                None
-            };
-            let dm_view = if use_dm {
-                match attach_geometry(root, &name, logical, &placements.extents) {
-                    Ok(value) => Some(value),
-                    Err(error) if source_mode == "dm" => return Err(error),
-                    Err(error) => {
-                        mapping
-                            .as_mut()
-                            .context("missing index pin")?
-                            .release()
-                            .with_context(|| format!("index mapper setup failed: {error:#}"))?;
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            if dm_view.is_none() {
-                reconstruct(root, logical, &placements.extents, temporary.path())?;
-                temporary.flush()?;
-            }
-
-            let source = dm_view
-                .as_ref()
-                .map(|view| view.device.clone())
-                .unwrap_or_else(|| temporary.path().to_string_lossy().into_owned());
-            let mut args = vec!["--quiet".to_owned(), "--tar=i".to_owned()];
-            if let Some(key) = &image_key {
-                args.extend([
-                    "-T".into(),
-                    "1".into(),
-                    "-U".into(),
-                    format!(
-                        "{first}-{second}-{third}-{fourth}-{fifth}",
-                        first = &key[..8],
-                        second = &key[8..12],
-                        third = &key[12..16],
-                        fourth = &key[16..20],
-                        fifth = &key[20..32]
-                    ),
-                ]);
-            }
-            args.extend([temporary_metadata.to_string_lossy().into_owned(), source]);
-
-            super::progress::detail("Building EROFS metadata index");
-            let result = command(
-                &tool("mkfs.erofs", "AIRLOCK_MKFS_EROFS"),
-                &args.iter().map(String::as_str).collect::<Vec<_>>(),
-                None,
-            );
-            let cleanup = mapping.as_mut().map(IndexMapping::release).transpose();
-            result?;
-            cleanup?;
-        }
-
-        let reused = if shared { paths.len() } else { reused };
-
-        preparation = IndexPreparation {
-            index_reused_objects: reused,
-            index_new_objects: paths.len() - reused,
-            index_build_seconds: started.elapsed().as_secs_f64(),
-        };
-        failpoint("view-after-metadata-build")?;
-        airlock_fs::replace_prepared(
-            &metadata,
-            airlock_fs::ParentSymlinks::Reject,
-            fs::Permissions::from_mode(0o444),
-            temporary_metadata,
-            || failpoint("view-before-metadata-directory-sync").map_err(std::io::Error::other),
-        )?;
-
-        write(&blob_path, &map, 0o444)?;
-        atomic(
-            &object_refs,
-            format!("{}\n", order.join("\n")).as_bytes(),
-            0o444,
-        )?;
-        failpoint("view-after-metadata-publish")?;
-        write(
-            &view_manifest,
-            &CanonicalView {
-                schema: ViewSchema::V1,
-                closure_hash: identity.clone(),
-                filesystem: "erofs".into(),
-                view_backend: guest_store_layout::BACKEND.into(),
-                external_data_format: "posix-tar-index".into(),
-                metadata_image: metadata.clone(),
-                blob_map: blob_path.clone(),
-                object_refs: object_refs.clone(),
-                object_count: order.len(),
-                object_data_bytes: logical - 1024,
-                read_only: true,
-                image_contains_materialized_store_copy: false,
-                index_depth: depth,
-            },
-            0o644,
-        )?;
-        sync_dir(&directory)?;
-        if let Some(key) = image_key {
-            remember_image_index(key, &metadata)?;
-        }
-        created = true;
-    }
-
+    // Use the published files as evidence even when this call created them.
+    let ViewFiles {
+        directory,
+        metadata,
+        blob_path,
+        object_refs,
+        view_manifest,
+    } = files;
     let map: BlobMap = read(&blob_path)?;
     let view: CanonicalView = read(&view_manifest)?;
     ensure!(
@@ -1546,8 +1592,8 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
             object_count: Some(u64::try_from(view.object_count)?),
             observations,
         },
-        created,
-        preparation,
+        created: built.is_some(),
+        preparation: built.unwrap_or_default(),
     })
 }
 
