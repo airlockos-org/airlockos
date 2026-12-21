@@ -434,8 +434,23 @@ impl Coordinator {
         })
     }
 
+    fn boot_receipt_path(&self) -> PathBuf {
+        self.state.join("boot-configuration.json")
+    }
+
+    pub(super) fn invalidate_boot_cache(&self) -> Result<()> {
+        let receipt = self.boot_receipt_path();
+        if receipt.try_exists()? {
+            state::trusted(&receipt)?;
+            fs::remove_file(receipt)?;
+            fs::File::open(&self.state)?.sync_all()?;
+        }
+
+        Ok(())
+    }
+
     fn boot_receipt(&self) -> Result<Option<BootReceipt>> {
-        state::optional(&self.state.join("boot-configuration.json"))
+        state::optional(&self.boot_receipt_path())
             .context("cannot read applied boot configuration; use recovery")
     }
 
@@ -533,7 +548,7 @@ impl Coordinator {
             }
         }
         state::save(
-            &self.state.join("boot-configuration.json"),
+            &self.boot_receipt_path(),
             &BootReceipt {
                 schema: BootReceiptSchema::V1,
                 identity: selection.identity.clone(),

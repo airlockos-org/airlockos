@@ -568,12 +568,7 @@ impl Coordinator {
 
         // The existing boot path can regenerate this optimization receipt. Never
         // leave a stale 'already configured' receipt after native convergence.
-        let receipt = self.state.join("boot-configuration.json");
-        if receipt.try_exists()? {
-            state::trusted(&receipt)?;
-            fs::remove_file(receipt)?;
-            fs::File::open(&self.state)?.sync_all()?;
-        }
+        self.invalidate_boot_cache()?;
 
         self.publish_phase(record, Phase::HostBootSelection, lock)?;
         r.recheck()?;
