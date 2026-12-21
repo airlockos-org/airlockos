@@ -390,6 +390,7 @@ fn automatic_retention_release_rechecks_manual_decisions_under_lock() -> Result<
 #[test]
 fn interrupted_admissions_preserve_the_selected_committed_view() -> Result<()> {
     for failure in [
+        "generation-after-reservation",
         "admit-after-tx-create",
         "segment-after-accounting",
         "object-after-append",
@@ -442,6 +443,132 @@ fn interrupted_admissions_preserve_the_selected_committed_view() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// A committed journal alone cannot attest activation. Recovery observes the
+/// pointer left by the interruption and never retries an unobserved switch.
+#[test]
+fn activation_requires_a_confirmed_selection() -> Result<()> {
+    for (failure, selected) in [
+        ("generation-after-tx-commit", false),
+        ("generation-after-manifest-commit", false),
+        ("switch-before-current-replace", false),
+        ("switch-before-current-sync", true),
+        ("switch-after-current-replace", true),
+        ("generation-before-activation-confirmation", true),
+    ] {
+        let store = Store::new()?;
+        store.admit(true)?;
+        let domain = store.pool.join("domains/usr-home-runtime-store");
+        let output = common::run(
+            store
+                .admission()
+                .args(["--activate", "true"])
+                .env("AIRLOCK_CLOSURE_STORE_FAILPOINT", failure),
+            None,
+        )?;
+        assert!(!output.status.success(), "{failure}");
+        let manifest = read(domain.join("generations/2/manifest.json"))?;
+        let id = manifest["transaction"]
+            .as_str()
+            .context("missing transaction")?;
+        let journal = store.pool.join(format!("transactions/{id}.json"));
+        let pending = read(&journal)?;
+        assert_eq!(pending["status"], "committed");
+        assert_eq!(pending["activation_requested"], true);
+        assert!(pending.get("activated").is_none());
+        let link = domain.join("current");
+        let target = fs::read_link(&link)?;
+        assert_eq!(target == Path::new("generations/2"), selected, "{failure}");
+        let recover = ["pool", "recover", "--pool-root", store.pool_text()];
+        if failure == "generation-after-tx-commit" {
+            let interrupted = common::run(
+                store.command(&recover).env(
+                    "AIRLOCK_CLOSURE_STORE_FAILPOINT",
+                    "generation-after-recovery-finalize",
+                ),
+                None,
+            )?;
+            assert!(!interrupted.status.success());
+            assert_eq!(read(&journal)?, pending);
+        }
+        store.run(&recover)?;
+        assert_eq!(fs::read_link(&link)?, target);
+        let confirmed = read(&journal)?;
+        assert_eq!(confirmed["activated"], selected, "{failure}");
+        assert_eq!(
+            read(domain.join("generations/2/manifest.json"))?["status"],
+            "committed"
+        );
+        store.admit(true)?;
+        store.run(&recover)?;
+        assert_eq!(read(&journal)?, confirmed);
+        assert_eq!(fs::read_link(&link)?, Path::new("generations/3"));
+    }
+    Ok(())
+}
+
+/// Unowned directories and missing or mismatched committed records cannot
+/// authorize deletion or partial cancellation elsewhere in the pool.
+#[test]
+fn ambiguous_publication_evidence_stops_recovery_before_mutation() -> Result<()> {
+    let store = Store::new()?;
+    store.admit(false)?;
+    let domain = store.pool.join("domains/usr-home-runtime-store");
+    let path = domain.join("generations/1/manifest.json");
+    let first = fs::read(&path)?;
+    let output = common::run(
+        store.admission().env(
+            "AIRLOCK_CLOSURE_STORE_FAILPOINT",
+            "generation-after-manifest",
+        ),
+        None,
+    )?;
+    assert!(!output.status.success());
+    let prepared = domain.join("generations/2/manifest.json");
+    let value = read(&prepared)?;
+    let id = value["transaction"]
+        .as_str()
+        .context("missing transaction")?;
+    let journal = store.pool.join(format!("transactions/{id}.json"));
+    let pending = fs::read(&journal)?;
+    let recover = ["pool", "recover", "--pool-root", store.pool_text()];
+    let reject = || -> Result<()> {
+        assert!(
+            !common::run(&mut store.command(&recover), None)?
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(&journal)?, pending);
+        assert_eq!(read(&prepared)?, value);
+        Ok(())
+    };
+    fs::remove_file(&path)?;
+    reject()?;
+    assert!(domain.join("generations/1").is_dir());
+    fs::copy(&prepared, &path)?;
+    reject()?;
+    fs::write(&path, first)?;
+    let orphan = domain.join("generations/3");
+    fs::create_dir(&orphan)?;
+    reject()?;
+    fs::remove_dir(&orphan)?;
+    std::os::unix::fs::symlink("generations/2", domain.join("current"))?;
+    reject()?;
+    fs::remove_file(domain.join("current"))?;
+    let output = common::run(
+        store
+            .command(&recover)
+            .env("AIRLOCK_CLOSURE_STORE_FAILPOINT", "generation-after-abort"),
+        None,
+    )?;
+    assert!(!output.status.success());
+    assert_eq!(read(&journal)?["status"], "aborted");
+    assert!(prepared.exists());
+    store.run(&recover)?;
+    assert!(!prepared.exists());
+    assert_eq!(store.admit(false)?["generation"], 3);
     Ok(())
 }
 
@@ -518,6 +645,7 @@ fn interrupted_segment_writes_preserve_published_bytes_and_recover_once() -> Res
 #[test]
 fn interrupted_received_segments_recover_without_activation() -> Result<()> {
     for failure in [
+        "generation-after-reservation",
         "segment-after-reservation",
         "segment-after-create",
         "segment-before-group-accounting",

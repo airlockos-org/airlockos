@@ -2,6 +2,7 @@
 //! A transaction must commit before its generation or current pointer becomes usable.
 
 use super::{fs::*, root, views};
+use airlock_deployment_core::storage::generation::{self, Document, Journal, Mode, Step};
 use airlock_nix_core::identity::GenerationId;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -29,113 +30,13 @@ pub(super) fn manifest_path(root: &Path, domain: &str, generation: u64) -> Resul
         .join("manifest.json"))
 }
 
-/// One generation reserved under the pool lock. Both admission paths use the
-/// same publication order so recovery can interpret every interrupted write.
-pub(super) struct GenerationPublication<'a> {
-    // Pool whose metadata must be checked again before cleanup.
-    root: &'a Path,
-    // Intent bound to the exact domain, generation and transaction.
-    journal: transaction::PoolTransaction,
-    // Durable commit decision consulted by recovery and error cleanup.
-    journal_path: PathBuf,
-    // Canonical location reserved before writing any generation artifacts.
-    manifest_path: PathBuf,
-}
+mod publication;
 
-impl<'a> GenerationPublication<'a> {
-    /// Reserve a new directory and publish intent before admitting objects.
-    pub(super) fn begin(
-        root: &'a Path,
-        domain: &str,
-        generation: u64,
-        id: &str,
-        transferred: bool,
-    ) -> Result<Self> {
-        let id = component(id)?;
-        let publication = Self {
-            root,
-            journal: transaction::PoolTransaction::generation_intent(
-                id,
-                domain,
-                generation,
-                transferred,
-            )?,
-            journal_path: root.join("transactions").join(format!("{id}.json")),
-            manifest_path: manifest_path(root, domain, generation)?,
-        };
-        let directory = publication.directory()?;
-        mkdir_all(
-            directory
-                .parent()
-                .context("missing generations directory")?,
-        )?;
-        mkdir(directory)?;
-        write(&publication.journal_path, &publication.journal, 0o644)?;
-        Ok(publication)
-    }
+mod recovery;
 
-    /// Directory for this generation's view links and optional registration.
-    pub(super) fn directory(&self) -> Result<&Path> {
-        self.manifest_path
-            .parent()
-            .context("missing generation directory")
-    }
+pub(super) use recovery::GenerationRecovery;
 
-    /// Commit the reserved generation. Selection is a separate operation.
-    pub(super) fn commit(
-        &mut self,
-        mut manifest: GenerationManifest,
-        activate: bool,
-    ) -> Result<(PathBuf, GenerationManifest)> {
-        self.journal.check_generation(
-            &manifest.transaction,
-            &manifest.domain,
-            manifest.generation.get(),
-        )?;
-        ensure!(
-            self.journal.status == transaction::Status::Preparing
-                && manifest.status == Status::Prepared,
-            "generation publication requires a pending transaction and prepared manifest"
-        );
-        failpoint("generation-before-manifest")?;
-        write(&self.manifest_path, &manifest, 0o644)?;
-        failpoint("generation-after-manifest")?;
-
-        self.journal
-            .commit_generation(&self.manifest_path, activate)?;
-        write(&self.journal_path, &self.journal, 0o644)?;
-        failpoint("generation-after-tx-commit")?;
-
-        // From here on, recovery can finish publication even if this write fails.
-        manifest.status = Status::Committed;
-        write(&self.manifest_path, &manifest, 0o644)?;
-        failpoint("generation-after-manifest-commit")?;
-        Ok((self.manifest_path.clone(), manifest))
-    }
-
-    /// A write error can follow a visible rename. Only the journal on disk can
-    /// establish whether an interrupted transfer may discard its directory.
-    pub(super) fn abort_if_pending(self) -> Result<()> {
-        let mut saved = transaction::PoolTransaction::read(self.root, &self.journal_path)?;
-        saved.check_generation(
-            &self.journal.id,
-            self.journal
-                .domain
-                .as_deref()
-                .context("missing generation namespace")?,
-            self.journal
-                .generation
-                .context("missing reserved generation")?
-                .get(),
-        )?;
-        if saved.status != transaction::Status::Committed {
-            saved.abort()?;
-            write(&self.journal_path, &saved, 0o644)?;
-            remove(self.directory()?)?;
-        }
-        Ok(())
-    }
-}
+pub(super) use publication::GenerationPublication;
 
 /// Match the typed manifest to the exact committed transaction that owns it.
 pub(super) fn checked_commit(root: &Path, manifest: &GenerationManifest) -> Result<bool> {
@@ -153,9 +54,26 @@ pub(super) fn checked_commit(root: &Path, manifest: &GenerationManifest) -> Resu
     let generation = manifest.generation.get();
     tx.check_generation(id, domain, generation)?;
     let expected = manifest_path(root, domain, generation)?;
-    if tx.status != transaction::Status::Committed {
+    if generation::decide(
+        tx.status.into(),
+        manifest.status.into(),
+        Mode::Publish,
+        false,
+        false,
+    ) != Some(Step::Published)
+    {
         return Ok(false);
     }
+    check_location(root, &expected, &tx, manifest)?;
+    Ok(true)
+}
+
+fn check_location(
+    root: &Path,
+    expected: &Path,
+    tx: &transaction::PoolTransaction,
+    manifest: &GenerationManifest,
+) -> Result<()> {
     // Image seeds record installed paths even while validated in a build directory.
     // Their transaction and canonical view must agree on that installed pool.
     let declared = tx.manifest()?;
@@ -176,7 +94,7 @@ pub(super) fn checked_commit(root: &Path, manifest: &GenerationManifest) -> Resu
                 .starts_with(logical.join(super::views::BY_CLOSURE)),
         "transaction names another generation manifest"
     );
-    Ok(true)
+    Ok(())
 }
 
 /// Read a committed manifest for a caller using the typed storage record.
@@ -213,11 +131,11 @@ pub(super) fn current(root: &Path, domain: &str) -> Result<Option<u64>> {
         .join(component(domain)?)
         .join("current");
     pool_path(root, path.parent().context("missing domain directory")?)?;
-    if !path.is_symlink() {
-        ensure!(!path.try_exists()?, "current selection is not a symlink");
-        return Ok(None);
-    }
-    let target = fs::read_link(path)?;
+    let target = match fs::read_link(path) {
+        Ok(target) => target,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("cannot read current selection symlink"),
+    };
     let name = target
         .file_name()
         .and_then(|s| s.to_str())
@@ -394,7 +312,7 @@ pub(super) fn forget(root: &Path, domain: &str, generation: u64, reason: &str) -
     sync_dir(parent.parent().context("missing generations directory")?)
 }
 
-pub(super) fn select(root: &Path, domain: &str, selected: u64) -> Result<()> {
+pub(super) fn select(root: &Path, domain: &str, selected: u64) -> Result<Option<u64>> {
     load_generation(root, domain, selected)?;
     let directory = root.join("domains").join(component(domain)?);
     airlock_fs::replace_symlink_with(
@@ -404,7 +322,13 @@ pub(super) fn select(root: &Path, domain: &str, selected: u64) -> Result<()> {
         || failpoint("switch-before-current-replace").map_err(std::io::Error::other),
         || failpoint("switch-before-current-sync").map_err(std::io::Error::other),
     )?;
-    failpoint("switch-after-current-replace")
+    failpoint("switch-after-current-replace")?;
+    let observed = current(root, domain)?;
+    ensure!(
+        generation::selected(selected, observed),
+        "current generation does not match selection"
+    );
+    Ok(observed)
 }
 
 /// Authenticate the retained disk represented by this generation's root selection.

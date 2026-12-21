@@ -180,8 +180,16 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
     let generation = records::next(root, args.domain)?;
     let previous = records::current(root, args.domain)?;
     let transaction = transaction(&format!("{}:{generation}:{}", args.domain, args.system))?;
+    let plan = airlock_deployment_core::storage::generation::Plan::new(
+        generation,
+        previous,
+        false,
+        args.activate,
+        args.retain,
+    )
+    .context("invalid generation plan")?;
     let mut publication =
-        records::GenerationPublication::begin(root, args.domain, generation, &transaction, false)?;
+        records::GenerationPublication::begin(root, args.domain, plan, &transaction, false)?;
     let generation_dir = publication.directory()?;
     failpoint("admit-after-tx-create")?;
 
@@ -339,10 +347,8 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         Retention::new(args.retain),
         details,
     )?;
-    let (manifest_path, manifest) = publication.commit(manifest, args.activate)?;
-    if args.activate {
-        records::select(root, args.domain, generation)?;
-    }
+    let (manifest_path, manifest) = publication.commit(manifest)?;
+    let (observed, activated) = publication.confirm_selection(&manifest)?;
 
     let read_only = manifest.store.read_only;
     let admitted_count = admitted.len().try_into()?;
@@ -352,12 +358,8 @@ pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
         status: Some(CheckStatus::Passed),
         timings: Some(timings),
         previous_generation: Some(previous.map(TryInto::try_into).transpose()?),
-        current_generation: Some(
-            records::current(root, args.domain)?
-                .map(TryInto::try_into)
-                .transpose()?,
-        ),
-        activated: Some(args.activate),
+        current_generation: Some(observed.map(TryInto::try_into).transpose()?),
+        activated: Some(activated),
         retained: Some(args.retain),
         verification: Some(manifest.details.verification),
         store: Some(manifest.store),

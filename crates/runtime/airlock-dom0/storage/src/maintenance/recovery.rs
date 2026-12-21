@@ -3,14 +3,11 @@
 use super::inventory::transactions;
 use crate::{
     fs::*,
-    records::{
-        self,
-        manifest::{GenerationManifest, Status as ManifestStatus},
-        transaction::Status as TransactionStatus,
-    },
+    records::{self, GenerationRecovery, transaction::Status as TransactionStatus},
     relocation, runtime, segments,
 };
 use airlock_deployment_core::retention::runtime::Context as ReleaseContext;
+use airlock_deployment_core::storage::generation::Step;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
@@ -44,51 +41,10 @@ pub(crate) struct RecoveryReport {
     refreshed_blob_maps: Vec<PathBuf>,
 }
 
-/// An uncommitted directory may predate its manifest. Once present, the manifest
-/// must identify this exact abandoned admission before recovery can remove it.
-fn incomplete_generation<'a>(
-    root: &Path,
-    domain: &'a Path,
-    path: &Path,
-    protected: &BTreeSet<(String, u64)>,
-    aborted_ids: &BTreeSet<String>,
-) -> Result<Option<(&'a str, u64)>> {
-    let manifest_path = path.join("manifest.json");
-    let manifest = if manifest_path.try_exists()? {
-        let manifest: GenerationManifest = read(&manifest_path)?;
-        if records::checked_commit(root, &manifest)? {
-            return Ok(None);
-        }
-        Some(manifest)
-    } else {
-        None
-    };
-    let name = domain
-        .file_name()
-        .and_then(|s| s.to_str())
-        .context("invalid generation domain")?;
-    let generation = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .context("invalid generation id")?
-        .parse()?;
-    ensure!(
-        !protected.contains(&(name.to_owned(), generation)),
-        "recovery cannot discard a selected or running generation"
-    );
-    if let Some(manifest) = &manifest {
-        ensure!(
-            manifest.status == ManifestStatus::Prepared
-                && manifest.domain == name
-                && manifest.generation.get() == generation
-                && aborted_ids.contains(&manifest.transaction),
-            "damaged generation is not an unfinished admission"
-        );
-    }
-    Ok(Some((name, generation)))
-}
-
+#[derive(Default)]
 struct Reconciled {
+    // Exact directories with a durable cancellation and no protection.
+    discard: Vec<(String, u64, PathBuf)>,
     // Both previously and newly aborted admissions can require cleanup.
     aborted_ids: BTreeSet<String>,
     // Journals newly transitioned to aborted.
@@ -99,13 +55,13 @@ struct Reconciled {
 
 pub(super) fn recover(root: &Path) -> Result<RecoveryReport> {
     let protected = protected_generations(root)?;
-    let journal = reconcile_transactions(root)?;
+    let journal = reconcile_transactions(root, &protected)?;
     for path in children(&root.join("tmp"))? {
         remove(&path)?;
     }
     let removed_runtime = release_runtime(root)?;
     let segments = segments::recover_segments(root, &journal.aborted_ids)?;
-    let removed = remove_incomplete(root, &protected, &journal.aborted_ids)?;
+    let removed = remove_incomplete(root, journal.discard)?;
     let reconciled = reconcile_fragments(root)?;
     let refreshed = relocation::refresh_maps(root)?;
     Ok(RecoveryReport {
@@ -141,49 +97,80 @@ fn protected_generations(root: &Path) -> Result<BTreeSet<(String, u64)>> {
     Ok(protected)
 }
 
-fn reconcile_transactions(root: &Path) -> Result<Reconciled> {
-    // Validate every journal before changing the first one.
-    let transactions = transactions(root)?.collect::<Result<Vec<_>>>()?;
-    let mut aborted = Vec::new();
-    let mut finalized = Vec::new();
-    let mut aborted_ids = BTreeSet::new();
-    for (path, mut tx) in transactions {
-        if tx.status == TransactionStatus::Committed {
-            if let Some(path) = tx.manifest.as_deref() {
-                pool_path(root, path)?;
-                if path.try_exists()? {
-                    let mut manifest: GenerationManifest = read(path)?;
-                    tx.check_generation(
-                        &manifest.transaction,
-                        &manifest.domain,
-                        manifest.generation.get(),
-                    )?;
-                    if manifest.status == ManifestStatus::Prepared {
-                        manifest.status = ManifestStatus::Committed;
-                        ensure!(
-                            records::checked_commit(root, &manifest)?,
-                            "recovery transaction is not committed"
-                        );
-                        manifest.recovered_at = Some(now());
-                        write(path, &manifest, 0o644)?;
-                        finalized.push(path.to_path_buf());
-                    }
-                }
-            }
+fn reconcile_transactions(root: &Path, protected: &BTreeSet<(String, u64)>) -> Result<Reconciled> {
+    // Read every owner and check the entire namespace before the first mutation.
+    let mut owners = BTreeSet::new();
+    let mut plans = Vec::new();
+    for item in transactions(root)? {
+        let (path, tx) = item?;
+        let generation = if let (Some(domain), Some(number)) = (&tx.domain, tx.generation) {
+            let key = (domain.clone(), number.get());
+            let plan = GenerationRecovery::inspect(root, &tx, protected.contains(&key))?;
+            ensure!(
+                owners.insert(plan.directory()?.to_owned()),
+                "duplicate generation owner"
+            );
+            Some(plan)
         } else {
-            aborted_ids.insert(tx.id.clone());
-            if tx.status == TransactionStatus::Preparing {
-                tx.abort()?;
-                write(&path, &tx, 0o644)?;
-                aborted.push(path);
-            }
+            None
+        };
+        plans.push((path, tx, generation));
+    }
+    for domain in children(&root.join("domains"))? {
+        let directory = domain.join("generations");
+        pool_path(root, &directory)?;
+        for path in children(&directory)? {
+            ensure!(
+                owners.contains(&path),
+                "generation directory has no journal"
+            );
         }
     }
-    Ok(Reconciled {
-        aborted_ids,
-        aborted,
-        finalized,
-    })
+    for (domain, number) in protected {
+        let path = records::manifest_path(root, domain, *number)?;
+        ensure!(
+            owners.contains(path.parent().context("missing generation directory")?),
+            "protected generation has no journal"
+        );
+    }
+
+    let mut result = Reconciled::default();
+    for (path, mut tx, generation) in plans {
+        if let Some(mut plan) = generation {
+            if plan.step() == Step::Abort {
+                plan.cancel(&path, &mut tx)?;
+                result.aborted.push(path.clone());
+            }
+            match plan.step() {
+                Step::Discard => {
+                    let directory = plan.directory()?;
+                    if directory.try_exists()? {
+                        result.discard.push((
+                            tx.domain.context("missing namespace")?,
+                            tx.generation.context("missing generation")?.get(),
+                            directory.to_owned(),
+                        ));
+                    }
+                }
+                Step::Published | Step::Finalize => {
+                    if let Some(manifest) = plan.finish(root, &path, &mut tx)? {
+                        result.finalized.push(manifest);
+                    }
+                }
+                Step::Retired => {}
+                _ => anyhow::bail!("invalid generation recovery step"),
+            }
+        } else if tx.status == TransactionStatus::Preparing {
+            // Compaction has no generation or selection to recover.
+            tx.abort()?;
+            write(&path, &tx, 0o644)?;
+            result.aborted.push(path);
+        }
+        if tx.status == TransactionStatus::Aborted {
+            result.aborted_ids.insert(tx.id);
+        }
+    }
+    Ok(result)
 }
 
 fn release_runtime(root: &Path) -> Result<Vec<PathBuf>> {
@@ -206,11 +193,7 @@ fn release_runtime(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(removed_runtime)
 }
 
-fn remove_incomplete(
-    root: &Path,
-    protected: &BTreeSet<(String, u64)>,
-    aborted_ids: &BTreeSet<String>,
-) -> Result<Vec<PathBuf>> {
+fn remove_incomplete(root: &Path, discard: Vec<(String, u64, PathBuf)>) -> Result<Vec<PathBuf>> {
     let mut removed = Vec::new();
     for domain in children(&root.join("domains"))? {
         pool_path(root, &domain.join("generations"))?;
@@ -222,15 +205,10 @@ fn remove_incomplete(
                 remove(&path)?;
             }
         }
-        for path in children(&domain.join("generations"))? {
-            pool_path(root, &path)?;
-            if let Some((name, generation)) =
-                incomplete_generation(root, &domain, &path, protected, aborted_ids)?
-            {
-                records::forget(root, name, generation, "incomplete-admission")?;
-                removed.push(path);
-            }
-        }
+    }
+    for (name, number, path) in discard {
+        records::forget(root, &name, number, "incomplete-admission")?;
+        removed.push(path);
     }
     Ok(removed)
 }

@@ -603,8 +603,11 @@ fn admit(
     let previous = records::current(root, &namespace)?;
     let system = &source.system;
     let tx = transaction(&format!("artifact:{domain}:{generation}:{system}"))?;
-    let mut publication =
-        records::GenerationPublication::begin(root, &namespace, generation, &tx, true)?;
+    let plan = airlock_deployment_core::storage::generation::Plan::new(
+        generation, previous, true, false, true,
+    )
+    .context("invalid generation plan")?;
+    let mut publication = records::GenerationPublication::begin(root, &namespace, plan, &tx, true)?;
     let publish = (|| -> Result<(AdmissionReceipt, Option<f64>)> {
         let directory = publication.directory()?;
         let target = pool_cli::target(None)?;
@@ -735,7 +738,8 @@ fn admit(
             )?;
         }
         failpoint("artifact-before-generation-commit")?;
-        let (path, _) = publication.commit(generation_manifest, false)?;
+        let (path, manifest) = publication.commit(generation_manifest)?;
+        let (observed, activated) = publication.confirm_selection(&manifest)?;
         let package_fragments = fragments
             .iter()
             .filter(|(name, _)| name.as_str() != "root.sparse");
@@ -767,9 +771,9 @@ fn admit(
                 transport: AdmissionTransport::Qrexec,
                 domain: source.domain.clone(),
                 generation: generation.try_into()?,
-                current_generation: previous.map(GenerationId::try_from).transpose()?,
+                current_generation: observed.map(GenerationId::try_from).transpose()?,
                 previous_generation: Some(previous.map(GenerationId::try_from).transpose()?),
-                activated: false,
+                activated,
                 retained: true,
                 manifest: path,
                 system: source.system.clone(),

@@ -2,6 +2,7 @@
 
 use super::super::fs::{component, now, pool_path, read};
 use airlock_deployment_core::retention::relocation::Phase;
+use airlock_deployment_core::storage::generation::{self, Key};
 use airlock_nix_core::identity::GenerationId;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -66,6 +67,9 @@ pub(crate) struct PoolTransaction {
     /// Logical or physical committed manifest path kept for recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) manifest: Option<PathBuf>,
+    /// Selection intent recorded before admission starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activation_requested: Option<bool>,
     /// Outcome of the writer's activation request, when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activated: Option<bool>,
@@ -127,9 +131,18 @@ impl PoolTransaction {
         if let Some(domain) = &tx.domain {
             component(domain)?;
         }
+        ensure!(
+            (tx.activated.is_none() || tx.status == Status::Committed)
+                && (tx.activated != Some(true) || tx.activation_requested == Some(true)),
+            "invalid generation activation outcome"
+        );
         match tx.kind {
             Some(Kind::Compaction) => ensure!(
-                tx.domain.is_none() && tx.generation.is_none() && tx.manifest.is_none(),
+                tx.domain.is_none()
+                    && tx.generation.is_none()
+                    && tx.manifest.is_none()
+                    && tx.activation_requested.is_none()
+                    && tx.activated.is_none(),
                 "compaction cannot own a generation"
             ),
             None => {
@@ -157,6 +170,7 @@ impl PoolTransaction {
             generation: None,
             status: Status::Preparing,
             manifest: None,
+            activation_requested: None,
             activated: None,
             created_at: Some(now()),
             committed_at: None,
@@ -171,10 +185,12 @@ impl PoolTransaction {
         domain: &str,
         generation: u64,
         transferred: bool,
+        requested: bool,
     ) -> Result<Self> {
         let mut tx = Self::preparing(id);
         tx.domain = Some(component(domain)?.into());
         tx.generation = Some(GenerationId::try_from(generation)?);
+        tx.activation_requested = Some(requested);
         if transferred {
             tx.observations.kind = Some(Some("transferred-artifact".into()));
         }
@@ -190,17 +206,32 @@ impl PoolTransaction {
     }
 
     /// Mark the already reserved generation committed with its exact manifest.
-    pub(super) fn commit_generation(&mut self, path: &Path, activated: bool) -> Result<()> {
+    pub(super) fn commit_generation(&mut self, path: &Path) -> Result<()> {
         ensure!(
             self.kind.is_none() && self.status == Status::Preparing,
             "no pending generation transaction"
         );
         self.manifest = Some(path.to_owned());
-        self.activated = Some(activated);
+        self.activated = (self.activation_requested == Some(false)).then_some(false);
         self.created_at = None;
         self.observations = TransactionObservations::default();
         self.status = Status::Committed;
         self.committed_at = Some(now());
+        Ok(())
+    }
+
+    /// Only an unconfirmed selection request can receive a new observation.
+    pub(crate) fn activation_pending(&self) -> bool {
+        self.status == Status::Committed
+            && self.activation_requested == Some(true)
+            && self.activated.is_none()
+    }
+
+    /// Save one observation. Later explicit switches cannot rewrite the result.
+    pub(crate) fn record_activation(&mut self, observed: Option<u64>) -> Result<()> {
+        ensure!(self.activation_pending(), "no pending activation");
+        let number = self.generation.context("missing generation")?.get();
+        self.activated = Some(generation::selected(number, observed));
         Ok(())
     }
 
@@ -234,13 +265,21 @@ impl PoolTransaction {
 
     /// Require the transaction to name this exact generation and namespace.
     pub(crate) fn check_generation(&self, id: &str, domain: &str, generation: u64) -> Result<()> {
+        let owner = Key {
+            domain: self
+                .domain
+                .as_deref()
+                .context("missing generation namespace")?,
+            number: self.generation.context("missing generation")?.get(),
+            transaction: &self.id,
+        };
         ensure!(
-            self.id == id
-                && self.kind.is_none()
-                && self.domain.as_deref() == Some(domain)
-                && self
-                    .generation
-                    .is_some_and(|recorded| recorded.get() == generation),
+            self.kind.is_none()
+                && owner.matches(Key {
+                    domain,
+                    number: generation,
+                    transaction: id
+                }),
             "generation transaction identity mismatch"
         );
         Ok(())
