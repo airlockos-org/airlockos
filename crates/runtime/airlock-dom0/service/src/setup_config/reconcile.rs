@@ -233,12 +233,31 @@ fn resolve(
         .collect()
 }
 
-/// Retained authority is absent only for explicit local boot/manual setup.
-type Deployment<'a> = Option<(
+type Deployment<'a> = (
     &'a crate::coordinator::approval::Configuring<'a>,
     &'a Record,
     &'a airlock_deployment_core::storage::staging::StagedGenerations,
-)>;
+);
+
+#[derive(Clone, Copy)]
+struct Local<'a> {
+    // Complete declarations for relationship checks.
+    definitions: &'a [Definition],
+    // Only this VM is in scope for local work.
+    domain: &'a str,
+    // Manual and boot setup both support plan mode.
+    apply: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Mode<'a> {
+    Deployment(Deployment<'a>),
+    Manual(Local<'a>),
+    Boot(
+        Local<'a>,
+        &'a airlock_deployment_core::boot::SelectedGeneration,
+    ),
+}
 
 /// Reconcile a reviewed deployment using only definitions from its checked configuration entry.
 pub(crate) fn apply_deployment(
@@ -247,14 +266,7 @@ pub(crate) fn apply_deployment(
     record: &Record,
     staged: &airlock_deployment_core::storage::staging::StagedGenerations,
 ) -> Result<()> {
-    apply_inner(
-        runner,
-        configuration.definitions(),
-        Some((configuration, record, staged)),
-        true,
-        None,
-        None,
-    )
+    apply_inner(runner, Mode::Deployment((configuration, record, staged)))
 }
 
 /// Reconcile one domain selected by local setup using its own apply policy.
@@ -264,7 +276,14 @@ pub(super) fn apply_domain(
     apply: bool,
     domain: &str,
 ) -> Result<()> {
-    apply_inner(runner, definitions, None, apply, Some(domain), None)
+    apply_inner(
+        runner,
+        Mode::Manual(Local {
+            definitions,
+            apply,
+            domain,
+        }),
+    )
 }
 
 /// A checked boot backend is consumed directly, without invoking an optional-selection helper.
@@ -281,22 +300,24 @@ pub(crate) fn apply_boot(
     );
     apply_inner(
         runner,
-        definitions,
-        None,
-        apply,
-        Some(domain),
-        Some(selected),
+        Mode::Boot(
+            Local {
+                definitions,
+                apply,
+                domain,
+            },
+            selected,
+        ),
     )
 }
 
-fn apply_inner(
-    runner: &Runner,
-    definitions: &[Definition],
-    deployment: Deployment<'_>,
-    apply: bool,
-    only: Option<&str>,
-    selected: Option<&airlock_deployment_core::boot::SelectedGeneration>,
-) -> Result<()> {
+fn apply_inner(runner: &Runner, mode: Mode<'_>) -> Result<()> {
+    let (definitions, only, apply, deployment) = match mode {
+        Mode::Deployment(context) => (context.0.definitions(), None, true, Some(context)),
+        Mode::Boot(local, _) | Mode::Manual(local) => {
+            (local.definitions, Some(local.domain), local.apply, None)
+        }
+    };
     let log = if deployment.is_some() {
         runner.configuration_log_directory()?
     } else {
@@ -314,15 +335,14 @@ fn apply_inner(
             },
             Ok,
         )?;
-    for definition in definitions {
-        if only.is_none_or(|name| definition.name == name) {
-            super::report::tasks::clear(&log, &definition.name)?;
-        }
+    let scoped = definitions
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| only.is_none_or(|name| d.name == name));
+    for (_, definition) in scoped.clone() {
+        super::report::tasks::clear(&log, &definition.name)?;
     }
-    for (index, definition) in definitions.iter().enumerate() {
-        if only.is_some_and(|name| definition.name != name) {
-            continue;
-        }
+    for (index, definition) in scoped.clone() {
         let registered = runner.text(
             "qvm-ls",
             &["--raw-data", "--fields", "NAME", "--no-spinner"],
@@ -362,24 +382,15 @@ fn apply_inner(
 
     // Creation precedes relationship configuration during deployment. Boot scopes
     // retain their existing provider-first orchestration in the setup adapter.
-    for (index, definition) in definitions.iter().enumerate() {
-        if only.is_some_and(|name| definition.name != name) {
-            continue;
-        }
-        let backend = if let Some((authority, record, staged)) = deployment {
-            super::backend::apply_deployment(authority, record, staged, index, definition, &log)?
-        } else if let Some(selected) = selected {
-            super::backend::apply_boot(selected, definition, &log, apply)?
-        } else {
-            helper(
-                runner,
-                definition,
-                index,
-                deployment,
-                apply,
-                Adapter::Backend,
-                &log,
-            )?
+    for (index, definition) in scoped {
+        let backend = match mode {
+            Mode::Deployment((authority, record, staged)) => super::backend::apply_deployment(
+                authority, record, staged, index, definition, &log,
+            )?,
+            Mode::Boot(_, selected) => {
+                super::backend::apply_boot(selected, definition, &log, apply)?
+            }
+            Mode::Manual(_) => helper(runner, definition, apply, Adapter::Backend, &log)?,
         };
         if backend.is_none() && deployment.is_some() {
             task_completed(
@@ -454,15 +465,7 @@ fn apply_inner(
                 super::report::tasks::Kind::Devices,
             )?;
         } else {
-            helper(
-                runner,
-                definition,
-                index,
-                deployment,
-                apply,
-                Adapter::Devices,
-                &log,
-            )?;
+            helper(runner, definition, apply, Adapter::Devices, &log)?;
         }
         if !root_provider {
             for (setting_index, _) in definition
@@ -556,8 +559,6 @@ enum Adapter {
 fn helper(
     runner: &Runner,
     definition: &Definition,
-    _index: usize,
-    deployment: Deployment<'_>,
     apply: bool,
     kind: Adapter,
     log: &Path,
@@ -566,10 +567,6 @@ fn helper(
         Adapter::Backend => "--backend-only",
         Adapter::Devices => "--devices-only",
     };
-    ensure!(
-        deployment.is_none(),
-        "deployment backend and devices require typed requests"
-    );
     if let Some(helper) = &definition.helper {
         manual(
             runner,
@@ -609,7 +606,7 @@ fn reconcile_setting(
     runner: &Runner,
     definitions: &[Definition],
     selection: configuration::Selection,
-    deployment: Deployment<'_>,
+    deployment: Option<Deployment<'_>>,
     apply: bool,
     log: &Path,
 ) -> Result<()> {
