@@ -304,19 +304,11 @@ impl Receiver {
         self.candidate_path(&candidate)?;
         // machine-bind publishes and syncs this root. Verify its identity before
         // review binding and before prepared-check snapshots the live store.
-        let root = self.state.join("roots").join(format!(
-            "pending-{}",
-            candidate
-                .as_path()
-                .file_name()
-                .context("candidate has no name")?
-                .to_str()
-                .context("non-UTF-8 candidate")?
-        ));
-        ensure!(
-            std::fs::canonicalize(&root)? == Path::new(header.release.as_str()),
-            "pending candidate root differs from imported release"
-        );
+        crate::retention::check_candidate_pin(
+            &self.state,
+            &candidate,
+            Path::new(header.release.as_str()),
+        )?;
         let mut timings = binding.timings;
         timings
             .inventory_validation_seconds

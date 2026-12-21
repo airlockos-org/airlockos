@@ -446,32 +446,34 @@ impl Coordinator {
                 fs::symlink_metadata(&root)?.file_type().is_symlink(),
                 "machine retention root is not a symlink"
             );
-            if let Some(id) = name.strip_prefix("pending-") {
-                let candidate = self.state.join("candidates").join(id);
-                if candidate.join("release.json").is_file() {
-                    releases
-                        .entry(path_text(&candidate)?)
-                        .or_default()
-                        .push(name.into());
+            use crate::retention::Pin;
+            match Pin::parse(name) {
+                Some((Pin::Candidate, id)) => {
+                    let candidate = self.state.join("candidates").join(id);
+                    if candidate.join("release.json").is_file() {
+                        releases
+                            .entry(path_text(&candidate)?)
+                            .or_default()
+                            .push(name.into());
+                    }
                 }
-            } else if let Some(id) = name
-                .strip_prefix("host-")
-                .or_else(|| name.strip_prefix("transport-"))
-            {
-                let status = self.state.join("transactions").join(id).join("status.json");
-                if let Some(record) = state::optional::<Record>(&status)? {
-                    releases
-                        .entry(record.release.to_string())
-                        .or_default()
-                        .push(name.into());
+                Some((Pin::Host | Pin::Transport, id)) => {
+                    let status = self.state.join("transactions").join(id).join("status.json");
+                    if let Some(record) = state::optional::<Record>(&status)? {
+                        releases
+                            .entry(record.release.to_string())
+                            .or_default()
+                            .push(name.into());
+                    }
                 }
-            } else {
-                let target = fs::canonicalize(&root)?;
-                if target.join("release.json").is_file() {
-                    releases
-                        .entry(path_text(&target)?)
-                        .or_default()
-                        .push(name.into());
+                None => {
+                    let target = fs::canonicalize(&root)?;
+                    if target.join("release.json").is_file() {
+                        releases
+                            .entry(path_text(&target)?)
+                            .or_default()
+                            .push(name.into());
+                    }
                 }
             }
         }

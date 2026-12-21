@@ -103,9 +103,9 @@ impl Coordinator {
 
         let roots = self.state.join("roots");
         let root = match action {
-            Action::PinHost => roots.join(format!("host-{attempt}", attempt = request.attempt())),
+            Action::PinHost => roots.join(crate::retention::Pin::Host.name(request.attempt())),
             Action::PinTransport => {
-                roots.join(format!("transport-{attempt}", attempt = request.attempt()))
+                roots.join(crate::retention::Pin::Transport.name(request.attempt()))
             }
             Action::PinController => roots.join("dom0-service"),
             _ => PathBuf::new(),

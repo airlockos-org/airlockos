@@ -137,7 +137,7 @@ impl Coordinator {
         }
         let r = Release::load(&path)?;
         self.pin(
-            &format!("pending-{id}"),
+            &crate::retention::Pin::Candidate.name(&id),
             Path::new(
                 r.manifest
                     .source_release

@@ -50,6 +50,54 @@ pub(crate) struct PruneCandidate {
     requires_existing_prune_blocker_checks: bool,
 }
 
+/// The same label identifies the publisher and the record that owns a retention root.
+#[derive(Clone, Copy)]
+pub(crate) enum Pin {
+    Candidate,
+    Host,
+    Transport,
+}
+
+impl Pin {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Candidate => "pending-",
+            Self::Host => "host-",
+            Self::Transport => "transport-",
+        }
+    }
+
+    pub(crate) fn name(self, id: &str) -> String {
+        format!("{prefix}{id}", prefix = self.prefix())
+    }
+
+    pub(crate) fn parse(name: &str) -> Option<(Self, &str)> {
+        [Self::Candidate, Self::Host, Self::Transport]
+            .into_iter()
+            .find_map(|pin| name.strip_prefix(pin.prefix()).map(|id| (pin, id)))
+    }
+}
+
+/// Compare the published candidate pin independently with the imported transport.
+pub(crate) fn check_candidate_pin(
+    state: &Path,
+    candidate: &ReleasePath,
+    transport: &Path,
+) -> Result<()> {
+    let id = candidate
+        .as_path()
+        .file_name()
+        .context("candidate has no name")?
+        .to_str()
+        .context("non-UTF-8 candidate")?;
+    let root = state.join("roots").join(Pin::Candidate.name(id));
+    ensure!(
+        fs::canonicalize(root)? == transport,
+        "pending candidate root differs from imported release"
+    );
+    Ok(())
+}
+
 fn journal_directory(root: &Path) -> PathBuf {
     root.join("pruned-releases")
 }
