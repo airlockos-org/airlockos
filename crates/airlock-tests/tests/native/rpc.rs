@@ -586,11 +586,21 @@ fn namespace_guest_receiver_binds_approval_before_activation() -> Result<()> {
     }
     let mut rpc = Rpc::new()?;
     rpc.config["fail"] = json!("guest-plan");
-    rpc.config["failure"] = json!({"status":"busy","error":"deployment holds the machine lock","lock":{"owner":"Deployment abc"}});
+    rpc.config["failure"] = json!({
+        "status": "busy",
+        "error": "deployment holds the machine lock",
+        "lock": {
+            "held": true, "verified": true, "owner": "Deployment abc",
+            "reason": "Activate deployment", "operation": "apply",
+            "pid": 42, "boot_id": "12345678-1234-1234-1234-123456789abc",
+            "process_start": "200", "lock_fd": 11, "lock_position": 42,
+            "acquired_at": 1000.0, "acquired_monotonic": 10.0, "elapsed_seconds": 0.5
+        }
+    });
     let reply = rpc.request("guest-receive", Some("plan"), receipt.clone(), false)?;
     assert_eq!(reply["schema"], "airlock.guest-deploy-error.v1");
     assert_eq!(reply["status"], "busy");
-    assert_eq!(reply["lock"]["owner"], "Deployment abc");
+    assert_eq!(reply["lock"], rpc.config["failure"]["lock"]);
     assert_eq!(reply["exit_code"], 1);
     assert_eq!(reply["operation"], "guest-plan");
 
