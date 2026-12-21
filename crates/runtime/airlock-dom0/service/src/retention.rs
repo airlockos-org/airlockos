@@ -58,20 +58,24 @@ fn pruned(root: &Path, release: &ReleasePath) -> Result<bool> {
     Ok(false)
 }
 
+fn validate_entry(key: &str, first_verified_at: f64, now: f64) -> Result<()> {
+    ensure!(
+        key.len() == 64
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && first_verified_at.is_finite()
+            && first_verified_at > 0.0
+            && first_verified_at <= now + 60.0,
+        "invalid verified-generation history"
+    );
+    Ok(())
+}
+
 /// Reject malformed verification history before using it to choose recovery points.
 pub fn validate_history(history: &BTreeMap<String, VerifiedGeneration>) -> Result<()> {
-    for (key, value) in history {
-        let e = value;
-        ensure!(
-            key.len() == 64
-                && key
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                && e.first_verified_at.is_finite()
-                && e.first_verified_at > 0.0
-                && e.first_verified_at <= state::now() + 60.0,
-            "invalid verified-generation history"
-        );
+    for (key, entry) in history {
+        validate_entry(key, entry.first_verified_at, state::now())?;
     }
     Ok(())
 }
@@ -95,16 +99,7 @@ pub(crate) fn plan(root: &Path) -> Result<RetentionPlan> {
 
     let now = state::now();
     for (key, entry) in &history {
-        ensure!(
-            key.len() == 64
-                && key
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                && entry.first_verified_at.is_finite()
-                && entry.first_verified_at > 0.0
-                && entry.first_verified_at <= now + 60.0,
-            "invalid verified-generation history"
-        );
+        validate_entry(key, entry.first_verified_at, now)?;
     }
 
     let directory = root.join("transactions");
@@ -225,4 +220,14 @@ pub(crate) fn plan(root: &Path) -> Result<RetentionPlan> {
         keep_generations: retained,
         prune_candidates: candidates,
     })
+}
+
+#[test]
+fn history_rejects_invalid_keys_and_verification_times() {
+    let key = "a".repeat(64);
+    assert!(validate_entry(&key, 160.0, 100.0).is_ok());
+    assert!(validate_entry(&key.to_uppercase(), 100.0, 100.0).is_err());
+    for invalid in [0.0, f64::NAN, 160.1] {
+        assert!(validate_entry(&key, invalid, 100.0).is_err());
+    }
 }
