@@ -16,12 +16,8 @@ use std::{
 /// Resolve only the physical namespace represented by the exact request category.
 fn path(root: &Path, target: &Target) -> Result<PathBuf> {
     let path = match target {
-        Target::ObjectMetadata(name) => root
-            .join("objects/metadata")
-            .join(format!("{name}.json", name = component(name)?)),
-        Target::FragmentMetadata(name) => root
-            .join("objects/blob-metadata")
-            .join(format!("{name}.json", name = component(name)?)),
+        Target::ObjectMetadata(name) => return segments::mirror(root, name),
+        Target::FragmentMetadata(name) => return segments::object_metadata(root, name),
         Target::View(recorded) => {
             let path = PathBuf::from(recorded);
             ensure!(

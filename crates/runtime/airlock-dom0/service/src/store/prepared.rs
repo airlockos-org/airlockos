@@ -195,21 +195,6 @@ pub(super) struct PreparedSpec {
     builder: Option<bool>,
 }
 
-/// Members of the canonical map required by an immutable prepared generation.
-#[derive(Deserialize)]
-struct PreparedMembers {
-    /// Segment files named by the map.
-    segments: Vec<PreparedSegment>,
-    /// Object names with retained metadata and optional builder indexes.
-    objects: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct PreparedSegment {
-    /// Pool-local identity used to name the segment and its metadata file.
-    id: String,
-}
-
 /// Successful preparation of the guest pool and its descriptors.
 #[derive(Serialize)]
 pub(super) struct PreparedPoolReport {
@@ -367,26 +352,8 @@ pub(super) fn prepare_pool(
                 "running/{domain}/{generation}/builder-persistent.json"
             ));
         }
-        let map: PreparedMembers =
-            read(&root.join(store.binding.canonical_blob_map.strip_prefix(runtime)?))?;
-        for segment in &map.segments {
-            let id = segments::segment_id(&segment.id)?;
-            files.insert(format!("objects/segments/{id}.blob"));
-            files.insert(format!("objects/segments/{id}.json"));
-        }
-        for name in map
-            .objects
-            .iter()
-            .map(String::as_str)
-            .chain(std::iter::once(".tar-eof"))
-        {
-            component(name)?;
-            files.insert(format!("objects/blob-metadata/{name}.json"));
-            if name != ".tar-eof" {
-                files.insert(format!("objects/file-indexes/{name}.json"));
-                files.insert(format!("objects/metadata/{name}.json"));
-            }
-        }
+        let map = root.join(store.binding.canonical_blob_map.strip_prefix(runtime)?);
+        segments::include_prepared_files(&map, &mut files)?;
         let mut selected = Fingerprints::new();
         for relative in files {
             if !fingerprints.contains_key(&relative) {

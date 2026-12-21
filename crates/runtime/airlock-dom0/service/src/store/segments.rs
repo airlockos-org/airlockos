@@ -62,37 +62,96 @@ pub(super) fn segment_id(value: &str) -> Result<&str> {
     Ok(value)
 }
 
-pub(super) fn blob(root: &Path, id: &str) -> Result<PathBuf> {
-    let path = root
-        .join("objects/segments")
-        .join(format!("{}.blob", segment_id(id)?));
+/// Members of the canonical map required by an immutable prepared generation.
+#[derive(Deserialize)]
+struct PreparedMembers {
+    /// Segment files named by the map.
+    segments: Vec<PreparedSegment>,
+    /// Object names with retained metadata and optional builder indexes.
+    objects: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct PreparedSegment {
+    /// Pool-local identity used to name the segment and its metadata file.
+    id: String,
+}
+
+fn segment_blob(id: &str) -> Result<String> {
+    Ok(format!("objects/segments/{id}.blob", id = segment_id(id)?))
+}
+
+fn segment_header(id: &str) -> Result<String> {
+    Ok(format!("objects/segments/{id}.json", id = segment_id(id)?))
+}
+
+fn fragment_record(name: &str) -> Result<String> {
+    Ok(format!(
+        "objects/blob-metadata/{name}.json",
+        name = component(name)?
+    ))
+}
+
+fn index_record(name: &str) -> Result<String> {
+    Ok(format!(
+        "objects/file-indexes/{name}.json",
+        name = component(name)?
+    ))
+}
+
+fn mirror_record(name: &str) -> Result<String> {
+    Ok(format!(
+        "objects/metadata/{name}.json",
+        name = component(name)?
+    ))
+}
+
+/// Prepared images require all package records. The shared terminator has no index or mirror.
+pub(super) fn include_prepared_files(
+    map: &Path,
+    files: &mut std::collections::BTreeSet<String>,
+) -> Result<()> {
+    let members: PreparedMembers = read(map)?;
+    for segment in members.segments {
+        files.insert(segment_blob(&segment.id)?);
+        files.insert(segment_header(&segment.id)?);
+    }
+    files.insert(fragment_record(".tar-eof")?);
+    for name in members.objects {
+        files.insert(fragment_record(&name)?);
+        if name != ".tar-eof" {
+            files.insert(index_record(&name)?);
+            files.insert(mirror_record(&name)?);
+        }
+    }
+    Ok(())
+}
+
+fn member(root: &Path, relative: String) -> Result<PathBuf> {
+    let path = root.join(relative);
     pool_path(root, &path)?;
     Ok(path)
+}
+
+pub(super) fn blob(root: &Path, id: &str) -> Result<PathBuf> {
+    member(root, segment_blob(id)?)
 }
 
 pub(super) fn metadata(root: &Path, id: &str) -> Result<PathBuf> {
-    let path = root
-        .join("objects/segments")
-        .join(format!("{}.json", segment_id(id)?));
-    pool_path(root, &path)?;
-    Ok(path)
+    member(root, segment_header(id)?)
 }
 
 pub(super) fn object_metadata(root: &Path, entry: &str) -> Result<PathBuf> {
-    let path = root
-        .join("objects/blob-metadata")
-        .join(format!("{}.json", component(entry)?));
-    pool_path(root, &path)?;
-    Ok(path)
+    member(root, fragment_record(entry)?)
+}
+
+pub(super) fn mirror(root: &Path, entry: &str) -> Result<PathBuf> {
+    member(root, mirror_record(entry)?)
 }
 
 /// Build-only file headers live apart from the small admitted extent identity.
 pub(super) fn file_index(root: &Path, entry: &str) -> Result<PathBuf> {
-    let path = root
-        .join("objects/file-indexes")
-        .join(format!("{entry}.json", entry = component(entry)?));
-    pool_path(root, &path)?;
-    Ok(path)
+    member(root, index_record(entry)?)
 }
 
 pub(super) fn ids(root: &Path) -> Result<Vec<String>> {
@@ -528,7 +587,7 @@ impl FragmentRecord {
 
 pub(super) fn reusable(root: &Path, path: &str) -> Result<Option<ObjectAdmission>> {
     let name = entry(path)?;
-    let object = root.join("objects/metadata").join(format!("{name}.json"));
+    let object = mirror(root, name)?;
     let fragment = object_metadata(root, name)?;
     if !object.try_exists()? || !fragment.try_exists()? {
         return Ok(None);
@@ -634,13 +693,7 @@ pub(super) fn publish_received(
             &fragment.identity.index,
         )?;
         let object = ObjectRecord::new(identity, fragment_record, None);
-        write(
-            &root
-                .join("objects/metadata")
-                .join(format!("{name}.json", name = object.identity.entry)),
-            &object,
-            0o644,
-        )?;
+        write(&mirror(root, &object.identity.entry)?, &object, 0o644)?;
         result.insert(fragment.logical.to_owned());
     }
     Ok(result)
@@ -669,9 +722,7 @@ fn publish_fragment(
             "existing fragment identity mismatch"
         );
     }
-    let mirror_path = root
-        .join("objects/metadata")
-        .join(format!("{name}.json", name = identity.entry));
+    let mirror_path = mirror(root, &identity.entry)?;
     if mirror_path.try_exists()? {
         let existing: ObjectRecord = read(&mirror_path)?;
         ensure!(
@@ -805,7 +856,7 @@ pub(super) fn admit_fragment(
         (value, true)
     };
 
-    let object_path = root.join("objects/metadata").join(format!("{name}.json"));
+    let object_path = mirror(root, name)?;
     let old: Option<ObjectRecord> = if object_path.try_exists()? {
         Some(read(&object_path)?)
     } else {
@@ -1005,6 +1056,38 @@ pub(super) fn with_verification<T>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn prepared_members_cover_package_records_and_shared_terminator() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let map = root.path().join("map.json");
+        let mut files = std::collections::BTreeSet::new();
+        write(
+            &map,
+            &json!({"segments": [{"id":"000001"}], "objects":["pkg", "pkg"]}),
+            0o600,
+        )?;
+        include_prepared_files(&map, &mut files)?;
+        let expected = [
+            blob(root.path(), "000001")?,
+            metadata(root.path(), "000001")?,
+            object_metadata(root.path(), "pkg")?,
+            mirror(root.path(), "pkg")?,
+            file_index(root.path(), "pkg")?,
+            object_metadata(root.path(), ".tar-eof")?,
+        ];
+        assert_eq!(files.len(), expected.len());
+        for path in expected {
+            assert!(files.contains(path.strip_prefix(root.path())?.to_str().unwrap()));
+        }
+        write(
+            &map,
+            &json!({"segments": [], "objects":["../escape"]}),
+            0o600,
+        )?;
+        assert!(include_prepared_files(&map, &mut files).is_err());
+        Ok(())
+    }
 
     /// A fragment occupies an interior byte range; its neighboring bytes are not part of its digest.
     fn fragment() -> Result<(tempfile::TempDir, Extent)> {

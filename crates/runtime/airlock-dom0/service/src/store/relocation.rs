@@ -214,11 +214,7 @@ fn prepare_mirror(canonical: Snapshot) -> Result<Option<MirrorRequest>> {
         return Ok(None);
     }
     let root = Path::new(&canonical.location.pool);
-    let path = root.join("objects/metadata").join(format!(
-        "{name}.json",
-        name = component(&canonical.identity.name)?
-    ));
-    pool_path(root, &path)?;
+    let path = segments::mirror(root, &canonical.identity.name)?;
     if !path.try_exists()? {
         return Ok(None);
     }
@@ -235,8 +231,7 @@ fn repair_mirror(request: MirrorRequest) -> Result<bool> {
     let name = &authority.identity.name;
     let (canonical, location) = physical::object(root, name)?;
     let current = snapshot(root, name, &canonical, &location)?;
-    let path = root.join("objects/metadata").join(format!("{name}.json"));
-    pool_path(root, &path)?;
+    let path = segments::mirror(root, name)?;
     let object: MirrorRecord = read(&path)?;
     let mirror = mirror_snapshot(root, name, &object)?;
     let publication = request
@@ -265,8 +260,7 @@ fn write_mirror(
     }
 
     let updated = mirror.with_placement(&canonical)?;
-    let path = root.join("objects/metadata").join(format!("{name}.json"));
-    pool_path(root, &path)?;
+    let path = segments::mirror(root, name)?;
     write(&path, &updated.document, 0o644)?;
     Ok(true)
 }
