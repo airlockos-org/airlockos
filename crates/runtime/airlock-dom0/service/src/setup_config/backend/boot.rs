@@ -249,15 +249,5 @@ fn setting(
         request.program() == program && args == [domain, key, value],
         "derived boot setting differs from checked backend"
     );
-    apply_setting(session, request)
-}
-
-/// Consume a checked setting without separate VM, feature or value parameters.
-fn apply_setting(session: &mut Session, request: verified::BootRequest<'_>) -> Result<()> {
-    let args = request.arguments();
-    session.backend(super::Effect::new(
-        request.program(),
-        &[&args[0], &args[1], &args[2]],
-    ))?;
-    session.setting_evidence(request.program(), &args[0], &args[1], &args[2])
+    super::commands::apply_setting(session, request)
 }

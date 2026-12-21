@@ -455,6 +455,9 @@ mod tests {
         );
         let timeout = Duration::from_secs(1);
         for name in [
+            "qvm-start",
+            "/usr/bin/qvm-shutdown",
+            "qvm-kill",
             "qvm-device",
             "qvm-volume",
             "qvm-prefs",
@@ -465,7 +468,11 @@ mod tests {
             "/bin/sh",
         ] {
             for result in [
+                runner.run(name, &[], timeout, &[]).map(drop),
                 runner.capture(name, &[], timeout, &[]).map(drop),
+                runner
+                    .boot_workers(std::path::Path::new(name), &[], timeout, &[])
+                    .map(drop),
                 runner.stream(name, &[], timeout),
                 runner.boot_setup_protocol(name),
                 runner

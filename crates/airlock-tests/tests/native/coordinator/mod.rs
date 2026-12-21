@@ -96,12 +96,37 @@ fn namespace_review_apply_and_verify_share_one_durable_approval() -> Result<()> 
     assert_eq!(shutdowns(machine.calls()?), 1);
     machine.run(&["apply", &machine.candidate], None, true)?;
     assert_eq!(shutdowns(machine.calls()?), 1);
-    let transactions = fs::read_dir(machine.path("machine/transactions"))?;
-    assert!(
-        transactions
-            .filter_map(std::result::Result::ok)
-            .any(|entry| entry.path().join("commands").is_dir())
-    );
+    // The native backend takes a separate writer lock. Its checked generation and
+    // the coordinator's start must still be evidenced by this exact attempt.
+    let commands = machine
+        .path("machine/transactions")
+        .join(result["id"].as_str().context("missing deployment id")?)
+        .join("commands");
+    let mut started = false;
+    let mut installed = false;
+    for entry in fs::read_dir(commands)? {
+        let command = read(entry?.path())?;
+        let args = command["args"]
+            .as_array()
+            .context("missing command arguments")?;
+        if command["program"] == "qvm-start" && command["args"] == json!(["usr-home"]) {
+            assert_eq!(command["status"], 0);
+            assert_eq!(command["limited"], false);
+            started = true;
+        }
+        if args.get(2).is_some_and(|verb| verb == "ensure-store")
+            && args.get(3).is_some_and(|domain| domain == "usr-home")
+        {
+            assert_eq!(command["status"], 0);
+            assert_eq!(command["limited"], false);
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "--generation" && pair[1] == "2")
+            );
+            installed = true;
+        }
+    }
+    assert!(installed && started, "incomplete native deployment journal");
     Ok(())
 }
 

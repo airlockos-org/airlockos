@@ -4,6 +4,10 @@ mod boot;
 
 pub(super) use boot::deferred_feature;
 
+mod commands;
+
+pub(super) use commands::Effect;
+
 mod configuration;
 
 mod kernel;
@@ -25,24 +29,6 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 pub(super) use kernel::{check_selection, install as kernel};
-
-/// Only this adapter and its children can seal a native backend command.
-pub(super) struct Effect<'a> {
-    // Fixed Qubes program or the service from the verified request.
-    program: &'a str,
-    // Exact arguments from the checked effect or named observation.
-    args: &'a [&'a str],
-}
-
-impl<'a> Effect<'a> {
-    fn new(program: &'a str, args: &'a [&'a str]) -> Self {
-        Self { program, args }
-    }
-
-    pub(super) fn parts(&self) -> (&str, &[&str]) {
-        (self.program, self.args)
-    }
-}
 
 /// Borrowed opaque requests keep deployment and selected-boot dispatch tied to their original gates.
 /// Configuration and observations alone cannot construct any of these requests.
@@ -174,17 +160,11 @@ fn reconcile_with(
         );
         artifact
     };
-    let names = session.backend(Effect::new(
-        "qvm-ls",
-        &["--raw-data", "--fields", "NAME", "--no-spinner"],
-    ))?;
+    let names = commands::names(session)?;
     let exists = names.lines().any(|name| name == domain);
     if session.apply || exists {
         ensure!(exists, "Rust configuration has not created {domain}");
-        let classes = session.backend(Effect::new(
-            "qvm-ls",
-            &["--raw-data", "--fields", "NAME,CLASS", "--no-spinner"],
-        ))?;
+        let classes = commands::classes(session)?;
         ensure!(
             classes
                 .lines()
@@ -214,18 +194,7 @@ fn reconcile_with(
     if session.apply
         && let Some(installed) = root_state.installed
     {
-        let reason = session.start_prohibition(installed.domain())?;
-        let (domain, attempt) = installed
-            .release(!store_state.deferred, &reason)
-            .context("root import needs its own start prohibition and published boot settings")?;
-        session.backend(Effect::new(
-            "qvm-features",
-            &[&domain, verified::root_import::FINISH, &attempt],
-        ))?;
-        ensure!(
-            session.start_prohibition(&domain)? != verified::root_import::PENDING,
-            "Qubes did not release the root import prohibition for {domain}"
-        );
+        commands::finish_import(session, installed, !store_state.deferred)?;
     }
     Ok(())
 }
@@ -290,17 +259,6 @@ pub(crate) fn definitions<'de>(
         .collect()
 }
 
-/// Restore only qubesd when a validated storage outcome requires it.
-fn restart_daemon(session: &mut Session, request: verified::RestartRequest<'_>) -> Result<()> {
-    let args = request.arguments();
-    session
-        .backend(Effect::new(
-            "systemctl",
-            &args.iter().map(String::as_str).collect::<Vec<_>>(),
-        ))
-        .map(drop)
-}
-
 /// Query the exact named state again immediately before a destructive volume request.
 fn power(session: &mut Session, name: &str) -> Result<verified::Power> {
     Ok(verified::Power {
@@ -313,25 +271,6 @@ fn power(session: &mut Session, name: &str) -> Result<verified::Power> {
 fn install_kernel(session: &mut Session, request: verified::KernelRequest<'_>) -> Result<()> {
     let (domain, name, source) = request.parameters();
     kernel(session, domain, name, source)
-}
-
-/// Decimal rendering cannot substitute a different capacity or volume selector.
-fn resize(session: &mut Session, request: verified::ResizeRequest<'_>) -> Result<()> {
-    session
-        .backend(Effect::new(
-            "qvm-volume",
-            &["resize", &request.volume(), &request.size().to_string()],
-        ))
-        .map(drop)
-}
-
-/// The storage service retains admission, locking and offline-attachment safeguards.
-fn install_store(session: &mut Session, request: &verified::StoreRequest<'_>) -> Result<String> {
-    let args = super::selection::arguments(request.dispatch_arguments());
-    session.backend(Effect::new(
-        request.program(),
-        &args.iter().map(String::as_str).collect::<Vec<_>>(),
-    ))
 }
 
 /// The checked backend owns the only generation that may be used by this task.

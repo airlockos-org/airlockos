@@ -1,8 +1,7 @@
 //! Reconcile root imports and private capacity while retaining running-VM deferral.
 
-use super::{Effect, NativeConfig, Requests, Session, feature, path, physical, power, resize};
+use super::{NativeConfig, Requests, Session, commands, feature, path, physical, power};
 use crate::setup_config::runtime::Tool;
-use crate::{setup_config::selection, store::ResolvedRoot};
 use airlock_deployment_core::storage as verified;
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
@@ -48,35 +47,6 @@ pub(super) fn writer(name: &GuestName) -> Result<File> {
     Ok(file)
 }
 
-impl root_import::RootIo for Session {
-    type Error = anyhow::Error;
-
-    fn prohibit(&mut self, domain: &str, attempt: &str) -> Result<()> {
-        // Repeat the save on retry. A lost reply can leave qubesd's in-memory value ahead of disk.
-        self.backend(Effect::new(
-            "qvm-features",
-            &[domain, root_import::BEGIN, attempt],
-        ))?;
-        ensure!(
-            self.start_prohibition(domain)? == root_import::PENDING,
-            "Qubes did not acknowledge the root import prohibition for {domain}"
-        );
-        ensure!(
-            !self.running(domain)?,
-            "{domain} must be halted before root import"
-        );
-        Ok(())
-    }
-
-    fn import(&mut self, _domain: &str, args: &[String]) -> Result<()> {
-        self.backend(Effect::new(
-            "qvm-volume",
-            &args.iter().map(String::as_str).collect::<Vec<_>>(),
-        ))?;
-        Ok(())
-    }
-}
-
 /// Resolve and import only this VM's root, preserving the checked request at dispatch.
 pub(super) fn reconcile(
     session: &mut Session,
@@ -93,35 +63,7 @@ pub(super) fn reconcile(
     let mut root_hash = String::new();
     if generation.is_some() || !Path::new(root).exists() {
         let namespace = crate::store::runtime_namespace(domain);
-        let selected_args = checked.map(|request| selection::arguments(request.root_arguments()));
-        let mut args = vec![
-            "storage",
-            "pool",
-            "resolve-root",
-            "--domain",
-            &namespace,
-            "--root-source",
-            root,
-        ];
-        if let Some(generation) = generation {
-            args.extend(["--generation", generation]);
-        }
-        let record: ResolvedRoot = airlock_nix_core::state::parse_json(
-            {
-                let selected;
-                if let Some(values) = selected_args {
-                    selected = values;
-                    args = selected.iter().map(String::as_str).collect();
-                }
-                if let Some((_, request)) = &requests.deployment {
-                    session.backend(Effect::new(request.program(), &args))?
-                } else {
-                    session.service(&args)?
-                }
-            }
-            .as_bytes(),
-            Path::new("<resolved-root>"),
-        )?;
+        let record = commands::resolve_root(session, requests, &namespace, root, generation)?;
         ensure!(
             record.domain.as_str() == namespace && record.root_source == root,
             "resolved root differs from requested namespace or source"
@@ -164,12 +106,7 @@ pub(super) fn reconcile(
                 "Nix-native root image source is not a file: {root}"
             );
         }
-        let verify = ["storage", "domain", "verify-native-volumes", domain];
-        if let Some((_, request)) = &requests.deployment {
-            session.backend(Effect::new(request.program(), &verify))?;
-        } else {
-            session.change(Tool::Service, &verify)?;
-        }
+        commands::verify_volumes(session, requests, domain)?;
         let image = root_image.to_str().context("root image path")?;
         let artifact = verified::RootArtifact {
             name: domain.into(),
@@ -233,10 +170,7 @@ pub(super) fn private(
     };
     let mut current_size = None;
     if session.apply {
-        let current = session.backend(Effect::new(
-            "qvm-volume",
-            &["info", &format!("{domain}:private")],
-        ));
+        let current = commands::private_info(session, domain);
         current_size = current.as_ref().ok().and_then(|current| {
             current.lines().find_map(|line| {
                 let mut words = line.split_whitespace();
@@ -264,7 +198,7 @@ pub(super) fn private(
         let request = authority
             .resize(&observed, current_size.context("missing private capacity")?)
             .context("private resize differs from checked capacity or halted target")?;
-        resize(session, request)?;
+        commands::resize(session, request)?;
     } else {
         session.change(
             Tool::Volume,

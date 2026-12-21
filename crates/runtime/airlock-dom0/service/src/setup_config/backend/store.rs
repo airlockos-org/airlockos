@@ -1,6 +1,6 @@
 //! Materialize a shared store and validate its receipt before deriving boot-setting authority.
 
-use super::{NativeConfig, Requests, Session, feature, install_store, restart_daemon};
+use super::{NativeConfig, Requests, Session, commands, feature};
 use crate::setup_config::runtime::Tool;
 use crate::{model::InstalledStorageReceipt, setup_config::selection};
 use airlock_deployment_core::storage as verified;
@@ -51,7 +51,7 @@ pub(super) fn reconcile(
         session.defer(domain, "domain-store", "source", store)?;
     } else if session.apply {
         let output = if let Some((_, request)) = &requests.deployment {
-            install_store(session, request)?
+            commands::install_store(session, request)?
         } else if let Some((_, request)) = &requests.boot {
             let args = selection::arguments(request.store_arguments());
             session.service(&args.iter().map(String::as_str).collect::<Vec<_>>())?
@@ -129,7 +129,7 @@ pub(super) fn reconcile(
                     let outcome = request
                         .outcome(observed_store.as_ref().context("missing storage outcome")?)
                         .context("storage outcome changed")?;
-                    restart_daemon(
+                    commands::restart_daemon(
                         session,
                         outcome
                             .restart()
