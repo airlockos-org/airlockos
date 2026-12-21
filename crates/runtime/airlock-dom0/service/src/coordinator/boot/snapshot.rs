@@ -30,6 +30,34 @@ struct CanonicalNode<'a>(
 );
 
 impl Node {
+    fn matches_scratch(
+        &self,
+        name: &GuestName,
+        bytes: u64,
+        pools: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> bool {
+        let mut attrs = self.attrs.clone();
+        let pool = attrs.remove("pool").and_then(|key| pools.get(&key));
+        self.tag == "volume"
+            && self.children.is_empty()
+            && attrs.remove("name").as_deref() == Some("volatile")
+            && attrs.remove("vid") == Some(format!("appvms/{name}/volatile"))
+            && pool
+                .and_then(|p| p.get("driver"))
+                .is_some_and(|v| v == "file")
+            && attrs.remove("size").and_then(|v| v.parse::<u64>().ok()) == Some(bytes)
+            && attrs.remove("rw").as_deref() == Some("True")
+            && attrs.remove("ephemeral").as_deref() == Some("True")
+            && attrs.remove("revisions_to_keep").as_deref() == Some("0")
+            && ["save_on_stop", "snap_on_start"]
+                .iter()
+                .all(|key| attrs.remove(*key).is_none_or(|v| v == "False"))
+            && ["source", "domain"]
+                .iter()
+                .all(|key| attrs.remove(*key).is_none_or(|v| v.is_empty()))
+            && attrs.is_empty()
+    }
+
     /// Exclude representational noise and keyboard state not owned by the declaration.
     fn normalize(&mut self, owns_keyboard_layout: bool) {
         // Qubes creates device collections lazily. An empty collection grants no
@@ -533,43 +561,7 @@ impl Coordinator {
                     // state below, so that this lifecycle change does not invalidate the cache.
                     let scratch = topology.domains[name].backend.hermit_scratch();
                     let admitted_scratch = match (scratch, volumes.children.as_slice()) {
-                        (Some(disk), [volume]) => {
-                            let attrs = &volume.attrs;
-                            let pool = attrs.get("pool").and_then(|name| pools.get(name));
-                            volume.tag == "volume"
-                                && volume.children.is_empty()
-                                && attrs.get("name").is_some_and(|v| v == "volatile")
-                                && attrs.get("vid") == Some(&format!("appvms/{name}/volatile"))
-                                && pool
-                                    .is_some_and(|p| p.get("driver").is_some_and(|v| v == "file"))
-                                && attrs.get("size").and_then(|v| v.parse::<u64>().ok())
-                                    == Some(disk.bytes)
-                                && attrs.get("rw").is_some_and(|v| v == "True")
-                                && attrs.get("ephemeral").is_some_and(|v| v == "True")
-                                && attrs.get("revisions_to_keep").is_some_and(|v| v == "0")
-                                && ["save_on_stop", "snap_on_start"]
-                                    .iter()
-                                    .all(|key| attrs.get(*key).is_none_or(|v| v == "False"))
-                                && ["source", "domain"]
-                                    .iter()
-                                    .all(|key| attrs.get(*key).is_none_or(String::is_empty))
-                                && attrs.keys().all(|key| {
-                                    matches!(
-                                        key.as_str(),
-                                        "name"
-                                            | "pool"
-                                            | "vid"
-                                            | "size"
-                                            | "rw"
-                                            | "ephemeral"
-                                            | "revisions_to_keep"
-                                            | "save_on_stop"
-                                            | "snap_on_start"
-                                            | "source"
-                                            | "domain"
-                                    )
-                                })
-                        }
+                        (Some(disk), [volume]) => volume.matches_scratch(name, disk.bytes, &pools),
                         _ => false,
                     };
                     ensure!(
