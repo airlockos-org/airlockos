@@ -90,13 +90,18 @@ pub(super) fn mapper_name(name: &str) -> Result<&str> {
 pub(super) fn load(root: &Path, path: &Path) -> Result<Reference> {
     pool_path(root, path)?;
     let reference: Reference = read(path)?;
+    check_identity(path, &reference)?;
+    Ok(reference)
+}
+
+pub(super) fn check_identity(path: &Path, reference: &Reference) -> Result<()> {
     reference.check()?;
     ensure!(
         path.file_stem().and_then(|s| s.to_str()) == Some(reference.name.as_str())
             && path.extension().and_then(|s| s.to_str()) == Some("json"),
         "runtime reference identity mismatch"
     );
-    Ok(reference)
+    Ok(())
 }
 
 /// Decode the complete report, rejecting partial rows, diagnostics and ambiguous identities.

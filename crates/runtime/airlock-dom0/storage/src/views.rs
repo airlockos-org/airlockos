@@ -1,8 +1,11 @@
 //! EROFS indexes describe a logical tar stream backed by immutable pool extents.
 //! Device-mapper exposes that stream without copying package bytes into each VM.
 
-use super::{fs::*, records, records::manifest::StoreView, runtime, segments};
-use airlock_deployment_core::retention::runtime::{Context as ReleaseContext, Phase, Presence};
+mod attachment;
+
+mod mapping;
+
+use super::{fs::*, records::manifest::StoreView, segments};
 pub(super) use airlock_machine_core::model::{IndexPreparation, MapSegment, ViewBinding};
 use airlock_machine_core::model::{StoreMode, ViewIntegrity, ViewObservations, guest_store_layout};
 use airlock_nix_core::{
@@ -10,6 +13,9 @@ use airlock_nix_core::{
     identity::{ClosureHash, FileHash},
 };
 use anyhow::{Context, Result, ensure};
+use attachment::{IndexMapping, MapLabels};
+pub(super) use attachment::{attach, detach_generation};
+use mapping::{AttachedMap, Resolved};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
@@ -309,7 +315,13 @@ impl MapGeometry {
 
     /// Attach the decoded geometry after checking its backing identities and bounds.
     pub(super) fn attach(&self, root: &Path, name: &str) -> Result<AttachedMap> {
-        attach_geometry(root, name, self.logical_size, &self.rows.extents)
+        // The protected host generation owns this mapping through boot.
+        Resolved::check(root, self.logical_size, &self.rows.extents)?.attach(
+            root,
+            name,
+            false,
+            |_| Ok(()),
+        )
     }
 
     /// Project the same physical pins used by retention.
@@ -429,6 +441,8 @@ pub(super) struct VerifiedMap {
     labels: MapLabels,
     /// Checked extent order, coordinates and logical device size.
     geometry: MapGeometry,
+    // Checked backing identities retained for attachment without another filesystem pass.
+    resolved: Resolved,
 }
 
 impl VerifiedMap {
@@ -472,8 +486,6 @@ fn checked_map(root: &Path, view: &ViewBinding) -> Result<(VerifiedMap, ViewInte
         view.integrity.as_ref() == Some(&measured),
         "retained view checksum mismatch"
     );
-    let mut backing = BTreeMap::new();
-    let mut logical = 0;
     let geometry = MapGeometry {
         logical_size: map
             .details
@@ -485,37 +497,7 @@ fn checked_map(root: &Path, view: &ViewBinding) -> Result<(VerifiedMap, ViewInte
             _legacy_blob: (),
         },
     };
-    for item in &geometry.rows.extents {
-        let (path, size) = match backing.entry(item.segment_id.clone()) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let path = segments::blob(root, &item.segment_id)?;
-                let metadata = fs::metadata(&path)?;
-                ensure!(metadata.is_file(), "retained backing is not a regular file");
-                entry.insert((path, metadata.len()))
-            }
-        };
-        ensure!(
-            *path == item.segment_blob,
-            "retained backing identity mismatch"
-        );
-        ensure!(
-            item.logical_offset == logical
-                && item.length > 0
-                && item
-                    .segment_offset
-                    .checked_add(item.length)
-                    .is_some_and(|end| end <= *size),
-            "retained backing is truncated or non-contiguous"
-        );
-        logical = logical
-            .checked_add(item.length)
-            .context("logical extent overflow")?;
-    }
-    ensure!(
-        logical == geometry.logical_size,
-        "view logical length mismatch"
-    );
+    let resolved = Resolved::check(root, geometry.logical_size, &geometry.rows.extents)?;
     Ok((
         VerifiedMap {
             labels: MapLabels {
@@ -523,6 +505,7 @@ fn checked_map(root: &Path, view: &ViewBinding) -> Result<(VerifiedMap, ViewInte
                 segments: map.segments,
             },
             geometry,
+            resolved,
         },
         measured,
     ))
@@ -650,378 +633,6 @@ fn reconstruct(root: &Path, size: u64, rows: &[MapExtent], target: &Path) -> Res
     Ok(())
 }
 
-pub(super) fn dm_name(domain: &str, generation: u64, closure: &str) -> String {
-    let name: String = domain
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || "_.+-".contains(c) {
-                c
-            } else {
-                '-'
-            }
-        })
-        .take(48)
-        .collect();
-    format!(
-        "airlock-{name}-{generation}-{}",
-        &closure[..closure.len().min(16)]
-    )
-}
-
-fn dm_presence(name: &str) -> Result<Presence> {
-    let presence = runtime::observe(name).presence();
-    ensure!(
-        presence != Presence::Unknown,
-        "unknown mapper presence: {name}"
-    );
-    Ok(presence)
-}
-
-pub(super) fn detach(name: &str, deferred: bool) -> Result<bool> {
-    if dm_presence(name)? == Presence::Absent {
-        return Ok(false);
-    }
-    super::exec::remove_map(name, deferred)?;
-    Ok(true)
-}
-
-#[derive(Serialize)]
-struct AttachedSegment {
-    /// Physical segment that supplied the loop backing.
-    id: String,
-    /// Checked backing path inside the selected pool.
-    blob: PathBuf,
-    /// Kernel loop device associated with that backing path.
-    #[serde(rename = "loop")]
-    device: String,
-}
-
-/// Mapped view and its actual loop and device-mapper devices.
-pub(super) struct AttachedMap {
-    /// Segment to loop-device associations, used in attachment diagnostics.
-    segments: Vec<AttachedSegment>,
-    /// Device-mapper node supplied to the EROFS mount.
-    pub device: String,
-}
-
-fn attach_geometry(root: &Path, name: &str, size: u64, items: &[MapExtent]) -> Result<AttachedMap> {
-    let mut backings = BTreeMap::new();
-    let mut logical = 0;
-    for item in items {
-        ensure!(
-            item.logical_offset == logical
-                && item.length > 0
-                && [item.logical_offset, item.length, item.segment_offset]
-                    .iter()
-                    .all(|n| n % 512 == 0),
-            "invalid device mapper extent"
-        );
-        logical = logical
-            .checked_add(item.length)
-            .context("logical size overflow")?;
-        let path = segments::blob(root, &item.segment_id)?;
-        ensure!(path == item.segment_blob, "blob map backing escapes pool");
-        backings.insert(item.segment_id.clone(), path);
-    }
-    ensure!(logical == size, "blob map size mismatch");
-
-    let mut devices = BTreeMap::new();
-    let mut results = Vec::new();
-    for (id, path) in backings {
-        pool_path(root, &path)?;
-        let path_text = path.to_str().context("invalid backing path")?;
-        let device = super::exec::attach_loop(path_text)?;
-        results.push(AttachedSegment {
-            id: id.clone(),
-            blob: path,
-            device: device.clone(),
-        });
-        devices.insert(id, device);
-    }
-
-    let mut table = String::new();
-    for item in items {
-        table.push_str(&format!(
-            "{logical} {length} linear {device} {offset}\n",
-            logical = item.logical_offset / 512,
-            length = item.length / 512,
-            device = devices.get(&item.segment_id).context("missing device")?,
-            offset = item.segment_offset / 512,
-        ));
-    }
-
-    if dm_presence(name)? == Presence::Absent {
-        atomic(
-            &root.join("runtime").join(format!("{name}.table")),
-            table.as_bytes(),
-            0o400,
-        )?;
-        failpoint("mapper-before-create")?;
-        super::exec::create_map(name, &table)?;
-        failpoint("mapper-after-create")?;
-    }
-
-    super::exec::map_nodes(name)?;
-    Ok(AttachedMap {
-        segments: results,
-        device: format!("/dev/mapper/{name}"),
-    })
-}
-
-/// Descriptive map fields copied to runtime receipts without becoming physical pins.
-#[derive(Deserialize, Serialize)]
-struct MapLabels {
-    /// Closure associated with the source map.
-    closure_hash: Option<ClosureHash>,
-    /// Segment observations from the map.
-    segments: Option<Vec<MapSegment>>,
-}
-
-/// Geometry and diagnostic labels needed when retaining a retiring mapper reference.
-#[derive(Deserialize)]
-struct RuntimeMap {
-    /// Ordered extents used to compute protection.
-    #[serde(flatten)]
-    rows: MapRows,
-    /// Informational source labels.
-    #[serde(flatten)]
-    labels: MapLabels,
-}
-
-fn runtime_reference(
-    root: &Path,
-    name: &str,
-    domain: &str,
-    generation: u64,
-    path: &Path,
-    map: &RuntimeMap,
-    status: Phase,
-) -> Result<()> {
-    runtime_reference_for_rows(
-        root,
-        name,
-        domain,
-        generation,
-        path,
-        (&map.labels, &map.rows.extents),
-        status,
-    )
-}
-
-fn runtime_reference_for_rows(
-    root: &Path,
-    name: &str,
-    domain: &str,
-    generation: u64,
-    path: &Path,
-    (labels, rows): (&MapLabels, &[MapExtent]),
-    status: Phase,
-) -> Result<()> {
-    #[derive(Serialize)]
-    struct WrittenReference<'a> {
-        /// Required lifecycle and pins read by storage maintenance.
-        #[serde(flatten)]
-        reference: runtime::Reference,
-        /// Guest or temporary index build that created the mapping.
-        domain: &'a str,
-        /// Guest generation, or zero for a temporary index build.
-        generation: u64,
-        /// Conventional path to the kernel device node.
-        device: String,
-        /// Source map used to construct the kernel mapping.
-        blob_map: &'a Path,
-        /// Labels copied from the map for diagnostics.
-        #[serde(flatten)]
-        labels: &'a MapLabels,
-        /// Time of the latest recorded lifecycle transition.
-        updated_at: String,
-    }
-
-    let pins = references_for_rows(rows, &format!("runtime:{name}"))?;
-    write(
-        &root
-            .join("runtime")
-            .join(format!("{}.json", component(name)?)),
-        &WrittenReference {
-            reference: runtime::Reference::new(name, status, pins)?,
-            domain,
-            generation,
-            device: format!("/dev/mapper/{name}"),
-            blob_map: path,
-            labels,
-            updated_at: now(),
-        },
-        0o644,
-    )
-}
-
-/// Immutable view coordinates shared by both mapper command receipts.
-#[derive(Serialize)]
-struct MapperReceipt<'a> {
-    // Successful command completion marker.
-    status: &'static str,
-    // Original pool that owns the generation and its physical pin.
-    pool_root: &'a Path,
-    // Store namespace whose generation is attached or detached.
-    domain: &'a str,
-    // Generation addressed by the command.
-    generation: u64,
-    // Exact kernel mapping name produced for this generation.
-    dm_name: String,
-    // Device node in the filtered mapper namespace.
-    device: PathBuf,
-}
-
-impl<'a> MapperReceipt<'a> {
-    fn new(root: &'a Path, domain: &'a str, generation: u64, closure: &ClosureHash) -> Self {
-        let dm_name = dm_name(domain, generation, closure.as_str());
-        Self {
-            status: "passed",
-            pool_root: root,
-            domain,
-            generation,
-            device: Path::new("/dev/mapper").join(&dm_name),
-            dm_name,
-        }
-    }
-}
-
-/// Read-only mapping and the physical devices it references.
-#[derive(Serialize)]
-pub(super) struct Attachment<'a> {
-    // Attach command response protocol.
-    schema: &'static str,
-    // Attached generation and mapper identity.
-    #[serde(flatten)]
-    mapper: MapperReceipt<'a>,
-    // Loop devices backing the mapper, in segment order.
-    loops: Vec<String>,
-    // Physical pool files that must never be exposed to the guest directly.
-    pub(super) backing_paths: Vec<PathBuf>,
-    // Segment and loop relationships for diagnostics.
-    segments: Vec<AttachedSegment>,
-    // Canonical source of the mapping's extent layout.
-    blob_map: PathBuf,
-    // Whether guests can write to the mapped bytes.
-    read_only: bool,
-    // Storage adapter used to serve the immutable mapping.
-    view_backend: &'static str,
-}
-
-impl Attachment<'_> {
-    /// Return the path of the filtered mapper the kernel attached.
-    pub(super) fn device(&self) -> &Path {
-        &self.mapper.device
-    }
-}
-
-/// Mapper removal and pin outcome for a durable view.
-#[derive(Serialize)]
-pub(super) struct Detachment<'a> {
-    // Detach command response protocol.
-    schema: &'static str,
-    // Generation and mapper requested for removal.
-    #[serde(flatten)]
-    mapper: MapperReceipt<'a>,
-    // The kernel accepted removal, which can still be deferred.
-    removed: bool,
-    // Complete inventory confirmed absence and the existing pin was removed.
-    runtime_ref_removed: bool,
-}
-
-pub(super) fn attach<'a>(
-    root: &'a Path,
-    domain: &'a str,
-    generation: u64,
-) -> Result<Attachment<'a>> {
-    let store = records::load_generation(root, domain, generation)?.store;
-    let closure = store
-        .closure_hash
-        .context("missing view closure identity")?;
-    let mut mapper = MapperReceipt::new(root, domain, generation, &closure);
-    let map = verified_attachment(root, &store.binding)?;
-    let path = store.binding.canonical_blob_map;
-
-    runtime_reference_for_rows(
-        root,
-        &mapper.dm_name,
-        domain,
-        generation,
-        &path,
-        (&map.labels, &map.geometry.rows.extents),
-        Phase::Preparing,
-    )?;
-    let view = map.geometry.attach(root, &mapper.dm_name)?;
-    mapper.device = PathBuf::from(view.device);
-    runtime_reference_for_rows(
-        root,
-        &mapper.dm_name,
-        domain,
-        generation,
-        &path,
-        (&map.labels, &map.geometry.rows.extents),
-        Phase::Active,
-    )?;
-    Ok(Attachment {
-        schema: "airlock.closure-store.attach.v1",
-        mapper,
-        loops: view
-            .segments
-            .iter()
-            .map(|segment| segment.device.clone())
-            .collect(),
-        backing_paths: view
-            .segments
-            .iter()
-            .map(|segment| segment.blob.clone())
-            .collect(),
-        segments: view.segments,
-        blob_map: path,
-        read_only: true,
-        view_backend: guest_store_layout::BACKEND,
-    })
-}
-
-pub(super) fn detach_generation<'a>(
-    root: &'a Path,
-    domain: &'a str,
-    generation: u64,
-) -> Result<Detachment<'a>> {
-    let store = records::load_generation(root, domain, generation)?.store;
-    let closure = store
-        .closure_hash
-        .context("missing view closure identity")?;
-    let mapper = MapperReceipt::new(root, domain, generation, &closure);
-    let name = &mapper.dm_name;
-    let path = store.binding.canonical_blob_map;
-    let map: RuntimeMap = read(&path)?;
-    let reference = root.join("runtime").join(format!("{name}.json"));
-
-    let removed = detach(name, true)?;
-    let observation = runtime::observe(name);
-    ensure!(
-        observation.presence() != Presence::Unknown,
-        "unknown mapper removal outcome: {name}"
-    );
-    let request = observation.release(
-        root.to_str().context("non-UTF-8 pool path")?.to_owned(),
-        Phase::Retiring,
-        ReleaseContext::Reconciliation,
-    );
-    let runtime_ref_removed = request.is_some() && reference.try_exists()?;
-    if let Some(request) = request {
-        runtime::release(request)?;
-    } else {
-        runtime_reference(root, name, domain, generation, &path, &map, Phase::Retiring)?;
-    }
-    Ok(Detachment {
-        schema: "airlock.closure-store.detach.v1",
-        mapper,
-        removed,
-        runtime_ref_removed,
-    })
-}
-
 /// A frozen closure and optional predecessor used to assemble one exact EROFS view.
 pub(super) struct ViewRequest<'a> {
     /// Pool containing the canonical immutable fragments.
@@ -1096,75 +707,6 @@ struct CanonicalView {
     image_contains_materialized_store_copy: bool,
     // Number of predecessor index layers needed to reconstruct the view.
     index_depth: u64,
-}
-
-// A temporary kernel mapping also needs a durable pin: process termination can
-// leave the mapping alive after the admission lock has been released.
-struct IndexMapping<'a> {
-    // Pool retaining all extents until the mapper has disappeared.
-    root: &'a Path,
-    // Unique build mapper identity shared with its runtime reference.
-    name: &'a str,
-    // Failed cleanup must leave the durable reference available for recovery.
-    active: bool,
-}
-
-impl<'a> IndexMapping<'a> {
-    fn new(
-        root: &'a Path,
-        name: &'a str,
-        map_path: &Path,
-        labels: &MapLabels,
-        rows: &[MapExtent],
-    ) -> Result<Self> {
-        runtime_reference_for_rows(
-            root,
-            name,
-            "index-build",
-            0,
-            map_path,
-            (labels, rows),
-            Phase::Preparing,
-        )?;
-        Ok(Self {
-            root,
-            name,
-            active: true,
-        })
-    }
-
-    fn release(&mut self) -> Result<()> {
-        if self.active {
-            detach(self.name, false)?;
-            let request = runtime::observe(self.name)
-                .release(
-                    self.root
-                        .to_str()
-                        .context("non-UTF-8 pool path")?
-                        .to_owned(),
-                    Phase::Retiring,
-                    ReleaseContext::Reconciliation,
-                )
-                .context("mapper disappearance is not confirmed")?;
-            runtime::release(request)?;
-            remove(
-                &self
-                    .root
-                    .join("runtime")
-                    .join(format!("{}.table", self.name)),
-            )?;
-            self.active = false;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for IndexMapping<'_> {
-    fn drop(&mut self) {
-        if let Err(error) = self.release() {
-            eprintln!("index mapper cleanup failed; keeping physical pin: {error:#}");
-        }
-    }
 }
 
 pub(super) const BY_CLOSURE: &str = "views/by-closure";
@@ -1287,23 +829,23 @@ fn build_image_index(
         Ok::<_, anyhow::Error>(())
     };
 
+    let resolved = Resolved::check(root, logical, &placements.extents)?;
     if source_mode == "dm" || (source_mode == "auto" && rustix::process::geteuid().is_root()) {
         let name = format!(
             "airlock-build-{prefix}-{attempt}",
             prefix = &closure[..16],
             attempt = &transaction[..8]
         );
-        let mut pin = IndexMapping::new(
-            root,
-            &name,
+        let mut pin = IndexMapping::new(root, &name);
+        match pin.attach(
+            &resolved,
             blob_path,
-            &MapLabels {
+            MapLabels {
                 closure_hash: placements.details.closure_hash.clone().flatten(),
                 segments: placements.segments.clone(),
             },
             &placements.extents,
-        )?;
-        match attach_geometry(root, &name, logical, &placements.extents) {
+        ) {
             Ok(view) => {
                 let result = build(&view.device);
                 let cleanup = pin.release();
@@ -1638,6 +1180,7 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
 #[cfg(test)]
 mod image_index_tests {
     use super::*;
+    use crate::records;
 
     /// Build one admitted immutable view without kernel devices or external tools.
     fn admitted_view(root: &Path, object: &str) -> Result<(Value, Value)> {

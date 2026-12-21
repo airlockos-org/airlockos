@@ -274,13 +274,49 @@ pub fn setup(observed: &Observation, exclusive: bool) -> (out: Option<Setup>)
     }
 }
 
-/// Only an observed existing mapper can be scheduled for removal.
-pub fn removal(observed: &Observation) -> (out: Option<&str>)
-    ensures out.is_some() == (observed.result() is Present),
-        out.is_some() ==> out.unwrap()@ == observed.identity(),
+/// Reconciliation of a previously published matching guest pin after live verification.
+pub enum Reuse {
+    /// Reuse active protection without another durable write.
+    Keep,
+    /// Finish an interrupted preparation.
+    Complete,
+}
+
+/// An outstanding deferred removal precludes reactivation.
+pub fn reuse(saved: Phase) -> (out: Option<Reuse>)
+    ensures out.is_some() == !(saved is Retiring),
+        out.is_some() ==> (out.unwrap() is Keep <==> saved is Active),
+        out.is_some() ==> (out.unwrap() is Complete <==> saved is Preparing),
 {
-    match observed.presence() {
-        Presence::Present => Some(observed.name()),
+    match saved {
+        Phase::Active => Some(Reuse::Keep),
+        Phase::Preparing => Some(Reuse::Complete),
+        Phase::Retiring => None,
+    }
+}
+
+/// Explicit retirement checks the saved guest owner. A temporary build may
+/// remove only its own previously activated mapping.
+pub enum Removal {
+    /// The guest owner requested a detach.
+    Guest,
+    /// Current state of an exclusive temporary image build.
+    Build(
+        /// Phase reached by the current attachment attempt.
+        Phase,
+    ),
+}
+
+/// Bind retirement to the observed name and reject automatic removal after
+/// uncertain preparation, including failed creation or failed readback.
+pub fn removal(observed: &Observation, intent: Removal) -> (out: Option<(&str, Phase)>)
+    ensures out.is_some() == (observed.result() is Present
+            && (intent is Guest || intent == Removal::Build(Phase::Active))),
+        out.is_some() ==> out.unwrap().0@ == observed.identity() && out.unwrap().1 is Retiring,
+{
+    match (observed.presence(), intent) {
+        (Presence::Present, Removal::Guest | Removal::Build(Phase::Active)) =>
+            Some((observed.name(), Phase::Retiring)),
         _ => None,
     }
 }

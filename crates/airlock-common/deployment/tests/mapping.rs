@@ -1,7 +1,7 @@
 //! Production layout and activation checks with synthetic kernel observations.
 
 use airlock_deployment_core::retention::{
-    mapping::{Device, Extent, FileId, Layout, Loop, Setup, Target, removal, setup},
+    mapping::{Device, Extent, FileId, Layout, Loop, Removal, Setup, Target, removal, setup},
     runtime::{Observation, Phase},
 };
 
@@ -127,7 +127,7 @@ fn creation_reuse_and_activation_require_independent_evidence() {
     .unwrap();
     let unknown = Observation::from_inventory("view".into(), None);
     assert!(setup(&unknown, false).is_none());
-    assert!(removal(&unknown).is_none());
+    assert!(removal(&unknown, Removal::Guest).is_none());
     assert!(layout.bind(unknown, &[BACKING]).is_none());
     assert!(matches!(
         setup(&observe(false), true),
@@ -135,8 +135,18 @@ fn creation_reuse_and_activation_require_independent_evidence() {
     ));
     assert!(matches!(setup(&observe(true), false), Some(Setup::Reuse)));
     assert!(setup(&observe(true), true).is_none());
-    assert_eq!(removal(&observe(true)), Some("view"));
-    assert!(removal(&observe(false)).is_none());
+    assert!(matches!(
+        removal(&observe(true), Removal::Guest),
+        Some(("view", Phase::Retiring))
+    ));
+    assert!(matches!(
+        removal(&observe(true), Removal::Build(Phase::Active)),
+        Some(("view", Phase::Retiring))
+    ));
+    for phase in [Phase::Preparing, Phase::Retiring] {
+        assert!(removal(&observe(true), Removal::Build(phase)).is_none());
+    }
+    assert!(removal(&observe(false), Removal::Guest).is_none());
 
     let first = Target {
         start: 0,

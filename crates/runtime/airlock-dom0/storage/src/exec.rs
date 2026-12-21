@@ -4,13 +4,13 @@ use airlock_nix_core::runtime::process;
 use anyhow::{Context, Result, ensure};
 use std::{path::PathBuf, process::Command, time::Duration};
 
-mod device;
+pub(super) mod device;
 
 pub(super) mod host;
 
 pub(super) mod image;
 
-pub(super) use device::{attach_loop, create_map, inventory, map_nodes, remove_map};
+pub(super) use device::inventory;
 
 const BULK: Duration = Duration::from_secs(3600);
 const DEVICE: Duration = Duration::from_secs(60);
