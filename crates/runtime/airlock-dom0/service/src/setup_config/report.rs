@@ -74,6 +74,17 @@ impl ExpectedSetup {
         self
     }
 
+    /// Share the same snapshot and invocation with every in-process task.
+    pub(super) fn tasks<'a>(&'a self, directory: &'a Path, apply: bool) -> tasks::Run<'a> {
+        tasks::Run {
+            directory,
+            id: &self.run,
+            hash: &self.topology,
+            topology: &self.topology_input,
+            apply,
+        }
+    }
+
     /// Environment value propagated to the invoked native setup program.
     pub(crate) fn run(&self) -> &str {
         self.run.as_str()
@@ -328,9 +339,8 @@ impl Adapter {
     pub(super) fn receipt(
         self,
         directory: &Path,
-        run: &crate::model::TransactionId,
+        run: tasks::Run<'_>,
         domain: &str,
-        apply: bool,
     ) -> Result<SetupReport> {
         let report: SetupReport = crate::state::read(&directory.join("setup-config.json"))?;
         let (phase, kind) = match self {
@@ -341,10 +351,12 @@ impl Adapter {
             domain: domain.parse()?,
             kind,
         };
-        let mode = if apply { Mode::Apply } else { Mode::Plan };
+        let mode = if run.apply { Mode::Apply } else { Mode::Plan };
         ensure!(
-            &report.run_id == run
-                && report.rust_reconciled.as_ref() == Some(run)
+            &report.run_id == run.id
+                && &report.topology_hash == run.hash
+                && report.scope == Scope::Single
+                && report.rust_reconciled.as_ref() == Some(run.id)
                 && report.phase == phase
                 && report.mode == mode
                 && report.status == CheckStatus::Passed
@@ -580,23 +592,18 @@ mod tests {
         report["topology_hash"] = json!(fingerprint(&topology)?);
         let typed: SetupReport = serde_json::from_value(report.clone())?;
         tasks::prepared(root, &typed)?;
+        let expected = ExpectedSetup::new(typed.run_id, &topology)?;
         for kind in [
             tasks::Kind::Configuration,
             tasks::Kind::Backend,
             tasks::Kind::Devices,
         ] {
-            tasks::completed(
-                root,
-                &topology_path,
-                &typed.run_id,
-                true,
-                tasks::Task::Vm {
-                    domain: "app".parse()?,
-                    kind,
-                },
-            )?;
+            expected.tasks(root, true).completed(tasks::Task::Vm {
+                domain: "app".parse()?,
+                kind,
+            })?;
         }
-        Ok((ExpectedSetup::new(typed.run_id, &topology)?, report))
+        Ok((expected, report))
     }
 
     /// Independent requirements reject missing work even when no helper log was published.
@@ -646,6 +653,7 @@ mod tests {
             "task",
             "run_id",
             "topology_hash",
+            "scope",
             "mode",
             "status",
             "pending",
@@ -657,6 +665,7 @@ mod tests {
                 "task" => json!({"vm":{"domain":"other","kind":"configuration"}}),
                 "run_id" => json!("124"),
                 "topology_hash" => json!("b".repeat(64)),
+                "scope" => json!("all"),
                 "mode" => json!("plan"),
                 "status" => json!("failed"),
                 "pending" => json!(true),
@@ -698,17 +707,10 @@ mod tests {
             "rust-vm-actions.jsonl",
             &json!({"type":"domain-pref", "domain":"app", "action":"defer", "restart":true}),
         )?;
-        let typed: SetupReport = serde_json::from_value(report.clone())?;
-        tasks::completed(
-            root,
-            &root.join("topology.json"),
-            &typed.run_id,
-            true,
-            tasks::Task::Vm {
-                domain: "app".parse()?,
-                kind: tasks::Kind::Configuration,
-            },
-        )?;
+        expected.tasks(root, true).completed(tasks::Task::Vm {
+            domain: "app".parse()?,
+            kind: tasks::Kind::Configuration,
+        })?;
         fs::remove_file(root.join("rust-vm-actions.jsonl"))?;
         save(&path, &report)?;
         finalize(&path)?;
@@ -732,23 +734,32 @@ mod tests {
         assert!(!parent.path().join("task-app-backend.json").exists());
         fs::remove_file(root.join("task-app-backend.json"))?;
         let child = helper_directory_for(&root, "app", Adapter::Backend, &report.run_id)?;
+        let topology = crate::state::configuration(&root.join("topology.json"))?;
+        let expected = ExpectedSetup::new(report.run_id.clone(), &topology)?;
+        report.scope = Scope::Single;
         report.rust_reconciled = Some(report.run_id.clone());
         save(&child.join("setup-config.json"), &report)?;
         let _other = helper_directory_for(&root, "other", Adapter::Devices, &report.run_id)?;
-        Adapter::Backend.receipt(&child, &report.run_id, "app", true)?;
+        Adapter::Backend.receipt(&child, expected.tasks(&root, true), "app")?;
         assert!(
             Adapter::Devices
-                .receipt(&child, &report.run_id, "app", true)
+                .receipt(&child, expected.tasks(&root, true), "app")
                 .is_err()
         );
         assert!(
             Adapter::Backend
-                .receipt(&child, &report.run_id, "other", true)
+                .receipt(&child, expected.tasks(&root, true), "other")
                 .is_err()
         );
         assert!(
             Adapter::Backend
-                .receipt(&child, &report.run_id, "app", false)
+                .receipt(&child, expected.tasks(&root, false), "app")
+                .is_err()
+        );
+        let other = ExpectedSetup::new(report.run_id.clone(), &json!({"domains":{"other":{}}}))?;
+        assert!(
+            Adapter::Backend
+                .receipt(&child, other.tasks(&root, true), "app")
                 .is_err()
         );
         tasks::publish(&child, &report)?;

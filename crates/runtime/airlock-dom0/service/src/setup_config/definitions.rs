@@ -125,13 +125,6 @@ pub(crate) fn definitions<'de>(
     )
 }
 
-/// Read a bounded topology directly into the declaration needed by domain setup.
-pub(super) fn definitions_from_path(program: &str, path: &Path) -> Result<Vec<Definition>> {
-    resolve(crate::state::configuration(path)?, program, path, |_, _| {
-        Ok(None)
-    })
-}
-
 fn resolve(
     topology: TopologyDomains<DeclaredDomain>,
     program: &str,

@@ -73,15 +73,15 @@ impl Reconciler<'_> {
             value: Some(setting.value.clone()),
             state: None,
         };
-        report::append(self.log, "rust-vm-actions.jsonl", &event)?;
+        report::append(self.run.directory, "rust-vm-actions.jsonl", &event)?;
         Ok(false)
     }
 
     pub(super) fn setting(&self, selection: configuration::Selection) -> Result<()> {
         let runner = self.runner;
         let definitions = self.definitions;
-        let log = self.log;
-        let apply = self.applying();
+        let log = self.run.directory;
+        let apply = self.run.apply;
         let definition = &definitions[selection.domain];
         let values = match selection.kind {
             Kind::Property => &definition.properties,

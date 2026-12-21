@@ -420,16 +420,14 @@ impl Session {
         )
     }
 
-    /// Reconcile a derived boot property or feature, retaining existing restart evidence.
-    pub fn setting(&mut self, program: &str, domain: &str, key: &str, value: &str) -> Result<()> {
-        if self
-            .read_setting(program, &[domain, key])?
-            .is_some_and(|current| {
-                airlock_deployment_core::configuration::value_matches(value, Some(&current))
-            })
-        {
-            return Ok(());
-        }
+    /// Publish an already selected boot change and retain restart evidence.
+    pub fn write_setting(
+        &mut self,
+        program: &str,
+        domain: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
         self.change(program, &[domain, key, value])?;
         let feature = program == "qvm-features";
         self.count(if feature {

@@ -75,6 +75,14 @@ impl Operation<'_> {
         apply && matches!(self, Self::All | Self::Finish)
     }
 
+    /// The launcher selects a boot partition, but a child only certifies its own VM.
+    fn receipt_scope(self, partition: Scope) -> Scope {
+        match self {
+            Self::Backend(_) | Self::Devices(_) => Scope::Single,
+            Self::All | Self::Prepare | Self::Finish => partition,
+        }
+    }
+
     fn phase(self) -> Phase {
         match self {
             Self::All => Phase::All,
@@ -462,7 +470,12 @@ pub(super) fn execute(request: Request) -> Result<()> {
     } else {
         None
     };
-    let mut session = Session::new(&request.topology, request.apply, scope, operation.phase())?;
+    let mut session = Session::new(
+        &request.topology,
+        request.apply,
+        operation.receipt_scope(scope),
+        operation.phase(),
+    )?;
     let boot = request
         .boot_selection
         .as_ref()
@@ -583,7 +596,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
                 &request.topology,
             )?;
             super::reconcile::apply_local(
-                &session,
+                &mut session,
                 &definitions,
                 &domains,
                 boot.as_ref(),
@@ -637,6 +650,14 @@ mod tests {
         assert!(parse(&["--apply", "--finish-only"])?.completes);
         let partial = parse(&["--apply", "--backend-only=app", "--deferred"])?;
         assert!(!partial.completes && partial.scope == Scope::Deferred);
+        let guest = "app".parse()?;
+        for child in [Operation::Backend(&guest), Operation::Devices(&guest)] {
+            assert_eq!(child.receipt_scope(partial.scope), Scope::Single);
+        }
+        assert_eq!(
+            Operation::Finish.receipt_scope(partial.scope),
+            Scope::Deferred
+        );
         assert!(!parse(&["--plan", "--boot-critical"])?.completes);
         assert!(parse(&["--apply", "--deferred", "--boot-critical"]).is_err());
         Ok(())

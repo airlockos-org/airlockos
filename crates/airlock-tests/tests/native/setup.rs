@@ -365,6 +365,24 @@ fn missing_external_network_provider_is_not_assigned() -> Result<()> {
     Ok(())
 }
 
+/// A paused VM still needs a restart. Its receipt must preserve the actual observation.
+#[test]
+fn paused_guest_changes_are_pending_until_restart() -> Result<()> {
+    let mut desired = topology();
+    desired["domains"]["app"] = domain("green", Value::Null);
+    let setup = Setup::new(desired, json!({"app":{"state":"Paused"}}), json!({}))?;
+    let result = setup.run("--apply")?;
+    assert_eq!(result["restart_required"], true);
+    assert!(
+        result["restart_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|action| action["domain"] == "app" && action["state"] == "Paused")
+    );
+    Ok(())
+}
+
 /// Memory precedes maxmem, and running VMs report the changes requiring a restart.
 #[test]
 fn preference_order_and_restart_receipts_are_preserved() -> Result<()> {

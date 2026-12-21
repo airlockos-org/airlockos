@@ -2,12 +2,11 @@
 
 use super::{Mode, Phase, Scope, SetupReport, VmAction};
 use crate::model::{CheckStatus, TransactionId};
-use crate::setup_config::wire::{BackendMarker, BackendTag, BootDomain, TopologyDomains};
+use crate::setup_config::wire::{BackendTag, BootDomain, TopologyDomains};
 use airlock_deployment_core::setup::{Evidence, tasks as verified};
 use airlock_nix_core::identity::{GuestName, LockHash};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// A closed set of per-VM responsibilities; unknown task names cannot be ignored.
@@ -164,57 +163,62 @@ pub(in crate::setup_config) fn required(
         .collect()
 }
 
-/// Record successful in-process reconciliation only after its adapter returned successfully.
-/// Backend and device no-op paths produce explicit evidence instead of silently omitting tasks.
-pub(crate) fn completed(
-    directory: &Path,
-    topology: &Path,
-    run: &TransactionId,
-    apply: bool,
-    task: Task,
-) -> Result<()> {
-    #[derive(Deserialize)]
-    struct TaskDomain {
-        /// Backend determines whether completion requires a native storage receipt.
-        backend: Option<BackendMarker>,
-    }
+/// Immutable identity shared by the reconciler, local adapters and in-process tasks.
+/// No task can reopen the topology and claim a different input than its parent.
+#[derive(Clone, Copy)]
+pub(in crate::setup_config) struct Run<'a> {
+    /// Parent invocation's fixed result directory.
+    pub directory: &'a Path,
+    /// Identity selected before dispatch.
+    pub id: &'a TransactionId,
+    /// Digest of the effective document used for this run.
+    pub hash: &'a LockHash,
+    /// Declared scope and backend obligations from the same snapshot.
+    pub topology: &'a TopologyDomains<BootDomain>,
+    /// Predictions can never supply applied evidence.
+    pub apply: bool,
+}
 
-    let raw: Value = crate::state::configuration(topology)?;
-    let Task::Vm { domain, kind } = &task else {
-        anyhow::bail!("preparation needs its own evidence");
-    };
-    let topology = TopologyDomains::<TaskDomain>::deserialize(&raw)?;
-    let declared = topology
-        .domains
-        .get(domain)
-        .context("task VM is not declared")?;
-    ensure!(
-        *kind != Kind::Backend
-            || !matches!(
-                declared
-                    .backend
-                    .as_ref()
-                    .and_then(|backend| backend.kind.as_ref()),
-                Some(BackendTag::Nix)
-            ),
-        "native backend requires its own reconciliation outcome"
-    );
-    let pending = if *kind == Kind::Configuration {
-        configuration_pending(directory, domain)?
-    } else {
-        false
-    };
-    let outcome = Outcome {
-        task,
-        run_id: run.clone(),
-        topology_hash: super::fingerprint(&raw)?,
-        mode: if apply { Mode::Apply } else { Mode::Plan },
-        scope: Scope::Single,
-        status: CheckStatus::Passed,
-        pending,
-        unsupported: 0,
-    };
-    super::save(&outcome.task.path(directory), &outcome)
+impl Run<'_> {
+    /// Record successful in-process work only after its adapter returned successfully.
+    pub(in crate::setup_config) fn completed(self, task: Task) -> Result<()> {
+        let directory = self.directory;
+        let Task::Vm { domain, kind } = &task else {
+            anyhow::bail!("preparation needs its own evidence");
+        };
+        let declared = self
+            .topology
+            .domains
+            .get(domain)
+            .context("task VM is not declared")?;
+        ensure!(
+            *kind != Kind::Backend
+                || !matches!(
+                    declared
+                        .backend
+                        .as_ref()
+                        .and_then(|backend| backend.kind.as_ref()),
+                    Some(BackendTag::Nix)
+                ),
+            "native backend requires its own reconciliation outcome"
+        );
+        let pending = if *kind == Kind::Configuration {
+            configuration_pending(directory, domain)?
+        } else {
+            false
+        };
+        let outcome = Outcome {
+            task,
+            run_id: self.id.clone(),
+            topology_hash: self.hash.clone(),
+            mode: if self.apply { Mode::Apply } else { Mode::Plan },
+            scope: Scope::Single,
+            status: CheckStatus::Passed,
+            pending,
+            unsupported: 0,
+        };
+        super::save(&outcome.task.path(directory), &outcome)
+    }
 }
 
 /// Revoke previous per-VM completion before starting another reconciliation attempt.

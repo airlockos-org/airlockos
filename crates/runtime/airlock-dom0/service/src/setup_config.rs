@@ -134,13 +134,10 @@ pub(crate) fn execute(request: Request) -> Result<()> {
             plan,
         } => {
             ensure!(apply || plan, "setup requires --apply or --plan");
-            let definitions = definitions::definitions_from_path(
-                script.to_str().context("invalid setup path")?,
-                &topology,
-            )?;
             reconcile::apply_domain(
                 &crate::process::Runner::default(),
-                &definitions,
+                script.to_str().context("invalid setup path")?,
+                &topology,
                 apply,
                 domain.as_str(),
             )?;

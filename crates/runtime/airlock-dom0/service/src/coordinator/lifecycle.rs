@@ -67,7 +67,12 @@ impl Coordinator {
         crate::setup_config::report::clear_result(&result_path)?;
         self.runner
             .configuration_batch(configuration.batch(SetupPhase::Prepare)?)?;
-        crate::setup_config::reconcile::apply_deployment(&self.runner, configuration, staged)?;
+        crate::setup_config::reconcile::apply_deployment(
+            &self.runner,
+            configuration,
+            staged,
+            &expected,
+        )?;
         self.runner
             .configuration_batch(configuration.batch(SetupPhase::Finish)?)?;
 

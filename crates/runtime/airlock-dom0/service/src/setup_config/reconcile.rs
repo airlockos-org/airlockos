@@ -10,7 +10,7 @@ use super::{
     report::{self, Action, ActionKind, VmAction, tasks},
     runtime,
 };
-use crate::{coordinator::approval::Configuring, model::TransactionId, process::Runner};
+use crate::{coordinator::approval::Configuring, process::Runner};
 use airlock_deployment_core::{
     configuration::{self, Definition, Kind, Setting},
     storage::staging::StagedGenerations,
@@ -38,10 +38,8 @@ struct Reconciler<'a> {
     definitions: &'a [Definition],
     // One source of permissions for the entire invocation.
     policy: Policy<'a>,
-    // Fixed identity shared by all task receipts.
-    run: &'a TransactionId,
-    // Directory owning this invocation's task and action logs.
-    log: &'a Path,
+    // All task receipts use the same captured declaration and invocation.
+    run: tasks::Run<'a>,
 }
 
 /// Only an authorized configuration entry supplies deployment definitions.
@@ -49,17 +47,21 @@ pub(crate) fn apply_deployment(
     runner: &Runner,
     authority: &Configuring<'_>,
     staged: &StagedGenerations,
+    expected: &report::ExpectedSetup,
 ) -> Result<()> {
+    ensure!(
+        expected.run() == authority.attempt().as_str(),
+        "unexpected deployment setup identity"
+    );
     let log = runner.configuration_log_directory()?;
     let engine = Reconciler {
         runner,
         definitions: authority.definitions(),
         policy: Policy::Deployment { authority, staged },
-        run: authority.attempt(),
-        log: &log,
+        run: expected.tasks(&log, true),
     };
     for definition in engine.definitions {
-        tasks::clear(engine.log, &definition.name)?;
+        tasks::clear(engine.run.directory, &definition.name)?;
     }
     for index in 0..engine.definitions.len() {
         engine.create(index)?;
@@ -72,7 +74,7 @@ pub(crate) fn apply_deployment(
 
 /// Resolve the entire requested scope before creating the first VM.
 pub(super) fn apply_local(
-    session: &runtime::Session,
+    session: &mut runtime::Session,
     definitions: &[Definition],
     domains: &[String],
     boot: Option<&super::selection::BootSetup>,
@@ -83,9 +85,13 @@ pub(super) fn apply_local(
         &session.runner,
         definitions,
         source,
-        session.apply,
-        &session.result.run_id,
-        &session.directory,
+        tasks::Run {
+            directory: &session.directory,
+            id: &session.result.run_id,
+            hash: &session.result.topology_hash,
+            topology: session.topology.boot_domains()?,
+            apply: session.apply,
+        },
     )?;
     let ordered = domains
         .iter()
@@ -101,19 +107,20 @@ pub(super) fn apply_local(
 /// A split setup invokes the same sequence for a single explicitly named guest.
 pub(super) fn apply_domain(
     runner: &Runner,
-    definitions: &[Definition],
+    program: &str,
+    path: &Path,
     apply: bool,
     domain: &str,
 ) -> Result<()> {
     let log = runtime::path("AIRLOCK_LOG_DIR", "/var/log/airlock");
-    let run = report::invocation_id()?;
+    let snapshot = crate::state::configuration(path)?;
+    let expected = report::ExpectedSetup::new(report::invocation_id()?, &snapshot)?;
+    let definitions = super::definitions::definitions(&snapshot, program, path)?;
     let engine = Reconciler::local(
         runner,
-        definitions,
+        &definitions,
         Source::Administrative,
-        apply,
-        &run,
-        &log,
+        expected.tasks(&log, apply),
     )?;
     engine.one(engine.index(domain)?)
 }
@@ -123,25 +130,15 @@ impl<'a> Reconciler<'a> {
         runner: &'a Runner,
         definitions: &'a [Definition],
         source: Source<'a>,
-        apply: bool,
-        run: &'a TransactionId,
-        log: &'a Path,
+        run: tasks::Run<'a>,
     ) -> Result<Self> {
-        let policy = Policy::Local(Local::new(runner, source, apply, run, log)?);
+        let policy = Policy::Local(Local::new(runner, source, run)?);
         Ok(Self {
             runner,
             definitions,
             policy,
             run,
-            log,
         })
-    }
-
-    fn applying(&self) -> bool {
-        match &self.policy {
-            Policy::Deployment { .. } => true,
-            Policy::Local(local) => local.applying(),
-        }
     }
 
     // Definitions come from the canonical ordered domain map.
@@ -152,7 +149,7 @@ impl<'a> Reconciler<'a> {
     }
 
     fn one(&self, index: usize) -> Result<()> {
-        tasks::clear(self.log, &self.definitions[index].name)?;
+        tasks::clear(self.run.directory, &self.definitions[index].name)?;
         self.create(index)?;
         self.configure(index)
     }
@@ -175,7 +172,7 @@ impl<'a> Reconciler<'a> {
             Policy::Local(local) => local.create(definition)?,
         }
         event(
-            self.log,
+            self.run.directory,
             ActionKind::Domain,
             Action::Create,
             definition,
@@ -189,7 +186,7 @@ impl<'a> Reconciler<'a> {
         let definition = &self.definitions[index];
         let backend = match &self.policy {
             Policy::Deployment { authority, staged } => {
-                backend::apply_deployment(authority, staged, index, definition, self.log)?
+                backend::apply_deployment(authority, staged, index, definition, self.run)?
             }
             Policy::Local(local) => Some(local.backend(definition)?),
         };
@@ -235,27 +232,17 @@ impl<'a> Reconciler<'a> {
                         .is_some_and(|d| d.name == definition.name),
                     "device/configuration index identity differs"
                 );
-                devices::apply_deployment(self.runner, authority, index, self.log)?;
+                devices::apply_deployment(self.runner, authority, index, self.run.directory)?;
                 self.completed(definition, tasks::Kind::Devices)
             }
         }
     }
 
     fn completed(&self, definition: &Definition, kind: tasks::Kind) -> Result<()> {
-        let helper = definition
-            .helper
-            .as_ref()
-            .context("missing task topology")?;
-        tasks::completed(
-            self.log,
-            Path::new(&helper.topology),
-            self.run,
-            self.applying(),
-            tasks::Task::Vm {
-                domain: definition.name.parse()?,
-                kind,
-            },
-        )
+        self.run.completed(tasks::Task::Vm {
+            domain: definition.name.parse()?,
+            kind,
+        })
     }
 }
 

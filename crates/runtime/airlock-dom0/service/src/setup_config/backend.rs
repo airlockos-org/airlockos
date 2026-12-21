@@ -324,24 +324,22 @@ enum CheckedBackend<'a> {
 pub(super) fn apply_boot(
     selected: &airlock_deployment_core::boot::SelectedGeneration,
     definition: &airlock_deployment_core::configuration::Definition,
-    log: &Path,
-    apply: bool,
-    run: &crate::model::TransactionId,
+    run: super::report::tasks::Run<'_>,
 ) -> Result<super::report::SetupReport> {
     ensure!(
         selected.selection().domain == definition.name,
         "checked setup names another VM"
     );
-    checked_task(CheckedBackend::Boot(selected), definition, log, apply, run)
+    checked_task(CheckedBackend::Boot(selected), definition, run)
 }
 
 /// Run native deployment backend reconciliation inside the coordinator, with typed effect gates.
-pub(crate) fn apply_deployment(
+pub(super) fn apply_deployment(
     authority: &crate::coordinator::approval::Configuring<'_>,
     staged: &verified::staging::StagedGenerations,
     index: usize,
     definition: &airlock_deployment_core::configuration::Definition,
-    log: &Path,
+    run: super::report::tasks::Run<'_>,
 ) -> Result<Option<super::report::SetupReport>> {
     let Some(staged_backend) = authority.staged_storage(index, staged)? else {
         return Ok(None);
@@ -351,41 +349,36 @@ pub(crate) fn apply_deployment(
         backend.definition().name == definition.name,
         "backend/configuration index differs"
     );
-    checked_task(
-        CheckedBackend::Deployment(staged_backend),
-        definition,
-        log,
-        true,
-        authority.attempt(),
-    )
-    .map(Some)
+    checked_task(CheckedBackend::Deployment(staged_backend), definition, run).map(Some)
 }
 
 fn checked_task(
     source: CheckedBackend<'_>,
     definition: &airlock_deployment_core::configuration::Definition,
-    log: &Path,
-    apply: bool,
-    run: &crate::model::TransactionId,
+    run: super::report::tasks::Run<'_>,
 ) -> Result<super::report::SetupReport> {
     let helper = definition
         .helper
         .as_ref()
         .context("missing admitted topology")?;
     let directory = super::report::helper_directory_for(
-        log,
+        run.directory,
         &definition.name,
         super::report::Adapter::Backend,
-        run,
+        run.id,
     )?;
     let mut session = Session::at(
         Path::new(&helper.topology),
-        apply,
+        run.apply,
         super::report::Scope::Single,
         super::report::Phase::BackendOnly,
         directory,
-        run.clone(),
+        run.id.clone(),
     )?;
+    ensure!(
+        &session.result.topology_hash == run.hash,
+        "backend topology changed before reconciliation"
+    );
     session.result.task = Some(super::report::tasks::Task::Vm {
         domain: definition.name.parse()?,
         kind: super::report::tasks::Kind::Backend,

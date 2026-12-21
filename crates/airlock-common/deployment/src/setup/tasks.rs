@@ -95,6 +95,7 @@ pub open spec fn ready(root: Evidence, required: Seq<Task>, outcomes: Seq<Outcom
         && same(required[i], outcomes[i].task)
         && super::same_run(root, outcomes[i].evidence)
         && (required[i].kind == Kind::Preparation ==> outcomes[i].evidence.scope@ == root.scope@)
+        && (required[i].kind != Kind::Preparation ==> outcomes[i].evidence.scope@ == "single"@)
         && outcomes[i].evidence.passed && outcomes[i].evidence.applied == root.applied
         && !outcomes[i].evidence.pending && outcomes[i].evidence.unsupported == 0
         && forall|j: int| 0 <= j < i ==> !same(required[i], #[trigger] required[j])
@@ -138,6 +139,7 @@ pub fn check(root: &Evidence, required: &[Task], outcomes: &[Outcome]) -> (yes: 
             || root.run.is_empty() || root.topology.is_empty()
             || e.run != root.run || e.topology != root.topology
             || (matches!(required[i].kind, Kind::Preparation) && e.scope != root.scope)
+            || (!matches!(required[i].kind, Kind::Preparation) && e.scope.as_str() != "single")
             || !e.passed || e.applied != root.applied || e.pending || e.unsupported != 0 { return false; }
         if contains(&required[0..i], &required[i]) { return false; }
         assert forall|j: int| 0 <= j < i implies !same(required[i as int], #[trigger] required[j]) by {

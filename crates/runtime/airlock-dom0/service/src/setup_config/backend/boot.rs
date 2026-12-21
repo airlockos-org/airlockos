@@ -222,20 +222,19 @@ fn setting(
                 selected.setting_program(identity) == program && args == [domain, key, value],
                 "boot setting differs from checked selection"
             );
-            return session.setting(program, &args[0], &args[1], &args[2]);
         }
     }
-    let Some(authority) = authority else {
-        return session.setting(program, domain, key, value);
-    };
     if session
-        .command(program, &[domain, key])
-        .is_ok_and(|current| {
+        .read_setting(program, &[domain, key])?
+        .is_some_and(|current| {
             airlock_deployment_core::configuration::value_matches(value, Some(&current))
         })
     {
         return Ok(());
     }
+    let Some(authority) = authority else {
+        return session.write_setting(program, domain, key, value);
+    };
     let observed = power(session, domain)?;
     let request = match field {
         Field::RootArtifact => authority.root_setting(root, &observed),
@@ -256,5 +255,5 @@ fn setting(
 /// Consume a checked setting without separate VM, feature or value parameters.
 fn apply_setting(session: &mut Session, request: verified::BootRequest<'_>) -> Result<()> {
     let args = request.arguments();
-    session.setting(request.program(), &args[0], &args[1], &args[2])
+    session.write_setting(request.program(), &args[0], &args[1], &args[2])
 }

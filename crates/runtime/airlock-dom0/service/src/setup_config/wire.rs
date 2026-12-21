@@ -14,6 +14,8 @@ pub(super) struct TopologyDomains<T> {
 /// Boot selection fields shared by setup scoping and provider startup.
 #[derive(Deserialize)]
 pub(crate) struct BootDomain {
+    /// A native backend needs its own receipt even when common settings are unchanged.
+    pub(super) backend: Option<BackendMarker>,
     /// Explicit provider reference. Missing or disabled references create no local dependency.
     #[serde(default)]
     pub(super) netvm: crate::model::VmReference,
