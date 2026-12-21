@@ -234,19 +234,16 @@ impl Coordinator {
             );
         }
 
-        let mut plan = self.make_plan(&baseline, &r, &running, mode == ApplyMode::Rollback)?;
+        let mut plan = self.base_plan(&baseline, &r, &running, mode == ApplyMode::Rollback)?;
         let actual = self.deployment_running()?;
         plan.stop.retain(|n| actual.contains(n));
         self.supported_apply(&r, &plan)?;
-        let copies = self.private_copy_plan(
+        let copies = self.plan_copies(
+            &mut plan,
             &baseline,
             &r,
             latest.as_ref().filter(|_| mode.is_recovery()),
         )?;
-        plan.private_copies = copies
-            .iter()
-            .map(super::migration::PrivateCopy::reviewed)
-            .collect();
         let trash = self.active_trash()?;
         plan.restore = r
             .topology

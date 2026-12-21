@@ -518,6 +518,34 @@ impl Coordinator {
         running: &BTreeSet<GuestName>,
         rollback: bool,
     ) -> Result<Plan> {
+        let mut plan = self.base_plan(baseline, release, running, rollback)?;
+        self.plan_copies(&mut plan, baseline, release, None)?;
+        Ok(plan)
+    }
+
+    fn plan_copies(
+        &self,
+        plan: &mut Plan,
+        baseline: &Release,
+        release: &Release,
+        previous: Option<&Record>,
+    ) -> Result<Vec<migration::PrivateCopy>> {
+        let copies = self.private_copy_plan(baseline, release, previous)?;
+        plan.private_copies = copies
+            .iter()
+            .map(migration::PrivateCopy::reviewed)
+            .collect();
+        Ok(copies)
+    }
+
+    // Activation observes copy resources after storage preflight, with its recovery journal.
+    fn base_plan(
+        &self,
+        baseline: &Release,
+        release: &Release,
+        running: &BTreeSet<GuestName>,
+        rollback: bool,
+    ) -> Result<Plan> {
         ensure!(
             baseline.manifest.profile == release.manifest.profile,
             "release profiles differ"
@@ -549,11 +577,6 @@ impl Coordinator {
                 );
             }
         }
-        let copies = self.private_copy_plan(baseline, release, None)?;
-        p.private_copies = copies
-            .iter()
-            .map(migration::PrivateCopy::reviewed)
-            .collect();
         p.host_reboot_required = Some(state::host()? != release.manifest.host);
         p.revision = Some(release.manifest.revision.clone());
         Ok(p)
