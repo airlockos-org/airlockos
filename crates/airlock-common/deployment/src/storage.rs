@@ -57,6 +57,9 @@
 //! theorem. Legacy full-batch
 //! helpers and global setup retain their separately documented trusted boundaries.
 
+/// Generation publication, durable recovery and selection evidence.
+pub mod generation;
+
 pub mod layout;
 
 pub mod root_import;
