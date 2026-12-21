@@ -271,11 +271,11 @@ pub(super) fn publish(directory: &Path, report: &SetupReport) -> Result<()> {
             unreachable!("checked helper phase");
         };
         let mode = match kind {
-            Kind::Backend => "--backend-only",
-            Kind::Devices => "--devices-only",
+            Kind::Backend => super::Adapter::Backend,
+            Kind::Devices => super::Adapter::Devices,
             Kind::Configuration => unreachable!("checked helper phase"),
         };
-        let helper = format!("vm-{run}-{domain}-{mode}", run = report.run_id.as_str());
+        let helper = mode.name(report.run_id.as_str(), domain.as_str());
         // A direct administrative helper has no parent setup run. Keep its result
         // inside the requested log directory instead of writing into its parent.
         let root = if directory

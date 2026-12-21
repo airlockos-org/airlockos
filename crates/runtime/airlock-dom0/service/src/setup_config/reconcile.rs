@@ -390,7 +390,7 @@ fn apply_inner(runner: &Runner, mode: Mode<'_>) -> Result<()> {
             Mode::Boot(_, selected) => {
                 super::backend::apply_boot(selected, definition, &log, apply)?
             }
-            Mode::Manual(_) => helper(runner, definition, apply, Adapter::Backend, &log)?,
+            Mode::Manual(_) => helper(runner, definition, apply, Adapter::Backend, &log, &run)?,
         };
         if backend.is_none() && deployment.is_some() {
             task_completed(
@@ -465,7 +465,7 @@ fn apply_inner(runner: &Runner, mode: Mode<'_>) -> Result<()> {
                 super::report::tasks::Kind::Devices,
             )?;
         } else {
-            helper(runner, definition, apply, Adapter::Devices, &log)?;
+            helper(runner, definition, apply, Adapter::Devices, &log, &run)?;
         }
         if !root_provider {
             for (setting_index, _) in definition
@@ -546,14 +546,7 @@ fn boot_feature(name: &str) -> bool {
     )
 }
 
-/// Native device reconciliation cannot be delegated under deployment authority.
-#[derive(Clone, Copy)]
-enum Adapter {
-    /// Storage/backend compatibility boundary.
-    Backend,
-    /// Device helper for boot/manual setup only.
-    Devices,
-}
+use super::report::Adapter;
 
 /// Invoke a single-VM adapter and read its informational, run-specific receipt.
 fn helper(
@@ -562,43 +555,41 @@ fn helper(
     apply: bool,
     kind: Adapter,
     log: &Path,
+    run: &crate::model::TransactionId,
 ) -> Result<Option<super::report::SetupReport>> {
-    let mode = match kind {
-        Adapter::Backend => "--backend-only",
-        Adapter::Devices => "--devices-only",
-    };
-    if let Some(helper) = &definition.helper {
-        manual(
-            runner,
-            &helper.program,
-            &[
-                if apply {
-                    "--apply".into()
-                } else {
-                    "--plan".into()
-                },
-                "--topology".into(),
-                helper.topology.clone(),
-                mode.into(),
-                definition.name.clone(),
-            ],
-            true,
-        )?;
-    }
-    let list = log.join("rust-setup-helpers.jsonl");
-    if !list.try_exists()? {
+    let Some(helper) = &definition.helper else {
         return Ok(None);
+    };
+    runner.require_manual_setup()?;
+    let directory = super::report::helper_directory_for(log, &definition.name, kind, run)?;
+    let mut env = vec![
+        ("AIRLOCK_SETUP_RUN_ID".into(), run.as_str().into()),
+        ("AIRLOCK_LOG_DIR".into(), directory.as_os_str().into()),
+    ];
+    // Only the compatibility backend consumes the manual staging environment.
+    if matches!(kind, Adapter::Backend)
+        && let Some(staged) = std::env::var_os("AIRLOCK_STAGED_GENERATIONS")
+    {
+        env.push(("AIRLOCK_STAGED_GENERATIONS".into(), staged));
     }
-    let text = std::fs::read_to_string(list)?;
-    let name: String =
-        serde_json::from_str(text.lines().last().context("missing helper receipt name")?)?;
-    ensure!(
-        !name.contains('/') && name != "." && name != "..",
-        "invalid helper receipt path"
+    let args = [
+        if apply {
+            "--apply".into()
+        } else {
+            "--plan".into()
+        },
+        "--topology".into(),
+        helper.topology.clone(),
+        kind.flag().into(),
+        definition.name.clone(),
+    ];
+    println!(
+        "+ {program} {arguments}",
+        program = helper.program,
+        arguments = args.join(" ")
     );
-    Ok(Some(crate::state::read(
-        &log.join(name).join("setup-config.json"),
-    )?))
+    run_manual(runner, &helper.program, &args, &env)?;
+    Ok(Some(kind.receipt(&directory, run)?))
 }
 
 /// Observe one setting, then dispatch only the immutable setting selected by the gate.
@@ -750,40 +741,31 @@ fn manual(runner: &Runner, program: &str, args: &[String], apply: bool) -> Resul
     runner.require_manual_setup()?;
     println!("+ {program} {arguments}", arguments = args.join(" "));
     if apply {
-        let mut env = vec![(
+        let env = [(
             "AIRLOCK_SETUP_RUN_ID".into(),
             std::env::var("AIRLOCK_SETUP_RUN_ID")
                 .unwrap_or_else(|_| std::process::id().to_string())
                 .into(),
         )];
-        if let (Some(mode), Some(domain)) = (args.get(3), args.get(4))
-            && matches!(mode.as_str(), "--backend-only" | "--devices-only")
-        {
-            let root = std::env::var_os("AIRLOCK_LOG_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| "/var/log/airlock".into());
-            env.push((
-                "AIRLOCK_LOG_DIR".into(),
-                super::report::helper_directory(&root, domain, mode)?.into_os_string(),
-            ));
-            // Preserve legacy/manual staging for compatibility helpers. Checked boot
-            // selections use the in-process typed backend path instead of this environment.
-            // This remains a manual/boot path, not deployment authorization.
-            if mode == "--backend-only"
-                && let Some(staged) = std::env::var_os("AIRLOCK_STAGED_GENERATIONS")
-            {
-                env.push(("AIRLOCK_STAGED_GENERATIONS".into(), staged));
-            }
-        }
-        let output = runner.run(
-            program,
-            &args.iter().map(OsString::from).collect::<Vec<_>>(),
-            Duration::from_secs(600),
-            &env,
-        )?;
-        if !output.is_empty() {
-            println!("{output}");
-        }
+        run_manual(runner, program, args, &env)?;
+    }
+    Ok(())
+}
+
+fn run_manual(
+    runner: &Runner,
+    program: &str,
+    args: &[String],
+    env: &[(OsString, OsString)],
+) -> Result<()> {
+    let output = runner.run(
+        program,
+        &args.iter().map(OsString::from).collect::<Vec<_>>(),
+        Duration::from_secs(600),
+        env,
+    )?;
+    if !output.is_empty() {
+        println!("{output}");
     }
     Ok(())
 }

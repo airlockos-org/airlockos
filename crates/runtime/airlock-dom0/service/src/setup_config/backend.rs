@@ -325,7 +325,8 @@ pub(crate) fn apply_boot(
         .helper
         .as_ref()
         .context("missing setup topology")?;
-    let directory = super::report::helper_directory(log, &definition.name, "--backend-only")?;
+    let directory =
+        super::report::helper_directory(log, &definition.name, super::report::Adapter::Backend)?;
     let mut session = Session::at(
         Path::new(&helper.topology),
         apply,
@@ -364,8 +365,12 @@ pub(crate) fn apply_deployment(
         .helper
         .as_ref()
         .context("missing admitted topology")?;
-    let directory =
-        super::report::helper_directory_for(log, &definition.name, "--backend-only", &record.id)?;
+    let directory = super::report::helper_directory_for(
+        log,
+        &definition.name,
+        super::report::Adapter::Backend,
+        &record.id,
+    )?;
     let mut session = Session::at(
         Path::new(&helper.topology),
         true,

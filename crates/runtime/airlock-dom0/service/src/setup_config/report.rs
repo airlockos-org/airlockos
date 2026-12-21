@@ -305,8 +305,45 @@ pub(super) fn finalize(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Manual setup helpers publish one receipt for a VM and phase in the current run.
+#[derive(Clone, Copy)]
+pub(super) enum Adapter {
+    Backend,
+    Devices,
+}
+
+impl Adapter {
+    pub(super) fn flag(self) -> &'static str {
+        match self {
+            Self::Backend => "--backend-only",
+            Self::Devices => "--devices-only",
+        }
+    }
+
+    fn name(self, run: &str, domain: &str) -> String {
+        format!("vm-{run}-{domain}-{mode}", mode = self.flag())
+    }
+
+    pub(super) fn receipt(
+        self,
+        directory: &Path,
+        run: &crate::model::TransactionId,
+    ) -> Result<SetupReport> {
+        let report: SetupReport = crate::state::read(&directory.join("setup-config.json"))?;
+        let expected = match self {
+            Self::Backend => Phase::BackendOnly,
+            Self::Devices => Phase::DevicesOnly,
+        };
+        ensure!(
+            &report.run_id == run && report.phase == expected,
+            "unexpected setup helper receipt"
+        );
+        Ok(report)
+    }
+}
+
 /// Derive one fixed helper log directory; arbitrary path components are refused.
-pub(crate) fn helper_directory(root: &Path, domain: &str, mode: &str) -> Result<PathBuf> {
+pub(super) fn helper_directory(root: &Path, domain: &str, mode: Adapter) -> Result<PathBuf> {
     let run = std::env::var("AIRLOCK_SETUP_RUN_ID")
         .unwrap_or_else(|_| std::process::id().to_string())
         .try_into()?;
@@ -314,23 +351,19 @@ pub(crate) fn helper_directory(root: &Path, domain: &str, mode: &str) -> Result<
 }
 
 /// In-process deployment helpers use the transaction's explicit invocation identity.
-pub(crate) fn helper_directory_for(
+pub(super) fn helper_directory_for(
     root: &Path,
     domain: &str,
-    mode: &str,
+    mode: Adapter,
     run: &crate::model::TransactionId,
 ) -> Result<PathBuf> {
     let _: airlock_nix_core::identity::GuestName = domain.parse()?;
-    ensure!(
-        matches!(mode, "--backend-only" | "--devices-only"),
-        "invalid helper mode"
-    );
     let run = run.as_str();
     ensure!(
         run.bytes().all(|b| b.is_ascii_digit()) && !run.is_empty(),
         "invalid setup run ID"
     );
-    let name = format!("vm-{run}-{domain}-{mode}");
+    let name = mode.name(run, domain);
     let directory = root.join(&name);
     fs::create_dir_all(&directory)?;
     match fs::remove_file(directory.join("setup-config.json")) {
@@ -681,7 +714,11 @@ mod tests {
         assert!(root.join("task-app-backend.json").exists());
         assert!(!parent.path().join("task-app-backend.json").exists());
         fs::remove_file(root.join("task-app-backend.json"))?;
-        let child = helper_directory_for(&root, "app", "--backend-only", &report.run_id)?;
+        let child = helper_directory_for(&root, "app", Adapter::Backend, &report.run_id)?;
+        save(&child.join("setup-config.json"), &report)?;
+        let _other = helper_directory_for(&root, "other", Adapter::Devices, &report.run_id)?;
+        Adapter::Backend.receipt(&child, &report.run_id)?;
+        assert!(Adapter::Devices.receipt(&child, &report.run_id).is_err());
         tasks::publish(&child, &report)?;
         assert!(root.join("task-app-backend.json").exists());
         assert!(!child.join("task-app-backend.json").exists());
