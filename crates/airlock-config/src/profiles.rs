@@ -7,6 +7,7 @@ pub mod usb_lab;
 pub mod bootstrap;
 
 /// Initial editable controller candidate with the nested machine resource envelope.
+#[path = "../templates/initial-runtime-config/src/machine.rs"]
 pub mod runtime;
 
 /// Interactive QEMU development machine using normal Airlock VM services.

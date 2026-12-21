@@ -336,7 +336,10 @@ pub(super) fn checked(
         }
         let assets: Vec<String> = match name.as_str() {
             "airlock-build" => vec!["airlock-tests/fixtures/memory_accounting.c".into()],
-            "airlock-config" => vec!["verus.json".into()],
+            "airlock-config" => vec![
+                "verus.json".into(),
+                format!("{directory}/templates/initial-runtime-config/src/machine.rs"),
+            ],
             "airlock-desktop" => vec![format!("{directory}/assets")],
             "airlock-sys-ctrl-gui" => vec![
                 format!("{directory}/assets/fonts"),
