@@ -522,6 +522,79 @@ fn unique<'a>(
         .collect()
 }
 
+fn observe_system(state: &Path) -> Result<SystemStatus> {
+    let plan: Option<PlanEvidence> =
+        read_host(&state.join("current-plan.json")).context("invalid current host plan")?;
+    let last_apply: Option<ApplyReceipt> = read_host(&state.join("last-apply.json"))
+        .context("invalid last host activation receipt")?;
+    let profile = LinkObservation::observe(path(
+        "AIRLOCK_CONFIG_STATUS_SYSTEM_PROFILE",
+        "/nix/var/nix/profiles/airlock-system",
+    ));
+    let host = LinkObservation::observe(path(
+        "AIRLOCK_CONFIG_STATUS_HOST_SYSTEM_PROFILE",
+        "/nix/var/nix/profiles/system",
+    ));
+    let running = LinkObservation::observe(path(
+        "AIRLOCK_CONFIG_STATUS_RUN_CURRENT_SYSTEM",
+        "/run/current-system",
+    ));
+    let active = !host.resolved_target.as_os_str().is_empty()
+        && host.resolved_target == running.resolved_target;
+    let current_reboot = plan.as_ref().map(PlanEvidence::reboot).unwrap_or_default();
+    let empty_reboot = RebootEvidence::default();
+    let last_reboot = last_apply
+        .as_ref()
+        .map_or(&empty_reboot, |record| &record.reboot);
+    let pending = PendingReboot::observe(&current_reboot, last_reboot, active);
+    let last_source = last_apply
+        .as_ref()
+        .and_then(|record| record.activation.host_system_source.as_deref());
+    let staged = if pending.required {
+        last_source.unwrap_or(&host.resolved_target)
+    } else {
+        Path::new("")
+    };
+    let activation = last_apply.as_ref().map(|record| &record.activation);
+    let generation = HostGeneration {
+        active,
+        current_source: running.resolved_target.clone(),
+        staged_source: staged.to_owned(),
+        profile: host.clone(),
+        running: running.clone(),
+        pending_reboot: pending,
+        last_apply: LastHostApply {
+            status: last_apply.as_ref().map(|record| record.status),
+            host_system_status: activation.and_then(|value| value.host_system_status),
+            source: last_source.unwrap_or(Path::new("")).to_owned(),
+            source_physical: activation
+                .and_then(|value| value.host_system_source_physical.clone())
+                .unwrap_or_default(),
+            switch_action: activation
+                .and_then(|value| value.host_system_switch_action)
+                .map_or("", SwitchAction::as_str),
+            reboot_required: last_reboot.reboot_required.unwrap_or(false),
+        },
+    };
+    Ok(SystemStatus {
+        current_system: read(&state.join("current-system.json")),
+        state_dir: state.to_owned(),
+        current_plan: plan,
+        pending_reboot: generation.pending_reboot.clone(),
+        host_generation: generation,
+        last_apply,
+        profile: profile.path,
+        profile_target: profile.target,
+        profile_resolved_target: profile.resolved_target,
+        host_system_profile: host.path,
+        host_system_profile_target: host.target,
+        host_system_profile_resolved_target: host.resolved_target,
+        run_current_system: running.path,
+        run_current_system_target: running.target,
+        run_current_system_resolved_target: running.resolved_target,
+    })
+}
+
 /// Produce the existing status schema without using observations to grant control authority.
 pub(super) fn observe() -> Result<StatusDocument> {
     let logs = path("AIRLOCK_LOG_DIR", "/var/log/airlock");
@@ -588,30 +661,7 @@ pub(super) fn observe() -> Result<StatusDocument> {
         logs.join("config-apply.json"),
     );
     let apply: Option<AttemptEvidence<ApplyReport>> = read(&apply_path);
-    let plan: Option<PlanEvidence> =
-        read_host(&state.join("current-plan.json")).context("invalid current host plan")?;
-    let last_apply: Option<ApplyReceipt> = read_host(&state.join("last-apply.json"))
-        .context("invalid last host activation receipt")?;
-    let profile = LinkObservation::observe(path(
-        "AIRLOCK_CONFIG_STATUS_SYSTEM_PROFILE",
-        "/nix/var/nix/profiles/airlock-system",
-    ));
-    let host = LinkObservation::observe(path(
-        "AIRLOCK_CONFIG_STATUS_HOST_SYSTEM_PROFILE",
-        "/nix/var/nix/profiles/system",
-    ));
-    let running = LinkObservation::observe(path(
-        "AIRLOCK_CONFIG_STATUS_RUN_CURRENT_SYSTEM",
-        "/run/current-system",
-    ));
-    let active = !host.resolved_target.as_os_str().is_empty()
-        && host.resolved_target == running.resolved_target;
-    let current_reboot = plan.as_ref().map(PlanEvidence::reboot).unwrap_or_default();
-    let empty_reboot = RebootEvidence::default();
-    let last_reboot = last_apply
-        .as_ref()
-        .map_or(&empty_reboot, |record| &record.reboot);
-    let pending = PendingReboot::observe(&current_reboot, last_reboot, active);
+    let system = observe_system(&state)?;
     let restarts = setup
         .as_ref()
         .map(SetupEvidence::restarts)
@@ -622,35 +672,6 @@ pub(super) fn observe() -> Result<StatusDocument> {
         domains: unique(&actions, |event| event.domain.as_deref()),
         reasons: unique(&actions, |event| event.reason.as_deref()),
         actions,
-    };
-    let last_source = last_apply
-        .as_ref()
-        .and_then(|record| record.activation.host_system_source.as_deref());
-    let staged = if pending.required {
-        last_source.unwrap_or(&host.resolved_target)
-    } else {
-        Path::new("")
-    };
-    let activation = last_apply.as_ref().map(|record| &record.activation);
-    let generation = HostGeneration {
-        active,
-        current_source: running.resolved_target.clone(),
-        staged_source: staged.to_owned(),
-        profile: host.clone(),
-        running: running.clone(),
-        pending_reboot: pending.clone(),
-        last_apply: LastHostApply {
-            status: last_apply.as_ref().map(|record| record.status),
-            host_system_status: activation.and_then(|value| value.host_system_status),
-            source: last_source.unwrap_or(Path::new("")).to_owned(),
-            source_physical: activation
-                .and_then(|value| value.host_system_source_physical.clone())
-                .unwrap_or_default(),
-            switch_action: activation
-                .and_then(|value| value.host_system_switch_action)
-                .map_or("", SwitchAction::as_str),
-            reboot_required: last_reboot.reboot_required.unwrap_or(false),
-        },
     };
     let qvm = path("AIRLOCK_QVM_LS_BIN", "qvm-ls");
     let exists = if qvm.components().count() > 1 {
@@ -750,7 +771,6 @@ pub(super) fn observe() -> Result<StatusDocument> {
             "inconsistent deployment and apply receipt"
         );
     }
-    let current_system = read(&state.join("current-system.json"));
     ensure!(
         guard.is_some() || !state.try_exists()?,
         "configuration state appeared during observation"
@@ -758,7 +778,7 @@ pub(super) fn observe() -> Result<StatusDocument> {
     Ok(StatusDocument {
         schema: "airlock.config-status.v1",
         status,
-        host_generation: generation.clone(),
+        host_generation: system.host_generation.clone(),
         paths: StatusPaths {
             topology: topology_path,
             boot_topology: boot_path,
@@ -790,7 +810,7 @@ pub(super) fn observe() -> Result<StatusDocument> {
             exists: policy_text.is_some(),
             rule_count,
         },
-        pending_reboot: pending.clone(),
+        pending_reboot: system.pending_reboot.clone(),
         pending_vm_restarts: pending_restarts,
         deployment,
         setup: setup.clone(),
@@ -798,23 +818,7 @@ pub(super) fn observe() -> Result<StatusDocument> {
         setup_log,
         current_setup,
         apply,
-        system: SystemStatus {
-            current_system,
-            state_dir: state,
-            current_plan: plan,
-            pending_reboot: pending,
-            host_generation: generation,
-            last_apply,
-            profile: profile.path,
-            profile_target: profile.target,
-            profile_resolved_target: profile.resolved_target,
-            host_system_profile: host.path,
-            host_system_profile_target: host.target,
-            host_system_profile_resolved_target: host.resolved_target,
-            run_current_system: running.path,
-            run_current_system_target: running.target,
-            run_current_system_resolved_target: running.resolved_target,
-        },
+        system,
     })
 }
 
