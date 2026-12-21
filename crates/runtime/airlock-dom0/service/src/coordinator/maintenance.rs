@@ -205,7 +205,36 @@ fn resolved(path: &Path) -> Result<String> {
     path_text(&fs::canonicalize(path)?)
 }
 
+// A single locked inventory for read-only previews. Never reused after mutation.
+struct PreviewInventory {
+    // All recorded releases, including entries with a pruning journal.
+    roots: BTreeMap<String, Vec<String>>,
+    // Only unpruned releases have loadable, validated contents.
+    live: BTreeMap<String, Release>,
+    // Number of unpruned owners of each host.
+    owners: BTreeMap<StorePath, usize>,
+}
+
 impl Coordinator {
+    fn preview_inventory(&self) -> Result<PreviewInventory> {
+        let roots = self.release_inventory()?;
+        let mut live = BTreeMap::new();
+        let mut owners = BTreeMap::new();
+        for path in roots.keys() {
+            if self.prune_path(path)?.try_exists()? {
+                continue;
+            }
+            let release = Release::load(Path::new(path))?;
+            *owners.entry(release.manifest.host.clone()).or_default() += 1;
+            live.insert(path.clone(), release);
+        }
+        Ok(PreviewInventory {
+            roots,
+            live,
+            owners,
+        })
+    }
+
     /// Treat only completed pruning as permission to omit a release's references.
     fn protection_state(&self, release: &str) -> Result<ReleaseState> {
         let path = self.prune_path(release)?;
@@ -466,20 +495,25 @@ impl Coordinator {
         saved: Option<&Pruning>,
         overrides: &[String],
     ) -> Result<PrunePreview> {
+        self.preview_from(&self.preview_inventory()?, release, saved, overrides)
+    }
+
+    fn preview_from(
+        &self,
+        inventory: &PreviewInventory,
+        release: &str,
+        saved: Option<&Pruning>,
+        overrides: &[String],
+    ) -> Result<PrunePreview> {
         absolute(release)?;
-        let inventory = self.release_inventory()?;
+        let loaded = inventory.live.get(release);
         ensure!(
-            inventory.contains_key(release) || self.prune_path(release)?.try_exists()?,
+            loaded.is_some() || saved.is_some(),
             "release is not a recorded machine deployment"
         );
-        let loaded = if saved.is_none() {
-            Some(Release::load(Path::new(release))?)
-        } else {
-            None
-        };
         let manifest = saved
             .map(|r| &r.preview.manifest)
-            .or(loaded.as_ref().map(|r| &r.manifest))
+            .or(loaded.map(|r| &r.manifest))
             .context("missing prune manifest")?;
         let mut blockers = BTreeSet::new();
         let mut waived = BTreeSet::new();
@@ -500,7 +534,7 @@ impl Coordinator {
             .is_some_and(|p| p.enabled)
         {
             let retained = crate::retention::plan(&self.state)?;
-            let r = loaded.as_ref().context("missing release")?;
+            let r = loaded.context("missing release")?;
             let key = state::release_key(r)?;
             if retained.keep_generations.iter().any(|v| v.key == key) {
                 blockers.insert(
@@ -579,19 +613,17 @@ impl Coordinator {
                 blockers.insert(format!("unfinished purge {}", record.id));
             }
         }
-        let mut shared = false;
-        for other in inventory.keys().filter(|p| p.as_str() != release) {
-            if !self.prune_path(other)?.try_exists()?
-                && Release::load(Path::new(other))?.manifest.host == manifest.host
-            {
-                shared = true;
-            }
-        }
-        if shared {
+        // A saved pruning record is already excluded from live ownership.
+        let owners = inventory
+            .owners
+            .get(&manifest.host)
+            .copied()
+            .unwrap_or_default();
+        if owners > usize::from(loaded.is_some()) {
             generations.clear();
         }
         let mut roots = BTreeMap::new();
-        for name in inventory.get(release).into_iter().flatten() {
+        for name in inventory.roots.get(release).into_iter().flatten() {
             roots.insert(
                 name.clone(),
                 resolved(&self.state.join("roots").join(name))?,
@@ -626,15 +658,16 @@ impl Coordinator {
             MachineOperation::Prune,
         )?;
         let mut releases = Vec::new();
-        for release in self.release_inventory()?.keys() {
-            let p = self.prune_path(release)?;
-            if p.try_exists()? {
+        let inventory = self.preview_inventory()?;
+        for release in inventory.roots.keys() {
+            if !inventory.live.contains_key(release) {
+                let p = self.prune_path(release)?;
                 releases.push(ReleaseInventoryEntry::Recorded(Box::new(
                     self.pruning_record(&p)?,
                 )));
             } else {
                 releases.push(ReleaseInventoryEntry::Preview(Box::new(
-                    self.prune_preview(release, None, &[])?,
+                    self.preview_from(&inventory, release, None, &[])?,
                 )));
             }
         }
@@ -837,17 +870,14 @@ impl Coordinator {
         let mut protected = Vec::new();
         let mut unverified = Vec::new();
         let mut storage = BTreeSet::new();
-        for release in self.release_inventory()?.keys() {
-            if self.prune_path(release)?.try_exists()? {
-                continue;
-            }
-            let r = Release::load(Path::new(release))?;
-            let key = state::release_key(&r)?;
+        let inventory = self.preview_inventory()?;
+        for (release, r) in &inventory.live {
+            let key = state::release_key(r)?;
             if !verified.contains(&key) {
                 unverified.push(release.parse()?);
                 continue;
             }
-            let preview = self.prune_preview(release, None, &[])?;
+            let preview = self.preview_from(&inventory, release, None, &[])?;
             if keep.contains(&key) || !preview.blockers.is_empty() {
                 protected.push(ProtectedRelease {
                     release: preview.release,
@@ -855,7 +885,7 @@ impl Coordinator {
                 });
             } else {
                 prune.push(release.parse()?);
-                storage.extend(r.manifest.staged_generations);
+                storage.extend(r.manifest.staged_generations.clone());
             }
         }
         Ok(GenerationPlan {
