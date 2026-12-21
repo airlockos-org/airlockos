@@ -9,6 +9,18 @@ use airlock_nix_core::runtime::protocol::control::{
 
 pub(super) use airlock_nix_core::runtime::protocol::control::SCHEMA;
 
+/// Only the route-checked observation match below constructs this request.
+pub(super) struct Observed(
+    // Fixed observation and its validated exception identities.
+    Vec<String>,
+);
+
+impl Observed {
+    pub(super) fn arguments(self) -> Vec<String> {
+        self.0
+    }
+}
+
 impl Receiver {
     /// Resolve only canonical store releases, candidate directories and the protected baseline.
     fn recorded_release(&self, release: &ReleasePath) -> Result<()> {
@@ -50,7 +62,6 @@ impl Receiver {
                 args
             }
         };
-        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
 
         let selected = self.state.join("controller");
         let engine = match fs::symlink_metadata(&selected) {
@@ -58,7 +69,7 @@ impl Receiver {
             Err(error) if error.kind() == io::ErrorKind::NotFound => self.engine.clone(),
             Err(error) => return Err(error.into()),
         };
-        self.engine_json(&engine, &args, None::<&()>)
+        self.engine_json(&engine, EngineAction::Observe(Observed(args)), None::<&()>)
     }
 }
 

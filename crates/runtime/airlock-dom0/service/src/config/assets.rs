@@ -1,5 +1,6 @@
 //! Administrative installation of existing upstream Qubes kernels and templates with RPM verification.
 
+use super::io::Tool;
 use super::io::{self, Operation};
 use airlock_nix_core::admission::CheckStatus;
 use anyhow::{Result, ensure};
@@ -66,7 +67,7 @@ fn verify(operation: &mut Operation, rpm: &str, key: &Path, enabled: bool) -> Re
         let database = tempfile::tempdir()?;
         let db = format!("--dbpath={database}", database = database.path().display());
         operation.text(
-            "rpmkeys",
+            Tool::RpmKeys,
             &[
                 &db,
                 "--import",
@@ -75,7 +76,7 @@ fn verify(operation: &mut Operation, rpm: &str, key: &Path, enabled: bool) -> Re
             ],
         )?;
         operation.text(
-            "rpmkeys",
+            Tool::RpmKeys,
             &[
                 &db,
                 "--define=_pkgverify_level all",
@@ -135,7 +136,7 @@ pub(super) fn execute() -> Result<()> {
             "qubesd.service",
             "qubes-qrexec-policy-daemon.service",
         ] {
-            operation.text("systemctl", &["is-active", "--quiet", service])?;
+            operation.text(Tool::Systemd, &["is-active", "--quiet", service])?;
         }
         if verified {
             let parent = key
@@ -148,7 +149,7 @@ pub(super) fn execute() -> Result<()> {
             } else {
                 let temporary = tempfile::NamedTempFile::new_in(parent)?;
                 operation.text(
-                    "curl",
+                    Tool::Curl,
                     &[
                         "--fail",
                         "--location",
@@ -201,7 +202,7 @@ pub(super) fn execute() -> Result<()> {
                 verify(&mut operation, &kernel_rpm, &key, verified)?;
                 verify(&mut operation, &modules_rpm, &key, verified)?;
                 operation.text(
-                    "nixos-qubes-install-kernel-rpm",
+                    Tool::KernelRpm,
                     &[&kernel, &version, &fedora, &kernel_rpm, &modules_rpm],
                 )?;
             } else {
@@ -213,14 +214,14 @@ pub(super) fn execute() -> Result<()> {
                     modules_url.as_str(),
                 ];
                 args.extend(key_arg);
-                operation.text("nixos-qubes-install-kernel-url", &args)?;
+                operation.text(Tool::KernelUrl, &args)?;
             }
             kernel_installed = true;
         }
         airlock_nix_core::runtime::kernel_bundle::check_required(&selection)?;
-        operation.text("qubes-prefs", &["default_kernel", &kernel])?;
+        operation.text(Tool::Defaults, &["default_kernel", &kernel])?;
         let names = operation.text(
-            "qvm-ls",
+            Tool::List,
             &["--raw-data", "--fields", "NAME", "--no-spinner"],
         )?;
         if !names.lines().any(|name| name == template)
@@ -230,38 +231,38 @@ pub(super) fn execute() -> Result<()> {
         {
             if !template_rpm.is_empty() {
                 verify(&mut operation, &template_rpm, &key, verified)?;
-                operation.text(
-                    "nixos-qubes-install-template-rpm",
-                    &[&template, &template_rpm],
-                )?;
+                operation.text(Tool::TemplateRpm, &[&template, &template_rpm])?;
             } else {
                 let mut args = vec![template.as_str(), template_url.as_str()];
                 args.extend(key_arg);
-                operation.text("nixos-qubes-install-template-url", &args)?;
+                operation.text(Tool::TemplateUrl, &args)?;
             }
             template_installed = true;
         }
-        operation.text("qubes-prefs", &["default_template", &template])?;
+        operation.text(Tool::Defaults, &["default_template", &template])?;
         if !disposable.is_empty() {
             let _: airlock_nix_core::identity::GuestName = disposable.parse()?;
             let names = operation.text(
-                "qvm-ls",
+                Tool::List,
                 &["--raw-data", "--fields", "NAME", "--no-spinner"],
             )?;
             if !names.lines().any(|name| name == disposable) {
                 operation.text(
-                    "qvm-create",
+                    Tool::Create,
                     &["--template", &template, "--label", "red", &disposable],
                 )?;
             }
-            operation.text("qvm-prefs", &[&disposable, "template_for_dispvms", "True"])?;
-            operation.text("qubes-prefs", &["default_dispvm", &disposable])?;
+            operation.text(
+                Tool::Preferences,
+                &[&disposable, "template_for_dispvms", "True"],
+            )?;
+            operation.text(Tool::Defaults, &["default_dispvm", &disposable])?;
         }
         if !update.is_empty() {
             let _: airlock_nix_core::identity::GuestName = update.parse()?;
-            operation.text("qubes-prefs", &["updatevm", &update])?;
+            operation.text(Tool::Defaults, &["updatevm", &update])?;
         }
-        operation.text("qvm-ls", &[])?;
+        operation.text(Tool::List, &[])?;
         Ok(())
     })();
     #[derive(Serialize)]

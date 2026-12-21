@@ -167,11 +167,11 @@ impl Runner {
             let arguments = args.iter().map(Into::into).collect::<Vec<_>>();
             let text = match runner.capture(program, &arguments, Duration::from_secs(30), &[]) {
                 Ok(captured) => format!(
-                    "exit={} limited={} command={program} {args:?}\n{}{}",
-                    captured.status,
-                    captured.limited,
-                    String::from_utf8_lossy(&captured.stdout),
-                    String::from_utf8_lossy(&captured.stderr)
+                    "exit={status} limited={limited} command={program} {args:?}\n{stdout}{stderr}",
+                    status = captured.status,
+                    limited = captured.limited,
+                    stdout = String::from_utf8_lossy(&captured.stdout),
+                    stderr = String::from_utf8_lossy(&captured.stderr)
                 ),
                 Err(error) => format!("command={program} {args:?} error={error:#}\n"),
             };

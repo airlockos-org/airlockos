@@ -222,10 +222,14 @@ pub(crate) fn running_xid(domain: &str, row: &str) -> Option<NonZeroU32> {
 }
 
 /// An unsuccessful query or an invalid row supplies no running instance.
-fn observe_xid(log: &mut File, domain: &str, deadline: &Deadline) -> Result<Option<NonZeroU32>> {
+fn observe_xid(
+    log: &mut File,
+    domain: &GuestName,
+    deadline: &Deadline,
+) -> Result<Option<NonZeroU32>> {
     let output = Startup::State.capture(
         log,
-        &domain.parse()?,
+        domain,
         deadline.command_timeout(Duration::from_secs(15))?,
     )?;
     if output.limited || !output.status.success() {
@@ -233,13 +237,13 @@ fn observe_xid(log: &mut File, domain: &str, deadline: &Deadline) -> Result<Opti
     }
     Ok(std::str::from_utf8(&output.stdout)
         .ok()
-        .and_then(|row| running_xid(domain, row)))
+        .and_then(|row| running_xid(domain.as_str(), row)))
 }
 
 /// Discard generation and service replies together if the observed Linux guest restarted.
 fn linux_ready(
     log: &mut File,
-    domain: &str,
+    domain: &GuestName,
     before: NonZeroU32,
     expected: &str,
     health: &[GuestProbe],
@@ -247,7 +251,7 @@ fn linux_ready(
 ) -> Result<bool> {
     let output = Startup::Probe(GuestProbe::Generation).capture(
         log,
-        &domain.parse()?,
+        domain,
         deadline.command_timeout(Duration::from_secs(15))?,
     )?;
     if output.limited || !output.status.success() {
@@ -258,7 +262,7 @@ fn linux_ready(
         for command in health {
             let result = Startup::Probe(*command).capture(
                 log,
-                &domain.parse()?,
+                domain,
                 deadline.command_timeout(Duration::from_secs(15))?,
             )?;
             if result.limited || !result.status.success() {
@@ -284,14 +288,14 @@ fn linux_ready(
 /// Start and poll after the supervisor has recorded the expected generation.
 fn wait(
     log: &mut File,
-    domain: &str,
+    domain: &GuestName,
     expected: &str,
     health: &[GuestProbe],
     artifact: Option<&airlock_nix_core::hermit_artifact::Descriptor>,
     start: Duration,
     ready: Duration,
 ) -> Result<()> {
-    let output = Startup::Start.capture(log, &domain.parse()?, start)?;
+    let output = Startup::Start.capture(log, domain, start)?;
     ensure!(
         !output.limited && output.status.success(),
         "{domain} startup failed or timed out"
@@ -303,7 +307,7 @@ fn wait(
         writeln!(log, "readiness attempt={attempt}")?;
         if let Some(artifact) = artifact {
             let observation = (|| -> Result<()> {
-                let output = Startup::Xid.capture(log, &domain.parse()?,
+                let output = Startup::Xid.capture(log, domain,
                     deadline.command_timeout(Duration::from_secs(10))?,
                 )?;
                 ensure!(
@@ -311,8 +315,8 @@ fn wait(
                     "Hermit Xen identity unavailable"
                 );
                 let xid: u32 = std::str::from_utf8(&output.stdout)?.trim().parse()?;
-                crate::hermit::ready(domain, artifact, xid)?;
-                let after = Startup::Xid.capture(log, &domain.parse()?,
+                crate::hermit::ready(domain.as_str(), artifact, xid)?;
+                let after = Startup::Xid.capture(log, domain,
                     deadline.command_timeout(Duration::from_secs(10))?,
                 )?;
                 ensure!(
@@ -333,7 +337,7 @@ fn wait(
                 }
             };
         }
-        if let Some(xid) = observe_xid(log,domain,deadline)?
+        if let Some(xid) = observe_xid(log, domain, deadline)?
             && linux_ready(log, domain, xid, expected, health, deadline)?
         {
             return Ok(Poll::Ready(format!(
@@ -345,7 +349,7 @@ fn wait(
         "{domain} did not report its expected application readiness within {seconds}s",
         seconds = ready.as_secs()
     ))?;
-    Runner::startup_checkpoint(GuestState::Ready, &domain.parse()?, &detail)
+    Runner::startup_checkpoint(GuestState::Ready, domain, &detail)
 }
 
 /// Preserve per-VM boot evidence and report failures through the existing supervisor.
@@ -424,7 +428,7 @@ pub(crate) fn start(request: Ready) -> Result<()> {
         )?;
         wait(
             &mut log,
-            domain,
+            &request.domain,
             expected,
             &health,
             hermit.as_ref(),

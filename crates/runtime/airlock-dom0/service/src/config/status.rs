@@ -24,7 +24,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 /// Select the existing nonempty environment override without evaluating its contents.
@@ -673,25 +672,8 @@ pub(super) fn observe() -> Result<StatusDocument> {
         reasons: unique(&actions, |event| event.reason.as_deref()),
         actions,
     };
-    let qvm = path("AIRLOCK_QVM_LS_BIN", "qvm-ls");
-    let exists = if qvm.components().count() > 1 {
-        qvm.is_file()
-    } else {
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .any(|directory| directory.join(&qvm).is_file())
-    };
-    let (qvm_status, domains) = if exists {
-        match Runner::default().capture(
-            &qvm,
-            &[
-                "--raw-data".into(),
-                "--fields".into(),
-                "NAME,CLASS,STATE,TEMPLATE,LABEL".into(),
-                "--no-spinner".into(),
-            ],
-            Duration::from_secs(60),
-            &[],
-        ) {
+    let (qvm_status, domains) = match Runner::config_domains() {
+        Some(result) => match result {
             Ok(output) if output.status.success() && !output.limited => {
                 let domains = String::from_utf8(output.stdout)?
                     .lines()
@@ -701,9 +683,8 @@ pub(super) fn observe() -> Result<StatusDocument> {
                 ("ok", domains)
             }
             _ => ("failed", Vec::new()),
-        }
-    } else {
-        ("missing", Vec::new())
+        },
+        None => ("missing", Vec::new()),
     };
     let topology_present = topology.is_some();
     let topology = topology.unwrap_or_default();

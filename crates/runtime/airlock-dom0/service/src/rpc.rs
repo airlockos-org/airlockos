@@ -4,6 +4,81 @@
 
 mod control;
 
+/// Synchronous coordinator operations have no activation or arbitrary argv variant.
+enum EngineAction<'a> {
+    GuestPlan,
+    ReviewControl,
+    ReviewBind(&'a ReviewId, &'a ReleasePath),
+    PrepareBuild,
+    PrepareAdmission(&'a crate::model::StorePath),
+    Bind(&'a crate::model::StorePath),
+    Plan(&'a ReleasePath),
+    PreparedCheck(&'a ReleasePath),
+    Observe(control::Observed),
+}
+
+impl EngineAction<'_> {
+    fn arguments(self) -> Vec<String> {
+        match self {
+            Self::GuestPlan => vec!["guest-plan".into(), "-".into()],
+            Self::ReviewControl => vec!["review-control".into()],
+            Self::ReviewBind(id, candidate) => {
+                vec!["review-bind".into(), id.to_string(), candidate.to_string()]
+            }
+            Self::PrepareBuild => vec!["build-prepare".into()],
+            Self::PrepareAdmission(release) => vec![
+                "admission-prepare".into(),
+                release.to_string(),
+                "--caller".into(),
+                "sys-ctrl".into(),
+            ],
+            Self::Bind(release) => vec!["machine-bind".into(), release.to_string(), "-".into()],
+            Self::Plan(candidate) => vec!["plan".into(), candidate.to_string()],
+            Self::PreparedCheck(candidate) => vec!["prepared-check".into(), candidate.to_string()],
+            Self::Observe(observation) => observation.arguments(),
+        }
+    }
+}
+
+/// The receiver chooses the coordinator after checking the route and release.
+pub(crate) struct Engine<'a> {
+    // Installed engine or admitted controller.
+    program: &'a Path,
+    // Protected machine state.
+    state: &'a Path,
+    // Only a synchronous request can use this channel.
+    action: EngineAction<'a>,
+}
+
+impl<'a> Engine<'a> {
+    pub(crate) fn command(self) -> (&'a Path, &'a Path, Vec<String>, bool) {
+        let binding = matches!(self.action, EngineAction::Bind(_));
+        (self.program, self.state, self.action.arguments(), binding)
+    }
+}
+
+/// The detached worker can only apply the selected candidate.
+pub(crate) struct Activation<'a> {
+    // Controller selected by the receiver.
+    program: &'a Path,
+    // Machine state shared with the planning request.
+    state: &'a Path,
+    // Candidate from the acknowledged plan.
+    candidate: &'a ReleasePath,
+    // Required starting state for a prepared plan.
+    expected: Option<&'a BaselineFingerprint>,
+}
+
+impl Activation<'_> {
+    pub(crate) fn command(&self) -> (&Path, &Path, Vec<&str>) {
+        let mut args = vec!["apply", self.candidate.as_str()];
+        if let Some(expected) = self.expected {
+            args.extend(["--expected-state", expected.as_str()]);
+        }
+        (self.program, self.state, args)
+    }
+}
+
 mod machine;
 
 mod transfer;
@@ -18,6 +93,7 @@ use crate::{
     process::ProtocolFailed,
 };
 use airlock_machine_core::model::{PlannedDeployment, StartedDeployment};
+use airlock_nix_core::identity::BaselineFingerprint;
 use airlock_nix_core::{
     identity::{GitRevision, LockHash, ReviewId},
     runtime::{process, protocol::deployment::DeploymentUnit},
@@ -31,8 +107,6 @@ use std::{
     fs,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
-    process::Command,
-    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Local selection of one policy-restricted request protocol and installed engine.
@@ -385,7 +459,7 @@ impl Receiver {
             lock_hash: lock_hash.clone(),
         };
         let checked: ApprovalRecord =
-            self.engine_json(&self.engine, &["review-control"], Some(&request))?;
+            self.engine_json(&self.engine, EngineAction::ReviewControl, Some(&request))?;
         ensure!(
             checked.request_id == *id
                 && checked.status == ApprovalStatus::Approved
@@ -400,7 +474,7 @@ impl Receiver {
     fn engine_json<T: DeserializeOwned>(
         &self,
         program: &Path,
-        args: &[&str],
+        action: EngineAction<'_>,
         input: Option<&impl Serialize>,
     ) -> Result<T> {
         let bytes = input
@@ -411,20 +485,12 @@ impl Receiver {
             })
             .transpose()?;
 
-        // Binding may publish a cold host closure and both builder views.
-        let timeout = Duration::from_secs(if args.first() == Some(&"machine-bind") {
-            1800
-        } else {
-            600
-        });
-        let output = process::run(
-            Command::new(program)
-                .arg("--state")
-                .arg(&self.state)
-                .args(args),
-            bytes,
-            Some(timeout),
-        )?;
+        let output = Engine {
+            program,
+            state: &self.state,
+            action,
+        }
+        .launch(bytes)?;
         if !output.status.success() {
             let response: FailureFields =
                 airlock_nix_core::state::parse_json(&output.stdout, Path::new("<coordinator>"))
@@ -455,34 +521,26 @@ impl Receiver {
             let id = approval.context("source approval is required")?;
             let _: serde::de::IgnoredAny = self.engine_json(
                 &self.engine,
-                &["review-bind", id.as_str(), candidate.as_str()],
+                EngineAction::ReviewBind(id, candidate),
                 None::<&()>,
             )?;
         }
         Ok(())
     }
 
-    fn detach(&self, engine: &Path, args: &[&str]) -> Result<DeploymentUnit> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let unit = DeploymentUnit::new(std::process::id(), stamp);
-        process::run(
-            Command::new("systemd-run")
-                .args([
-                    "--collect",
-                    "--property=Type=exec",
-                    "--unit",
-                    unit.as_str(),
-                    "--",
-                ])
-                .arg(engine)
-                .arg("--state")
-                .arg(&self.state)
-                .args(args),
-            None,
-            Some(Duration::from_secs(60)),
-        )?
-        .checked("start detached deployment")?;
-        Ok(unit)
+    fn detach(
+        &self,
+        engine: &Path,
+        candidate: &ReleasePath,
+        expected: Option<&BaselineFingerprint>,
+    ) -> Result<DeploymentUnit> {
+        Activation {
+            program: engine,
+            state: &self.state,
+            candidate,
+            expected,
+        }
+        .launch()
     }
 
     fn guest(&self, action: GuestAction, input: &mut impl BufRead) -> Result<DeploymentReply> {
@@ -499,14 +557,14 @@ impl Receiver {
             ensure!(covers_guest, "source approval targets a different guest");
         }
         let planned: PlannedDeployment =
-            self.engine_json(&self.engine, &["guest-plan", "-"], Some(&receipt))?;
+            self.engine_json(&self.engine, EngineAction::GuestPlan, Some(&receipt))?;
         let candidate =
             ReleasePath::from_path(planned.candidate().context("guest plan has no candidate")?)?;
         self.candidate_path(&candidate)?;
 
         self.bind(approval, &candidate)?;
         if action == GuestAction::Apply {
-            let unit = self.detach(&self.engine, &["apply", candidate.as_str()])?;
+            let unit = self.detach(&self.engine, &candidate, None)?;
             return Ok(DeploymentReply::Started(Box::new(StartedDeployment {
                 planned,
                 unit,
@@ -541,17 +599,7 @@ impl Receiver {
         use crate::model::StorePath;
         use std::{collections::BTreeSet, time::Instant};
         let started = Instant::now();
-        let inventory = process::run(
-            Command::new("nix").args([
-                "--extra-experimental-features",
-                "nix-command",
-                "path-info",
-                "--all",
-            ]),
-            None,
-            Some(Duration::from_secs(120)),
-        )?
-        .checked("read Nix inventory")?;
+        let inventory = crate::process::Runner::nix_inventory()?;
         let valid = std::str::from_utf8(&inventory)?
             .lines()
             .filter(|line| !line.is_empty())

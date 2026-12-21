@@ -30,7 +30,8 @@ impl Receiver {
         let imported =
             self.import_paths(&request.metadata, SCHEMA, input, Some(&mut lock), MAX_BYTES)?;
         lock.update_phase("Preparing pool build admission".into())?;
-        let preparation = self.engine_json(&self.engine, &["build-prepare"], Some(&request))?;
+        let preparation =
+            self.engine_json(&self.engine, EngineAction::PrepareBuild, Some(&request))?;
 
         Ok(TransferredBuildPreparation {
             counts: TransferCounts {

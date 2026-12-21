@@ -1,13 +1,15 @@
 //! Persist the initramfs journal while it arrives, including failed activation.
 
 #![forbid(unsafe_code)]
+#[path = "../process/command.rs"]
+mod command;
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{ExitCode, Stdio},
 };
 
 fn capture(journalctl: &Path, root: &Path) -> Result<()> {
@@ -47,7 +49,7 @@ fn capture(journalctl: &Path, root: &Path) -> Result<()> {
     println!("Airlock: saving early boot journal to {}", path.display());
 
     let mut child = airlock_nix_core::runtime::process::OwnedChild(
-        Command::new(journalctl)
+        command::helper(journalctl.as_os_str(), &[], &[])
             .args([
                 "--boot",
                 "--follow",

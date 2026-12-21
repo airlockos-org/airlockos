@@ -15,7 +15,6 @@ use std::{
     fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     os::fd::AsFd,
-    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -180,14 +179,7 @@ pub(super) struct Imported {
 pub(super) fn import(input: &mut Input, budget: u64, expected: &[StorePath]) -> Result<Imported> {
     let deadline = Instant::now() + TRANSFER_TIMEOUT;
     let output = tempfile::tempfile()?;
-    let mut child = OwnedChild(
-        Command::new("nix-store")
-            .arg("--import")
-            .stdin(Stdio::piped())
-            .stdout(output.try_clone()?)
-            .stderr(Stdio::inherit())
-            .spawn()?,
-    );
+    let mut child = crate::process::Runner::nix_import(&output)?;
     input.get_mut().deadline = deadline;
     input.get_mut().importer = Some(ImportWatch {
         pid: Pid::from_child(&child.0),

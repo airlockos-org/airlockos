@@ -1,5 +1,6 @@
 //! Export only source inputs and send the same inert archive to the existing staging and validator services.
 
+use super::io::Tool;
 use super::io::{self, Operation};
 use crate::process::Files;
 use airlock_nix_core::{
@@ -91,7 +92,7 @@ pub(super) fn execute() -> Result<()> {
             let object = source.object();
             let store = Path::new(object.as_str());
             let references =
-                operation.text("nix-store", &["-q", "--references", object.as_str()])?;
+                operation.text(Tool::Store, &["-q", "--references", object.as_str()])?;
             ensure!(
                 references
                     .lines()
@@ -110,7 +111,7 @@ pub(super) fn execute() -> Result<()> {
         args.extend(roots.iter().map(|path| path.as_os_str().to_owned()));
         let export = temporary.path().join("store-export.nar");
         operation.transfer(
-            "nix-store",
+            Tool::Store,
             &args,
             Files {
                 input: None,
@@ -138,7 +139,7 @@ pub(super) fn execute() -> Result<()> {
             operation.start(vm)?;
             operation
                 .transfer(
-                    "qrexec-client",
+                    Tool::Qrexec,
                     &[
                         "-d".into(),
                         vm.into(),

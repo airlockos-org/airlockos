@@ -1,5 +1,6 @@
 //! Stage the existing configuration apply protocol without evaluating source or dispatching effects in shell.
 
+use super::io::Tool;
 use super::{
     Generation, archive, build,
     candidate::{self, Candidate},
@@ -510,7 +511,7 @@ impl Apply {
                 args.extend(["--candidate-tar".into(), candidate.as_os_str().to_owned()]);
             }
             let result = self.operation.transfer(
-                "airlock-config-archive-candidate",
+                Tool::Archive,
                 &args,
                 Files {
                     input: None,
@@ -579,7 +580,6 @@ impl Apply {
     /// Apply the resolved VM topology through the fixed setup command and retain its exact receipt.
     fn setup(&mut self, inputs: &ApplyInputs) -> Result<()> {
         let topology = inputs.topology();
-        let program = io::setting("AIRLOCK_SETUP_CONFIG_COMMAND", "airlock-setup-config");
         host::pending(&inputs.system(), false)?;
         io::save(
             &self.operation.file(Generation::Setup.receipt()),
@@ -592,7 +592,7 @@ impl Apply {
         let setup = super::current::ApplySetup::capture(&topology)?;
         self.operation
             .transfer(
-                &program,
+                Tool::Setup,
                 &[
                     "--apply".into(),
                     "--topology".into(),

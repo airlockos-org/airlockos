@@ -2,21 +2,39 @@
 //! The dedicated process supervisor owns helper lifetimes and output budgets.
 
 mod boot;
-pub(crate) use boot::guest_unit;
+
+mod command;
+
+mod config;
+
+mod deployment;
+
+mod development;
+
 mod evidence;
+
 mod input;
+
 mod maintenance;
-mod sender;
-pub(crate) use sender::InputTransport;
-mod startup;
-pub(crate) use startup::Startup;
-mod setup;
 
 mod observe;
 
-pub(crate) use observe::GuestProbe;
+mod rpc;
+
+mod sender;
+
+mod setup;
+
+mod startup;
 
 pub(crate) mod storage;
+
+pub(crate) use boot::guest_unit;
+use command::helper;
+pub(crate) use deployment::SavedHostBoot;
+pub(crate) use observe::GuestProbe;
+pub(crate) use sender::InputTransport;
+pub(crate) use startup::Startup;
 
 use airlock_dom0_process::{self as supervisor, OUTPUT_LIMIT};
 pub(crate) use airlock_dom0_process::{Captured, Files};
@@ -31,9 +49,6 @@ use std::{
 };
 
 pub use crate::store::ProtocolFailed;
-
-mod command;
-use command::helper;
 
 /// The active attempt determines command policy and owns all required evidence.
 #[derive(Clone)]
@@ -78,10 +93,6 @@ impl Drop for DeploymentSession<'_> {
         self.runner.deployment.take();
     }
 }
-
-mod deployment;
-
-pub(crate) use deployment::SavedHostBoot;
 
 impl Runner {
     /// A child backend retains the active journal while owning its own writer lock.
@@ -185,7 +196,7 @@ impl Runner {
     }
 
     /// Run a file-backed transfer under a deadline and clean up all owned descendants.
-    pub(crate) fn files(
+    fn files(
         &self,
         program: &str,
         args: &[OsString],
@@ -198,7 +209,7 @@ impl Runner {
     }
 
     /// Forward a duplex storage protocol without buffering or interpreting its payload.
-    pub fn stream(&self, program: &str, args: &[OsString], timeout: Duration) -> Result<()> {
+    fn stream(&self, program: &str, args: &[OsString], timeout: Duration) -> Result<()> {
         self.require_local()?;
         let command = helper(OsStr::new(program), args, &[]);
         if !supervisor::stream(command, timeout)?.success() {
@@ -208,7 +219,7 @@ impl Runner {
     }
 
     /// Capture bounded helper output under a time limit and reap owned descendants on every outcome.
-    pub fn run(
+    fn run(
         &self,
         program: impl AsRef<OsStr>,
         args: &[OsString],
@@ -270,7 +281,7 @@ impl Runner {
     }
 
     /// Collect helper evidence even after failure, enforcing the same limits and cleanup as `run`.
-    pub fn capture(
+    fn capture(
         &self,
         program: impl AsRef<OsStr>,
         args: &[OsString],
@@ -289,13 +300,15 @@ impl Runner {
         timeout: Duration,
         env: &[(OsString, OsString)],
     ) -> Result<Captured> {
-        let mut command = helper(program, args, env);
-        command.stdin(match &self.writer {
-            Some(file) => Stdio::from(file.try_clone()?),
-            None => Stdio::null(),
-        });
         let start = Instant::now();
-        let outcome = supervisor::capture(command, timeout);
+        let outcome = (|| -> Result<Captured> {
+            let mut command = helper(program, args, env);
+            command.stdin(match &self.writer {
+                Some(file) => Stdio::from(file.try_clone().context("inherit backend writer")?),
+                None => Stdio::null(),
+            });
+            supervisor::capture(command, timeout)
+        })();
         if let Some(attempt) = self.deployment.borrow().as_ref() {
             attempt
                 .record(program, args, &outcome, start.elapsed())
@@ -305,7 +318,7 @@ impl Runner {
     }
 
     /// Run a helper with default limits and return UTF-8 output only after successful exit.
-    pub fn text(&self, program: &str, args: &[&str]) -> Result<String> {
+    fn text(&self, program: &str, args: &[&str]) -> Result<String> {
         self.run(
             program,
             &args.iter().map(OsString::from).collect::<Vec<_>>(),
@@ -319,6 +332,29 @@ impl Runner {
 mod tests {
     use super::*;
     use std::{os::unix::process::ExitStatusExt, thread};
+
+    #[test]
+    fn helper_clears_ambient_selection_before_explicit_setup() {
+        let key = OsStr::new("AIRLOCK_STAGED_GENERATIONS");
+        let run = OsStr::new("AIRLOCK_SETUP_RUN_ID");
+        let ordinary = helper(OsStr::new("qvm-ls"), &[], &[]);
+        let environment = ordinary
+            .get_envs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(environment.get(key), Some(&None));
+        assert_eq!(environment.get(run), Some(&None));
+
+        let setup = helper(
+            OsStr::new("airlock-setup-config"),
+            &[],
+            &[(run.into(), "selected".into())],
+        );
+        let environment = setup
+            .get_envs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(environment.get(key), Some(&None));
+        assert_eq!(environment.get(run), Some(&Some(OsStr::new("selected"))));
+    }
 
     /// Both helpers must enter before the first exits; the later sibling must survive cleanup.
     #[test]

@@ -1,6 +1,7 @@
 //! Authenticate one private received snapshot before exposing its documents to source resolution.
 //! Archive extraction, Git inspection and hashing are adapters to the shared production Verus gates.
 
+use super::io::Tool;
 use super::io::{self, Operation};
 use airlock_nix_core::{
     configuration::{
@@ -100,10 +101,10 @@ impl Candidate {
             crate::state::read(&directory.path().join("validation.json"))?;
         let repo = directory.path().join("verify.git");
         let repo = repo.to_str().context("Git verification path")?;
-        operation.text("git", &["init", "--bare", "-b", "main", repo])?;
+        operation.text(Tool::Git, &["init", "--bare", "-b", "main", repo])?;
         let bundle = directory.path().join("config.bundle");
         let verification = operation.text(
-            "git",
+            Tool::Git,
             &[
                 "-C",
                 repo,
@@ -117,7 +118,7 @@ impl Candidate {
             verification,
         )?;
         let heads = operation.text(
-            "git",
+            Tool::Git,
             &[
                 "-C",
                 repo,
@@ -193,7 +194,7 @@ impl Candidate {
     pub(super) fn worktree(&self, operation: &mut Operation) -> Result<PathBuf> {
         let worktree = self.directory.path().join("worktree");
         operation.logged(
-            "git",
+            Tool::Git,
             &[
                 "clone".into(),
                 self.directory.path().join("config.bundle").into_os_string(),
@@ -204,7 +205,7 @@ impl Candidate {
         )?;
         let identity = self.validated.identity();
         operation.logged(
-            "git",
+            Tool::Git,
             &[
                 "-C".into(),
                 worktree.as_os_str().to_owned(),

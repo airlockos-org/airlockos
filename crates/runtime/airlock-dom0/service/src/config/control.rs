@@ -1,5 +1,6 @@
 //! Fixed qrexec configuration operations; incoming source archives are inert data.
 
+use super::io::Tool;
 use super::io::{self, Operation};
 use crate::process::Files;
 use airlock_nix_core::admission::CheckStatus;
@@ -9,9 +10,8 @@ use serde::Serialize;
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 /// Administrative operations already admitted by the existing per-service Qubes policy.
@@ -90,7 +90,7 @@ struct Submission {
     // Log directory and failure response label.
     operation: &'static str,
     // Fixed executable for this action.
-    program: &'static str,
+    program: Tool<'static>,
     // Mode accepted by that executable.
     flag: &'static str,
     // Expected evidence in the operation directory.
@@ -227,7 +227,7 @@ fn rollback() -> Result<()> {
                 let record = state.join("previous-host-system");
                 crate::store::replace_record(&record, b"rollback-pending\n", 0o600)?;
                 log.transfer(
-                    "nix-env",
+                    Tool::Profile,
                     &[
                         "-p".into(),
                         profile.as_os_str().to_owned(),
@@ -260,7 +260,7 @@ fn rollback() -> Result<()> {
             "previous host system has no switch-to-configuration"
         );
         log.transfer(
-            switch.to_str().context("previous switch path")?,
+            Tool::Switch(&switch),
             &["switch".into()],
             Files {
                 input: None,
@@ -316,17 +316,17 @@ fn rollback() -> Result<()> {
 /// Keep the four existing entry points and report early input errors in the existing JSON protocol.
 pub(super) fn execute(action: Action) -> Result<()> {
     let submission = match action {
-        Action::Status => return Err(Command::new("airlock-config-status").exec().into()),
+        Action::Status => return crate::process::Runner::config_status(),
         Action::Rollback => return rollback(),
         Action::Check => Submission {
             operation: "check",
-            program: "airlock-config-archive-candidate",
+            program: Tool::Archive,
             flag: "--validate-only",
             receipt: "config-archive.json",
         },
         Action::Apply => Submission {
             operation: "apply",
-            program: "airlock-config-apply",
+            program: Tool::Apply,
             flag: "--apply",
             receipt: "config-apply.json",
         },

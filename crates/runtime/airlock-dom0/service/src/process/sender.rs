@@ -46,9 +46,9 @@ impl InputTransport {
 
     pub(crate) fn spawn(&self, target: &GuestName, node: &Node) -> io::Result<Child> {
         let command = format!(
-            "{} {}",
-            quote(self.sender.to_str().expect("validated sender")),
-            quote(node.path().to_str().expect("validated node"))
+            "{sender} {device}",
+            sender = quote(self.sender.to_str().expect("validated sender")),
+            device = quote(node.path().to_str().expect("validated node"))
         );
         helper(self.qrexec.as_os_str(), &[], &[])
             .args([

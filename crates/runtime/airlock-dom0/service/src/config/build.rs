@@ -1,5 +1,6 @@
 //! Resolve only the declared configuration outputs and retain relative sources beyond checkout cleanup.
 
+use super::io::Tool;
 use super::io::{self, Operation};
 use crate::process::Files;
 use airlock_machine_core::model::StoreMode;
@@ -261,7 +262,7 @@ impl Resolver<'_> {
             }
             args.push(format!("path:{worktree}#{attr}", worktree = self.worktree.display()).into());
             let result = self.operation.transfer(
-                "nix",
+                Tool::Nix,
                 &args,
                 Files {
                     input: None,
@@ -351,7 +352,7 @@ impl Resolver<'_> {
                     let staging = tempfile::tempdir_in(&self.retained)?;
                     let tree = staging.path().join("tree");
                     self.operation.text(
-                        "cp",
+                        Tool::Copy,
                         &[
                             "-a",
                             source_path.to_str().context("direct source path")?,

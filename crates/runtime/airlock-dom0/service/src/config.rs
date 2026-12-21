@@ -3,6 +3,7 @@
 mod references;
 
 mod io;
+pub(crate) use io::Invocation;
 
 mod archive;
 

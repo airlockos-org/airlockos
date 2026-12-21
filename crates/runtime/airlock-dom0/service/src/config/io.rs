@@ -1,6 +1,6 @@
 //! Bounded file-backed configuration transport and archive handling shared by local protocol commands.
 
-use crate::process::{Files, Runner};
+use crate::process::Files;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
@@ -14,6 +14,94 @@ use std::{
 };
 
 pub(super) use airlock_nix_core::artifact::configuration::{ARCHIVE_LIMIT, unpack};
+
+/// Programs available to explicit local configuration operations.
+#[derive(Clone, Copy)]
+pub(super) enum Tool<'a> {
+    Archive,
+    Apply,
+    RpmKeys,
+    Systemd,
+    Curl,
+    KernelRpm,
+    KernelUrl,
+    Defaults,
+    List,
+    TemplateRpm,
+    TemplateUrl,
+    Create,
+    Preferences,
+    Nix,
+    Copy,
+    Git,
+    Profile,
+    Store,
+    Qrexec,
+    Start,
+    Check,
+    Setup,
+    /// Activation path selected and checked by the profile installer.
+    Activate(&'a Path),
+    /// The selected host generation's switch command.
+    Switch(&'a Path),
+}
+
+impl<'a> Tool<'a> {
+    fn program(self) -> Result<std::borrow::Cow<'a, str>> {
+        Ok(match self {
+            Self::Archive => "airlock-config-archive-candidate",
+            Self::Apply => "airlock-config-apply",
+            Self::RpmKeys => "rpmkeys",
+            Self::Systemd => "systemctl",
+            Self::Curl => "curl",
+            Self::KernelRpm => "nixos-qubes-install-kernel-rpm",
+            Self::KernelUrl => "nixos-qubes-install-kernel-url",
+            Self::Defaults => "qubes-prefs",
+            Self::List => "qvm-ls",
+            Self::TemplateRpm => "nixos-qubes-install-template-rpm",
+            Self::TemplateUrl => "nixos-qubes-install-template-url",
+            Self::Create => "qvm-create",
+            Self::Preferences => "qvm-prefs",
+            Self::Nix => "nix",
+            Self::Copy => "cp",
+            Self::Git => "git",
+            Self::Profile => "nix-env",
+            Self::Store => "nix-store",
+            Self::Qrexec => "qrexec-client",
+            Self::Start => "qvm-start",
+            Self::Check => "qvm-check",
+            Self::Setup => {
+                return Ok(setting("AIRLOCK_SETUP_CONFIG_COMMAND", "airlock-setup-config").into());
+            }
+            Self::Activate(path) => path.to_str().context("profile activation path")?,
+            Self::Switch(path) => {
+                ensure!(
+                    path.ends_with("bin/switch-to-configuration"),
+                    "invalid host switch path"
+                );
+                path.to_str().context("host switch path")?
+            }
+        }
+        .into())
+    }
+}
+
+/// Only a logged operation can submit the selected tool and its arguments.
+pub(crate) struct Invocation<'a> {
+    // Tool selected in this configuration module.
+    program: &'a str,
+    // Literal arguments recorded in the operation log.
+    args: &'a [OsString],
+}
+
+impl Invocation<'_> {
+    pub(crate) fn program(&self) -> &str {
+        self.program
+    }
+    pub(crate) fn args(&self) -> &[OsString] {
+        self.args
+    }
+}
 
 /// Whether a missing qrexec socket warrants a VM start request before waiting.
 pub(super) enum Readiness {
@@ -76,7 +164,7 @@ impl Operation {
                         .is_ok_and(|metadata| metadata.file_type().is_socket())
                 };
                 if matches!(readiness, Readiness::StartIfMissing) && !ready() {
-                    let _ = self.text("qvm-start", &[vm]);
+                    let _ = self.text(Tool::Start, &[vm]);
                 }
                 let deadline = Instant::now()
                     .checked_add(Duration::from_secs(seconds))
@@ -118,14 +206,14 @@ impl Operation {
     }
 
     /// Run a small textual command with existing bounded process ownership and diagnostics.
-    pub fn text(&mut self, program: &str, args: &[&str]) -> Result<String> {
+    pub fn text(&mut self, tool: Tool<'_>, args: &[&str]) -> Result<String> {
+        let program = tool.program()?;
         writeln!(self.log, "+ {program} {args:?}")?;
-        let output = Runner::default().capture(
-            program,
-            &args.iter().map(OsString::from).collect::<Vec<_>>(),
-            Duration::from_secs(600),
-            &[],
-        )?;
+        let output = Invocation {
+            program: &program,
+            args: &args.iter().map(OsString::from).collect::<Vec<_>>(),
+        }
+        .capture()?;
         self.log.write_all(&output.stdout)?;
         self.log.write_all(&output.stderr)?;
         ensure!(
@@ -141,15 +229,19 @@ impl Operation {
     /// Stream a helper's files under a deadline, retaining diagnostics even when the helper fails.
     pub fn transfer(
         &mut self,
-        program: &str,
+        tool: Tool<'_>,
         args: &[OsString],
         files: Files<'_>,
         env: &[(OsString, OsString)],
     ) -> Result<()> {
+        let program = tool.program()?;
         writeln!(self.log, "+ {program} {args:?}")?;
         let errors = files.errors.to_owned();
-        let status =
-            Runner::default().files(program, args, Duration::from_secs(3600), env, files)?;
+        let status = Invocation {
+            program: &program,
+            args,
+        }
+        .transfer(env, files)?;
         ensure!(
             status.success(),
             "{program} failed ({status}); see {errors}",
@@ -161,14 +253,14 @@ impl Operation {
     /// Keep both output streams in one named action log while preserving failure diagnostics.
     pub fn logged(
         &mut self,
-        program: &str,
+        tool: Tool<'_>,
         args: &[OsString],
         log: &Path,
         env: &[(OsString, OsString)],
     ) -> Result<()> {
         let errors = log.with_extension("stderr.log");
         let result = self.transfer(
-            program,
+            tool,
             args,
             Files {
                 input: None,
@@ -197,7 +289,7 @@ impl Operation {
         errors: &Path,
     ) -> Result<()> {
         self.transfer(
-            "qrexec-client",
+            Tool::Qrexec,
             &[
                 "-d".into(),
                 vm.into(),
@@ -218,12 +310,12 @@ impl Operation {
 
     /// Enforce the existing offline VM configuration before sending configuration artifacts.
     pub fn offline(&mut self, vm: &str) -> Result<()> {
-        let netvm = self.text("qvm-prefs", &[vm, "netvm"])?;
+        let netvm = self.text(Tool::Preferences, &[vm, "netvm"])?;
         ensure!(
             ["", "none", "None"].contains(&netvm.as_str()),
             "config VM is not offline: {vm} netvm={netvm}"
         );
-        let provides = self.text("qvm-prefs", &[vm, "provides_network"])?;
+        let provides = self.text(Tool::Preferences, &[vm, "provides_network"])?;
         ensure!(
             !["true", "True"].contains(&provides.as_str()),
             "config VM provides network: {vm}"
@@ -233,9 +325,9 @@ impl Operation {
 
     /// Start an existing configuration VM if it is not already running.
     pub fn start(&mut self, vm: &str) -> Result<()> {
-        self.text("qvm-check", &[vm])?;
-        if self.text("qvm-check", &["--running", vm]).is_err() {
-            self.text("qvm-start", &[vm])?;
+        self.text(Tool::Check, &[vm])?;
+        if self.text(Tool::Check, &["--running", vm]).is_err() {
+            self.text(Tool::Start, &[vm])?;
         }
         Ok(())
     }
@@ -255,7 +347,7 @@ impl Operation {
             "qubesd.service",
             "qubes-qrexec-policy-daemon.service",
         ] {
-            self.text("systemctl", &["is-active", "--quiet", service])?;
+            self.text(Tool::Systemd, &["is-active", "--quiet", service])?;
         }
         Ok(())
     }

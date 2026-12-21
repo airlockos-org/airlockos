@@ -1,6 +1,6 @@
 //! Explicit development observations and disposable nested-machine validation.
 
-use crate::{process::Runner, state};
+use crate::state;
 use airlock_machine_core::{
     development::{DevelopmentSnapshot, PoolAdmissionSmoke},
     model::{MANIFEST_SCHEMA, Manifest, Record, Selection, Topology},
@@ -44,29 +44,11 @@ pub(crate) fn snapshot() -> Result<DevelopmentSnapshot> {
     })
 }
 
-fn text(runner: &Runner, args: &[&str], input: Option<Vec<u8>>, timeout: u64) -> Result<String> {
-    let (program, words) = args.split_first().context("empty development command")?;
-    if let Some(input) = input {
-        let result = airlock_nix_core::runtime::process::run(
-            std::process::Command::new(program).args(words),
-            Some(input),
-            Some(Duration::from_secs(timeout)),
-        )?;
-        Ok(String::from_utf8(result.checked("nested VM command")?)?
-            .trim()
-            .to_owned())
-    } else {
-        runner.run(
-            program,
-            &words
-                .iter()
-                .map(std::ffi::OsString::from)
-                .collect::<Vec<_>>(),
-            Duration::from_secs(timeout),
-            &[],
-        )
-    }
-}
+/// Only the disposable profile check below can authorize nested VM execution.
+pub(crate) struct Smoke(
+    // Private proof of the root and disposable-profile checks.
+    (),
+);
 
 fn final_json<T: DeserializeOwned>(text: &str) -> Result<T> {
     for (offset, _) in text.match_indices('{') {
@@ -81,16 +63,6 @@ fn quote(value: &str) -> String {
     format!("'{escaped}'", escaped = value.replace('\'', "'\\''"))
 }
 
-fn vm(runner: &Runner, script: &str, timeout: u64) -> Result<String> {
-    let help = text(runner, &["qvm-run", "--help"], None, 30)?;
-    let mut words = vec!["qvm-run", "--pass-io", "--user", "root"];
-    if help.contains("--no-gui") {
-        words.push("--no-gui");
-    }
-    words.extend(["usr-assistant", "bash -s"]);
-    text(runner, &words, Some(script.as_bytes().to_vec()), timeout)
-}
-
 pub(crate) fn pool_smoke() -> Result<PoolAdmissionSmoke> {
     ensure!(
         rustix::process::geteuid().is_root(),
@@ -102,20 +74,11 @@ pub(crate) fn pool_smoke() -> Result<PoolAdmissionSmoke> {
                 == "vm-pool-admission-test",
         "pool smoke is restricted to the disposable vm-pool-admission-test profile"
     );
-    let runner = Runner::default();
-    if text(
-        &runner,
-        &["qvm-check", "--running", "usr-assistant"],
-        None,
-        30,
-    )
-    .is_err()
-    {
-        text(&runner, &["qvm-start", "usr-assistant"], None, 300)?;
-    }
+    let smoke = Smoke(());
+    smoke.start_assistant()?;
     let deadline = Instant::now() + Duration::from_secs(240);
     loop {
-        if vm(&runner, "printf ready", 30).is_ok_and(|s| s == "ready") {
+        if smoke.vm("printf ready", 30).is_ok_and(|s| s == "ready") {
             break;
         }
         ensure!(
@@ -147,7 +110,7 @@ airlock artifact send --domain usr-assistant --system {system} --closure-source 
         revision = "1".repeat(40),
         lock_hash = "2".repeat(64),
     );
-    let admission: AdmissionReceipt = final_json(&vm(&runner, &script, 3600)?)?;
+    let admission: AdmissionReceipt = final_json(&smoke.vm(&script, 3600)?)?;
     ensure!(
         admission.domain == assistant
             && admission.system == *system
@@ -189,34 +152,14 @@ airlock artifact send --domain usr-assistant --system {system} --closure-source 
             lock_hash: "2".repeat(64).parse()?,
         },
     )?;
-    let executable = std::env::current_exe()?;
-    let executable = executable.to_str().context("coordinator executable")?;
-    let apply: Record = final_json(&text(
-        &runner,
-        &[
-            executable,
-            "apply",
-            work.to_str().context("smoke release")?,
-            "--administrative",
-        ],
-        None,
-        1800,
-    )?)?;
+    let apply: Record = final_json(&smoke.apply(work)?)?;
     ensure!(
-        vm(
-            &runner,
-            "cat /home/user/.airlock-pool-admission-sentinel",
-            180
-        )? == sentinel,
+        smoke.vm("cat /home/user/.airlock-pool-admission-sentinel", 180)? == sentinel,
         "private sentinel did not survive coordinator apply"
     );
-    let rollback: Record = final_json(&text(&runner, &[executable, "rollback"], None, 1800)?)?;
+    let rollback: Record = final_json(&smoke.rollback()?)?;
     ensure!(
-        vm(
-            &runner,
-            "cat /home/user/.airlock-pool-admission-sentinel",
-            180
-        )? == sentinel,
+        smoke.vm("cat /home/user/.airlock-pool-admission-sentinel", 180)? == sentinel,
         "private sentinel did not survive coordinator rollback"
     );
     Ok(PoolAdmissionSmoke {

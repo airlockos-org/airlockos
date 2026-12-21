@@ -111,7 +111,7 @@ impl Receiver {
         candidate: &ReleasePath,
     ) -> Result<crate::coordinator::PreparedCheck> {
         self.candidate_path(candidate)?;
-        self.engine_json(engine, &["prepared-check", candidate.as_str()], None::<&()>)
+        self.engine_json(engine, EngineAction::PreparedCheck(candidate), None::<&()>)
     }
 
     fn save_prepared(
@@ -185,15 +185,7 @@ impl Receiver {
             },
         )
         .for_release(saved.release, Some(token.clone()));
-        let unit = self.detach(
-            engine,
-            &[
-                "apply",
-                saved.candidate.as_str(),
-                "--expected-state",
-                saved.state.as_str(),
-            ],
-        )?;
+        let unit = self.detach(engine, &saved.candidate, Some(&saved.state))?;
         Ok(DeploymentReply::Started(Box::new(StartedDeployment {
             planned,
             unit,
@@ -263,12 +255,7 @@ impl Receiver {
         if action == MachineAction::Prepare {
             let admission = self.engine_json(
                 &self.engine,
-                &[
-                    "admission-prepare",
-                    header.release.as_str(),
-                    "--caller",
-                    "sys-ctrl",
-                ],
+                EngineAction::PrepareAdmission(&header.release),
                 None::<&()>,
             )?;
             return Ok(DeploymentReply::Prepared(Box::new(
@@ -295,11 +282,8 @@ impl Receiver {
             .receipts
             .as_ref()
             .context("missing guest admission receipts")?;
-        let binding: MachineBinding = self.engine_json(
-            &engine,
-            &["machine-bind", header.release.as_str(), "-"],
-            Some(receipts),
-        )?;
+        let binding: MachineBinding =
+            self.engine_json(&engine, EngineAction::Bind(&header.release), Some(receipts))?;
         let candidate = binding.candidate;
         self.candidate_path(&candidate)?;
         // machine-bind publishes and syncs this root. Verify its identity before
@@ -335,10 +319,10 @@ impl Receiver {
                 .for_release(header.release, Some(token));
             return Ok(DeploymentReply::Planned(Box::new(planned)));
         }
-        let plan = self.engine_json(&engine, &["plan", candidate.as_str()], None::<&()>)?;
+        let plan = self.engine_json(&engine, EngineAction::Plan(&candidate), None::<&()>)?;
         self.bind(header.review_authorization.as_ref(), &candidate)?;
         let planned = PlannedDeployment::new(plan, report).for_release(header.release, None);
-        let unit = self.detach(&engine, &["apply", candidate.as_str()])?;
+        let unit = self.detach(&engine, &candidate, None)?;
         Ok(DeploymentReply::Started(Box::new(StartedDeployment {
             planned,
             unit,
@@ -368,15 +352,7 @@ impl Receiver {
             },
         );
         if action == MachineAction::Apply {
-            let unit = self.detach(
-                &self.engine,
-                &[
-                    "apply",
-                    candidate.as_str(),
-                    "--expected-state",
-                    checked.state.as_str(),
-                ],
-            )?;
+            let unit = self.detach(&self.engine, &candidate, Some(&checked.state))?;
             return Ok(DeploymentReply::Started(Box::new(StartedDeployment {
                 planned,
                 unit,

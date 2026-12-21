@@ -3,7 +3,10 @@
 use super::*;
 
 /// A host selection whose durable binding write this runner has observed.
-pub(crate) struct SavedHostBoot<'a>(airlock_deployment_core::host::BoundBoot<'a>);
+pub(crate) struct SavedHostBoot<'a>(
+    // The checked binding returned by the durable storage acknowledgement.
+    airlock_deployment_core::host::BoundBoot<'a>,
+);
 
 impl SavedHostBoot<'_> {
     /// Journal the same binding that the verified storage command will require on disk.

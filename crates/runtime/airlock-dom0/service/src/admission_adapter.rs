@@ -2,7 +2,7 @@
 
 use anyhow::{Result, ensure};
 use clap::{Args, Subcommand};
-use std::{env, os::unix::process::CommandExt, path::PathBuf, process::Command};
+use std::{env, ffi::OsString, path::PathBuf};
 
 #[derive(Args)]
 pub(crate) struct Request {
@@ -45,6 +45,20 @@ enum Operation {
     },
 }
 
+/// Only the independently checked handler and receiver can authorize an exec.
+pub(crate) struct Handoff {
+    // Exact sudo wrapper or installed service.
+    program: PathBuf,
+    // Caller and target bound to this side of the policy.
+    args: Vec<OsString>,
+}
+
+impl Handoff {
+    pub(crate) fn parts(self) -> (PathBuf, Vec<OsString>) {
+        (self.program, self.args)
+    }
+}
+
 pub(crate) fn execute(request: Request) -> Result<()> {
     match request.operation {
         Operation::Handler {
@@ -62,13 +76,16 @@ pub(crate) fn execute(request: Request) -> Result<()> {
                 !selected.is_empty() && target.contains(&selected),
                 "admission RPC target is not permitted"
             );
-            Err(Command::new("/run/wrappers/bin/sudo")
-                .arg("-n")
-                .arg(receiver)
-                .arg(selected)
-                .arg(remote)
-                .exec()
-                .into())
+            Handoff {
+                program: "/run/wrappers/bin/sudo".into(),
+                args: vec![
+                    "-n".into(),
+                    receiver.into_os_string(),
+                    selected.into(),
+                    remote.into(),
+                ],
+            }
+            .replace()
         }
         Operation::Receive {
             caller,
@@ -89,8 +106,9 @@ pub(crate) fn execute(request: Request) -> Result<()> {
                 target.contains(&arguments[0]),
                 "admission receiver rejected target"
             );
-            Err(Command::new(service)
-                .args([
+            Handoff {
+                program: service,
+                args: [
                     "storage",
                     "artifact",
                     if incremental {
@@ -102,9 +120,12 @@ pub(crate) fn execute(request: Request) -> Result<()> {
                     &arguments[0],
                     "--approved-by",
                     &arguments[1],
-                ])
-                .exec()
-                .into())
+                ]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+            }
+            .replace()
         }
     }
 }

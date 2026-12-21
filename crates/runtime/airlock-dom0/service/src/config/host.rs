@@ -1,5 +1,6 @@
 //! Apply declared host profiles and service actions through existing NixOS and systemd interfaces.
 
+use super::io::Tool;
 use super::{
     build::{physical, safe},
     control,
@@ -46,7 +47,7 @@ fn profile(operation: &mut Operation, source: &str, target: &Path) -> Result<()>
 
     if source.starts_with("/nix/store/") && physical == Path::new(source) {
         operation.text(
-            "nix-env",
+            Tool::Profile,
             &[
                 "-p",
                 target.to_str().context("profile path")?,
@@ -82,7 +83,7 @@ fn services(operation: &mut Operation, dom0: &Dom0) -> Result<ServiceActions> {
                     action = safe(action)
                 ));
                 let result = operation.logged(
-                    "systemctl",
+                    Tool::Systemd,
                     &[action.into(), "--".into(), name.into()],
                     &log,
                     &[],
@@ -282,7 +283,7 @@ pub(super) fn execute_locked(system_path: &Path, _guard: &fs::File) -> Result<()
             if declaration.activation_action.unwrap_or_default() == ActivationAction::Run {
                 operation
                     .logged(
-                        activation.to_str().context("profile activation path")?,
+                        Tool::Activate(&activation),
                         &[],
                         &activation_log,
                         &[
@@ -357,12 +358,7 @@ pub(super) fn execute_locked(system_path: &Path, _guard: &fs::File) -> Result<()
             profile(&mut operation, host_source, &host_profile)
                 .context("installing dom0 NixOS system profile failed")?;
             operation
-                .logged(
-                    switch.to_str().context("host switch path")?,
-                    &[action.into()],
-                    &host_log,
-                    &[],
-                )
+                .logged(Tool::Switch(&switch), &[action.into()], &host_log, &[])
                 .with_context(|| format!("dom0 NixOS switch-to-configuration {action} failed"))?;
             receipt.paths.host_current_system =
                 Some(Some(fs::read_link(&current_link).unwrap_or_default()));
