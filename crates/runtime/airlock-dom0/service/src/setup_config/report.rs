@@ -204,52 +204,9 @@ pub(super) fn finalize_attempt(path: &Path, root: &mut SetupReport) -> Result<()
     if root.rust_reconciled.as_ref() == Some(&run) {
         return Ok(());
     }
-    let mut evidence = root.evidence();
-    let mut reports = Vec::new();
-    if root.phase == Phase::FinishOnly {
-        let prepared: SetupReport = crate::state::read(&directory.join("setup-prepare.json"))?;
-        ensure!(
-            prepared.phase == Phase::PrepareOnly && prepared.scope == root.scope,
-            "setup preparation has the wrong phase or scope"
-        );
-        reports.push(prepared);
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    for helper in lines::<String>(&directory.join("rust-setup-helpers.jsonl"))? {
-        let name = helper.as_str();
-        ensure!(
-            !name.is_empty() && !name.contains('/') && name != "." && name != "..",
-            "invalid helper receipt path"
-        );
-        ensure!(seen.insert(name.to_owned()), "duplicate helper receipt");
-        let receipt = directory.join(name).join("setup-config.json");
-        ensure!(
-            root.status != CheckStatus::Passed || receipt.try_exists()?,
-            "missing helper receipt"
-        );
-        if receipt.try_exists()? {
-            let child: SetupReport = crate::state::read(&receipt)?;
-            ensure!(
-                matches!(child.phase, Phase::BackendOnly | Phase::DevicesOnly),
-                "helper has the wrong setup phase"
-            );
-            reports.push(child);
-        }
-    }
-    for child in reports {
-        evidence = evidence
-            .merge(&child.evidence())
-            .context("setup evidence belongs to another run or configuration, or overflows")?;
-        root.counts.add(&child.counts)?;
-        root.live_actions.extend(child.live_actions);
-        root.restart_actions.extend(child.restart_actions);
-        root.unsupported_domains.extend(child.unsupported_domains);
-    }
-    // These security fields come from the verified merge, not from diagnostic JSON counters.
-    ensure!(
-        root.status != CheckStatus::Passed || evidence.passed,
-        "helper did not complete successfully"
-    );
+    let evidence = helpers(directory, root)?;
+    let evidence = actions(directory, root, evidence)?;
+    let evidence = outcomes(directory, root, evidence)?;
     root.status = if evidence.passed {
         CheckStatus::Passed
     } else {
@@ -262,6 +219,76 @@ pub(super) fn finalize_attempt(path: &Path, root: &mut SetupReport) -> Result<()
     };
     root.restart_required = evidence.pending;
     root.counts.unsupported_domains_count = evidence.unsupported;
+    root.rust_reconciled = Some(run);
+    save(path, root)?;
+    tasks::publish(directory, root)?;
+    if root.phase == Phase::PrepareOnly {
+        save(&directory.join("setup-prepare.json"), root)?;
+    }
+    Ok(())
+}
+
+/// Only the verified merge can combine the invocation identities and blockers.
+fn merge_helper(
+    root: &mut SetupReport,
+    evidence: verified::Evidence,
+    child: SetupReport,
+) -> Result<verified::Evidence> {
+    let merged = evidence
+        .merge(&child.evidence())
+        .context("setup evidence belongs to another run or configuration, or overflows")?;
+    root.counts.add(&child.counts)?;
+    root.live_actions.extend(child.live_actions);
+    root.restart_actions.extend(child.restart_actions);
+    root.unsupported_domains.extend(child.unsupported_domains);
+    Ok(merged)
+}
+
+/// Process each detailed report once, retaining the original attempt status throughout.
+fn helpers(directory: &Path, root: &mut SetupReport) -> Result<verified::Evidence> {
+    let mut evidence = root.evidence();
+    if root.phase == Phase::FinishOnly {
+        let prepared: SetupReport = crate::state::read(&directory.join("setup-prepare.json"))?;
+        ensure!(
+            prepared.phase == Phase::PrepareOnly && prepared.scope == root.scope,
+            "setup preparation has the wrong phase or scope"
+        );
+        evidence = merge_helper(root, evidence, prepared)?;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for helper in lines::<String>(&directory.join("rust-setup-helpers.jsonl"))? {
+        let name = helper.as_str();
+        ensure!(
+            !name.is_empty() && !name.contains('/') && name != "." && name != "..",
+            "invalid helper receipt path"
+        );
+        ensure!(seen.insert(name.to_owned()), "duplicate helper receipt");
+        let receipt = directory.join(name).join("setup-config.json");
+        // Missing receipts are expected only when collecting diagnostics for a failed run.
+        if root.status != CheckStatus::Passed && !receipt.try_exists()? {
+            continue;
+        }
+        let child: SetupReport =
+            crate::state::read(&receipt).context("missing or invalid helper receipt")?;
+        ensure!(
+            matches!(child.phase, Phase::BackendOnly | Phase::DevicesOnly),
+            "helper has the wrong setup phase"
+        );
+        evidence = merge_helper(root, evidence, child)?;
+    }
+    ensure!(
+        root.status != CheckStatus::Passed || evidence.passed,
+        "helper did not complete successfully"
+    );
+    Ok(evidence)
+}
+
+/// Preserve deferred settings from the common reconciler even without a helper report.
+fn actions(
+    directory: &Path,
+    root: &mut SetupReport,
+    mut evidence: verified::Evidence,
+) -> Result<verified::Evidence> {
     for event in lines::<VmAction>(&directory.join("rust-vm-actions.jsonl"))? {
         if event.action != Action::Defer {
             let counter = event.kind.counter(&mut root.counts);
@@ -276,50 +303,41 @@ pub(super) fn finalize_attempt(path: &Path, root: &mut SetupReport) -> Result<()
             root.restart_actions.push(event);
         }
     }
-    root.restart_required = evidence.pending;
-    if matches!(root.phase, Phase::All | Phase::FinishOnly) && root.status == CheckStatus::Passed {
-        let topology = root
-            .topology
-            .as_deref()
-            .context("setup topology path is missing")?;
-        let topology = crate::state::configuration(topology)?;
-        ensure!(
-            fingerprint(&topology)? == root.topology_hash,
-            "setup topology changed before finalization"
-        );
-        let boot = super::wire::TopologyDomains::deserialize(&topology)?;
-        let required = tasks::required(&boot, root.scope)?;
-        root.task_results = tasks::collect(directory, &required)?;
-        for outcome in &root.task_results {
-            let task = outcome.verified().evidence;
-            let merged = root
-                .evidence()
-                .merge(&task)
-                .context("setup task belongs to another run or topology")?;
-            root.status = if merged.passed {
-                CheckStatus::Passed
-            } else {
-                CheckStatus::Failed
-            };
-            root.mode = if merged.applied {
-                Mode::Apply
-            } else {
-                Mode::Plan
-            };
-            root.restart_required = merged.pending;
-            // Detailed reports already contribute their totals. Compact snapshots preserve
-            // blockers when invocation logs are lost without counting the same work twice.
-            root.counts.unsupported_domains_count =
-                root.counts.unsupported_domains_count.max(task.unsupported);
-        }
+    Ok(evidence)
+}
+
+/// A successful final phase must account for every independently selected task.
+fn outcomes(
+    directory: &Path,
+    root: &mut SetupReport,
+    mut evidence: verified::Evidence,
+) -> Result<verified::Evidence> {
+    if !evidence.final_phase || !evidence.passed {
+        return Ok(evidence);
     }
-    root.rust_reconciled = Some(run);
-    save(path, root)?;
-    tasks::publish(directory, root)?;
-    if root.phase == Phase::PrepareOnly {
-        save(&directory.join("setup-prepare.json"), root)?;
+    let topology = root
+        .topology
+        .as_deref()
+        .context("setup topology path is missing")?;
+    let topology = crate::state::configuration(topology)?;
+    ensure!(
+        fingerprint(&topology)? == root.topology_hash,
+        "setup topology changed before finalization"
+    );
+    let boot = super::wire::TopologyDomains::deserialize(&topology)?;
+    let required = tasks::required(&boot, root.scope)?;
+    root.task_results = tasks::collect(directory, &required)?;
+    for outcome in &root.task_results {
+        let task = outcome.verified().evidence;
+        // Detailed reports already contribute totals. Compact snapshots can restore
+        // blockers after lost logs, but must not count the same work twice.
+        let unsupported = evidence.unsupported.max(task.unsupported);
+        evidence = evidence
+            .merge(&task)
+            .context("setup task belongs to another run or topology")?;
+        evidence.unsupported = unsupported;
     }
-    Ok(())
+    Ok(evidence)
 }
 
 impl SetupReport {
@@ -509,6 +527,25 @@ mod tests {
         let before = fs::read(&path)?;
         finalize(&path)?;
         assert_eq!(fs::read(&path)?, before);
+        Ok(())
+    }
+
+    /// A helper that failed before writing its receipt must not hide the original failure.
+    #[test]
+    fn failed_run_keeps_diagnostics_without_child_receipt() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let path = root.join("setup-config.json");
+        append(root, "rust-setup-helpers.jsonl", &json!("child"))?;
+        let mut failed = receipt(root, "all");
+        failed["status"] = json!("failed");
+        failed["reason"] = json!("child exited before reporting");
+        save(&path, &failed)?;
+        finalize(&path)?;
+        let result: Value = crate::state::read(&path)?;
+        assert_eq!(result["status"], failed["status"]);
+        assert_eq!(result["reason"], failed["reason"]);
+        assert_eq!(result["rust_reconciled"], failed["run_id"]);
         Ok(())
     }
 
