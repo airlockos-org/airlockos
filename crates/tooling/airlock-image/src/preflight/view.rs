@@ -55,6 +55,32 @@ impl View<'_> {
         }
     }
 
+    /// Ignore missing search candidates only. A malformed redirect cannot
+    /// silently move selection to a later directory.
+    pub(super) fn find(&self, search: &[PathBuf], name: &Path) -> Result<Option<PathBuf>> {
+        for directory in search {
+            // Search lists can contain unavailable build-time prefixes. Skip
+            // them without probing the host. A redirect out of an admitted
+            // object is still checked by the ordinary path walk.
+            let logical = self.alias(directory);
+            let Some(object) = logical
+                .strip_prefix("/nix/store")
+                .ok()
+                .and_then(|path| path.components().next())
+            else {
+                continue;
+            };
+            if !self.objects.contains(&Path::new("/nix/store").join(object)) {
+                continue;
+            }
+            let candidate = directory.join(name);
+            if self.optional(&candidate)?.is_some() {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
+    }
+
     /// Walk in kernel order. In particular, resolve a symlink before interpreting
     /// a following parent component, and admit every new top-level store object.
     pub(super) fn resolve(&self, path: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -91,8 +117,9 @@ impl View<'_> {
                     )
                 })?;
                 if metadata.is_symlink() {
-                    let target = logical.join(fs::read_link(&physical)?);
-                    pending = self.alias(&target.join(parts.as_path()));
+                    let mut target = logical.join(fs::read_link(&physical)?);
+                    target.extend(parts);
+                    pending = self.alias(&target);
                     continue 'redirect;
                 }
                 ensure!(
@@ -148,5 +175,16 @@ fn parent_steps_follow_the_redirected_directory_and_check_every_object() -> Resu
     assert_eq!(view.resolve(&path)?.1, store.join("tools/child"));
     assert!(view.optional(&system.join("absent"))?.is_none());
     assert!(view.resolve(&system.join("../../outside")).is_err());
+    let search = [
+        "/nix/store/unavailable",
+        "/nix/store/tools",
+        "/nix/store/system",
+    ]
+    .map(PathBuf::from);
+    fs::write(store.join("system/child"), "")?;
+    assert_eq!(
+        view.find(&search, Path::new("child"))?,
+        Some("/nix/store/tools/child".into())
+    );
     Ok(())
 }

@@ -136,7 +136,7 @@ impl Inspector<'_> {
         };
         let program = PathBuf::from(program.trim_matches('"'));
         if program.is_absolute() {
-            self.executable(&program, &[])
+            self.executable(&program)
                 .with_context(|| format!("{name} {key}"))?;
         } else {
             let mut search = vec![self.view.system.join("sw/bin")];
@@ -152,17 +152,13 @@ impl Inspector<'_> {
                     );
                 }
             }
-            let path = search
-                .iter()
-                .map(|directory| directory.join(&program))
-                .find(|path| self.view.resolve(path).is_ok())
-                .with_context(|| {
-                    format!(
-                        "{name} {key}: missing service executable {}",
-                        program.display()
-                    )
-                })?;
-            self.executable(&path, &[])?;
+            let path = self.view.find(&search, &program)?.with_context(|| {
+                format!(
+                    "{name} {key}: missing service executable {}",
+                    program.display()
+                )
+            })?;
+            self.executable(&path)?;
         }
         Ok(())
     }
