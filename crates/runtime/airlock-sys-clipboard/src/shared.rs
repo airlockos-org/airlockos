@@ -203,4 +203,34 @@ mod tests {
             Reply::Error(Error::Unauthorized)
         ));
     }
+
+    #[test]
+    fn replacement_can_reserve_while_the_revoked_endpoint_awaits_close() {
+        use airlock_clipboard_core::connections::Connections;
+        let (mut clipboard, provisioner) = Clipboard::new(1024);
+        let mut peers = Connections::new().unwrap();
+        let old = clipboard
+            .admit(&provisioner, Participant::from_binding(1, 2).unwrap())
+            .unwrap();
+        assert!(peers.insert_with(|| Ok::<_, ()>((old, ()))).is_ok());
+        clipboard.disconnect(peers.live_mut(0).unwrap());
+        assert!(peers.retire(0));
+        assert!(!peers.reclaim_with(0, |_| false));
+
+        let current = clipboard
+            .admit(&provisioner, Participant::from_binding(1, 3).unwrap())
+            .unwrap();
+        assert!(matches!(
+            execute(&mut clipboard, Time::observe(1), &current, Request::Reserve),
+            Reply::Generation(_)
+        ));
+        assert!(peers.reclaim_with(0, |stale| {
+            assert!(matches!(
+                execute(&mut clipboard, Time::observe(2), stale, Request::Reserve),
+                Reply::Error(Error::Unauthorized)
+            ));
+            true
+        }));
+        assert_eq!(peers.retiring_len(), 0);
+    }
 }

@@ -7,8 +7,8 @@
 //! kernel handles, asynchronous revocation or event waits. Their identity, owned
 //! snapshot and completion contracts are trusted here; this is not a proof of
 //! runtime I/O correspondence. Policy, codec, storage transformations and owned
-//! connection accounting remain in verified production core bodies. Private Role
-//! and Transport variants carry capabilities/handles by Rust moves; data messages
+//! connection accounting remain in verified production core bodies. Typed connections
+//! and transport variants carry capabilities and handles by Rust moves; data messages
 //! cannot construct provisioners. Constructor uncertainty terminates the service,
 //! failed close retains ownership, and bounded per-peer polls prevent one input
 //! queue from consuming a whole pass. Progress still requires truthful driver
@@ -24,19 +24,7 @@ use std::collections::VecDeque;
 use xen_transport::hermit::endpoint::{self, Endpoint, Pending};
 use xen_transport::{Channel, Error as TransportError, Kind, Message, Peer};
 
-/// Provisioning authority and data permission have distinct ownership and dispatch.
-enum Role {
-    /// Sole GUI-bound connection owns the capability that may admit data callers.
-    Authority(
-        /// Object-bound capability held only by the GUI control connection.
-        Provisioner,
-    ),
-    /// One revocable membership, never constructible from request metadata.
-    Data(
-        /// Revocable permission owned by this admitted data connection.
-        Caller,
-    ),
-}
+use airlock_clipboard_core::shared::storage::{RAM_LIMIT, Spool, Storage};
 
 /// Exclusive transport ownership through handshake, operation and completed cleanup.
 enum Transport {
@@ -55,9 +43,9 @@ enum Transport {
 }
 
 /// One provisioned peer, bounded independently from other participants.
-struct Connection {
+struct Connection<P> {
     /// Authority cannot be selected by a data-plane message.
-    role: Role,
+    permission: P,
     /// Exactly one resource-owning lifecycle stage.
     transport: Transport,
     /// Partial request, bounded by the shared packet codec.
@@ -70,39 +58,16 @@ struct Connection {
     activity: u64,
 }
 
-impl Connection {
+impl<P> Connection<P> {
     /// Own an already-created endpoint and its independently established permission.
-    fn new(role: Role, pending: Pending) -> Self {
+    fn new(permission: P, pending: Pending) -> Self {
         Self {
-            role,
+            permission,
             transport: Transport::Pending(pending),
             incoming: Incoming::default(),
             outgoing: VecDeque::new(),
             sequence: 0,
             activity: endpoint::now_ns(),
-        }
-    }
-
-    /// Identify a data principal without exposing its permission or fabricating authority.
-    fn principal(&self) -> Option<u64> {
-        match &self.role {
-            Role::Data(caller) => Some(caller.identity().principal()),
-            Role::Authority(_) => None,
-        }
-    }
-
-    /// Revoke data access before retaining the connection for fallible cleanup.
-    fn revoke<S: airlock_clipboard_core::shared::storage::Storage>(
-        &self,
-        clipboard: &mut Clipboard<S>,
-    ) {
-        if let Role::Data(caller) = &self.role {
-            clipboard.disconnect(caller);
-            println!(
-                "AIRLOCK_CLIPBOARD_PEER event=revoked principal={principal} epoch={epoch}",
-                principal = caller.identity().principal(),
-                epoch = caller.identity().epoch()
-            );
         }
     }
 
@@ -163,21 +128,14 @@ impl Connection {
     }
 
     /// Retry cleanup while retaining mappings that a peer has not released yet.
-    fn close(&mut self, now: u64) -> Result<(), TransportError> {
+    fn close(&mut self, now: u64, closed: impl FnOnce(&P)) -> Result<(), TransportError> {
         match &mut self.transport {
             Transport::Pending(pending) => pending.close()?,
             Transport::Connected(channel) => channel.close(now)?,
             Transport::Closed => return Ok(()),
         }
         self.transport = Transport::Closed;
-        match &self.role {
-            Role::Data(caller) => println!(
-                "AIRLOCK_CLIPBOARD_PEER event=closed principal={principal} epoch={epoch}",
-                principal = caller.identity().principal(),
-                epoch = caller.identity().epoch()
-            ),
-            Role::Authority(_) => println!("AIRLOCK_CLIPBOARD_AUTHORITY event=closed"),
-        }
+        closed(&self.permission);
         Ok(())
     }
 
@@ -202,7 +160,7 @@ fn provision<S: airlock_clipboard_core::shared::storage::Storage>(
     principal: u64,
     domain: Domain,
     epoch: u64,
-) -> Result<(Connection, xen_transport::Offer), TransportError> {
+) -> Result<(Connection<Caller>, xen_transport::Offer), TransportError> {
     let identity = Participant::from_binding(principal, epoch).ok_or(TransportError::Malformed)?;
     let caller = clipboard
         .admit(authority, identity)
@@ -220,7 +178,7 @@ fn provision<S: airlock_clipboard_core::shared::storage::Storage>(
         }
     };
     let offer = pending.offer();
-    Ok((Connection::new(Role::Data(caller), pending), offer))
+    Ok((Connection::new(caller, pending), offer))
 }
 
 /// Adapt the sole admitted ephemeral VBD to the OS-independent clipboard spool.
@@ -254,6 +212,234 @@ impl airlock_clipboard_core::shared::storage::BlockDevice for Disk {
     }
 }
 
+/// The verified peer ledger can only hold data callers. The single control
+/// connection is never a candidate for retirement or replacement by a peer.
+struct Service {
+    /// Boot-bound channel holding the only admission capability.
+    control: Connection<Provisioner>,
+    /// Bounded live and retiring data channels.
+    peers: Connections<Connection<Caller>>,
+    /// Volatile shared storage and its revocable memberships.
+    clipboard: Clipboard<Spool<Disk>>,
+    /// Last issued connection identity, never reused during this boot.
+    epoch: u64,
+}
+
+impl Service {
+    /// Always revoke access before transferring a handle to quarantine.
+    fn retire(&mut self, index: usize) -> Result<(), TransportError> {
+        let peer = self.peers.live_mut(index).ok_or(TransportError::Corrupt)?;
+        let caller = &peer.permission;
+        self.clipboard.disconnect(caller);
+        println!(
+            "AIRLOCK_CLIPBOARD_PEER event=revoked principal={principal} epoch={epoch}",
+            principal = caller.identity().principal(),
+            epoch = caller.identity().epoch()
+        );
+        if !self.peers.retire(index) {
+            return Err(TransportError::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// A failed close retains both its endpoint and its credit until another pass.
+    fn reclaim(&mut self, now: u64) {
+        let mut index = 0;
+        while index < self.peers.retiring_len() {
+            if !self.peers.reclaim_with(index, |peer| {
+                peer.close(now, |caller| {
+                    println!(
+                        "AIRLOCK_CLIPBOARD_PEER event=closed principal={principal} epoch={epoch}",
+                        principal = caller.identity().principal(),
+                        epoch = caller.identity().epoch()
+                    )
+                })
+                .is_ok()
+            }) {
+                index += 1;
+            }
+        }
+    }
+
+    fn connect(&mut self, principal: u64, domain: Domain) -> Result<Reply, TransportError> {
+        for index in 0..self.peers.live_len() {
+            let peer = self.peers.live_mut(index).ok_or(TransportError::Corrupt)?;
+            if peer.permission.identity().principal() == principal {
+                self.retire(index)?;
+                break;
+            }
+        }
+        self.epoch = self.epoch.checked_add(1).ok_or(TransportError::Corrupt)?;
+        let epoch = self.epoch;
+        let result = self.peers.insert_with(|| {
+            provision(
+                &mut self.clipboard,
+                &self.control.permission,
+                principal,
+                domain,
+                epoch,
+            )
+        });
+        Ok(match result {
+            Ok(offer) => {
+                println!(
+                    "AIRLOCK_CLIPBOARD_PEER event=admitted principal={principal} domain={domain} epoch={epoch}",
+                    domain = domain.get()
+                );
+                Reply::Connected {
+                    epoch,
+                    port: offer.port,
+                    grant: offer.grant,
+                }
+            }
+            Err(InsertError::Capacity) => {
+                let (live_bytes, peak_bytes) = crate::heap::APPLICATION_HEAP.usage();
+                println!(
+                    "AIRLOCK_CLIPBOARD_CAPACITY live={live} retiring={retiring} heap_live={live_bytes} heap_peak={peak_bytes}",
+                    live = self.peers.live_len(),
+                    retiring = self.peers.retiring_len()
+                );
+                Reply::Error(Error::Capacity)
+            }
+            // The dependency may retain uncertain partial construction in
+            // its bounded kernel quarantine. Terminate this service life;
+            // never recycle admission and continue creating endpoints.
+            Err(InsertError::Build(error)) => return Err(error),
+        })
+    }
+
+    /// Process at most one control request before polling data channels.
+    fn control_turn(&mut self) -> Result<bool, TransportError> {
+        let Some(request) = self.control.poll()? else {
+            return Ok(false);
+        };
+        let reply = match request {
+            Request::Offer => Reply::Ok,
+            Request::Connect { principal, domain } if principal > 0 => {
+                match Domain::from_raw(domain) {
+                    Some(domain) => self.connect(principal, domain)?,
+                    None => Reply::Error(Error::Unauthorized),
+                }
+            }
+            _ => Reply::Error(Error::Unauthorized),
+        };
+        self.control.reply(reply)?;
+        Ok(true)
+    }
+
+    /// A failed data channel cannot terminate the authority's service lifetime.
+    fn data_turn(&mut self) -> Result<(), TransportError> {
+        let mut index = 0;
+        while index < self.peers.live_len() {
+            let peer = self.peers.live_mut(index).ok_or(TransportError::Corrupt)?;
+            let outcome = match peer.poll() {
+                Ok(Some(request)) => {
+                    let reply = shared::execute_with_clock(
+                        &mut self.clipboard,
+                        Time::observe(endpoint::now_ns()),
+                        &peer.permission,
+                        request,
+                        || Time::observe(endpoint::now_ns()),
+                    );
+                    peer.reply(reply)
+                }
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
+            if outcome.is_err() {
+                self.retire(index)?;
+            } else {
+                index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn serve(&mut self, nonce: &str) -> Result<(), TransportError> {
+        let mut ready = false;
+        let mut usage = self.clipboard.storage().usage();
+        loop {
+            let observed = endpoint::generation();
+            self.clipboard.tick(Time::observe(endpoint::now_ns()));
+            if self.control_turn()? && !ready {
+                println!(
+                    "AIRLOCK_CLIPBOARD_EXECUTING authority=normal readiness=connected boot={nonce}"
+                );
+                ready = true;
+            }
+            self.data_turn()?;
+            let now = endpoint::now_ns();
+            self.clipboard.tick(Time::observe(now));
+            let current = self.clipboard.storage().usage();
+            if current != usage {
+                println!(
+                    "AIRLOCK_CLIPBOARD_STORAGE boot={nonce} ram_bytes={ram} disk_bytes={disk}",
+                    ram = current.ram_bytes,
+                    disk = current.disk_bytes
+                );
+                let (live, peak) = crate::heap::APPLICATION_HEAP.usage();
+                println!(
+                    "AIRLOCK_CLIPBOARD_HEAP cap={cap} live={live} peak={peak}",
+                    cap = crate::heap::APP_HEAP_BYTES
+                );
+                usage = current;
+            }
+            self.reclaim(now);
+            // Event-driven waits also wake for bounded liveness and unfinished-copy cleanup.
+            let interval = if self.peers.retiring_len() == 0 {
+                1_000_000_000
+            } else {
+                10_000_000
+            };
+            match endpoint::wait(observed, now.saturating_add(interval)) {
+                Ok(()) | Err(TransportError::Timeout) => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn shutdown(mut self, nonce: &str) -> Result<(), TransportError> {
+        println!(
+            "AIRLOCK_CLIPBOARD_SHUTDOWN boot={nonce} live={live} retiring={retiring}",
+            live = self.peers.live_len(),
+            retiring = self.peers.retiring_len()
+        );
+
+        while self.peers.live_len() > 0 {
+            self.retire(0)?;
+        }
+        // The authority owns this guest lifetime. Do not admit new work during cleanup.
+        // Device bytes remain volatile and inaccessible; boot after failure starts empty.
+        let shutdown_deadline = endpoint::now_ns().saturating_add(2_000_000_000);
+        let mut attempts = 0;
+        loop {
+            let now = endpoint::now_ns();
+
+            self.reclaim(now);
+            let control_closed = self
+                .control
+                .close(now, |_| {
+                    println!("AIRLOCK_CLIPBOARD_AUTHORITY event=closed")
+                })
+                .is_ok();
+            if self.peers.retiring_len() == 0 && control_closed {
+                return Ok(());
+            }
+            if now >= shutdown_deadline || attempts >= 200 {
+                // Guest termination delegates outstanding grant teardown to Xen/toolstack.
+                // Never resume admission or reuse quarantined handles after this outcome.
+                return Err(TransportError::Timeout);
+            }
+            attempts += 1;
+            let observed = endpoint::generation();
+            let _wake = endpoint::wait(
+                observed,
+                now.saturating_add(10_000_000).min(shutdown_deadline),
+            );
+        }
+    }
+}
+
 /// Run the normal clipboard until its trusted authority disconnects.
 /// The service boot is the identity boundary; a lost authority requires a fresh
 /// service boot rather than reusing stale provisioning capabilities.
@@ -262,7 +448,6 @@ pub fn run(
     challenge: &Challenge,
     scratch_bytes: u64,
 ) -> Result<(), TransportError> {
-    use airlock_clipboard_core::shared::storage::{RAM_LIMIT, Spool, Storage};
     let nonce =
         core::str::from_utf8(challenge.as_bytes()).map_err(|_| TransportError::Malformed)?;
 
@@ -277,195 +462,27 @@ pub fn run(
     println!(
         "AIRLOCK_CLIPBOARD_STORAGE_READY boot={nonce} capacity={scratch_bytes} ram_limit={RAM_LIMIT}"
     );
-    let mut epoch = endpoint::now_ns().max(1);
-    let (mut clipboard, provisioner) = Clipboard::with_storage(DEFAULT_CAPACITY, storage);
+    let epoch = endpoint::now_ns().max(1);
+    let (clipboard, provisioner) = Clipboard::with_storage(DEFAULT_CAPACITY, storage);
     let authority = authority.get();
+    let peers = Connections::new().map_err(|_| TransportError::TooLarge)?;
     let pending = Pending::new(Peer { domain: authority }, epoch)?;
     let offer = pending.offer();
-    let mut control = Connection::new(Role::Authority(provisioner), pending);
+    let control = Connection::new(provisioner, pending);
     println!(
         "AIRLOCK_CLIPBOARD_OFFER boot={nonce} authority={authority} port={port} grant={grant} session={session}",
         port = offer.port,
         grant = offer.grant,
         session = offer.session
     );
-    let mut ready = false;
-    let mut usage = clipboard.storage().usage();
-    let mut peers = Connections::<Connection>::new().map_err(|_| TransportError::TooLarge)?;
-    let outcome = (|| {
-        loop {
-            let observed = endpoint::generation();
-            let now = endpoint::now_ns();
-            clipboard.tick(Time::observe(now));
-            if let Some(request) = control.poll()? {
-                let reply = match request {
-                    Request::Offer => Reply::Ok,
-                    Request::Connect { principal, domain }
-                        if principal > 0 && domain > 0 && domain < 0x7ff0 =>
-                    {
-                        let mut index = 0;
-                        while index < peers.live_len() {
-                            let same = peers
-                                .live_mut(index)
-                                .is_some_and(|peer| peer.principal() == Some(principal));
-                            if same {
-                                if let Some(old) = peers.live_mut(index) {
-                                    old.revoke(&mut clipboard);
-                                }
-                                peers.retire(index);
-                                break;
-                            }
-                            index += 1;
-                        }
-                        let domain = Domain::from_raw(domain).ok_or(TransportError::Malformed)?;
-                        epoch = epoch.checked_add(1).ok_or(TransportError::Corrupt)?;
-                        let result = peers.insert_with(|| match &control.role {
-                            Role::Authority(provisioner) => {
-                                provision(&mut clipboard, provisioner, principal, domain, epoch)
-                            }
-                            Role::Data(_) => Err(TransportError::Corrupt),
-                        });
-                        match result {
-                            Ok(offer) => {
-                                println!(
-                                    "AIRLOCK_CLIPBOARD_PEER event=admitted principal={principal} domain={domain} epoch={epoch}",
-                                    domain = domain.get()
-                                );
-                                Reply::Connected {
-                                    epoch,
-                                    port: offer.port,
-                                    grant: offer.grant,
-                                }
-                            }
-                            Err(InsertError::Capacity) => {
-                                let (live_bytes, peak_bytes) =
-                                    crate::heap::APPLICATION_HEAP.usage();
-                                println!(
-                                    "AIRLOCK_CLIPBOARD_CAPACITY live={live} retiring={retiring} heap_live={live_bytes} heap_peak={peak_bytes}",
-                                    live = peers.live_len(),
-                                    retiring = peers.retiring_len()
-                                );
-                                Reply::Error(Error::Capacity)
-                            }
-                            // The dependency may retain uncertain partial construction in
-                            // its bounded kernel quarantine. Terminate this service life;
-                            // never recycle admission and continue creating endpoints.
-                            Err(InsertError::Build(error)) => return Err(error),
-                        }
-                    }
-                    _ => Reply::Error(Error::Unauthorized),
-                };
-                control.reply(reply)?;
-                if !ready {
-                    println!(
-                        "AIRLOCK_CLIPBOARD_EXECUTING authority=normal readiness=connected boot={nonce}"
-                    );
-                    ready = true;
-                }
-            }
 
-            let mut index = 0;
-            while index < peers.live_len() {
-                let Some(peer) = peers.live_mut(index) else {
-                    return Err(TransportError::Corrupt);
-                };
-                let outcome = match peer.poll() {
-                    Ok(Some(request)) => match &peer.role {
-                        Role::Data(caller) => {
-                            let reply = shared::execute_with_clock(
-                                &mut clipboard,
-                                Time::observe(endpoint::now_ns()),
-                                caller,
-                                request,
-                                || Time::observe(endpoint::now_ns()),
-                            );
-                            peer.reply(reply)
-                        }
-                        Role::Authority(_) => Err(TransportError::Corrupt),
-                    },
-                    Ok(None) => Ok(()),
-                    Err(error) => Err(error),
-                };
-                if outcome.is_err() {
-                    if let Some(peer) = peers.live_mut(index) {
-                        peer.revoke(&mut clipboard);
-                    }
-                    peers.retire(index);
-                } else {
-                    index += 1;
-                }
-            }
-            let now = endpoint::now_ns();
-            clipboard.tick(Time::observe(now));
-            let current = clipboard.storage().usage();
-            if current != usage {
-                println!(
-                    "AIRLOCK_CLIPBOARD_STORAGE boot={nonce} ram_bytes={ram} disk_bytes={disk}",
-                    ram = current.ram_bytes,
-                    disk = current.disk_bytes
-                );
-                let (live, peak) = crate::heap::APPLICATION_HEAP.usage();
-                println!(
-                    "AIRLOCK_CLIPBOARD_HEAP cap={cap} live={live} peak={peak}",
-                    cap = crate::heap::APP_HEAP_BYTES
-                );
-                usage = current;
-            }
-            let mut index = 0;
-            while index < peers.retiring_len() {
-                if !peers.reclaim_with(index, |connection| connection.close(now).is_ok()) {
-                    index += 1;
-                }
-            }
-            // Event-driven waits also wake for bounded liveness and unfinished-copy cleanup.
-            let interval = if peers.retiring_len() == 0 {
-                1_000_000_000
-            } else {
-                10_000_000
-            };
-            match endpoint::wait(observed, now.saturating_add(interval)) {
-                Ok(()) | Err(TransportError::Timeout) => (),
-                Err(error) => return Err(error),
-            }
-        }
-    })();
-    println!(
-        "AIRLOCK_CLIPBOARD_SHUTDOWN boot={nonce} live={live} retiring={retiring}",
-        live = peers.live_len(),
-        retiring = peers.retiring_len()
-    );
-    while peers.live_len() > 0 {
-        if let Some(peer) = peers.live_mut(0) {
-            peer.revoke(&mut clipboard);
-        }
-        peers.retire(0);
-    }
-    // The authority owns this guest lifetime. Do not admit new work during cleanup.
-    // Device bytes remain volatile and inaccessible; boot after failure starts empty.
-    let shutdown_deadline = endpoint::now_ns().saturating_add(2_000_000_000);
-    let mut attempts = 0;
-    loop {
-        let now = endpoint::now_ns();
-        let mut index = 0;
-        while index < peers.retiring_len() {
-            if !peers.reclaim_with(index, |peer| peer.close(now).is_ok()) {
-                index += 1;
-            }
-        }
-        let control_closed = control.close(now).is_ok();
-        if peers.retiring_len() == 0 && control_closed {
-            return outcome;
-        }
-        if now >= shutdown_deadline || attempts >= 200 {
-            // Guest termination delegates outstanding grant teardown to Xen/toolstack.
-            // Never resume admission or reuse quarantined handles after this outcome.
-            return Err(TransportError::Timeout);
-        }
-        attempts += 1;
-        let observed = endpoint::generation();
-        let _wake = endpoint::wait(
-            observed,
-            now.saturating_add(10_000_000).min(shutdown_deadline),
-        );
-    }
+    let mut service = Service {
+        control,
+        peers,
+        clipboard,
+        epoch,
+    };
+    let outcome = service.serve(nonce);
+    service.shutdown(nonce)?;
+    outcome
 }
