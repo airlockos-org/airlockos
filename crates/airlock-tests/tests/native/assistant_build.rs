@@ -350,6 +350,9 @@ fn assistant_admission_binds_boot_artifacts() -> Result<()> {
     let accepted: airlock_nix_core::admission::AdmissionReceipt =
         serde_json::from_slice(&execute(&peers)?.checked()?)?;
     accepted.evidence()?;
+    let path = accepted.diagnostics["receipt_path"].as_str().unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    assert_eq!(stored, serde_json::to_value(&accepted)?);
     let calls = peers.calls()?;
     assert!(!calls.iter().any(|call| call["command"] == "make"));
     let send = calls
@@ -368,6 +371,16 @@ fn assistant_admission_binds_boot_artifacts() -> Result<()> {
         let index = args.iter().position(|arg| arg == flag).unwrap();
         assert_eq!(args[index + 1], expected);
     }
+
+    let mut substituted = receipt.clone();
+    substituted["generation_reused"] = json!(true);
+    substituted["source_revision"] = json!("c".repeat(40));
+    peers.rules(
+        "airlock",
+        json!([{"stdout":serde_json::to_string(&substituted)?}]),
+    )?;
+    assert!(!execute(&peers)?.status.success());
+    assert_eq!(fs::read_dir(peers.path("state/admissions"))?.count(), 1);
 
     // A compiler cache miss must use the normal source-owned preparation path.
     peers.rules("installed-compiler", json!([{ "stdout": "" }]))?;

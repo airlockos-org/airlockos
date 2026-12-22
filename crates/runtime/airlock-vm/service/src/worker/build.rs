@@ -1,0 +1,300 @@
+//! Retain selected application inputs through evaluation and realization.
+use super::{Request, applications, private, read, source::clean, text};
+use airlock_nix_core::{
+    build_cache::OfflineInputs,
+    identity::{GitRevision, SourceIdentity},
+    runtime::{nix_build_output, progress},
+    store_path::StorePath,
+};
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use std::{path::Path, process::Command};
+
+/// Checked build inputs retained together so a successful preflight cannot be replaced by stale strings.
+pub(super) struct Prepared {
+    /// Retain selected source and its temporary Nix GC root throughout this operation.
+    applications: applications::Selected,
+    /// Exact prepared-source reference returned by the existing authoring command.
+    source: String,
+    /// True only when the installed compiler matched and emitted this capture.
+    installed_compiler: bool,
+    /// Optional offline override argv validated against the checkout lock hash.
+    overrides: Vec<String>,
+    /// Reviewed checkout identity carried through build and admission.
+    pub(super) identity: SourceIdentity,
+    /// Free bytes in the selected writable worker filesystem.
+    available: u64,
+    /// Whether the pinned inputs were evaluable without network access.
+    offline_ready: bool,
+}
+
+/// Construct a worker Nix invocation without shell-owned option arrays.
+fn nix(action: &str, prepared: &Prepared, offline: bool) -> Command {
+    let mut command = Command::new("airlock-config-nix");
+    command.args([
+        "--extra-experimental-features",
+        "nix-command",
+        "--extra-experimental-features",
+        "flakes",
+        action,
+    ]);
+    if action == "flake" {
+        command.arg("metadata");
+    }
+    command.arg("--no-write-lock-file");
+    if offline {
+        command.arg("--offline");
+    }
+    command.args(&prepared.overrides);
+    command
+}
+
+/// Validate source, capacity and pinned input availability before any build or admission.
+pub(super) fn preflight(
+    request: &Request,
+    offline: bool,
+    expected: Option<&SourceIdentity>,
+) -> Result<Prepared> {
+    clean(&request.repo)?;
+    private(&request.state)?;
+    // The builder service owns the mount hierarchy. Its root stays root-owned
+    // and non-writable while Nix writes through the admitted overlay backend.
+    ensure!(
+        request.store.is_dir(),
+        "private Nix store root is missing or not a directory: {store}",
+        store = request.store.display()
+    );
+    let stat = rustix::fs::statvfs(&request.store)?;
+    let available = stat
+        .f_bavail
+        .checked_mul(stat.f_frsize)
+        .context("worker free-space count overflow")?;
+    ensure!(
+        available >= 4 * 1024 * 1024 * 1024,
+        "private Nix store needs at least 4 GiB free; available={available}"
+    );
+    let original = airlock_nix_core::runtime::protocol::identity(&request.repo)?;
+    ensure!(
+        expected.is_none_or(|expected| expected == &original),
+        "worker checkout differs from reviewed source"
+    );
+    let applications = progress::phase("selecting_application_source", || {
+        applications::select(request, offline)
+    })?;
+    let preparation = progress::Span::start("preparing_inputs");
+    let (source, installed_compiler) = prepare_source(request, &applications)?;
+    ensure!(
+        airlock_nix_core::runtime::protocol::identity(&request.repo)? == original,
+        "machine source changed during application selection or preparation"
+    );
+    preparation.complete();
+    let evaluation = progress::Span::start("evaluating_inputs");
+    let mut prepared = Prepared {
+        applications,
+        source,
+        installed_compiler,
+        overrides: if offline {
+            offline_inputs(request, &original)?
+        } else {
+            Vec::new()
+        },
+        identity: original,
+        available,
+        offline_ready: false,
+    };
+    let metadata = |offline| -> Result<()> {
+        text(
+            nix("flake", &prepared, offline)
+                .arg(&prepared.source)
+                .arg("--json"),
+        )?;
+        Ok(())
+    };
+    let ready = metadata(true).is_ok();
+    if offline {
+        ensure!(ready, "pinned flake inputs cannot be evaluated offline");
+    } else {
+        metadata(false)?;
+    }
+    prepared.offline_ready = ready;
+    evaluation.complete();
+    Ok(prepared)
+}
+
+/// Use the same installed or Cargo-built compiler that prepared this reviewed source.
+/// The helper returns only a build result; the controller still checks its manifest
+/// and owns publication, plan review and activation.
+pub(super) fn build_machine(
+    request: &Request,
+    profile: &str,
+    expected: &SourceIdentity,
+) -> Result<()> {
+    ensure!(
+        matches!(profile, "usb-lab" | "qemu-lab"),
+        "unsupported machine build profile"
+    );
+    let prepared = preflight(request, false, Some(expected))?;
+    let source = Path::new(
+        prepared
+            .source
+            .strip_prefix("path:")
+            .context("expected a prepared source path")?,
+    );
+    ensure!(
+        source.is_absolute(),
+        "prepared machine source must be absolute"
+    );
+    let nix = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join("airlock-config-nix"))
+        .find(|path| path.is_file())
+        .context("installed private Nix wrapper is unavailable")?;
+    let mut command = if prepared.installed_compiler {
+        let mut command = prepared.applications.command(&request.compiler);
+        command
+            .arg("build-components")
+            .arg(source)
+            .arg(&request.state)
+            .arg(profile)
+            .arg(&nix)
+            .arg(&request.store)
+            .arg(prepared.identity.revision.as_str())
+            .arg(prepared.identity.lock_hash.as_str());
+        command
+    } else {
+        let mut command = prepared.applications.command("make");
+        command
+            .args(["--silent", "component-build"])
+            .env("AIRLOCK_COMPONENT_SOURCE", source)
+            .env("AIRLOCK_COMPONENT_STATE", &request.state)
+            .env("AIRLOCK_COMPONENT_PROFILE", profile)
+            .env("AIRLOCK_COMPONENT_NIX", &nix)
+            .env("AIRLOCK_COMPONENT_STORE", &request.store)
+            .env(
+                "AIRLOCK_COMPONENT_REVISION",
+                prepared.identity.revision.as_str(),
+            )
+            .env(
+                "AIRLOCK_COMPONENT_LOCK",
+                prepared.identity.lock_hash.as_str(),
+            );
+        command
+    };
+    let release: StorePath = text(command.current_dir(&request.repo))?.parse()?;
+    clean(&request.repo)?;
+    let observed = airlock_nix_core::runtime::protocol::identity(&request.repo)?;
+    ensure!(
+        &observed == expected,
+        "machine source changed during component assembly"
+    );
+    println!("{release}");
+    Ok(())
+}
+
+/// Build prerequisites observed by the worker before starting a build.
+#[derive(Serialize)]
+struct PreflightReport<'a> {
+    /// Version of the build preflight reply.
+    schema: &'static str,
+    /// Checkout inspected on the worker.
+    repo: &'a Path,
+    /// Exact prepared checkout identity.
+    #[serde(flatten)]
+    identity: &'a SourceIdentity,
+    /// Private writable Nix store root used for capacity checks.
+    store_root: &'a Path,
+    /// Free bytes in the private store filesystem.
+    available_bytes: u64,
+    /// Whether the pinned inputs could be evaluated offline.
+    offline_inputs_ready: bool,
+    /// Application commit selected for the machine build.
+    application_revision: &'a GitRevision,
+    /// Absolute source tree selected for the machine build.
+    application_source: &'a Path,
+    /// Whether the image supplied the selected application source.
+    application_source_from_image: bool,
+}
+
+fn prepare_source(
+    request: &Request,
+    applications: &applications::Selected,
+) -> Result<(String, bool)> {
+    let installed = if request.compiler.is_file() {
+        text(
+            applications
+                .command(&request.compiler)
+                .current_dir(&request.repo)
+                .arg("prepare-installed")
+                .arg(request.state.join("prepared")),
+        )?
+    } else {
+        String::new()
+    };
+    let installed_compiler = !installed.is_empty();
+    let source = if !installed_compiler {
+        text(
+            applications
+                .command("make")
+                .args(["--silent", "-C"])
+                .arg(&request.repo)
+                .arg("prepare")
+                .arg(format!(
+                    "AIRLOCK_PREPARED_CACHE={state}/prepared",
+                    state = request.state.display()
+                )),
+        )?
+    } else {
+        installed
+    };
+    Ok((source, installed_compiler))
+}
+
+fn offline_inputs(request: &Request, identity: &SourceIdentity) -> Result<Vec<String>> {
+    let mut overrides = Vec::new();
+
+    let manifest: OfflineInputs = read(&request.offline_inputs)?;
+    ensure!(
+        manifest.lock_hash == identity.lock_hash,
+        "checkout flake.lock differs from the image offline inputs"
+    );
+    for (name, path) in manifest.inputs {
+        ensure!(
+            request
+                .store
+                .join(path.as_str().trim_start_matches('/'))
+                .is_dir(),
+            "missing or invalid pinned offline source: {name}"
+        );
+        overrides.extend(["--override-input".into(), name, format!("path:{path}")]);
+    }
+    ensure!(!overrides.is_empty(), "offline input manifest is empty");
+    Ok(overrides)
+}
+
+pub(super) fn report(request: &Request, offline: bool) -> Result<()> {
+    let prepared = preflight(request, offline, None)?;
+    let record = serde_json::to_value(PreflightReport {
+        schema: "airlock.sys-agent-machine-build-preflight.v1",
+        repo: &request.repo,
+        identity: &prepared.identity,
+        store_root: &request.store,
+        available_bytes: prepared.available,
+        offline_inputs_ready: prepared.offline_ready,
+        application_revision: &prepared.applications.revision,
+        application_source: &prepared.applications.path,
+        application_source_from_image: prepared.applications.image,
+    })?;
+    println!("{record}");
+    Ok(())
+}
+
+impl Prepared {
+    pub(super) fn realize(&self, suffix: &str, offline: bool) -> Result<StorePath> {
+        let results = text(
+            nix("build", self, offline)
+                .arg(format!("{source}{suffix}", source = self.source))
+                .args(["--no-link", "--json"]),
+        )?;
+        nix_build_output(results.as_bytes()).context("worker system build output")
+    }
+}
