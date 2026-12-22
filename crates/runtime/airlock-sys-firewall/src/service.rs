@@ -134,26 +134,7 @@ pub fn run(challenge: Challenge, seed: [u8; 32]) -> Result<(), Error> {
             source,
         })?;
     let mut scratch = [0; 4096];
-    let deadline = endpoint::now_ns().saturating_add(5_000_000_000);
-    let length =
-        store::value("device/vif/0/backend-id", &mut scratch, deadline).map_err(|source| {
-            Error::Transport {
-                operation: "read_upstream_peer",
-                source,
-            }
-        })?;
-    let upstream_peer = core::str::from_utf8(&scratch[..length])
-        .ok()
-        .and_then(|text| text.parse::<u16>().ok())
-        // Xen permits dom0 as a network backend. This toolstack-owned upstream
-        // identity is separate from admission of untrusted downstream clients.
-        .filter(|peer| *peer < 0x7ff0)
-        .ok_or(Error::Discovery)?;
-    log::debug!("operation=upstream.discovered peer={upstream_peer} interface=0");
-    let mut upstream = Netfront::open(upstream_peer).map_err(|source| Error::Transport {
-        operation: "attach_upstream",
-        source,
-    })?;
+    let mut upstream = open_upstream(&mut scratch)?;
     let mut watch = store::Watch::new(
         "backend/vif",
         endpoint::now_ns().saturating_add(5_000_000_000),
@@ -184,42 +165,11 @@ pub fn run(challenge: Challenge, seed: [u8; 32]) -> Result<(), Error> {
             return Ok(());
         }
 
-        for _ in 0..16 {
-            let event = control.poll()?;
-            let now = endpoint::now_ns();
-            if !engine.observe(control.projection(), now) {
-                return Err(Error::State);
-            }
-            let idle = matches!(event, Event::Idle);
-            if matches!(
-                event,
-                Event::Synchronized | Event::Changed | Event::Barrier { .. }
-            ) {
-                log::debug!(
-                    "operation=control.poll event={event:?} revision={revision}",
-                    revision = control.projection().generation()
-                );
-            }
-            if let Event::Barrier { serial } = event {
-                for client in &mut clients {
-                    if matches!(&client.admission, Admission::Barrier(pending) if pending.serial() == serial)
-                    {
-                        if let Err(error) = admit_client(client, &mut control, &mut engine) {
-                            client.contain(error, &mut engine, endpoint::now_ns())?;
-                        }
-                    }
-                }
-            }
-            if idle {
-                break;
-            }
-        }
+        poll_control(&mut control, &mut clients, &mut engine)?;
         let now = endpoint::now_ns();
         if let Some(answer) = engine.tick(control.projection(), now) {
             control.resolve(answer)?;
-            if !engine.observe(control.projection(), endpoint::now_ns()) {
-                return Err(Error::State);
-            }
+            observe(&control, &mut engine)?;
         }
         if !announced && control.projection().config().is_some() {
             println!(
@@ -239,56 +189,14 @@ pub fn run(challenge: Challenge, seed: [u8; 32]) -> Result<(), Error> {
             discover(&mut clients, &mut engine, &mut scratch, now)?;
             discovery_at = now.saturating_add(1_000_000_000);
         }
-        retire_closed(&mut clients, &mut engine, now)?;
-        for client in &mut clients {
-            if matches!(client.admission, Admission::Quarantined) {
-                continue;
-            }
-            if let Err(error) = service_client(client, &mut control, &mut engine, &mut scratch) {
-                client.contain(error, &mut engine, endpoint::now_ns())?;
-            }
-        }
-        for _ in 0..16 {
-            let Some(length) = upstream
-                .poll(&mut scratch)
-                .map_err(|source| Error::Transport {
-                    operation: "receive_upstream",
-                    source,
-                })?
-            else {
-                break;
-            };
-            let Some(observation) = control.observation()? else {
-                break;
-            };
-            engine.upstream(
-                observation.projection(),
-                &scratch[..length],
-                endpoint::now_ns(),
-            );
-        }
-        if !engine.observe(control.projection(), endpoint::now_ns()) {
-            return Err(Error::State);
-        }
-        for _ in 0..16 {
-            let Some(output) = engine.next_upstream(control.projection(), endpoint::now_ns())
-            else {
-                break;
-            };
-            if !send_upstream(
-                &mut control,
-                &mut upstream,
-                &mut clients,
-                &mut engine,
-                &output,
-            )? {
-                engine.retry(output);
-                break;
-            }
-            if !engine.observe(control.projection(), endpoint::now_ns()) {
-                return Err(Error::State);
-            }
-        }
+        service_clients(&mut clients, &mut control, &mut engine, &mut scratch, now)?;
+        service_upstream(
+            &mut upstream,
+            &mut control,
+            &mut clients,
+            &mut engine,
+            &mut scratch,
+        )?;
         let status = network_status(&mut control, &mut clients, &mut engine)?;
         if status.state == airlock_qubes_network::status::State::Fault {
             return Err(Error::State);
@@ -317,6 +225,135 @@ pub fn run(challenge: Challenge, seed: [u8; 32]) -> Result<(), Error> {
             }
         }
     }
+}
+
+/// Each source yields after a finite batch, even under continuous load.
+const CONTROL_BATCH: usize = 16;
+const UPSTREAM_BATCH: usize = 16;
+const CLIENT_BATCH: usize = 8;
+
+fn open_upstream(scratch: &mut [u8; 4096]) -> Result<Netfront, Error> {
+    let deadline = endpoint::now_ns().saturating_add(5_000_000_000);
+    let length = store::value("device/vif/0/backend-id", scratch, deadline).map_err(|source| {
+        Error::Transport {
+            operation: "read_upstream_peer",
+            source,
+        }
+    })?;
+    let upstream_peer = core::str::from_utf8(&scratch[..length])
+        .ok()
+        .and_then(|text| text.parse::<u16>().ok())
+        // Xen permits dom0 as a network backend. This toolstack-owned upstream
+        // identity is separate from admission of untrusted downstream clients.
+        .filter(|peer| *peer < 0x7ff0)
+        .ok_or(Error::Discovery)?;
+    log::debug!("operation=upstream.discovered peer={upstream_peer} interface=0");
+    let upstream = Netfront::open(upstream_peer).map_err(|source| Error::Transport {
+        operation: "attach_upstream",
+        source,
+    })?;
+    Ok(upstream)
+}
+
+/// Reconcile each new observation before authorizing further network effects.
+fn observe(control: &Session, engine: &mut Engine) -> Result<(), Error> {
+    if engine.observe(control.projection(), endpoint::now_ns()) {
+        Ok(())
+    } else {
+        Err(Error::State)
+    }
+}
+
+fn poll_control(
+    control: &mut Session,
+    clients: &mut [Client],
+    engine: &mut Engine,
+) -> Result<(), Error> {
+    for _ in 0..CONTROL_BATCH {
+        let event = control.poll()?;
+        observe(control, engine)?;
+        let idle = matches!(event, Event::Idle);
+        if matches!(
+            event,
+            Event::Synchronized | Event::Changed | Event::Barrier { .. }
+        ) {
+            log::debug!(
+                "operation=control.poll event={event:?} revision={revision}",
+                revision = control.projection().generation()
+            );
+        }
+        if let Event::Barrier { serial } = event {
+            for client in clients.iter_mut() {
+                if matches!(&client.admission, Admission::Barrier(pending) if pending.serial() == serial)
+                {
+                    if let Err(error) = admit_client(client, control, engine) {
+                        client.contain(error, engine, endpoint::now_ns())?;
+                    }
+                }
+            }
+        }
+        if idle {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn service_clients(
+    clients: &mut Vec<Client>,
+    control: &mut Session,
+    engine: &mut Engine,
+    scratch: &mut [u8; 4096],
+    now: u64,
+) -> Result<(), Error> {
+    retire_closed(clients, engine, now)?;
+    for client in clients {
+        if matches!(client.admission, Admission::Quarantined) {
+            continue;
+        }
+        if let Err(error) = service_client(client, control, engine, scratch) {
+            client.contain(error, engine, endpoint::now_ns())?;
+        }
+    }
+    Ok(())
+}
+
+fn service_upstream(
+    upstream: &mut Netfront,
+    control: &mut Session,
+    clients: &mut [Client],
+    engine: &mut Engine,
+    scratch: &mut [u8; 4096],
+) -> Result<(), Error> {
+    for _ in 0..UPSTREAM_BATCH {
+        let Some(length) = upstream.poll(scratch).map_err(|source| Error::Transport {
+            operation: "receive_upstream",
+            source,
+        })?
+        else {
+            break;
+        };
+        let Some(observation) = control.observation()? else {
+            break;
+        };
+        engine.upstream(
+            observation.projection(),
+            &scratch[..length],
+            endpoint::now_ns(),
+        );
+    }
+    observe(control, engine)?;
+    for _ in 0..UPSTREAM_BATCH {
+        let Some(output) = engine.next_upstream(control.projection(), endpoint::now_ns()) else {
+            break;
+        };
+        if !send_upstream(control, upstream, clients, engine, &output)? {
+            engine.retry(output);
+            break;
+        }
+        observe(control, engine)?;
+    }
+    Ok(())
 }
 
 /// Select once after the complete initial QubesDB dump and boot notice ACK.
@@ -424,7 +461,7 @@ fn service_client(
     let Admission::Ready(certificate) = &client.admission else {
         return Ok(());
     };
-    for _ in 0..8 {
+    for _ in 0..CLIENT_BATCH {
         let Some(permit) = control.permit(interface, certificate)? else {
             break;
         };
@@ -440,11 +477,9 @@ fn service_client(
     }
     // permit may have retained new control bytes; observe before polling
     // again so a tightening followed by relaxation still revokes flows.
-    if !engine.observe(control.projection(), endpoint::now_ns()) {
-        return Err(Error::State);
-    }
+    observe(control, engine)?;
     let owner = Owner::from_binding(certificate.binding());
-    for _ in 0..8 {
+    for _ in 0..CLIENT_BATCH {
         let Some(output) = engine.next_client(owner) else {
             break;
         };
@@ -462,9 +497,7 @@ fn service_client(
             break;
         }
     }
-    if !engine.observe(control.projection(), endpoint::now_ns()) {
-        return Err(Error::State);
-    }
+    observe(control, engine)?;
     Ok(())
 }
 
