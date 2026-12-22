@@ -283,26 +283,33 @@ fn configuration_validator_produces_content_bound_evidence_used_by_dom0() -> Res
     fs::write(&manifest, &older)?;
     let reader = fs::File::open(&manifest)?;
 
-    // Block a later artifact and check that neither metadata nor the pointer is published.
+    // A replay must replace this damaged generation as a whole. Never write
+    // through a substituted candidate directory, even to the original tree.
     let blocked = candidate_dir.join("bundle-verify.log");
     fs::remove_file(&blocked)?;
     fs::create_dir(&blocked)?;
     let pointer = vault.join("latest-candidate");
     fs::remove_file(&metadata_path)?;
     fs::remove_file(&pointer)?;
+    let displaced = vault.join("displaced");
+    fs::rename(&candidate_dir, &displaced)?;
+    std::os::unix::fs::symlink(&displaced, &candidate_dir)?;
     let failed = common::run(&mut archive, Some(produced.clone()))?;
     assert!(!failed.status.success());
     let error = String::from_utf8_lossy(&failed.stderr);
-    assert!(error.contains("bundle-verify.log"), "{error}");
-    assert!(!metadata_path.exists());
-    assert!(!pointer.exists());
-    assert_eq!(fs::read_to_string(&manifest)?, expected);
-    assert_eq!(std::io::read_to_string(reader)?, older);
+    assert!(error.contains("invalid archive destination"), "{error}");
+    assert!(!metadata_path.try_exists()?);
+    assert!(!pointer.try_exists()?);
+    assert!(blocked.is_dir());
+    assert_eq!(fs::read_to_string(&manifest)?, older);
 
-    fs::remove_dir(&blocked)?;
+    fs::remove_file(&candidate_dir)?;
+    fs::rename(&displaced, &candidate_dir)?;
     let retry = common::json(&mut archive, Some(produced))?;
     assert_eq!(retry["candidate_commit"], saved["candidate_commit"]);
     assert!(blocked.is_file());
+    assert_eq!(fs::read_to_string(&manifest)?, expected);
+    assert_eq!(std::io::read_to_string(reader)?, older);
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(&metadata_path)?)?,
         metadata
