@@ -26,32 +26,77 @@ use std::{
 struct Validation {
     /// Candidate source identity checked against the Git bundle and checkout.
     commit: GitRevision,
-    /// Overall status becomes failed at the first failed check and never returns to passed.
-    status: CheckStatus,
-    /// First meaningful failure; subsequent checks still retain their individual results.
-    reason: String,
+    /// First failure, retained as independent checks finish.
+    failure: Option<String>,
     /// Existing check records consumed by dom0 and local staging validation.
     checks: Vec<ValidationCheck>,
 }
 
 impl Validation {
+    /// Only called after verifying the manifest, bundle and cloned commit.
+    fn cloned(commit: GitRevision, directory: &Path) -> Self {
+        Self {
+            commit,
+            failure: None,
+            checks: [
+                (
+                    CheckKind::Manifest,
+                    ValidationCheckEvidence {
+                        manifest: Some(Some(directory.join("manifest.json"))),
+                        ..ValidationCheckEvidence::default()
+                    },
+                ),
+                (
+                    CheckKind::Bundle,
+                    ValidationCheckEvidence {
+                        log: Some(Some(directory.join("bundle-verify.log"))),
+                        ..ValidationCheckEvidence::default()
+                    },
+                ),
+                (
+                    CheckKind::Clone,
+                    ValidationCheckEvidence {
+                        log: Some(Some(directory.join("snapshot-git-clone.log"))),
+                        ..ValidationCheckEvidence::default()
+                    },
+                ),
+            ]
+            .into_iter()
+            .map(|(name, evidence)| ValidationCheck {
+                name,
+                status: CheckOutcome::Passed,
+                evidence,
+                details: Default::default(),
+            })
+            .collect(),
+        }
+    }
+
     /// Publish the shared receipt shape; only successful evaluation can supply complete content hashes.
-    fn record(self, directory: &Path, prepared: bool) -> Result<ValidationRecord> {
+    fn record(self, directory: &Path, archive: Option<PathBuf>) -> Result<ValidationRecord> {
+        let (status, reason) = match self.failure {
+            Some(reason) => (CheckStatus::Failed, reason),
+            None if ValidationCheck::complete(&self.checks) => {
+                (CheckStatus::Passed, "validation passed".into())
+            }
+            None => (CheckStatus::Failed, "incomplete validation evidence".into()),
+        };
+
         Ok(ValidationRecord {
             schema: ValidationSchema::V2,
-            status: self.status,
-            reason: self.reason,
+            status,
+            reason,
             validator_role: ValidatorRole::Validator,
             commit: self.commit,
-            artifacts: if self.status == CheckStatus::Passed {
+            artifacts: if status == CheckStatus::Passed {
                 Some(ArtifactHashes::read(directory)?)
             } else {
                 None
             },
-            prepared_source: if prepared {
+            prepared_source: if let Some(archive) = archive {
                 Some(PreparedSource {
                     archive: PreparedArchive::Source,
-                    sha256: file_hash(&directory.join("prepared-source.tar"))?,
+                    sha256: file_hash(&archive)?,
                 })
             } else {
                 None
@@ -72,10 +117,7 @@ impl Validation {
             Ok(()) => CheckOutcome::Passed,
             Err(error) => {
                 evidence.error = Some(Some(format!("{error:#}")));
-                if self.status == CheckStatus::Passed {
-                    self.status = CheckStatus::Failed;
-                    self.reason = reason.into();
-                }
+                self.failure.get_or_insert_with(|| reason.into());
                 CheckOutcome::Failed
             }
         };
@@ -147,8 +189,8 @@ enum EvaluatedConfiguration {
 
 impl EvaluatedConfiguration {
     /// Decode the schema selected by the evaluator invocation before considering any source builds.
-    fn decode(path: &Path, system: bool) -> Result<Self> {
-        if system {
+    fn decode(path: &Path, component: Component) -> Result<Self> {
+        if matches!(component, Component::System) {
             let system = airlock_nix_core::state::read_json(path, 16 * 1024 * 1024)?;
             return Ok(Self::System(Box::new(system)));
         }
@@ -260,15 +302,8 @@ fn source_checks(
     Ok(())
 }
 
-/// Validate a staged bundle, retain each check, and export only a completely passing result.
-pub(super) fn execute(config: &Config) -> Result<()> {
-    let full = std::env::var("AIRLOCK_CONFIG_VALIDATION_BUILD").unwrap_or_else(|_| "0".into());
-    ensure!(
-        matches!(full.as_str(), "0" | "1"),
-        "AIRLOCK_CONFIG_VALIDATION_BUILD must be 0 or 1"
-    );
-    let temporary = tempfile::tempdir()?;
-    let directory = temporary.path();
+/// Receive only the staged inputs and bind further validation to their exact revision.
+fn checkout(directory: &Path) -> Result<(GitRevision, PathBuf)> {
     let input = io::receive(directory)?;
     io::unpack(
         &input,
@@ -277,178 +312,180 @@ pub(super) fn execute(config: &Config) -> Result<()> {
         &["config.bundle", "manifest.json"],
     )?;
     let revision = io::bundle(directory)?.commit;
-    let mut worktree = directory.join("worktree");
+    let worktree = directory.join("worktree");
     io::clone(directory, &worktree, &revision)?;
     ensure!(
         io::git(&worktree, &["rev-parse", "HEAD"])? == revision.as_str(),
         "cloned commit does not match candidate commit"
     );
-    let dirty = io::git(&worktree, &["status", "--porcelain"])?;
-    let validation_dir = io::path("AIRLOCK_CONFIG_VALIDATION_DIR", &config.validation);
-    let logs = validation_dir.join("logs");
-    fs::create_dir_all(&logs)?;
-    let mut validation = Validation {
-        commit: revision.clone(),
-        status: CheckStatus::Passed,
-        reason: "validation passed".into(),
-        checks: [
-            (
-                CheckKind::Manifest,
-                ValidationCheckEvidence {
-                    manifest: Some(Some(directory.join("manifest.json"))),
-                    ..ValidationCheckEvidence::default()
-                },
-            ),
-            (
-                CheckKind::Bundle,
-                ValidationCheckEvidence {
-                    log: Some(Some(directory.join("bundle-verify.log"))),
-                    ..ValidationCheckEvidence::default()
-                },
-            ),
-            (
-                CheckKind::Clone,
-                ValidationCheckEvidence {
-                    log: Some(Some(directory.join("snapshot-git-clone.log"))),
-                    ..ValidationCheckEvidence::default()
-                },
-            ),
-        ]
-        .into_iter()
-        .map(|(name, evidence)| ValidationCheck {
-            name,
-            status: CheckOutcome::Passed,
-            evidence,
-            details: Default::default(),
-        })
-        .collect(),
-    };
-    validation.check(
-        CheckKind::Clean,
-        if dirty.is_empty() {
-            Ok(())
+    Ok((revision, worktree))
+}
+
+/// Evaluate the checkout directly or capture the generated source for downstream consumers.
+struct Source {
+    /// Source tree used by every Nix invocation.
+    root: PathBuf,
+    /// Exact prepared archive whose hash will accompany the evaluated artifacts.
+    archive: Option<PathBuf>,
+}
+
+fn prepare(worktree: PathBuf, directory: &Path, validation_dir: &Path) -> Result<Source> {
+    if !worktree.join("Cargo.toml").is_file() {
+        return Ok(Source {
+            root: worktree,
+            archive: None,
+        });
+    }
+    let prepared = io::run(
+        Command::new("make")
+            .current_dir(&worktree)
+            .args(["--silent", "prepare"])
+            .arg(format!(
+                "AIRLOCK_PREPARED_CACHE={cache}",
+                cache = validation_dir.join("sources").display()
+            )),
+    )?;
+    let prepared = String::from_utf8(prepared)?;
+    let worktree = PathBuf::from(
+        prepared
+            .trim()
+            .strip_prefix("path:")
+            .unwrap_or(prepared.trim()),
+    );
+    ensure!(
+        worktree.is_absolute() && worktree.is_dir(),
+        "candidate prepare did not return an existing absolute source path"
+    );
+    let archive = directory.join("prepared-source.tar");
+    let mut tar = tar::Builder::new(File::create(&archive)?);
+    tar.append_dir_all(".", &worktree)?;
+    tar.finish()?;
+    drop(tar);
+    Ok(Source {
+        root: worktree,
+        archive: Some(archive),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Component {
+    Topology,
+    System,
+}
+
+/// One offline evaluation context for the candidate and its diagnostics.
+struct Evaluation<'a> {
+    /// Validator role and pinned evaluator settings.
+    config: &'a Config,
+    /// Candidate output directory.
+    directory: &'a Path,
+    /// Persistent per-revision diagnostic logs.
+    logs: &'a Path,
+    /// Selected source shared by flake checks, evaluation and reference checks.
+    worktree: &'a Path,
+}
+
+impl Evaluation<'_> {
+    fn flake_checks(&self, validation: &mut Validation, full: bool) -> Result<()> {
+        let Self {
+            config,
+            worktree,
+            logs,
+            ..
+        } = *self;
+        let revision = validation.commit.clone();
+        let flake = format!("path:{path}", path = worktree.display());
+        let flake_log = logs.join(format!("flake-check-{revision}.log"));
+        let flake_result = if worktree.join("flake.nix").is_file() {
+            nix(
+                config,
+                worktree,
+                &[
+                    "flake".into(),
+                    "check".into(),
+                    "--impure".into(),
+                    "--offline".into(),
+                    "--no-write-lock-file".into(),
+                    "--no-build".into(),
+                    flake.clone(),
+                ],
+                None,
+                &flake_log,
+            )
         } else {
-            Err(anyhow::anyhow!("validated candidate worktree is dirty"))
-        },
-        "validated candidate worktree is dirty",
-        ValidationCheckEvidence {
-            details: Some(Some(dirty.clone())),
-            ..ValidationCheckEvidence::default()
-        },
-    );
-    if !dirty.is_empty() {
-        let record = validation.record(directory, false)?;
-        io::save(&validation_dir.join(format!("{revision}.json")), &record)?;
-        anyhow::bail!("validated candidate worktree is dirty");
-    }
-    let mut prepared_source = false;
-    if validation.status == CheckStatus::Passed && worktree.join("Cargo.toml").is_file() {
-        let prepared = io::run(
-            Command::new("make")
-                .current_dir(&worktree)
-                .args(["--silent", "prepare"])
-                .arg(format!(
-                    "AIRLOCK_PREPARED_CACHE={cache}",
-                    cache = validation_dir.join("sources").display()
-                )),
-        )?;
-        let prepared = String::from_utf8(prepared)?;
-        worktree = PathBuf::from(
-            prepared
-                .trim()
-                .strip_prefix("path:")
-                .unwrap_or(prepared.trim()),
-        );
-        ensure!(
-            worktree.is_absolute() && worktree.is_dir(),
-            "candidate prepare did not return an existing absolute source path"
-        );
-        let archive = directory.join("prepared-source.tar");
-        let mut tar = tar::Builder::new(File::create(&archive)?);
-        tar.append_dir_all(".", &worktree)?;
-        tar.finish()?;
-        drop(tar);
-        prepared_source = true;
-    }
-    let flake = format!("path:{path}", path = worktree.display());
-    let flake_log = logs.join(format!("flake-check-{revision}.log"));
-    let flake_result = if worktree.join("flake.nix").is_file() {
-        nix(
-            config,
-            &worktree,
-            &[
-                "flake".into(),
-                "check".into(),
-                "--impure".into(),
-                "--offline".into(),
-                "--no-write-lock-file".into(),
-                "--no-build".into(),
-                flake.clone(),
-            ],
-            None,
-            &flake_log,
-        )
-    } else {
-        fs::write(&flake_log, "flake.nix is missing\n")?;
-        Err(anyhow::anyhow!("flake.nix is missing"))
-    };
-    let flake_ok = validation.check(
-        CheckKind::Flake,
-        flake_result,
-        "nix flake check --no-build failed",
-        ValidationCheckEvidence {
-            log: Some(Some(flake_log)),
-            ..ValidationCheckEvidence::default()
-        },
-    );
-    let full_log = logs.join(format!("flake-check-build-{revision}.log"));
-    if flake_ok && full == "1" {
-        let result = nix(
-            config,
-            &worktree,
-            &[
-                "flake".into(),
-                "check".into(),
-                "--impure".into(),
-                "--offline".into(),
-                "--no-write-lock-file".into(),
-                flake.clone(),
-            ],
-            None,
-            &full_log,
-        );
-        validation.check(
-            CheckKind::FullBuild,
-            result,
-            "nix flake check failed",
+            fs::write(&flake_log, "flake.nix is missing\n")?;
+            Err(anyhow::anyhow!("flake.nix is missing"))
+        };
+        let flake_ok = validation.check(
+            CheckKind::Flake,
+            flake_result,
+            "nix flake check --no-build failed",
             ValidationCheckEvidence {
-                log: Some(Some(full_log)),
+                log: Some(Some(flake_log)),
                 ..ValidationCheckEvidence::default()
             },
         );
-    } else {
-        fs::write(&full_log, "full flake build skipped\n")?;
-        validation.skip(CheckKind::FullBuild, &full_log);
+        let full_log = logs.join(format!("flake-check-build-{revision}.log"));
+        if flake_ok && full {
+            let result = nix(
+                config,
+                worktree,
+                &[
+                    "flake".into(),
+                    "check".into(),
+                    "--impure".into(),
+                    "--offline".into(),
+                    "--no-write-lock-file".into(),
+                    flake.clone(),
+                ],
+                None,
+                &full_log,
+            );
+            validation.check(
+                CheckKind::FullBuild,
+                result,
+                "nix flake check failed",
+                ValidationCheckEvidence {
+                    log: Some(Some(full_log)),
+                    ..ValidationCheckEvidence::default()
+                },
+            );
+        } else {
+            fs::write(&full_log, "full flake build skipped\n")?;
+            validation.skip(CheckKind::FullBuild, &full_log);
+        }
+
+        Ok(())
     }
-    for (component, eval_name, schema_name, refs_name) in [
-        (
-            "topology",
-            CheckKind::TopologyEval,
-            CheckKind::TopologySchema,
-            CheckKind::TopologyReferences,
-        ),
-        (
-            "system",
-            CheckKind::SystemEval,
-            CheckKind::SystemSchema,
-            CheckKind::SystemReferences,
-        ),
-    ] {
+
+    fn evaluate(&self, validation: &mut Validation, kind: Component) -> Result<()> {
+        let Self {
+            config,
+            worktree,
+            logs,
+            directory,
+        } = *self;
+        let revision = validation.commit.clone();
+        let flake = format!("path:{path}", path = worktree.display());
+        let (component, eval_name, schema_name, refs_name) = match kind {
+            Component::Topology => (
+                "topology",
+                CheckKind::TopologyEval,
+                CheckKind::TopologySchema,
+                CheckKind::TopologyReferences,
+            ),
+            Component::System => (
+                "system",
+                CheckKind::SystemEval,
+                CheckKind::SystemSchema,
+                CheckKind::SystemReferences,
+            ),
+        };
         let output = directory.join(format!("{component}.json"));
         let log = logs.join(format!("nix-eval-{component}-{revision}.log"));
         let result = nix(
             config,
-            &worktree,
+            worktree,
             &[
                 "eval".into(),
                 "--impure".into(),
@@ -474,7 +511,7 @@ pub(super) fn execute(config: &Config) -> Result<()> {
         let schema_log = logs.join(format!("{component}-json-{revision}.log"));
         let refs_log = logs.join(format!("{component}-source-refs-{revision}.log"));
         if passed {
-            let document = EvaluatedConfiguration::decode(&output, component == "system");
+            let document = EvaluatedConfiguration::decode(&output, kind);
             let schema = document
                 .as_ref()
                 .map(|_| ())
@@ -496,12 +533,12 @@ pub(super) fn execute(config: &Config) -> Result<()> {
                     ..ValidationCheckEvidence::default()
                 },
             );
-            let refs = document
-                .and_then(|document| source_checks(config, &worktree, &document, &refs_log));
+            let refs =
+                document.and_then(|document| source_checks(config, worktree, &document, &refs_log));
             validation.check(
                 refs_name,
                 refs,
-                if component == "system" {
+                if matches!(kind, Component::System) {
                     "system source reference dry-run failed"
                 } else {
                     "template source reference dry-run failed"
@@ -515,8 +552,59 @@ pub(super) fn execute(config: &Config) -> Result<()> {
             validation.skip(schema_name, &schema_log);
             validation.skip(refs_name, &refs_log);
         }
+
+        Ok(())
     }
-    let record = validation.record(directory, prepared_source)?;
+}
+
+/// Validate a staged bundle, retain each check, and export only a completely passing result.
+pub(super) fn execute(config: &Config) -> Result<()> {
+    let full = std::env::var("AIRLOCK_CONFIG_VALIDATION_BUILD").unwrap_or_else(|_| "0".into());
+    ensure!(
+        matches!(full.as_str(), "0" | "1"),
+        "AIRLOCK_CONFIG_VALIDATION_BUILD must be 0 or 1"
+    );
+    let temporary = tempfile::tempdir()?;
+    let directory = temporary.path();
+
+    let (revision, worktree) = checkout(directory)?;
+    let dirty = io::git(&worktree, &["status", "--porcelain"])?;
+    let validation_dir = io::path("AIRLOCK_CONFIG_VALIDATION_DIR", &config.validation);
+    let logs = validation_dir.join("logs");
+    fs::create_dir_all(&logs)?;
+    let mut validation = Validation::cloned(revision.clone(), directory);
+    validation.check(
+        CheckKind::Clean,
+        if dirty.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("validated candidate worktree is dirty"))
+        },
+        "validated candidate worktree is dirty",
+        ValidationCheckEvidence {
+            details: Some(Some(dirty.clone())),
+            ..ValidationCheckEvidence::default()
+        },
+    );
+    if !dirty.is_empty() {
+        let record = validation.record(directory, None)?;
+        io::save(&validation_dir.join(format!("{revision}.json")), &record)?;
+        anyhow::bail!("validated candidate worktree is dirty");
+    }
+
+    let source = prepare(worktree, directory, &validation_dir)?;
+    let evaluation = Evaluation {
+        config,
+        directory,
+        logs: &logs,
+        worktree: &source.root,
+    };
+    evaluation.flake_checks(&mut validation, full == "1")?;
+    for component in [Component::Topology, Component::System] {
+        evaluation.evaluate(&mut validation, component)?;
+    }
+
+    let record = validation.record(directory, source.archive)?;
     io::save(&validation_dir.join(format!("{revision}.json")), &record)?;
     io::save(&directory.join("validation.json"), &record)?;
     ensure!(
@@ -524,10 +612,39 @@ pub(super) fn execute(config: &Config) -> Result<()> {
         "candidate validation failed: {record}",
         record = serde_json::to_string(&record)?
     );
-    let members = if prepared_source {
+    let members = if record.prepared_source.is_some() {
         CANDIDATE_MEMBERS
     } else {
         REQUIRED_CANDIDATE_MEMBERS
     };
     io::export(directory, members)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_or_failed_checks_never_produce_success_artifacts() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cloned = || Validation::cloned("a".repeat(40).parse().unwrap(), directory.path());
+        let incomplete = cloned().record(directory.path(), None)?;
+        assert_eq!(incomplete.status, CheckStatus::Failed);
+        assert!(incomplete.artifacts.is_none());
+
+        let mut failed = cloned();
+        for reason in ["first", "later"] {
+            failed.check(
+                CheckKind::Clean,
+                Err(anyhow::anyhow!(reason)),
+                reason,
+                Default::default(),
+            );
+        }
+        let record = failed.record(directory.path(), None)?;
+        assert_eq!(record.reason, "first");
+        assert_eq!(record.status, CheckStatus::Failed);
+        assert!(record.artifacts.is_none());
+        Ok(())
+    }
 }

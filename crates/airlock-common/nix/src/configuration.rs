@@ -271,6 +271,24 @@ pub struct ValidationCheck {
     pub details: BTreeMap<String, Value>,
 }
 
+impl ValidationCheck {
+    /// Require all mandatory outcomes exactly once before the validator reports
+    /// success. Receivers still authenticate the submission and artifacts independently.
+    pub fn complete(checks: &[Self]) -> bool {
+        verified::check_complete(&Self::project(checks))
+    }
+
+    fn project(checks: &[Self]) -> Vec<verified::Check> {
+        checks
+            .iter()
+            .map(|check| verified::Check {
+                kind: check.name.code(),
+                status: check.status.evidence(),
+            })
+            .collect()
+    }
+}
+
 /// Diagnostic observations shared by the individual configuration validation checks.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidationCheckEvidence {
@@ -1317,14 +1335,7 @@ impl ValidatedConfiguration {
             prepared: files.prepared,
         };
         let identity = record.identity()?;
-        let checks = record
-            .checks
-            .iter()
-            .map(|c| verified::Check {
-                kind: c.name.code(),
-                status: c.status.evidence(),
-            })
-            .collect();
+        let checks = ValidationCheck::project(&record.checks);
         let status = match record.status {
             CheckStatus::Passed => verified::Status::Passed,
             CheckStatus::Failed => verified::Status::Failed,
