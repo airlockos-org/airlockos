@@ -1,6 +1,48 @@
 // Exercise real JavaScript models and Shell controllers through a Rust-owned process.
 const scenario=JSON.parse(process.env.AIRLOCK_JS_ARGUMENTS ?? "{}");
 switch(process.env.AIRLOCK_JS_SCENARIO) {
+case "launch_service_releases_session_reservations": {
+    let api;
+    let exported = false;
+    shellMocks.Gio.DBusExportedObject.wrapJSObject = (_xml, methods) => {
+        api = methods;
+        return {export(){exported = true;}, unexport(){exported = false;}};
+    };
+    const ext = new Controller();
+    ext.enable();
+    finishInventory();
+    assert.equal(exported, true);
+    assert.throws(() => api.Prepare("absent"));
+    const token = api.Prepare(HOME);
+    const count = () => JSON.parse(api.State()).find(slot => slot.uuid === HOME).pending;
+    assert.equal(count(), 1);
+    api.Cancel(token);
+    assert.equal(count(), 0);
+    api.Prepare(HOME);
+    const launch = ext._launches.latest(HOME);
+    ext._launches.placed(launch.workspace, AGENT);
+    assert.equal(count(), 1);
+    ext._launches.placed(launch.workspace, HOME);
+    assert.equal(count(), 0);
+    api.Prepare(HOME);
+    const expiry = ext._launches.latest(HOME).timeout;
+    assert.equal(sources.get(expiry)(), false);
+    sources.delete(expiry);
+    assert.equal(count(), 0);
+    api.Prepare(HOME);
+    const timer = ext._launches.latest(HOME).timeout;
+    ext.disable();
+    assert.equal(exported, false);
+    assert.equal(sources.has(timer), false);
+    assert.equal(ext._launches.latest(HOME), undefined);
+    const old = api;
+    ext.enable();
+    finishInventory();
+    assert.throws(() => old.Prepare(HOME));
+    assert.deepEqual(JSON.parse(old.State()), []);
+    ext.disable();
+    break;
+}
 case "lookup_rechecks_transient_and_cancellation": {
     const ext = new Controller();
     ext.enable();

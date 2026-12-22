@@ -66,16 +66,24 @@ import {parseInventory} from './inventory.mjs';
             .join("\n");
         Ok(format!("{mocks}{source}"))
     };
-    let overview = if kind == "workspace" {
-        fs::write(root.join("overview.mjs"), shell_module("overview.js")?)?;
-        "import {OverviewDecorations} from './overview.mjs';\n"
-    } else {
-        ""
-    };
+    let mut workspace_imports = String::new();
+    if kind == "workspace" {
+        for (module, symbol) in [
+            ("overview", "OverviewDecorations"),
+            ("moves", "installMoves"),
+            ("launch", "LaunchService"),
+        ] {
+            fs::write(
+                root.join(format!("{module}.mjs")),
+                shell_module(&format!("{module}.js"))?,
+            )?;
+            workspace_imports.push_str(&format!("import {{{symbol}}} from './{module}.mjs';\n"));
+        }
+    }
     let source = shell_module("extension.js")?;
     fs::write(
         root.join("extension.mjs"),
-        format!("{imports}{overview}{source}"),
+        format!("{imports}{workspace_imports}{source}"),
     )?;
     let mut program = String::from("import assert from 'node:assert/strict';\n");
     if kind == "startup" {
@@ -183,6 +191,7 @@ fn javascript_search_preserves_identity_order_and_shell_lifetimes() -> Result<()
 #[ignore = "requires explicitly prepared Node.js"]
 fn javascript_workspaces_preserve_ownership_and_review_attention() -> Result<()> {
     for (scenario, shell) in [
+        ("launch_service_releases_session_reservations", true),
         ("lookup_rechecks_transient_and_cancellation", true),
         ("cancelled_scan_does_not_reconcile_new_session", true),
         ("only_occupied_application_workspaces_form_groups", false),

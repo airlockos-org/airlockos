@@ -143,7 +143,7 @@ fn vm_workspaces(inputs: &ModuleContext, identity_reader: &NixValue) -> Extensio
     // Converting a source path to plain text would retain an inaccessible checkout path.
     let install = nix_text!(
         r#"
-            cp extension.js overview.js model.js metadata.json stylesheet.css "$extension_dir/"
+            cp extension.js overview.js moves.js launch.js model.js metadata.json stylesheet.css "$extension_dir/"
             cp {identity_model} "$extension_dir/identity.js"
             cp {inventory_model} "$extension_dir/inventory.js"
             substituteInPlace "$extension_dir/extension.js" \

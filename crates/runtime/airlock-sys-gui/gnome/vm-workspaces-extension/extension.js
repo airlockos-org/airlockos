@@ -1,3 +1,5 @@
+import {LaunchService} from './launch.js';
+import {installMoves} from './moves.js';
 import {OverviewDecorations} from './overview.js';
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
@@ -7,22 +9,12 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as DND from 'resource:///org/gnome/shell/ui/dnd.js';
-import * as Workspace from 'resource:///org/gnome/shell/ui/workspace.js';
-import * as WorkspaceThumbnail from 'resource:///org/gnome/shell/ui/workspaceThumbnail.js';
 import {Extension, InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
 import {WindowIdentityCache, LOCAL, UNKNOWN, validateIdentity, parseIdentityReply} from './identity.js';
 import {parseInventory} from './inventory.js';
 import {MAX_SLOTS, describeWorkspace, groupOwnedWorkspaces, planLayout} from './model.js';
 
 const READER = '@identityReader@';
-const WORKSPACE_BUS = 'org.airlock.Workspaces';
-const WORKSPACE_PATH = '/org/airlock/Workspaces';
-const WORKSPACE_XML = `<node><interface name="org.airlock.Workspaces">
-<method name="Prepare"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
-<method name="Cancel"><arg type="s" direction="in"/></method>
-<method name="State"><arg type="s" direction="out"/></method>
-</interface></node>`;
-
 const TYPES = [Meta.WindowType.NORMAL, Meta.WindowType.DIALOG, Meta.WindowType.MODAL_DIALOG];
 // Qubes prefixes both WM_CLASS fields with the originating VM name. The X11
 // backend uses the executable name; app-id based backends use org.airlock.ctrl.
@@ -42,7 +34,6 @@ export default class VMWorkspacesExtension extends Extension {
         this._mappedWindows = new WeakSet();
         this._confirmedWindows = new WeakSet();
         this._owners = new Map();
-        this._launches = new Map();
         this._heldActors = new Map();
         this._lastWorkspace = new Map();
         this._internalMoves = new Set();
@@ -80,9 +71,26 @@ export default class VMWorkspacesExtension extends Extension {
             show: record => this._showTooltip(record),
             hide: () => this._hideTooltip(),
         });
-        this._installWorkspaceInsertion();
-        this._installMovePolicy();
-        this._installLaunchService();
+        installMoves(this._injections, this._wm, {
+            dragging: () => this._dragging && this._groups.length > 0,
+            owner: window => this._owner(this._moveIdentity(window)),
+            canInsert: (box, position, owner) => this._canInsert(box, position, owner),
+            claim: (workspace, owner) => this._owners.set(workspace, owner),
+            sync: () => this._sync(),
+            unrestricted: window => this._internalMoves.has(window) || !TYPES.includes(window.get_window_type()),
+            local: window => this._moveIdentity(window).kind === 'local',
+            canMove: (window, workspace, claim) => this._canMove(window, workspace, claim),
+        });
+        this._launches = new LaunchService({
+            reserve: uuid => this._reserveLaunch(uuid),
+            owners: () => this._owners,
+            activate: workspace => {
+                this._sync();
+                workspace.activate(global.get_current_time());
+                Main.overview.hide();
+            },
+            changed: () => this._queue(),
+        });
         const extension = this;
         this._injections.overrideMethod(Main.wm, '_shouldAnimateActor', original => function (actor, ...args) {
             if (extension._pendingPlacement.has(actor.meta_window)) {
@@ -426,65 +434,6 @@ export default class VMWorkspacesExtension extends Extension {
             .some(thumbnail => this._owners.get(thumbnail?.metaWorkspace)?.key === owner.key);
     }
 
-    _installWorkspaceInsertion() {
-        const extension = this;
-        const prototype = WorkspaceThumbnail.ThumbnailsBox.prototype;
-        this._injections.overrideMethod(prototype, '_updateShouldShow', original => function (...args) {
-            // A single occupied workspace still needs a thumbnail during a window drag.
-            if (extension._dragging && extension._groups.length) {
-                if (!this._shouldShow) {
-                    this._shouldShow = true;
-                    this.notify('should-show');
-                }
-            } else {
-                original.apply(this, args);
-            }
-        });
-        this._injections.overrideMethod(prototype, 'handleDragOver', original => function (source, actor, x, y, time) {
-            if (!source.metaWindow)
-                return original.call(this, source, actor, x, y, time);
-            const owner = extension._owner(extension._moveIdentity(source.metaWindow));
-            const rtl = Clutter.get_default_text_direction() === Clutter.TextDirection.RTL;
-            const spacing = this.get_theme_node().get_length('spacing');
-            // Reuse GNOME's native cut regions, expanding insertion placeholder and cursor.
-            for (let index = 0; index < this._thumbnails.length; index++) {
-                const [start, end] = this._getPlaceholderTarget(index, spacing, rtl);
-                if (x <= start || x > end)
-                    continue;
-                if (!extension._canInsert(this, index, owner)) {
-                    this._dropWorkspace = -1;
-                    this._clearDragPlaceholder();
-                    return DND.DragMotionResult.NO_DROP;
-                }
-                this._dropWorkspace = -1;
-                if (this._dropPlaceholderPos !== index) {
-                    this._dropPlaceholderPos = index;
-                    this.queue_relayout();
-                }
-                return DND.DragMotionResult.MOVE_DROP;
-            }
-            return original.call(this, source, actor, x, y, time);
-        });
-        this._injections.overrideMethod(prototype, 'acceptDrop', original => function (source, ...args) {
-            if (!source.metaWindow || this._dropWorkspace !== -1 || this._dropPlaceholderPos === -1)
-                return original.call(this, source, ...args);
-            const position = this._dropPlaceholderPos;
-            const owner = extension._owner(extension._moveIdentity(source.metaWindow));
-            if (!extension._canInsert(this, position, owner))
-                return false;
-            const index = this._thumbnails[position].metaWorkspace.index();
-            this._clearDragPlaceholder();
-            // Move workspace objects, never shuffle foreign windows between owned slots.
-            const workspace = extension._wm.append_new_workspace(false, global.get_current_time());
-            extension._owners.set(workspace, owner);
-            extension._wm.reorder_workspace(workspace, index);
-            Main.moveWindowToMonitorAndWorkspace(source.metaWindow, this._monitorIndex, workspace.index());
-            workspace.activate(global.get_current_time());
-            extension._sync();
-            return true;
-        });
-    }
-
     _showTooltip(tab) {
         this._hideTooltip();
         if (this._dragging)
@@ -592,55 +541,6 @@ export default class VMWorkspacesExtension extends Extension {
         this._queue();
     }
 
-    _installMovePolicy() {
-        const extension = this;
-        this._injections.overrideMethod(Meta.Window.prototype, 'change_workspace', original => function (workspace) {
-            if (extension._canMove(this, workspace, true))
-                return original.call(this, workspace);
-            return undefined;
-        });
-        this._injections.overrideMethod(Meta.Window.prototype, 'change_workspace_by_index', original => function (index, append) {
-            if (extension._internalMoves.has(this) || !TYPES.includes(this.get_window_type()))
-                return original.call(this, index, append);
-            if (index === -1)
-                return this.stick();
-            let workspace = extension._wm.get_workspace_by_index(index);
-            if (!workspace && append && index >= 0)
-                workspace = extension._wm.append_new_workspace(false, global.get_current_time());
-            if (workspace && extension._canMove(this, workspace, true))
-                return this.change_workspace(workspace);
-            return undefined;
-        });
-        this._injections.overrideMethod(Meta.Window.prototype, 'stick', original => function (...args) {
-            if (extension._internalMoves.has(this) || !TYPES.includes(this.get_window_type()) ||
-                extension._moveIdentity(this).kind === 'local')
-                return original.apply(this, args);
-            return undefined;
-        });
-        this._injections.overrideMethod(Main.wm, 'actionMoveWindow', original => function (window, workspace) {
-            if (extension._canMove(window, workspace, true))
-                return original.call(this, window, workspace);
-            return undefined;
-        });
-        for (const [prototype, over, drop] of [
-            [Workspace.Workspace.prototype, 'handleDragOver', 'acceptDrop'],
-            [WorkspaceThumbnail.WorkspaceThumbnail.prototype, 'handleDragOverInternal', 'acceptDropInternal'],
-        ]) {
-            this._injections.overrideMethod(prototype, over, original => function (source, ...args) {
-                const workspace = this.metaWorkspace ?? extension._wm.get_active_workspace();
-                if (source.metaWindow && !extension._canMove(source.metaWindow, workspace))
-                    return DND.DragMotionResult.NO_DROP;
-                return original.call(this, source, ...args);
-            });
-            this._injections.overrideMethod(prototype, drop, original => function (source, ...args) {
-                const workspace = this.metaWorkspace ?? extension._wm.get_active_workspace();
-                if (source.metaWindow && !extension._canMove(source.metaWindow, workspace, true))
-                    return false;
-                return original.call(this, source, ...args);
-            });
-        }
-    }
-
     _owner(identity) {
         const description = describeWorkspace([identity], this._inventory);
         return description?.kind === 'vm' ? description : null;
@@ -658,7 +558,7 @@ export default class VMWorkspacesExtension extends Extension {
     _destination(owner, current = null, window = null) {
         const belongs = workspace => this._owners.get(workspace)?.key === owner.key;
         const usable = workspace => belongs(workspace) && this._compatible(workspace, owner, window);
-        const pending = [...this._launches.values()].reverse().find(launch => launch.owner.key === owner.key);
+        const pending = this._launches.latest(owner.key);
         if (pending && usable(pending.workspace))
             return pending.workspace;
         if (current && usable(current))
@@ -695,13 +595,9 @@ export default class VMWorkspacesExtension extends Extension {
             if (focused && !Main.sessionMode.isLocked && !Main.sessionMode.isGreeter)
                 destination.activate(global.get_current_time());
         }
-        if (destination)
-            this._lastWorkspace.set(window, destination);
         if (destination) {
-            for (const [token, launch] of this._launches) {
-                if (launch.workspace === destination && launch.owner.key === owner.key)
-                    this._releaseLaunch(token);
-            }
+            this._lastWorkspace.set(window, destination);
+            this._launches.placed(destination, owner.key);
         }
         this._releaseActor(window);
         this._enforceWorkspace(window);
@@ -782,21 +678,7 @@ export default class VMWorkspacesExtension extends Extension {
         }
     }
 
-    _installLaunchService() {
-        this._dbus = Gio.DBusExportedObject.wrapJSObject(WORKSPACE_XML, {
-            Prepare: uuid => this._prepareLaunch(uuid),
-            Cancel: token => { this._releaseLaunch(token); this._queue(); },
-            State: () => JSON.stringify([...this._owners].map(([workspace, owner]) => ({
-                workspace: workspace.index() + 1, uuid: owner.key, name: owner.name,
-                pending: [...this._launches.values()].filter(launch => launch.workspace === workspace).length,
-            }))),
-        });
-        this._dbus.export(Gio.DBus.session, WORKSPACE_PATH);
-        this._busName = Gio.bus_own_name_on_connection(Gio.DBus.session, WORKSPACE_BUS,
-            Gio.BusNameOwnerFlags.NONE, null, null);
-    }
-
-    _prepareLaunch(uuid) {
+    _reserveLaunch(uuid) {
         if (!this._active || Main.sessionMode.isLocked || Main.sessionMode.isGreeter)
             throw new Error('The desktop is not ready to launch an application');
         const vm = this._inventory.get(uuid);
@@ -804,29 +686,7 @@ export default class VMWorkspacesExtension extends Extension {
             throw new Error('The VM is missing from the desktop inventory');
         const owner = {key: uuid, name: vm.name, color: vm.color ?? '#888888', kind: 'vm', names: [vm.name]};
         const workspace = this._destination(owner, this._wm.get_active_workspace());
-        const token = GLib.uuid_string_random();
-        const timeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 90000, () => {
-            const launch = this._launches.get(token);
-            if (launch)
-                launch.timeout = 0;
-            this._releaseLaunch(token);
-            this._queue();
-            return GLib.SOURCE_REMOVE;
-        });
-        this._launches.set(token, {owner, workspace, timeout});
-        this._sync();
-        workspace.activate(global.get_current_time());
-        Main.overview.hide();
-        return token;
-    }
-
-    _releaseLaunch(token) {
-        const launch = this._launches.get(token);
-        if (!launch)
-            return;
-        if (launch.timeout)
-            GLib.Source.remove(launch.timeout);
-        this._launches.delete(token);
+        return {owner, workspace};
     }
 
     _queue() {
@@ -937,11 +797,7 @@ export default class VMWorkspacesExtension extends Extension {
 
     disable() {
         this._active = false;
-        this._dbus?.unexport();
-        if (this._busName)
-            Gio.bus_unown_name(this._busName);
-        for (const token of this._launches.keys())
-            this._releaseLaunch(token);
+        this._launches?.destroy();
         for (const window of this._heldActors.keys())
             this._releaseActor(window);
         this._owners.clear();
