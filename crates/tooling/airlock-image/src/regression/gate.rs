@@ -280,6 +280,16 @@ fn cached_acceptance_is_bound_to_exact_prepared_inputs() -> Result<()> {
     assert_eq!(gate.calls("trials")?.len(), 2);
     assert_eq!(gate.calls("builds")?.len(), 2);
 
+    // Existing files alone cannot prove that the corresponding trial passed.
+    let evidence = first["evidence"]["etc-marker"]["stdout"]
+        .as_str()
+        .context("trial stdout")?;
+    fs::write(evidence, "[]")?;
+    let (passed, retested) = gate.invoke(false, &[])?;
+    assert!(passed, "{retested}");
+    assert_eq!(retested["cache"], "miss");
+    assert_eq!(gate.calls("trials")?.len(), 4);
+
     fs::write(gate.path("seed.tar.gz"), "changed prepared seed")?;
     let changed = gate.invoke(false, &[])?.1;
     assert_eq!(changed["cache"], "miss");
@@ -288,7 +298,7 @@ fn cached_acceptance_is_bound_to_exact_prepared_inputs() -> Result<()> {
     let manifest = fs::read_to_string(gate.path("inputs.json"))?;
     fs::write(gate.path("inputs.json"), format!("{manifest} "))?;
     assert_eq!(gate.invoke(false, &[])?.1["cache"], "miss");
-    assert_eq!(gate.calls("trials")?.len(), 8);
+    assert_eq!(gate.calls("trials")?.len(), 10);
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(workspace)?)?,
         inventory

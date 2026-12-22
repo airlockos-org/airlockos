@@ -63,7 +63,8 @@ impl ImageCommand {
         }))
     }
 
-    pub(super) fn assemble(&self, args: &Args, capture: &Capture) -> Result<()> {
+    pub(super) fn assemble(&self, args: &Args, accepted: &cache::Accepted<'_>) -> Result<()> {
+        let capture = accepted.capture();
         let captured = &capture.identity;
         let fingerprint = &capture.fingerprint;
         let final_link = &self.target;

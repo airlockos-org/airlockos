@@ -1,9 +1,9 @@
 //! Isolated trial stores expose only the selected, read-only builder inputs.
 
+use super::cache::TrialEvidence;
 use super::change::TrialChange;
 use super::{Args, Inputs, MODULE, TrialResult, input_reference, physical};
 use crate::support::{captured, output};
-use airlock_nix_core::runtime::nix_build_output;
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeSet,
@@ -257,7 +257,7 @@ pub(super) fn run(
     name: &str,
     change: TrialChange,
     staged: &StagedInputs<'_>,
-    logs: &Path,
+    files: &TrialEvidence,
 ) -> Result<TrialResult> {
     let inputs = staged.inputs;
     let paths = &inputs.paths;
@@ -391,20 +391,13 @@ pub(super) fn run(
     );
 
     let started = Instant::now();
-    let stdout = logs.join(format!("{name}.stdout"));
-    let stderr = logs.join(format!("{name}.stderr"));
     logged(
         &mut command,
-        &stdout,
-        &stderr,
+        &files.stdout,
+        &files.stderr,
         Duration::from_secs(args.timeout),
     )?;
-    let result = crate::support::read(&stdout, 32 * 1024 * 1024)?;
-    let system = nix_build_output(&result).context("offline trial system output")?;
-    ensure!(
-        !paths.contains(system.as_str()),
-        "{name} reused a preseeded final system: {system}"
-    );
+    let system = files.system(paths)?;
 
     for path in paths {
         let copied = upper.join(Path::new(path).file_name().context("store name")?);

@@ -1,6 +1,10 @@
 //! Prove that pinned builder inputs can build small VM changes without networking.
 
 mod assembly;
+mod cache;
+mod lock;
+use cache::TrialEvidence;
+use lock::lock;
 mod capture;
 mod change;
 
@@ -16,7 +20,7 @@ mod usb_manifest;
 
 use change::TrialChange;
 
-use crate::support::{atomic_json, digest, file_digest, json, output, read};
+use crate::support::{atomic_json, digest, file_digest, output, read};
 use airlock_nix_core::{
     configuration::{AttemptStatus, OfflineInputs},
     flake_lock::FlakeLock,
@@ -103,6 +107,7 @@ pub(crate) struct Args {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct TrialResult {
     // New NixOS system built without preseeded final outputs or substituters.
     system: StorePath,
@@ -200,115 +205,6 @@ impl AcceptanceIdentity {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-struct AcceptanceReceipt {
-    // Cache receipt version.
-    schema: String,
-    // Digest of the exact trial inputs.
-    fingerprint: String,
-    // Outcome recorded after all trials.
-    status: AttemptStatus,
-    // Exact input identity retained for equality and diagnosis.
-    identity: AcceptanceIdentity,
-    // Outcome and timing for each required scenario.
-    scenarios: BTreeMap<String, TrialResult>,
-    // Evidence retained for each required scenario.
-    evidence: BTreeMap<String, TrialEvidence>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct TrialEvidence {
-    // Path to the captured scenario output.
-    stdout: PathBuf,
-    // Path to the captured scenario diagnostics.
-    stderr: PathBuf,
-}
-
-fn valid_receipt(
-    path: &Path,
-    fingerprint: &str,
-    identity: &AcceptanceIdentity,
-) -> Option<AcceptanceReceipt> {
-    let receipt: AcceptanceReceipt = json(path).ok()?;
-    if receipt.schema != RECEIPT_SCHEMA
-        || receipt.fingerprint != fingerprint
-        || receipt.status != AttemptStatus::Passed
-        || receipt.identity != *identity
-        || receipt.scenarios.len() != SCENARIOS.len()
-        || receipt.evidence.len() != SCENARIOS.len()
-    {
-        return None;
-    }
-    for (name, _) in SCENARIOS {
-        let result = receipt.scenarios.get(name)?;
-        if !result.elapsed_seconds.is_finite() || result.elapsed_seconds < 0.0 {
-            return None;
-        }
-        let files = receipt.evidence.get(name)?;
-        if !files.stdout.is_file() || !files.stderr.is_file() {
-            return None;
-        }
-    }
-    Some(receipt)
-}
-
-fn lock(path: &Path, reason: &str) -> Result<File> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(path)?;
-    ensure!(
-        file.metadata()?.is_file()
-            && file.metadata()?.nlink() == 1
-            && file.metadata()?.uid() == rustix::process::geteuid().as_raw(),
-        "acceptance lock must be a single-link regular file owned by this user"
-    );
-    if let Err(error) =
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-    {
-        if error != rustix::io::Errno::WOULDBLOCK {
-            return Err(error.into());
-        }
-        let mut owner = String::new();
-        file.seek(SeekFrom::Start(0))?;
-        (&file).take(4096).read_to_string(&mut owner)?;
-        eprintln!("Offline acceptance is locked: {owner}");
-        anyhow::bail!(
-            "another offline acceptance operation owns {}",
-            path.display()
-        );
-    }
-
-    #[derive(Serialize)]
-    struct LockOwner<'a> {
-        /// Process that acquired the offline acceptance lock.
-        pid: u32,
-        /// Tool that published the owner metadata.
-        entity: &'static str,
-        /// Operator-facing purpose of the acceptance run.
-        reason: &'a str,
-    }
-
-    file.set_len(0)?;
-    file.seek(SeekFrom::Start(0))?;
-    serde_json::to_writer(
-        &mut file,
-        &LockOwner {
-            pid: std::process::id(),
-            entity: "airlock-image-check",
-            reason,
-        },
-    )?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    Ok(file)
-}
-
 #[derive(Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum GateStatus {
@@ -369,118 +265,18 @@ struct GateReport {
     error: Option<String>,
 }
 
-fn run_trials(
-    args: &Args,
-    capture: &Capture,
-    report: &mut GateReport,
-) -> Result<BTreeMap<String, TrialEvidence>> {
-    let inputs = &capture.inputs;
-    let parent = args.log_dir.join(&capture.fingerprint);
-    fs::create_dir_all(&parent)?;
-    let logs = tempfile::Builder::new()
-        .prefix("trial-")
-        .tempdir_in(&parent)?
-        .keep();
-
-    let temporary = tempfile::Builder::new()
-        .prefix("offline-builder-gate-")
-        .tempdir_in(&args.temporary_root)?;
-    let trials = (|| -> Result<()> {
-        let staged = trial::stage(args, inputs, &temporary)?;
-        for (name, change) in SCENARIOS {
-            let result = trial::run(args, name, change, &staged, &logs)?;
-            report.scenarios.insert(name.to_owned(), result);
-        }
-
-        Ok(())
-    })();
-
-    // Archive copies retain read-only store permissions. Restore owner write
-    // permission after the child exits, including failed trials, so cleanup
-    // removes the selected inputs rather than silently leaving extra copies.
-    crate::support::output(
-        Command::new("chmod")
-            .args(["--recursive", "u+rwX", "--"])
-            .arg(temporary.path()),
-    )?;
-    temporary
-        .close()
-        .context("remove temporary offline build stores")?;
-    trials?;
-
-    let evidence = SCENARIOS
-        .iter()
-        .map(|(name, _)| {
-            let files = TrialEvidence {
-                stdout: fs::canonicalize(logs.join(format!("{name}.stdout")))?,
-                stderr: fs::canonicalize(logs.join(format!("{name}.stderr")))?,
-            };
-            Ok(((*name).to_owned(), files))
-        })
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    Ok(evidence)
-}
-
 fn run_gate(args: &Args, report: &mut GateReport, output: Option<&ImageCommand>) -> Result<()> {
     let acceptance = airlock_nix_core::runtime::progress::Span::start("offline-acceptance");
     let capture = Capture::open(args)?;
-    let Capture {
-        inputs,
-        identity: captured,
-        fingerprint,
-    } = &capture;
-    report.fingerprint = Some(fingerprint.clone());
-    report.revision = Some(inputs.revision.clone());
-    report.lock_hash = Some(inputs.lock_hash.clone());
-    report.baseline_paths = Some(inputs.paths.len());
-
-    let receipt_path = args.cache_dir.join(format!("{fingerprint}.json"));
-    let _lock = lock(
-        &args.cache_dir.join(format!("{fingerprint}.lock")),
-        "verify pinned builder inputs",
-    )?;
-    if let Some(cached) =
-        valid_receipt(&receipt_path, fingerprint, captured).filter(|_| !args.force)
-    {
-        report.cache = Some(CacheUse::Hit);
-        report.scenarios = cached.scenarios;
-        report.evidence = Some(cached.evidence);
-        println!("offline builder acceptance: cache hit {fingerprint}");
-    } else {
-        let cache = if args.force { "forced" } else { "miss" };
-        report.cache = Some(if args.force {
-            CacheUse::Forced
-        } else {
-            CacheUse::Miss
-        });
-        println!("offline builder acceptance: {cache} {fingerprint}");
-        if receipt_path.try_exists()? {
-            fs::remove_file(&receipt_path)?;
-        }
-
-        let evidence = run_trials(args, &capture, report)?;
-        report.evidence = Some(evidence.clone());
-
-        capture.recheck(args, "during offline trials")?;
-        atomic_json(
-            &receipt_path,
-            &AcceptanceReceipt {
-                schema: RECEIPT_SCHEMA.into(),
-                status: AttemptStatus::Passed,
-                fingerprint: fingerprint.clone(),
-                identity: captured.clone(),
-                scenarios: report.scenarios.clone(),
-                evidence,
-            },
-        )?;
-    }
-
-    capture.recheck(args, "before image assembly")?;
-    report.receipt = Some(receipt_path);
+    report.fingerprint = Some(capture.fingerprint.clone());
+    report.revision = Some(capture.inputs.revision.clone());
+    report.lock_hash = Some(capture.inputs.lock_hash.clone());
+    report.baseline_paths = Some(capture.inputs.paths.len());
+    let accepted = cache::accept(args, &capture, report)?;
     acceptance.complete();
     if let Some(output) = output {
         let result = airlock_nix_core::runtime::progress::phase("image-assembly", || {
-            output.assemble(args, &capture)
+            output.assemble(args, &accepted)
         });
         report.image_status = Some(if result.is_ok() {
             AttemptStatus::Passed
