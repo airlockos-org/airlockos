@@ -123,7 +123,11 @@ fn root_growth_rejects_unexpected_geometry_and_changed_identities() -> Result<()
     let mut expanded = table();
     expanded["lastlba"] = json!(122060766_u64);
     expanded["partitions"][1]["size"] = json!(122060767_u64 - 2099200);
-    usb::growth::checked_result(&before, &serde_json::from_value(expanded.clone())?)?;
+    usb::growth::checked_result(
+        &before,
+        &serde_json::from_value(expanded.clone())?,
+        62495129600,
+    )?;
     for damage in ["start", "uuid", "esp", "disk", "shrink", "not-full"] {
         let mut after = expanded.clone();
         match damage {
@@ -139,10 +143,17 @@ fn root_growth_rejects_unexpected_geometry_and_changed_identities() -> Result<()
             _ => unreachable!(),
         }
         assert!(
-            usb::growth::checked_result(&before, &serde_json::from_value(after)?).is_err(),
+            usb::growth::checked_result(&before, &serde_json::from_value(after)?, 62495129600)
+                .is_err(),
             "accepted {damage}"
         );
     }
+    // A partition filling a stale, smaller GPT is still short of the physical disk.
+    let mut stale = table();
+    stale["partitions"][1]["size"] = json!(67108831 - 2099200);
+    assert!(
+        usb::growth::checked_result(&before, &serde_json::from_value(stale)?, 62495129600).is_err()
+    );
     assert!(!usb::growth::fills_disk(&before, 62495129600));
     let mut full = table();
     full["lastlba"] = json!(62495129600_u64 / 512 - 34);

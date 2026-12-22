@@ -518,7 +518,7 @@ fn external_tool_gpt_expansion_preserves_partition_identities() -> Result<()> {
     let after = table()?;
     let partition = std::path::PathBuf::from(format!("{image}2", image = image.display()));
     usb::growth::checked_layout(&after, &image, &partition, image.metadata()?.len())?;
-    usb::growth::checked_result(&before, &after)?;
+    usb::growth::checked_result(&before, &after, image.metadata()?.len())?;
     assert!(after.partitions[1].size > before.partitions[1].size);
     Ok(())
 }

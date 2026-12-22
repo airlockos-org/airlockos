@@ -256,15 +256,11 @@ impl Provision {
         run(Command::new("udevadm").arg("settle"))?;
         growth::expand(&by_id, &selected, &self.resize_backup_dir)?;
 
-        let root = tempfile::Builder::new()
-            .prefix("airlock-usb-")
-            .tempdir_in("/run")?
-            .keep();
         let current = device::checked(&by_id)?;
         selected.same_disk(&current)?;
         let partition = current.partition(&by_id)?;
-        let mount = growth::Mounted::new(&partition, &root, "nosuid,nodev")?;
-        prepared.install(&root, &selected)?;
+        let mount = growth::Mounted::new(&partition, "nosuid,nodev")?;
+        prepared.install(mount.path(), &selected)?;
         progress::waiting("Flushing personalized USB filesystem", Some(&by_id), || {
             run(&mut Command::new("sync"))
         })?;
