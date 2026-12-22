@@ -82,6 +82,11 @@ fn hermit_uses_upstream_qubes_objects() -> Result<()> {
         common::json(&mut command, Some(serde_json::to_vec(request)?))
     };
 
+    // Start diskless even when the selected machine normally provisions scratch.
+    request["domain"]["backend"]
+        .as_object_mut()
+        .unwrap()
+        .remove("scratch");
     let result = observe(&request)?;
     assert_eq!(result["class"], "HermitVM");
     assert_eq!(result["volumes"], json!([]));
@@ -96,6 +101,18 @@ fn hermit_uses_upstream_qubes_objects() -> Result<()> {
     );
     assert!(!xml.contains("<disk"));
 
+    if request["domain"]["backend"]["artifact"]["authority"] == "normal" {
+        request["gui_restarted"] = json!(true);
+        let restarted = observe(&request)?;
+        assert!(
+            restarted["error"]
+                .as_str()
+                .unwrap()
+                .contains("clipboard authority restarted during boot")
+        );
+        assert!(restarted["xml"].is_null());
+        request.as_object_mut().unwrap().remove("gui_restarted");
+    }
     request["domain"]["prefs"]["vcpus"] = json!(2);
     assert!(observe(&request)?["error"].is_string());
     request["domain"]["prefs"]["vcpus"] = json!(1);

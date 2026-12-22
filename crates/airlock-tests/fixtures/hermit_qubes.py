@@ -15,6 +15,7 @@ import qubes
 import qubes.config
 import qubes.ext
 import qubes.vm.appvm
+import qubes.vm.standalonevm
 
 request = json.load(sys.stdin)
 spec = importlib.util.spec_from_file_location("airlock_qubes", request["module"])
@@ -47,6 +48,18 @@ with tempfile.TemporaryDirectory() as directory, asyncio.Runner() as runner:
             vm.features[name] = value
         vm.features["airlock-hermit-artifact"] = json.dumps(request["domain"]["backend"]["artifact"])
         vm.features["airlock-hermit-generation"] = "/test-generation"
+        if request["domain"]["backend"]["artifact"]["authority"] == "normal":
+            # Model the live GUI incarnation without opening a hypervisor connection.
+            class FixtureGui(qubes.vm.standalonevm.StandaloneVM):
+                def is_running(self):
+                    return True
+
+                @property
+                def xid(self):
+                    return 42 if request.get("gui_restarted") else 41
+
+            app.add_new_vm(FixtureGui, name=vm.features["airlock-clipboard-authority"], label="black")
+            vm._airlock_hermit_authority = 41
         vm._airlock_hermit_nonce = request["nonce"]
         reply = {"class": type(vm).__name__, "volumes": list(vm.volumes)}
         try:
