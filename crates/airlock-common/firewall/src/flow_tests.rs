@@ -120,6 +120,8 @@ fn udp_idle_renewal_and_revocation_have_different_authority() {
     assert!(table.entries[&id].live(299 * SECOND));
     assert!(!table.entries[&id].live(300 * SECOND));
     table.maintain(301 * SECOND, &mut Meters::new());
+    assert_eq!(table.active, 0);
+    assert_eq!(table.entries.len(), 1);
     assert!(
         table
             .accept(id, &packet, false, None, 301 * SECOND, &mut Meters::new())
@@ -131,12 +133,23 @@ fn udp_idle_renewal_and_revocation_have_different_authority() {
             .is_ok()
     );
     assert!(table.entries[&id].live(600 * SECOND));
+    assert_eq!(table.active, 1);
     table.retire(owner(1), 302 * SECOND, &mut Meters::new());
+    assert_eq!(table.active, 0);
+    let release = table.entries[&id].release;
+    // An already retired peer can neither spend a second credit nor restart
+    // its hold-down period, even if another detach arrives just before release.
+    table.retire(owner(1), release - 1, &mut Meters::new());
+    assert_eq!(table.active, 0);
+    assert_eq!(table.entries[&id].release, release);
     assert!(
         table
-            .accept(id, &packet, true, None, 303 * SECOND, &mut Meters::new())
+            .accept(id, &packet, true, None, release - 1, &mut Meters::new())
             .is_err()
     );
+    table.maintain(release, &mut Meters::new());
+    assert!(table.entries.is_empty());
+    assert!(table.usage.is_empty());
 }
 
 /// Reclaiming one peer must preserve the socket port owned by another peer.

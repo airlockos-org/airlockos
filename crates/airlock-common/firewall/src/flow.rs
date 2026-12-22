@@ -394,6 +394,16 @@ pub(crate) struct Table {
     pub(crate) cursor: u16,
 }
 
+/// In-place operations on existing mappings. None may grant a new active credit.
+enum Lifecycle<'a> {
+    /// Re-evaluate policy against the newest control observation.
+    Observe(&'a airlock_qubes_network::projection::View),
+    /// Withdraw all authority for an explicitly detached owner.
+    Retire,
+    /// Age a mapping without releasing the reserved port early.
+    Expire,
+}
+
 impl Table {
     /// Stored peer records for one stable client, across native incarnations.
     pub(crate) open spec fn source_peers(&self, source: Ip) -> Set<u16> {
@@ -1126,6 +1136,58 @@ impl Table {
         Ok(())
     }
 
+    /// Change one retained lease in place. Index reservations and ownership
+    /// stay fixed. Reconcile active credits once, regardless of the trigger.
+    fn transition(&mut self, id: u16, action: Lifecycle<'_>, now: u64, meters: &mut Meters) -> (due: bool)
+        requires old(meters).valid(), old(self).valid(),
+            match action { Lifecycle::Observe(view) => view.valid(), _ => true },
+        ensures final(meters).valid(), final(self).valid(), final(self).limits == old(self).limits,
+            final(self).value().dom() == old(self).value().dom(),
+            due == (final(self).value().dom().contains(id) && final(self).value()[id].release <= now),
+            forall|key: u16| key != id && old(self).value().dom().contains(key)
+                ==> final(self).value()[key] == old(self).value()[key],
+            old(self).value().dom().contains(id) ==> {
+                let previous = old(self).value()[id];
+                let updated = final(self).value()[id];
+                updated.owner == previous.owner && updated.release >= previous.release
+                    && (updated.charged_active ==> previous.charged_active)
+                    && (action is Retire ==> !updated.usable(now))
+            },
+    {
+        proof {
+            if self.entries@.dom().contains(id) { self.record_holds_credit(id); }
+        }
+        let ghost before = *self;
+        if let Some(flow) = self.entries.get_mut(&id) {
+            let source = flow.quota;
+            let was_active = flow.charged_active;
+            match action {
+                Lifecycle::Expire => flow.expire(now),
+                Lifecycle::Retire => flow.retire(now),
+                Lifecycle::Observe(view) => {
+                    let address_ok = match view.config() {
+                        Some(config) => crate::policy::external(config, flow.original.src.version()) == Some(flow.external)
+                            && config.contains(&flow.original.src),
+                        None => false,
+                    };
+                    if !address_ok || crate::policy::redirect(view, flow.original) != Some(flow.policy)
+                        || !crate::policy::allows(view, flow.policy, if flow.policy.icmp() { flow.policy.request() } else { 0 }, now) {
+                        flow.retire(now);
+                    } else { flow.revision = view.generation(); }
+                },
+            }
+            let due = flow.release <= now;
+            let is_active = flow.charged_active;
+            self.active_transition(source, was_active, is_active, now, meters);
+            proof {
+                self.preserved_flow_change(before, id);
+                self.preserved_active_accounting(before, id);
+            }
+            return due;
+        }
+        false
+    }
+
     /// Recheck all retained peers on policy replacement. Expired/revoked records
     /// keep their indices/ports while losing active credits; no new peer record is needed.
     pub(crate) fn observe(&mut self, view: &airlock_qubes_network::projection::View, now: u64, meters: &mut Meters)
@@ -1137,30 +1199,7 @@ impl Table {
         for id in keys
             invariant self.valid(), meters.valid(), self.limits == old(self).limits, view.valid(), self.entries@.dom() == old(self).entries@.dom(),
         {
-            proof {
-                if self.entries@.dom().contains(id) { self.record_holds_credit(id); }
-            }
-            let ghost before = *self;
-            let ghost before = *self;
-            if let Some(flow) = self.entries.get_mut(&id) {
-                let source = flow.quota;
-                let was_active = flow.charged_active;
-                let address_ok = match view.config() {
-                    Some(config) => crate::policy::external(config, flow.original.src.version()) == Some(flow.external)
-                        && config.contains(&flow.original.src),
-                    None => false,
-                };
-                if !address_ok || crate::policy::redirect(view, flow.original) != Some(flow.policy)
-                    || !crate::policy::allows(view, flow.policy, if flow.policy.icmp() { flow.policy.request() } else { 0 }, now) {
-                    flow.retire(now);
-                } else { flow.revision = view.generation(); }
-                let is_active = flow.charged_active;
-                self.active_transition(source, was_active, is_active, now, meters);
-                proof {
-                    self.preserved_flow_change(before, id);
-                    self.preserved_active_accounting(before, id);
-                }
-            }
+            self.transition(id, Lifecycle::Observe(view), now, meters);
         }
     }
 
@@ -1186,25 +1225,10 @@ impl Table {
             let id = keys[index];
             index += 1;
 
-            let ghost before = *self;
-            proof {
-                if self.entries@.dom().contains(id) { self.record_holds_credit(id); }
-            }
-            if !self.entries.get(&id).is_some_and(|flow: &Flow| -> (matches: bool)
+            if self.entries.get(&id).is_some_and(|flow: &Flow| -> (matches: bool)
                 ensures matches == (flow.owner == owner), { flow.owner == owner })
             {
-                continue;
-            }
-
-            if let Some(flow) = self.entries.get_mut(&id) {
-                let source = flow.quota;
-                let was_active = flow.charged_active;
-                flow.retire(now);
-                self.active_transition(source, was_active, false, now, meters);
-                proof {
-                    self.preserved_flow_change(before, id);
-                    self.preserved_active_accounting(before, id);
-                }
+                self.transition(id, Lifecycle::Retire, now, meters);
             }
         }
         proof {
@@ -1372,27 +1396,8 @@ impl Table {
             forall|key: u16| final(self).entries@.dom().contains(key) ==>
                 final(self).entries@[key].release >= old(self).entries@[key].release,
     {
-        proof {
-            if self.entries@.dom().contains(id) { self.record_holds_credit(id); }
-        }
-        let ghost before = *self;
-        if let Some(flow) = self.entries.get_mut(&id) {
-            let source = flow.quota;
-            let was_active = flow.charged_active;
-            flow.expire(now);
-            let is_active = flow.charged_active;
-            let release = now >= flow.release;
-            self.active_transition(source, was_active, is_active, now, meters);
-            proof {
-                assert(self.value() == before.value().insert(id, self.value()[id]));
-                self.preserved_flow_change(before, id);
-                self.preserved_active_accounting(before, id);
-                assert(self.value()[id].release >= before.value()[id].release);
-            }
-            if release {
-                proof { assert(before.value()[id].release <= now); }
-                self.release(id, now, meters);
-            }
+        if self.transition(id, Lifecycle::Expire, now, meters) {
+            self.release(id, now, meters);
         }
     }
 }

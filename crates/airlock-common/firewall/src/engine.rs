@@ -189,6 +189,30 @@ struct Routed {
 }
 
 impl Routed {
+    /// Queue admission is identical in both directions. A retained fragment
+    /// layout must permit forward progress on the first emission.
+    fn checked(owner: Option<Owner>, revision: u64, bytes: Vec<u8>, layout: Option<Layout>, now: u64)
+        -> (packet: Option<Self>)
+        requires revision > 0, owner.is_some() ==> owner.unwrap().valid(),
+        ensures packet.is_some() ==> {
+            let p = packet.unwrap();
+            p.valid() && p.owner == owner && p.revision == revision && p.bytes == bytes
+                && p.layout == layout && p.cursor == 0
+                && p.deadline == (if now + 2 * SECOND > u64::MAX { u64::MAX as int } else { now + 2 * SECOND })
+                && (layout.is_some() ==> layout.unwrap().chunk > 0)
+        },
+    {
+        if bytes.len() < 28 || bytes.len() > wire::DATAGRAM_BYTES { return None; }
+        if let Some(layout) = layout {
+            if layout.prefix < 40 || layout.prefix > 248 || layout.previous >= layout.prefix
+                || layout.prefix >= bytes.len() || layout.chunk == 0
+                || layout.chunk > MTU - layout.prefix - 8 || layout.chunk % 8 != 0 { return None; }
+        } else if bytes.len() > MTU { return None; }
+        let header = codec::datagram(bytes.as_slice())?;
+        Some(Self { owner, revision, bytes, layout, cursor: 0, destination: header.tuple.dst,
+            deadline: now.saturating_add(2 * SECOND) })
+    }
+
     /// Bounded private datagram with one optional original-owner requirement.
     closed spec fn valid(&self) -> bool {
         28 <= self.bytes@.len() <= wire::DATAGRAM_BYTES && self.revision > 0 && self.deadline > 0
@@ -919,13 +943,7 @@ impl Engine {
         requires old(self).valid(), revision > 0, owner.is_some() ==> owner.unwrap().valid(),
         ensures final(self).valid(),
     {
-        if bytes.len() < 28 || bytes.len() > wire::DATAGRAM_BYTES { return; }
-        if let Some(layout) = layout {
-            if layout.prefix < 40 || layout.prefix > 248 || layout.previous >= layout.prefix || layout.prefix >= bytes.len()
-                || layout.chunk > MTU - layout.prefix - 8 || layout.chunk % 8 != 0 { return; }
-        } else if bytes.len() > MTU { return; }
-        let Some(header) = codec::datagram(bytes.as_slice()) else { return; };
-        let destination = header.tuple.dst;
+        let Some(packet) = Routed::checked(owner, revision, bytes, layout, now) else { return; };
         let queue = match owner {
             Some(owner) => match self.link_index(owner) { Some(index) => Some(&mut self.links[index].outgoing), None => None },
             None => Some(&mut self.internal),
@@ -936,7 +954,7 @@ impl Engine {
             proof {
                 if layout.is_some() { queue@.lemma_all_neg_filter_empty(|packet: Routed| packet.layout.is_some()); }
             }
-            queue.push_back(Routed { owner, revision, bytes, layout, cursor: 0, destination, deadline: now.saturating_add(2 * SECOND) });
+            queue.push_back(packet);
         } else {
             let kind = if queue.len() >= QUEUE_FRAMES {
                 if owner.is_some() { Queue::Upstream } else { Queue::Internal }
@@ -952,14 +970,10 @@ impl Engine {
         ensures final(self).valid(),
     {
         let Some(layout) = layout else { self.deliver(owner, mac, revision, bytes, now); return; };
-        if bytes.len() > wire::DATAGRAM_BYTES || layout.prefix < 40 || layout.prefix > 248
-            || layout.previous >= layout.prefix || layout.prefix >= bytes.len()
-                || layout.chunk > MTU - layout.prefix - 8 || layout.chunk % 8 != 0 { return; }
         let Some(index) = self.link_index(owner) else { return; };
         if self.links[index].fragmented.is_some() { self.queue_drop(Some(owner), Queue::Fragment); return; }
-        let Some(header) = codec::datagram(&bytes) else { return; };
-        self.links[index].fragmented = Some(Delivery { mac, packet: Routed { owner: Some(owner), revision,
-            destination: header.tuple.dst, bytes, layout: Some(layout), cursor: 0, deadline: now.saturating_add(2 * SECOND) } });
+        let Some(packet) = Routed::checked(Some(owner), revision, bytes, Some(layout), now) else { return; };
+        self.links[index].fragmented = Some(Delivery { mac, packet });
     }
 
     /// Frame and append output only to the exact original client's own queue.
