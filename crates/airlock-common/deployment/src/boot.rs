@@ -10,6 +10,8 @@ pub mod artifacts;
 
 pub mod bootstrap;
 
+pub mod cache;
+
 pub mod startup;
 
 mod selection;

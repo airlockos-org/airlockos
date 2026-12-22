@@ -131,7 +131,7 @@ impl Guest {
 }
 
 /// Search the observed inventory without accepting a caller-supplied completeness claim.
-fn present(paths: &[String], path: &str) -> (out: bool)
+pub(super) fn present(paths: &[String], path: &str) -> (out: bool)
     ensures out == contains(paths@, path@),
 {
     let mut i = 0;

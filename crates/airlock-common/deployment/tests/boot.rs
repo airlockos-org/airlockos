@@ -334,3 +334,55 @@ fn selected_root_import_rejects_uncertain_power_and_substituted_artifacts() {
     artifact.name = "other".into();
     assert!(request.root(&artifact, &power).is_none());
 }
+
+/// Matching snapshots cannot hide the same omission on both sides of the comparison.
+#[test]
+fn scope_controls_whether_incomplete_evidence_can_be_repaired() {
+    use airlock_deployment_core::boot::cache::{Decision, Evidence, Scope, decide};
+
+    let observed = [state("snapshot")];
+    let evidence = || Evidence {
+        identity: "input",
+        shared: "shared",
+        domains: &observed,
+    };
+    let compare = |scope, requested: &[String]| decide(scope, requested, evidence(), evidence());
+    let gui = "sys-gui".to_owned();
+
+    assert!(matches!(
+        compare(Scope::Protected, std::slice::from_ref(&gui)),
+        Decision::Reuse(_)
+    ));
+    for names in [vec![gui, "usr-home".into()], vec!["other".into()], vec![]] {
+        assert!(matches!(
+            compare(Scope::Protected, &names),
+            Decision::Recover
+        ));
+        assert!(matches!(
+            compare(Scope::Configurable, &names),
+            Decision::Configure
+        ));
+    }
+}
+
+#[test]
+fn interrupted_import_takes_priority_over_feature_ownership() {
+    use airlock_deployment_core::{
+        boot::cache::{Feature, feature},
+        storage::root_import::{FEATURE, PENDING},
+    };
+
+    for declared in [false, true] {
+        assert!(matches!(
+            feature(FEATURE, PENDING, declared),
+            Feature::PendingRoot
+        ));
+    }
+    for key in ["airlock-role", "service.qubes", "service.é"] {
+        assert!(matches!(feature(key, "", false), Feature::Include));
+    }
+    for key in ["airlock", "service", "xservice.qubes", "runtime"] {
+        assert!(matches!(feature(key, "", false), Feature::Ignore));
+        assert!(matches!(feature(key, "", true), Feature::Include));
+    }
+}
