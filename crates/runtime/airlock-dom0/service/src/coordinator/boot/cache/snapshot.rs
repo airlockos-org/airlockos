@@ -87,8 +87,12 @@ impl Details {
 
 /// Fresh aggregate fingerprints accompanied by bounded diagnostic categories.
 pub(super) struct Snapshot {
-    /// First VM still requiring root installation, irrespective of any saved fingerprint.
-    pub(super) pending_root: Option<GuestName>,
+    /// Guests omitted from the digest while root installation is outstanding.
+    pub(super) pending: BTreeSet<GuestName>,
+    /// Declared guests with no Qubes record at the time of observation.
+    pub(super) absent: BTreeSet<GuestName>,
+    /// Shared inputs excluding only disks created for previously absent background guests.
+    pub(super) protected_shared: LockHash,
     /// Complete global Qubes configuration and managed policy fingerprint.
     pub(super) shared: LockHash,
     /// Complete checked state of each requested VM.
@@ -131,7 +135,7 @@ fn changed(
 
 impl Snapshot {
     /// Identify every rejected scope without exposing XML or artifact paths.
-    pub(super) fn mismatch(&self, saved: &BootReceipt) -> String {
+    pub(super) fn mismatch(&self, saved: &BootReceipt, names: &[GuestName]) -> String {
         let mut changes = Vec::new();
         if self.shared != saved.shared {
             changes.push(format!(
@@ -142,8 +146,14 @@ impl Snapshot {
                 )
             ));
         }
-        for (name, fingerprint) in &self.domains {
-            if saved.domains.get(name) != Some(fingerprint) {
+        for name in names {
+            if self.pending.contains(name) {
+                changes.push(format!("{name} requires root disk recovery"));
+            } else if !saved.domains.contains_key(name) {
+                changes.push(format!("{name} missing from applied receipt"));
+            } else if !self.domains.contains_key(name) {
+                changes.push(format!("{name} missing from fresh snapshot"));
+            } else if self.domains.get(name) != saved.domains.get(name) {
                 changes.push(format!(
                     "{name}: {categories}",
                     categories = changed(
@@ -162,12 +172,21 @@ impl Coordinator {
         &self,
         requirements: &BootRequirements<'_>,
         names: &[GuestName],
+        newly_created: &[GuestName],
     ) -> Result<Snapshot> {
         let root = xml(&configured_path(
             "AIRLOCK_QUBES_XML",
             "/var/lib/qubes/qubes.xml",
         )?)?;
         let inventory = Inventory::read(&root, names)?;
+        let absent = requirements
+            .inputs()
+            .topology()
+            .domains
+            .keys()
+            .filter(|name| !inventory.domains.contains_key(name.as_str()))
+            .cloned()
+            .collect();
         let policy = crate::config::managed_policy()?;
         let mut policy_bytes = Vec::new();
         fs::File::open(policy)?
@@ -177,7 +196,7 @@ impl Coordinator {
             policy_bytes.len() as u64 <= state::LIMIT,
             "policy exceeds size limit"
         );
-        let shared_fields = SharedFingerprint {
+        let mut shared_fields = SharedFingerprint {
             pools: &inventory.pools,
             labels: inventory.labels.canonical(),
             prefs: inventory.prefs.canonical(),
@@ -188,12 +207,26 @@ impl Coordinator {
                 .collect(),
             policy: format!("{:x}", Sha256::digest(policy_bytes)),
         };
-        let shared = state::digest_record(&shared_fields)?.parse()?;
+        let shared: LockHash = state::digest_record(&shared_fields)?.parse()?;
         let mut details = Details {
             shared: categories(&shared_fields)?,
             domains: BTreeMap::new(),
         };
-        let mut pending_root = None;
+        // A first background setup may legitimately create new disks. Keep every other
+        // owner's binding, the global settings and policy in the before/after comparison.
+        let protected_shared = if newly_created.is_empty() {
+            shared.clone()
+        } else {
+            let writable = newly_created
+                .iter()
+                .map(GuestName::as_str)
+                .collect::<BTreeSet<_>>();
+            shared_fields
+                .owners
+                .retain(|(_, _, owner)| !writable.contains(owner));
+            state::digest_record(&shared_fields)?.parse()?
+        };
+        let mut pending = BTreeSet::new();
         let mut snapshots = BTreeMap::new();
         for name in names {
             let domain = inventory
@@ -206,7 +239,7 @@ impl Coordinator {
                 disks,
             }) = domain.observe(name, requirements, &inventory.pools)?
             else {
-                pending_root.get_or_insert_with(|| name.clone());
+                pending.insert(name.clone());
                 continue;
             };
             let configuration = node.canonical();
@@ -227,7 +260,9 @@ impl Coordinator {
             snapshots.insert(name.clone(), state::digest_record(&domain)?.parse()?);
         }
         Ok(Snapshot {
-            pending_root,
+            absent,
+            pending,
+            protected_shared,
             shared,
             domains: snapshots,
             details,

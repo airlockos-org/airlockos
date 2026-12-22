@@ -2,7 +2,7 @@
 //! Boot still checks saved storage identities and each started guest's readiness.
 
 use super::*;
-use airlock_deployment_core::boot::{DomainState, Handoff, Reuse};
+use airlock_deployment_core::boot::Handoff;
 use airlock_machine_core::boot::{BootInputs, startup::ParallelStart};
 
 use crate::{setup_config::report::ExpectedSetup, state::public_save};

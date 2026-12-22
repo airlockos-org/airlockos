@@ -159,25 +159,25 @@ impl Session<'_> {
         let configured = plan.configured_guests();
         let runtime = runtime()?;
         let handoff = runtime.join("gui-setup-result.json");
-        let (names, gui) = match scope {
-            BootScope::Gui => (configured, None),
-            BootScope::Background => {
-                if let Some(reason) = self.cache_mismatch(&configured)? {
-                    bail!("GUI configuration changed after startup: {reason}; repair in recovery");
-                }
-                let gui = BootReport::read_gui(
-                    &handoff,
-                    &selected.identity,
-                    &self.scoped_topology(&configured)?,
-                )?;
-                let names = planning::ordered(selected.inputs.topology())?
-                    .into_iter()
-                    .filter(|n| !configured.contains(n))
-                    .collect();
-                (names, Some(gui))
-            }
+        let names = match scope {
+            BootScope::Gui => configured.clone(),
+            BootScope::Background => planning::ordered(selected.inputs.topology())?
+                .into_iter()
+                .filter(|n| !configured.contains(n))
+                .collect(),
         };
-        let reused = self.cache_mismatch(&names)?.is_none();
+        let protected = (scope == BootScope::Background).then_some(configured.as_slice());
+        let action = self.cache_action(&names, protected)?;
+        let reused = matches!(action, cache::Action::Reuse);
+        let gui = if let Some(guests) = protected {
+            Some(BootReport::read_gui(
+                &handoff,
+                &selected.identity,
+                &self.scoped_topology(guests)?,
+            )?)
+        } else {
+            None
+        };
         if scope == BootScope::Gui {
             public_save(&runtime.join("topology.json"), selected.inputs.raw())?;
             self.coordinator.runner.require_boot_services()?;
@@ -188,25 +188,17 @@ impl Session<'_> {
                 );
             }
         }
-        let result = if reused {
-            BootReport::Reused
-        } else {
-            self.apply(scope, &names, &runtime, log)?
+        let result = match action {
+            cache::Action::Reuse => BootReport::Reused,
+            cache::Action::Apply(publication) => {
+                let result = self.apply(scope, &names, &runtime, log)?;
+                publication.record(self)?;
+                result
+            }
         };
         let outcomes = if let Some(gui) = gui {
-            let all = selected
-                .inputs
-                .topology()
-                .domains
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>();
-            self.record(&all)?;
             Some((gui, result))
         } else {
-            if !reused {
-                self.record(&names)?;
-            }
             result.save_gui(&handoff, &selected.identity)?;
             self.start_foreground_guests(ReadyPhase::early(&plan))?;
             None

@@ -632,6 +632,10 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
                 }
             }
 
+            // Qubes may save guest changes after the coordinator's initial cache comparison.
+            if let Some(xml) = data["xml_during_setup"].as_str() {
+                fs::write(root.join("qubes.xml"), xml)?;
+            }
             setup_report(
                 &output,
                 Path::new(option(arguments, "--topology")?),

@@ -115,11 +115,11 @@ impl Session<'_> {
         );
         let plan = selected.inputs.foreground_plan()?;
         let configured = plan.configured_guests();
-        if let Some(reason) = self.cache_mismatch(&configured)? {
-            bail!(
-                "foreground configuration changed before GUI handoff: {reason}; repair in recovery"
-            );
-        }
+        self.check_foreground(&configured).map_err(|e| {
+            anyhow::anyhow!(
+                "foreground configuration changed before GUI handoff: {e}; repair in recovery"
+            )
+        })?;
 
         let phase = ReadyPhase::deferred(&plan, &self.coordinator.runner, &selected.identity)?;
         let names = phase.guests();

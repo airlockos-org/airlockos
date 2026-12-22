@@ -1160,6 +1160,88 @@ fn namespace_boot_cache_checks_persistent_disks_before_reuse() -> Result<()> {
     Ok(())
 }
 
+/// The foreground receipt must survive drift while the background helper runs.
+#[test]
+#[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]
+fn namespace_boot_cache_guards_publication_after_setup() -> Result<()> {
+    let mut machine = Machine::new()?;
+    machine.configure_boot(false)?;
+    let path = machine.path("qubes.xml");
+    let xml = fs::read_to_string(&path)?;
+    // The first background apply creates usr-home and its writable disks.
+    let mut initial = xml.clone();
+    let home = initial
+        .find(r#"<property name="name">usr-home</property>"#)
+        .context("home VM")?;
+    let start = initial[..home]
+        .rfind("<domain ")
+        .context("home domain start")?;
+    let end = home
+        + initial[home..]
+            .find("</domain>")
+            .context("home domain end")?
+        + "</domain>".len();
+    initial.replace_range(start..end, "");
+    fs::write(&path, &initial)?;
+    let gui = machine.run(&["boot-setup", "--gui", SETUP, "--apply"], None, true)?;
+    assert_eq!(gui["domains"], json!(["sys-gui"]));
+    let receipt = machine.path("machine/boot-configuration.json");
+    let before = fs::read(&receipt)?;
+    let background = ["boot-setup", "--background", SETUP, "--apply"];
+
+    for (changed, reason) in [
+        (
+            xml.replace(
+                "sys-gui</property>",
+                "sys-gui</property><property name=\"memory\">4096</property>",
+            ),
+            "sys-gui: configuration",
+        ),
+        (
+            xml.replace("<labels/>", "<labels><label id=\"x\"/></labels>"),
+            "shared Qubes state: labels",
+        ),
+    ] {
+        machine.reload()?;
+        machine.data["xml_during_setup"] = json!(changed);
+        machine.persist()?;
+        error(&machine.run(&background, None, false)?, reason);
+        assert_eq!(fs::read(&receipt)?, before);
+        fs::write(&path, &initial)?;
+    }
+
+    machine.reload()?;
+    machine.data["xml_during_setup"] = json!(xml);
+    machine.persist()?;
+    let applied = machine.run(&background, None, true)?;
+    assert_eq!(applied["domains"], json!(["usr-home"]));
+    assert_eq!(applied["reused"], false);
+    let saved = fs::metadata(&receipt)?;
+    assert_eq!(machine.run(&background, None, true)?["reused"], true);
+    assert_eq!(fs::metadata(&receipt)?.modified()?, saved.modified()?);
+
+    // An existing VM needing a settings update cannot acquire a replacement private disk.
+    let updated = xml.replace(
+        "usr-home</property>",
+        "usr-home</property><property name=\"memory\">2048</property>",
+    );
+    fs::write(&path, &updated)?;
+    let before = fs::read(&receipt)?;
+    fs::copy(
+        machine.path("usr-home-private.img"),
+        machine.path("replacement.img"),
+    )?;
+    machine.reload()?;
+    machine.data["xml_during_setup"] = json!(updated.replace("usr-home-private", "replacement"));
+    machine.persist()?;
+    error(
+        &machine.run(&background, None, false)?,
+        "shared Qubes state: owners",
+    );
+    assert_eq!(fs::read(&receipt)?, before);
+    Ok(())
+}
+
 /// GUI authority and its transitive clients start after the guarded handoff; network providers can start first.
 #[test]
 #[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]
