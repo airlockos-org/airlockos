@@ -139,7 +139,9 @@ pub(super) fn execute(specification: &Path, name: &str, args: &[String]) -> Resu
             std::thread::sleep(std::time::Duration::from_millis(milliseconds));
         }
 
-        if let Some(file) = rule["stdout_file"].as_str() {
+        if rule["echo_stdin"] == true {
+            std::io::copy(&mut std::io::stdin().lock(), &mut std::io::stdout().lock())?;
+        } else if let Some(file) = rule["stdout_file"].as_str() {
             std::io::stdout().write_all(&fs::read(local(root, file)?)?)?;
         } else if let Some(text) = rule["stdout"].as_str() {
             print!("{text}");

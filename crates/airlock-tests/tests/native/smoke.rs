@@ -182,6 +182,10 @@ fn config_fixture() -> Result<Peers> {
     )?;
     let mut remote = Vec::new();
     for guest in ["vault", "staging", "validator"] {
+        remote.push(json!({
+            "args":["-d",guest,format!("user:'tee' '/home/user/.airlock-persistence-{guest}'")],
+            "echo_stdin":true
+        }));
         for (command, stdout) in [
             ("'uname' '-a'".to_owned(), "Linux fixture\n"),
             ("'id' '-un'".to_owned(), "user\n"),
@@ -199,6 +203,13 @@ fn config_fixture() -> Result<Peers> {
     }
     remote.push(json!({"contains":"user:'git' '-C' '/home/user/airlock-config-vault' 'status' '--porcelain=v2' '--branch' '--untracked-files=all'","stdout":"# branch.oid abc123\n# branch.head main\n"}));
     remote.push(json!({"contains":"user:'git' '-C' '/home/user/airlock-config' 'status' '--porcelain=v2' '--branch' '--untracked-files=all'","stdout":"# branch.oid abc123\n# branch.head main\n"}));
+    // Real tee consumes the full candidate before returning success.
+    for file in ["src/main.rs", "smoke-inputs.json"] {
+        remote.push(json!({
+            "args":["-d","staging",format!("user:'tee' '/home/user/airlock-config/{file}'")],
+            "echo_stdin":true
+        }));
+    }
     remote.push(json!({}));
     peers.rules("qrexec-client", json!(remote))?;
     peers.rules(
@@ -339,6 +350,14 @@ fn config_modes_preserve_phase_boundaries_and_evidence() -> Result<()> {
                 json!({"created":"created","message":"fixture-message","action":"switch"})
             );
             assert_eq!(inputs["commit_message"], "test runtime config changes");
+            assert_eq!(
+                fs::read(peers.path("logs/config-vms-staging-source.log"))?,
+                fs::read(peers.path("candidate.rs"))?
+            );
+            assert_eq!(
+                peers.read("logs/config-vms-staging-inputs.log")?,
+                inputs["inputs"]
+            );
         }
     }
     Ok(())
