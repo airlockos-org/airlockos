@@ -5,11 +5,11 @@ use crate::support::{captured, output, read, reported, root_only, run};
 use airlock_nix_core::identity::GitRevision;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use rustix::fs::{Gid, Mode, Uid, fchmod, fchown};
+use rustix::fs::{Gid, Uid, fchown};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     process::Command,
 };
@@ -48,84 +48,9 @@ impl Prepared {
     }
 }
 
-struct CommittedSource {
-    // Private Git copy keeps the selected source available even after USB erasure.
-    repository: tempfile::TempDir,
-    // Exact committed tree selected before any destructive operation.
-    commit: GitRevision,
-}
+mod source;
 
-impl CommittedSource {
-    fn capture(repo: &Path, temporary_parent: &Path) -> Result<Self> {
-        let repo = fs::canonicalize(repo)?;
-        let commit = output(
-            Command::new("git")
-                .arg("-c")
-                .arg(format!("safe.directory={repo}", repo = repo.display()))
-                .arg("-C")
-                .arg(&repo)
-                .args(["rev-parse", "--verify", "HEAD^{commit}"]),
-        )
-        .context("Provisioning requires a committed source HEAD")?;
-        let commit: GitRevision = commit.parse()?;
-
-        // Clone Git objects rather than copying the index or working directory.
-        // Capture HEAD once so another agent can keep editing and committing.
-        let repository = tempfile::Builder::new()
-            .prefix("airlock-usb-source-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(temporary_parent)?;
-        let bare = repository.path().join("repo.git");
-        reported(
-            Command::new("git")
-                .arg("-c")
-                .arg(format!("safe.directory={repo}", repo = repo.display()))
-                .args(["clone", "--bare", "--no-local", "--"])
-                .arg(&repo)
-                .arg(&bare),
-            None,
-            &[0],
-        )?;
-
-        // Keep the captured commit reachable even if the source branch advanced
-        // while cloning. Failure still occurs before any USB writes.
-        output(
-            Command::new("git")
-                .arg("-C")
-                .arg(&bare)
-                .args(["update-ref", "refs/heads/usb-dev"])
-                .arg(commit.as_str()),
-        )?;
-
-        Ok(Self { repository, commit })
-    }
-
-    fn checkout(&self, destination: &Path) -> Result<()> {
-        reported(
-            Command::new("git")
-                .args(["clone", "--no-local", "--no-checkout", "--"])
-                .arg(self.repository.path().join("repo.git"))
-                .arg(destination),
-            None,
-            &[0],
-        )?;
-
-        reported(
-            Command::new("git")
-                .arg("-C")
-                .arg(destination)
-                .args(["checkout", "-B", "usb-dev"])
-                .arg(self.commit.as_str()),
-            None,
-            &[0],
-        )?;
-
-        run(Command::new("git")
-            .arg("-C")
-            .arg(destination)
-            .args(["remote", "remove", "origin"]))
-    }
-}
+use source::CommittedSource;
 
 impl Settings {
     pub(crate) fn prepare(&self) -> Result<Prepared> {
@@ -206,11 +131,15 @@ pub(crate) fn beneath(root: &Path, relative: &Path) -> Result<PathBuf> {
             anyhow::bail!("Invalid personalization path");
         };
         current.push(part);
-        ensure!(
-            !current.is_symlink(),
-            "Unexpected symlink: {}",
-            current.display()
-        );
+        match current.symlink_metadata() {
+            Ok(metadata) => ensure!(
+                !metadata.is_symlink(),
+                "Unexpected symlink: {}",
+                current.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
     }
 
     Ok(current)
@@ -223,18 +152,23 @@ pub(crate) fn private_file(
     gid: u32,
     firmware: bool,
 ) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path)?;
-    fchown(&file, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))?;
-    file.write_all(data)?;
-    if firmware {
-        fchmod(&file, Mode::from_raw_mode(0o444))?;
-    }
-    file.sync_all()?;
+    let parent = path
+        .parent()
+        .context("personalization target has no parent")?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(data)?;
+    fchown(
+        staged.as_file(),
+        Some(Uid::from_raw(uid)),
+        Some(Gid::from_raw(gid)),
+    )?;
+    let mode = if firmware { 0o444 } else { 0o600 };
+    airlock_fs::publish_new(
+        path,
+        airlock_fs::ParentSymlinks::Reject,
+        fs::Permissions::from_mode(mode),
+        staged.into_temp_path(),
+    )?;
     Ok(())
 }
 
@@ -316,12 +250,12 @@ impl Prepared {
         let repo_target = beneath(&root, Path::new("home/user/dev/airlock"))?;
         let key_target = beneath(&root, Path::new("home/user/.ssh/authorized_keys"))?;
         let vfct_target = beneath(&root, Path::new("var/lib/airlock/amd-lab/sys-gui.vfct"))?;
-        ensure!(
-            [&password_file, &repo_target, &key_target, &vfct_target]
-                .iter()
-                .all(|p| !p.exists()),
-            "Already personalized (or interrupted); refusing to overwrite data."
-        );
+        for path in [&password_file, &repo_target, &key_target, &vfct_target] {
+            ensure!(
+                !path.try_exists()?,
+                "Already personalized (or interrupted); refusing to overwrite data."
+            );
+        }
 
         fs::DirBuilder::new()
             .recursive(true)
@@ -360,86 +294,6 @@ impl Prepared {
             "Personalized USB; writable repo at /home/user/dev/airlock ({commit}).",
             commit = self.source.commit
         );
-
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Run Git against a temporary source or checkout with a fixture-only commit identity.
-    fn git(repository: &Path, arguments: &[&str]) -> Result<String> {
-        output(
-            Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=Airlock test",
-                    "-c",
-                    "user.email=test@example.invalid",
-                ])
-                .arg("-C")
-                .arg(repository)
-                .args(arguments),
-        )
-    }
-
-    /// Provisioning ignores all local edits, preserves the source and installs its captured commit independently.
-    #[test]
-    #[ignore = "requires explicitly prepared git"]
-    fn external_tool_personalization_copies_only_the_captured_commit() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let repository = temporary.path().join("source");
-        fs::create_dir(&repository)?;
-        git(&repository, &["init", "-q"])?;
-        for name in ["staged", "unstaged", "deleted"] {
-            fs::write(repository.join(name), "committed\n")?;
-        }
-        git(&repository, &["add", "."])?;
-        git(&repository, &["commit", "-qm", "Committed source"])?;
-        let commit = git(&repository, &["rev-parse", "HEAD"])?;
-
-        fs::write(repository.join("staged"), "index edit\n")?;
-        fs::write(repository.join("staged-new"), "new index file\n")?;
-        git(&repository, &["add", "staged", "staged-new"])?;
-        fs::write(repository.join("staged"), "working edit after staging\n")?;
-        fs::write(repository.join("unstaged"), "working edit\n")?;
-        fs::remove_file(repository.join("deleted"))?;
-        fs::write(repository.join("untracked"), "untracked file\n")?;
-        let status = git(&repository, &["status", "--porcelain"])?;
-        let staged = git(&repository, &["diff", "--cached"])?;
-        let unstaged = git(&repository, &["diff"])?;
-
-        let source = CommittedSource::capture(&repository, temporary.path())?;
-        assert_eq!(source.commit.as_str(), commit);
-        assert_eq!(git(&repository, &["status", "--porcelain"])?, status);
-        assert_eq!(git(&repository, &["diff", "--cached"])?, staged);
-        assert_eq!(git(&repository, &["diff"])?, unstaged);
-        assert_eq!(
-            fs::read_to_string(repository.join("untracked"))?,
-            "untracked file\n"
-        );
-
-        // A later commit and a moved source cannot affect the already saved copy.
-        git(&repository, &["add", "-A"])?;
-        git(&repository, &["commit", "-qm", "Later agent work"])?;
-        assert_ne!(git(&repository, &["rev-parse", "HEAD"])?, commit);
-        fs::rename(&repository, temporary.path().join("moved-source"))?;
-
-        let destination = temporary.path().join("checkout");
-        source.checkout(&destination)?;
-        assert_eq!(git(&destination, &["rev-parse", "HEAD"])?, commit);
-        assert_eq!(git(&destination, &["branch", "--show-current"])?, "usb-dev");
-        assert!(git(&destination, &["status", "--porcelain"])?.is_empty());
-        assert!(git(&destination, &["remote"])?.is_empty());
-
-        for name in ["staged", "unstaged", "deleted"] {
-            assert_eq!(fs::read_to_string(destination.join(name))?, "committed\n");
-        }
-        for name in ["staged-new", "untracked"] {
-            assert!(!destination.join(name).exists());
-        }
 
         Ok(())
     }

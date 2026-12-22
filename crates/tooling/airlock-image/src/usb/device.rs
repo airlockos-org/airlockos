@@ -4,16 +4,15 @@ use crate::support::{probe, root_only, run};
 use airlock_provisioning_core as verified;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::os::unix::fs::OpenOptionsExt;
+mod writer;
 use std::{
     collections::BTreeMap,
-    fmt,
-    fs::{self, File, OpenOptions},
-    os::fd::AsRawFd,
+    fmt, fs,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     process::Command,
 };
+pub(crate) use writer::{opened, release_writer, writer};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Identity {
@@ -67,17 +66,21 @@ impl fmt::Display for UsbTarget {
     }
 }
 
+fn sysfs(number: u64) -> PathBuf {
+    PathBuf::from(format!(
+        "/sys/dev/block/{major}:{minor}",
+        major = rustix::fs::major(number),
+        minor = rustix::fs::minor(number)
+    ))
+}
+
 fn identity(path: &Path) -> Result<Identity> {
     let info = fs::metadata(path)?;
     ensure!(
         info.file_type().is_block_device(),
         "Target is not a block device."
     );
-    let sys = PathBuf::from(format!(
-        "/sys/dev/block/{}:{}",
-        rustix::fs::major(info.rdev()),
-        rustix::fs::minor(info.rdev())
-    ));
+    let sys = sysfs(info.rdev());
     let sequence: u64 = fs::read_to_string(sys.join("diskseq"))?.trim().parse()?;
     ensure!(sequence > 0, "Missing kernel disk sequence");
     Ok(Identity {
@@ -221,17 +224,9 @@ impl Disk {
             info.file_type().is_block_device(),
             "Root partition is not a block device"
         );
-        let sys = PathBuf::from(format!(
-            "/sys/dev/block/{}:{}",
-            rustix::fs::major(info.rdev()),
-            rustix::fs::minor(info.rdev())
-        ));
+        let sys = sysfs(info.rdev());
         let disk = self.identity.as_ref().context("USB identity unavailable")?;
-        let parent = fs::canonicalize(format!(
-            "/sys/dev/block/{}:{}",
-            rustix::fs::major(disk.device),
-            rustix::fs::minor(disk.device)
-        ))?;
+        let parent = fs::canonicalize(sysfs(disk.device))?;
         ensure!(
             fs::canonicalize(&sys)?.parent() == Some(parent.as_path())
                 && fs::read_to_string(sys.join("partition"))?.trim() == "2",
@@ -323,28 +318,6 @@ pub(crate) fn inspect(device: &Path, unused: bool) -> Result<Disk> {
     Ok(disk)
 }
 
-/// Inspect the opened destination's inode and query its pinned device node for incarnation and capacity.
-/// `blockdev` reopens the proc link for read-only ioctls; this is not an atomic kernel snapshot.
-pub(super) fn opened(file: &File) -> Result<verified::OpenedDisk> {
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.file_type().is_block_device(),
-        "opened USB destination is not a block device"
-    );
-    let path = format!(
-        "/proc/{process}/fd/{descriptor}",
-        process = std::process::id(),
-        descriptor = file.as_raw_fd()
-    );
-    let sequence = probe(Command::new("blockdev").arg("--getdiskseq").arg(&path))?.parse()?;
-    let bytes = probe(Command::new("blockdev").arg("--getsize64").arg(&path))?.parse()?;
-    Ok(verified::OpenedDisk {
-        number: metadata.rdev(),
-        sequence,
-        bytes,
-    })
-}
-
 pub(super) fn selected(serial: &str) -> Result<(PathBuf, Disk)> {
     let by_id = select(serial)?;
     let disk = inspect(&by_id, false)?;
@@ -391,29 +364,6 @@ fn select(serial: &str) -> Result<PathBuf> {
     matches.into_values().next().context("missing selected USB")
 }
 
-/// Open only a freshly checked unused incarnation, without following a device symlink.
-pub(super) fn writer(by_id: &Path, info: &Disk) -> Result<File> {
-    let again = checked(by_id)?;
-    info.same_disk(&again)?;
-    let before = fs::metadata(&info.name)?;
-    ensure!(
-        before.file_type().is_block_device(),
-        "USB disappeared before opening"
-    );
-    let destination = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags((rustix::fs::OFlags::EXCL | rustix::fs::OFlags::NOFOLLOW).bits() as i32)
-        .open(&info.name)?;
-    ensure!(
-        destination.metadata()?.file_type().is_block_device()
-            && destination.metadata()?.rdev() == before.rdev(),
-        "USB device changed while opening."
-    );
-
-    Ok(destination)
-}
-
 pub(crate) fn unmount(device: &Path, selected: &Disk) -> Result<()> {
     root_only()?;
     let disk = inspect(device, false)?;
@@ -427,22 +377,6 @@ pub(crate) fn unmount(device: &Path, selected: &Disk) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Keep the written device pinned without retaining the writer's exclusive block-device claim.
-pub(crate) fn release_writer(destination: File) -> Result<File> {
-    let descriptor = destination.as_raw_fd();
-    let pinned = rustix::fs::open(
-        format!("/proc/self/fd/{descriptor}"),
-        rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )?;
-
-    // Opening this proc link with O_PATH pins the same inode without opening the
-    // block device. blockdev reopens it normally and must be able to acquire its
-    // own partition-scan claim, which the original O_EXCL writer would prevent.
-    drop(destination);
-    Ok(File::from(pinned))
 }
 
 pub(crate) fn check_mount(root: &Path, selected: Option<&Disk>) -> Result<Disk> {
@@ -484,10 +418,7 @@ pub(crate) fn check_mount(root: &Path, selected: Option<&Disk>) -> Result<Disk> 
         matches.len() == 1,
         "Root must be the airlock-usb filesystem on a USB disk."
     );
-    ensure!(
-        fs::read_to_string(root.join("airlock-usb-image"))? == super::MARKER,
-        "Missing USB image marker."
-    );
+    super::check_marker(root)?;
 
     let mut disk = matches.into_iter().next().context("USB root missing")?;
     ensure!(
@@ -507,9 +438,5 @@ pub(crate) fn stats_path(device: &Path) -> Option<PathBuf> {
     if !info.file_type().is_block_device() {
         return None;
     }
-    Some(PathBuf::from(format!(
-        "/sys/dev/block/{}:{}/stat",
-        rustix::fs::major(info.rdev()),
-        rustix::fs::minor(info.rdev())
-    )))
+    Some(sysfs(info.rdev()).join("stat"))
 }

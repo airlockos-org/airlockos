@@ -49,7 +49,12 @@ fn usb_paths_and_private_files_preserve_explicit_ownership() -> Result<()> {
     assert!(write(b"replacement").is_err());
     assert_eq!(fs::read(&path)?, b"keep");
     fs::remove_file(&path)?;
+    symlink(root.join("missing"), &path)?;
+    assert!(write(b"replacement").is_err());
+    assert!(path.is_symlink());
+    fs::remove_file(&path)?;
     write(b"private")?;
+    assert_eq!(fs::read(&path)?, b"private");
     assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
     assert_eq!(usb::personalize::password(true)?, "password");
     Ok(())

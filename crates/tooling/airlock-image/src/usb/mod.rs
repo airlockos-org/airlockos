@@ -31,6 +31,40 @@ use write::{Options, ProvisionAuthority};
 
 const MARKER: &str = "airlock-usb-dev-v2\n";
 
+/// Never follow a marker into the host or block on a special file in an offline image.
+fn check_marker(root: &Path) -> Result<()> {
+    use std::io::Read;
+    let path = root.join("airlock-usb-image");
+    let file = fs::File::from(rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::Mode::empty(),
+    )?);
+    ensure!(file.metadata()?.is_file(), "Invalid USB image marker");
+    let mut bytes = Vec::new();
+    file.take(MARKER.len() as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes == MARKER.as_bytes(), "Missing USB image marker.");
+    Ok(())
+}
+
+#[test]
+fn marker_requires_exact_regular_file() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("airlock-usb-image");
+    let target = root.path().join("other");
+    fs::write(&target, MARKER)?;
+    std::os::unix::fs::symlink(&target, &path)?;
+    assert!(check_marker(root.path()).is_err());
+    fs::remove_file(&path)?;
+    fs::write(&path, format!("{MARKER}extra"))?;
+    assert!(check_marker(root.path()).is_err());
+    fs::write(&path, MARKER)?;
+    check_marker(root.path())
+}
+
 #[derive(Parser)]
 #[command(
     about = "Explicit, guarded USB provisioning. No command runs implicitly at boot.",

@@ -1,6 +1,6 @@
 //! Expand only the seed image's known GPT layout, preserving partition identities.
 
-use super::{MARKER, device};
+use super::device;
 use crate::support::{atomic, atomic_json, probe, reported, root_only, run};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -294,10 +294,7 @@ pub(crate) fn expand(device: &Path, selected: &device::Disk, backup_base: &Path)
     let filesystem_uuid = blkid(&partition, "UUID")?;
     ensure!(!filesystem_uuid.is_empty(), "Missing filesystem UUID.");
     let mount = Mounted::new(&partition, "ro,noload,nosuid,nodev,noexec")?;
-    ensure!(
-        fs::read_to_string(mount.path().join("airlock-usb-image"))? == MARKER,
-        "Missing Airlock image marker."
-    );
+    super::check_marker(mount.path())?;
     mount.unmount()?;
 
     let expansion = Expansion {
