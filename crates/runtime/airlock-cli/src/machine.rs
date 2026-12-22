@@ -11,14 +11,14 @@ use airlock_nix_core::{
             Action,
             control::{
                 MAX_PRUNE_EXCEPTIONS, MachineControlAction as Control, MachineControlRequest,
-                ReleaseRetention, record_name, valid_trash_identity,
+                record_name, valid_trash_identity,
             },
         },
         report, require,
     },
     store_path::StorePath,
 };
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 use std::{
     ffi::OsString,
@@ -31,7 +31,7 @@ use std::{
 #[derive(Parser)]
 #[command(
     name = "airlock machine",
-    about = "Review, deploy and maintain machine configuration"
+    about = "Submit configuration for review and deployment, or inspect machine state"
 )]
 struct Arguments {
     /// Operation exposed through existing Qubes controller services.
@@ -59,48 +59,12 @@ enum MachineCommand {
     },
     /// Observe deployed source, current transaction and pending reboot state.
     Status,
-    /// Verify selected and running systems through dom0.
-    Verify,
-    /// Ask dom0 to resume an interrupted deployment.
-    Resume,
-    /// Ask dom0 to roll back the current deployment.
-    Rollback,
     /// List retired VM data that remains recoverable.
     TrashList,
-    /// Permanently purge one exact retired-data identity.
-    TrashPurge {
-        /// Retired-data record whose contents will be removed.
-        #[arg(long)]
-        identity: TrashIdentity,
-        /// Must equal the entire identity, including its retirement timestamp.
-        #[arg(long)]
-        confirm: TrashIdentity,
-        /// Explicitly permit purging before the record's normal expiry.
-        #[arg(long)]
-        before_expiry: bool,
-    },
     /// Inspect blockers to removing one recorded release.
     ReleasePrunePlan(Prune),
     /// List recorded releases and retention state.
     ReleaseList,
-    /// Remove one exact release, subject to dom0's retention blockers.
-    ReleasePrune {
-        /// Release and explicit early-purge exceptions to check.
-        #[command(flatten)]
-        plan: Prune,
-        /// Must equal the complete release path being removed.
-        #[arg(long)]
-        confirm: RecordedRelease,
-    },
-    /// Change the retention marker for one recorded release.
-    ReleaseRetain {
-        /// Recorded release whose retention marker will change.
-        #[arg(long)]
-        release: RecordedRelease,
-        /// Whether the release must be protected from pruning.
-        #[arg(long)]
-        retain: Retention,
-    },
 }
 
 #[derive(Args)]
@@ -128,13 +92,6 @@ struct Prune {
     /// Retired-data identities permitted to be purged before expiry, at most 100.
     #[arg(long)]
     allow_unexpired_trash: Vec<TrashIdentity>,
-}
-
-/// Retention is a string on the existing dom0 protocol, rather than a JSON boolean.
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum Retention {
-    True,
-    False,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -212,24 +169,7 @@ fn run(command: MachineCommand) -> Result<u8> {
         }
         MachineCommand::ReviewStatus { request_id } => return submit::review_status(request_id),
         MachineCommand::Status => Control::Status {},
-        MachineCommand::Verify => Control::Verify {},
-        MachineCommand::Resume => Control::Resume {},
-        MachineCommand::Rollback => Control::Rollback {},
         MachineCommand::TrashList => Control::TrashList {},
-        MachineCommand::TrashPurge {
-            identity,
-            confirm,
-            before_expiry,
-        } => {
-            if identity != confirm {
-                invalid("--confirm must match the exact --identity");
-            }
-            Control::TrashPurge {
-                identity,
-                confirm,
-                before_expiry,
-            }
-        }
         MachineCommand::ReleasePrunePlan(plan) => {
             prune_limit(&plan);
             Control::ReleasePrunePlan {
@@ -238,24 +178,6 @@ fn run(command: MachineCommand) -> Result<u8> {
             }
         }
         MachineCommand::ReleaseList => Control::ReleaseList {},
-        MachineCommand::ReleasePrune { plan, confirm } => {
-            prune_limit(&plan);
-            if plan.release != confirm {
-                invalid("--confirm must match the exact --release path");
-            }
-            Control::ReleasePrune {
-                release: plan.release,
-                confirm,
-                allow_unexpired_trash: plan.allow_unexpired_trash,
-            }
-        }
-        MachineCommand::ReleaseRetain { release, retain } => Control::ReleaseRetain {
-            release,
-            retain: match retain {
-                Retention::True => ReleaseRetention::True,
-                Retention::False => ReleaseRetention::False,
-            },
-        },
     };
 
     let request = MachineControlRequest::V1(action);

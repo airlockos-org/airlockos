@@ -96,7 +96,7 @@ impl Cli {
     }
 }
 
-/// Help works in an empty environment; invalid authority, path and confirmation inputs never reach a VM.
+/// Help works in an empty environment; invalid authority, path and identity inputs never reach a VM.
 #[test]
 fn cli_help_and_invalid_requests_have_no_runtime_side_effects() -> Result<()> {
     let cli = Cli::new()?;
@@ -113,29 +113,12 @@ fn cli_help_and_invalid_requests_have_no_runtime_side_effects() -> Result<()> {
         vec!["machine", "guest-plan", "--target", "dom0"],
         vec!["machine", "review-status", "--request-id", "invalid"],
         vec!["machine", "status", "--before-expiry"],
-        vec!["machine", "release-retain", "--release", RELEASE],
         vec![
             "machine",
-            "release-prune",
+            "release-prune-plan",
             "--release",
             RELEASE,
-            "--confirm",
-            "/var/lib/airlock/machine/baseline",
-        ],
-        vec![
-            "machine",
-            "trash-purge",
-            "--identity",
-            "123-vm",
-            "--confirm",
-            "456-vm",
-        ],
-        vec![
-            "machine",
-            "trash-purge",
-            "--identity",
-            "../vm",
-            "--confirm",
+            "--allow-unexpired-trash",
             "../vm",
         ],
         vec![
@@ -168,58 +151,58 @@ fn cli_control_uses_fixed_authority_and_typed_targets() -> Result<()> {
             "request": {"schema": "airlock.machine-control.v1", "action": action}})
         );
     }
-    for (action, options, fields) in [
-        (
+    common::run(
+        &mut cli.command(&[
+            "machine",
             "release-prune-plan",
-            vec!["--release", RELEASE, "--allow-unexpired-trash", "123-vm"],
-            json!({"release": RELEASE, "allow_unexpired_trash": ["123-vm"]}),
-        ),
-        (
-            "release-prune",
-            vec!["--release", RELEASE, "--confirm", RELEASE],
-            json!({"release": RELEASE, "confirm": RELEASE}),
-        ),
-        (
-            "release-retain",
-            vec!["--release", RELEASE, "--retain", "false"],
-            json!({"release": RELEASE, "retain": "false"}),
-        ),
-        (
+            "--release",
+            RELEASE,
+            "--allow-unexpired-trash",
+            "123-vm",
+        ]),
+        None,
+    )?
+    .checked()?;
+    assert_eq!(
+        cli.request()?,
+        json!({
+            "args": ["dom0", "airlock.Ctrl.MachineControl+status"],
+            "request": {"schema": "airlock.machine-control.v1", "action": "release-prune-plan",
+                "release": RELEASE, "allow_unexpired_trash": ["123-vm"]}
+        })
+    );
+
+    fs::remove_file(cli.path("rpc.json"))?;
+
+    // Recovery and destructive maintenance must not even be advertised or parsed in a guest.
+    let help = common::run(&mut cli.command(&["machine", "--help"]), None)?.checked()?;
+    let help = String::from_utf8(help)?;
+    let commands: Vec<_> = help
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert!(commands.contains(&"release-prune-plan"));
+    for args in [
+        vec!["verify"],
+        vec!["resume"],
+        vec!["rollback"],
+        vec!["release-prune", "--release", RELEASE, "--confirm", RELEASE],
+        vec!["release-retain", "--release", RELEASE, "--retain", "false"],
+        vec![
             "trash-purge",
-            vec![
-                "--identity",
-                "123-vm",
-                "--confirm",
-                "123-vm",
-                "--before-expiry",
-            ],
-            json!({"identity": "123-vm", "confirm": "123-vm", "before_expiry": true}),
-        ),
+            "--identity",
+            "123-vm",
+            "--confirm",
+            "123-vm",
+            "--before-expiry",
+        ],
     ] {
-        let mut arguments = vec!["machine", action];
-        arguments.extend(options);
-        if action != "release-prune-plan" {
-            fs::remove_file(cli.path("rpc.json")).ok();
-            let output = common::run(&mut cli.command(&arguments), None)?;
-            assert!(!output.status.success() && !cli.path("rpc.json").exists());
-            continue;
-        }
-        common::run(&mut cli.command(&arguments), None)?.checked()?;
-        let record = cli.request()?;
-        assert_eq!(
-            record["args"],
-            json!(["dom0", "airlock.Ctrl.MachineControl+status"])
-        );
-        let mut expected = json!({"schema": "airlock.machine-control.v1", "action": action});
-        expected
-            .as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
-        assert_eq!(record["request"], expected);
-    }
-    for action in ["verify", "resume", "rollback"] {
-        let output = common::run(&mut cli.command(&["machine", action]), None)?;
-        assert!(!output.status.success() && !cli.path("rpc.json").exists());
+        assert!(!commands.contains(&args[0]));
+        let mut arguments = vec!["machine"];
+        arguments.extend(args);
+        let output = common::run(&mut cli.command(&arguments), None)?;
+        assert_eq!(output.status.code(), Some(2));
+        assert!(!cli.path("rpc.json").exists());
     }
     let identity = "a".repeat(32);
     common::run(
