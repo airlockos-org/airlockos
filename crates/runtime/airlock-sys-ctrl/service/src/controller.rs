@@ -4,14 +4,8 @@ use super::{
     protocol::{self, Header},
     records, report, require,
 };
-use crate::{
-    process::user_command,
-    protected::{Preparation, deployment_status},
-    repo,
-    review::{self, Review},
-};
-use airlock_machine_core::controller_job::{JobObservation, JobStatusReply};
-use airlock_machine_core::model::{ApprovalStatus, ReviewStatus};
+use crate::{process::user_command, protected::Preparation, recovery, repo, review::Review};
+
 use airlock_nix_core::{
     identity::*,
     job::{JobStatus, JobStatusRequest, StopReason},
@@ -75,14 +69,10 @@ fn run(command: ControllerCommand) -> Result<u8> {
                 "only usr-assistant may query review feedback",
             )?;
             let request: JobStatusRequest = crate::upload::Upload::new().header()?;
-            emit(&status(&request.request_id, true)?)?;
+            emit(&recovery::status(&request.request_id)?)?;
             Ok(0)
         }
     }
-}
-
-fn operation_key() -> Result<airlock_nix_core::state::ResourceKey> {
-    records::key("controller")
 }
 
 fn acquire(store: &StateStore, id: Option<&JobId>) -> Result<OperationLock> {
@@ -104,56 +94,13 @@ fn acquire(store: &StateStore, id: Option<&JobId>) -> Result<OperationLock> {
         },
     )?;
     Ok(store.try_operation(
-        &operation_key()?,
+        &records::operation_key()?,
         if let Some(id) = id {
             owner.with_job(id.clone())
         } else {
             owner
         },
     )?)
-}
-
-fn worker_alive(id: &JobId) -> Result<bool> {
-    let result = process::run(
-        user_command("systemctl").args([
-            "--user",
-            "is-active",
-            "--quiet",
-            &format!("airlock-review-{id}.service"),
-        ]),
-        None,
-        Some(Duration::from_secs(5)),
-    )?;
-    match result.status.code() {
-        Some(0) => Ok(true),
-        Some(3 | 4) => Ok(false),
-        _ => Err(Error::Message(
-            "could not determine controller worker liveness".into(),
-        )),
-    }
-}
-
-fn ensure_idle() -> Result<()> {
-    for name in records::names("job-")? {
-        let id: JobId = name.trim_start_matches("job-").parse()?;
-        let job = records::job(&id)?;
-        if job.status().is_active() {
-            let age = now()
-                - job
-                    .updated_at()
-                    .or_else(|| job.created_at())
-                    .unwrap_or(now());
-            require(
-                age > 10.0 && !worker_alive(&id)?,
-                &format!(
-                    "controller request {id} is {}; finish it before submitting another",
-                    job.status().as_str()
-                ),
-            )?;
-        }
-    }
-
-    Ok(())
 }
 
 fn serve() -> Result<u8> {
@@ -165,7 +112,7 @@ fn serve() -> Result<u8> {
 
     let store = records::initialize()?;
     let lock = acquire(&store, None)?;
-    ensure_idle()?;
+    recovery::ensure_idle()?;
 
     let mut upload = crate::upload::Upload::new();
     let header: Header = upload.header()?;
@@ -270,37 +217,12 @@ fn retry(previous_id: JobId) -> Result<u8> {
         OperationKind::Review,
     )?
     .with_job(previous_id.clone());
-    let lock = store.try_operation(&operation_key()?, owner)?;
-    ensure_idle()?;
+    let lock = store.try_operation(&records::operation_key()?, owner)?;
+    recovery::ensure_idle()?;
 
-    let previous = records::job(&previous_id)?;
-    require(
-        previous.status() == JobStatus::Failed && previous.decision().is_some(),
-        "only a failed approved request can be retried",
-    )?;
-    require(
-        !worker_alive(&previous_id)?,
-        "previous worker is still active",
-    )?;
-
-    let header = previous
-        .request()
-        .ok_or_else(|| Error::Message("job request missing".into()))?;
-    header.candidate()?;
-    require(
-        protocol::identity(&repo())? == header.source(),
-        "controller source changed since the failed request",
-    )?;
-
-    let authorization = previous
-        .authorization_id()
-        .ok_or_else(|| Error::Message("approved job has no authorization".into()))?;
-    check_retry_handoff(&previous, || deployment_status(authorization))?;
-
-    review::check_retry(authorization, header)?;
-
+    let header = recovery::retry_request(&previous_id)?;
     lock.check_path()?;
-    let id = start_job(&store, header, Some(&previous_id))?;
+    let id = start_job(&store, &header, Some(&previous_id))?;
     drop(lock);
     wait(&id)
 }
@@ -308,30 +230,8 @@ fn retry(previous_id: JobId) -> Result<u8> {
 fn wait(id: &JobId) -> Result<u8> {
     let mut previous = None;
     loop {
-        let job = records::job(id)?;
+        let job = recovery::submission(id)?;
         let feedback = job.submission_feedback();
-        if job.decision().is_none()
-            && job.status().is_active()
-            && now() - job.updated_at().unwrap_or(now()) > 10.0
-            && !worker_alive(id)?
-        {
-            // Do not rewrite the interrupted worker's durable record.
-            let latest = records::job(id)?;
-            if !latest.same_active_snapshot(&job) {
-                continue;
-            }
-            let reason = if job.status() == JobStatus::AwaitingApproval {
-                StopReason::Cancelled
-            } else {
-                StopReason::Failed
-            };
-            emit(&job.interrupted_submission_reply(
-                reason,
-                "Controller job was interrupted; reconnecting grants no approval",
-            ))?;
-            return Ok(reason.exit_code());
-        }
-
         if previous != Some(feedback) {
             emit(&job.submission_reply())?;
             previous = Some(feedback);
@@ -342,35 +242,6 @@ fn wait(id: &JobId) -> Result<u8> {
 
         thread::sleep(Duration::from_millis(400));
     }
-}
-
-/// The detached worker can start before it publishes intent. An unused approval
-/// and an empty current journal therefore cannot disprove an earlier dispatch.
-fn check_retry_handoff(
-    job: &JobSnapshot,
-    observe: impl FnOnce() -> Result<ReviewStatus>,
-) -> Result<()> {
-    if !job.needs_reconciliation() {
-        return Ok(());
-    }
-
-    let latest = observe()?;
-    if let Some(phase) = latest.deployment_phase {
-        return Err(Error::Message(format!(
-            "dom0 recorded deployment phase {phase:?} for this review. Check machine status before recovery"
-        )));
-    }
-    if latest.approval.status == ApprovalStatus::DeploymentStarted
-        || latest.approval.deployment_operation.is_some()
-    {
-        return Err(Error::Message(
-            "dom0 already started deployment for this review. Check machine status".into(),
-        ));
-    }
-
-    Err(Error::Message(
-        "apply handoff remains uncertain. Check dom0 before resubmitting".into(),
-    ))
 }
 
 /// Persist a confirmed handoff before closing the independent preparation lease.
@@ -495,76 +366,6 @@ fn work(id: JobId) -> Result<u8> {
     }
 }
 
-fn status(id: &JobId, refresh: bool) -> Result<JobStatusReply> {
-    let mut job = records::job(id)?;
-    let mut observation = JobObservation::default();
-    let store = StateStore::open(&records::root()?)?;
-    let directory = records::root()?.join("progress").join(id.as_str());
-    match airlock_nix_core::runtime::progress::status(&directory) {
-        Ok(Some(progress)) => observation.progress = Some(progress),
-        Ok(None) => (),
-        Err(error) => observation.progress_error = Some(error.to_string()),
-    }
-    observation.controller_lock = Some(store.operation_status(&operation_key()?)?);
-
-    if refresh
-        && (matches!(
-            job.status(),
-            JobStatus::Building | JobStatus::DeploymentStarted
-        ) || job.needs_reconciliation())
-        && let Some(auth) = job.authorization_id()
-    {
-        match deployment_status(auth) {
-            Ok(latest) => {
-                observation.lock = Some(latest.lock.clone());
-                if let Some(progress) = [
-                    latest.progress.as_ref(),
-                    latest.preparation_progress.as_ref(),
-                    latest.build_progress.as_ref(),
-                ]
-                .into_iter()
-                .flatten()
-                .max_by(|left, right| left.last_progress_at.total_cmp(&right.last_progress_at))
-                {
-                    observation.deployment_progress = Some(progress.clone());
-                }
-                if let Some(phase) = latest.deployment_phase {
-                    observation.deployment_phase = Some(phase);
-                }
-                observation.deployment_observation = Some(latest);
-            }
-            Err(error) => {
-                observation.observation_error = Some(error.to_string());
-            }
-        }
-    }
-
-    if job.status().is_active() && now() - job.updated_at().unwrap_or(now()) > 10.0 {
-        match worker_alive(id) {
-            Ok(false) => {
-                let current = records::job(id)?;
-                if !current.same_active_snapshot(&job) {
-                    return status(id, false);
-                }
-                let reason =
-                    if job.decision().is_none() && job.status() == JobStatus::AwaitingApproval {
-                        StopReason::Cancelled
-                    } else {
-                        StopReason::Failed
-                    };
-                job = job.observed_interruption(
-                    reason,
-                    "Controller worker was interrupted; no approval granted by observation".into(),
-                )?;
-            }
-            Err(error) => observation.observation_error = Some(error.to_string()),
-            Ok(true) => (),
-        }
-    }
-
-    Ok(JobStatusReply { job, observation })
-}
-
 fn observe() -> Result<u8> {
     let status = process::machine_status()?;
 
@@ -640,40 +441,6 @@ mod tests {
                 .unwrap()
                 .contains("lost acknowledgement")
         );
-        Ok(())
-    }
-
-    /// An approved review can still look idle before the detached unit writes its journal.
-    #[test]
-    fn lost_reply_blocks_retry_even_before_intent_is_visible() -> Result<()> {
-        let mut early = approved_apply()?;
-        early.stop(StopReason::Failed)?;
-        check_retry_handoff(&early, || panic!("no RPC was attempted"))?;
-
-        let mut job = approved_apply()?;
-        job.begin_handoff()?;
-        assert!(job.begin_handoff().is_err());
-        job.stop(StopReason::Failed)?;
-        let saved: JobSnapshot = serde_json::from_slice(&serde_json::to_vec(&job)?)?;
-        let mut legacy = serde_json::to_value(&saved)?;
-        legacy.as_object_mut().unwrap().remove("handoff");
-        assert!(serde_json::from_value::<JobSnapshot>(legacy)?.needs_reconciliation());
-
-        let observation = json!({
-            "request_id": "c".repeat(64), "status": "approved", "lock": null,
-            "binding": {"revision": "a".repeat(40), "lock_hash": "b".repeat(64), "family": "machine"},
-            "baseline_state": "d".repeat(64),
-            "scope": {"allowed_vms": ["usr-home"], "allow_reboot": false},
-        });
-        let error =
-            check_retry_handoff(&saved, || Ok(serde_json::from_value(observation.clone())?))
-                .unwrap_err();
-        assert!(error.to_string().contains("uncertain"));
-        let mut status: ReviewStatus = serde_json::from_value(observation)?;
-        assert!(check_retry_handoff(&saved, || Err(Error::Message("offline".into()))).is_err());
-        status.deployment_phase = Some(airlock_machine_core::model::Phase::Starting);
-        let error = check_retry_handoff(&saved, || Ok(status)).unwrap_err();
-        assert!(error.to_string().contains("Starting"));
         Ok(())
     }
 }

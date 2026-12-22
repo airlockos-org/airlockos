@@ -233,19 +233,4 @@ impl<R> JobSnapshot<R> {
         }
         SubmissionReply { job, approval }
     }
-
-    /// Render a pre-approval interruption without modifying the durable job.
-    #[cfg(feature = "job-writer")]
-    pub fn interrupted_submission_reply(
-        &self,
-        reason: StopReason,
-        message: &str,
-    ) -> impl Serialize + '_
-    where
-        R: Serialize,
-    {
-        let mut job = self.wire(JobStatus::from(reason));
-        job.metadata.error = Some(message.into());
-        job
-    }
 }

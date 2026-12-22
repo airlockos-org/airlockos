@@ -111,3 +111,7 @@ pub(super) fn record_path(name: &str) -> Result<PathBuf> {
 pub(super) fn read_file<T: DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(airlock_nix_core::state::read_json(path, LIMIT)?)
 }
+
+pub(crate) fn operation_key() -> Result<ResourceKey> {
+    key("controller")
+}

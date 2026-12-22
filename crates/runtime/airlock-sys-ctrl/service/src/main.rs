@@ -13,6 +13,8 @@ mod protected;
 
 mod records;
 
+mod recovery;
+
 mod review;
 
 mod upload;
