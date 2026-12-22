@@ -209,6 +209,23 @@ replace-with = "airlock-admitted"
     Ok(())
 }
 
+/// Generation and reuse must agree on which independently locked workspaces are required.
+const WORKSPACES: [(&str, crate_graph::Graph); 2] = [
+    ("", crate_graph::Graph::Applications),
+    (
+        "tooling/airlock-store-packer",
+        crate_graph::Graph::StorePacker,
+    ),
+];
+
+pub(super) fn has_recipes(root: &Path) -> bool {
+    WORKSPACES.iter().all(|(workspace, _)| {
+        ["Cargo.nix", "airlock-crate-build.nix"]
+            .iter()
+            .all(|name| root.join(workspace).join(name).is_file())
+    })
+}
+
 /// Prepare independent workspace graphs without merging their locks or build identities.
 /// Provision the generator explicitly before preparation; this function never installs tools.
 pub(super) fn generate(applications: &Path) -> Result<()> {
@@ -253,13 +270,7 @@ pub(super) fn generate(applications: &Path) -> Result<()> {
         &generator,
         &packer_vendor,
     )?;
-    for (directory, graph) in [
-        ("", crate_graph::Graph::Applications),
-        (
-            "tooling/airlock-store-packer",
-            crate_graph::Graph::StorePacker,
-        ),
-    ] {
+    for (directory, graph) in WORKSPACES {
         let constructor = rusix::compile_value(crate_graph::constructor(graph))
             .map_err(|diagnostic| diagnostic.render(applications))?;
         fs::write(

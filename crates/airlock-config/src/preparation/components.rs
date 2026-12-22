@@ -125,10 +125,6 @@ pub(crate) fn export(machine: &MachineSnapshot, directory: &Path, profile: &str)
         directory.join(format!("generated/component-inputs-{profile}.json")),
         serde_json::to_vec_pretty(&specs)?,
     )?;
-    fs::write(
-        directory.join("generated/component-builders.nix"),
-        crate::vm_builders()?.source,
-    )?;
     Ok(())
 }
 
