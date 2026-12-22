@@ -1,5 +1,6 @@
 //! Graphical clipboard endpoints and the GUI's separate trusted connection provisioner.
 
+mod authority;
 mod desktop;
 
 use airlock_machine_core::services::{ClipboardConnection, ClipboardEndpoint};
@@ -47,12 +48,6 @@ enum Action {
     /// Serve a Qubes-authenticated connection request through the local authority.
     Connect,
 }
-
-/// Private root-owned socket; applications never access the authority protocol directly.
-const CONTROL: &str = "/run/airlock-clipboard/authority.sock";
-
-/// Group-readable GUI endpoint which can provision only the local GUI principal.
-const SESSION: &str = "/run/airlock-clipboard/session.sock";
 
 /// Own one channel and its monotonic request sequence.
 struct Client {
@@ -114,7 +109,10 @@ fn json<T: serde::de::DeserializeOwned>(reader: impl Read) -> Result<T> {
     let mut bytes = Vec::new();
     reader.take(16 * 1024 + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 16 * 1024, "oversized clipboard contract");
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(airlock_nix_core::state::parse_json(
+        &bytes,
+        Path::new("clipboard contract"),
+    )?)
 }
 
 /// Ask a configured Qubes endpoint; arguments never come from clipboard bytes.
@@ -166,10 +164,15 @@ pub fn run(args: Args) -> Result<()> {
         }
         Action::Session { local } => {
             let endpoint = if local {
-                let socket = UnixStream::connect(SESSION)?;
+                let socket = UnixStream::connect(authority::SESSION)?;
                 socket.set_read_timeout(Some(Duration::from_secs(15)))?;
                 socket.shutdown(std::net::Shutdown::Write)?;
-                json(socket)?
+                let endpoint: ClipboardEndpoint = json(socket)?;
+                ensure!(
+                    Some(endpoint.principal) == config.principal(config.gui.as_str()),
+                    "clipboard endpoint belongs to another participant"
+                );
+                endpoint
             } else {
                 rpc(config.gui.as_str(), "airlock.ClipboardConnect")?
             };
@@ -179,159 +182,28 @@ pub fn run(args: Args) -> Result<()> {
             );
             desktop::run(Client::open(&endpoint)?)
         }
-        Action::Authority => authority(&config),
+        Action::Authority => authority::run(&config),
         Action::Connect => {
             ensure!(
                 rustix::process::geteuid().is_root(),
                 "clipboard provisioner must run as root"
             );
             let caller = std::env::var("QREXEC_REMOTE_DOMAIN")?;
-            ensure!(
-                config.principal(&caller).is_some(),
-                "clipboard caller is not a participant"
-            );
-            let mut socket = UnixStream::connect(CONTROL)?;
+            let principal = config
+                .principal(&caller)
+                .context("clipboard caller is not a participant")?;
+            let mut socket = UnixStream::connect(authority::CONTROL)?;
             socket.set_read_timeout(Some(Duration::from_secs(15)))?;
             socket.set_write_timeout(Some(Duration::from_secs(15)))?;
             socket.write_all(caller.as_bytes())?;
             socket.shutdown(std::net::Shutdown::Write)?;
             let endpoint: ClipboardEndpoint = json(socket)?;
+            ensure!(
+                endpoint.principal == principal,
+                "clipboard endpoint belongs to another participant"
+            );
             serde_json::to_writer(std::io::stdout().lock(), &endpoint)?;
             Ok(())
         }
-    }
-}
-
-/// Resolve a current Xen identity through the existing Qubes administration client.
-fn domain(name: &str) -> Result<u16> {
-    let output = process::run(
-        Command::new("qvm-prefs").args(["--", name, "xid"]),
-        None,
-        Some(Duration::from_secs(10)),
-    )?;
-    ensure!(
-        output.status.success(),
-        "clipboard participant is not running"
-    );
-    let domain: u16 = std::str::from_utf8(&output.stdout)?.trim().parse()?;
-    ensure!(
-        domain > 0 && domain < 0x7ff0,
-        "invalid clipboard participant domain"
-    );
-    Ok(domain)
-}
-
-/// Own the GUI control channel; participant payloads use independent Xen connections.
-fn authority(config: &ClipboardConnection) -> Result<()> {
-    ensure!(
-        rustix::process::geteuid().is_root(),
-        "clipboard authority must run as root"
-    );
-    // A new authority lifetime requires a fresh guest and new grant capabilities.
-    // These calls are restricted by generated Qubes policy to this one service.
-    let _ = process::run(
-        Command::new("qvm-kill").args(["--", config.service.as_str()]),
-        None,
-        Some(Duration::from_secs(15)),
-    )?;
-    ensure!(
-        process::run(
-            Command::new("qvm-start").args(["--skip-if-running", "--", config.service.as_str()]),
-            None,
-            Some(Duration::from_secs(60))
-        )?
-        .status
-        .success(),
-        "cannot start clipboard service"
-    );
-    let start = Instant::now();
-    let endpoint = loop {
-        match rpc("dom0", "airlock.ClipboardEndpoint") {
-            Ok(endpoint) => break endpoint,
-            Err(error) if start.elapsed() >= Duration::from_secs(30) => return Err(error),
-            Err(_) => std::thread::sleep(Duration::from_millis(200)),
-        }
-    };
-    ensure!(
-        endpoint.principal == 0,
-        "clipboard bootstrap is not an authority endpoint"
-    );
-    let mut client = Client::open(&endpoint)?;
-    ensure!(
-        matches!(client.request(Request::Offer)?, Reply::Ok),
-        "clipboard authority handshake failed"
-    );
-
-    let directory = Path::new(CONTROL).parent().unwrap();
-    fs::create_dir_all(directory)?;
-    fs::set_permissions(directory, fs::Permissions::from_mode(0o750))?;
-    for path in [CONTROL, SESSION] {
-        match fs::remove_file(path) {
-            Ok(()) => (),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let listener = UnixListener::bind(CONTROL)?;
-    fs::set_permissions(CONTROL, fs::Permissions::from_mode(0o600))?;
-    listener.set_nonblocking(true)?;
-    let local = UnixListener::bind(SESSION)?;
-    fs::set_permissions(SESSION, fs::Permissions::from_mode(0o660))?;
-    local.set_nonblocking(true)?;
-    let mut heartbeat = Instant::now();
-    loop {
-        for (listener, local) in [(&listener, false), (&local, true)] {
-            match listener.accept() {
-                Ok((mut socket, _)) => {
-                    socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-                    socket.set_write_timeout(Some(Duration::from_secs(2)))?;
-                    // The root-only socket accepts QREXEC_REMOTE_DOMAIN from the RPC
-                    // wrapper. The user socket always binds to the local GUI, ignoring
-                    // request bytes so a local application cannot impersonate another VM.
-                    let outcome = (|| -> Result<()> {
-                        let mut caller = String::new();
-                        if local {
-                            caller = config.gui.to_string();
-                        } else {
-                            (&mut socket).take(33).read_to_string(&mut caller)?;
-                        }
-                        let principal = config
-                            .principal(&caller)
-                            .context("caller outside clipboard membership")?;
-                        let xid = domain(&caller)?;
-                        match client.request(Request::Connect {
-                            principal,
-                            domain: xid,
-                        })? {
-                            Reply::Connected { epoch, port, grant } => serde_json::to_writer(
-                                &mut socket,
-                                &ClipboardEndpoint {
-                                    domain: endpoint.domain,
-                                    epoch,
-                                    port,
-                                    grant,
-                                    principal,
-                                },
-                            )?,
-                            _ => bail!("invalid clipboard provisioning reply"),
-                        }
-                        Ok(())
-                    })();
-                    if outcome.is_err() {
-                        eprintln!("clipboard provisioning request failed");
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
-                Err(error) => return Err(error.into()),
-            }
-        }
-        if heartbeat.elapsed() >= Duration::from_secs(1) {
-            ensure!(
-                matches!(client.request(Request::Offer)?, Reply::Ok),
-                "clipboard authority disconnected"
-            );
-            heartbeat = Instant::now();
-        }
-        std::thread::sleep(Duration::from_millis(25));
     }
 }
