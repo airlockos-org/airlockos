@@ -1,5 +1,8 @@
 //! Local Qubes guest setup and probes; upstream agents retain device and protocol ownership.
 
+mod network;
+mod workspace;
+
 use airlock_nix_core::{
     configuration::{ConfigurationInputs, INPUT_NAMES},
     runtime::process,
@@ -38,23 +41,9 @@ enum Action {
         shared: String,
     },
     /// Preserve existing development checkouts and install absent guidance links.
-    Workspace {
-        /// Persistent tool state directory owned by the guest user.
-        state: PathBuf,
-        /// Installed tool guidance target.
-        instructions: PathBuf,
-        /// Guest user's home directory.
-        home: PathBuf,
-        /// Installed home guidance target.
-        home_instructions: PathBuf,
-        /// Current checkout destination, preserving an old checkout when appropriate.
-        repo: PathBuf,
-    },
+    Workspace(workspace::Workspace),
     /// Set only missing effective Git identity defaults, refusing malformed configuration.
-    GitIdentity {
-        /// Existing local checkout; an absent checkout is left for source seeding.
-        repo: PathBuf,
-    },
+    GitIdentity(workspace::GitIdentity),
     /// Observe the exact immutable system, store mount and read-only external device.
     StoreCheck,
     /// Mount imported configuration sources into their public read-only-source namespace.
@@ -344,113 +333,40 @@ fn visibility(root: &Path, own: &str, other: &str, shared: &str) -> Result<()> {
     Ok(())
 }
 
-/// Move only the old visible connection entries, retaining existing private entries on name conflicts.
-fn network_state() -> Result<()> {
-    let target = Path::new("/rw/config/NM-system-connections");
-    let link = Path::new("/etc/NetworkManager/system-connections");
-    fs::create_dir_all(target)?;
-    fs::set_permissions(target, fs::Permissions::from_mode(0o700))?;
-    fs::create_dir_all(link.parent().unwrap())?;
-    if let Ok(metadata) = fs::symlink_metadata(link) {
-        if metadata.is_dir() {
-            for entry in fs::read_dir(link)? {
-                let entry = entry?;
-                if entry.file_name().as_encoded_bytes().starts_with(b".") {
-                    continue;
-                }
-                let destination = target.join(entry.file_name());
-                if fs::symlink_metadata(&destination).is_err() {
-                    fs::rename(entry.path(), destination)?;
-                }
-            }
-            fs::remove_dir_all(link)?;
-        } else {
-            fs::remove_file(link)?;
-        }
-    }
-    std::os::unix::fs::symlink(target, link)?;
-    Ok(())
-}
-
-/// Check direct caller admission before any network or enrollment operation.
-fn tailscale() -> Result<()> {
+fn configuration_init(role: String, user: String, path: String, command: PathBuf) -> Result<()> {
+    let name = text(Command::new("qubesdb-read").arg("/name")).unwrap_or_default();
+    let observed =
+        text(Command::new("qubesdb-read").arg("/features/airlock-role")).unwrap_or_default();
     ensure!(
-        std::env::var("QREXEC_REMOTE_DOMAIN").as_deref() == Ok("sys-gui")
-            && std::env::var("QREXEC_SERVICE_ARGUMENT")
-                .unwrap_or_default()
-                .is_empty(),
-        "unauthorized Tailscale enrollment caller or argument"
-    );
-
-    enroll_tailscale()
-}
-
-/// Perform the same bounded enrollment for the fixed local sudo helper.
-fn tailscale_local() -> Result<()> {
-    ensure!(
-        rustix::process::geteuid().is_root(),
-        "local Tailscale enrollment requires the installed privileged helper"
-    );
-
-    enroll_tailscale()
-}
-
-/// Check this VM's network path before invoking the upstream interactive login once.
-fn enroll_tailscale() -> Result<()> {
-    println!("Checking the Internet connection from this VM...");
-    ensure!(
-        !text(Command::new("ip").args(["-4", "route", "show", "default"]))?.is_empty(),
-        "No network route in this VM. Check sys-net and sys-firewall, then retry."
+        observed.is_empty() || observed == role,
+        "QubesDB role mismatch: expected={role} actual={observed} vm={name}"
     );
     ensure!(
-        process::run(
-            Command::new("getent").args(["ahostsv4", "controlplane.tailscale.com"]),
-            None,
-            Some(Duration::from_secs(5))
-        )?
-        .status
-        .success(),
-        "DNS is not working from this VM. Check sys-net and sys-firewall, then retry."
+        name.is_empty()
+            || name == role
+            || ![
+                "sys-config-vault",
+                "sys-config-staging",
+                "sys-config-validator"
+            ]
+            .contains(&name.as_str()),
+        "configuration VM name mismatch: expected={role} actual={name}"
     );
-    run(Command::new("curl").args([
-        "--silent",
-        "--show-error",
-        "--output",
-        "/dev/null",
-        "--connect-timeout",
-        "5",
-        "--max-time",
-        "15",
-        "https://controlplane.tailscale.com/",
-    ]))
-    .context("Cannot reach Tailscale over HTTPS. Check sys-net and sys-firewall, then retry.")?;
-    println!("Connection available. Starting Tailscale login (two-minute limit)...");
-    // Keep interactive/browser login output live; upstream timeout owns its foreground cancellation behavior.
-    let status = Command::new("timeout")
+    Err(Command::new("runuser")
         .args([
-            "--foreground",
-            "--kill-after=5s",
-            "120s",
-            "tailscale",
-            "up",
-            "--ssh",
+            "-u",
+            &user,
+            "--",
+            "env",
+            &format!("HOME=/home/{user}"),
+            &format!("USER={user}"),
+            &format!("LOGNAME={user}"),
+            &format!("XDG_CACHE_HOME=/home/{user}/.cache"),
+            &format!("PATH={path}"),
         ])
-        .status()?;
-    if !status.success() {
-        if status.code() == Some(124) {
-            eprintln!(
-                "Tailscale login timed out. Check the connection and complete browser login, then retry."
-            );
-        }
-        return Err(crate::HelperExit {
-            code: status
-                .code()
-                .and_then(|code| u8::try_from(code).ok())
-                .unwrap_or(1),
-        }
-        .into());
-    }
-    Ok(())
+        .arg(command)
+        .exec()
+        .into())
 }
 
 /// Dispatch local behavior; no command changes Qubes policy or grants VM control authority.
@@ -460,207 +376,34 @@ pub(crate) fn execute(request: Request) -> Result<()> {
             visibility(Path::new("/nix/store"), &own, &other, &shared)?;
             store_check()?;
             println!("visibility_probe=passed");
+            Ok(())
         }
-        Action::Workspace {
-            state,
-            instructions,
-            home,
-            home_instructions,
-            repo,
-        } => {
-            let old = home.join("dev/airlock-machine");
-            if old != repo && old.exists() && !old.is_symlink() {
-                if repo.symlink_metadata().is_err() {
-                    ensure!(
-                        old.join(".git").is_dir(),
-                        "old source path is not a Git checkout"
-                    );
-                    fs::rename(&old, &repo)?;
-                } else {
-                    eprintln!(
-                        "Preserving both existing checkout paths: {old} and {repo}",
-                        old = old.display(),
-                        repo = repo.display()
-                    );
-                }
-            }
-            for (link, target) in [
-                (home.join("AGENTS.md"), home_instructions),
-                (state.join("AGENTS.md"), instructions),
-            ] {
-                if link.parent() == Some(state.as_path()) {
-                    fs::create_dir_all(&state)?;
-                    fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
-                }
-                if link.symlink_metadata().is_err() {
-                    std::os::unix::fs::symlink(target, link)?;
-                }
-            }
-        }
-        Action::GitIdentity { repo } => {
-            if !repo.exists() {
-                return Ok(());
-            }
-            run(Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(["rev-parse", "--git-dir"]))?;
-            for (key, default) in [
-                ("user.name", "Airlock User"),
-                ("user.email", "user@airlock.invalid"),
-            ] {
-                let result = process::run(
-                    Command::new("git")
-                        .arg("-C")
-                        .arg(&repo)
-                        .args(["config", "--get", key]),
-                    None,
-                    Some(Duration::from_secs(30)),
-                )?;
-                match result.status.code() {
-                    Some(0) => {
-                        if !String::from_utf8(result.stdout)?.trim().is_empty() {
-                            continue;
-                        }
-                    }
-                    Some(1) => {}
-                    _ => {
-                        result.checked("read effective Git identity")?;
-                        anyhow::bail!("unexpected Git identity status");
-                    }
-                }
-                run(Command::new("git")
-                    .arg("-C")
-                    .arg(&repo)
-                    .args(["config", "--local", key, default]))?;
-            }
-        }
-        Action::StoreCheck => store_check()?,
+        Action::Workspace(request) => request.run(),
+        Action::GitIdentity(request) => request.run(),
+        Action::StoreCheck => store_check(),
         Action::MountInputs {
             inputs,
             store,
             public,
-        } => refresh_inputs(&inputs, &store, &public, None)?,
+        } => refresh_inputs(&inputs, &store, &public, None),
         Action::ConfigurationInit {
             role,
             user,
             path,
             command,
-        } => {
-            let name = text(Command::new("qubesdb-read").arg("/name")).unwrap_or_default();
-            let observed = text(Command::new("qubesdb-read").arg("/features/airlock-role"))
-                .unwrap_or_default();
-            ensure!(
-                observed.is_empty() || observed == role,
-                "QubesDB role mismatch: expected={role} actual={observed} vm={name}"
-            );
-            ensure!(
-                name.is_empty()
-                    || name == role
-                    || ![
-                        "sys-config-vault",
-                        "sys-config-staging",
-                        "sys-config-validator"
-                    ]
-                    .contains(&name.as_str()),
-                "configuration VM name mismatch: expected={role} actual={name}"
-            );
-            return Err(Command::new("runuser")
-                .args([
-                    "-u",
-                    &user,
-                    "--",
-                    "env",
-                    &format!("HOME=/home/{user}"),
-                    &format!("USER={user}"),
-                    &format!("LOGNAME={user}"),
-                    &format!("XDG_CACHE_HOME=/home/{user}/.cache"),
-                    &format!("PATH={path}"),
-                ])
-                .arg(command)
-                .exec()
-                .into());
-        }
+        } => configuration_init(role, user, path, command),
         Action::PrivateStorage { agent, bash, user } => {
-            airlock_vm_service::private_storage::initialize(&agent, &bash, &user)?;
+            airlock_vm_service::private_storage::initialize(&agent, &bash, &user).map(|_| ())
         }
-        Action::PrivateStorageCheck => {
-            airlock_vm_service::private_storage::observe()?;
-        }
-        Action::NetworkManagerState => network_state()?,
-        Action::Firewall { agent } => {
-            for family in ["ipv4", "ipv6"] {
-                let file = if family == "ipv6"
-                    && text(Command::new("qubesdb-read").arg("/qubes-ip6")).is_err()
-                    && text(Command::new("qubesdb-read").arg("/qubes-netvm-gateway6")).is_err()
-                {
-                    "qubes-ipv6-disabled.nft".to_owned()
-                } else {
-                    format!("qubes-{family}.nft")
-                };
-                let rules = agent.join("etc/qubes").join(file);
-                ensure!(rules.is_file(), "upstream firewall rules are missing");
-                run(Command::new("nft").arg("-f").arg(rules))?;
-            }
-        }
-        Action::NetworkHook {
-            dnat,
-            interface: _,
-            event,
-        } => {
-            if event.is_some_and(|event| {
-                ["up", "vpn-up", "vpn-down", "dhcp4-change"].contains(&event.as_str())
-            }) {
-                // NetworkManager hooks deliberately return success; upstream DNAT exit 100 means no proxy refresh.
-                let status = Command::new(dnat).status();
-                if !status.is_ok_and(|status| status.code() == Some(100)) {
-                    let _ = Command::new("systemctl")
-                        .args(["--no-block", "try-restart", "qubes-updates-proxy.service"])
-                        .status();
-                }
-            }
-        }
-        Action::ExternalIp { interface, event } => match event.as_deref() {
-            Some("up") => {
-                let interface = interface.context("interface missing for up event")?;
-                let addresses = text(Command::new("ip").args(["addr", "show", "dev", &interface]))
-                    .unwrap_or_default()
-                    .lines()
-                    .filter(|line| line.contains("inet"))
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                run(Command::new("qubesdb-write").args(["/qubes-netvm-external-ip", &addresses]))?;
-            }
-            Some("down") => {
-                run(Command::new("qubesdb-write").args(["/qubes-netvm-external-ip", ""]))?
-            }
-            _ => {}
-        },
-        Action::ExistingUplinks => {
-            for entry in fs::read_dir("/sys/class/net")? {
-                let entry = entry?;
-                let interface = entry.file_name();
-                let interface = interface.to_string_lossy();
-                if interface.starts_with("vif") {
-                    continue;
-                }
-                if fs::canonicalize(entry.path().join("device/driver"))
-                    .ok()
-                    .and_then(|path| path.file_name().map(|name| name == "vif"))
-                    .unwrap_or(false)
-                {
-                    run(Command::new("systemctl").args([
-                        "start",
-                        &format!("qubes-network-uplink@{interface}.service"),
-                    ]))?;
-                }
-            }
-        }
-        Action::TailscaleUp => tailscale()?,
-        Action::TailscaleUpLocal => tailscale_local()?,
+        Action::PrivateStorageCheck => airlock_vm_service::private_storage::observe().map(|_| ()),
+        Action::NetworkManagerState => network::network_state(),
+        Action::Firewall { agent } => network::firewall(agent),
+        Action::NetworkHook { dnat, event, .. } => network::network_hook(dnat, event),
+        Action::ExternalIp { interface, event } => network::external_ip(interface, event),
+        Action::ExistingUplinks => network::existing_uplinks(),
+        Action::TailscaleUp => network::tailscale(),
+        Action::TailscaleUpLocal => network::tailscale_local(),
     }
-    Ok(())
 }
 
 #[cfg(test)]
