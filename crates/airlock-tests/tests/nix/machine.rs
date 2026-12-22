@@ -328,19 +328,21 @@ fn capture_connections_control_contracts_policy_and_authorization() -> Result<()
                 .as_str()
                 .unwrap()
         )?,
-        json!({"sources":["sys-gui"]})
+        json!({"sources":["sys-gui"],"open_sources":["sys-gui"]})
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(
             nix.generated.join("complete/connections.json")
         )?)?,
-        json!({"screenCapture":[{"source":"sys-gui","target":"usr-home"}]})
+        json!({"screenCapture":[{"source":"sys-gui","target":"usr-home","allow_open":true}]})
     );
 
     for (index, overrides) in [
         json!({"captureTarget":"usr-other"}),
         json!({"senderContract":"{\"target\":\"usr-other\"}"}),
         json!({"receiverContract":"{\"sources\":[\"other-gui\"]}"}),
+        // The USB profile explicitly grants opening. Import alone is a different contract.
+        json!({"receiverContract":"{\"sources\":[\"sys-gui\"]}"}),
         json!({"desktopSession":"xfce"}),
         json!({"gnomeEnabled":false}),
     ]
