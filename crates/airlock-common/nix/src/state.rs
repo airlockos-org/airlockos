@@ -60,6 +60,16 @@ pub fn read_json<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<T> {
 }
 
 fn read_file_json<T: DeserializeOwned>(file: &File, path: &Path, limit: u64) -> Result<T> {
+    parse_json(&read_bytes(file, path, limit)?, path)
+}
+
+/// Preserve the original bytes of a bounded regular file for independent hashing and validation.
+pub(crate) fn read_record(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let file = open_file(path, OFlags::RDONLY, Mode::empty())?;
+    read_bytes(&file, path, limit)
+}
+
+fn read_bytes(file: &File, path: &Path, limit: u64) -> Result<Vec<u8>> {
     let read_limit = limit.checked_add(1).ok_or(Error::InvalidField {
         field: "record limit",
         expected: "a byte limit smaller than u64::MAX",
@@ -76,7 +86,7 @@ fn read_file_json<T: DeserializeOwned>(file: &File, path: &Path, limit: u64) -> 
         });
     }
 
-    parse_json(&bytes, path)
+    Ok(bytes)
 }
 
 /// Parse one complete record without ambiguous duplicate keys, including in

@@ -244,3 +244,35 @@ fn resolution_cannot_add_vm_policy_or_host_actions() {
     host["plan"]["live_actions"] = json!([{"type":"unrequested-action"}]);
     reject(topology(), host);
 }
+
+#[test]
+fn evaluated_record_digest_preserves_sorted_keys_escapes_and_spacing() {
+    let record = json!({"β": [true, -7, null, {}, []], "a": {"message": "café\n\"🚀\\"}});
+    let expected =
+        br#"{"a": {"message": "caf\u00e9\n\"\ud83d\ude80\\"}, "\u03b2": [true, -7, null, {}, []]}"#;
+    assert_eq!(record_digest(&record).unwrap(), content_hash(expected));
+}
+
+#[test]
+fn candidate_reads_preserve_exact_bytes_and_reject_redirected_or_oversized_members() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for name in ["manifest.json", "topology.json", "system.json"] {
+        std::fs::write(dir.join(name), b" { } \n").unwrap();
+    }
+    assert_eq!(CandidateDocuments::read(dir).unwrap().system, b" { } \n");
+
+    let path = dir.join("system.json");
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("manifest.json", &path).unwrap();
+    assert!(CandidateDocuments::read(dir).is_err());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(matches!(
+        CandidateDocuments::read(dir),
+        Err(airlock_nix_core::Error::RecordTooLarge { .. })
+    ));
+}

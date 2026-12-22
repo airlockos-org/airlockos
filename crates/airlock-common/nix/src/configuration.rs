@@ -10,10 +10,9 @@ use crate::{
 use airlock_machine_planning::validation as verified;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+
 use std::{
     collections::BTreeMap,
-    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -29,6 +28,10 @@ pub const CANDIDATE_MEMBERS: &[&str] = &[
 
 /// Required files exported even when the validator omits the prepared source.
 pub const REQUIRED_CANDIDATE_MEMBERS: &[&str] = CANDIDATE_MEMBERS.split_last().unwrap().1;
+
+mod digest;
+
+pub use digest::{content_hash, file_hash, record_digest};
 
 mod inputs;
 
@@ -108,26 +111,12 @@ pub struct CandidateDocuments {
 impl CandidateDocuments {
     /// Read bounded documents from a private extracted snapshot, preserving the exact bytes being hashed.
     pub fn read(directory: &Path) -> Result<Self> {
-        fn read(path: &Path) -> Result<Vec<u8>> {
-            let input = std::fs::File::open(path)
-                .map_err(|e| crate::error::io_error("open configuration document", path, e))?;
-            let mut bytes = Vec::new();
-            input
-                .take(16 * 1024 * 1024 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|e| crate::error::io_error("read configuration document", path, e))?;
-            if bytes.len() > 16 * 1024 * 1024 {
-                return Err(Error::RecordTooLarge {
-                    path: path.to_owned(),
-                    limit: 16 * 1024 * 1024,
-                });
-            }
-            Ok(bytes)
-        }
+        const DOCUMENT_LIMIT: u64 = 16 * 1024 * 1024;
+        let read = |name: &str| crate::state::read_record(&directory.join(name), DOCUMENT_LIMIT);
         Ok(Self {
-            manifest: read(&directory.join("manifest.json"))?,
-            topology: read(&directory.join("topology.json"))?,
-            system: read(&directory.join("system.json"))?,
+            manifest: read("manifest.json")?,
+            topology: read("topology.json")?,
+            system: read("system.json")?,
         })
     }
 }
@@ -140,82 +129,6 @@ pub struct CandidateFiles {
     pub bundle: ConfigurationHash,
     /// Actual optional generated archive digest.
     pub prepared: Option<ConfigurationHash>,
-}
-
-// Match Python json.dumps(sort_keys=True), including separators and ASCII escapes.
-// Existing protected review fingerprints and generation history use that encoding.
-fn python_json(value: &Value) -> std::result::Result<String, serde_json::Error> {
-    fn string(s: &str) -> std::result::Result<String, serde_json::Error> {
-        let encoded = serde_json::to_string(s)?;
-        let mut out = String::new();
-        for c in encoded.chars() {
-            if c.is_ascii() {
-                out.push(c)
-            } else {
-                let mut units = [0u16; 2];
-                for u in c.encode_utf16(&mut units) {
-                    out.push_str(&format!("\\u{u:04x}"));
-                }
-            }
-        }
-        Ok(out)
-    }
-    Ok(match value {
-        Value::String(s) => string(s)?,
-        Value::Array(a) => format!(
-            "[{}]",
-            a.iter()
-                .map(python_json)
-                .collect::<std::result::Result<Vec<_>, _>>()?
-                .join(", ")
-        ),
-        Value::Object(o) => {
-            let sorted: std::collections::BTreeMap<_, _> = o.iter().collect();
-            format!(
-                "{{{}}}",
-                sorted
-                    .into_iter()
-                    .map(|(k, v)| Ok(format!("{}: {}", string(k)?, python_json(v)?)))
-                    .collect::<std::result::Result<Vec<_>, serde_json::Error>>()?
-                    .join(", ")
-            )
-        }
-        _ => serde_json::to_string(value)?,
-    })
-}
-
-/// Fingerprint an evaluated record with the established sorted, ASCII JSON encoding.
-pub fn record_digest(value: &Value) -> Result<ConfigurationHash> {
-    let canonical = python_json(value).map_err(|source| Error::Json {
-        path: "canonical configuration".into(),
-        source,
-    })?;
-    Ok(content_hash(canonical.as_bytes()))
-}
-
-/// Hash exactly the supplied bytes, without changing whitespace or JSON ordering.
-pub fn content_hash(bytes: &[u8]) -> ConfigurationHash {
-    format!("{hash:x}", hash = Sha256::digest(bytes))
-        .parse()
-        .expect("SHA-256 produces lowercase hexadecimal")
-}
-
-/// Stream an artifact digest; the caller must supply a stable, authenticated file snapshot.
-pub fn file_hash(path: &Path) -> Result<ConfigurationHash> {
-    let mut input = std::fs::File::open(path)
-        .map_err(|e| crate::error::io_error("open configuration artifact", path, e))?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 65536];
-    loop {
-        let count = input
-            .read(&mut buffer)
-            .map_err(|e| crate::error::io_error("hash configuration artifact", path, e))?;
-        if count == 0 {
-            break;
-        }
-        hash.update(&buffer[..count]);
-    }
-    format!("{hash:x}", hash = hash.finalize()).parse()
 }
 
 /// Keep correspondence failures distinguishable from transport errors.
