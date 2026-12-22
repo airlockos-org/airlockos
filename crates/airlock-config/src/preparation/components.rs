@@ -132,123 +132,12 @@ pub(crate) fn export(machine: &MachineSnapshot, directory: &Path, profile: &str)
     Ok(())
 }
 
-/// Nix fetcher values the native source projection can render without evaluating source.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum FetcherLiteral {
-    /// A textual fetcher argument.
-    Text(String),
-    /// A boolean fetcher option.
-    Flag(bool),
-    /// A signed Nix integer.
-    Integer(i64),
-}
+mod projection;
 
-/// Render the selected input as literal Rusix attributes.
-fn declaration(fields: BTreeMap<String, FetcherLiteral>) -> NixValue {
-    NixValue::record(fields.into_iter().map(|(key, value)| {
-        let literal = match value {
-            FetcherLiteral::Text(value) => NixValue::from(value),
-            FetcherLiteral::Flag(value) => NixValue::from(value),
-            FetcherLiteral::Integer(value) => NixValue::from(value),
-        };
-        (key, literal)
-    }))
-}
+#[cfg(test)]
+use projection::native_source;
 
-const NATIVE_INPUTS: [&str; 3] = ["nixpkgs", "nixpkgs-libvirt_10_5", "hermit-xen"];
-
-#[derive(Deserialize)]
-struct ProjectionNode {
-    // Nix's dependency edges keyed by input name.
-    #[serde(default)]
-    inputs: BTreeMap<String, LockInput>,
-    // Literal fetcher settings used to regenerate a native flake input declaration.
-    original: Option<BTreeMap<String, FetcherLiteral>>,
-}
-
-/// Describe only native compilation; no synthetic release revision or boot descriptor is created.
-fn native_flake(
-    lock: &FlakeLock<Value>,
-    application: &str,
-) -> Result<(String, BTreeMap<String, String>)> {
-    let root = ProjectionNode::deserialize(
-        lock.nodes
-            .get(&lock.root)
-            .ok_or("dependency lock lacks root")?,
-    )?;
-    let mut inputs = Vec::new();
-    let mut bindings = BTreeMap::new();
-    for name in NATIVE_INPUTS {
-        let Some(LockInput::Direct(id)) = root.inputs.get(name) else {
-            return Err("native inputs require a broader follows context".into());
-        };
-        let node = ProjectionNode::deserialize(lock.nodes.get(id).ok_or("missing lock node")?)?;
-        inputs.push((
-            name,
-            declaration(
-                node.original
-                    .ok_or("missing original flake input declaration")?,
-            ),
-        ));
-        bindings.insert(name.into(), id.clone());
-    }
-    let outputs = NixValue::function_attrs(
-        ["self", "nixpkgs", "nixpkgs-libvirt_10_5", "hermit-xen"],
-        |args| {
-            let source = args.clone().select("self");
-            let builders = NixValue::builtin("import").call(
-                nix_text!("{source}/builders.nix", source = source.clone()),
-            ).select("builders").call(nix_record! {
-                "nixpkgs": args.clone().select("nixpkgs"),
-                "nixpkgsLibvirt105Source": args.clone().select("nixpkgs-libvirt_10_5").to_text(),
-                "nixosQubesSource": nix_text!("{source}/apps/vendor/nixos-qubes", source = source.clone()),
-                "airlockSupport": source.clone(),
-                "airlockAppsSource": nix_text!("{source}/apps", source = source),
-                "hermitXen": args.select("hermit-xen"),
-            });
-            (
-                Vec::<(&str, NixValue)>::new(),
-                nix_record! {
-                    "packages": nix_record! { "x86_64-linux": nix_record! {
-                        "default": builders.select("mkHermitApplication").call(application),
-                    } },
-                },
-            )
-        },
-    );
-    let source = crate::compile(
-        Config::new()
-            .set_dynamic("inputs", NixValue::record(inputs))
-            .set_dynamic("outputs", outputs),
-    )
-    .map_err(|error| error.render(Path::new(".")))?
-    .source;
-    Ok((source, bindings))
-}
-
-/// Copy the explicitly bounded native source projection from the verified private capture.
-fn native_source(machine: &Path, destination: &Path, members: &[String]) -> Result<()> {
-    if members.is_empty() {
-        return Err("candidate lacks an explicit native source boundary".into());
-    }
-    fs::create_dir_all(destination)?;
-    fs::copy(
-        captured_path(machine, Path::new("generated/component-builders.nix"))?,
-        destination.join("builders.nix"),
-    )?;
-    // These package overlays form the same Nixpkgs fixed point as production.
-    // Unused application recipes remain lazy; do not substitute a different package set.
-    for member in members {
-        let from = captured_path(machine, &Path::new("generated/crate2nix").join(member))?;
-        mirror(&from, &destination.join("apps").join(member))?;
-    }
-    Ok(())
-}
-
-/// Read only through actual directories in the private capture. Mirroring preserves
-/// nested symlinks as data, but its source directory must never itself resolve outside
-/// the capture. Scoped inputs with such aliases use the broad, unchanged snapshot.
+/// Reject aliases and traversal through symlinks at every level of the private capture.
 fn captured_path(root: &Path, relative: &Path) -> Result<PathBuf> {
     let mut path = root.to_owned();
     for part in relative.components() {
@@ -263,28 +152,13 @@ fn captured_path(root: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Prepare store-backed component roots from a published source artifact after approval.
-/// `nix` supplies the caller's existing configured private-store command. Lock projection
-/// is delegated to upstream Nix; new locked source identities force a broad fallback.
-/// A complete verified private copy is consumed, never a subsequently reread checkout.
-/// Keep the result alive until all consumers have finished. No systems are built here.
-pub fn prepare(
+fn capture_source(
     source: &Path,
-    state: &Path,
+    capture: &Path,
     profile: &str,
-    nix: &impl Fn() -> Command,
-) -> Result<Prepared> {
-    if !matches!(profile, "usb-lab" | "qemu-lab") {
-        return Err("unsupported component profile".into());
-    }
-    let source = fs::canonicalize(source)?;
-    let lease = cache::lease(source.parent().ok_or("source lacks cache parent")?, &source)?;
-    fs::create_dir_all(state)?;
-    let capture = tempfile::Builder::new()
-        .prefix("component-inputs-")
-        .tempdir_in(state)?;
-    let captured = capture.path().join("snapshot");
-    mirror(&source, &captured)?;
+) -> Result<(PathBuf, BTreeMap<String, Spec>)> {
+    let captured = capture.join("snapshot");
+    mirror(source, &captured)?;
     let receipt_bytes = fs::read(captured_path(
         &captured,
         Path::new("airlock-prepared.json"),
@@ -322,86 +196,122 @@ pub fn prepare(
         )?,
         256 * 1024,
     )?;
+    validate_graph(&specs)?;
+    Ok((machine, specs))
+}
+
+fn validate_graph(specs: &BTreeMap<String, Spec>) -> Result<()> {
     if specs.len() > MAX_GUESTS + 1 {
         return Err("machine exceeds the component evaluation budget".into());
     }
-    let lock_path = captured_path(&machine, Path::new("flake.lock"))?;
-    let lock_bytes = fs::read(&lock_path)?;
+
+    let host = specs.get("dom0").ok_or("missing host component")?;
+    if !matches!(host.scope, Scope::FullSnapshot) {
+        return Err("host requires a full source snapshot".into());
+    }
+    let guests = host
+        .dependencies
+        .iter()
+        .map(GuestName::as_str)
+        .collect::<BTreeSet<_>>();
+    if guests.len() != host.dependencies.len()
+        || guests.len() + 1 != specs.len()
+        || !guests.iter().all(|name| {
+            specs
+                .get(*name)
+                .is_some_and(|guest| guest.dependencies.is_empty())
+        })
+    {
+        return Err("invalid host or guest component dependencies".into());
+    }
+    Ok(())
+}
+
+fn evaluator_identity(nix: &impl Fn() -> Command) -> Result<String> {
     let invocation = nix();
     let program = Path::new(invocation.get_program());
     if !program.is_absolute() {
         return Err("component preparation requires an absolute Nix executable".into());
     }
     let version = String::from_utf8(output(nix().arg("--version"))?)?;
-    let evaluator = format!(
+    Ok(format!(
         "{program} {arguments:?}: {version}",
         program = fs::canonicalize(program)?.display(),
         arguments = invocation.get_args().collect::<Vec<_>>(),
         version = version.trim()
-    );
+    ))
+}
+
+fn root_input(
+    path: &Path,
+    capture: &Path,
+    name: &str,
+    nix: &impl Fn() -> Command,
+) -> Result<StorePath> {
+    let stored: StorePath = String::from_utf8(output(
+        nix()
+            .args(["store", "add-path", "--name", "airlock-component-inputs"])
+            .arg(path),
+    )?)?
+    .trim()
+    .parse()?;
+    output(
+        nix()
+            // A bare directory installable would evaluate its default package.
+            // Root the already-added source object itself, without loading a flake.
+            .args(["build", "--impure", "--expr"])
+            .arg(
+                rusix::compile_value(NixValue::builtin("storePath").call(stored.as_str()))
+                    .map_err(|error| error.render(Path::new(".")))?
+                    .source,
+            )
+            .arg("--out-link")
+            .arg(capture.join(format!("root-{name}"))),
+    )?;
+    Ok(stored)
+}
+
+/// Prepare store-backed component roots from a published source artifact after approval.
+/// `nix` supplies the caller's existing configured private-store command. Lock projection
+/// is delegated to upstream Nix; new locked source identities force a broad fallback.
+/// A complete verified private copy is consumed, never a subsequently reread checkout.
+/// Keep the result alive until all consumers have finished. No systems are built here.
+pub fn prepare(
+    source: &Path,
+    state: &Path,
+    profile: &str,
+    nix: &impl Fn() -> Command,
+) -> Result<Prepared> {
+    if !matches!(profile, "usb-lab" | "qemu-lab") {
+        return Err("unsupported component profile".into());
+    }
+    let source = fs::canonicalize(source)?;
+    let lease = cache::lease(source.parent().ok_or("source lacks cache parent")?, &source)?;
+    fs::create_dir_all(state)?;
+    let capture = tempfile::Builder::new()
+        .prefix("component-inputs-")
+        .tempdir_in(state)?;
+    let (machine, specs) = capture_source(&source, capture.path(), profile)?;
+    let lock_path = captured_path(&machine, Path::new("flake.lock"))?;
+    let lock_bytes = fs::read(&lock_path)?;
+    let evaluator = evaluator_identity(nix)?;
     let mut roots = BTreeMap::new();
     let mut stored_paths: BTreeMap<PathBuf, StorePath> = BTreeMap::new();
     for (name, spec) in specs {
-        if name != "dom0" {
-            let _: GuestName = name.parse()?;
-        }
         let mut scope = spec.scope;
         let mut path = machine.clone();
         let mut reason = "Full captured source: arbitrary Nix imports, absence checks and authoring/recovery inputs are preserved".to_owned();
         if let Scope::Hermit { application } = &scope {
             let native = capture.path().join(format!("native-{name}"));
-            let attempt = || -> Result<()> {
-                native_source(&machine, &native, &spec.members)?;
-                let lock: FlakeLock<Value> = serde_json::from_slice(&lock_bytes)?;
-                let (flake, bindings) = native_flake(&lock, application)?;
-                fs::write(native.join("flake.nix"), flake)?;
-                // Nix retains matching locked entries and prunes unused inputs itself.
-                output(
-                    nix()
-                        .args(["flake", "lock", "--offline", "--reference-lock-file"])
-                        .arg(&lock_path)
-                        .arg("--output-lock-file")
-                        .arg(native.join("flake.lock"))
-                        .arg(format!("path:{path}", path = native.display())),
-                )?;
-                let projected: FlakeLock<Value> =
-                    serde_json::from_slice(&fs::read(native.join("flake.lock"))?)?;
-                let root = lock.root.as_str();
-                let observed_root = projected.root.as_str();
-                let mut expected_root_node = lock.nodes[root].clone();
-                expected_root_node["inputs"] = serde_json::to_value(bindings)?;
-                // Compare complete retained nodes, including their dependency edges and
-                // follows paths. A mere set of allowed source hashes would miss rewiring.
-                let observed = &projected.nodes;
-                let observed_root_node = observed
-                    .get(observed_root)
-                    .ok_or("projected root node missing")?;
-                let encode = |nodes: &BTreeMap<String, Value>, root: &str| -> Result<Vec<String>> {
-                    nodes
-                        .iter()
-                        .filter(|(name, _)| name.as_str() != root)
-                        .map(|entry| Ok(serde_json::to_string(&entry)?))
-                        .collect()
-                };
-                let expected_nodes = encode(&lock.nodes, root)?;
-                let observed_nodes = encode(observed, observed_root)?;
-                if !airlock_machine_planning::lock_projection::matches(
-                    &serde_json::to_string(&(root, expected_root_node))?,
-                    &serde_json::to_string(&(observed_root, observed_root_node))?,
-                    &expected_nodes
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>(),
-                    &observed_nodes
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>(),
-                ) {
-                    return Err("Nix changed reviewed lock bindings or dependency nodes".into());
-                }
-                Ok(())
-            };
-            match attempt() {
+            match projection::project(
+                &machine,
+                &native,
+                &spec.members,
+                application,
+                &lock_path,
+                &lock_bytes,
+                nix,
+            ) {
                 Ok(()) => {
                     path = native;
                     reason = "Explicit native crate, lock and overlay projection; release provenance remains outside compilation".into();
@@ -415,26 +325,7 @@ pub fn prepare(
         let stored = if let Some(stored) = stored_paths.get(&path) {
             stored.clone()
         } else {
-            let stored: StorePath = String::from_utf8(output(
-                nix()
-                    .args(["store", "add-path", "--name", "airlock-component-inputs"])
-                    .arg(&path),
-            )?)?
-            .trim()
-            .parse()?;
-            output(
-                nix()
-                    // A bare directory installable would evaluate its default package.
-                    // Root the already-added source object itself, without loading a flake.
-                    .args(["build", "--impure", "--expr"])
-                    .arg(
-                        rusix::compile_value(NixValue::builtin("storePath").call(stored.as_str()))
-                            .map_err(|error| error.render(Path::new(".")))?
-                            .source,
-                    )
-                    .arg("--out-link")
-                    .arg(capture.path().join(format!("root-{name}"))),
-            )?;
+            let stored = root_input(&path, capture.path(), &name, nix)?;
             stored_paths.insert(path, stored.clone());
             stored
         };
@@ -764,6 +655,40 @@ mod tests {
     }
 
     /// Publish the minimal receipt boundary without invoking Git or Nix.
+    #[test]
+    fn component_graph_requires_a_full_host_and_exact_guest_membership() -> Result<()> {
+        let full = || Spec {
+            scope: Scope::FullSnapshot,
+            dependencies: Vec::new(),
+            members: Vec::new(),
+        };
+        let guest: GuestName = "usr-home".parse()?;
+        let mut specs = BTreeMap::from([("dom0".into(), full()), ("usr-home".into(), full())]);
+        assert!(validate_graph(&specs).is_err());
+        specs
+            .get_mut("dom0")
+            .unwrap()
+            .dependencies
+            .push(guest.clone());
+        validate_graph(&specs)?;
+        specs
+            .get_mut("usr-home")
+            .unwrap()
+            .dependencies
+            .push(guest.clone());
+        assert!(validate_graph(&specs).is_err());
+        specs.get_mut("usr-home").unwrap().dependencies.clear();
+        specs.get_mut("dom0").unwrap().dependencies.push(guest);
+        assert!(validate_graph(&specs).is_err());
+        let host = specs.get_mut("dom0").unwrap();
+        host.dependencies.pop();
+        host.scope = Scope::Hermit {
+            application: "clipboard".into(),
+        };
+        assert!(validate_graph(&specs).is_err());
+        Ok(())
+    }
+
     fn fixture(directory: &Path) -> Result<PathBuf> {
         let staging = directory.join("staging");
         fs::create_dir(&staging)?;

@@ -516,6 +516,62 @@ fn provenance(
     Ok(observed)
 }
 
+/// One descriptor, with an optional independent native compilation stage.
+struct GuestBuild<'a> {
+    /// Validated guest identity in host assembly order.
+    name: &'a GuestName,
+    /// Projected source only when the verified lock projection succeeded.
+    native: Option<&'a Root>,
+}
+
+impl GuestBuild<'_> {
+    fn native_key(&self) -> String {
+        format!("native-{name}", name = self.name)
+    }
+    fn descriptor_key(&self) -> String {
+        format!("guest-{name}", name = self.name)
+    }
+
+    fn realize(
+        &self,
+        nix: &Nix<'_>,
+        cache: &mut Cache<'_>,
+        host: &Root,
+        evidence: &mut BTreeMap<String, Saved>,
+    ) -> Result<Saved> {
+        let native = if let Some(root) = self.native {
+            let result = stage(
+                nix,
+                cache,
+                &self.native_key(),
+                root,
+                "packages.x86_64-linux.default",
+                None,
+            )?;
+            let recipe = result.recipe.clone();
+            evidence.insert(result.name.clone(), result);
+            Some(recipe)
+        } else {
+            None
+        };
+        // Native compilation is independent; topology and release provenance are
+        // still derived from the current full reviewed source by its constructor.
+        let args = Arguments::Guest {
+            profile: &host.profile,
+            name: self.name,
+            native,
+        };
+        stage(
+            nix,
+            cache,
+            &self.descriptor_key(),
+            host,
+            "airlock.buildGuestComponent",
+            Some(&args),
+        )
+    }
+}
+
 /// Build a machine from the prepared roots, retaining completed stages through interruption.
 /// One operation lock admits one evaluator at a time. A release is returned only
 /// after every declared guest and the final host recipe have realized successfully.
@@ -541,21 +597,22 @@ pub fn build(request: Request<'_>) -> Result<StorePath> {
         .get("dom0")
         .context("prepared source has no host component")?;
     let identity = provenance(&nix, host, request.expected)?;
-    let guests: BTreeSet<_> = host.dependencies.iter().map(GuestName::as_str).collect();
-    ensure!(
-        guests.len() <= MAX_GUESTS
-            && !guests.contains("dom0")
-            && guests.len() == host.dependencies.len()
-            && guests.len() + 1 == roots.len()
-            && guests.iter().all(|name| roots.contains_key(*name)),
-        "host component has missing, duplicate or excessive guest dependencies"
-    );
-
+    let guests = host
+        .dependencies
+        .iter()
+        .map(|name| {
+            let root = roots.get(name.as_str()).context("missing prepared guest")?;
+            Ok(GuestBuild {
+                name,
+                native: matches!(root.scope, Scope::Hermit { .. }).then_some(root),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut wanted = BTreeSet::from(["dom0".to_owned()]);
-    for name in &guests {
-        wanted.insert(format!("guest-{name}"));
-        if matches!(roots[*name].scope, Scope::Hermit { .. }) {
-            wanted.insert(format!("native-{name}"));
+    for guest in &guests {
+        wanted.insert(guest.descriptor_key());
+        if guest.native.is_some() {
+            wanted.insert(guest.native_key());
         }
     }
     let mut cache = Cache::open(
@@ -566,40 +623,10 @@ pub fn build(request: Request<'_>) -> Result<StorePath> {
     )?;
     let mut evidence = BTreeMap::new();
     let mut descriptors = BTreeMap::new();
-    for name in &host.dependencies {
+    for guest in guests {
         operation.check_path()?;
-        let root = &roots[name.as_str()];
-        let native = if matches!(root.scope, Scope::Hermit { .. }) {
-            let result = stage(
-                &nix,
-                &mut cache,
-                &format!("native-{name}"),
-                root,
-                "packages.x86_64-linux.default",
-                None,
-            )?;
-            let recipe = result.recipe.clone();
-            evidence.insert(result.name.clone(), result);
-            Some(recipe)
-        } else {
-            None
-        };
-        // Native compilation is independent; topology and release provenance are
-        // still derived from the current full reviewed source by its constructor.
-        let args = Arguments::Guest {
-            profile: request.profile,
-            name,
-            native,
-        };
-        let result = stage(
-            &nix,
-            &mut cache,
-            &format!("guest-{name}"),
-            host,
-            "airlock.buildGuestComponent",
-            Some(&args),
-        )?;
-        descriptors.insert(name, result.recipe.clone());
+        let result = guest.realize(&nix, &mut cache, host, &mut evidence)?;
+        descriptors.insert(guest.name, result.recipe.clone());
         evidence.insert(result.name.clone(), result);
     }
 
