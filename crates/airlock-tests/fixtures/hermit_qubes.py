@@ -90,6 +90,8 @@ with tempfile.TemporaryDirectory() as directory, asyncio.Runner() as runner:
                 if disk is not None:
                     volume = vm.volumes["volatile"]
                     runner.run(volume.start())
+            if "scratch_before_xml" in request:
+                vm.features["airlock-hermit-scratch"] = json.dumps(request["scratch_before_xml"])
             reply["xml"] = vm.create_config_file()
             if disk is not None:
                 reply["scratch"] = {"size": volume.size, "ephemeral": volume.ephemeral,

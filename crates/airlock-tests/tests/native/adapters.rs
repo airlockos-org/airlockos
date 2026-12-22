@@ -126,6 +126,19 @@ fn hermit_uses_upstream_qubes_objects() -> Result<()> {
         assert!(observe(&request)?["error"].is_string());
     }
     request.as_object_mut().unwrap().remove("volume_overrides");
+    request["scratch_before_xml"] = json!({"bytes": 32 * 1024 * 1024});
+    let changed = observe(&request)?;
+    assert!(
+        changed["error"]
+            .as_str()
+            .unwrap()
+            .contains("scratch contract changed during boot")
+    );
+    assert!(changed["xml"].is_null());
+    request
+        .as_object_mut()
+        .unwrap()
+        .remove("scratch_before_xml");
     request["scratch_after_stop"] = json!({"bytes": 32 * 1024 * 1024});
     let resized = observe(&request)?;
     assert!(resized["error"].is_null(), "{resized}");
