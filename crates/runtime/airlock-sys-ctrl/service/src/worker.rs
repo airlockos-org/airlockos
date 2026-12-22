@@ -153,10 +153,40 @@ fn record_worker_error(store: &StateStore, job: &mut JobSnapshot, error: &Error)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::approved_apply;
     use airlock_nix_core::job::Handoff;
     use serde_json::json;
 
-    use crate::fixtures::approved_apply;
+    #[test]
+    fn plan_finishes_only_after_lease_acknowledgement() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = StateStore::initialize(root.path())?;
+        let mut job = crate::fixtures::approved(crate::protocol::Action::MachinePlan)?;
+        let planned = || -> Result<Completion> {
+            let plan = serde_json::from_value(
+                json!({"plan":airlock_machine_core::model::Plan::default()}),
+            )?;
+            Ok(Completion::Planned(Box::new(plan)))
+        };
+        let result = finish_preparation(&store, &mut job, planned(), || {
+            Err(Error::Message("no acknowledgement".into()))
+        });
+        assert!(result.is_err());
+        assert_eq!(job.status(), JobStatus::Building);
+        assert!(job.result().is_none());
+
+        finish_preparation(&store, &mut job, planned(), || Ok(()))?;
+        let record = store.record::<JobSnapshot>(
+            records::key(&records::job_key(job.request_id()))?,
+            records::LIMIT,
+        )?;
+        let snapshot = record.read()?;
+        let saved = snapshot.value().unwrap();
+        assert_eq!(saved.status(), JobStatus::Planned);
+        assert!(saved.handoff().is_none());
+        assert!(matches!(saved.result(), Some(Outcome::Planned(_))));
+        Ok(())
+    }
 
     #[test]
     fn cleanup_is_required_even_after_failure() -> Result<()> {

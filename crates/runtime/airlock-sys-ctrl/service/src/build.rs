@@ -193,6 +193,5 @@ pub(crate) fn guest(
     grant.check(lock)?;
     let receipt = local::guest(profile, target)?;
     receipt.check_transfer(target, &grant.header().source())?;
-    grant.check(lock)?;
     Ok(receipt)
 }

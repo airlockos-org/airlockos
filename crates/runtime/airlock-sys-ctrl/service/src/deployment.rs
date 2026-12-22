@@ -50,8 +50,8 @@ pub(super) fn execute(
 ) -> Result<Completion> {
     let mut dispatch = Dispatch { store, job };
     let profile = build::profile()?;
-    grant.check(lock)?;
     if grant.header().action.is_machine() {
+        grant.check(lock)?;
         if grant.header().action != Action::MachineBuild
             && let Some(request) = firewall_settings::request(grant)?
         {

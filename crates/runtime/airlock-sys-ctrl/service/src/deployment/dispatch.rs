@@ -175,9 +175,16 @@ mod tests {
             store: &store,
             job: &mut job,
         };
-        let result=dispatch.apply(
-            ||Ok(serde_json::from_value(json!({"unit":"airlock-machine-deploy-123-456","plan":DeploymentPlan::default()}))?),
-            |_|Err(Error::Message("scope exceeded".into())), None, |_|panic!());
+        let started = serde_json::from_value(json!({
+            "unit": "airlock-machine-deploy-123-456",
+            "plan": DeploymentPlan::default()
+        }))?;
+        let result = dispatch.apply(
+            || Ok(started),
+            |_| Err(Error::Message("scope exceeded".into())),
+            None,
+            |_| panic!("unchecked report"),
+        );
         assert!(result.is_err());
         assert!(dispatch.job.needs_reconciliation());
         assert!(dispatch.job.result().is_none());
