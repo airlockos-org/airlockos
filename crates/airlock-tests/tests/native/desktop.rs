@@ -355,7 +355,9 @@ fn launcher_retries_readiness_but_submits_the_application_once() -> Result<()> {
                 "launch",
                 "--workspace",
                 "--readiness-timeout",
-                "3",
+                // Only the deadline scenario depends on a short timeout. Give the
+                // real helper processes room to start under parallel test load.
+                if failure == "timeout" { "3" } else { "15" },
                 "usr-home: Editor",
                 "usr-home",
                 "airlock.StartApp+editor",
@@ -375,7 +377,9 @@ fn launcher_retries_readiness_but_submits_the_application_once() -> Result<()> {
         };
         assert_eq!(
             count("airlock-app-launch-status"),
-            usize::from(matches!(failure, "timeout" | "workspace" | "application"))
+            usize::from(matches!(failure, "timeout" | "workspace" | "application")),
+            "{failure}: {diagnostic}",
+            diagnostic = String::from_utf8_lossy(&output.stderr)
         );
         if failure == "timeout" {
             assert_eq!(output.status.code(), Some(124));

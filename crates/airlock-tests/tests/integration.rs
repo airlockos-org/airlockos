@@ -29,7 +29,7 @@ mod nix;
 #[path = "native/adapters.rs"]
 mod adapters;
 
-#[path = "native/setup.rs"]
+#[path = "native/setup/mod.rs"]
 mod setup;
 
 #[path = "native/gpu.rs"]
@@ -110,13 +110,13 @@ mod setup_window;
 #[path = "native/configuration/mod.rs"]
 mod configuration;
 
-#[path = "native/workstation.rs"]
+#[path = "native/workstation/mod.rs"]
 mod workstation;
 
 #[path = "native/source_archives.rs"]
 mod source_archives;
 
-#[path = "native/image_seed.rs"]
+#[path = "native/image_seed/mod.rs"]
 mod image_seed;
 
 #[path = "native/controller.rs"]
