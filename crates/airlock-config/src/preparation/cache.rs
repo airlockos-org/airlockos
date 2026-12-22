@@ -1,7 +1,8 @@
 //! Retain prepared source used by builds or named evidence, and prune disposable snapshots.
 //! Locks and pins live beside artifacts so they never change the content-addressed trees.
 
-use super::Result;
+use super::{Inventory, Result};
+use airlock_nix_core::configuration::PreparedSourceReceipt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -66,6 +67,32 @@ pub(super) fn coordination(cache: &Path, exclusive: bool) -> Result<File> {
     Ok(lock)
 }
 
+/// Serialize identical publishers and acquire the tree's lease before releasing publication.
+pub(super) fn publish(
+    cache: &Path,
+    staging: tempfile::TempDir,
+    receipt: PreparedSourceReceipt,
+) -> Result<(PathBuf, Lease)> {
+    let bytes = serde_json::to_vec_pretty(&serde_json::to_value(&receipt)?)?;
+    let identity = format!("{hash:x}", hash = Sha256::digest(&bytes));
+    File::create_new(staging.path().join("airlock-prepared.json"))?.write_all(&bytes)?;
+    let destination = cache.join(identity);
+    let publication = lock_file(&cache.join(".publication.lock"))?;
+    publication.lock()?;
+
+    if destination.try_exists()? {
+        if fs::read(destination.join("airlock-prepared.json"))? != bytes {
+            return Err("prepared source identity collision".into());
+        }
+        Inventory::verify(&destination, &receipt)?;
+    } else {
+        fs::rename(staging.path(), &destination)?;
+    }
+
+    let lease = lease(cache, &destination)?;
+    Ok((destination, lease))
+}
+
 /// Accept only the lowercase SHA-256 directory names emitted by source preparation.
 fn identity(name: &str) -> bool {
     name.len() == 64
@@ -93,8 +120,6 @@ fn managed(tree: &Path) -> Result<bool> {
     if hash != name {
         return Ok(false);
     }
-
-    use airlock_nix_core::configuration::PreparedSourceReceipt;
 
     let Ok(data) = serde_json::from_slice::<PreparedSourceReceipt>(&bytes) else {
         return Ok(false);

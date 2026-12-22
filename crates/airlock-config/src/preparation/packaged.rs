@@ -1,7 +1,7 @@
 //! Reuse an image-built machine compiler only while its actual source inputs still match.
 //! The binary still snapshots the new approved checkout and emits fresh configuration.
 
-use super::{Result, digest};
+use super::{Inventory, Result, digest};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -207,8 +207,7 @@ pub(super) fn source(source: &Path, destination: &Path) -> Result<()> {
     } else {
         None
     };
-    let mut files = BTreeMap::new();
-    super::inventory(source, source, &mut files, &mut Default::default())?;
+    let files = Inventory::read(source)?.files;
     capture(source, destination, &files, inputs.as_ref())
 }
 
@@ -349,18 +348,10 @@ mod tests {
         fs::write(source.join("airlock-source.json"), "revision one")?;
         let embedded = std::collections::BTreeSet::from(["vms/embedded.nix".to_owned()]);
         let snapshot = |name: &str| -> Result<BTreeMap<String, String>> {
-            let mut inputs = BTreeMap::new();
-            super::super::inventory(&source, &source, &mut inputs, &mut Default::default())?;
+            let inputs = Inventory::read(&source)?.files;
             let destination = fixture.path().join(name);
             capture(&source, &destination, &inputs, Some(&embedded))?;
-            let mut output = BTreeMap::new();
-            super::super::inventory(
-                &destination,
-                &destination,
-                &mut output,
-                &mut Default::default(),
-            )?;
-            Ok(output)
+            Ok(Inventory::read(&destination)?.files)
         };
         let first = snapshot("first")?;
         assert!(first.contains_key("Cargo.toml"));

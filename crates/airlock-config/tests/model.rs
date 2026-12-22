@@ -1008,12 +1008,42 @@ fn preparation_separates_source_and_rejects_changed_artifacts() {
     assert!(!source.join("flake.nix").exists());
     assert!(first.join("airlock-prepared.json").is_file());
 
+    // A generated receipt cannot be supplied by the emitter or redirect its writes.
+    let sentinel = directory.path().join("sentinel");
+    std::fs::write(&sentinel, "original").unwrap();
+    let collision = airlock_config::preparation::prepare(source, cache, |tree| {
+        std::os::unix::fs::symlink(&sentinel, tree.join("airlock-prepared.json"))?;
+        Ok(())
+    });
+    assert!(collision.is_err());
+    assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "original");
+
+    let reuse = || airlock_config::preparation::reuse_leased(source, cache, &first);
+    drop(reuse().unwrap());
+    std::fs::create_dir(first.join("extra")).unwrap();
+    assert!(reuse().is_err());
+    std::fs::remove_dir(first.join("extra")).unwrap();
+
     std::fs::write(first.join("flake.nix"), "changed artifact").unwrap();
     assert!(airlock_config::preparation::prepare(source, cache, emit).is_err());
 
-    std::fs::write(source.join("declarations.rs"), "// edited source").unwrap();
+    let raced = airlock_config::preparation::prepare(source, cache, |tree| {
+        emit(tree)?;
+        std::fs::write(source.join("declarations.rs"), "// edited source")?;
+        Ok(())
+    });
+    assert!(raced.unwrap_err().to_string().contains("source changed"));
+
     let changed = airlock_config::preparation::prepare(source, cache, emit).unwrap();
     assert_ne!(changed, first);
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(changed.join(name)).unwrap()).unwrap()
+    };
+    let captured = read("airlock-source.json");
+    let prepared = read("airlock-prepared.json");
+    assert_eq!(prepared["revision"], captured["revision"]);
+    assert_eq!(prepared["dirty"], true);
+    assert_eq!(prepared["dirty"], captured["dirty"]);
 
     use airlock_config::preparation::cache;
     let active = cache::lease(cache, &first).unwrap();

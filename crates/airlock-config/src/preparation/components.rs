@@ -9,7 +9,7 @@
 //! The candidate compiler exports native compilation's explicit source catalogue;
 //! arbitrary Nix modules retain the full source rather than guessing their imports.
 
-use super::{Result, cache, inventory, mirror, output};
+use super::{Inventory, Result, cache, mirror, output};
 use crate::model::{GuestBackend, HermitApplication, MachineSnapshot};
 use airlock_nix_core::{
     flake_lock::{FlakeLock, LockInput},
@@ -169,19 +169,7 @@ fn capture_source(
     }
     let receipt: airlock_nix_core::configuration::PreparedSourceReceipt =
         serde_json::from_slice(&receipt_bytes)?;
-    let mut files = BTreeMap::new();
-    let mut directories = BTreeSet::new();
-    inventory(&captured, &captured, &mut files, &mut directories)?;
-    files.remove("airlock-prepared.json");
-    if receipt.artifact_files.as_ref() != Some(&files) {
-        return Err("captured component source differs from the prepared receipt".into());
-    }
-    if receipt.artifact_directories.as_ref() != Some(&directories) {
-        return Err(
-            "captured directories differ from the receipt; prepare source with directory inventory"
-                .into(),
-        );
-    }
+    Inventory::verify(&captured, &receipt)?;
     let candidate = captured.join("airlock-machine");
     let machine = match fs::symlink_metadata(&candidate) {
         Ok(metadata) if metadata.is_dir() => candidate,
@@ -383,9 +371,10 @@ mod tests {
 
     /// Republish a disposable changed capture with an accurate inventory and receipt identity.
     fn publish(staging: &Path) -> Result<PathBuf> {
-        let mut files = BTreeMap::new();
-        let mut directories = BTreeSet::new();
-        inventory(staging, staging, &mut files, &mut directories)?;
+        let Inventory {
+            mut files,
+            directories,
+        } = Inventory::read(staging)?;
         files.remove("airlock-prepared.json");
         let mut receipt: Value =
             serde_json::from_slice(&fs::read(staging.join("airlock-prepared.json"))?)?;
@@ -694,9 +683,7 @@ mod tests {
         fs::create_dir(&staging)?;
         fs::create_dir(staging.join("empty"))?;
         fs::write(staging.join("input"), "approved bytes")?;
-        let mut files = BTreeMap::new();
-        let mut directories = BTreeSet::new();
-        inventory(&staging, &staging, &mut files, &mut directories)?;
+        let Inventory { files, directories } = Inventory::read(&staging)?;
         let receipt = serde_json::to_vec(&json!({
             "schema":"airlock.prepared-source.v1", "artifact_files":files,
             "artifact_directories":directories,
