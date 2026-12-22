@@ -62,6 +62,123 @@ pub enum Application {
     PrepareRuntime,
 }
 
+/// Executables requiring runtime tools own their wrapper and binary name together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    /// Installed without a per-executable wrapper, under this Cargo binary name.
+    Plain(&'static str),
+    Development,
+    ControllerGui,
+    VmService,
+    Usb,
+    ImageCheck,
+    PrepareRuntime,
+}
+
+impl Target {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Plain(name) => name,
+            Self::Usb => "airlock-usb",
+            Self::ImageCheck => "airlock-image-check",
+            Self::PrepareRuntime => "airlock-prepare-runtime",
+            Self::ControllerGui => "airlock-sys-ctrl-gui",
+            Self::VmService => "airlock-vm-service",
+            Self::Development => "airlock-dev",
+        }
+    }
+    /// Wrap each selected executable with its own PATH so that single-purpose
+    /// USB packages never inherit the image validator's build tools.
+    fn wrapper(self, pkgs: &NixValue) -> Option<NixValue> {
+        let binary = self.name();
+        let lib = pkgs.clone().select("lib");
+        let packages =
+            |names: &[&str]| NixValue::list(names.iter().map(|name| pkgs.clone().select(name)));
+        let tools: &[&str] = match self {
+            Self::Development => &[
+                "git",
+                "nix",
+                "openssh",
+                "coreutils",
+                "gzip",
+                "bash",
+                "systemd",
+            ],
+            Self::ControllerGui => &["git", "dbus", "glib", "fontconfig"],
+            Self::VmService => &["xdg-user-dirs", "glib", "systemd", "xdpyinfo", "fontconfig"],
+            Self::Usb => &[
+                "coreutils",
+                "util-linux",
+                "e2fsprogs",
+                "systemd",
+                "git",
+                "openssh",
+                "openssl",
+            ],
+            Self::ImageCheck => &["coreutils", "git", "nix", "bubblewrap"],
+            Self::PrepareRuntime => &["coreutils", "e2fsprogs"],
+            Self::Plain(_) => return None,
+        };
+        let path = lib.clone().select("makeBinPath").call(packages(tools));
+        Some(if matches!(self, Self::ControllerGui) {
+            nix_text!(
+                r#"
+                    wrapProgram "$out/bin/{binary}" \
+                      --prefix PATH : {path} \
+                      --prefix LD_LIBRARY_PATH : {libraries}
+                "#,
+                binary = binary,
+                path = path,
+                libraries = lib.clone().select("makeLibraryPath").call(packages(&[
+                    "libGL",
+                    "libxkbcommon",
+                    "wayland",
+                    "libx11",
+                    "libxcursor",
+                    "libxi",
+                    "libxrandr",
+                ]))
+            )
+            .into()
+        } else if matches!(self, Self::VmService) {
+            nix_text!(
+                r#"
+                    wrapProgram "$out/bin/{binary}" --prefix PATH : {path} \
+                      --set AIRLOCK_XSETTINGSD {provider}/bin/xsettingsd
+                "#,
+                binary = binary,
+                path = path,
+                provider = crate::desktop::settings_provider(pkgs),
+            )
+            .into()
+        } else {
+            nix_text!(
+                r#"
+                    wrapProgram "$out/bin/{binary}" --prefix PATH : {path}
+                "#,
+                binary = binary,
+                path = path
+            )
+            .into()
+        })
+    }
+}
+
+/// The independent packer has its own workspace. Every other application
+/// selects its exact production targets and Cargo features in one place.
+struct Recipe {
+    /// Cargo workspace member containing the selected executables.
+    member: &'static str,
+    /// Nix package identity, which can differ from the executable name.
+    name: &'static str,
+    /// Human-readable Nix package metadata.
+    description: &'static str,
+    /// Installed executables in order, with the main program first.
+    binaries: &'static [Target],
+    /// Production feature selection. Include default only when explicitly wanted.
+    features: &'static [&'static str],
+}
+
 impl Application {
     /// Construct the application with the target's packages, preserving lazy build dependencies.
     /// This describes a derivation; Rust neither invokes Cargo nor realizes its output.
@@ -134,12 +251,184 @@ impl Application {
         })
     }
 
+    fn recipe(self) -> Option<Recipe> {
+        Some(match self {
+            Self::StorePacker => return None,
+            Self::StoreCache => Recipe {
+                member: "airlock-nix-core",
+                name: "airlock-store-cache",
+                description: "Cacheable immutable store preparation",
+                binaries: &[Target::Plain("airlock-store-cache")],
+                features: &["default", "artifacts"],
+            },
+            Self::StoreSegment => Recipe {
+                member: "airlock-store-segment",
+                name: "airlock-store-segment",
+                description: "Aligned store segment packing",
+                binaries: &[Target::Plain("airlock-store-segment")],
+                features: &["default"],
+            },
+            Self::PrepareBoot => Recipe {
+                member: "airlock-image",
+                name: "airlock-prepare-boot",
+                description: "VM boot filesystem preparation",
+                binaries: &[Target::Plain("airlock-prepare-boot")],
+                features: &[],
+            },
+            Self::Observation => Recipe {
+                member: "airlock-nix-core",
+                name: "airlock-observe-dom0",
+                description: "Read-only dom0 observations",
+                binaries: &[Target::Plain("airlock-observe-dom0")],
+                features: &["default"],
+            },
+            Self::Diagnostics => Recipe {
+                member: "airlock-diagnostics",
+                name: "airlock-diagnostics",
+                description: "Scoped read-only diagnostic evidence",
+                binaries: &[
+                    Target::Plain("airlock-diagnostics"),
+                    Target::Plain("airlock-diagnostics-relay"),
+                ],
+                features: &["default", "runtime"],
+            },
+            Self::CopyRecord => Recipe {
+                member: "airlock-fs",
+                name: "airlock-copy-record",
+                description: "Durable file replacement",
+                binaries: &[Target::Plain("airlock-copy-record")],
+                features: &["default"],
+            },
+            Self::Launcher => Recipe {
+                member: "airlock-nix-core",
+                name: "airlock-exec",
+                description: "Native fixed command launchers",
+                binaries: &[Target::Plain("airlock-exec")],
+                features: &["default"],
+            },
+            Self::TestReport => Recipe {
+                member: "airlock-tests",
+                name: "airlock-test-report",
+                description: "Airlock native smoke-test evidence",
+                binaries: &[
+                    Target::Plain("airlock-test-report"),
+                    Target::Plain("airlock-smoke"),
+                ],
+                features: &[],
+            },
+            Self::QubesProbe => Recipe {
+                member: "airlock-tests",
+                name: "airlock-qubes-probe",
+                description: "Airlock upstream Qubes interface probes",
+                binaries: &[Target::Plain("airlock-qubes-probe")],
+                features: &["default"],
+            },
+            Self::InputTest => Recipe {
+                member: "airlock-tests",
+                name: "airlock-input-test",
+                description: "Airlock installed input RPC regression",
+                binaries: &[Target::Plain("airlock-input-probe")],
+                features: &[],
+            },
+            Self::UplinkTest => Recipe {
+                member: "airlock-tests",
+                name: "airlock-uplink-probe",
+                description: "Airlock disposable uplink regression",
+                binaries: &[Target::Plain("airlock-uplink-probe")],
+                features: &[],
+            },
+            Self::Cli => Recipe {
+                member: "airlock-cli",
+                name: "airlock-cli",
+                description: "Airlock command line interface",
+                binaries: &[Target::Plain("airlock")],
+                features: &["default"],
+            },
+            Self::Development => Recipe {
+                member: "airlock-dev",
+                name: "airlock-dev",
+                description: "Airlock development workstation operations",
+                binaries: &[Target::Development],
+                features: &["default"],
+            },
+            Self::Dom0 | Self::Dom0Qubes => Recipe {
+                member: "airlock-dom0-service",
+                name: "airlock-dom0-service",
+                description: "Airlock system services for dom0",
+                binaries: &[
+                    Target::Plain("airlock-dom0-service"),
+                    Target::Plain("airlock-boot-journal"),
+                ],
+                features: if matches!(self, Self::Dom0Qubes) {
+                    &["default"]
+                } else {
+                    &[]
+                },
+            },
+            Self::ControllerService => Recipe {
+                member: "airlock-sys-ctrl-service",
+                name: "airlock-sys-ctrl-service",
+                description: "Airlock system services for sys-ctrl",
+                binaries: &[Target::Plain("airlock-sys-ctrl-service")],
+                features: &["default"],
+            },
+            Self::ControllerGui => Recipe {
+                member: "airlock-sys-ctrl-gui",
+                name: "airlock-sys-ctrl-gui",
+                description: "Airlock graphical interface for sys-ctrl",
+                binaries: &[Target::ControllerGui],
+                features: &["default"],
+            },
+            Self::VmService => Recipe {
+                member: "airlock-vm-service",
+                name: "airlock-vm-service",
+                description: "Airlock desktop integration inside individual VMs",
+                binaries: &[Target::VmService],
+                features: &["default"],
+            },
+            Self::VmInit => Recipe {
+                member: "airlock-vm-init",
+                name: "airlock-vm-init",
+                description: "Static Airlock VM bootstrap init",
+                binaries: &[Target::Plain("airlock-vm-init")],
+                features: &["default"],
+            },
+            Self::GuiSetup => Recipe {
+                member: "airlock-sys-gui-setup",
+                name: "airlock-sys-gui-setup",
+                description: "Airlock first-run welcome interface",
+                binaries: &[Target::Plain("airlock-sys-gui-setup")],
+                features: &["default"],
+            },
+            Self::Image => Recipe {
+                member: "airlock-image",
+                name: "airlock-image",
+                description: "Airlock installation media preparation and provisioning",
+                binaries: &[Target::Usb, Target::ImageCheck],
+                features: &[],
+            },
+            Self::Usb => Recipe {
+                member: "airlock-image",
+                name: "airlock-usb",
+                description: "Airlock installation media preparation and provisioning",
+                binaries: &[Target::Usb],
+                features: &[],
+            },
+            Self::PrepareRuntime => Recipe {
+                member: "airlock-image",
+                name: "airlock-prepare-runtime",
+                description: "Airlock installation media preparation and provisioning",
+                binaries: &[Target::PrepareRuntime],
+                features: &["default"],
+            },
+        })
+    }
+
     /// Describe the original recipe without looking up its own catalogue entry.
     fn build_uncached(self, pkgs: &NixValue, workspace: &Workspace) -> Package {
-        if matches!(self, Self::StorePacker) {
+        let Some(recipe) = self.recipe() else {
             return crate::store::packer(pkgs, workspace);
-        }
-
+        };
         let package_set = if matches!(self, Self::VmInit) {
             pkgs.clone().select("pkgsStatic")
         } else {
@@ -147,175 +436,40 @@ impl Application {
         };
         let pkgs = &package_set;
 
-        let (package, name, description, binaries): (&str, &str, &str, &[&str]) = match self {
-            Self::StorePacker => {
-                unreachable!("the independent packer uses its own Cargo workspace")
-            }
-            Self::StoreCache => (
-                "airlock-nix-core",
-                "airlock-store-cache",
-                "Cacheable immutable store preparation",
-                &["airlock-store-cache"],
-            ),
-            Self::StoreSegment => (
-                "airlock-store-segment",
-                "airlock-store-segment",
-                "Aligned store segment packing",
-                &["airlock-store-segment"],
-            ),
-            Self::PrepareBoot => (
-                "airlock-image",
-                "airlock-prepare-boot",
-                "VM boot filesystem preparation",
-                &["airlock-prepare-boot"],
-            ),
-            Self::Observation => (
-                "airlock-nix-core",
-                "airlock-observe-dom0",
-                "Read-only dom0 observations",
-                &["airlock-observe-dom0"],
-            ),
-            Self::Diagnostics => (
-                "airlock-diagnostics",
-                "airlock-diagnostics",
-                "Scoped read-only diagnostic evidence",
-                &["airlock-diagnostics", "airlock-diagnostics-relay"],
-            ),
-            Self::CopyRecord => (
-                "airlock-fs",
-                "airlock-copy-record",
-                "Durable file replacement",
-                &["airlock-copy-record"],
-            ),
-            Self::Launcher => (
-                "airlock-nix-core",
-                "airlock-exec",
-                "Native fixed command launchers",
-                &["airlock-exec"],
-            ),
-            Self::TestReport => (
-                "airlock-tests",
-                "airlock-test-report",
-                "Airlock native smoke-test evidence",
-                &["airlock-test-report", "airlock-smoke"],
-            ),
-            Self::QubesProbe => (
-                "airlock-tests",
-                "airlock-qubes-probe",
-                "Airlock upstream Qubes interface probes",
-                &["airlock-qubes-probe"],
-            ),
-            Self::InputTest => (
-                "airlock-tests",
-                "airlock-input-test",
-                "Airlock installed input RPC regression",
-                &["airlock-input-probe"],
-            ),
-            Self::UplinkTest => (
-                "airlock-tests",
-                "airlock-uplink-probe",
-                "Airlock disposable uplink regression",
-                &["airlock-uplink-probe"],
-            ),
-            Self::Cli => (
-                "airlock-cli",
-                "airlock-cli",
-                "Airlock command line interface",
-                &["airlock"],
-            ),
-            Self::Development => (
-                "airlock-dev",
-                "airlock-dev",
-                "Airlock development workstation operations",
-                &["airlock-dev"],
-            ),
-            Self::Dom0 | Self::Dom0Qubes => (
-                "airlock-dom0-service",
-                "airlock-dom0-service",
-                "Airlock system services for dom0",
-                &["airlock-dom0-service", "airlock-boot-journal"],
-            ),
-            Self::ControllerService => (
-                "airlock-sys-ctrl-service",
-                "airlock-sys-ctrl-service",
-                "Airlock system services for sys-ctrl",
-                &["airlock-sys-ctrl-service"],
-            ),
-            Self::ControllerGui => (
-                "airlock-sys-ctrl-gui",
-                "airlock-sys-ctrl-gui",
-                "Airlock graphical interface for sys-ctrl",
-                &[],
-            ),
-            Self::VmService => (
-                "airlock-vm-service",
-                "airlock-vm-service",
-                "Airlock desktop integration inside individual VMs",
-                &["airlock-vm-service"],
-            ),
-            Self::VmInit => (
-                "airlock-vm-init",
-                "airlock-vm-init",
-                "Static Airlock VM bootstrap init",
-                &["airlock-vm-init"],
-            ),
-            Self::GuiSetup => (
-                "airlock-sys-gui-setup",
-                "airlock-sys-gui-setup",
-                "Airlock first-run welcome interface",
-                &["airlock-sys-gui-setup"],
-            ),
-            Self::Image => (
-                "airlock-image",
-                "airlock-image",
-                "Airlock installation media preparation and provisioning",
-                &["airlock-usb", "airlock-image-check"],
-            ),
-            Self::Usb => (
-                "airlock-image",
-                "airlock-usb",
-                "Airlock installation media preparation and provisioning",
-                &["airlock-usb"],
-            ),
-            Self::PrepareRuntime => (
-                "airlock-image",
-                "airlock-prepare-runtime",
-                "Airlock installation media preparation and provisioning",
-                &["airlock-prepare-runtime"],
-            ),
-        };
-        let lib = pkgs.clone().select("lib");
-        let default_features = !matches!(
-            self,
-            Self::Image
-                | Self::Usb
-                | Self::Dom0
-                | Self::TestReport
-                | Self::InputTest
-                | Self::UplinkTest
-                | Self::PrepareBoot
+        let native = crate::crate_graph::package(
+            pkgs,
+            workspace,
+            crate::crate_graph::Build {
+                member: Some(recipe.member),
+                features: recipe.features,
+                binaries: &recipe
+                    .binaries
+                    .iter()
+                    .map(|target| target.name())
+                    .collect::<Vec<_>>(),
+                attributes: self.attributes(pkgs, &recipe),
+            },
         );
-        let features: &[&str] = if matches!(self, Self::StoreCache) {
-            &["artifacts"]
-        } else if matches!(self, Self::Diagnostics) {
-            &["runtime"]
-        } else {
-            &[]
-        };
-        let selected_features: Vec<_> = std::iter::once("default")
-            .filter(|_| default_features)
-            .chain(features.iter().copied())
-            .collect();
+        let build_artifacts = native.clone().select("buildArtifacts");
+        let package = self.install(pkgs, workspace, recipe.name, native);
+        Package::from_expression(
+            package.merge_attrs(nix_record! { "buildArtifacts": build_artifacts }),
+        )
+    }
+
+    /// Keep the crate graph independent of installation-only dependencies.
+    fn attributes(self, pkgs: &NixValue, recipe: &Recipe) -> NixValue {
+        let lib = pkgs.clone().select("lib");
         let mut attributes = vec![
-            ("pname", name.into()),
+            ("pname", recipe.name.into()),
             ("version", env!("CARGO_PKG_VERSION").into()),
             // Behavioral checks run through Cargo against explicitly prepared binaries.
             ("doCheck", false.into()),
             (
                 "meta",
                 nix_record! {
-                    "description": description,
-                    "mainProgram": binaries.first().copied().unwrap_or(name),
+                    "description": recipe.description,
+                    "mainProgram": recipe.binaries[0].name(),
                     "license": lib.clone().select("licenses.mit"),
                     "platforms": lib.clone().select("platforms.linux"),
                 },
@@ -356,123 +510,31 @@ impl Application {
                     ),
                 ]);
             }
-            Self::Development
-            | Self::ControllerGui
-            | Self::VmService
-            | Self::Image
-            | Self::Usb
-            | Self::PrepareRuntime => {
-                let executables = if binaries.is_empty() {
-                    vec![name]
-                } else {
-                    binaries.to_vec()
-                };
-                let scripts = executables.into_iter().map(|binary| {
-                    let tools: &[&str] = match self {
-                        Self::Development => &[
-                            "git",
-                            "nix",
-                            "openssh",
-                            "coreutils",
-                            "gzip",
-                            "bash",
-                            "systemd",
-                        ],
-                        Self::ControllerGui => &["git", "dbus", "glib", "fontconfig"],
-                        Self::VmService => {
-                            &["xdg-user-dirs", "glib", "systemd", "xdpyinfo", "fontconfig"]
-                        }
-                        _ if binary == "airlock-usb" => &[
-                            "coreutils",
-                            "util-linux",
-                            "e2fsprogs",
-                            "systemd",
-                            "git",
-                            "openssh",
-                            "openssl",
-                        ],
-                        _ if binary == "airlock-image-check" => {
-                            &["coreutils", "git", "nix", "bubblewrap"]
-                        }
-                        _ => &["coreutils", "e2fsprogs"],
-                    };
-                    let path = lib.clone().select("makeBinPath").call(packages(tools));
-                    if matches!(self, Self::ControllerGui) {
-                        nix_text!(
-                            r#"
-                            wrapProgram "$out/bin/{binary}" \
-                              --prefix PATH : {path} \
-                              --prefix LD_LIBRARY_PATH : {libraries}
-                        "#,
-                            binary = binary,
-                            path = path,
-                            libraries = lib.clone().select("makeLibraryPath").call(packages(&[
-                                "libGL",
-                                "libxkbcommon",
-                                "wayland",
-                                "libx11",
-                                "libxcursor",
-                                "libxi",
-                                "libxrandr",
-                            ]))
-                        )
-                        .into()
-                    } else if matches!(self, Self::VmService) {
-                        nix_text!(
-                            r#"
-                            wrapProgram "$out/bin/{binary}" --prefix PATH : {path} \
-                              --set AIRLOCK_XSETTINGSD {provider}/bin/xsettingsd
-                        "#,
-                            binary = binary,
-                            path = path,
-                            provider = crate::desktop::settings_provider(pkgs),
-                        )
-                        .into()
-                    } else {
-                        nix_text!(
-                            r#"
-                            wrapProgram "$out/bin/{binary}" --prefix PATH : {path}
-                        "#,
-                            binary = binary,
-                            path = path
-                        )
-                        .into()
-                    }
-                });
-                attributes.extend([
-                    (
-                        "nativeBuildInputs",
-                        packages(if matches!(self, Self::VmService) {
-                            &["makeWrapper", "pkg-config"]
-                        } else {
-                            &["makeWrapper"]
-                        }),
-                    ),
-                    (
-                        "postInstall",
-                        NixValue::join_text("\n", NixValue::list(scripts)),
-                    ),
-                ]);
-                if matches!(self, Self::VmService) {
-                    attributes.push(("buildInputs", packages(&["glib", "pango"])));
-                }
-            }
-            Self::PrepareBoot
-            | Self::StoreCache
-            | Self::StoreSegment
-            | Self::StorePacker
-            | Self::Observation
-            | Self::CopyRecord
-            | Self::Launcher
-            | Self::Cli
-            | Self::ControllerService
-            | Self::InputTest
-            | Self::UplinkTest
-            | Self::TestReport
-            | Self::VmInit
-            | Self::Diagnostics => {}
+            Self::VmService => attributes.push(("buildInputs", packages(&["glib", "pango"]))),
+            _ => {}
         }
 
+        let scripts: Vec<_> = recipe
+            .binaries
+            .iter()
+            .filter_map(|target| target.wrapper(pkgs))
+            .collect();
+        if !scripts.is_empty() {
+            attributes.extend([
+                (
+                    "nativeBuildInputs",
+                    packages(if matches!(self, Self::VmService) {
+                        &["makeWrapper", "pkg-config"]
+                    } else {
+                        &["makeWrapper"]
+                    }),
+                ),
+                (
+                    "postInstall",
+                    NixValue::join_text("\n", NixValue::list(scripts)),
+                ),
+            ]);
+        }
         if matches!(self, Self::PrepareRuntime) {
             attributes.push(("buildInputs", packages(&["python3"])));
         }
@@ -490,22 +552,21 @@ impl Application {
             )]);
         }
 
-        let default_binary = [name];
-        let native = crate::crate_graph::package(
-            pkgs,
-            workspace,
-            crate::crate_graph::Build {
-                member: Some(package),
-                features: &selected_features,
-                binaries: if binaries.is_empty() {
-                    &default_binary
-                } else {
-                    binaries
-                },
-                attributes: NixValue::record(attributes),
-            },
-        );
-        let build_artifacts = native.clone().select("buildArtifacts");
+        NixValue::record(attributes)
+    }
+
+    /// Only the outer package gains runtime paths or desktop metadata.
+    /// Early boot still has access to the unwrapped service.
+    fn install(
+        self,
+        pkgs: &NixValue,
+        workspace: &Workspace,
+        name: &str,
+        native: NixValue,
+    ) -> NixValue {
+        let lib = pkgs.clone().select("lib");
+        let packages =
+            |names: &[&str]| NixValue::list(names.iter().map(|name| pkgs.clone().select(name)));
         if matches!(self, Self::QubesProbe) {
             let python = pkgs
                 .clone()
@@ -518,26 +579,24 @@ impl Application {
                         crate::adapters::gpu(pkgs, workspace).as_expression(),
                     ])
                 }));
-            return Package::from_expression(
-                pkgs.clone()
-                    .select("writeShellScriptBin")
-                    .call("airlock-qubes-probe")
-                    .call(nix_text!(
-                        r#"
+            return pkgs
+                .clone()
+                .select("writeShellScriptBin")
+                .call("airlock-qubes-probe")
+                .call(nix_text!(
+                    r#"
                     export PYTHONPATH={python}/{site_packages}
                     export PYTHONNOUSERSITE=1
                     export PYTHONSAFEPATH=1
                     exec {native}/bin/airlock-qubes-probe "$@"
                 "#,
-                        python = python,
-                        site_packages = pkgs.clone().select("python3.sitePackages"),
-                        native = native
-                    ))
-                    .merge_attrs(nix_record! { "buildArtifacts": build_artifacts }),
-            );
+                    python = python,
+                    site_packages = pkgs.clone().select("python3.sitePackages"),
+                    native = native
+                ));
         }
 
-        let package = if matches!(self, Self::Dom0 | Self::Dom0Qubes) {
+        if matches!(self, Self::Dom0 | Self::Dom0Qubes) {
             let tools = lib.select("makeBinPath").call(packages(&[
                 "nix",
                 "erofs-utils",
@@ -547,7 +606,7 @@ impl Application {
                 "coreutils",
                 "systemd",
             ]));
-            pkgs.clone().select("symlinkJoin").call(nix_record! {
+            return pkgs.clone().select("symlinkJoin").call(nix_record! {
                 "name": name,
                 "paths": NixValue::list([native.clone()]),
                 "nativeBuildInputs": packages(&["makeWrapper"]),
@@ -558,13 +617,11 @@ impl Application {
                 // Initramfs supplies only its required helpers, avoiding the full tool closure.
                 "passthru": nix_record! { "unwrapped": native.clone() },
                 "meta": native.select("meta"),
-            })
-        } else {
-            native
-        };
+            });
+        }
 
-        let package = if matches!(self, Self::ControllerGui | Self::GuiSetup) {
-            let mut paths = vec![package.clone(), crate::desktop::icons(pkgs).as_expression()];
+        if matches!(self, Self::ControllerGui | Self::GuiSetup) {
+            let mut paths = vec![native.clone(), crate::desktop::icons(pkgs).as_expression()];
             if matches!(self, Self::ControllerGui) {
                 paths.push(crate::desktop::identity(
                     pkgs,
@@ -577,14 +634,28 @@ impl Application {
             pkgs.clone().select("symlinkJoin").call(nix_record! {
                 "name": name,
                 "paths": NixValue::list(paths),
-                "meta": package.select("meta"),
+                "meta": native.select("meta"),
             })
         } else {
-            package
-        };
+            native
+        }
+    }
+}
 
-        Package::from_expression(
-            package.merge_attrs(nix_record! { "buildArtifacts": build_artifacts }),
-        )
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reduced_packages_select_only_their_own_targets_and_features() {
+        let image = Application::Image.recipe().unwrap();
+        let usb = Application::Usb.recipe().unwrap();
+        assert_eq!(usb.binaries, &image.binaries[..1]);
+        assert_eq!(usb.features, image.features);
+        let host = Application::Dom0.recipe().unwrap();
+        let qubes = Application::Dom0Qubes.recipe().unwrap();
+        assert_eq!(host.binaries, qubes.binaries);
+        assert!(host.features.is_empty());
+        assert_eq!(qubes.features, ["default"]);
     }
 }
