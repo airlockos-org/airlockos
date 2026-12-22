@@ -147,7 +147,7 @@ pub(super) struct Accepted<'a> {
     // Lifetime of the immutable input roots.
     capture: &'a Capture,
     // Excludes forced retests until image publication has finished.
-    _lock: File,
+    _lock: lock::Lock,
 }
 
 impl Accepted<'_> {

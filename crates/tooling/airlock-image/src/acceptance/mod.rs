@@ -314,19 +314,6 @@ pub(crate) fn main() -> Result<()> {
         "record offline acceptance progress",
     )?;
     let output = ImageCommand::parse(&args.image_command)?;
-    let _output_lock = output
-        .as_ref()
-        .map(|command| {
-            let output = &command.target;
-            let parent = output.parent().context("image output parent")?;
-            let key = digest(output.as_os_str().as_encoded_bytes());
-            lock(
-                &parent.join(format!(".airlock-image-{key}.lock")),
-                &format!("publish checked image at {}", output.display()),
-            )
-        })
-        .transpose()?;
-
     let mut report = GateReport {
         schema: REPORT_SCHEMA,
         ..GateReport::default()

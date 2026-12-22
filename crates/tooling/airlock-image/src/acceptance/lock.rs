@@ -1,7 +1,22 @@
 //! Keep the same owner diagnostics for report, receipt, workspace and publication locks.
 use super::*;
 
-pub(super) fn lock(path: &Path, reason: &str) -> Result<File> {
+pub(super) struct Lock(
+    // Retained file description shared only until forked children exec.
+    File,
+);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Release explicitly. A concurrent fork can briefly keep the same open
+        // description alive after this process closes its last descriptor.
+        if let Err(error) = self.0.unlock() {
+            eprintln!("failed to release acceptance lock: {error}");
+        }
+    }
+}
+
+pub(super) fn lock(path: &Path, reason: &str) -> Result<Lock> {
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -54,5 +69,17 @@ pub(super) fn lock(path: &Path, reason: &str) -> Result<File> {
     )?;
     file.write_all(b"\n")?;
     file.sync_all()?;
-    Ok(file)
+    Ok(Lock(file))
+}
+
+#[test]
+fn releasing_the_owner_does_not_wait_for_an_inherited_descriptor() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("test.lock");
+    let owner = lock(&path, "first")?;
+    let _inherited = owner.0.try_clone()?;
+    assert!(lock(&path, "contender").is_err());
+    drop(owner);
+    let _next = lock(&path, "second")?;
+    Ok(())
 }
