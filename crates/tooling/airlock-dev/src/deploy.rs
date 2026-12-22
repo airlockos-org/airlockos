@@ -336,12 +336,18 @@ fn engine(session: &mut Session) -> Result<String> {
     session.run("if [ -x /var/lib/airlock/machine/controller ]; then printf %s /var/lib/airlock/machine/controller; else printf %s /run/current-system/sw/bin/airlock-dom0-service; fi",Duration::from_secs(60))
 }
 
-pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
+/// Select the authority boundary before building, connecting or transferring anything.
+#[derive(Debug, PartialEq, Eq)]
+enum Route<'a> {
+    Build,
+    Reviewed(&'a str),
+    Guest(&'a str),
+    Release(&'a str),
+    Coordinator(&'a str),
+}
+
+fn route(args: &Args) -> Result<Route<'_>> {
     let action = args.action;
-    ensure!(
-        action == Operation::Build || args.target.is_some(),
-        "--target is required"
-    );
     ensure!(
         !args.host_repair
             || (args.development_shell
@@ -367,156 +373,141 @@ pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
     if let Some(target) = &args.target {
         transport::target(target)?;
     }
-    let target = args.target.as_deref().unwrap_or("");
 
-    if !args.development_shell
-        && matches!(args.profile, Profile::UsbLab | Profile::Qemu)
-        && matches!(
-            action,
-            Operation::Plan
-                | Operation::Apply
-                | Operation::Status
-                | Operation::Verify
-                | Operation::Resume
-                | Operation::Rollback
-        )
+    if action == Operation::Build {
+        return Ok(Route::Build);
+    }
+    let target = args.target.as_deref().context("--target is required")?;
+    Ok(match action {
+        Operation::GuestPlan | Operation::GuestApply => Route::Guest(target),
+        _ if !args.development_shell => Route::Reviewed(target),
+        Operation::Plan | Operation::Apply => Route::Release(target),
+        _ => Route::Coordinator(target),
+    })
+}
+
+fn reviewed(root: &Path, target: &str, action: Operation) -> Result<u8> {
+    if matches!(action, Operation::Plan | Operation::Apply) {
+        source::push(root, target, None, None)?;
+    }
+    let remote = std::env::var("AIRLOCK_DEPLOY_REMOTE_CLIENT").unwrap_or_else(|_| "airlock".into());
+    let script = support::join(&[&remote, "machine", action.name()]);
+    let status = Command::new("ssh").args(["--", target, &script]).status()?;
+    Ok(status
+        .code()
+        .and_then(|c| u8::try_from(c).ok())
+        .unwrap_or(1))
+}
+
+fn update_engine(root: &Path, target: &str, args: &Args, session: &mut Session) -> Result<String> {
+    let starting = clean(root)?;
+    let logs = airlock_dev_paths::path("AIRLOCK_LOG_DIR", "logs")?;
+    fs::create_dir_all(&logs)?;
+    let package = nix_build(
+        root,
+        &[
+            "build",
+            &format!("{}/airlock-machine#airlock-dom0-service", root.display()),
+            "--json",
+            "--out-link",
+            logs.join("machine-coordinator")
+                .to_str()
+                .context("coordinator link")?,
+        ],
+    )?;
+    airlock_fs::sync_published_parent(&logs.join("machine-coordinator"))?;
+    ensure!(
+        clean(root)? == starting,
+        "repository changed during coordinator build"
+    );
+    transfer::send(
+        root,
+        target,
+        args.bridge_vm.as_str(),
+        package.as_str(),
+        session,
+    )?;
+    Ok(format!("{package}/bin/airlock-dom0-service"))
+}
+
+fn guest_command(
+    args: &Args,
+    target: &str,
+    session: &mut Session,
+    updated: Option<String>,
+) -> Result<Option<Vec<String>>> {
+    let action = args.action;
+    let engine = match updated {
+        Some(path) => path,
+        None => engine(session)?,
+    };
+    let receipt = transfer::receipt(target, args.receipt.as_deref().context("missing receipt")?)?;
+    let path = transfer::install_receipt(session, &receipt)?;
+    let preview = session.command(&[&engine, "guest-plan", &path])?;
+    println!("{preview}");
+    if action == Operation::GuestPlan
+        || !confirm("Activate this admitted VM generation (restarts affected VMs)?")?
     {
-        if matches!(action, Operation::Plan | Operation::Apply) {
-            source::push(root, target, None, None)?;
-        }
-        let remote =
-            std::env::var("AIRLOCK_DEPLOY_REMOTE_CLIENT").unwrap_or_else(|_| "airlock".into());
-        let script = support::join(&[&remote, "machine", action.name()]);
-        let status = Command::new("ssh").args(["--", target, &script]).status()?;
-        return Ok(status
-            .code()
-            .and_then(|c| u8::try_from(c).ok())
-            .unwrap_or(1));
+        return Ok(None);
     }
-
-    let mut session = None;
-    let mut release = None;
-    if matches!(
-        action,
-        Operation::Build | Operation::Plan | Operation::Apply
-    ) {
-        let built = if args.host_repair {
-            let connection = session.insert(Session::connect(target)?);
-            repair(root, args.profile, connection)?
-        } else {
-            build(root, args.profile)?
-        };
-        support::print(&serde_json::to_value(&built)?)?;
-        release = Some(built);
-        if action == Operation::Build {
-            return Ok(0);
-        }
-    }
-    let session = match session.as_mut() {
-        Some(session) => session,
-        None => session.insert(Session::connect(target)?),
-    };
-    let updated = if args.update_coordinator {
-        let starting = clean(root)?;
-        let logs = airlock_dev_paths::path("AIRLOCK_LOG_DIR", "logs")?;
-        fs::create_dir_all(&logs)?;
-        let package = nix_build(
-            root,
-            &[
-                "build",
-                &format!("{}/airlock-machine#airlock-dom0-service", root.display()),
-                "--json",
-                "--out-link",
-                logs.join("machine-coordinator")
-                    .to_str()
-                    .context("coordinator link")?,
-            ],
-        )?;
-        airlock_fs::sync_published_parent(&logs.join("machine-coordinator"))?;
+    let command = if args.development_shell {
+        let plan: PlannedDeployment = serde_json::from_str(&preview)?;
+        let candidate = plan.candidate().context("guest plan candidate")?;
         ensure!(
-            clean(root)? == starting,
-            "repository changed during coordinator build"
+            candidate.parent() == Some(Path::new("/var/lib/airlock/machine/candidates"))
+                && candidate.file_name().is_some(),
+            "guest plan did not return a local machine candidate"
         );
-        transfer::send(
-            root,
-            target,
-            args.bridge_vm.as_str(),
-            package.as_str(),
-            session,
-        )?;
-        Some(format!("{package}/bin/airlock-dom0-service"))
+        vec![
+            engine,
+            "apply".into(),
+            candidate
+                .to_str()
+                .context("non-UTF-8 guest candidate")?
+                .into(),
+            "--administrative".into(),
+        ]
     } else {
-        None
+        vec![engine, "guest-apply".into(), path]
     };
+    Ok(Some(command))
+}
 
-    let mut command: Vec<String>;
-    if action.guest() {
-        let engine = match updated {
-            Some(path) => path,
-            None => engine(session)?,
-        };
-        let receipt =
-            transfer::receipt(target, args.receipt.as_deref().context("missing receipt")?)?;
-        let path = transfer::install_receipt(session, &receipt)?;
-        let preview = session.command(&[&engine, "guest-plan", &path])?;
-        println!("{preview}");
-        if action == Operation::GuestPlan
-            || !confirm("Activate this admitted VM generation (restarts affected VMs)?")?
-        {
-            return Ok(0);
-        }
-        command = if args.development_shell {
-            let plan: PlannedDeployment = serde_json::from_str(&preview)?;
-            let candidate = plan.candidate().context("guest plan candidate")?;
-            ensure!(
-                candidate.parent() == Some(Path::new("/var/lib/airlock/machine/candidates"))
-                    && candidate.file_name().is_some(),
-                "guest plan did not return a local machine candidate"
-            );
-            vec![
-                engine,
-                "apply".into(),
-                candidate
-                    .to_str()
-                    .context("non-UTF-8 guest candidate")?
-                    .into(),
-                "--administrative".into(),
-            ]
-        } else {
-            vec![engine, "guest-apply".into(), path]
-        };
-    } else if matches!(action, Operation::Plan | Operation::Apply) {
-        let build = release.context("missing built release")?;
-        let release = build.release.as_str();
-        transfer::send(root, target, args.bridge_vm.as_str(), release, session)?;
-        let manifest: ReleaseLaunch = serde_json::from_str(&session.command(&[
-            "cat",
-            "--",
-            &format!("{release}/release.json"),
-        ])?)?;
-        ensure!(
-            manifest.revision == build.revisions.os_revision
-                && manifest.profile.as_str() == args.profile.name(),
-            "built release provenance does not match the requested commit/profile"
-        );
-        let engine = manifest.coordinator.as_str();
-        println!("{}", session.command(&[engine, "plan", release])?);
-        if action == Operation::Plan
-            || !confirm("Apply this whole-machine release (may disconnect desktop and SSH)?")?
-        {
-            return Ok(0);
-        }
-        command = vec![engine.into(), "apply".into(), release.into()];
-        if args.development_shell {
-            command.push("--administrative".into());
-        }
-    } else {
-        command = vec![
-            updated.unwrap_or_else(|| "/var/lib/airlock/machine/controller".into()),
-            action.name().into(),
-        ];
+fn release_command(
+    root: &Path,
+    args: &Args,
+    target: &str,
+    session: &mut Session,
+    build: BuiltRelease,
+) -> Result<Option<Vec<String>>> {
+    let action = args.action;
+    let release = build.release.as_str();
+    transfer::send(root, target, args.bridge_vm.as_str(), release, session)?;
+    let manifest: ReleaseLaunch = serde_json::from_str(&session.command(&[
+        "cat",
+        "--",
+        &format!("{release}/release.json"),
+    ])?)?;
+    ensure!(
+        manifest.revision == build.revisions.os_revision
+            && manifest.profile.as_str() == args.profile.name(),
+        "built release provenance does not match the requested commit/profile"
+    );
+    let engine = manifest.coordinator.as_str();
+    println!("{}", session.command(&[engine, "plan", release])?);
+    if action == Operation::Plan
+        || !confirm("Apply this whole-machine release (may disconnect desktop and SSH)?")?
+    {
+        return Ok(None);
     }
+    let mut command = vec![engine.into(), "apply".into(), release.into()];
+    if args.development_shell {
+        command.push("--administrative".into());
+    }
+    Ok(Some(command))
+}
 
+fn dispatch(session: &mut Session, action: Operation, command: Vec<String>) -> Result<u8> {
     let refs: Vec<_> = command.iter().map(String::as_str).collect();
     if matches!(action, Operation::Status | Operation::Verify) {
         let script = if action == Operation::Status {
@@ -541,6 +532,49 @@ pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
         );
     }
     Ok(0)
+}
+
+pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
+    let (mut session, command) = match route(&args)? {
+        Route::Build => {
+            support::print(&serde_json::to_value(build(root, args.profile)?)?)?;
+            return Ok(0);
+        }
+        Route::Reviewed(target) => return reviewed(root, target, args.action),
+        Route::Release(target) => {
+            let (mut session, built) = if args.host_repair {
+                let mut session = Session::connect(target)?;
+                let built = repair(root, args.profile, &mut session)?;
+                (session, built)
+            } else {
+                let built = build(root, args.profile)?;
+                (Session::connect(target)?, built)
+            };
+            support::print(&serde_json::to_value(&built)?)?;
+            let command = release_command(root, &args, target, &mut session, built)?;
+            (session, command)
+        }
+        selected @ (Route::Guest(target) | Route::Coordinator(target)) => {
+            let mut session = Session::connect(target)?;
+            let updated = args
+                .update_coordinator
+                .then(|| update_engine(root, target, &args, &mut session))
+                .transpose()?;
+            let command = if matches!(selected, Route::Guest(_)) {
+                guest_command(&args, target, &mut session, updated)?
+            } else {
+                Some(vec![
+                    updated.unwrap_or_else(|| "/var/lib/airlock/machine/controller".into()),
+                    args.action.name().into(),
+                ])
+            };
+            (session, command)
+        }
+    };
+    match command {
+        Some(command) => dispatch(&mut session, args.action, command),
+        None => Ok(0),
+    }
 }
 
 /// Proposed effect of applying the reviewed desktop border style.
