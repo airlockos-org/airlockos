@@ -2,11 +2,13 @@
 //! Private records describe successful Nix realizations. They cannot authorize a build
 //! or apply. The controller still checks source approval before invoking this worker.
 
+mod evaluator;
+
 use super::components::{self, MAX_GUESTS, Root, Scope};
-use airlock_machine_planning::component_build::{completed, replay};
+use airlock_machine_planning::component_build::replay;
 use airlock_nix_core::{
     identity::{GuestName, LockHash, SourceIdentity},
-    runtime::{process, progress},
+    runtime::progress,
     state::{
         OperationKind, OperationOwner, RecordPermissions, RecordSnapshot, RecordWriter, StateStore,
         read_json,
@@ -14,11 +16,12 @@ use airlock_nix_core::{
     store_path::StorePath,
 };
 use anyhow::{Context, Result, anyhow, ensure};
+use evaluator::{Nix, command, expression};
 use rusix::{
     interop::{NixExpression, raw::NixValue},
     nix_record,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -26,14 +29,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
 };
 
 const MAX_SLOTS: usize = MAX_GUESTS * 2 + 1;
-const EVALUATION_LIMIT: Duration = Duration::from_secs(900);
-const BUILD_LIMIT: Duration = Duration::from_secs(14400);
-const QUERY_LIMIT: Duration = Duration::from_secs(120);
 const RECORD_LIMIT: u64 = 256 * 1024;
 
 /// Local build inputs supplied by the already authorized worker, never by an RPC payload.
@@ -62,10 +60,15 @@ struct Recipe {
     output: StorePath,
 }
 
-/// Arguments for the two machine-owned Nix component entry points.
+/// A stage chooses its own Nix entry point and arguments. Native packages take no argument.
 #[derive(Serialize)]
 #[serde(untagged)]
-enum Arguments<'a> {
+enum Stage<'a> {
+    #[serde(skip)]
+    Native {
+        /// Guest whose independently projected package is being compiled.
+        name: &'a GuestName,
+    },
     Guest {
         /// Installed profile whose component graph selects this guest.
         profile: &'a str,
@@ -92,16 +95,6 @@ struct ComponentEvidence {
     source: SourceIdentity,
     /// Realized stages indexed by their cache identity.
     components: BTreeMap<String, Saved>,
-}
-
-/// One Nix CLI build reply. Timing and other upstream diagnostic fields are irrelevant.
-#[derive(Deserialize)]
-struct Realization {
-    /// Recipe actually selected by Nix.
-    #[serde(rename = "drvPath")]
-    derivation: StorePath,
-    /// Immutable path of each requested output.
-    outputs: BTreeMap<String, StorePath>,
 }
 
 /// Last completed build for one component stage. Only the writer publishes this evidence.
@@ -223,24 +216,6 @@ fn owner() -> airlock_nix_core::Result<OperationOwner> {
     )
 }
 
-/// A fixed evaluator/store selection for this operation. Nix owns store registration,
-/// derivation semantics and the build budget configured for the private worker.
-struct Nix<'a> {
-    /// Absolute executable or installed private-store wrapper.
-    program: &'a Path,
-    /// Physical store root used when the evaluator opens a flake source.
-    store: &'a Path,
-    /// Digest of the effective evaluator configuration; raw settings can contain secrets.
-    configuration: LockHash,
-}
-
-/// Use the same executable and feature set for preparation and evaluation.
-fn command(program: &Path) -> Command {
-    let mut command = Command::new(program);
-    command.args(["--extra-experimental-features", "nix-command flakes"]);
-    command
-}
-
 /// Derive a content identity using serde's deterministic encoding of the declared inputs.
 fn digest(value: &impl Serialize) -> Result<LockHash> {
     Ok(format!(
@@ -250,182 +225,47 @@ fn digest(value: &impl Serialize) -> Result<LockHash> {
     .parse()?)
 }
 
-/// Decode one bounded Nix reply using the existing duplicate-key-free reader.
-fn reply<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    Ok(airlock_nix_core::state::parse_json(
-        bytes,
-        Path::new("Nix response"),
-    )?)
-}
-
-/// Bound each child independently; no VM module graph stays resident between stages.
-fn run(command: &mut Command, limit: Duration, label: &str) -> Result<Vec<u8>> {
-    Ok(process::run_forwarded(command, None, Some(limit))?.checked(label)?)
-}
-
-impl<'a> Nix<'a> {
-    /// Bind reuse to the full effective configuration without persisting tokens or settings.
-    fn open(program: &'a Path, store: &'a Path) -> Result<Self> {
-        ensure!(
-            program.is_absolute() && store.is_absolute(),
-            "component evaluator and store must be absolute"
-        );
-        let config = process::run(
-            command(program).args(["config", "show", "--json"]),
-            None,
-            Some(QUERY_LIMIT),
-        )?;
-        ensure!(
-            config.status.success(),
-            "cannot identify effective Nix configuration"
-        );
-        let configuration =
-            format!("{digest:x}", digest = Sha256::digest(config.stdout)).parse()?;
-        Ok(Self {
-            program,
-            store,
-            configuration,
-        })
-    }
-
-    /// A prefixed private store has logical identities and separate filesystem paths.
-    fn physical(&self, path: &StorePath) -> PathBuf {
-        self.store.join(path.as_str().trim_start_matches('/'))
-    }
-
-    /// Query the existing store before treating a recipe as replayable.
-    fn registered(&self, path: &StorePath) -> Result<bool> {
-        if !path.as_str().ends_with(".drv") || !self.physical(path).is_file() {
-            return Ok(false);
+impl Stage<'_> {
+    /// Derive the slot identity and the function to call from the same request.
+    fn target(&self) -> (String, &'static str) {
+        match self {
+            Self::Native { name } => (native_key(name), "packages.x86_64-linux.default"),
+            Self::Guest { name, .. } => (descriptor_key(name), "airlock.buildGuestComponent"),
+            Self::Release { .. } => ("dom0".into(), "airlock.assembleComponentRelease"),
         }
-        Ok(process::run(
-            command(self.program).args(["path-info", "--json", path.as_str()]),
-            None,
-            Some(QUERY_LIMIT),
-        )?
-        .status
-        .success())
     }
 
-    /// Evaluate a single flake output in pure mode with its captured lock unchanged.
-    fn evaluate(&self, root: &Root, attribute: &str, apply: &str) -> Result<Recipe> {
-        let source = format!(
-            "path:{path}#{attribute}",
-            path = self.physical(&root.source).display()
-        );
-        let result: Recipe = reply(&run(
-            command(self.program).args([
-                "eval",
-                "--json",
-                "--no-update-lock-file",
-                "--no-write-lock-file",
-                "--option",
-                "pure-eval",
-                "true",
-                "--apply",
-                apply,
-                &source,
-            ]),
-            EVALUATION_LIMIT,
-            "evaluate component recipe",
-        )?)?;
-        ensure!(
-            result.derivation.as_str().ends_with(".drv"),
-            "Nix did not return a component derivation"
-        );
-        Ok(result)
-    }
-
-    /// Root the recipe object itself, then realize exactly its `out` and root that output.
-    /// This also handles a collected output without evaluating the source again.
-    fn realize(&self, recipe: &Recipe, directory: &Path, slot: usize) -> Result<()> {
-        let expression =
-            expression(NixValue::builtin("storePath").call(recipe.derivation.as_str()))?;
-        let rooted = run(
-            command(self.program)
-                .args([
-                    "build",
-                    "--impure",
-                    "--expr",
-                    &expression,
-                    "--print-out-paths",
-                    "--out-link",
-                ])
-                .arg(link(directory, slot, "drv")),
-            QUERY_LIMIT,
-            "retain component recipe",
-        )?;
-        ensure!(
-            std::str::from_utf8(&rooted)?.trim() == recipe.derivation.as_str(),
-            "Nix rooted a different recipe"
-        );
-
-        let installable = format!("{derivation}^out", derivation = recipe.derivation);
-        let response: Vec<Realization> = reply(&run(
-            command(self.program)
-                .args(["build", "--json", &installable, "--out-link"])
-                .arg(link(directory, slot, "out")),
-            BUILD_LIMIT,
-            "realize component output",
-        )?)?;
-        let [result] = response.as_slice() else {
-            anyhow::bail!("expected exactly one realized component")
-        };
-        let actual = result
-            .outputs
-            .get("out")
-            .context("realization is missing its out output")?;
-        ensure!(
-            result.outputs.len() == 1
-                && completed(
-                    recipe.derivation.as_str(),
-                    recipe.output.as_str(),
-                    result.derivation.as_str(),
-                    actual.as_str(),
-                )
-                && self.physical(actual).try_exists()?,
-            "realized component differs from evaluated recipe"
-        );
-        Ok(())
-    }
-}
-
-/// Render trusted authoring code with request values embedded only as serialized data.
-fn expression(value: NixValue) -> Result<String> {
-    Ok(rusix::compile_value(value)
-        .map_err(|error| anyhow!("{}", error.render(Path::new("."))))?
-        .source)
-}
-
-/// Keep the full dynamic request in the identity, including completed dependency pairs.
-fn select_recipe(arguments: Option<&Arguments<'_>>) -> Result<String> {
-    // Keep the original sorted object encoding in the generated recipe identity.
-    let arguments = arguments.map(serde_json::to_value).transpose()?;
-    let arguments = arguments.as_ref().map(serde_json::to_string).transpose()?;
-    expression(NixValue::function(|value| {
-        let selected = match &arguments {
-            Some(arguments) => value.call(NixValue::builtin("fromJSON").call(arguments.clone())),
-            None => value,
-        };
-        selected.bind(|recipe| {
-            nix_record! {
-                "derivation": recipe.clone().select("drvPath"),
-                "output": recipe.select("outPath"),
+    /// Keep the full dynamic request in the identity, including completed dependency pairs.
+    fn select_recipe(&self) -> Result<String> {
+        // Keep the original sorted object encoding in the generated recipe identity.
+        let arguments = match self {
+            Self::Native { .. } => None,
+            Self::Guest { .. } | Self::Release { .. } => {
+                Some(serde_json::to_string(&serde_json::to_value(self)?)?)
             }
-        })
-    }))
+        };
+
+        expression(NixValue::function(|value| {
+            let selected = match &arguments {
+                Some(arguments) => {
+                    value.call(NixValue::builtin("fromJSON").call(arguments.clone()))
+                }
+                None => value,
+            };
+            selected.bind(|recipe| {
+                nix_record! {
+                    "derivation": recipe.clone().select("drvPath"),
+                    "output": recipe.select("outPath"),
+                }
+            })
+        }))
+    }
 }
 
 /// Complete one stage before publishing it; incomplete or mismatched work is never evidence.
-fn stage(
-    nix: &Nix<'_>,
-    cache: &mut Cache<'_>,
-    name: &str,
-    root: &Root,
-    attribute: &str,
-    args: Option<&Arguments<'_>>,
-) -> Result<Saved> {
-    let apply = select_recipe(args)?;
+fn stage(nix: &Nix<'_>, cache: &mut Cache<'_>, root: &Root, request: Stage<'_>) -> Result<Saved> {
+    let (name, attribute) = request.target();
+    let apply = request.select_recipe()?;
     let input = digest(&(
         "airlock.component-recipe.v1",
         &root.source,
@@ -437,7 +277,7 @@ fn stage(
         attribute,
         &apply,
     ))?;
-    let slot = cache.slot(name)?;
+    let slot = cache.slot(&name)?;
     let previous = cache.slots[slot].as_ref();
     let (retained, reason) = match previous {
         None => (None, "no retained recipe"),
@@ -456,7 +296,7 @@ fn stage(
     let mut span = progress::Span::start(&format!("component_{name}"));
     let mut metrics = progress::Metrics::default();
     metrics.evaluation = Some(progress::ComponentProgress {
-        component: name.into(),
+        component: name.clone(),
         reused_evaluation: retained.is_some(),
         scope: root.scope.clone(),
         reuse_reason: reason.into(),
@@ -476,7 +316,7 @@ fn stage(
     .with_context(|| format!("realize {name}"))?;
 
     let saved = Saved {
-        name: name.into(),
+        name,
         input,
         source: root.source.clone(),
         recipe,
@@ -524,14 +364,15 @@ struct GuestBuild<'a> {
     native: Option<&'a Root>,
 }
 
-impl GuestBuild<'_> {
-    fn native_key(&self) -> String {
-        format!("native-{name}", name = self.name)
-    }
-    fn descriptor_key(&self) -> String {
-        format!("guest-{name}", name = self.name)
-    }
+fn native_key(name: &GuestName) -> String {
+    format!("native-{name}")
+}
 
+fn descriptor_key(name: &GuestName) -> String {
+    format!("guest-{name}")
+}
+
+impl GuestBuild<'_> {
     fn realize(
         &self,
         nix: &Nix<'_>,
@@ -540,14 +381,7 @@ impl GuestBuild<'_> {
         evidence: &mut BTreeMap<String, Saved>,
     ) -> Result<Saved> {
         let native = if let Some(root) = self.native {
-            let result = stage(
-                nix,
-                cache,
-                &self.native_key(),
-                root,
-                "packages.x86_64-linux.default",
-                None,
-            )?;
+            let result = stage(nix, cache, root, Stage::Native { name: self.name })?;
             let recipe = result.recipe.clone();
             evidence.insert(result.name.clone(), result);
             Some(recipe)
@@ -556,19 +390,12 @@ impl GuestBuild<'_> {
         };
         // Native compilation is independent; topology and release provenance are
         // still derived from the current full reviewed source by its constructor.
-        let args = Arguments::Guest {
+        let request = Stage::Guest {
             profile: &host.profile,
             name: self.name,
             native,
         };
-        stage(
-            nix,
-            cache,
-            &self.descriptor_key(),
-            host,
-            "airlock.buildGuestComponent",
-            Some(&args),
-        )
+        stage(nix, cache, host, request)
     }
 }
 
@@ -610,9 +437,9 @@ pub fn build(request: Request<'_>) -> Result<StorePath> {
         .collect::<Result<Vec<_>>>()?;
     let mut wanted = BTreeSet::from(["dom0".to_owned()]);
     for guest in &guests {
-        wanted.insert(guest.descriptor_key());
+        wanted.insert(descriptor_key(guest.name));
         if guest.native.is_some() {
-            wanted.insert(guest.native_key());
+            wanted.insert(native_key(guest.name));
         }
     }
     let mut cache = Cache::open(
@@ -631,7 +458,7 @@ pub fn build(request: Request<'_>) -> Result<StorePath> {
     }
 
     operation.check_path()?;
-    let args = Arguments::Release {
+    let request = Stage::Release {
         profile: request.profile,
         guests: descriptors,
         evidence: ComponentEvidence {
@@ -640,14 +467,7 @@ pub fn build(request: Request<'_>) -> Result<StorePath> {
             components: evidence,
         },
     };
-    let release = stage(
-        &nix,
-        &mut cache,
-        "dom0",
-        host,
-        "airlock.assembleComponentRelease",
-        Some(&args),
-    )?;
+    let release = stage(&nix, &mut cache, host, request)?;
     operation.check_path()?;
     Ok(release.recipe.output)
 }
@@ -660,11 +480,21 @@ mod tests {
     #[test]
     fn component_arguments_preserve_recipe_inputs() -> Result<()> {
         let name: GuestName = "usr-home".parse()?;
-        let guest = Arguments::Guest {
+        let guest = Stage::Guest {
             profile: "usb-lab",
             name: &name,
             native: None,
         };
+        let native = Stage::Native { name: &name };
+        assert_eq!(
+            native.target(),
+            ("native-usr-home".into(), "packages.x86_64-linux.default")
+        );
+        assert_eq!(
+            guest.target(),
+            ("guest-usr-home".into(), "airlock.buildGuestComponent")
+        );
+        assert_ne!(native.select_recipe()?, guest.select_recipe()?);
         let original = json!({"profile":"usb-lab", "name":name, "native":null});
         assert_eq!(
             serde_json::to_string(&serde_json::to_value(guest)?)?,
@@ -678,7 +508,7 @@ mod tests {
         let original = json!({"profile":"usb-lab", "guests":{}, "evidence":{
             "schema":"airlock.component-builds.v1", "source":source, "components":{},
         }});
-        let release = Arguments::Release {
+        let release = Stage::Release {
             profile: "usb-lab",
             guests: BTreeMap::new(),
             evidence: ComponentEvidence {
