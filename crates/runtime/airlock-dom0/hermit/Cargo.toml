@@ -8,6 +8,7 @@ license = "MIT"
 description = "Hermit boot contracts, Xen XML and current execution evidence for Airlock dom0"
 
 [dependencies]
+airlock-boot-core = { path = "../../../airlock-common/boot" }
 airlock-dom0-process = { path = "../process" }
 airlock-dom0-state = { path = "../state" }
 airlock-dom0-storage = { path = "../storage", default-features = false }

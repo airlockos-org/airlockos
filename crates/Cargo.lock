@@ -214,6 +214,7 @@ dependencies = [
 name = "airlock-dom0-hermit"
 version = "0.1.0"
 dependencies = [
+ "airlock-boot-core",
  "airlock-dom0-process",
  "airlock-dom0-state",
  "airlock-dom0-storage",

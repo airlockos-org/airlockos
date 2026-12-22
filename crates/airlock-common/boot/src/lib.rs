@@ -21,6 +21,9 @@ use vstd::prelude::*;
 /// Reviewed application capabilities shared by authoring, admission and startup.
 pub mod application;
 
+/// Required Xen PVH evidence for native Hermit profiles.
+pub mod hermit;
+
 verus! {
 
 /// Deployment's canonical, printable UUID challenge; never an authorization token.
