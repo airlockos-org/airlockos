@@ -7,13 +7,14 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
     time::Instant,
 };
 
 const LOG_LIMIT: usize = 64 * 1024 * 1024;
+const STATUS_LIMIT: u64 = 8 * 1024 * 1024;
 const HISTORY_LIMIT: usize = 256;
 const DISPLAY_LIMIT: usize = 32;
 
@@ -277,23 +278,24 @@ pub fn record_to(directory: &Path) -> io::Result<Recording> {
 
 /// Read the latest snapshot without mutating the request or interpreting diagnostics as decisions.
 pub fn status(directory: &Path) -> io::Result<Option<ProgressSnapshot>> {
-    match File::open(directory.join("status.json")) {
-        Ok(file) => {
-            let mut value: ProgressSnapshot =
-                serde_json::from_reader(file.take(8 * 1024 * 1024)).map_err(io::Error::other)?;
-            value.logs = Some(ProgressLogs {
-                source: fs::read_to_string("/proc/sys/kernel/hostname")
-                    .unwrap_or_default()
-                    .trim()
-                    .into(),
-                events: directory.join("events.jsonl"),
-                stderr: directory.join("tools.stderr.log"),
-            });
-            Ok(Some(value))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    let mut value: ProgressSnapshot =
+        match crate::state::read_json(&directory.join("status.json"), STATUS_LIMIT) {
+            Ok(value) => value,
+            Err(crate::Error::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(crate::Error::Io { source, .. }) => return Err(source),
+            Err(error) => return Err(io::Error::other(error)),
+        };
+    value.logs = Some(ProgressLogs {
+        source: fs::read_to_string("/proc/sys/kernel/hostname")
+            .unwrap_or_default()
+            .trim()
+            .into(),
+        events: directory.join("events.jsonl"),
+        stderr: directory.join("tools.stderr.log"),
+    });
+    Ok(Some(value))
 }
 
 /// Retain helper stderr in the current private request log, independently of progress sampling.
@@ -314,6 +316,27 @@ pub(crate) fn diagnostic(bytes: &[u8]) {
 mod tests {
     use super::*;
     use crate::runtime::progress::Span;
+
+    #[test]
+    fn status_distinguishes_absence_from_redirected_or_truncated_observations() -> io::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let directory = temporary.path();
+        assert!(status(directory)?.is_none());
+        let _recording = record_to(directory)?;
+        Span::start("request").complete();
+        let status_path = directory.join("status.json");
+        let saved = directory.join("saved.json");
+        fs::rename(&status_path, &saved)?;
+        std::os::unix::fs::symlink(&saved, &status_path)?;
+        assert!(status(directory).is_err());
+        fs::rename(&saved, &status_path)?;
+        let mut bytes = fs::read(&status_path)?;
+        bytes.resize(STATUS_LIMIT as usize, b' ');
+        bytes.push(b'!');
+        fs::write(status_path, bytes)?;
+        assert!(status(directory).is_err());
+        Ok(())
+    }
 
     #[test]
     fn full_event_log_keeps_complete_lines_and_does_not_stop_status_or_helper_logs()
