@@ -1,8 +1,7 @@
 //! Bind the extracted bundle, documents and optional prepared source before publication.
 use super::*;
 use airlock_nix_core::configuration::{
-    CANDIDATE_MEMBERS, CandidateDocuments, CandidateFiles, REQUIRED_CANDIDATE_MEMBERS,
-    SubmittedConfiguration, ValidatedConfiguration, ValidationSchema,
+    CANDIDATE_MEMBERS, REQUIRED_CANDIDATE_MEMBERS, ValidationSchema,
     vault::{CandidateArchiveReceipt, CandidateArchiveSchema, CandidateArchiveStatus},
 };
 
@@ -49,29 +48,10 @@ impl Candidate {
             REQUIRED_CANDIDATE_MEMBERS,
         )?;
         let path = temporary.path();
-        let revision = io::bundle(path)?.commit;
-        let validation: ValidationRecord = io::read(&path.join("validation.json"))?;
-        let source = SubmittedConfiguration {
-            commit: revision.clone(),
-            bundle: file_hash(&path.join("config.bundle"))?,
-            manifest: file_hash(&path.join("manifest.json"))?,
-        };
-        let prepared = path.join("prepared-source.tar");
-        let has_prepared = prepared.try_exists()?;
-        ValidatedConfiguration::check(
-            &source,
-            validation,
-            CandidateDocuments::read(path)?,
-            CandidateFiles {
-                bundle_commit: revision.clone(),
-                bundle: source.bundle.clone(),
-                prepared: if has_prepared {
-                    Some(file_hash(&prepared)?)
-                } else {
-                    None
-                },
-            },
-        )?;
+        let checked = io::checked_candidate(path)?;
+        let revision = checked.identity().source.commit.clone();
+        let has_prepared = checked.identity().prepared.is_some();
+        drop(checked);
         let snapshot = temporary.path().join("snapshot");
         io::clone(temporary.path(), &snapshot, &revision)?;
         fs::remove_dir_all(snapshot.join(".git"))?;

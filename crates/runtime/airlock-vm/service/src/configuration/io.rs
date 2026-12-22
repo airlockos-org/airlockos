@@ -1,6 +1,13 @@
 //! Inert archive handling and bounded helper execution for VM-local configuration protocols.
 
-use airlock_nix_core::{configuration::CandidateManifest, identity::GitRevision, runtime::process};
+use airlock_nix_core::{
+    configuration::{
+        CandidateDocuments, CandidateFiles, CandidateManifest, SubmittedConfiguration,
+        ValidatedConfiguration, file_hash,
+    },
+    identity::GitRevision,
+    runtime::process,
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File},
@@ -133,6 +140,34 @@ pub(super) fn export(directory: &Path, members: &[&str]) -> Result<()> {
     }
     archive.finish()?;
     Ok(())
+}
+
+/// Measure the submitted artifacts before a local validator receives the archive.
+pub(super) fn submission(path: &Path, commit: GitRevision) -> Result<SubmittedConfiguration> {
+    Ok(SubmittedConfiguration {
+        commit,
+        bundle: file_hash(&path.join("config.bundle"))?,
+        manifest: file_hash(&path.join("manifest.json"))?,
+    })
+}
+
+/// Both archive consumers require the same complete evidence and document identities.
+pub(super) fn checked_candidate(path: &Path) -> Result<ValidatedConfiguration> {
+    let submitted = submission(path, bundle(path)?.commit)?;
+    let prepared = path.join("prepared-source.tar");
+    Ok(ValidatedConfiguration::check(
+        &submitted,
+        read(&path.join("validation.json"))?,
+        CandidateDocuments::read(path)?,
+        CandidateFiles {
+            bundle_commit: submitted.commit.clone(),
+            bundle: submitted.bundle.clone(),
+            prepared: prepared
+                .try_exists()?
+                .then(|| file_hash(&prepared))
+                .transpose()?,
+        },
+    )?)
 }
 
 /// Verify a bundle independently of any staging/vault repository and bind it to the manifest commit.
