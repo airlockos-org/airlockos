@@ -4,7 +4,7 @@ use airlock_nix_core::job::{ApprovedStatus, JobOutcome, JobSnapshot as Snapshot}
 
 /// Outcome placeholder for these diagnostics-only records.
 #[derive(Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-struct NoOutput;
+struct NoOutput {}
 
 impl JobOutcome for NoOutput {
     fn completed_status(&self) -> ApprovedStatus {
@@ -91,5 +91,39 @@ fn saved_job_metadata_keeps_wire_fields_and_extension_data() -> Result<(), serde
     assert_eq!(serde_json::to_value(saved)?, original);
     original["retry_of"] = json!("not a job id");
     assert!(serde_json::from_value::<JobSnapshot>(original).is_err());
+    Ok(())
+}
+
+/// A plan cannot finish with a build receipt, on disk or in a running worker.
+#[cfg(feature = "job-writer")]
+#[test]
+fn reject_cross_action_results_and_terminal_rewrites() -> Result<(), Box<dyn std::error::Error>> {
+    let request = json!({
+        "schema": "airlock.sys-ctrl-guest-request.v1", "action": "machine-plan",
+        "revision": "a".repeat(40), "lock_hash": "b".repeat(64), "archive_bytes": 42,
+    });
+    let mut job = JobSnapshot::queued("1".repeat(32).parse()?);
+    job.record_submission(serde_json::from_value(request)?, 1.0)?;
+    let review: airlock_nix_core::identity::ReviewId = "c".repeat(64).parse()?;
+    job.awaiting(review.clone())?;
+    job.approved(&review)?;
+    assert!(job.finish_with_result(NoOutput {}).is_err());
+    assert_eq!(job.status(), airlock_nix_core::job::JobStatus::Building);
+
+    let mut saved = serde_json::to_value(&job)?;
+    saved["status"] = json!("built");
+    saved["result"] = json!({});
+    assert!(serde_json::from_value::<JobSnapshot>(saved.clone()).is_err());
+    saved["request"]["action"] = json!("machine-build");
+    assert!(serde_json::from_value::<JobSnapshot>(saved).is_ok());
+
+    use airlock_nix_core::job::StopReason;
+    let mut pending = JobSnapshot::queued("2".repeat(32).parse()?);
+    pending.stop(StopReason::Cancelled)?;
+    assert!(pending.stop(StopReason::Failed).is_err());
+    assert_eq!(
+        pending.status(),
+        airlock_nix_core::job::JobStatus::Cancelled
+    );
     Ok(())
 }

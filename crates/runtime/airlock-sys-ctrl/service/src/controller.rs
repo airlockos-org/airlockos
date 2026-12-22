@@ -11,7 +11,7 @@ use airlock_machine_core::model::{
 };
 use airlock_nix_core::{
     identity::*,
-    job::{Handoff, JobStatus, JobStatusRequest, StopReason},
+    job::{JobStatus, JobStatusRequest, StopReason},
     review::{
         ApprovedChange, CandidateIdentity, Decision, DeploymentTarget, PendingReview,
         ReviewObservation, ReviewOutcome, ReviewRequest, ReviewResponse,
@@ -700,16 +700,6 @@ fn stopped(status: ApprovalStatus) -> Error {
     })
 }
 
-/// A failed controller job can outlive the apply RPC. Older approved applies lack
-/// a dispatch marker, so their failures cannot establish non-delivery either.
-fn needs_reconciliation(job: &JobSnapshot) -> bool {
-    job.handoff() == Some(Handoff::Uncertain)
-        || (job.handoff().is_none()
-            && job.status() == JobStatus::Failed
-            && job.decision().is_some()
-            && job.request().is_none_or(|header| header.action.is_apply()))
-}
-
 fn deployment_status(auth: &ReviewId) -> Result<ReviewStatus> {
     let latest: ReviewStatus = control(&ReviewControl::Status {
         request_id: auth.clone(),
@@ -727,7 +717,7 @@ fn check_retry_handoff(
     job: &JobSnapshot,
     observe: impl FnOnce() -> Result<ReviewStatus>,
 ) -> Result<()> {
-    if !needs_reconciliation(job) {
+    if !job.needs_reconciliation() {
         return Ok(());
     }
 
@@ -888,7 +878,7 @@ fn status(id: &JobId, refresh: bool) -> Result<JobStatusReply> {
         && (matches!(
             job.status(),
             JobStatus::Building | JobStatus::DeploymentStarted
-        ) || needs_reconciliation(&job))
+        ) || job.needs_reconciliation())
         && let Some(auth) = job.authorization_id()
     {
         match deployment_status(auth) {
@@ -959,6 +949,7 @@ fn observe() -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use airlock_nix_core::job::Handoff;
     use serde_json::json;
 
     /// Exercise the real job transitions up to the last point before dispatch.
@@ -1033,7 +1024,7 @@ mod tests {
         let saved: JobSnapshot = serde_json::from_slice(&serde_json::to_vec(&job)?)?;
         let mut legacy = serde_json::to_value(&saved)?;
         legacy.as_object_mut().unwrap().remove("handoff");
-        assert!(needs_reconciliation(&serde_json::from_value(legacy)?));
+        assert!(serde_json::from_value::<JobSnapshot>(legacy)?.needs_reconciliation());
 
         let observation = json!({
             "request_id": "c".repeat(64), "status": "approved", "lock": null,

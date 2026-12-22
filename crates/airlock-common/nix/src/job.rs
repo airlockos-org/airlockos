@@ -4,12 +4,21 @@
 use crate::{
     Error, Result,
     identity::{JobId, ReviewId},
-    wire::string_enum,
 };
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod encoding;
+
+mod phase;
+
 pub mod submission;
+
+use encoding::JobWire;
+pub use phase::{
+    ApprovedStatus, Handoff, JobStatus, PendingStatus, StopReason, StoredDecision,
+    SubmissionFeedback,
+};
 
 /// Request a read-only observation of one controller job.
 #[derive(Deserialize, Serialize)]
@@ -17,189 +26,6 @@ pub mod submission;
 pub struct JobStatusRequest {
     /// Controller job whose feedback the caller wants to read.
     pub request_id: JobId,
-}
-
-string_enum! {
-    /// Observable controller worker phase; approval is recorded separately.
-    pub enum JobStatus ("controller job status") {
-        /// Accepted but not yet awaiting a human decision.
-        Queued => "queued",
-        /// The source review is waiting for the human reviewer.
-        AwaitingApproval => "awaiting_approval",
-        /// Approved work is evaluating, building or preparing its artifacts.
-        Building => "building",
-        /// Planning completed; activation has not been requested by this outcome.
-        Planned => "planned",
-        /// The requested artifacts were built; this does not imply activation.
-        Built => "built",
-        /// Work was handed to the deployment worker; follow deployment status.
-        DeploymentStarted => "deployment_started",
-        /// The human declined the requested change.
-        Rejected => "rejected",
-        /// Review ended without an approval decision.
-        Cancelled => "cancelled",
-        /// Computed effects exceeded the recorded approval limits.
-        ScopeExceeded => "scope_exceeded",
-        /// Deployed state changed after the source review began.
-        StaleReview => "stale_review",
-        /// The operation failed; consult the saved diagnostic context.
-        Failed => "failed",
-    }
-}
-
-impl JobStatus {
-    /// Return whether the submission is queued, awaiting review or still building.
-    ///
-    /// `false` does not prove activation succeeded; deployment monitoring is separate.
-    pub fn is_active(self) -> bool {
-        match self {
-            Self::Queued | Self::AwaitingApproval | Self::Building => true,
-            Self::Planned
-            | Self::Built
-            | Self::DeploymentStarted
-            | Self::Rejected
-            | Self::Cancelled
-            | Self::ScopeExceeded
-            | Self::StaleReview
-            | Self::Failed => false,
-        }
-    }
-}
-
-string_enum! {
-    /// Worker phases before a human decision is available.
-    pub enum PendingStatus ("pending job status") {
-        /// Accepted but not yet awaiting a human decision.
-        Queued => "queued",
-        /// The source review is waiting for the human reviewer.
-        AwaitingApproval => "awaiting_approval",
-    }
-}
-
-string_enum! {
-    /// Worker phases reachable after durable human approval.
-    pub enum ApprovedStatus ("approved job status") {
-        /// Approved work is evaluating, building or preparing its artifacts.
-        Building => "building",
-        /// Planning completed; activation has not been requested by this outcome.
-        Planned => "planned",
-        /// The requested artifacts were built; this does not imply activation.
-        Built => "built",
-        /// Work was handed to the deployment worker; follow deployment status.
-        DeploymentStarted => "deployment_started",
-        /// Computed effects exceeded the recorded approval limits.
-        ScopeExceeded => "scope_exceeded",
-        /// Deployed state changed after the source review began.
-        StaleReview => "stale_review",
-        /// The operation failed; consult the saved diagnostic context.
-        Failed => "failed",
-    }
-}
-
-string_enum! {
-    /// Terminal reason a request stopped, suitable for submission feedback.
-    pub enum StopReason ("stopped job status") {
-        /// The human declined the requested change.
-        Rejected => "rejected",
-        /// Review ended without an approval decision.
-        Cancelled => "cancelled",
-        /// Computed effects exceeded the recorded approval limits.
-        ScopeExceeded => "scope_exceeded",
-        /// Deployed state changed after the source review began.
-        StaleReview => "stale_review",
-        /// The operation failed; consult the saved diagnostic context.
-        Failed => "failed",
-    }
-}
-
-impl From<PendingStatus> for JobStatus {
-    fn from(value: PendingStatus) -> Self {
-        match value {
-            PendingStatus::Queued => Self::Queued,
-            PendingStatus::AwaitingApproval => Self::AwaitingApproval,
-        }
-    }
-}
-
-impl From<ApprovedStatus> for JobStatus {
-    fn from(value: ApprovedStatus) -> Self {
-        match value {
-            ApprovedStatus::Building => Self::Building,
-            ApprovedStatus::Planned => Self::Planned,
-            ApprovedStatus::Built => Self::Built,
-            ApprovedStatus::DeploymentStarted => Self::DeploymentStarted,
-            ApprovedStatus::ScopeExceeded => Self::ScopeExceeded,
-            ApprovedStatus::StaleReview => Self::StaleReview,
-            ApprovedStatus::Failed => Self::Failed,
-        }
-    }
-}
-
-impl From<StopReason> for JobStatus {
-    fn from(value: StopReason) -> Self {
-        match value {
-            StopReason::Rejected => Self::Rejected,
-            StopReason::Cancelled => Self::Cancelled,
-            StopReason::ScopeExceeded => Self::ScopeExceeded,
-            StopReason::StaleReview => Self::StaleReview,
-            StopReason::Failed => Self::Failed,
-        }
-    }
-}
-
-impl StopReason {
-    /// Return the submission exit status for rejection, cancellation or failure.
-    pub fn exit_code(self) -> u8 {
-        match self {
-            Self::Rejected => 20,
-            Self::Cancelled => 21,
-            Self::ScopeExceeded => 22,
-            Self::StaleReview => 23,
-            Self::Failed => 1,
-        }
-    }
-}
-
-impl TryFrom<JobStatus> for StopReason {
-    type Error = Error;
-
-    fn try_from(status: JobStatus) -> Result<Self> {
-        match status {
-            JobStatus::Rejected => Ok(Self::Rejected),
-            JobStatus::Cancelled => Ok(Self::Cancelled),
-            JobStatus::ScopeExceeded => Ok(Self::ScopeExceeded),
-            JobStatus::StaleReview => Ok(Self::StaleReview),
-            JobStatus::Failed => Ok(Self::Failed),
-            JobStatus::Queued
-            | JobStatus::AwaitingApproval
-            | JobStatus::Building
-            | JobStatus::Planned
-            | JobStatus::Built
-            | JobStatus::DeploymentStarted => Err(Error::InvalidJob {
-                reason: "job status does not describe a stopped request",
-            }),
-        }
-    }
-}
-
-string_enum! {
-    /// Durable approval marker retained after subsequent work succeeds or fails.
-    pub enum StoredDecision ("stored decision") {
-        /// The human approved the reviewed source and impact scope.
-        Approved => "approved",
-    }
-}
-
-string_enum! {
-    /// What the controller knows about delivery of an apply request to dom0.
-    pub enum Handoff ("deployment handoff") {
-        /// The worker has not entered the apply RPC.
-        NotAttempted => "not_attempted",
-        /// Dispatch may have occurred, but no checked receipt was recorded.
-        Uncertain => "uncertain",
-        /// Dom0 acknowledged the detached worker. Activation has its own journal.
-        Confirmed => "confirmed",
-    }
 }
 
 /// Saved provenance and diagnostics owned by the controller worker.
@@ -230,40 +56,6 @@ struct JobMetadata {
 pub trait JobOutcome {
     /// Phase that corresponds to this result's wire shape.
     fn completed_status(&self) -> ApprovedStatus;
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(bound(deserialize = "R: Deserialize<'de>, Status: Deserialize<'de>"))]
-struct JobWire<R, Status = JobStatus> {
-    /// Correlation identity used to associate requests, decisions and status replies.
-    request_id: JobId,
-    /// Persisted worker phase, validated together with the approval decision.
-    status: Status,
-    /// Durable human approval, preserved even if later work fails.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    decision: Option<StoredDecision>,
-    /// Protected source-review identity, when one has been allocated.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    authorization_id: Option<ReviewId>,
-    /// Request saved before handing the job to its worker.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    request: Option<submission::Header>,
-    /// Timestamp of original submission, when recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    created_at: Option<serde_json::Number>,
-    /// Timestamp of the worker's most recent durable update, when recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    updated_at: Option<serde_json::Number>,
-    /// Outcome encoded for the durable record, including an explicitly null outcome.
-    #[serde(
-        default,
-        deserialize_with = "crate::wire::present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    result: Option<Option<R>>,
-    /// Saved diagnostic and retry metadata, independent of the validated worker phase.
-    #[serde(flatten)]
-    metadata: JobMetadata,
 }
 
 // A recorded approval always carries its authorization ID and a post-approval
@@ -319,216 +111,28 @@ pub struct JobSnapshot<R> {
     metadata: JobMetadata,
 }
 
-impl<R: JobOutcome> TryFrom<JobWire<R>> for JobSnapshot<R> {
-    type Error = Error;
-
-    fn try_from(value: JobWire<R>) -> Result<Self> {
-        if let Some(handoff) = value.metadata.handoff {
-            let compatible = match handoff {
-                Handoff::Confirmed => {
-                    value.status == JobStatus::DeploymentStarted
-                        && matches!(value.result, Some(Some(_)))
-                }
-                Handoff::NotAttempted | Handoff::Uncertain => matches!(
-                    value.status,
-                    JobStatus::Building
-                        | JobStatus::Failed
-                        | JobStatus::StaleReview
-                        | JobStatus::ScopeExceeded
-                ),
-            };
-            if !compatible
-                || value.decision.is_none()
-                || !value.request.as_ref().is_some_and(|r| r.action.is_apply())
-            {
-                return Err(Error::InvalidJob {
-                    reason: "deployment handoff conflicts with request or worker phase",
-                });
-            }
-        }
-
-        if let Some(Some(outcome)) = &value.result
-            && value.status != JobStatus::from(outcome.completed_status())
-        {
-            return Err(Error::InvalidJob {
-                reason: "job outcome conflicts with completed phase",
-            });
-        }
-
-        let state = match value.decision {
-            Some(StoredDecision::Approved) => {
-                let authorization_id = value.authorization_id.ok_or(Error::InvalidJob {
-                    reason: "approved decision is missing its authorization ID",
-                })?;
-
-                let status = match value.status {
-                    JobStatus::Building => ApprovedStatus::Building,
-                    JobStatus::Planned => ApprovedStatus::Planned,
-                    JobStatus::Built => ApprovedStatus::Built,
-                    JobStatus::DeploymentStarted => ApprovedStatus::DeploymentStarted,
-                    JobStatus::ScopeExceeded => ApprovedStatus::ScopeExceeded,
-                    JobStatus::StaleReview => ApprovedStatus::StaleReview,
-                    JobStatus::Failed => ApprovedStatus::Failed,
-                    JobStatus::Queued
-                    | JobStatus::AwaitingApproval
-                    | JobStatus::Rejected
-                    | JobStatus::Cancelled => {
-                        return Err(Error::InvalidJob {
-                            reason: "approval decision conflicts with job status",
-                        });
-                    }
-                };
-
-                JobState::Approved {
-                    authorization_id,
-                    status,
-                }
-            }
-            None => match value.status {
-                JobStatus::Queued => JobState::Queued {
-                    authorization_id: value.authorization_id,
-                },
-                JobStatus::AwaitingApproval => JobState::AwaitingApproval {
-                    authorization_id: value.authorization_id.ok_or(Error::InvalidJob {
-                        reason: "awaiting approval is missing its authorization ID",
-                    })?,
-                },
-                JobStatus::Building
-                | JobStatus::Planned
-                | JobStatus::Built
-                | JobStatus::DeploymentStarted => {
-                    return Err(Error::InvalidJob {
-                        reason: "work started without a recorded approval decision",
-                    });
-                }
-                status @ (JobStatus::Rejected
-                | JobStatus::Cancelled
-                | JobStatus::ScopeExceeded
-                | JobStatus::StaleReview
-                | JobStatus::Failed) => {
-                    let reason = StopReason::try_from(status)?;
-                    JobState::Stopped {
-                        authorization_id: value.authorization_id,
-                        reason,
-                    }
-                }
-            },
-        };
-
-        Ok(Self {
-            request_id: value.request_id,
-            state,
-            request: value.request,
-            created_at: value.created_at,
-            updated_at: value.updated_at,
-            result: value.result,
-            metadata: value.metadata,
-        })
+/// A successful result must correspond to the submitted operation. Some
+/// read-only observations omit the request, so only its phase can be checked.
+fn validate_result(request: Option<&submission::Header>, status: ApprovedStatus) -> Result<()> {
+    use submission::Action;
+    let valid = match status {
+        ApprovedStatus::Built => request.is_none_or(|r| r.action == Action::MachineBuild),
+        ApprovedStatus::Planned => request.is_none_or(|r| r.action.is_plan()),
+        ApprovedStatus::DeploymentStarted => request.is_none_or(|r| r.action.is_apply()),
+        ApprovedStatus::Building
+        | ApprovedStatus::StaleReview
+        | ApprovedStatus::ScopeExceeded
+        | ApprovedStatus::Failed => false,
+    };
+    if !valid {
+        return Err(Error::InvalidJob {
+            reason: "result does not complete the requested operation",
+        });
     }
-}
-
-impl<R: Serialize> Serialize for JobSnapshot<R> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        self.wire(self.status()).serialize(serializer)
-    }
-}
-
-/// Display status is either the worker phase or a distinct approval notification.
-#[derive(Serialize)]
-#[serde(untagged)]
-enum SubmissionStatus {
-    Phase(
-        /// Phase reported to the submitting process.
-        JobStatus,
-    ),
-    Approval(
-        /// Stable wire marker for an approved submission.
-        ApprovalNotice,
-    ),
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ApprovalNotice {
-    Approved,
-}
-
-#[derive(Serialize)]
-struct SubmissionReply<'a, R> {
-    /// Snapshot details with the status appropriate to this notification.
-    #[serde(flatten)]
-    job: JobWire<&'a R, SubmissionStatus>,
-    /// Worker state reported separately for an approval notification.
-    #[serde(flatten)]
-    approval: Option<ApprovalProgress>,
-}
-
-#[derive(Serialize)]
-struct ApprovalProgress {
-    /// Actual phase of the approved worker.
-    job_status: JobStatus,
-    /// Whether the worker is still carrying out the approved operation.
-    continuing: bool,
-    /// Command the submitting operator can use to check its progress.
-    status_command: String,
+    Ok(())
 }
 
 impl<R> JobSnapshot<R> {
-    fn wire<Status>(&self, status: Status) -> JobWire<&R, Status> {
-        JobWire {
-            request_id: self.request_id.clone(),
-            status,
-            decision: self.decision(),
-            authorization_id: self.authorization_id().cloned(),
-            request: self.request.clone(),
-            created_at: self.created_at.clone(),
-            updated_at: self.updated_at.clone(),
-            result: self.result.as_ref().map(|value| value.as_ref()),
-            metadata: self.metadata.clone(),
-        }
-    }
-
-    /// Render progress for the submitting process, with approval and worker phase distinct.
-    pub fn submission_reply(&self) -> impl Serialize + '_
-    where
-        R: Serialize,
-    {
-        let phase = self.status();
-        let (status, approval) = if self.decision().is_some() {
-            let id = &self.request_id;
-            (
-                SubmissionStatus::Approval(ApprovalNotice::Approved),
-                Some(ApprovalProgress {
-                    job_status: phase,
-                    continuing: phase.is_active(),
-                    status_command: format!("airlock machine review-status --request-id {id}"),
-                }),
-            )
-        } else {
-            (SubmissionStatus::Phase(phase), None)
-        };
-        let mut job = self.wire(status);
-        for field in ["job_status", "continuing", "status_command"] {
-            job.metadata.details.remove(field);
-        }
-        SubmissionReply { job, approval }
-    }
-
-    /// Render a pre-approval interruption without modifying the durable job.
-    #[cfg(feature = "job-writer")]
-    pub fn interrupted_submission_reply(
-        &self,
-        reason: StopReason,
-        message: &str,
-    ) -> impl Serialize + '_
-    where
-        R: Serialize,
-    {
-        let mut job = self.wire(JobStatus::from(reason));
-        job.metadata.error = Some(message.into());
-        job
-    }
-
     // Writers can construct and transition records without bypassing model
     // invariants. Protected dom0 authority must still be checked by the caller.
     /// Create a queued record without a review identity or approval decision.
@@ -602,6 +206,16 @@ impl<R> JobSnapshot<R> {
         self.metadata.handoff
     }
 
+    /// An apply may have reached dom0 even if the worker failed before observing a reply.
+    /// Missing dispatch evidence on an older failed apply cannot establish non-delivery.
+    pub fn needs_reconciliation(&self) -> bool {
+        self.handoff() == Some(Handoff::Uncertain)
+            || (self.handoff().is_none()
+                && self.submission_feedback()
+                    == SubmissionFeedback::Approved(ApprovedStatus::Failed)
+                && self.request().is_none_or(|header| header.action.is_apply()))
+    }
+
     /// Finish approved building work, rejecting unapproved or already-finished records.
     #[cfg(feature = "job-writer")]
     fn finish(&mut self, status: ApprovedStatus) -> Result<()> {
@@ -626,12 +240,6 @@ impl<R> JobSnapshot<R> {
                 });
             }
             self.metadata.handoff = Some(Handoff::Confirmed);
-        } else if self.metadata.handoff.is_some()
-            && matches!(status, ApprovedStatus::Built | ApprovedStatus::Planned)
-        {
-            return Err(Error::InvalidJob {
-                reason: "an apply cannot finish with a build or plan receipt",
-            });
         }
         *current = status;
         Ok(())
@@ -648,6 +256,11 @@ impl<R> JobSnapshot<R> {
     /// Record a terminal failure or pre-approval stop while preserving any durable approval.
     #[cfg(feature = "job-writer")]
     pub fn stop(&mut self, reason: StopReason) -> Result<()> {
+        if !self.status().is_active() {
+            return Err(Error::InvalidJob {
+                reason: "job has already finished",
+            });
+        }
         if let JobState::Approved { .. } = &self.state {
             let status = match reason {
                 StopReason::Failed => ApprovedStatus::Failed,
@@ -721,6 +334,7 @@ impl<R> JobSnapshot<R> {
         R: JobOutcome,
     {
         let status = result.completed_status();
+        validate_result(self.request.as_ref(), status)?;
         self.finish(status)?;
         self.result = Some(Some(result));
         Ok(status)
@@ -816,68 +430,5 @@ impl<R> JobSnapshot<R> {
             JobState::Approved { status, .. } => SubmissionFeedback::Approved(*status),
             JobState::Stopped { reason, .. } => SubmissionFeedback::Stopped(*reason),
         }
-    }
-}
-
-/// Each category accepts only its own phases. In particular a pending failure
-/// and an approved queued job cannot be constructed. Continuing is derived.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubmissionFeedback {
-    /// The human approved; the worker phase still determines subsequent progress.
-    Approved(
-        /// Current phase after durable approval, even if later work fails.
-        ApprovedStatus,
-    ),
-    /// No human decision is yet available; the submission must keep waiting.
-    Pending(
-        /// Pre-decision phase while the submission is still waiting.
-        PendingStatus,
-    ),
-    /// The request ended without a durable approved outcome.
-    Stopped(
-        /// Reason the request ended before a durable approved outcome.
-        StopReason,
-    ),
-}
-
-impl SubmissionFeedback {
-    /// Return the worker phase represented by this feedback category.
-    pub fn job_status(self) -> JobStatus {
-        match self {
-            Self::Approved(status) => status.into(),
-            Self::Pending(status) => status.into(),
-            Self::Stopped(reason) => reason.into(),
-        }
-    }
-
-    /// Return `None` while waiting, zero for approval, or the terminal failure code.
-    ///
-    /// Zero acknowledges human approval; it does not certify a completed deployment.
-    pub fn exit_code(self) -> Option<u8> {
-        match self {
-            Self::Approved(_) => Some(0),
-            Self::Pending(_) => None,
-            Self::Stopped(reason) => Some(reason.exit_code()),
-        }
-    }
-}
-
-impl Serialize for SubmissionFeedback {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let approved = matches!(self, Self::Approved(_));
-        let mut output =
-            serializer.serialize_struct("SubmissionFeedback", if approved { 3 } else { 2 })?;
-        let status = match self {
-            Self::Approved(_) => "approved",
-            Self::Pending(_) => "pending",
-            Self::Stopped(_) => "stopped",
-        };
-        output.serialize_field("status", status)?;
-        output.serialize_field("job_status", &self.job_status())?;
-        if approved {
-            output.serialize_field("continuing", &self.job_status().is_active())?;
-        }
-
-        output.end()
     }
 }
