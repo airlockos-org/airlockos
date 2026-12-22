@@ -44,6 +44,28 @@ impl Instance {
     }
 }
 
+/// A parallel test can fork while our lock is held. Its child keeps the file
+/// description until exec. Check release independently before the next assertion
+/// without retrying any launch or maintenance decision.
+#[cfg(test)]
+pub(crate) fn assert_lock_released(path: &Path) -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    let probe = File::open(path)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match probe.try_lock() {
+            Ok(()) => return Ok(probe.unlock()?),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("still locked: {}", path.display()));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,6 +80,7 @@ mod tests {
         assert!(Instance::acquire(root, &disk).is_err());
         assert!(!disk.exists());
         drop(guard);
+        assert_lock_released(root)?;
         let first = Instance::acquire(root, &disk)?;
         std::os::unix::fs::symlink(&disk, root.join("alias"))?;
         assert!(Instance::acquire(root, &root.join("alias")).is_err());
@@ -66,6 +89,7 @@ mod tests {
         drop(first);
         assert!(maintenance(root).is_err());
         drop(second);
+        assert_lock_released(root)?;
         let _guard = maintenance(root)?;
         Ok(())
     }

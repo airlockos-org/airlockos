@@ -549,8 +549,11 @@ pub(super) fn boot_flow(context: &Context) -> Result<()> {
 
 #[test]
 fn direct_launch_respects_baseline_ownership() -> Result<()> {
+    use crate::vm_lifecycle::assert_lock_released;
+
     let temp = tempfile::tempdir()?;
     let directory = temp.path();
+    let lock_path = directory.join("baseline.lock");
     let mut owner = baseline_lock(directory)?;
     owner.try_lock()?;
     owner.write_all(b"current")?;
@@ -559,8 +562,13 @@ fn direct_launch_respects_baseline_ownership() -> Result<()> {
     drop(launch_guard(directory, Some("current"))?);
     fs::write(directory.join("baseline.json"), b"published")?;
     drop(owner);
-    assert!(launch_guard(directory, None).is_err());
-    assert!(launch_guard(directory, Some("current")).is_err());
+    assert_lock_released(&lock_path)?;
+    let published = launch_guard(directory, None).unwrap_err();
+    assert!(published.to_string().contains("published baseline"));
+    assert_lock_released(&lock_path)?;
+    let stale = launch_guard(directory, Some("current")).unwrap_err();
+    assert_eq!(stale.to_string(), "baseline refresh no longer active");
+    assert_lock_released(&lock_path)?;
     fs::remove_file(directory.join("baseline.json"))?;
     let _launch = launch_guard(directory, None)?;
     assert!(baseline_lock(directory)?.try_lock().is_err());
