@@ -6,20 +6,25 @@ use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::Path,
+    fs,
+    io::{self, Write},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
 mod framing;
 
+mod recording;
+
+pub(crate) use recording::diagnostic;
+use recording::observe;
+pub use recording::{ProgressSnapshot, RecordedEvent, Recording, record_to, status};
+
 use framing::wire;
 pub use framing::{Frames, receive};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 string_enum! {
@@ -54,7 +59,6 @@ impl StageState {
 }
 
 thread_local! {
-    static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
     static ACTIVE: RefCell<BTreeMap<String, (Event, Instant)>> = const { RefCell::new(BTreeMap::new()) };
     static ACTIVITY_AT: RefCell<Option<Instant>> = const { RefCell::new(None) };
     static PULSE: RefCell<Option<Instant>> = const { RefCell::new(None) };
@@ -327,237 +331,6 @@ fn send(event: &Event) {
     }
 }
 
-fn observe(event: &Event) {
-    RECORDER.with_borrow_mut(|recorder| {
-        if let Some(recorder) = recorder {
-            // Observation failures cannot authorize, fail, or repeat a deployment.
-            if let Err(error) = recorder.record(event) {
-                eprintln!("progress recording failed: {error}");
-            }
-        }
-    });
-}
-
-/// Stage observation augmented with the controller's receipt and ordering information.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct RecordedEvent {
-    /// Observation supplied by the stage emitter.
-    #[serde(flatten)]
-    event: Event,
-    /// Wall-clock time at which the recorder saw this event.
-    received_at: f64,
-    /// Duration since the recording began, measured on the recorder's clock.
-    request_elapsed_seconds: f64,
-    /// Position of this observation in the recorder's sequence.
-    sequence: u64,
-    /// Sequence position of the first observation of this stage.
-    started_sequence: u64,
-}
-
-string_enum! {
-    enum SnapshotSchema ("progress snapshot schema") {
-        /// Bounded view of the request's recorded stages.
-        V1 => "airlock.progress-status.v1",
-    }
-}
-
-/// Latest bounded request progress shared by the recorder, dom0 and sys-ctrl.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ProgressSnapshot<Observation = RecordedEvent> {
-    /// Format of the saved observation.
-    schema: SnapshotSchema,
-    /// Stage selected for display, including a terminal request when it finishes.
-    current: Observation,
-    /// Active stages, newest start first and bounded for display.
-    active: Vec<Observation>,
-    /// Latest observation for every retained stage.
-    operations: Vec<Observation>,
-    /// Number of observations received by the recorder.
-    sequence: u64,
-    /// Time at which the recorder last observed actual progress.
-    pub last_progress_at: f64,
-    /// Time when the current snapshot was published.
-    last_observation_at: f64,
-    /// Request duration measured on the recorder's monotonic clock.
-    request_elapsed_seconds: f64,
-    /// Local log paths added when status is read for display.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    logs: Option<ProgressLogs>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct ProgressLogs {
-    /// Local host or VM holding the recorded logs.
-    source: String,
-    /// Structured append-only stage log.
-    events: std::path::PathBuf,
-    /// Helper stderr transcript.
-    stderr: std::path::PathBuf,
-}
-
-/// A private request event log and its atomically replaced, bounded status projection.
-struct Recorder {
-    // Directory chosen locally by the request owner, never by incoming events.
-    directory: std::path::PathBuf,
-    // Append-only detailed event history.
-    log: File,
-    // Latest event for each stage invocation, retaining completed attempts.
-    operations: BTreeMap<String, RecordedEvent>,
-    // Total received events, including repeats of a stage's progress.
-    sequence: u64,
-    // Request start on the controller's own clock.
-    started: Instant,
-    // Bytes already written, bounding storage for one request.
-    bytes: usize,
-    // Status projection publication is throttled independently from event retention.
-    snapshot_at: Option<Instant>,
-    // Full helper diagnostics, bounded independently from structured events.
-    diagnostics: File,
-    // Bytes of helper diagnostics retained for this request.
-    diagnostic_bytes: usize,
-    // Last measured work update; heartbeats do not pretend that work advanced.
-    last_progress: f64,
-}
-
-impl Recorder {
-    fn record(&mut self, event: &Event) -> io::Result<()> {
-        if self.operations.len() >= 256 && !self.operations.contains_key(&event.id) {
-            let oldest = self
-                .operations
-                .iter()
-                .min_by_key(|(_, event)| (!event.event.state.is_terminal(), event.sequence))
-                .map(|(id, _)| id.clone());
-            if let Some(id) = oldest {
-                self.operations.remove(&id);
-            }
-        }
-        self.sequence += 1;
-        if event.state != StageState::Heartbeat {
-            self.last_progress = super::now();
-        }
-        let value = RecordedEvent {
-            event: event.clone(),
-            received_at: super::now(),
-            request_elapsed_seconds: self.started.elapsed().as_secs_f64(),
-            sequence: self.sequence,
-            started_sequence: self
-                .operations
-                .get(&event.id)
-                .map_or(self.sequence, |old| old.started_sequence),
-        };
-        let bytes = serde_json::to_vec(&value)?;
-        if self.bytes < 64 * 1024 * 1024 {
-            self.log.write_all(&bytes)?;
-            self.log.write_all(b"\n")?;
-            self.bytes += bytes.len() + 1;
-        }
-        self.operations.insert(event.id.clone(), value.clone());
-        let terminal =
-            matches!(event.stage.as_str(), "request" | "activation") && event.state.is_terminal();
-        let mut active = self
-            .operations
-            .values()
-            .filter(|event| !terminal && !event.event.state.is_terminal())
-            .collect::<Vec<_>>();
-        active.sort_by_key(|event| std::cmp::Reverse(event.started_sequence));
-        active.truncate(32);
-        if !terminal
-            && event.state != StageState::Failed
-            && !active.is_empty()
-            && self
-                .snapshot_at
-                .is_some_and(|last| last.elapsed() < Duration::from_millis(250))
-        {
-            return Ok(());
-        }
-        self.snapshot_at = Some(Instant::now());
-        let snapshot = ProgressSnapshot {
-            schema: SnapshotSchema::V1,
-            current: active.first().copied().unwrap_or(&value),
-            active,
-            operations: self.operations.values().collect(),
-            sequence: self.sequence,
-            last_progress_at: self.last_progress,
-            last_observation_at: super::now(),
-            request_elapsed_seconds: self.started.elapsed().as_secs_f64(),
-            logs: None,
-        };
-        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-        serde_json::to_writer(&mut file, &snapshot)?;
-        file.persist(self.directory.join("status.json"))
-            .map_err(|error| error.error)?;
-        Ok(())
-    }
-}
-
-/// Own a request recorder until the calling operation finishes.
-pub struct Recording {
-    // Restore an enclosing recorder after nested work or unwinding.
-    previous: Option<Recorder>,
-}
-
-impl Drop for Recording {
-    fn drop(&mut self) {
-        let previous = self.previous.take();
-        RECORDER.with_borrow_mut(|recorder| {
-            *recorder = previous;
-        });
-    }
-}
-
-/// Start a fresh private log in a locally selected request directory.
-pub fn record_to(directory: &Path) -> io::Result<Recording> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)?;
-    let log = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(directory.join("events.jsonl"))?;
-    let diagnostics = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(directory.join("tools.stderr.log"))?;
-    let recorder = Recorder {
-        directory: directory.into(),
-        log,
-        operations: BTreeMap::new(),
-        sequence: 0,
-        started: Instant::now(),
-        bytes: 0,
-        diagnostics,
-        diagnostic_bytes: 0,
-        snapshot_at: None,
-        last_progress: super::now(),
-    };
-    let previous = RECORDER.replace(Some(recorder));
-    Ok(Recording { previous })
-}
-
-/// Read the latest snapshot without mutating the request or interpreting diagnostics as decisions.
-pub fn status(directory: &Path) -> io::Result<Option<ProgressSnapshot>> {
-    match File::open(directory.join("status.json")) {
-        Ok(file) => {
-            let mut value: ProgressSnapshot =
-                serde_json::from_reader(file.take(8 * 1024 * 1024)).map_err(io::Error::other)?;
-            value.logs = Some(ProgressLogs {
-                source: fs::read_to_string("/proc/sys/kernel/hostname")
-                    .unwrap_or_default()
-                    .trim()
-                    .into(),
-                events: directory.join("events.jsonl"),
-                stderr: directory.join("tools.stderr.log"),
-            });
-            Ok(Some(value))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 /// Count bytes accepted by a writer without buffering or inventing a completion percentage.
 pub struct CountingWriter<'a, W> {
     // Original writer, including its normal error and backpressure behavior.
@@ -636,20 +409,6 @@ fn activity(bytes: &[u8]) {
                 String::from_utf8_lossy(bytes).chars().take(1024).collect(),
             ));
             send(event);
-        }
-    });
-}
-
-/// Retain helper stderr in the current private request log, independently of progress sampling.
-pub(crate) fn diagnostic(bytes: &[u8]) {
-    RECORDER.with_borrow_mut(|recorder| {
-        if let Some(recorder) = recorder {
-            let count = bytes
-                .len()
-                .min((64 * 1024 * 1024usize).saturating_sub(recorder.diagnostic_bytes));
-            if recorder.diagnostics.write_all(&bytes[..count]).is_ok() {
-                recorder.diagnostic_bytes += count;
-            }
         }
     });
 }

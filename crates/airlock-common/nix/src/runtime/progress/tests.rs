@@ -94,8 +94,8 @@ fn blocked_helpers_keep_elapsed_status_and_stderr() -> io::Result<()> {
     span.update_bytes(0, 1);
     drop(span);
     assert_eq!(
-        status(temporary.path())?.unwrap().current.event.state,
-        StageState::Failed
+        serde_json::to_value(status(temporary.path())?.unwrap())?["current"]["state"],
+        "failed"
     );
     Ok(())
 }

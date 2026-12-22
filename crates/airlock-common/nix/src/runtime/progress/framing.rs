@@ -4,8 +4,10 @@ use super::{Event, Metrics, activity, observe};
 use std::io::{self, Write};
 
 pub(super) const PREFIX: &str = "@airlock-progress ";
+
 // Leave room for framing below Linux PIPE_BUF; shared stderr writers must not interleave JSON.
 const MAX_EVENT: usize = 4000;
+
 /// Encode one atomic pipe write, retaining full local diagnostics but bounding remote detail text.
 pub(super) fn wire(event: &Event) -> Option<String> {
     let mut event = event.clone();
