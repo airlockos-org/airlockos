@@ -70,7 +70,7 @@ pub(super) fn job_key(id: &JobId) -> String {
 }
 
 /// Controller snapshot persisted by the job worker.
-pub(super) type JobSnapshot = Snapshot<super::build::Outcome>;
+pub(super) type JobSnapshot = Snapshot<airlock_machine_core::controller_job::Outcome>;
 
 pub(super) fn job(id: &JobId) -> Result<JobSnapshot> {
     let job: JobSnapshot = read_owned(&job_key(id))?;
@@ -114,4 +114,8 @@ pub(super) fn read_file<T: DeserializeOwned>(path: &Path) -> Result<T> {
 
 pub(crate) fn operation_key() -> Result<ResourceKey> {
     key("controller")
+}
+
+pub(crate) fn name(grant: &crate::review::Grant, kind: &str) -> String {
+    format!("{kind}-{}", grant.header().revision)
 }

@@ -1,6 +1,6 @@
 use super::records::JobSnapshot;
 use super::{
-    Error, Result, build, emit, now, process,
+    Error, Result, deployment, emit, now, process,
     protocol::{self, Header},
     records, report, require,
 };
@@ -249,11 +249,11 @@ fn wait(id: &JobId) -> Result<u8> {
 fn finish_preparation(
     store: &StateStore,
     job: &mut JobSnapshot,
-    outcome: Result<build::Outcome>,
+    outcome: Result<deployment::Outcome>,
     release: impl FnOnce() -> Result<()>,
-) -> Result<Option<build::Outcome>> {
+) -> Result<Option<deployment::Outcome>> {
     let pending = outcome.and_then(|payload| {
-        if matches!(payload, build::Outcome::Started(_)) {
+        if matches!(payload, deployment::Outcome::Started(_)) {
             job.finish_with_result(payload)?;
             records::save_job(store, job)?;
             Ok(None)
@@ -346,7 +346,7 @@ fn work(id: JobId) -> Result<u8> {
             airlock_nix_core::runtime::progress::phase("acquiring_preparation", || {
                 Preparation::start(&grant)
             })?;
-        let outcome = build::execute(&store, &grant, &lock, &mut job);
+        let outcome = deployment::execute(&store, &grant, &lock, &mut job);
         finish_preparation(&store, &mut job, outcome, || preparation.finish())
     });
 
@@ -413,7 +413,7 @@ mod tests {
             records::LIMIT,
         )?;
         let unit = "airlock-machine-deploy-123-456";
-        let started = build::Outcome::Started(serde_json::from_value(json!({
+        let started = deployment::Outcome::Started(serde_json::from_value(json!({
             "unit": unit, "plan": airlock_machine_core::model::Plan::default(),
         }))?);
         let error = finish_preparation(&store, &mut job, Ok(started), || {

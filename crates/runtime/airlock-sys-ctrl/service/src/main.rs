@@ -7,6 +7,8 @@ mod build;
 
 mod controller;
 
+mod deployment;
+
 mod process;
 
 mod protected;
