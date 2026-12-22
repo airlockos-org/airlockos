@@ -80,6 +80,49 @@ pub fn plan(
     old.validate()?;
     new.validate()?;
 
+    check_retirements(old, new, retire, retain_removed)?;
+    check_migrations(old, new)?;
+    let planner = lifecycle(old, new, running)?;
+    let mut result = effects(old, new, &planner)?;
+    record_firewall_changes(old, new, running, &mut result)?;
+    Ok(result)
+}
+
+/// Identify the first surviving use so retirement and recovery protect the same references.
+enum Reference<'a> {
+    /// Domain that still needs the retiring provider.
+    Dependency(&'a GuestName),
+    Default,
+    Policy,
+}
+
+fn surviving_reference<'a>(
+    topology: &Topology,
+    edges: &'a BTreeMap<GuestName, Names>,
+    matches: impl Fn(&str) -> bool,
+) -> Option<Reference<'a>> {
+    for (owner, deps) in edges {
+        if deps.iter().any(|name| matches(name.as_str())) {
+            return Some(Reference::Dependency(owner));
+        }
+    }
+    if topology.prefs.string_claims().any(&matches) {
+        return Some(Reference::Default);
+    }
+    topology
+        .qrexec_policy
+        .iter()
+        .flat_map(|p| &p.rules)
+        .any(|rule| matches(&rule.source) || matches(&rule.target))
+        .then_some(Reference::Policy)
+}
+
+fn check_retirements(
+    old: &Topology,
+    new: &Topology,
+    retire: &[GuestName],
+    retain_removed: bool,
+) -> Result<()> {
     let removed: Names = old
         .domains
         .keys()
@@ -97,29 +140,17 @@ pub fn plan(
     );
 
     let refs = dependencies(new, false)?;
-    for (name, deps) in &refs {
-        ensure!(
-            deps.is_disjoint(&removed),
-            "{name}: still depends on a removed VM"
-        );
-    }
 
-    for reference in new.prefs.string_claims() {
-        ensure!(
-            !removed.iter().any(|name| name.as_str() == reference),
-            "topology still references a removed VM"
-        );
+    let removed: BTreeSet<_> = removed.iter().map(GuestName::as_str).collect();
+    match surviving_reference(new, &refs, |name| removed.contains(name)) {
+        Some(Reference::Dependency(name)) => anyhow::bail!("{name}: still depends on a removed VM"),
+        Some(Reference::Default) => anyhow::bail!("topology still references a removed VM"),
+        Some(Reference::Policy) => anyhow::bail!("policy references a removed VM"),
+        None => Ok(()),
     }
+}
 
-    for rule in new.qrexec_policy.iter().flat_map(|policy| &policy.rules) {
-        ensure!(
-            !removed
-                .iter()
-                .any(|name| { name.as_str() == rule.source || name.as_str() == rule.target }),
-            "policy references a removed VM"
-        );
-    }
-
+fn check_migrations(old: &Topology, new: &Topology) -> Result<()> {
     for (name, d) in &new.domains {
         if let Some(before) = old.domains.get(name) {
             ensure!(
@@ -176,6 +207,20 @@ pub fn plan(
         "removing topology defaults requires migration"
     );
 
+    Ok(())
+}
+
+fn configuration(topology: &Topology) -> Result<Configuration> {
+    let relationships = Relationships::from(topology);
+    Ok(Configuration {
+        names: topology.domains.keys().map(ToString::to_string).collect(),
+        domains: relationships.declarations(&Names::new()),
+        defaults: relationships.defaults(),
+        globals: configuration_value(&(&topology.kernels, &topology.prefs))?,
+    })
+}
+
+fn lifecycle(old: &Topology, new: &Topology, running: &Names) -> Result<SeedPlan> {
     // Serializing the complete values makes equality part of the verified decision,
     // rather than supplying unchecked changed/eligible flags. serde_json's default
     // ordered maps and the typed BTreeMaps provide stable field ordering.
@@ -201,26 +246,17 @@ pub fn plan(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let before = Relationships::from(old);
-    let after = Relationships::from(new);
-    let planner = SeedPlan::new(
-        Configuration {
-            names: strings(&old.domains.keys().cloned().collect()),
-            domains: before.declarations(&Names::new()),
-            defaults: before.defaults(),
-            globals: configuration_value(&(&old.kernels, &old.prefs))?,
-        },
-        Configuration {
-            names: strings(&new.domains.keys().cloned().collect()),
-            domains: after.declarations(&Names::new()),
-            defaults: after.defaults(),
-            globals: configuration_value(&(&new.kernels, &new.prefs))?,
-        },
+    SeedPlan::new(
+        configuration(old)?,
+        configuration(new)?,
         strings(&universe),
         &rows,
         strings(running),
     )
-    .map_err(|error| anyhow::anyhow!("invalid deployment planning inputs: {error:?}"))?;
+    .map_err(|error| anyhow::anyhow!("invalid deployment planning inputs: {error:?}"))
+}
+
+fn effects(old: &Topology, new: &Topology, planner: &SeedPlan) -> Result<Plan> {
     let changed: Names = guests(planner.changed().to_vec())?.into_iter().collect();
     let affected: Names = guests(planner.affected().to_vec())?.into_iter().collect();
 
@@ -251,26 +287,30 @@ pub fn plan(
         result.pci_handoff = Some(PciHandoff { from: a, to: b });
     }
 
-    for (name, domain) in &new.domains {
-        let after = if domain
-            .features
-            .contains_key(airlock_firewall_parameters::FEATURE)
+    Ok(result)
+}
+
+fn declared_limits(domain: Option<&Domain>) -> Result<Option<airlock_firewall_parameters::Limits>> {
+    match domain {
+        Some(d)
+            if d.features
+                .contains_key(airlock_firewall_parameters::FEATURE) =>
         {
-            domain.firewall_limits()?
-        } else {
-            None
-        };
-        let before = old
-            .domains
-            .get(name)
-            .filter(|domain| {
-                domain
-                    .features
-                    .contains_key(airlock_firewall_parameters::FEATURE)
-            })
-            .map(Domain::firewall_limits)
-            .transpose()?
-            .flatten();
+            d.firewall_limits()
+        }
+        _ => Ok(None),
+    }
+}
+
+fn record_firewall_changes(
+    old: &Topology,
+    new: &Topology,
+    running: &Names,
+    result: &mut Plan,
+) -> Result<()> {
+    for (name, domain) in &new.domains {
+        let after = declared_limits(Some(domain))?;
+        let before = declared_limits(old.domains.get(name))?;
         if after != before {
             result.firewall_parameters.insert(
                 name.clone(),
@@ -290,22 +330,14 @@ pub fn plan(
         }
     }
 
-    Ok(result)
+    Ok(())
 }
 
 /// Include domain declarations, dependency edges, defaults and RPC policy when protecting recovery data.
 pub fn references_domain(topology: &Topology, name: &GuestName) -> Result<bool> {
     Ok(topology.domains.contains_key(name)
-        || dependencies(topology, false)?
-            .values()
-            .any(|refs| refs.contains(name))
-        || topology
-            .prefs
-            .string_claims()
-            .any(|reference| reference == name.as_str())
-        || topology
-            .qrexec_policy
-            .iter()
-            .flat_map(|policy| &policy.rules)
-            .any(|rule| name.as_str() == rule.source || name.as_str() == rule.target))
+        || surviving_reference(topology, &dependencies(topology, false)?, |reference| {
+            reference == name.as_str()
+        })
+        .is_some())
 }

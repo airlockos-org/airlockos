@@ -595,3 +595,36 @@ fn kernel_upgrade_preserves_legacy_and_rollback_selections() {
     missing.kernels.clear();
     assert!(planning::plan(&new, &missing, &names(&[]), &[], false).is_err());
 }
+
+/// Either endpoint of even a deny rule protects the same name from removal and recovery cleanup.
+#[test]
+fn policy_endpoints_protect_retirement_and_recovery_together() {
+    let old = topology(&["kept", "retired"]);
+    let retired: GuestName = "retired".parse().unwrap();
+    for (source, target) in [("retired", "kept"), ("kept", "retired"), ("kept", "other")] {
+        let mut new = topology(&["kept"]);
+        new.qrexec_policy = Some(serde_json::from_value(json!({"rules":[{
+            "service":"test.Service", "argument":"*", "source":source, "target":target, "action":"deny"
+        }]})).unwrap());
+        let protected = target != "other";
+        assert_eq!(
+            planning::references_domain(&new, &retired).unwrap(),
+            protected
+        );
+        let result = planning::plan(
+            &old,
+            &new,
+            &BTreeSet::new(),
+            std::slice::from_ref(&retired),
+            false,
+        );
+        if protected {
+            assert_eq!(
+                result.err().unwrap().to_string(),
+                "policy references a removed VM"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}
