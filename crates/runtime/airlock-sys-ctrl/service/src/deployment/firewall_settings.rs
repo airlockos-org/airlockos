@@ -2,12 +2,14 @@
 //! Git supplies the immutable tree comparison. Dom0 owns the selected runtime
 //! settings and the authority to plan or apply changes to that selection.
 
-use super::*;
+use crate::{Error, Result, decode, process, require, review::Grant};
 use airlock_firewall_parameters::{Limits, MAX_DOCUMENT_BYTES};
+use airlock_nix_core::identity::{GitRevision, SourceIdentity};
 use airlock_nix_core::runtime::protocol::{
     FIREWALL_SETTINGS_FILE, FirewallSettingsSchema, FirewallSettingsUpdate, MachineFirewallStatus,
     control::STATUS_REQUEST,
 };
+use std::process::Command;
 
 /// Read a bounded regular file from the commit itself, independent of the worktree.
 fn settings(repo: &str, revision: &GitRevision) -> Result<Option<Limits>> {
@@ -117,18 +119,8 @@ fn parameter_delta(
     Ok(before.zip(after).filter(|(before, after)| before != after))
 }
 
-/// Submit a typed settings update through the existing machine endpoint when eligible.
-pub(super) fn execute(
-    grant: &Grant,
-    lock: &OperationLock,
-    profile: &str,
-    dispatch: &mut Dispatch<'_>,
-) -> Result<Option<Outcome>> {
-    // Both profiles can select the machine-owned document. Older lab releases
-    // lack the source declaration and fall through to ordinary planning.
-    if !matches!(profile, "usb-lab" | "qemu-lab") {
-        return Ok(None);
-    }
+/// Only a pure parameter change can bypass release evaluation.
+pub(super) fn request(grant: &Grant) -> Result<Option<FirewallSettingsUpdate>> {
     let call = airlock_machine_core::services::qrexec::Call::Controller;
     let route = format!("{}+{}", call.service(), call.argument());
     let status: MachineFirewallStatus =
@@ -142,13 +134,10 @@ pub(super) fn execute(
         return Ok(None);
     };
     let candidate = grant.header().source();
-    let Some((before, after)) =
-        parameter_delta("/home/user/dev/airlockos-machine", &baseline, &candidate)?
-    else {
+    let Some((before, after)) = parameter_delta(crate::REPO, &baseline, &candidate)? else {
         return Ok(None);
     };
 
-    grant.check(lock)?;
     let request = FirewallSettingsUpdate {
         schema: FirewallSettingsSchema::V1,
         baseline,
@@ -157,20 +146,13 @@ pub(super) fn execute(
         after,
         review_authorization: grant.id().clone(),
     };
-    let service = if grant.header().action.is_plan() {
-        "airlock.Ctrl.MachinePlan"
-    } else {
-        "airlock.Ctrl.MachineApply"
-    };
-    let result = progress::phase("planning_firewall_settings", || {
-        dispatch.rpc(service, &request, grant)
-    })?;
-    Ok(Some(result))
+    Ok(Some(request))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     /// Compare real committed files, including a mixed change with the same lock.
     #[test]

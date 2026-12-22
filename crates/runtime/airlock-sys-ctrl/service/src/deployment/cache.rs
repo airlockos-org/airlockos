@@ -1,7 +1,12 @@
 //! Publish only after the original checked build completes. Store identities come from
 //! Nix, and dom0 reauthenticates source approval before admitting and publishing them.
 
-use super::*;
+use crate::{
+    Error, Result,
+    records::{self, name},
+    require,
+    review::Grant,
+};
 use airlock_machine_core::controller_job::{
     CompletedLocalBuild, IncompletePublication, PreparedAdmission, PublicationDetails,
     PublicationProgress, PublicationRecord, PublicationReport, UncertainAdmission,
@@ -9,6 +14,12 @@ use airlock_machine_core::controller_job::{
 use airlock_nix_core::build_cache::{
     BuildPreparation, PublicationSchema, Request, SCHEMA, Tools, TransferredBuildPreparation,
 };
+use airlock_nix_core::{
+    runtime::progress,
+    state::{OperationLock, StateStore},
+    store_path::StorePath,
+};
+use std::{path::PathBuf, time::Instant};
 
 /// Send reusable inputs of this actual result; failure preserves the completed build for retry.
 pub(super) fn publish(
@@ -54,7 +65,7 @@ pub(super) fn publish(
         timings,
         preparation,
     } = progress::phase("preparing_build_publication", || {
-        super::send_objects(
+        super::transport::send_objects(
             "airlock.Ctrl.BuildPrepare",
             &request,
             SCHEMA,

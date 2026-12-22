@@ -4,7 +4,9 @@ use super::{
     protocol::{self, Header},
     records, report, require,
 };
+use crate::deployment::Completion;
 use crate::{process::user_command, protected::Preparation, recovery, repo, review::Review};
+use airlock_machine_core::controller_job::Outcome;
 
 use airlock_nix_core::{
     identity::*,
@@ -244,27 +246,20 @@ fn wait(id: &JobId) -> Result<u8> {
     }
 }
 
-/// Persist a confirmed handoff before closing the independent preparation lease.
-/// Always attempt release, retaining the primary error if both operations fail.
+/// Always release the lease, preserving the primary error when both fail.
+/// Dispatch has already persisted any checked apply receipt.
 fn finish_preparation(
-    store: &StateStore,
-    job: &mut JobSnapshot,
-    outcome: Result<deployment::Outcome>,
+    outcome: Result<Completion>,
     release: impl FnOnce() -> Result<()>,
-) -> Result<Option<deployment::Outcome>> {
-    let pending = outcome.and_then(|payload| {
-        if matches!(payload, deployment::Outcome::Started(_)) {
-            job.finish_with_result(payload)?;
-            records::save_job(store, job)?;
-            Ok(None)
-        } else {
-            Ok(Some(payload))
-        }
-    });
+) -> Result<Option<Outcome>> {
     let released = release();
-    let payload = pending?;
+    let completion = outcome?;
     released.map_err(|error| Error::Message(format!("preparation release failed: {error}")))?;
-    Ok(payload)
+    Ok(match completion {
+        Completion::Built(value) => Some(Outcome::Built(*value)),
+        Completion::Planned(value) => Some(Outcome::Planned(*value)),
+        Completion::HandedOff => None,
+    })
 }
 
 /// Controller diagnostics cannot retract an acknowledged deployment.
@@ -347,7 +342,7 @@ fn work(id: JobId) -> Result<u8> {
                 Preparation::start(&grant)
             })?;
         let outcome = deployment::execute(&store, &grant, &lock, &mut job);
-        finish_preparation(&store, &mut job, outcome, || preparation.finish())
+        finish_preparation(outcome, || preparation.finish())
     });
 
     match result {
@@ -386,20 +381,7 @@ mod tests {
     use airlock_nix_core::job::Handoff;
     use serde_json::json;
 
-    /// Exercise the real job transitions up to the last point before dispatch.
-    fn approved_apply() -> Result<JobSnapshot> {
-        let mut job = JobSnapshot::queued("1".repeat(32).parse()?);
-        let request = serde_json::from_value(json!({
-            "schema": "airlock.sys-ctrl-guest-request.v1",
-            "action": "machine-apply", "revision": "a".repeat(40),
-            "lock_hash": "b".repeat(64), "archive_bytes": 42,
-        }))?;
-        job.record_submission(request, 1.0)?;
-        let review: ReviewId = "c".repeat(64).parse()?;
-        job.awaiting(review.clone())?;
-        job.approved(&review)?;
-        Ok(job)
-    }
+    use crate::fixtures::approved_apply;
 
     /// The durable receipt precedes cleanup and survives its failure diagnostic.
     #[test]
@@ -413,10 +395,12 @@ mod tests {
             records::LIMIT,
         )?;
         let unit = "airlock-machine-deploy-123-456";
-        let started = deployment::Outcome::Started(serde_json::from_value(json!({
+        let started = Outcome::Started(serde_json::from_value(json!({
             "unit": unit, "plan": airlock_machine_core::model::Plan::default(),
         }))?);
-        let error = finish_preparation(&store, &mut job, Ok(started), || {
+        job.finish_with_result(started)?;
+        records::save_job(&store, &mut job)?;
+        let error = finish_preparation(Ok(Completion::HandedOff), || {
             assert_eq!(
                 record.read()?.value().unwrap().status(),
                 JobStatus::DeploymentStarted

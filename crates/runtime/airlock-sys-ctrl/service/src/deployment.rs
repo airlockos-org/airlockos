@@ -1,217 +1,45 @@
-//! Submit reviewed build outputs to dom0 and retain the resulting deployment evidence.
-use super::{
-    Error, Result,
-    build::{self, physical},
-    decode,
-    process::{self, OwnedChild},
+//! Choose the work required by an approved submission. Settings changes
+//! bypass evaluation, and build-only jobs never enter deployment dispatch.
+use crate::{
+    Error, Result, build,
     protocol::Action,
-    records,
-    records::name,
-    require,
+    records::{self, name},
     review::Grant,
 };
-pub(super) use airlock_machine_core::controller_job::Outcome;
-use airlock_machine_core::controller_job::{
-    BuiltRelease, ControllerReport, GuestTransfer, RootSizes,
-};
-use airlock_machine_core::model::{
-    GuestBackend, NixosBackend, PlannedDeployment, Topology, TransferredMachineAdmission,
+use airlock_machine_core::{
+    controller_job::{BuiltRelease, ControllerReport},
+    model::PlannedDeployment,
 };
 use airlock_nix_core::{
-    admission::{AdmissionReceipt, ExpectedAdmission, GuestDeploymentRequest},
-    identity::*,
-    root_artifact::RootDescriptor,
-    runtime::{
-        progress,
-        protocol::deployment::{
-            BuildSeconds, MachineDeploymentRequest, MachineDeploymentSchema, ReleaseProfile,
-        },
-    },
+    admission::GuestDeploymentRequest,
+    runtime::{progress, protocol::deployment::MachineDeploymentSchema},
     state::{OperationLock, StateStore},
-    store_path::StorePath,
 };
-use flate2::{Compression, write::GzEncoder};
-use serde::{Serialize, de::DeserializeOwned};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    io::{self, BufRead, BufReader, Read, Write},
-    path::PathBuf,
-    process::{Command, Stdio},
-    time::Instant,
-};
+use dispatch::{Dispatch, Request};
+
+mod admission;
 
 mod cache;
+
+mod dispatch;
+
 mod firewall_settings;
 
-trait OutcomeAdapters: Sized {
-    fn planned_mut(&mut self) -> Result<&mut PlannedDeployment<ControllerReport>>;
-    fn save_deployment(&self, store: &StateStore, name: &str) -> Result<()>;
-    fn checked(self, grant: &Grant) -> Result<Self>;
-}
+mod machine;
 
-impl OutcomeAdapters for Outcome {
-    fn planned_mut(&mut self) -> Result<&mut PlannedDeployment<ControllerReport>> {
-        match self {
-            Self::Planned(plan) => Ok(plan),
-            Self::Started(started) => Ok(&mut started.planned),
-            Self::Built(_) => Err(Error::Message(
-                "unexpected build result in deployment".into(),
-            )),
-        }
-    }
+mod transport;
 
-    fn save_deployment(&self, store: &StateStore, name: &str) -> Result<()> {
-        match self {
-            Self::Planned(reply) => records::save(store, name, reply),
-            Self::Started(reply) => records::save(store, name, reply),
-            Self::Built(_) => Err(Error::Message(
-                "unexpected build result in deployment".into(),
-            )),
-        }
-    }
-
-    fn checked(mut self, grant: &Grant) -> Result<Self> {
-        grant.check_plan(self.planned_mut()?.plan())?;
-        Ok(self)
-    }
-}
-
-/// Keep the job's dispatch record with the store that must publish it before the RPC.
-struct Dispatch<'a> {
-    // Controller state shared with the worker recording this job.
-    store: &'a StateStore,
-    // The approved job whose handoff is being tracked.
-    job: &'a mut records::JobSnapshot,
-}
-
-impl Dispatch<'_> {
-    fn begin(&mut self) -> Result<()> {
-        self.job.begin_handoff()?;
-        records::save_job(self.store, self.job)
-    }
-
-    fn rpc(&mut self, service: &str, request: &impl Serialize, grant: &Grant) -> Result<Outcome> {
-        use airlock_nix_core::runtime::process::rpc_decoded;
-        let outcome = match grant.header().action {
-            Action::MachinePlan | Action::GuestPlan => {
-                Outcome::Planned(rpc_decoded(service, request, None)?)
-            }
-            Action::MachineApply | Action::GuestApply => {
-                self.begin()?;
-                Outcome::Started(rpc_decoded(service, request, None)?)
-            }
-            Action::MachineBuild => {
-                return Err(Error::Message(
-                    "unexpected deployment reply for build".into(),
-                ));
-            }
-        };
-        outcome.checked(grant)
-    }
-
-    /// Reporting and saving a secondary copy can fail after dom0 accepted the worker.
-    /// Keep the checked receipt on the job even when returning that local error.
-    fn report(
-        &mut self,
-        mut outcome: Outcome,
-        write: impl FnOnce(&mut Outcome) -> Result<()>,
-    ) -> Result<Outcome> {
-        if let Err(error) = write(&mut outcome) {
-            if matches!(outcome, Outcome::Started(_)) {
-                self.job.finish_with_result(outcome)?;
-            }
-            return Err(error);
-        }
-        Ok(outcome)
-    }
-}
-
-#[cfg(test)]
-mod report_tests {
-    use super::*;
-    use airlock_machine_core::model::{Plan as DeploymentPlan, StartedDeployment};
-    use serde_json::json;
-
-    /// A failed secondary report must not erase the checked systemd unit.
-    #[test]
-    fn dispatch_survives_report_failure() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let store = StateStore::initialize(root.path())?;
-        let mut job: records::JobSnapshot = serde_json::from_value(json!({
-            "request_id": "1".repeat(32), "authorization_id": "c".repeat(64),
-            "decision": "approved", "status": "building", "handoff": "not_attempted",
-            "request": {"schema": "airlock.sys-ctrl-guest-request.v1", "action": "apply",
-                "target": "usr-home", "revision": "a".repeat(40), "lock_hash": "b".repeat(64),
-                "archive_bytes": 42}
-        }))?;
-        let record = store.record::<records::JobSnapshot>(
-            records::key(&records::job_key(job.request_id()))?,
-            records::LIMIT,
-        )?;
-        let mut dispatch = Dispatch {
-            store: &store,
-            job: &mut job,
-        };
-        dispatch.begin()?;
-        assert_eq!(
-            record.read()?.value().unwrap().handoff(),
-            Some(airlock_nix_core::job::Handoff::Uncertain)
-        );
-        let unit = "airlock-machine-deploy-123-456";
-        let outcome = Outcome::Started(serde_json::from_value(json!({
-            "unit": unit, "plan": DeploymentPlan::default()
-        }))?);
-        assert!(
-            dispatch
-                .report(outcome, |_| Err(Error::Message("report failed".into())))
-                .is_err()
-        );
-        assert_eq!(serde_json::to_value(job)?["result"]["unit"], unit);
-        Ok(())
-    }
-
-    /// A detached reply keeps its unit, measurements, and controller observations flat on the wire.
-    #[test]
-    fn planning_report_round_trips_the_existing_wire_fields() -> Result<()> {
-        let wire = json!({
-            "unit": "airlock-machine-deploy-123-456",
-            "plan": { "changed": [], "stop": [], "start": [], "host_reboot_required": false },
-            "paths_transferred": 1, "nar_bytes": 20, "compressed_bytes": 10,
-            "timings": { "prepared_check_seconds": 0.5, "host_publish_seconds": 1.5 },
-            "prepared_reused": true,
-            "build_seconds": 0,
-            "elapsed_seconds": 2.5,
-        });
-        assert!(
-            serde_json::from_value::<PlannedDeployment<ControllerReport>>(wire.clone()).is_err()
-        );
-        let mut started: StartedDeployment<ControllerReport> =
-            serde_json::from_value(wire.clone())?;
-        let report = started.planned.report_mut();
-        assert_eq!(
-            report
-                .transport
-                .counts
-                .map(|counts| counts.paths_transferred),
-            Some(1)
-        );
-        assert_eq!(report.elapsed_seconds, Some(2.5));
-        let encoded = serde_json::to_value(started)?;
-        for field in [
-            "unit",
-            "paths_transferred",
-            "nar_bytes",
-            "compressed_bytes",
-            "timings",
-            "prepared_reused",
-            "build_seconds",
-            "elapsed_seconds",
-        ] {
-            assert_eq!(encoded[field], wire[field], "{field}");
-        }
-        Ok(())
-    }
+/// Only a verified handoff must already be durable when the preparation lease closes.
+pub(crate) enum Completion {
+    HandedOff,
+    Built(
+        /// Published build awaiting successful lease release.
+        Box<BuiltRelease>,
+    ),
+    Planned(
+        /// Checked plan awaiting successful lease release.
+        Box<PlannedDeployment<ControllerReport>>,
+    ),
 }
 
 pub(super) fn execute(
@@ -219,32 +47,33 @@ pub(super) fn execute(
     grant: &Grant,
     lock: &OperationLock,
     job: &mut records::JobSnapshot,
-) -> Result<Outcome> {
+) -> Result<Completion> {
     let mut dispatch = Dispatch { store, job };
     let profile = build::profile()?;
     grant.check(lock)?;
     if grant.header().action.is_machine() {
         if grant.header().action != Action::MachineBuild
-            && let Some(result) =
-                firewall_settings::execute(grant, lock, profile.as_str(), &mut dispatch)?
+            && let Some(request) = firewall_settings::request(grant)?
         {
-            return Ok(result);
+            return progress::phase("planning_firewall_settings", || {
+                dispatch.submit(grant, lock, Request::Settings(&request), None, |_| Ok(()))
+            });
         }
         let release = progress::phase("building_release", || {
             build::machine(store, grant, lock, profile)
         })?;
         if grant.header().action == Action::MachineBuild {
             let publication = cache::publish(store, grant, lock, &release.path)?;
-            return Ok(Outcome::Built(BuiltRelease {
+            return Ok(Completion::Built(Box::new(BuiltRelease {
                 schema: MachineDeploymentSchema::V2,
                 release: release.path,
                 source: grant.header().source(),
                 build_publication: publication,
-            }));
+            })));
         }
         // Release admission still checks the host and guest artifacts selected
         // for activation. Publishing reusable builder inputs is independent.
-        return send_release(&mut dispatch, grant, lock, &release);
+        return machine::submit(&mut dispatch, grant, lock, &release);
     }
 
     let target = grant
@@ -254,455 +83,22 @@ pub(super) fn execute(
         .ok_or_else(|| Error::Message("guest request has no target".into()))?;
     let receipt = build::guest(grant, lock, profile, target)?;
     let publication = cache::publish(store, grant, lock, &receipt.system)?;
-    grant.check(lock)?;
     let request = GuestDeploymentRequest::reviewed(receipt, grant.id().clone())?;
-    let service = if grant.header().action.is_plan() {
-        "airlock.Ctrl.GuestPlan"
-    } else {
-        "airlock.Ctrl.GuestApply"
-    };
-    let outcome = progress::phase("planning_guest", || dispatch.rpc(service, &request, grant))?;
-    dispatch.report(outcome, |outcome| {
-        outcome.planned_mut()?.report_mut().build_publication = Some(publication);
 
-        outcome.save_deployment(
-            store,
-            &name(
-                grant,
-                &format!("guest-{target}-{}", grant.header().action.as_str()),
-            ),
-        )
-    })
-}
-
-/// Select only Linux guests with immutable storage and root artifacts to send.
-fn native_guests(
-    topology: &Topology,
-) -> impl Iterator<Item = (&GuestName, &StorePath, &NixosBackend)> {
-    topology
-        .domains
-        .iter()
-        .filter_map(|(name, domain)| match &domain.backend.guest {
-            GuestBackend::Nixos(backend) => {
-                Some((name, &domain.backend.system.source, backend.as_ref()))
-            }
-            GuestBackend::Hermit(_) => None,
-        })
-}
-
-/// Decode either upstream Nix inventory envelope into the requested field projection.
-fn metadata<T: serde::de::DeserializeOwned>(
-    paths: &[String],
-    recursive: bool,
-) -> Result<BTreeMap<StorePath, T>> {
-    let mut command = Command::new("airlock-config-nix");
-    command.args(["path-info", "--json"]);
-    if recursive {
-        command.arg("--recursive");
-    }
-    command.args(paths);
-    let raw: airlock_nix_core::path_info::PathInfo<T> =
-        decode(&process::run(&mut command, None, None)?.checked("query Nix metadata")?)?;
-    Ok(raw.into_paths()?)
-}
-
-fn machine_metadata(
-    topology: &Topology,
-) -> Result<BTreeMap<StorePath, airlock_nix_core::path_info::NarMetadata>> {
-    let mut paths = BTreeSet::new();
-    for (_, system, backend) in native_guests(topology) {
-        let kernel = &backend.kernel.name;
-        require(
-            !kernel.starts_with('-') && !kernel.is_empty() && !kernel.contains('/'),
-            "invalid guest kernel name",
-        )?;
-        let physical = physical(backend.store.source.as_str());
-        let file = if physical.is_dir() {
-            [
-                physical.join("store-paths"),
-                physical.join("closure/store-paths"),
-            ]
-            .into_iter()
-            .find(|p| p.is_file())
-            .ok_or_else(|| Error::Message("machine closure is missing store-paths".into()))?
-        } else {
-            physical
-        };
-
-        let bytes = fs::read(file)?;
-        require(
-            bytes.len() <= 32 * 1024 * 1024,
-            "closure inventory exceeds limit",
-        )?;
-        let lines = String::from_utf8(bytes)
-            .map_err(|_| Error::Message("non-UTF-8 closure inventory".into()))?;
-        for line in lines.lines().map(str::trim).filter(|s| !s.is_empty()) {
-            paths.insert(StorePath::try_from(line.to_owned())?);
-        }
-        paths.insert(system.clone());
-    }
-
-    let mut result = BTreeMap::new();
-    let ordered = paths
-        .iter()
-        .map(|p| p.as_str().to_owned())
-        .collect::<Vec<_>>();
-    for chunk in ordered.chunks(512) {
-        for (path, record) in metadata(chunk, false)? {
-            require(
-                result.insert(path, record).is_none(),
-                "duplicate store path across machine metadata batches",
-            )?;
-        }
-    }
-
-    require(
-        result.keys().cloned().collect::<BTreeSet<_>>() == paths,
-        "machine package metadata differs from requested paths",
-    )?;
-
-    Ok(result)
-}
-
-/// Use the shared candidate contract; dom0 still independently authenticates committed storage.
-fn check_guest_admission(
-    receipt: &AdmissionReceipt,
-    guest: &GuestName,
-    system: &StorePath,
-    backend: &NixosBackend,
-    grant: &Grant,
-    root: &RootDescriptor,
-) -> Result<()> {
-    let expected = ExpectedAdmission {
-        domain: guest.clone(),
-        system: system.clone(),
-        closure_source: backend.store.source.clone(),
-        root_source: backend.root.source.clone(),
-        kernel_name: backend.kernel.name.clone(),
-        source_revision: grant.header().revision.clone(),
-        lock_hash: grant.header().lock_hash.clone(),
-        root_artifact: root.clone(),
-    };
-    receipt.check_expected(&expected)?;
-    Ok(())
-}
-
-fn send_release(
-    dispatch: &mut Dispatch<'_>,
-    grant: &Grant,
-    lock: &OperationLock,
-    built: &build::Release,
-) -> Result<Outcome> {
-    grant.check(lock)?;
-    let store = dispatch.store;
-    let release = &built.path;
-    build::manifest(release, grant, built.profile)?;
-
-    let physical = physical(release.as_str());
-    let topology: Topology = records::read_file(&physical.join("topology.json"))?;
-    topology
-        .validate()
-        .map_err(|error| Error::Message(error.to_string()))?;
-    let roots: BTreeMap<GuestName, RootDescriptor> =
-        records::read_file(&physical.join("root-artifacts.json"))?;
-    let transport = StorePath::try_from(
-        fs::read_link(physical.join("transport"))?
-            .to_str()
-            .ok_or_else(|| Error::Message("invalid release transport link".into()))?
-            .to_owned(),
-    )?;
-
-    let plan_name = name(grant, "plan");
-    if grant.header().action.is_apply() && records::record_path(&plan_name)?.try_exists()? {
-        let planned: PlannedDeployment<ControllerReport> = records::read_owned(&plan_name)?;
-        if let Some(prepared) = planned.prepared_for(&transport) {
-            grant.check(lock)?;
-            grant.check_plan(planned.plan())?;
-            let outcome = dispatch.rpc(
-                "airlock.Ctrl.MachineApply",
-                &MachineDeploymentRequest {
-                    schema: MachineDeploymentSchema::V2,
-                    release: transport.clone(),
-                    revision: grant.header().revision.clone(),
-                    lock_hash: grant.header().lock_hash.clone(),
-                    profile: built.profile,
-                    paths: None,
-                    receipts: None,
-                    prepared: Some(prepared.clone()),
-                    review_authorization: Some(grant.id().clone()),
-                },
-                grant,
-            )?;
-            return dispatch.report(outcome, |outcome| {
-                outcome.planned_mut()?.report_mut().transport.build_seconds =
-                    Some(BuildSeconds::Whole(0));
-                outcome.save_deployment(store, &name(grant, "apply"))
-            });
-        }
-    }
-
-    let start = Instant::now();
-    let authorization: TransferredMachineAdmission = progress::phase("preparing_dom0", || {
-        send_transport(
-            dispatch,
-            "prepare",
-            &transport,
-            built.profile,
-            grant,
-            lock,
-            BTreeMap::new(),
-        )
-    })?;
-    let admission = &authorization.admission;
-    require(
-        admission.release.as_str() == transport.as_str()
-            && !admission.activated
-            && admission.domains.iter().cloned().collect::<BTreeSet<_>>()
-                == native_guests(&topology)
-                    .map(|(name, _, _)| name.clone())
-                    .collect()
-            && admission.domains.len() == native_guests(&topology).count(),
-        "invalid candidate admission authorization",
-    )?;
-    records::save(store, &name(grant, "admission-prepare"), &authorization)?;
-
-    let metadata_start = Instant::now();
-    let metadata = progress::phase("querying_package_metadata", || machine_metadata(&topology))?;
-    let metadata_seconds = metadata_start.elapsed().as_secs_f64();
-    let mut metadata_file = tempfile::NamedTempFile::new()?;
-    serde_json::to_writer(&mut metadata_file, &metadata)?;
-    metadata_file.flush()?;
-
-    let mut receipts = BTreeMap::new();
-    for (name, system, backend) in native_guests(&topology) {
-        lock.check_path()?;
-        let receipt: AdmissionReceipt = decode(&process::output(
-            "airlock",
-            &[
-                "artifact",
-                "send",
-                "--reuse-generation",
-                "--candidate-admission",
-                admission.admission.as_str(),
-                "--path-info-file",
-                metadata_file
-                    .path()
-                    .to_str()
-                    .ok_or_else(|| Error::Message("invalid metadata path".into()))?,
-                "--domain",
-                name.as_str(),
-                "--system",
-                system.as_str(),
-                "--closure-source",
-                backend.store.source.as_str(),
-                "--root-source",
-                backend.root.source.as_str(),
-                "--kernel-name",
-                &backend.kernel.name,
-                "--source-revision",
-                grant.header().revision.as_str(),
-                "--lock-hash",
-                grant.header().lock_hash.as_str(),
-            ],
-        )?)?;
-        let root = roots
-            .get(name)
-            .ok_or_else(|| Error::Message("built release has no guest root".into()))?;
-        check_guest_admission(&receipt, name, system, backend, grant, root)?;
-        receipts.insert(name.clone(), receipt);
-        records::save(store, &records::name(grant, "admissions"), &receipts)?;
-    }
-
-    let guest_transfer = receipts
-        .iter()
-        .map(|(name, receipt)| (name.clone(), GuestTransfer::from(receipt)))
-        .collect();
-    let root_inventory = receipts
-        .values()
-        .filter_map(|receipt| {
-            let root = receipt.root_artifact.as_ref()?;
-            Some((
-                root.sha256.clone(),
-                RootSizes {
-                    logical_bytes: receipt.traffic.root_logical_bytes.flatten(),
-                    allocated_bytes: receipt.traffic.root_allocated_bytes,
-                },
-            ))
-        })
-        .collect();
-
-    let is_plan = grant.header().action.is_plan();
-    let action = if is_plan { "plan" } else { "apply" };
-    let planning = progress::Span::start(if is_plan {
-        "planning_machine"
-    } else {
-        "submitting_deployment"
-    });
-    let outcome = if is_plan {
-        Outcome::Planned(send_transport(
-            dispatch,
-            action,
-            &transport,
-            built.profile,
-            grant,
-            lock,
-            receipts,
-        )?)
-    } else {
-        Outcome::Started(send_transport(
-            dispatch,
-            action,
-            &transport,
-            built.profile,
-            grant,
-            lock,
-            receipts,
-        )?)
-    };
-    planning.complete();
-    let outcome = outcome.checked(grant)?;
-    dispatch.report(outcome, |outcome| {
-        let report = outcome.planned_mut()?.report_mut();
-        let counts = report
-            .transport
-            .counts
-            .ok_or_else(|| Error::Message("missing machine transfer counts".into()))?
-            .checked_add(authorization.counts)
-            .ok_or_else(|| Error::Message("transport metric overflow".into()))?;
-
-        report.transport.counts = Some(counts);
-        report
-            .transport
-            .timings
-            .get_or_insert_with(Default::default)
-            .machine_metadata_seconds = Some(metadata_seconds);
-        report.transport.build_seconds = Some(BuildSeconds::Measured(built.seconds));
-        report.candidate_preparation = Some(authorization);
-        report.elapsed_seconds = Some(start.elapsed().as_secs_f64());
-        report.guest_transfer = Some(guest_transfer);
-        report.root_inventory = Some(root_inventory);
-        outcome.save_deployment(store, &name(grant, action))
-    })
-}
-
-fn response<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    airlock_nix_core::runtime::process::decode_rpc_reply("machine transport", bytes)
-}
-
-fn send_transport<T: DeserializeOwned>(
-    dispatch: &mut Dispatch<'_>,
-    action: &str,
-    transport: &StorePath,
-    profile: ReleaseProfile,
-    grant: &Grant,
-    lock: &OperationLock,
-    receipts: BTreeMap<GuestName, AdmissionReceipt>,
-) -> Result<T> {
-    grant.check(lock)?;
-    let metadata =
-        metadata::<airlock_nix_core::path_info::NarSize>(&[transport.as_str().to_owned()], true)?;
-    let paths = metadata
-        .into_iter()
-        .map(|(path, entry)| (path, entry.nar_size))
-        .collect();
-
-    let service = match action {
-        "prepare" => "airlock.Ctrl.MachinePrepare",
-        "plan" => "airlock.Ctrl.MachinePlan",
-        "apply" => "airlock.Ctrl.MachineApply",
-        _ => return Err(Error::Message("unsupported transport action".into())),
-    };
-    let header = MachineDeploymentRequest {
-        schema: MachineDeploymentSchema::V2,
-        release: transport.clone(),
-        revision: grant.header().revision.clone(),
-        lock_hash: grant.header().lock_hash.clone(),
-        profile,
-        paths: Some(paths),
-        receipts: Some(receipts),
-        prepared: None,
-        review_authorization: Some(grant.id().clone()),
-    };
-    let paths = header
-        .paths
-        .as_ref()
-        .ok_or_else(|| Error::Message("missing release inventory".into()))?;
-    if action == "apply" {
-        dispatch.begin()?;
-    }
-    send_objects(service, &header, header.schema.as_str(), paths)
-}
-
-/// Send only the receiver-requested members of one already approved, frozen inventory.
-fn send_objects<T: DeserializeOwned>(
-    service: &str,
-    header: &impl serde::Serialize,
-    schema: &str,
-    paths: &BTreeMap<StorePath, u64>,
-) -> Result<T> {
-    let mut child = OwnedChild(
-        Command::new("qrexec-client-vm")
-            .args(["dom0", service])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?,
+    let copy = name(
+        grant,
+        &format!("guest-{target}-{}", grant.header().action.as_str()),
     );
-
-    let mut input = child.0.stdin.take().expect("piped stdin");
-    let mut output = BufReader::new(child.0.stdout.take().expect("piped stdout"));
-    serde_json::to_writer(&mut input, header)?;
-    input.write_all(b"\n")?;
-    input.flush()?;
-
-    let mut line = Vec::new();
-    output
-        .by_ref()
-        .take(16 * 1024 * 1024 + 1)
-        .read_until(b'\n', &mut line)?;
-    require(
-        line.len() <= 16 * 1024 * 1024 && line.last() == Some(&b'\n'),
-        "invalid or oversized dom0 inventory response",
-    )?;
-    let inventory: airlock_nix_core::runtime::protocol::deployment::MissingTransferPaths =
-        response(&line)?;
-    inventory.check(schema, paths)?;
-    let missing = inventory.missing;
-
-    let mut gzip = GzEncoder::new(input, Compression::fast());
-    if !missing.is_empty() {
-        let mut exporter = OwnedChild(
-            Command::new("airlock-config-nix-store")
-                .arg("--export")
-                .args(missing.iter().map(StorePath::as_str))
-                .stdout(Stdio::piped())
-                .spawn()?,
-        );
-        io::copy(
-            &mut exporter.0.stdout.take().expect("export stdout"),
-            &mut gzip,
-        )?;
-        require(
-            exporter.0.wait()?.success(),
-            "machine release export failed",
-        )?;
-    } else {
-        gzip.write_all(&[0; 8])?;
-    }
-    drop(gzip.finish()?);
-
-    let mut bytes = Vec::new();
-    output
-        .take(process::LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    require(
-        bytes.len() <= process::LIMIT,
-        "dom0 planning response exceeds limit",
-    )?;
-    let result = response(&bytes)?;
-    require(
-        child.0.wait()?.success(),
-        "machine transfer or validation failed",
-    )?;
-
-    Ok(result)
+    progress::phase("planning_guest", || {
+        dispatch.submit(
+            grant,
+            lock,
+            Request::Guest(&request),
+            Some(&copy),
+            |report| {
+                report.build_publication = Some(publication);
+                Ok(())
+            },
+        )
+    })
 }

@@ -327,6 +327,11 @@ impl<R> JobSnapshot<R> {
             .and_then(serde_json::Number::as_f64)
     }
 
+    /// Borrow the recorded outcome, if the worker retained a receipt.
+    pub fn result(&self) -> Option<&R> {
+        self.result.as_ref().and_then(Option::as_ref)
+    }
+
     /// Finish a job using the phase associated with its typed outcome.
     #[cfg(feature = "job-writer")]
     pub fn finish_with_result(&mut self, result: R) -> Result<ApprovedStatus>
