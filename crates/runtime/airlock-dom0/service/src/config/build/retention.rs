@@ -56,8 +56,8 @@ impl Resolver<'_> {
                 tree.to_str().context("retained source path")?,
             ],
         )?;
-        source.check(&tree)?;
         sync_source_tree(&tree)?;
+        source.check(&tree)?;
         if retained.try_exists()? {
             use rustix::fs::{CWD, RenameFlags, renameat_with};
             ensure!(
@@ -77,8 +77,11 @@ impl Resolver<'_> {
     }
 }
 
-/// Sync a private copy from the leaves up without following checkout links.
+/// Sync a private copy from the leaves up. Relative links must still resolve after rename.
 fn sync_source_tree(root: &Path) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+
+    let directory = fs::File::open(root)?;
     let mut directories = vec![root.to_owned()];
     let mut next = 0;
     while next < directories.len() {
@@ -91,6 +94,20 @@ fn sync_source_tree(root: &Path) -> Result<()> {
                 fs::File::open(entry.path())?.sync_all()?;
             } else {
                 ensure!(kind.is_symlink(), "unsupported direct source entry");
+                // An absolute Nix reference has a stable location. A relative link
+                // outside this copy would change meaning at the final rename.
+                if fs::read_link(entry.path())?.is_relative() {
+                    // Even leaving and returning through the old directory name
+                    // would break after publishing the tree under its final name.
+                    let _target = openat2(
+                        &directory,
+                        entry.path().strip_prefix(root)?,
+                        OFlags::PATH | OFlags::CLOEXEC,
+                        Mode::empty(),
+                        ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+                    )
+                    .context("relative source link must resolve within retained tree")?;
+                }
             }
         }
         next += 1;
@@ -105,6 +122,23 @@ fn sync_source_tree(root: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn retained_tree_rejects_links_into_the_staging_parent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tree = dir.path().join("tree");
+        fs::create_dir_all(tree.join("bin"))?;
+        fs::write(tree.join("program"), "init")?;
+        symlink("../program", tree.join("bin/init"))?;
+        sync_source_tree(&tree)?;
+        fs::write(dir.path().join("outside"), "temporary")?;
+        symlink("../../outside", tree.join("bin/alias"))?;
+        assert!(sync_source_tree(&tree).is_err());
+        fs::remove_file(tree.join("bin/alias"))?;
+        symlink("../../tree/program", tree.join("bin/alias"))?;
+        assert!(sync_source_tree(&tree).is_err());
+        Ok(())
+    }
 
     #[test]
     fn checkout_links_resolve_to_an_internal_source_only() -> Result<()> {
