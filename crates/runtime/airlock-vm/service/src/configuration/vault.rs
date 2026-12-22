@@ -30,61 +30,8 @@ use std::{
     process::Command,
 };
 
-/// Required deployment documents already accepted by the vault protocol.
-const DOCUMENTS: &[(&str, Option<&str>)] = &[
-    ("deployment.json", None),
-    ("apply.json", None),
-    ("archive.json", None),
-    ("setup.json", None),
-    ("topology.json", Some("airlock.qubes-topology.v1")),
-    ("validated-topology.json", Some("airlock.qubes-topology.v1")),
-    (
-        "template-builds.json",
-        Some(SourceBuildSchema::Template.as_str()),
-    ),
-    (
-        "nix-domain-builds.json",
-        Some(SourceBuildSchema::LinuxDomain.as_str()),
-    ),
-    (
-        "nix-domain-materializations.json",
-        Some("airlock.nix-domain-materializations.v1"),
-    ),
-    (
-        "unsupported-domain-backends.json",
-        Some("airlock.unsupported-domain-backends.v1"),
-    ),
-    ("domain-references.json", None),
-    ("system.json", Some("airlock.system.v1")),
-    ("resolved-system.json", Some("airlock.system.v1")),
-    ("system-plan.json", None),
-    ("system-apply.json", None),
-    (
-        "system-builds.json",
-        Some(SourceBuildSchema::System.as_str()),
-    ),
-    ("systemd-actions.json", Some("airlock.systemd-actions.v1")),
-    ("validation.json", None),
-    ("manifest.json", None),
-];
-
-/// Fixed diagnostic names accepted below the logs directory, never arbitrary archive paths.
-const LOGS: &[&str] = &[
-    "apply.commands.log",
-    "archive.stdout.log",
-    "archive.stderr.log",
-    "setup.stdout.log",
-    "setup.stderr.log",
-    "template-builds.log",
-    "nix-domain-builds.log",
-    "system-builds.log",
-    "system-apply.log",
-    "profile-activation.log",
-    "host-system-activation.log",
-    "systemd-actions.log",
-    "clone.log",
-    "checkout.log",
-];
+mod deployment;
+mod evidence;
 
 /// Validate an evidence-directory identity before joining it to persistent storage.
 fn identity(value: &str) -> Result<&str> {
@@ -159,7 +106,7 @@ fn latest_deployment(repo: &Path) -> Result<Option<DeploymentAttempt>> {
     };
     let id = identity(&latest)?;
     let file = repo.join("deployments").join(id).join("deployment.json");
-    let record: DeploymentAttempt = airlock_nix_core::state::read_json(&file, 16 * 1024 * 1024)?;
+    let record: DeploymentAttempt = io::read(&file)?;
     ensure!(
         record.schema == AttemptSchema::Deployment
             && record.deployment_id == id
@@ -269,6 +216,10 @@ pub(super) fn init(config: &Config) -> Result<()> {
         )?;
         return Ok(());
     }
+    seed_baseline(config, &repo)
+}
+
+fn seed_baseline(config: &Config, repo: &Path) -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let initial = temporary.path().join("initial");
     workspace::seed(config, &initial)?;
@@ -320,7 +271,7 @@ pub(super) fn init(config: &Config) -> Result<()> {
         "--format=tar",
         "HEAD",
     ]))?;
-    publish_snapshot(&repo, &snapshot, |staged| {
+    publish_snapshot(repo, &snapshot, |staged| {
         fs::create_dir(staged)?;
         tar::Archive::new(source.as_slice()).unpack(staged)?;
         Ok(())
@@ -337,14 +288,14 @@ pub(super) fn init(config: &Config) -> Result<()> {
             bundle: archive.join("config.bundle"),
         })?,
     )?;
-    save_pointer(&repo, "latest-candidate", &revision)?;
-    current(&repo, &revision)?;
+    save_pointer(repo, "latest-candidate", &revision)?;
+    current(repo, &revision)?;
     io::git(
-        &repo,
+        repo,
         &["add", &format!("candidates/{revision}"), "latest-candidate"],
     )?;
     io::commit(
-        &repo,
+        repo,
         &format!("initialize current config baseline {revision}"),
         "Airlock Config Vault",
         "airlock-config-vault@localhost",
@@ -364,8 +315,7 @@ pub(super) fn export(config: &Config) -> Result<()> {
             .parse()?,
     };
     let directory = repo.join("candidates").join(selected.as_str());
-    let manifest: CandidateManifest =
-        airlock_nix_core::state::read_json(&directory.join("manifest.json"), 16 * 1024 * 1024)?;
+    let manifest: CandidateManifest = io::read(&directory.join("manifest.json"))?;
     ensure!(
         manifest.commit == selected,
         "current config manifest does not match selected candidate"
@@ -373,11 +323,27 @@ pub(super) fn export(config: &Config) -> Result<()> {
     io::export(&directory, &["config.bundle", "manifest.json"])
 }
 
+enum Publication {
+    /// Never overwrite an existing deployment.
+    New,
+    /// Permit replacement of a previously published snapshot.
+    Snapshot,
+}
+
 /// Publish only a complete snapshot. A replay may replace the live directory,
 /// so keep the previous tree reachable until the exchange has been synced.
 fn publish_snapshot(
     repo: &Path,
     target: &Path,
+    populate: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    publish_tree(repo, target, Publication::Snapshot, populate)
+}
+
+fn publish_tree(
+    repo: &Path,
+    target: &Path,
+    mode: Publication,
     populate: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -406,15 +372,45 @@ fn publish_snapshot(
     let flags = match target.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => RenameFlags::NOREPLACE,
         metadata => {
-            ensure!(metadata?.is_dir(), "invalid snapshot destination");
+            ensure!(
+                matches!(mode, Publication::Snapshot) && metadata?.is_dir(),
+                "invalid archive destination"
+            );
             RenameFlags::EXCHANGE
         }
     };
     renameat_with(CWD, &staged, CWD, target, flags)?;
     fs::File::open(parent)?
         .sync_all()
-        .context("snapshot published, durability uncertain")?;
+        .context("archive published, durability uncertain")?;
     Ok(())
+}
+
+fn check_candidate(path: &Path) -> Result<(GitRevision, bool)> {
+    let revision = io::bundle(path)?.commit;
+    let validation: ValidationRecord = io::read(&path.join("validation.json"))?;
+    let source = SubmittedConfiguration {
+        commit: revision.clone(),
+        bundle: file_hash(&path.join("config.bundle"))?,
+        manifest: file_hash(&path.join("manifest.json"))?,
+    };
+    let prepared = path.join("prepared-source.tar");
+    let has_prepared = prepared.try_exists()?;
+    let _validated = ValidatedConfiguration::check(
+        &source,
+        validation,
+        CandidateDocuments::read(path)?,
+        CandidateFiles {
+            bundle_commit: revision.clone(),
+            bundle: source.bundle.clone(),
+            prepared: if has_prepared {
+                Some(file_hash(&prepared)?)
+            } else {
+                None
+            },
+        },
+    )?;
+    Ok((revision, has_prepared))
 }
 
 /// Archive one validated candidate as inert source, without running its authoring or evaluation code.
@@ -427,32 +423,7 @@ pub(super) fn candidate(config: &Config) -> Result<()> {
         CANDIDATE_MEMBERS,
         REQUIRED_CANDIDATE_MEMBERS,
     )?;
-    let revision = io::bundle(temporary.path())?.commit;
-    let validation: ValidationRecord = airlock_nix_core::state::read_json(
-        &temporary.path().join("validation.json"),
-        16 * 1024 * 1024,
-    )?;
-    let source = SubmittedConfiguration {
-        commit: revision.clone(),
-        bundle: file_hash(&temporary.path().join("config.bundle"))?,
-        manifest: file_hash(&temporary.path().join("manifest.json"))?,
-    };
-    let prepared = temporary.path().join("prepared-source.tar");
-    let has_prepared = prepared.try_exists()?;
-    let _validated = ValidatedConfiguration::check(
-        &source,
-        validation,
-        CandidateDocuments::read(temporary.path())?,
-        CandidateFiles {
-            bundle_commit: revision.clone(),
-            bundle: source.bundle.clone(),
-            prepared: if has_prepared {
-                Some(file_hash(&prepared)?)
-            } else {
-                None
-            },
-        },
-    )?;
+    let (revision, has_prepared) = check_candidate(temporary.path())?;
     let snapshot = temporary.path().join("snapshot");
     io::clone(temporary.path(), &snapshot, &revision)?;
     fs::remove_dir_all(snapshot.join(".git"))?;
@@ -472,7 +443,7 @@ pub(super) fn candidate(config: &Config) -> Result<()> {
         .iter(),
     ) {
         let source = temporary.path().join(file);
-        if source == prepared && !has_prepared {
+        if *file == "prepared-source.tar" && !has_prepared {
             continue;
         }
         io::copy_record(&source, &destination.join(file))?;
@@ -524,282 +495,30 @@ pub(super) fn candidate(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Validation receipts accepted as archival evidence.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum DeploymentValidation {
-    /// Content-bound validation also used by the current candidate protocol.
-    Current(ValidationRecord),
-    /// Identity and outcome of an older validation record, kept as evidence only.
-    Historical(HistoricalValidation),
-}
-
-/// Archive one deployment attempt, validating every required document and its shared candidate identity.
+/// Check deployment evidence before entering the serialized archival transaction.
 pub(super) fn deployment(config: &Config) -> Result<()> {
-    #[derive(Deserialize)]
-    struct ArchiveHeader {
-        /// Artifact kind retained verbatim with the accompanying diagnostic payload.
-        schema: String,
-    }
-
-    let temporary = tempfile::tempdir()?;
-    let archive = io::receive(temporary.path())?;
-    let mut allowed = DOCUMENTS
-        .iter()
-        .map(|(name, _)| (*name).to_owned())
-        .collect::<Vec<_>>();
-    allowed.extend(LOGS.iter().map(|name| format!("logs/{name}")));
-    allowed.push("resolution.json".into());
-    let allowed = allowed.iter().map(String::as_str).collect::<Vec<_>>();
-    let required = allowed
-        .iter()
-        .copied()
-        .filter(|name| *name != "resolution.json")
-        .collect::<Vec<_>>();
-    io::unpack(&archive, temporary.path(), &allowed, &required)?;
-    for (file, schema) in DOCUMENTS {
-        if let Some(schema) = schema {
-            let header: ArchiveHeader =
-                airlock_nix_core::state::read_json(&temporary.path().join(file), 16 * 1024 * 1024)?;
-            ensure!(
-                header.schema == *schema,
-                "unsupported deployment artifact schema: {file}"
-            );
-        }
-    }
-    let validation: DeploymentValidation = airlock_nix_core::state::read_json(
-        &temporary.path().join("validation.json"),
-        16 * 1024 * 1024,
-    )?;
-    let (validated_commit, validated_status) = match validation {
-        DeploymentValidation::Current(validation) => {
-            let resolution: airlock_nix_core::configuration::ResolutionRecord =
-                airlock_nix_core::state::read_json(
-                    &temporary.path().join("resolution.json"),
-                    16 * 1024 * 1024,
-                )?;
-            ensure!(
-                resolution.input == validation.identity()?,
-                "resolution refers to a different validated candidate"
-            );
-            (validation.commit, validation.status)
-        }
-        DeploymentValidation::Historical(validation) => (validation.commit, validation.status),
-    };
-    let record: DeploymentAttempt = airlock_nix_core::state::read_json(
-        &temporary.path().join("deployment.json"),
-        16 * 1024 * 1024,
-    )?;
-    ensure!(
-        record.schema == AttemptSchema::Deployment,
-        "unsupported deployment artifact schema: deployment.json"
-    );
-    let id = identity(&record.deployment_id)?;
-    let status = record.status;
-    let revision = record.candidate_commit;
-    let archived: ArchiveSummary = airlock_nix_core::state::read_json(
-        &temporary.path().join("archive.json"),
-        16 * 1024 * 1024,
-    )?;
-    ensure!(
-        archived.candidate_commit == revision,
-        "archived candidate differs from deployment"
-    );
-    let apply: ApplyAttempt =
-        airlock_nix_core::state::read_json(&temporary.path().join("apply.json"), 16 * 1024 * 1024)?;
-    ensure!(
-        apply.schema == AttemptSchema::Apply
-            && apply.status == status
-            && apply.deployment_id == id
-            && apply.candidate_commit.as_ref() == Some(&revision),
-        "apply outcome or identity differs from deployment"
-    );
-    ensure!(
-        archived.status == CheckStatus::Passed,
-        "deployment artifact did not pass: archive.json"
-    );
-    ensure!(
-        validated_status == CheckStatus::Passed,
-        "deployment artifact did not pass: validation.json"
-    );
-    let references: ReferenceReport = airlock_nix_core::state::read_json(
-        &temporary.path().join("domain-references.json"),
-        16 * 1024 * 1024,
-    )?;
-    ensure!(
-        references.passed(),
-        "deployment artifact did not pass: domain-references.json"
-    );
-    // A failed attempt is diagnostic evidence, never a new current baseline. Keep unknown outcomes
-    // distinct from success while allowing failures before a helper could publish its receipt.
-    let host: ApplyReceipt = airlock_nix_core::state::read_json(
-        &temporary.path().join("system-apply.json"),
-        16 * 1024 * 1024,
-    )?;
-    ensure!(
-        host.status == ApplyStatus::Passed || status == CheckStatus::Failed,
-        "host activation outcome differs from deployment"
-    );
-    let setup: SetupSummary =
-        airlock_nix_core::state::read_json(&temporary.path().join("setup.json"), 16 * 1024 * 1024)?;
-    ensure!(
-        setup.status == ApplyStatus::Passed || status == CheckStatus::Failed,
-        "setup outcome differs from deployment"
-    );
-    ensure!(
-        validated_commit == revision,
-        "validation commit differs from deployment"
-    );
-    let repo = io::path("AIRLOCK_CONFIG_ARCHIVE_PATH", &config.archive);
-    if !repo.join(".git").is_dir() {
-        init(config)?;
-    }
-    let _writer = writer(&repo)?;
-    ensure!(
-        repo.join("candidates").join(revision.as_str()).is_dir(),
-        "deployment references missing candidate archive"
-    );
-    let files = if temporary.path().join("resolution.json").try_exists()? {
-        &allowed
-    } else {
-        &required
-    };
-    // Record the observed predecessor before exposing even an incomplete archive.
-    // The writer lock excludes competing pointer updates during this comparison.
-    let intent = repo.join(".git").join(format!("airlock-predecessor-{id}"));
-    let latest = pointer(&repo, "latest-deployment-attempt")?;
-    if !repo.join("deployments").join(id).try_exists()? && !intent.try_exists()? {
-        io::save(&intent, &latest)?;
-    }
-    if !retain_deployment(&repo, id, temporary.path(), files)? {
-        let predecessor: Option<String> = if intent.try_exists()? {
-            io::read(&intent)?
-        } else {
-            // Legacy partial copies have no proof of ordering.
-            None
-        };
-        ensure!(
-            latest == predecessor || latest.as_deref() == Some(id),
-            "another deployment superseded the interrupted archive"
-        );
-
-        save_pointer(&repo, "latest-deployment-attempt", id)?;
-        if status == CheckStatus::Passed {
-            save_pointer(&repo, "latest-deployment", id)?;
-            current(&repo, &revision)?;
-            io::git(&repo, &["add", "latest-deployment"])?;
-        }
-        io::git(
-            &repo,
-            &[
-                "add",
-                "-f",
-                "--",
-                &format!("deployments/{id}"),
-                "latest-deployment-attempt",
-            ],
-        )?;
-        io::commit(
-            &repo,
-            &format!("record deployment {id}"),
-            "Airlock dom0 archive",
-            "airlock-dom0@localhost",
-        )?;
-    }
-    if intent.try_exists()? {
-        fs::remove_file(&intent)?;
-    }
-    let receipt = DeploymentArchiveReceipt {
-        schema: DeploymentArchiveSchema::V1,
-        status: CheckStatus::Passed,
-        deployment_status: status,
-        deployment_id: id.into(),
-        candidate_commit: revision,
-        vault_commit: io::git(&repo, &["rev-parse", "HEAD"])?.parse()?,
-        archive_repo: repo,
-    };
-    println!("{receipt}", receipt = serde_json::to_string(&receipt)?);
-    Ok(())
-}
-
-/// Publish complete evidence or reconcile a prior attempt. Only a matching Git tree
-/// proves completion, so replaying an old receipt never advances the vault pointers.
-fn retain_deployment(repo: &Path, id: &str, source: &Path, files: &[&str]) -> Result<bool> {
-    let relative = format!("deployments/{id}");
-    let target = repo.join(&relative);
-    let head = io::git(repo, &["rev-parse", "--revs-only", "HEAD"])?;
-    let committed = if head.is_empty() {
-        String::new()
-    } else {
-        io::git(
-            repo,
-            &["ls-tree", "-r", "--name-only", &head, "--", &relative],
-        )?
-    };
-
-    match target.symlink_metadata() {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            ensure!(committed.is_empty(), "missing committed deployment: {id}");
-            fs::create_dir_all(repo.join("deployments"))?;
-            let pending = tempfile::tempdir_in(repo)?;
-            fs::create_dir(pending.path().join("logs"))?;
-            for file in files {
-                fs::copy(source.join(file), pending.path().join(file))?;
-            }
-            fs::rename(pending.path(), target)?;
-            return Ok(false);
-        }
-        metadata => ensure!(metadata?.is_dir(), "invalid deployment directory: {id}"),
-    }
-
-    // Older writers copied straight into the final directory. Check every retained
-    // member before filling gaps, including optional documents and diagnostic logs.
-    let mut missing = files.iter().copied().collect::<BTreeSet<_>>();
-    for directory in ["", "logs"] {
-        let path = target.join(directory);
-        if !path.try_exists()? {
-            continue;
-        }
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            let name = Path::new(directory).join(entry.file_name());
-            if name == Path::new("logs") && kind.is_dir() {
-                continue;
-            }
-            let file = name.to_str().context("invalid deployment member name")?;
-            ensure!(
-                kind.is_file()
-                    && missing.remove(file)
-                    && file_hash(&source.join(file))? == file_hash(&entry.path())?,
-                "conflicting deployment member: {id}/{file}"
-            );
-        }
-    }
-
-    if !committed.is_empty() {
-        let expected = files
-            .iter()
-            .map(|file| format!("{relative}/{file}"))
-            .collect::<BTreeSet<_>>();
-        ensure!(
-            missing.is_empty() && committed.lines().eq(expected.iter().map(String::as_str)),
-            "incomplete committed deployment: {id}"
-        );
-        io::git(repo, &["diff", "--quiet", &head, "--", &relative])?;
-        return Ok(true);
-    }
-
-    fs::create_dir_all(target.join("logs"))?;
-    for file in missing {
-        io::copy_record(&source.join(file), &target.join(file))?;
-    }
-    Ok(false)
+    deployment::archive(config, evidence::receive()?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deployment_publication_cannot_replace_existing_evidence() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let target = repo.path().join("attempt");
+        for bytes in ["first", "second"] {
+            let result = publish_tree(repo.path(), &target, Publication::New, |staged| {
+                fs::create_dir(staged)?;
+                fs::write(staged.join("record"), bytes)?;
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), bytes == "first");
+            assert_eq!(fs::read_to_string(target.join("record"))?, "first");
+        }
+        Ok(())
+    }
 
     #[test]
     fn interrupted_snapshot_replay_preserves_previous_tree() -> Result<()> {
