@@ -1,8 +1,6 @@
 //! Resolve only the declared configuration outputs and retain relative sources beyond checkout cleanup.
 
-use super::io::Tool;
 use super::io::{self, Operation};
-use crate::process::Files;
 use airlock_machine_core::model::StoreMode;
 use airlock_nix_core::{
     admission::CheckStatus,
@@ -209,206 +207,111 @@ struct BuildObservation {
     component: Option<String>,
 }
 
-impl Resolver<'_> {
-    /// Resolve a build reference or retain a direct source, updating only that descriptor.
-    fn resolve(
-        &mut self,
-        descriptor: &Value,
-        declared: &SourceDescriptor,
-        kind: &str,
-        owner: &str,
-        schema: SourceBuildSchema,
-    ) -> Result<Option<PathBuf>> {
-        let direct = declared.direct()?;
-        let reference = declared.source_ref.as_ref();
-        if reference.is_none() && (direct.is_none() || schema == SourceBuildSchema::Template) {
-            return Ok(None);
-        }
-        let requirements = Requirements::read(kind, descriptor)?;
-        let family = schema.family();
-        let retained_name = if schema == SourceBuildSchema::LinuxDomain {
-            format!("nix-domain-{owner}-{kind}")
-        } else {
-            kind.into()
-        };
-        let source = if let Some(reference) = reference {
-            let (attr, subpath) = reference.selection()?;
-            let label = match schema {
-                SourceBuildSchema::Template => owner.to_owned(),
-                SourceBuildSchema::LinuxDomain => format!("{owner}-{kind}"),
-                SourceBuildSchema::System => kind.to_owned(),
-            };
-            let stem = format!("config-apply-{family}-build-{label}", label = safe(&label));
-            let log = self.operation.file(&format!("{stem}.log"));
-            let output = self.operation.file(&format!("{stem}.stdout"));
-            let mut args = [
-                "--extra-experimental-features",
-                "nix-command",
-                "--extra-experimental-features",
-                "flakes",
-                "build",
-                "--impure",
-                "--no-write-lock-file",
-                "--no-link",
-                "--print-out-paths",
-                "--show-trace",
-            ]
-            .map(Into::into)
-            .to_vec();
-            match io::setting("AIRLOCK_CONFIG_APPLY_NIX_OFFLINE", "1").as_str() {
-                "1" | "true" | "yes" => args.push("--offline".into()),
-                "0" | "false" | "no" => {}
-                _ => bail!("unsupported AIRLOCK_CONFIG_APPLY_NIX_OFFLINE value"),
-            }
-            args.push(format!("path:{worktree}#{attr}", worktree = self.worktree.display()).into());
-            let result = self.operation.transfer(
-                Tool::Nix,
-                &args,
-                Files {
-                    input: None,
-                    output: &output,
-                    errors: &log,
-                    limit: 16 * 1024 * 1024,
-                },
-                &[],
-            );
-            let output_path = fs::read_to_string(&output)
-                .unwrap_or_default()
-                .lines()
-                .rfind(|line| !line.trim().is_empty())
-                .unwrap_or("")
-                .to_owned();
-            let source = if subpath.is_empty() {
-                PathBuf::from(&output_path)
-            } else {
-                PathBuf::from(&output_path).join(subpath)
-            };
-            let result = result.and_then(|()| {
-                ensure!(
-                    !output_path.is_empty(),
-                    "build did not print an output path for {kind}"
-                );
-                validate(kind, &physical(&source), &requirements)
-            });
-            let record = BuildObservation {
-                attr: attr.into(),
-                subpath: subpath.into(),
-                status: if result.is_ok() {
-                    CheckStatus::Passed
-                } else {
-                    CheckStatus::Failed
-                },
-                output_path: output_path.clone(),
-                source_path: source.clone(),
-                log: log.clone(),
-                template: (schema == SourceBuildSchema::Template).then(|| owner.into()),
-                domain: (schema == SourceBuildSchema::LinuxDomain).then(|| owner.into()),
-                component: (schema != SourceBuildSchema::Template).then(|| kind.into()),
-            };
-            let receipt = self
-                .operation
-                .file(&format!("config-apply-{family}-builds.json"));
-            let builds = self
-                .reports
-                .iter_mut()
-                .find(|report| report.schema == schema)
-                .context("unknown source build family")?;
-            builds.builds.push(record);
-            io::save(&receipt, builds)?;
-            let mut combined = fs::OpenOptions::new().append(true).open(
-                self.operation
-                    .file(&format!("config-apply-{family}-builds.log")),
-            )?;
-            use std::io::Write;
-            combined.write_all(&fs::read(&log)?)?;
-            combined.write_all(output_path.as_bytes())?;
-            result?;
-            source
-        } else {
-            let declared = direct.context("missing direct source")?;
-            let source = direct_path(self.worktree, declared)?;
-            let source_path = physical(&source);
-            ensure!(
-                source_path.exists(),
-                "direct source is missing for {owner}.{kind}: {declared}"
-            );
-            let resolved = if Path::new(declared).is_absolute() {
-                source
-            } else {
-                let retained = self.retained.join(safe(&retained_name));
-                crate::store::mkdir_all(&self.retained)?;
-                let metadata = source_path.symlink_metadata()?;
-                if metadata.is_file() {
-                    validate(kind, &source_path, &requirements)?;
-                    crate::store::copy_record(&source_path, &retained)?;
-                } else if metadata.is_symlink() {
-                    airlock_fs::replace_symlink(
-                        &retained,
-                        &fs::read_link(&source_path)?,
-                        airlock_fs::ParentSymlinks::Follow,
-                    )?;
-                } else {
-                    ensure!(metadata.is_dir(), "unsupported direct source type");
-                    let staging = tempfile::tempdir_in(&self.retained)?;
-                    let tree = staging.path().join("tree");
-                    self.operation.text(
-                        Tool::Copy,
-                        &[
-                            "-a",
-                            source_path.to_str().context("direct source path")?,
-                            tree.to_str().context("retained source path")?,
-                        ],
-                    )?;
-                    validate(kind, &tree, &requirements)?;
-                    sync_source_tree(&tree)?;
-                    if retained.try_exists()? {
-                        use rustix::fs::{CWD, RenameFlags, renameat_with};
-                        ensure!(
-                            retained.symlink_metadata()?.is_dir(),
-                            "retained source type changed"
-                        );
-                        renameat_with(CWD, &tree, CWD, &retained, RenameFlags::EXCHANGE)?;
-                    } else {
-                        fs::rename(&tree, &retained)?;
-                    }
-                    fs::File::open(&self.retained)
-                        .and_then(|dir| dir.sync_all())
-                        .and_then(|()| fs::File::open(staging.path())?.sync_all())
-                        .context(
-                            "retained source directory replaced but durability is unconfirmed",
-                        )?;
-                }
-                retained
-            };
-            validate(kind, &physical(&resolved), &requirements)?;
-            resolved
-        };
-        Ok(Some(source))
-    }
+mod flake;
+mod retention;
+
+/// The location determines the family, owner, validation and retention name together.
+struct Source<'a> {
+    // Original coordinate in the checked configuration.
+    location: SourceLocation,
+    // Component-specific checks fixed before launching a builder.
+    requirements: Requirements,
+    // Only one acquisition path can supply an update.
+    input: Input<'a>,
 }
 
-/// Sync a private copy from the leaves up without following checkout links.
-fn sync_source_tree(root: &Path) -> Result<()> {
-    let mut directories = vec![root.to_owned()];
-    let mut next = 0;
-    while next < directories.len() {
-        for entry in fs::read_dir(&directories[next])? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                directories.push(entry.path());
-            } else if kind.is_file() {
-                fs::File::open(entry.path())?.sync_all()?;
-            } else {
-                ensure!(kind.is_symlink(), "unsupported direct source entry");
-            }
+enum Input<'a> {
+    Flake {
+        // Validated output selector in the checked flake.
+        attr: &'a str,
+        // Optional descendant of the single resulting output.
+        subpath: &'a str,
+    },
+    Checkout(
+        // Canonical input confined to this checkout.
+        PathBuf,
+    ),
+    Absolute(
+        // Logical path outside the temporary checkout.
+        PathBuf,
+    ),
+}
+
+impl<'a> Source<'a> {
+    fn component(location: &SourceLocation) -> &'static str {
+        match location {
+            SourceLocation::Template(_) => "template",
+            SourceLocation::Linux { component, .. } | SourceLocation::Host(component) => component,
         }
-        next += 1;
     }
-    for directory in directories.into_iter().rev() {
-        fs::File::open(directory)?.sync_all()?;
+
+    fn identity(&self) -> (&'static str, &str, SourceBuildSchema) {
+        let (owner, schema) = match &self.location {
+            SourceLocation::Template(name) => (name.as_str(), SourceBuildSchema::Template),
+            SourceLocation::Linux { domain, .. } => {
+                (domain.as_str(), SourceBuildSchema::LinuxDomain)
+            }
+            SourceLocation::Host(_) => ("dom0", SourceBuildSchema::System),
+        };
+        (Self::component(&self.location), owner, schema)
     }
-    Ok(())
+
+    fn plan(
+        location: SourceLocation,
+        declared: &'a SourceDescriptor,
+        document: &Value,
+        worktree: &Path,
+    ) -> Result<Option<Self>> {
+        let direct = declared.direct()?;
+        let input = if let Some(reference) = &declared.source_ref {
+            let (attr, subpath) = reference.selection()?;
+            Input::Flake { attr, subpath }
+        } else if let Some(path) = direct {
+            // Direct templates are preserved by the configuration binding contract.
+            if matches!(location, SourceLocation::Template(_)) {
+                return Ok(None);
+            }
+            let source = direct_path(worktree, path)?;
+            if Path::new(path).is_absolute() {
+                Input::Absolute(source)
+            } else {
+                Input::Checkout(
+                    retention::checkout_source(&physical(worktree), &physical(&source))
+                        .with_context(|| format!("direct source is missing or invalid: {path}"))?,
+                )
+            }
+        } else {
+            return Ok(None);
+        };
+        let descriptor = location
+            .descriptor(document)
+            .context("missing declared source")?;
+        let requirements = Requirements::read(Self::component(&location), descriptor)?;
+        Ok(Some(Self {
+            location,
+            requirements,
+            input,
+        }))
+    }
+
+    fn check(&self, path: &Path) -> Result<()> {
+        validate(Self::component(&self.location), path, &self.requirements)
+    }
+
+    fn materialize(self, resolver: &mut Resolver<'_>) -> Result<SourceUpdate> {
+        let source = match &self.input {
+            Input::Flake { attr, subpath } => resolver.build(&self, attr, subpath)?,
+            Input::Checkout(path) => resolver.retain(&self, path)?,
+            Input::Absolute(path) => {
+                self.check(&physical(path))?;
+                path.clone()
+            }
+        };
+        Ok(SourceUpdate {
+            location: self.location,
+            source,
+        })
+    }
 }
 
 /// Resolve template, native VM and host descriptors while preserving their independent contracts.
@@ -536,42 +439,22 @@ fn resolve(
         worktree,
         retained: state.join("sources").join(commit.as_str()),
     };
-    let mut updates = Vec::new();
-    for (location, declared) in sources.source_locations() {
-        let (component, owner, schema) = match &location {
-            SourceLocation::Template(name) => {
-                ("template", name.as_str(), SourceBuildSchema::Template)
-            }
-            SourceLocation::Linux { domain, component } => {
-                (*component, domain.as_str(), SourceBuildSchema::LinuxDomain)
-            }
-            SourceLocation::Host(_) => {
-                unreachable!("topology sources describe guests and templates")
-            }
-        };
-        let descriptor = location
-            .descriptor(topology)
-            .context("missing declared topology source")?;
-        if let Some(source) = resolver.resolve(descriptor, declared, component, owner, schema)? {
-            updates.push(SourceUpdate { location, source });
+    let mut plan = Vec::new();
+    let guests = sources
+        .source_locations()
+        .map(|(location, source)| (location, source, topology));
+    let hosts = host
+        .into_iter()
+        .flat_map(Dom0::sources)
+        .map(|(key, source)| (SourceLocation::Host(key), source, system));
+    for (location, declared, document) in guests.chain(hosts) {
+        if let Some(item) = Source::plan(location, declared, document, worktree)? {
+            plan.push(item);
         }
     }
-    for (component, declared) in host.into_iter().flat_map(Dom0::sources) {
-        let location = SourceLocation::Host(component);
-        let descriptor = location
-            .descriptor(system)
-            .context("missing declared host source")?;
-        if let Some(source) = resolver.resolve(
-            descriptor,
-            declared,
-            component,
-            "dom0",
-            SourceBuildSchema::System,
-        )? {
-            updates.push(SourceUpdate { location, source });
-        }
-    }
-    Ok(updates)
+    plan.into_iter()
+        .map(|source| source.materialize(&mut resolver))
+        .collect()
 }
 
 fn finish_resolution<'a>(

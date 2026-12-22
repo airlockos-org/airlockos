@@ -867,7 +867,9 @@ fn configuration_materialization_preserves_template_and_closure_boot_sources() -
             backend[name] = artifact(name);
         }
         if !references {
-            backend["root"]["source"] = json!("sources/root/root.img");
+            // The retained file must survive removal of the checkout containing this link.
+            symlink("root/root.img", source_root.join("selected-root"))?;
+            backend["root"]["source"] = json!("sources/selected-root");
         }
         backend["kernel"]["name"] = json!("fixture-kernel");
         backend["store"]["mode"] = json!("shared-closure");
@@ -955,6 +957,20 @@ fn configuration_materialization_preserves_template_and_closure_boot_sources() -
             config.read("logs/config-system-apply.json")?["profile_status"],
             "skipped"
         );
+        if references {
+            // Never silently select the last output even when it is otherwise valid.
+            let template = source_root.join("template");
+            config.data["outputs"]["packages.x86_64-linux.template"] =
+                json!(format!("/other\n{template}", template = template.display()));
+            let rejected = config
+                .command("apply", &["--apply"])?
+                .env("AIRLOCK_CONFIG_APPLY_STAGE", "resolve")
+                .output()?;
+            assert!(!rejected.status.success());
+            let failed = config.read("logs/config-apply-template-builds.json")?;
+            assert_eq!(failed["builds"][0]["status"], "failed");
+            assert_eq!(failed["builds"][0]["output_path"], "");
+        }
     }
     Ok(())
 }
