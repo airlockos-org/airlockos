@@ -1,13 +1,12 @@
 //! Local helpers have opaque diagnostics and a private process group. The Nix
 //! runner handles progress events and only owns the direct child.
 
+use airlock_nix_core::runtime::process::ProcessGroup;
 use anyhow::{Context, Result, ensure};
-use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 use std::{
     fs::File,
     io::{Cursor, Read, Seek, Take},
-    os::unix::process::CommandExt,
-    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
+    process::{ChildStdin, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -34,49 +33,6 @@ impl Output {
             diagnostics = String::from_utf8_lossy(&self.stderr)
         );
         Ok(self.stdout)
-    }
-}
-
-struct Group {
-    // Leader remains unreaped until group cleanup, preventing PID reuse.
-    child: Child,
-    // True only after wait has released the process identity.
-    reaped: bool,
-}
-
-impl Group {
-    fn kill(&mut self) {
-        let _ = rustix::process::kill_process_group(Pid::from_child(&self.child), Signal::KILL);
-        // A helper may move into another existing group. Its unreaped PID still
-        // identifies the direct child, so it must also be cancelled individually.
-        let _ = self.child.kill();
-    }
-    // Observe exit without releasing the identity used to cancel descendants.
-    fn exited(&self) -> Result<bool> {
-        match rustix::process::waitid(
-            WaitId::Pid(Pid::from_child(&self.child)),
-            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-        ) {
-            Ok(status) => Ok(status.is_some()),
-            Err(rustix::io::Errno::INTR) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    fn finish(mut self) -> Result<ExitStatus> {
-        self.kill();
-        let status = self.child.wait()?;
-        self.reaped = true;
-        Ok(status)
-    }
-}
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        if !self.reaped {
-            self.kill();
-            let _ = self.child.wait();
-        }
     }
 }
 
@@ -255,29 +211,18 @@ fn supervise(
     timeout: Duration,
     idle: Duration,
 ) -> Result<ExitStatus> {
-    let child = command
-        .process_group(0)
+    command
         .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
-        .spawn()
-        .with_context(|| {
-            format!(
-                "start {program}",
-                program = command.get_program().to_string_lossy()
-            )
-        })?;
-    let mut group = Group {
-        child,
-        reaped: false,
-    };
+        .stderr(stderr.try_clone()?);
+    let mut group = ProcessGroup::spawn(command).with_context(|| {
+        format!(
+            "start {program}",
+            program = command.get_program().to_string_lossy()
+        )
+    })?;
 
     let mut transfer = input
-        .map(|input| {
-            Transfer::new(
-                group.child.stdin.take().context("missing helper stdin")?,
-                input,
-            )
-        })
+        .map(|input| Transfer::new(group.take_stdin().context("missing helper stdin")?, input))
         .transpose()?;
     let deadline = Instant::now()
         .checked_add(timeout)

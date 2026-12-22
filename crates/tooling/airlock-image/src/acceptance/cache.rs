@@ -45,7 +45,10 @@ impl TrialEvidence {
                 path.display()
             );
         }
-        let bytes = read(&self.stdout, 32 * 1024 * 1024)?;
+        let bytes = read(
+            &self.stdout,
+            airlock_nix_core::runtime::process::LIMIT as u64,
+        )?;
         let system = nix_single_build_output(&bytes).context("offline trial system output")?;
         ensure!(
             !paths.contains(system.as_str()),
@@ -139,6 +142,8 @@ fn run_trials(
         return Err(error);
     }
     cleanup?;
+    File::open(&logs)?.sync_all()?;
+    airlock_fs::sync_published_parent(&logs)?;
     Ok(evidence)
 }
 

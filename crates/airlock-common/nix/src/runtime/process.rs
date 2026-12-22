@@ -1,5 +1,9 @@
 //! Child ownership and bounded capture. Locks stay with the orchestrator, never
 //! an exec'd child. Dropping a pipe owner terminates and reaps its child.
+mod group;
+
+pub use group::ProcessGroup;
+
 use super::{Error, Result, require};
 pub use crate::error::RpcFailure;
 use crate::{

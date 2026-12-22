@@ -4,12 +4,13 @@ use super::cache::TrialEvidence;
 use super::change::TrialChange;
 use super::{Args, Inputs, MODULE, TrialResult, input_reference, physical};
 use crate::support::{captured, output};
+use airlock_nix_core::runtime::process::{LIMIT, ProcessGroup};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeSet,
     fs::{self, File},
     io::{Seek, SeekFrom},
-    os::unix::{fs::symlink, process::CommandExt},
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -144,63 +145,24 @@ fn shell(root: &Path, paths: &BTreeSet<String>) -> Result<String> {
     anyhow::bail!("the pinned builder closure lacks Bash for /bin/sh")
 }
 
-struct ChildGuard {
-    // Retain an unreaped group leader while cancellation can still signal it.
-    child: std::process::Child,
-    // Whether wait has already released the PID, preventing later group signals.
-    reaped: bool,
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if !self.reaped {
-            if let Some(pid) = rustix::process::Pid::from_raw(self.child.id() as i32) {
-                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-            }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
+/// Trial outputs are fresh private files. Preserve the diagnostic even when
+/// the build fails, and never parse a result before group cleanup and exit.
 fn logged(command: &mut Command, stdout: &Path, stderr: &Path, timeout: Duration) -> Result<()> {
-    let child = command
-        .stdin(Stdio::null())
-        .stdout(File::create(stdout)?)
-        .stderr(File::create(stderr)?)
-        .process_group(0)
-        .spawn()?;
-    let mut owned = ChildGuard {
-        child,
-        reaped: false,
-    };
-    let pid =
-        rustix::process::Pid::from_raw(owned.child.id() as i32).context("invalid trial PID")?;
     let deadline = Instant::now()
         .checked_add(timeout)
         .context("trial timeout is too large")?;
-    loop {
-        let exited = match rustix::process::waitid(
-            rustix::process::WaitId::Pid(pid),
-            rustix::process::WaitIdOptions::EXITED
-                | rustix::process::WaitIdOptions::NOHANG
-                | rustix::process::WaitIdOptions::NOWAIT,
-        ) {
-            Ok(value) => value.is_some(),
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if exited {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-            let status = owned.child.wait()?;
-            owned.reaped = true;
-            ensure!(
-                status.success(),
-                "offline build failed with {status}; see {}",
-                stderr.display()
-            );
-            return Ok(());
-        }
+    let output = File::create_new(stdout)?;
+    let diagnostics = File::create_new(stderr)?;
+    command
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(diagnostics.try_clone()?);
+    let group = ProcessGroup::spawn(command).context("start offline build")?;
+    while !group.exited()? {
+        ensure!(
+            output.metadata()?.len() <= LIMIT as u64,
+            "offline trial result exceeds capture limit"
+        );
         ensure!(
             Instant::now() < deadline,
             "offline build timed out after {}s; see {}",
@@ -209,6 +171,19 @@ fn logged(command: &mut Command, stdout: &Path, stderr: &Path, timeout: Duration
         );
         std::thread::sleep(Duration::from_millis(25));
     }
+    let status = group.finish()?;
+    ensure!(
+        status.success(),
+        "offline build failed with {status}; see {}",
+        stderr.display()
+    );
+    ensure!(
+        output.metadata()?.len() <= LIMIT as u64,
+        "offline trial result exceeds capture limit"
+    );
+    output.sync_all()?;
+    diagnostics.sync_all()?;
+    Ok(())
 }
 
 /// A single admitted closure shared only by trials in this acceptance run.
