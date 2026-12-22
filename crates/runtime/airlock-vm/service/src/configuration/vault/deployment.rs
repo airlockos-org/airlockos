@@ -105,7 +105,7 @@ fn retain_deployment(repo: &Path, id: &str, source: &Path, files: &[&str]) -> Re
             ensure!(committed.is_empty(), "missing committed deployment: {id}");
             fs::create_dir_all(repo.join("deployments"))?;
 
-            publish_tree(repo, &target, Publication::New, |staged| {
+            publish_tree(&target, Publication::New, |staged| {
                 fs::create_dir_all(staged.join("logs"))?;
                 for file in files {
                     fs::copy(source.join(file), staged.join(file))?;

@@ -314,10 +314,6 @@ fn checkout(directory: &Path) -> Result<(GitRevision, PathBuf)> {
     let revision = io::bundle(directory)?.commit;
     let worktree = directory.join("worktree");
     io::clone(directory, &worktree, &revision)?;
-    ensure!(
-        io::git(&worktree, &["rev-parse", "HEAD"])? == revision.as_str(),
-        "cloned commit does not match candidate commit"
-    );
     Ok((revision, worktree))
 }
 

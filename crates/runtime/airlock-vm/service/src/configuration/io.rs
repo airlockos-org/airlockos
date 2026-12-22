@@ -137,23 +137,16 @@ pub(super) fn export(directory: &Path, members: &[&str]) -> Result<()> {
 
 /// Verify a bundle independently of any staging/vault repository and bind it to the manifest commit.
 pub(super) fn bundle(directory: &Path) -> Result<CandidateManifest> {
-    let manifest: CandidateManifest =
-        airlock_nix_core::state::read_json(&directory.join("manifest.json"), 16 * 1024 * 1024)?;
+    let manifest: CandidateManifest = read(&directory.join("manifest.json"))?;
     let repo = directory.join("verify.git");
     run(Command::new("git")
         .args(["init", "--bare", "-b", "main"])
         .arg(&repo))?;
     let bundle = directory.join("config.bundle");
-    let verification = git(
-        &repo,
-        &[
-            "bundle",
-            "verify",
-            bundle.to_str().context("candidate bundle path")?,
-        ],
-    )?;
+    let bundle = bundle.to_str().context("candidate bundle path")?;
+    let verification = git(&repo, &["bundle", "verify", bundle])?;
     fs::write(directory.join("bundle-verify.log"), verification)?;
-    let heads = git(&repo, &["bundle", "list-heads", bundle.to_str().unwrap()])?;
+    let heads = git(&repo, &["bundle", "list-heads", bundle])?;
     ensure!(
         heads.split_whitespace().next() == Some(manifest.commit.as_str()),
         "candidate bundle commit does not match manifest commit"
@@ -170,6 +163,10 @@ pub(super) fn clone(directory: &Path, target: &Path, commit: &GitRevision) -> Re
     fs::write(directory.join("snapshot-git-clone.log"), output)?;
     let output = git(target, &["checkout", "--detach", commit.as_str()])?;
     fs::write(directory.join("snapshot-git-checkout.log"), output)?;
+    ensure!(
+        git(target, &["rev-parse", "HEAD"])? == commit.as_str(),
+        "cloned commit does not match candidate commit"
+    );
     Ok(())
 }
 
