@@ -1,11 +1,7 @@
 //! Import the fixed source-input archive as the configured user, then expose its existing public mounts.
 
 use super::{Config, io};
-use airlock_nix_core::{
-    admission::CheckStatus,
-    configuration::{ConfigurationInputs, INPUT_NAMES},
-    store_path::StorePath,
-};
+use airlock_nix_core::{admission::CheckStatus, store_path::StorePath};
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
 use serde::Serialize;
@@ -74,7 +70,7 @@ pub(super) fn execute(config: &Config, contract: &Path) -> Result<()> {
     fs::create_dir_all(&target)?;
     fs::create_dir_all(&store)?;
     let owner = format!("{user}:users", user = config.user);
-    let _ = io::run(Command::new("chown").arg(&owner).arg(&target).arg(&store));
+    io::run(Command::new("chown").arg(&owner).arg(&target).arg(&store))?;
     let temporary = tempfile::Builder::new()
         .prefix(".config-inputs-import-")
         .tempdir_in(target.parent().context("input directory parent")?)?;
@@ -85,14 +81,7 @@ pub(super) fn execute(config: &Config, contract: &Path) -> Result<()> {
         &["manifest.json", "store-paths", "store-export.nar.gz"],
         &["manifest.json", "store-paths", "store-export.nar.gz"],
     )?;
-    let manifest: ConfigurationInputs = airlock_nix_core::state::read_json(
-        &temporary.path().join("manifest.json"),
-        16 * 1024 * 1024,
-    )?;
-    ensure!(
-        manifest.inputs.keys().map(String::as_str).eq(INPUT_NAMES),
-        "config input manifest has unknown or missing names"
-    );
+    let manifest = super::mounts::read_manifest(&temporary.path().join("manifest.json"))?;
     let roots = fs::read_to_string(temporary.path().join("store-paths"))?
         .lines()
         .map(str::parse::<StorePath>)
@@ -104,71 +93,14 @@ pub(super) fn execute(config: &Config, contract: &Path) -> Result<()> {
             .all(|source| roots.contains(&source.object())),
         "config input manifest root is missing from store-paths"
     );
-    for object in &roots {
-        let path = Path::new(object.as_str());
-        if io::run(
-            user(config)
-                .arg("nix-store")
-                .arg("--store")
-                .arg(&store)
-                .arg("--check-validity")
-                .arg(path),
-        )
-        .is_err()
-        {
-            let physical = store.join(path.strip_prefix("/").unwrap());
-            if physical.symlink_metadata().is_ok() {
-                if physical.is_dir() && !physical.is_symlink() {
-                    fs::remove_dir_all(&physical)?;
-                } else {
-                    fs::remove_file(&physical)?;
-                }
-            }
-            let lock = physical.with_file_name(format!(
-                "{name}.lock",
-                name = physical.file_name().unwrap().to_string_lossy()
-            ));
-            if lock.is_file() {
-                fs::remove_file(lock)?;
-            }
-        }
-    }
-    let nar = temporary.path().join("store-export.nar");
-    let mut decoder = GzDecoder::new(File::open(temporary.path().join("store-export.nar.gz"))?);
-    let size = std::io::copy(
-        &mut decoder.by_ref().take(8 * 1024 * 1024 * 1024 + 1),
-        &mut File::create(&nar)?,
-    )?;
-    ensure!(
-        size <= 8 * 1024 * 1024 * 1024,
-        "config input export exceeds its decoded size limit"
-    );
-    io::files(
-        user(config)
-            .arg("nix-store")
-            .arg("--store")
-            .arg(&store)
-            .arg("--import"),
-        &nar,
-        &temporary.path().join("import.stdout"),
-        &temporary.path().join("import.stderr"),
-    )?;
-    for object in &roots {
-        io::run(
-            user(config)
-                .arg("nix-store")
-                .arg("--store")
-                .arg(&store)
-                .arg("--check-validity")
-                .arg(object.as_str()),
-        )?;
-    }
-    crate::runtime::refresh_inputs(&target, &store, &config.public_inputs, Some(&manifest))?;
-    let _ = io::run(
+    // Nix owns store recovery and its locks. A failed probe cannot authorize deletion.
+    import(config, &store, temporary.path(), &roots)?;
+    super::mounts::refresh(&target, &store, &config.public_inputs, Some(&manifest))?;
+    io::run(
         Command::new("chown")
             .arg(&owner)
             .arg(target.join("manifest.json")),
-    );
+    )?;
     let mut locked = false;
     if config.role == "sys-config-staging" {
         io::run(
@@ -193,5 +125,44 @@ pub(super) fn execute(config: &Config, contract: &Path) -> Result<()> {
         flake_lock: locked,
     })?;
     println!("{receipt}");
+    Ok(())
+}
+
+fn import(
+    config: &Config,
+    store: &Path,
+    directory: &Path,
+    roots: &BTreeSet<StorePath>,
+) -> Result<()> {
+    let nar = directory.join("store-export.nar");
+    let mut decoder = GzDecoder::new(File::open(directory.join("store-export.nar.gz"))?);
+    let size = std::io::copy(
+        &mut decoder.by_ref().take(8 * 1024 * 1024 * 1024 + 1),
+        &mut File::create(&nar)?,
+    )?;
+    ensure!(
+        size <= 8 * 1024 * 1024 * 1024,
+        "config input export exceeds its decoded size limit"
+    );
+    io::files(
+        user(config)
+            .arg("nix-store")
+            .arg("--store")
+            .arg(store)
+            .arg("--import"),
+        &nar,
+        &directory.join("import.stdout"),
+        &directory.join("import.stderr"),
+    )?;
+    for object in roots {
+        io::run(
+            user(config)
+                .arg("nix-store")
+                .arg("--store")
+                .arg(store)
+                .arg("--check-validity")
+                .arg(object.as_str()),
+        )?;
+    }
     Ok(())
 }

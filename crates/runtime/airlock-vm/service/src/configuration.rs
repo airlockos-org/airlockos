@@ -1,7 +1,8 @@
 //! Local configuration-role commands; existing Qubes policy and Unix permissions retain their boundaries.
 
 mod io;
-pub(crate) use io::save as save_inputs;
+
+pub(crate) mod mounts;
 
 mod staging;
 
@@ -109,7 +110,7 @@ pub(super) fn execute(request: Request) -> Result<()> {
     let _view = if matches!(request.action, Action::InputsImport) {
         None
     } else {
-        crate::runtime::input_view(&config.public_inputs)?
+        mounts::input_view(&config.public_inputs)?
     };
     match request.action {
         Action::StagingValidate => staging::validate(&config, &request.config),
