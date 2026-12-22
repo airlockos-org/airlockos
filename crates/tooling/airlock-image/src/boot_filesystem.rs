@@ -2,6 +2,8 @@
 
 mod root;
 
+use crate::support::run;
+
 use airlock_machine_core::model::guest_store_layout;
 use airlock_nix_core::{
     builder_seed::{BuilderSeed, BuilderSeedInputs, BuilderSeedSchema},
@@ -83,16 +85,6 @@ enum Operation {
         #[arg(long, default_value = "readelf")]
         readelf: PathBuf,
     },
-}
-
-/// Execute one upstream image tool, propagating failure before metadata publication.
-fn run(command: &mut Command) -> Result<()> {
-    ensure!(
-        command.status()?.success(),
-        "image preparation helper failed: {program}",
-        program = command.get_program().to_string_lossy()
-    );
-    Ok(())
 }
 
 /// Write structured metadata only after every preceding artifact operation succeeded.

@@ -1,6 +1,6 @@
 //! Resolve a hardware serial to an unused USB disk before destructive access.
 
-use crate::support::{output, root_only, run};
+use crate::support::{probe, root_only, run};
 use airlock_provisioning_core as verified;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -251,7 +251,7 @@ impl Disk {
 
 pub(crate) fn disks() -> Result<Vec<Disk>> {
     Ok(
-        serde_json::from_str::<Inventory>(&output(Command::new("lsblk").args([
+        serde_json::from_str::<Inventory>(&probe(Command::new("lsblk").args([
             "--json",
             "--bytes",
             "--paths",
@@ -336,8 +336,8 @@ pub(super) fn opened(file: &File) -> Result<verified::OpenedDisk> {
         process = std::process::id(),
         descriptor = file.as_raw_fd()
     );
-    let sequence = output(Command::new("blockdev").arg("--getdiskseq").arg(&path))?.parse()?;
-    let bytes = output(Command::new("blockdev").arg("--getsize64").arg(&path))?.parse()?;
+    let sequence = probe(Command::new("blockdev").arg("--getdiskseq").arg(&path))?.parse()?;
+    let bytes = probe(Command::new("blockdev").arg("--getsize64").arg(&path))?.parse()?;
     Ok(verified::OpenedDisk {
         number: metadata.rdev(),
         sequence,
@@ -460,7 +460,7 @@ pub(crate) fn check_mount(root: &Path, selected: Option<&Disk>) -> Result<Disk> 
         fstype: String,
     }
 
-    let mounts: Mounts = serde_json::from_str(&output(
+    let mounts: Mounts = serde_json::from_str(&probe(
         Command::new("findmnt")
             .args(["--json", "--mountpoint"])
             .arg(root)

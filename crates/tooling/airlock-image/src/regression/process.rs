@@ -152,6 +152,32 @@ fn flush_progress_is_observable_before_completion() -> Result<()> {
     Ok(())
 }
 
+/// Successful inventory warnings must never be concatenated with machine-readable output.
+#[test]
+fn probe_diagnostics_are_separate_from_the_reply() -> Result<()> {
+    if std::env::var_os("AIRLOCK_PROBE_CHILD").is_some() {
+        let reply = support::probe(Command::new("sh").args([
+            "-c",
+            r#"
+echo ok
+echo "inventory warning" >&2
+"#,
+        ]))?;
+        println!("reply={reply}");
+        return Ok(());
+    }
+    let output = process::run(
+        child("probe_diagnostics_are_separate_from_the_reply")?.env("AIRLOCK_PROBE_CHILD", "1"),
+        None,
+    )?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.contains("reply=ok"));
+    assert!(!stdout.contains("inventory warning"));
+    assert!(String::from_utf8(output.stderr)?.contains("inventory warning"));
+    Ok(())
+}
+
 /// A filesystem repair status is accepted only for clean or corrected filesystems; diagnostic output follows the result.
 #[test]
 fn filesystem_checks_and_command_diagnostics_preserve_exit_semantics() -> Result<()> {

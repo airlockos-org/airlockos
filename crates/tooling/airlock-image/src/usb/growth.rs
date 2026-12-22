@@ -1,7 +1,7 @@
 //! Expand only the seed image's known GPT layout, preserving partition identities.
 
 use super::{MARKER, device};
-use crate::support::{atomic, atomic_json, output, reported, root_only, run};
+use crate::support::{atomic, atomic_json, probe, reported, root_only, run};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 mod layout;
@@ -25,7 +25,7 @@ pub(crate) fn check_ext4(partition: &Path) -> Result<()> {
 
 pub(crate) fn kernel_size(partition: &Path, expected: u64) -> Result<()> {
     run(Command::new("udevadm").arg("settle"))?;
-    let bytes: u64 = output(Command::new("blockdev").arg("--getsize64").arg(partition))?.parse()?;
+    let bytes: u64 = probe(Command::new("blockdev").arg("--getsize64").arg(partition))?.parse()?;
     ensure!(
         bytes == expected,
         "Kernel partition size is stale. Unplug/replug this USB, then rerun make usb-install with the same USB_SERIAL; no filesystem resize was attempted."
@@ -106,12 +106,12 @@ fn table(target: &Path) -> Result<Table> {
     }
 
     let report: Report =
-        serde_json::from_str(&output(Command::new("sfdisk").arg("--json").arg(target))?)?;
+        serde_json::from_str(&probe(Command::new("sfdisk").arg("--json").arg(target))?)?;
     Ok(report.partitiontable)
 }
 
 fn blkid(partition: &Path, field: &str) -> Result<String> {
-    output(
+    probe(
         Command::new("blkid")
             .args(["-p", "-s", field, "-o", "value"])
             .arg(partition),
@@ -185,7 +185,7 @@ fn backup_table(backup_base: &Path, info: &device::Disk, before: &Table) -> Resu
         &backup.join("partition-table.sfdisk"),
         format!(
             "{dump}\n",
-            dump = output(Command::new("sfdisk").arg("--dump").arg(target))?
+            dump = probe(Command::new("sfdisk").arg("--dump").arg(target))?
         )
         .as_bytes(),
     )?;

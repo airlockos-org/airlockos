@@ -10,6 +10,7 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     process::Command,
+    time::Duration,
 };
 
 pub(crate) fn root_only() -> Result<()> {
@@ -21,21 +22,42 @@ pub(crate) fn root_only() -> Result<()> {
 }
 
 pub(crate) fn captured(command: &mut Command, input: Option<Vec<u8>>) -> Result<process::Output> {
-    Ok(process::run(command, input, None)?)
+    process::run(command, input, None).with_context(|| {
+        format!(
+            "run {program}",
+            program = command.get_program().to_string_lossy()
+        )
+    })
 }
 
 pub(crate) fn output(command: &mut Command) -> Result<String> {
-    let result = captured(command, None)?;
+    text(command, None)
+}
+
+/// Fixed, read-only inventory tools must not indefinitely delay a live-device
+/// recheck. Do not impose this short deadline on repairs, writes or prompts.
+pub(crate) fn probe(command: &mut Command) -> Result<String> {
+    text(command, Some(Duration::from_secs(30)))
+}
+
+fn text(command: &mut Command, timeout: Option<Duration>) -> Result<String> {
+    let result =
+        process::run(command, None, timeout).with_context(|| format!("run {command:?}"))?;
+    successful(command, &result)?;
+    if !result.stderr.is_empty() {
+        std::io::stderr().write_all(&result.stderr)?;
+    }
+    Ok(String::from_utf8(result.stdout)?.trim().to_owned())
+}
+
+fn successful(command: &Command, result: &process::Output) -> Result<()> {
     ensure!(
         result.status.success(),
         "{command:?}: {stdout}{stderr}",
         stdout = String::from_utf8_lossy(&result.stdout),
         stderr = String::from_utf8_lossy(&result.stderr)
     );
-    if !result.stderr.is_empty() {
-        std::io::stdout().write_all(&result.stderr)?;
-    }
-    Ok(String::from_utf8(result.stdout)?.trim().to_owned())
+    Ok(())
 }
 
 pub(crate) fn run(command: &mut Command) -> Result<()> {
@@ -51,7 +73,7 @@ pub(crate) fn reported(
     input: Option<Vec<u8>>,
     allowed: &[i32],
 ) -> Result<()> {
-    let result = process::run(command, input, None)?;
+    let result = captured(command, input)?;
     let ok = result
         .status
         .code()
@@ -138,11 +160,9 @@ pub(crate) fn input_json<T: serde::de::DeserializeOwned>(
     value: &impl Serialize,
 ) -> Result<T> {
     let result = captured(command, Some(serde_json::to_vec(value)?))?;
-    ensure!(
-        result.status.success(),
-        "{command:?}: {stdout}{stderr}",
-        stdout = String::from_utf8_lossy(&result.stdout),
-        stderr = String::from_utf8_lossy(&result.stderr)
-    );
-    Ok(serde_json::from_slice(&result.stdout)?)
+    successful(command, &result)?;
+    Ok(airlock_nix_core::state::parse_json(
+        &result.stdout,
+        Path::new(command.get_program()),
+    )?)
 }

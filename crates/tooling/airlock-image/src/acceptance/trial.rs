@@ -124,26 +124,7 @@ pub(crate) fn prepare_etc(target: &Path, source: &Path) -> Result<()> {
     Ok(())
 }
 
-fn shell(root: &Path, paths: &BTreeSet<String>) -> Result<String> {
-    for path in paths {
-        let name = Path::new(path)
-            .file_name()
-            .context("store name")?
-            .to_str()
-            .context("non-UTF-8 store path")?;
-        if name
-            .get(33..)
-            .and_then(|s| s.strip_prefix("bash-"))
-            .is_some_and(|v| v.as_bytes().first().is_some_and(u8::is_ascii_digit))
-        {
-            let shell = format!("{path}/bin/bash");
-            if physical(root, &shell)?.is_file() {
-                return Ok(shell);
-            }
-        }
-    }
-    anyhow::bail!("the pinned builder closure lacks Bash for /bin/sh")
-}
+mod sandbox;
 
 /// Trial outputs are fresh private files. Preserve the diagnostic even when
 /// the build fails, and never parse a result before group cleanup and exit.
@@ -266,105 +247,7 @@ pub(super) fn run(
     }
     prepare_etc(&trial.join("etc"), Path::new("/etc"))?;
 
-    let shell = shell(&args.source_store_root, paths)?;
-    let mut command = Command::new("bwrap");
-    command
-        .args([
-            "--die-with-parent",
-            "--unshare-net",
-            "--ro-bind",
-            "/",
-            "/",
-            "--bind",
-        ])
-        .arg(&trial)
-        .arg(&trial)
-        .arg("--bind")
-        .arg(store.join("nix"))
-        .arg("/nix");
-    command
-        .arg("--ro-bind")
-        .arg(&staged.lower)
-        .arg(&staged.lower)
-        .arg("--overlay-src")
-        .arg(&staged.lower)
-        .arg("--overlay")
-        .arg(&upper)
-        .arg(&work)
-        .arg("/nix/store");
-    command
-        .arg("--ro-bind")
-        .arg(trial.join("etc"))
-        .arg("/etc")
-        .args([
-            "--dev-bind",
-            "/dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--clearenv",
-        ]);
-    for (key, value) in [
-        ("HOME", trial.join("home")),
-        ("XDG_CACHE_HOME", trial.join("cache")),
-        ("TMPDIR", trial.join("tmp")),
-    ] {
-        command.arg("--setenv").arg(key).arg(value);
-    }
-    command
-        .args([
-            "--setenv",
-            "NIX_CONFIG",
-            "store = /\nsubstituters = \n",
-            "--",
-        ])
-        .arg(&args.nix_bin)
-        .args([
-            "--extra-experimental-features",
-            "nix-command flakes",
-            "--store",
-            "/",
-            "--option",
-            "build-hook",
-            "",
-            "--option",
-            "sandbox",
-            "true",
-            "--option",
-            "sandbox-fallback",
-            "false",
-            "--option",
-            "sandbox-paths",
-        ])
-        .arg(format!("/bin/sh={shell}"))
-        .args([
-            "--option",
-            "extra-sandbox-paths",
-            "",
-            "build",
-            "--offline",
-            "--no-write-lock-file",
-        ]);
-    for (key, source) in sources {
-        command
-            .arg("--override-input")
-            .arg(key)
-            .arg(input_reference(
-                source.path.as_str(),
-                source.revision.as_ref(),
-            )?);
-    }
-    command
-        .arg(format!(
-            "path:{}#nixosConfigurations.airlock-domain-usr-home.config.system.build.toplevel",
-            source.display()
-        ))
-        .args(["--no-link", "--json"]);
-    ensure!(
-        command.get_args().count() < 9000,
-        "{name} needs too many sandbox arguments"
-    );
-
+    let mut command = sandbox::command(args, staged, &trial)?;
     let started = Instant::now();
     logged(
         &mut command,
@@ -374,6 +257,22 @@ pub(super) fn run(
     )?;
     let system = files.system(paths)?;
 
+    verify_inputs(args, name, &store, &upper, paths)?;
+
+    Ok(TrialResult {
+        system,
+        elapsed_seconds: (started.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+    })
+}
+
+/// Reject either an overlay replacement or a change to the registration placeholders.
+fn verify_inputs(
+    args: &Args,
+    name: &str,
+    store: &Path,
+    upper: &Path,
+    paths: &BTreeSet<String>,
+) -> Result<()> {
     for path in paths {
         let copied = upper.join(Path::new(path).file_name().context("store name")?);
         ensure!(
@@ -381,7 +280,7 @@ pub(super) fn run(
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
             "{name} replaced a pinned input: {path}"
         );
-        let staged = physical(&store, path)?;
+        let staged = physical(store, path)?;
         let original = physical(&args.source_store_root, path)?;
         let info = fs::symlink_metadata(&staged)?;
         let unchanged = if original.is_symlink() {
@@ -394,8 +293,5 @@ pub(super) fn run(
         ensure!(unchanged, "{name} replaced a pinned input: {path}");
     }
 
-    Ok(TrialResult {
-        system,
-        elapsed_seconds: (started.elapsed().as_secs_f64() * 100.0).round() / 100.0,
-    })
+    Ok(())
 }
