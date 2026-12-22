@@ -523,6 +523,344 @@ fn forwarded(keys: &[&str], overrides: &BTreeMap<String, String>) -> BTreeMap<St
         .collect()
 }
 
+fn launch(context: &Context, child: &ChildState, keep: bool, vm: &mut Option<Vm>) -> Result<()> {
+    let reuse =
+        toggle("AIRLOCK_REUSE_WARM_VM", false)? && context.remote(&["echo", "ssh-ready"]).is_ok();
+    if !reuse {
+        let log = context.logs.join("vm-gui-smoke-qemu.log");
+        let output = File::create(&log)?;
+        let mut command = Command::new("timeout");
+        command
+            .args([
+                "-k",
+                "20s",
+                &number("AIRLOCK_VM_RUN_TIMEOUT", 14400)?.to_string(),
+            ])
+            .arg(std::env::current_exe()?)
+            .arg("--repository-root")
+            .arg(&context.root)
+            .args(["nested", "run"])
+            .env(
+                "AIRLOCK_VM_IMAGE_ATTR",
+                setting("AIRLOCK_VM_IMAGE_ATTR", "airlock-vm-gui-dev-image"),
+            )
+            .env("AIRLOCK_VM_DISPLAY", setting("AIRLOCK_VM_DISPLAY", "gtk"))
+            .stdin(Stdio::null())
+            .stdout(output.try_clone()?)
+            .stderr(output)
+            .process_group(0);
+        {
+            let mut state = child
+                .lock()
+                .map_err(|_| anyhow::anyhow!("VM owner lock poisoned"))?;
+            *state = Some(command.spawn()?);
+        }
+        let owned = vm.insert(Vm {
+            child: child.clone(),
+            keep,
+        });
+        let deadline = Instant::now()
+            + Duration::from_secs(number(
+                "AIRLOCK_VM_START_WAIT_SECONDS",
+                number("AIRLOCK_VM_RUN_TIMEOUT", 14400)?,
+            )?);
+        while !fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line == "starting VM")
+        {
+            ensure!(!owned.exited()?, "VM launcher exited; see QEMU log");
+            ensure!(
+                Instant::now() < deadline,
+                "VM did not start before deadline"
+            );
+            thread::sleep(Duration::from_secs(3));
+        }
+    }
+
+    Ok(())
+}
+
+fn ready(context: &Context, vm: Option<&Vm>) -> Result<()> {
+    let deadline =
+        Instant::now() + Duration::from_secs(number("AIRLOCK_VM_SSH_WAIT_SECONDS", 240)?);
+    while context.remote(&["echo", "ssh-ready"]).is_err() {
+        ensure!(Instant::now() < deadline, "nested SSH did not become ready");
+        if let Some(vm) = vm {
+            ensure!(!vm.exited()?, "VM exited before SSH readiness");
+        }
+        thread::sleep(Duration::from_secs(3));
+    }
+    fs::write(
+        context.logs.join("vm-gui-observe.json"),
+        context.remote(&["airlock-observe-dom0"])?,
+    )?;
+    fs::write(
+        context.logs.join("vm-gui-services.log"),
+        context.remote(&[
+            "systemctl",
+            "is-active",
+            "libvirtd",
+            "qubesd",
+            "qubes-db-dom0",
+            "qubes-qrexec-policy-daemon",
+        ])?,
+    )?;
+
+    Ok(())
+}
+
+fn prepare(context: &Context, warm: bool) -> Result<BTreeMap<String, String>> {
+    boot_setup(context, warm)?;
+    let mut overrides = BTreeMap::new();
+    if warm {
+        super::warm::execute(context)?;
+        let bin = setting("AIRLOCK_NESTED_WARM_BIN_DIR", "/run/airlock-warm/bin");
+        overrides.insert(
+            "AIRLOCK_SETUP_CONFIG_COMMAND".into(),
+            format!("{bin}/airlock-setup-config"),
+        );
+        overrides.insert(
+            "AIRLOCK_DOM0_SERVICE".into(),
+            format!("{bin}/airlock-dom0-service"),
+        );
+        overrides.insert(
+            "AIRLOCK_CONFIG_INPUTS_SOURCE".into(),
+            setting(
+                "AIRLOCK_CONFIG_INPUTS_SOURCE",
+                &setting(
+                    "AIRLOCK_NESTED_WARM_CONFIG_INPUTS_PATH",
+                    "/run/airlock-warm/config-inputs",
+                ),
+            ),
+        );
+    } else {
+        context.save(
+            "vm-gui-sync-dom0-tools.json",
+            &SkippedObservation::new(
+                "airlock.nested-dom0-tool-sync.v1",
+                "AIRLOCK_SYNC_DOM0_TOOLS=0",
+            ),
+        )?;
+    }
+    Ok(overrides)
+}
+
+fn bootstrap(context: &Context, overrides: &BTreeMap<String, String>) -> Result<()> {
+    let bootstrap = assets(
+        context,
+        overrides.get("AIRLOCK_DOM0_SERVICE").map(String::as_str),
+    )?;
+    if toggle("AIRLOCK_BOOTSTRAP_QUBES", true)? {
+        scenario(
+            context,
+            (
+                "vm-gui-bootstrap",
+                "airlock.qubes-bootstrap.v1",
+                "/var/log/airlock/qubes-bootstrap.json",
+            ),
+            "airlock-qube-bootstrap",
+            &[],
+            &forwarded(super::evidence::BOOTSTRAP, &bootstrap),
+        )?;
+    } else {
+        context.save(
+            "vm-gui-bootstrap.json",
+            &SkippedObservation::new("airlock.qubes-bootstrap.v1", "AIRLOCK_BOOTSTRAP_QUBES=0"),
+        )?;
+    }
+
+    Ok(())
+}
+
+fn configure(context: &Context, warm: bool, overrides: &BTreeMap<String, String>) -> Result<()> {
+    let setup_program = overrides
+        .get("AIRLOCK_SETUP_CONFIG_COMMAND")
+        .cloned()
+        .unwrap_or_else(|| setting("AIRLOCK_SETUP_CONFIG_COMMAND", "airlock-setup-config"));
+    if toggle("AIRLOCK_RUN_SETUP_CONFIG", false)? {
+        stop_warm(context)?;
+        let topology = if warm {
+            setting(
+                "AIRLOCK_NESTED_WARM_TOPOLOGY_PATH",
+                "/run/airlock-warm/current-qubes-topology.json",
+            )
+        } else {
+            setting("AIRLOCK_SETUP_CONFIG_TOPOLOGY", "")
+        };
+        let args = if topology.is_empty() {
+            vec!["--apply"]
+        } else {
+            vec!["--apply", "--topology", topology.as_str()]
+        };
+        scenario(
+            context,
+            (
+                "vm-gui-setup-config",
+                "airlock.setup-config.v1",
+                "/var/log/airlock/setup-config.json",
+            ),
+            &setup_program,
+            &args,
+            &BTreeMap::new(),
+        )?;
+    } else if let Ok(record) = support::json::<Box<serde_json::value::RawValue>>(
+        &context.logs.join("vm-gui-setup-config-boot.json"),
+    ) {
+        context.save("vm-gui-setup-config.json", &record)?;
+    } else {
+        context.save(
+            "vm-gui-setup-config.json",
+            &SkippedObservation::new("airlock.setup-config.v1", "AIRLOCK_RUN_SETUP_CONFIG=0"),
+        )?;
+    }
+    Ok(())
+}
+
+struct Scenario {
+    /// Environment switch controlling this check.
+    flag: &'static str,
+    /// Whether to run without an explicit selection.
+    default: bool,
+    /// Local evidence file prefix.
+    prefix: &'static str,
+    /// Required result schema.
+    schema: &'static str,
+    /// Installed guest entry point.
+    command: &'static str,
+    /// Alternate command setting for tools eligible for warm replacement.
+    variable: Option<&'static str>,
+    /// Remote evidence filename.
+    remote: &'static str,
+    /// Allowed environment overrides.
+    keys: &'static [&'static str],
+}
+
+const SCENARIOS: [Scenario; 6] = [
+    Scenario {
+        flag: "AIRLOCK_RUN_CONFIG_INPUTS_IMPORT",
+        default: false,
+        prefix: "config-inputs-import",
+        schema: "airlock.config-inputs-import.v1",
+        command: "airlock-config-inputs-import",
+        variable: Some("AIRLOCK_CONFIG_INPUTS_IMPORT_COMMAND"),
+        remote: "config-inputs-import.json",
+        keys: super::evidence::INPUTS,
+    },
+    Scenario {
+        flag: "AIRLOCK_RUN_CONFIG_VMS_SMOKE",
+        default: false,
+        prefix: "config-vms-smoke",
+        schema: "airlock.config-vms-smoke.v1",
+        command: "airlock-config-vms-smoke",
+        variable: Some("AIRLOCK_CONFIG_VMS_SMOKE_COMMAND"),
+        remote: "config-vms-smoke.json",
+        keys: super::evidence::CONFIG,
+    },
+    Scenario {
+        flag: "AIRLOCK_RUN_CONFIG_BOOT_VERIFY",
+        default: false,
+        prefix: "config-boot-verify",
+        schema: "airlock.config-boot-verify.v1",
+        command: "airlock-config-boot-verify",
+        variable: None,
+        remote: "config-boot-verify.json",
+        keys: super::evidence::BOOT,
+    },
+    Scenario {
+        flag: "AIRLOCK_RUN_NIX_CLOSURE_SMOKE",
+        default: false,
+        prefix: "nix-closure-domain-smoke",
+        schema: "airlock.nix-closure-domain-smoke.v1",
+        command: "airlock-nix-closure-domain-smoke",
+        variable: Some("AIRLOCK_NIX_CLOSURE_DOMAIN_SMOKE_COMMAND"),
+        remote: "nix-closure-domain-smoke.json",
+        keys: super::evidence::CLOSURE,
+    },
+    Scenario {
+        flag: "AIRLOCK_RUN_QUBES_SMOKE",
+        default: true,
+        prefix: "qrexec-smoke",
+        schema: "airlock.qubes-smoke.v1",
+        command: "airlock-qubes-smoke",
+        variable: None,
+        remote: "qubes-smoke.json",
+        keys: &[],
+    },
+    Scenario {
+        flag: "AIRLOCK_RUN_GUI_SMOKE",
+        default: true,
+        prefix: "window-smoke",
+        schema: "airlock.qubes-gui-smoke.v1",
+        command: "airlock-qube-gui-smoke",
+        variable: None,
+        remote: "qube-gui-smoke.json",
+        keys: &[],
+    },
+];
+
+fn checks(context: &Context, warm: bool, overrides: &BTreeMap<String, String>) -> Result<()> {
+    for Scenario {
+        flag,
+        default,
+        prefix,
+        schema,
+        command,
+        variable,
+        remote,
+        keys,
+    } in SCENARIOS
+    {
+        let prefix = format!("vm-gui-{prefix}");
+        if toggle(flag, default)? {
+            let mut env = forwarded(keys, overrides);
+            if flag == "AIRLOCK_RUN_QUBES_SMOKE" {
+                env.extend([
+                    (
+                        "AIRLOCK_TEST_TEMPLATE".into(),
+                        setting("AIRLOCK_QUBES_TEMPLATE", "fedora-43-xfce"),
+                    ),
+                    (
+                        "AIRLOCK_TEST_QUBE".into(),
+                        setting("AIRLOCK_TEST_QUBE", "test-airlock-smoke"),
+                    ),
+                    ("AIRLOCK_TEST_CLEANUP".into(), "0".into()),
+                ]);
+            }
+            if flag == "AIRLOCK_RUN_GUI_SMOKE" {
+                env.extend([
+                    (
+                        "AIRLOCK_TEST_QUBE".into(),
+                        setting("AIRLOCK_TEST_QUBE", "test-airlock-smoke"),
+                    ),
+                    ("AIRLOCK_GUI_DISPLAY".into(), ":0".into()),
+                ]);
+            }
+            let program = match variable {
+                Some(_) if warm => format!(
+                    "{bin}/{command}",
+                    bin = setting("AIRLOCK_NESTED_WARM_BIN_DIR", "/run/airlock-warm/bin")
+                ),
+                Some(key) => setting(key, command),
+                None => command.into(),
+            };
+            scenario(
+                context,
+                (&prefix, schema, &format!("/var/log/airlock/{remote}")),
+                &program,
+                &[],
+                &env,
+            )?;
+        } else {
+            context.save(
+                &format!("{prefix}.json"),
+                &SkippedObservation::new(schema, &format!("{flag}=0")),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Launch or reuse a disposable VM, run the selected scenarios, and retain failed evidence.
 pub(super) fn execute(context: &Context) -> Result<()> {
     let keep = toggle("AIRLOCK_KEEP_VM", false)?;
@@ -552,297 +890,12 @@ pub(super) fn execute(context: &Context) -> Result<()> {
         }
     }
     let result: Result<()> = (|| {
-        let reuse = toggle("AIRLOCK_REUSE_WARM_VM", false)?
-            && context.remote(&["echo", "ssh-ready"]).is_ok();
-        if !reuse {
-            let log = context.logs.join("vm-gui-smoke-qemu.log");
-            let output = File::create(&log)?;
-            let mut command = Command::new("timeout");
-            command
-                .args([
-                    "-k",
-                    "20s",
-                    &number("AIRLOCK_VM_RUN_TIMEOUT", 14400)?.to_string(),
-                ])
-                .arg(std::env::current_exe()?)
-                .arg("--repository-root")
-                .arg(&context.root)
-                .args(["nested", "run"])
-                .env(
-                    "AIRLOCK_VM_IMAGE_ATTR",
-                    setting("AIRLOCK_VM_IMAGE_ATTR", "airlock-vm-gui-dev-image"),
-                )
-                .env("AIRLOCK_VM_DISPLAY", setting("AIRLOCK_VM_DISPLAY", "gtk"))
-                .stdin(Stdio::null())
-                .stdout(output.try_clone()?)
-                .stderr(output)
-                .process_group(0);
-            {
-                let mut state = child
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("VM owner lock poisoned"))?;
-                *state = Some(command.spawn()?);
-            }
-            vm = Some(Vm {
-                child: child.clone(),
-                keep,
-            });
-            let deadline = Instant::now()
-                + Duration::from_secs(number(
-                    "AIRLOCK_VM_START_WAIT_SECONDS",
-                    number("AIRLOCK_VM_RUN_TIMEOUT", 14400)?,
-                )?);
-            while !fs::read_to_string(&log)
-                .unwrap_or_default()
-                .lines()
-                .any(|line| line == "starting VM")
-            {
-                ensure!(
-                    !vm.as_ref().unwrap().exited()?,
-                    "VM launcher exited; see QEMU log"
-                );
-                ensure!(
-                    Instant::now() < deadline,
-                    "VM did not start before deadline"
-                );
-                thread::sleep(Duration::from_secs(3));
-            }
-        }
-        let deadline =
-            Instant::now() + Duration::from_secs(number("AIRLOCK_VM_SSH_WAIT_SECONDS", 240)?);
-        while context.remote(&["echo", "ssh-ready"]).is_err() {
-            ensure!(Instant::now() < deadline, "nested SSH did not become ready");
-            if let Some(vm) = &mut vm {
-                ensure!(!vm.exited()?, "VM exited before SSH readiness");
-            }
-            thread::sleep(Duration::from_secs(3));
-        }
-        fs::write(
-            context.logs.join("vm-gui-observe.json"),
-            context.remote(&["airlock-observe-dom0"])?,
-        )?;
-        fs::write(
-            context.logs.join("vm-gui-services.log"),
-            context.remote(&[
-                "systemctl",
-                "is-active",
-                "libvirtd",
-                "qubesd",
-                "qubes-db-dom0",
-                "qubes-qrexec-policy-daemon",
-            ])?,
-        )?;
-        boot_setup(context, warm)?;
-        let mut overrides = BTreeMap::new();
-        if warm {
-            super::warm::execute(context)?;
-            let bin = setting("AIRLOCK_NESTED_WARM_BIN_DIR", "/run/airlock-warm/bin");
-            overrides.insert(
-                "AIRLOCK_SETUP_CONFIG_COMMAND".into(),
-                format!("{bin}/airlock-setup-config"),
-            );
-            overrides.insert(
-                "AIRLOCK_DOM0_SERVICE".into(),
-                format!("{bin}/airlock-dom0-service"),
-            );
-            overrides.insert(
-                "AIRLOCK_CONFIG_INPUTS_SOURCE".into(),
-                setting(
-                    "AIRLOCK_CONFIG_INPUTS_SOURCE",
-                    &setting(
-                        "AIRLOCK_NESTED_WARM_CONFIG_INPUTS_PATH",
-                        "/run/airlock-warm/config-inputs",
-                    ),
-                ),
-            );
-        } else {
-            context.save(
-                "vm-gui-sync-dom0-tools.json",
-                &SkippedObservation::new(
-                    "airlock.nested-dom0-tool-sync.v1",
-                    "AIRLOCK_SYNC_DOM0_TOOLS=0",
-                ),
-            )?;
-        }
-        let bootstrap = assets(
-            context,
-            overrides.get("AIRLOCK_DOM0_SERVICE").map(String::as_str),
-        )?;
-        if toggle("AIRLOCK_BOOTSTRAP_QUBES", true)? {
-            scenario(
-                context,
-                (
-                    "vm-gui-bootstrap",
-                    "airlock.qubes-bootstrap.v1",
-                    "/var/log/airlock/qubes-bootstrap.json",
-                ),
-                "airlock-qube-bootstrap",
-                &[],
-                &forwarded(super::evidence::BOOTSTRAP, &bootstrap),
-            )?;
-        } else {
-            context.save(
-                "vm-gui-bootstrap.json",
-                &SkippedObservation::new("airlock.qubes-bootstrap.v1", "AIRLOCK_BOOTSTRAP_QUBES=0"),
-            )?;
-        }
-
-        let setup_program = overrides
-            .get("AIRLOCK_SETUP_CONFIG_COMMAND")
-            .cloned()
-            .unwrap_or_else(|| setting("AIRLOCK_SETUP_CONFIG_COMMAND", "airlock-setup-config"));
-        if toggle("AIRLOCK_RUN_SETUP_CONFIG", false)? {
-            stop_warm(context)?;
-            let topology = if warm {
-                setting(
-                    "AIRLOCK_NESTED_WARM_TOPOLOGY_PATH",
-                    "/run/airlock-warm/current-qubes-topology.json",
-                )
-            } else {
-                setting("AIRLOCK_SETUP_CONFIG_TOPOLOGY", "")
-            };
-            let args = if topology.is_empty() {
-                vec!["--apply"]
-            } else {
-                vec!["--apply", "--topology", topology.as_str()]
-            };
-            scenario(
-                context,
-                (
-                    "vm-gui-setup-config",
-                    "airlock.setup-config.v1",
-                    "/var/log/airlock/setup-config.json",
-                ),
-                &setup_program,
-                &args,
-                &BTreeMap::new(),
-            )?;
-        } else if let Ok(record) = support::json::<Box<serde_json::value::RawValue>>(
-            &context.logs.join("vm-gui-setup-config-boot.json"),
-        ) {
-            context.save("vm-gui-setup-config.json", &record)?;
-        } else {
-            context.save(
-                "vm-gui-setup-config.json",
-                &SkippedObservation::new("airlock.setup-config.v1", "AIRLOCK_RUN_SETUP_CONFIG=0"),
-            )?;
-        }
-        for (flag, default, prefix, schema, command, remote, keys) in [
-            (
-                "AIRLOCK_RUN_CONFIG_INPUTS_IMPORT",
-                false,
-                "config-inputs-import",
-                "airlock.config-inputs-import.v1",
-                "airlock-config-inputs-import",
-                "config-inputs-import.json",
-                super::evidence::INPUTS,
-            ),
-            (
-                "AIRLOCK_RUN_CONFIG_VMS_SMOKE",
-                false,
-                "config-vms-smoke",
-                "airlock.config-vms-smoke.v1",
-                "airlock-config-vms-smoke",
-                "config-vms-smoke.json",
-                super::evidence::CONFIG,
-            ),
-            (
-                "AIRLOCK_RUN_CONFIG_BOOT_VERIFY",
-                false,
-                "config-boot-verify",
-                "airlock.config-boot-verify.v1",
-                "airlock-config-boot-verify",
-                "config-boot-verify.json",
-                super::evidence::BOOT,
-            ),
-            (
-                "AIRLOCK_RUN_NIX_CLOSURE_SMOKE",
-                false,
-                "nix-closure-domain-smoke",
-                "airlock.nix-closure-domain-smoke.v1",
-                "airlock-nix-closure-domain-smoke",
-                "nix-closure-domain-smoke.json",
-                super::evidence::CLOSURE,
-            ),
-            (
-                "AIRLOCK_RUN_QUBES_SMOKE",
-                true,
-                "qrexec-smoke",
-                "airlock.qubes-smoke.v1",
-                "airlock-qubes-smoke",
-                "qubes-smoke.json",
-                &[][..],
-            ),
-            (
-                "AIRLOCK_RUN_GUI_SMOKE",
-                true,
-                "window-smoke",
-                "airlock.qubes-gui-smoke.v1",
-                "airlock-qube-gui-smoke",
-                "qube-gui-smoke.json",
-                &[][..],
-            ),
-        ] {
-            let prefix = format!("vm-gui-{prefix}");
-            if toggle(flag, default)? {
-                let mut env = forwarded(
-                    keys,
-                    if flag == "AIRLOCK_BOOTSTRAP_QUBES" {
-                        &bootstrap
-                    } else {
-                        &overrides
-                    },
-                );
-                if flag == "AIRLOCK_RUN_QUBES_SMOKE" {
-                    env.extend([
-                        (
-                            "AIRLOCK_TEST_TEMPLATE".into(),
-                            setting("AIRLOCK_QUBES_TEMPLATE", "fedora-43-xfce"),
-                        ),
-                        (
-                            "AIRLOCK_TEST_QUBE".into(),
-                            setting("AIRLOCK_TEST_QUBE", "test-airlock-smoke"),
-                        ),
-                        ("AIRLOCK_TEST_CLEANUP".into(), "0".into()),
-                    ]);
-                }
-                if flag == "AIRLOCK_RUN_GUI_SMOKE" {
-                    env.extend([
-                        (
-                            "AIRLOCK_TEST_QUBE".into(),
-                            setting("AIRLOCK_TEST_QUBE", "test-airlock-smoke"),
-                        ),
-                        ("AIRLOCK_GUI_DISPLAY".into(), ":0".into()),
-                    ]);
-                }
-                let variable = match flag {
-                    "AIRLOCK_RUN_CONFIG_INPUTS_IMPORT" => "AIRLOCK_CONFIG_INPUTS_IMPORT_COMMAND",
-                    "AIRLOCK_RUN_CONFIG_VMS_SMOKE" => "AIRLOCK_CONFIG_VMS_SMOKE_COMMAND",
-                    "AIRLOCK_RUN_NIX_CLOSURE_SMOKE" => "AIRLOCK_NIX_CLOSURE_DOMAIN_SMOKE_COMMAND",
-                    _ => "",
-                };
-                let program = if warm && !variable.is_empty() {
-                    format!(
-                        "{bin}/{command}",
-                        bin = setting("AIRLOCK_NESTED_WARM_BIN_DIR", "/run/airlock-warm/bin")
-                    )
-                } else {
-                    setting(variable, command)
-                };
-                scenario(
-                    context,
-                    (&prefix, schema, &format!("/var/log/airlock/{remote}")),
-                    &program,
-                    &[],
-                    &env,
-                )?;
-            } else {
-                context.save(
-                    &format!("{prefix}.json"),
-                    &SkippedObservation::new(schema, &format!("{flag}=0")),
-                )?;
-            }
-        }
+        launch(context, &child, keep, &mut vm)?;
+        ready(context, vm.as_ref())?;
+        let overrides = prepare(context, warm)?;
+        bootstrap(context, &overrides)?;
+        configure(context, warm, &overrides)?;
+        checks(context, warm, &overrides)?;
         if toggle("AIRLOCK_SHUTDOWN_VM_ON_SUCCESS", false)?
             && !keep
             && let Some(vm) = &mut vm

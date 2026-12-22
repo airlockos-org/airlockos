@@ -1,7 +1,6 @@
 //! QEMU image/overlay preparation; upstream QEMU and Nix retain their existing roles.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 
 /// Delete only a generated file or symlink, refusing a directory at a selected state path.
 pub(super) fn remove(path: &Path) -> Result<()> {
@@ -66,7 +65,129 @@ fn prune(directory: &Path, disk: &Path, keep: u64) -> Result<()> {
     Ok(())
 }
 
-/// Prepare the explicitly selected overlay and replace this process with upstream QEMU.
+fn backing(context: &Context, directory: &Path, attribute: &str, skip: bool) -> Result<PathBuf> {
+    let output_link = directory.join(format!("{attribute}-result"));
+    let (logical, physical) = if skip {
+        let target = match fs::read_link(&output_link) {
+            Ok(target) if target.is_absolute() => environment::physical(&target),
+            Ok(target) => directory.join(target),
+            Err(_) => output_link.clone(),
+        };
+        let source = fs::canonicalize(target)
+            .context("skip-base-build requested but result link is missing")?;
+        (source.clone(), source)
+    } else {
+        let logical = PathBuf::from(context.build(attribute, None)?.as_str());
+        let physical = environment::physical(&logical);
+        link(&physical, &output_link)?;
+        (logical, physical)
+    };
+    let selected = disk(&physical)?;
+    let nix_image = logical.join(selected.strip_prefix(&physical)?);
+    let base = path("AIRLOCK_VM_BACKING_IMAGE", &nix_image);
+    ensure!(
+        environment::physical(&base).is_file(),
+        "VM backing image is not a file: {base}",
+        base = base.display()
+    );
+
+    Ok(base)
+}
+
+fn publish(pending: tempfile::NamedTempFile, target: &Path) -> Result<()> {
+    ensure!(
+        pending.as_file().metadata()?.len() > 0,
+        "empty nested VM artifact"
+    );
+    pending.as_file().sync_all()?;
+    pending.persist_noclobber(target)?;
+    airlock_fs::sync_published_parent(target)?;
+    Ok(())
+}
+
+fn prepare_overlay(
+    context: &Context,
+    directory: &Path,
+    attribute: &str,
+    base: &Path,
+    image_program: &Path,
+    fresh: bool,
+    keep: u64,
+) -> Result<(PathBuf, String)> {
+    let inspect = |source: &Path| -> Result<support::QemuImageInfo> {
+        Ok(serde_json::from_slice(&support::output(
+            context
+                .store(image_program)?
+                .args(["info", "--output=json"])
+                .arg(source),
+        )?)?)
+    };
+    let format = inspect(base)?.format.context("base image format missing")?;
+    ensure!(
+        ["raw", "qcow2"].contains(&format.as_str()),
+        "unsupported base image format: {format}"
+    );
+    let overlay = directory.join(format!("{attribute}.qcow2"));
+    if fresh {
+        remove(&overlay)?;
+    }
+    if overlay.exists() && inspect(&overlay)?.backing.as_deref() != base.to_str() {
+        let nonce = crate::transport::nonce()?;
+        fs::rename(
+            &overlay,
+            overlay.with_file_name(format!(
+                "{attribute}.qcow2.{time}-{nonce}.bak",
+                time = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs()
+            )),
+        )?;
+        prune(directory, &overlay, keep)?;
+    }
+    if !overlay.exists() {
+        let pending = tempfile::NamedTempFile::new_in(directory)?;
+        support::output(
+            context
+                .store(image_program)?
+                .args(["create", "-f", "qcow2", "-F", &format, "-b"])
+                .arg(base)
+                .arg(pending.path()),
+        )?;
+        let built = inspect(pending.path())?;
+        ensure!(
+            built.format.as_deref() == Some("qcow2") && built.backing.as_deref() == base.to_str(),
+            "unexpected overlay format or backing file"
+        );
+        publish(pending, &overlay)?;
+    }
+    Ok((overlay, format))
+}
+
+fn prepare_variables(
+    directory: &Path,
+    attribute: &str,
+    ovmf: &StorePath,
+    fresh: bool,
+) -> Result<PathBuf> {
+    let variables = directory.join(format!("{attribute}-OVMF_VARS.fd"));
+    if fresh {
+        remove(&variables)?;
+    }
+    if !variables.exists() {
+        let source = path(
+            "AIRLOCK_VM_OVMF_VARS_TEMPLATE",
+            environment::physical(Path::new(ovmf.as_str())).join("FV/OVMF_VARS.fd"),
+        );
+        ensure!(source.is_file(), "OVMF variables template is missing");
+        let mut pending = tempfile::NamedTempFile::new_in(directory)?;
+        std::io::copy(&mut File::open(source)?, &mut pending)?;
+        publish(pending, &variables)?;
+    }
+
+    Ok(variables)
+}
+
+/// Keep both instance and baseline locks through the complete QEMU child lifetime.
 pub(super) fn execute(context: &Context) -> Result<u8> {
     let directory = path("AIRLOCK_VM_DIR", airlock_dev_paths::root()?.join("vm"));
     let links = path(
@@ -112,88 +233,21 @@ pub(super) fn execute(context: &Context) -> Result<u8> {
         std::env::var("AIRLOCK_BASELINE_REFRESH").ok().as_deref(),
     )?;
     fs::create_dir_all(&links)?;
-    let output_link = directory.join(format!("{attribute}-result"));
-    let (logical, physical) = if skip {
-        let target = match fs::read_link(&output_link) {
-            Ok(target) if target.is_absolute() => environment::physical(&target),
-            Ok(target) => directory.join(target),
-            Err(_) => output_link.clone(),
-        };
-        let source = fs::canonicalize(target)
-            .context("skip-base-build requested but result link is missing")?;
-        (source.clone(), source)
-    } else {
-        let logical = PathBuf::from(context.build(&attribute, None)?.as_str());
-        let physical = environment::physical(&logical);
-        link(&physical, &output_link)?;
-        (logical, physical)
-    };
-    let selected = disk(&physical)?;
-    let nix_image = logical.join(selected.strip_prefix(&physical)?);
-    let base = path("AIRLOCK_VM_BACKING_IMAGE", &nix_image);
-    ensure!(
-        environment::physical(&base).is_file(),
-        "VM backing image is not a file: {base}",
-        base = base.display()
-    );
+    let base = backing(context, &directory, &attribute, skip)?;
     let qemu = context.build("qemu-kvm", Some(&links.join("qemu-kvm-result")))?;
     let utils = context.build("qemu-utils", Some(&links.join("qemu-utils-result")))?;
     let ovmf = context.build("ovmf-fd", Some(&links.join("ovmf-fd-result")))?;
     let image_program = PathBuf::from(utils.as_str()).join("bin/qemu-img");
-    let inspect = |source: &Path| -> Result<support::QemuImageInfo> {
-        Ok(serde_json::from_slice(&support::output(
-            context
-                .store(&image_program)?
-                .args(["info", "--output=json"])
-                .arg(source),
-        )?)?)
-    };
-    let format = inspect(&base)?
-        .format
-        .context("base image format missing")?;
-    ensure!(
-        ["raw", "qcow2"].contains(&format.as_str()),
-        "unsupported base image format: {format}"
-    );
-    let overlay = directory.join(format!("{attribute}.qcow2"));
-    let variables = directory.join(format!("{attribute}-OVMF_VARS.fd"));
-    if fresh {
-        remove(&overlay)?;
-        remove(&variables)?;
-    }
-    if overlay.exists() && inspect(&overlay)?.backing.as_deref() != base.to_str() {
-        let nonce = crate::transport::nonce()?;
-        fs::rename(
-            &overlay,
-            overlay.with_file_name(format!(
-                "{attribute}.qcow2.{time}-{nonce}.bak",
-                time = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_secs()
-            )),
-        )?;
-        prune(&directory, &overlay, keep)?;
-    }
-    if !overlay.exists() {
-        support::output(
-            context
-                .store(&image_program)?
-                .args(["create", "-f", "qcow2", "-F", &format, "-b"])
-                .arg(&base)
-                .arg(&overlay),
-        )?;
-    }
-    if !variables.exists() {
-        let source = path(
-            "AIRLOCK_VM_OVMF_VARS_TEMPLATE",
-            environment::physical(Path::new(ovmf.as_str())).join("FV/OVMF_VARS.fd"),
-        );
-        ensure!(source.is_file(), "OVMF variables template is missing");
-        fs::copy(source, &variables)?;
-        let mut permissions = fs::metadata(&variables)?.permissions();
-        permissions.set_mode(permissions.mode() | 0o200);
-        fs::set_permissions(&variables, permissions)?;
-    }
+    let (overlay, format) = prepare_overlay(
+        context,
+        &directory,
+        &attribute,
+        &base,
+        &image_program,
+        fresh,
+        keep,
+    )?;
+    let variables = prepare_variables(&directory, &attribute, &ovmf, fresh)?;
     let machine = if iommu {
         "q35,accel=kvm,kernel-irqchip=split"
     } else {
@@ -297,4 +351,25 @@ pub(super) fn execute(context: &Context) -> Result<u8> {
     // Keep the lock owner alive across the store wrapper and QEMU. Exec
     // would discard the close-on-exec descriptors before QEMU opens its disk.
     Ok(command.status()?.code().unwrap_or(1).try_into()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn publication_requires_content_and_cannot_overwrite_another_disk() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("disk");
+        let create = |bytes: &[u8]| -> Result<()> {
+            let pending = tempfile::NamedTempFile::new_in(root.path())?;
+            fs::write(pending.path(), bytes)?;
+            publish(pending, &target)
+        };
+        assert!(create(b"").is_err());
+        assert!(!target.exists());
+        create(b"first")?;
+        assert!(create(b"second").is_err());
+        assert_eq!(fs::read(target)?, b"first");
+        Ok(())
+    }
 }

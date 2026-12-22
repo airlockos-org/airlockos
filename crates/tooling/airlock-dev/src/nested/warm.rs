@@ -202,6 +202,225 @@ struct SyncReport {
     imported_paths: usize,
 }
 
+impl TopologySync {
+    fn prepare(context: &Context, topology_enabled: bool) -> Result<Self> {
+        let mut topology_sources = BTreeSet::new();
+        let mut domains = Vec::new();
+        if topology_enabled {
+            let topology = evaluate(
+                context,
+                "nixosConfigurations.vm-gui-config-dev.config.airlock.qubes.topology",
+                "vm-gui-current-qubes-topology.json",
+            )?;
+            topology_roots(&topology, &mut topology_sources)?;
+            topology_sources.insert(
+                context
+                    .build("packages.x86_64-linux.airlock-qubes-vm-kernel", None)?
+                    .to_string(),
+            );
+            for domain in setting(
+                "AIRLOCK_NESTED_WARM_NIX_DOMAINS",
+                "sys-config-staging sys-config-validator sys-config-vault",
+            )
+            .split_whitespace()
+            {
+                ensure!(
+                    domain
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)),
+                    "invalid warm domain"
+                );
+                let system = context.build(
+                    &format!(
+                        "nixosConfigurations.airlock-domain-{domain}.config.system.build.toplevel"
+                    ),
+                    None,
+                )?;
+                let root = context.build(
+                    &format!("packages.x86_64-linux.airlock-domain-{domain}-root-image"),
+                    None,
+                )?;
+                let store = context.build(
+                    &format!("packages.x86_64-linux.airlock-domain-{domain}-store-closure"),
+                    None,
+                )?;
+                topology_sources.extend([&system, &root, &store].map(ToString::to_string));
+                domains.push(DomainOutputs {
+                    domain: domain.into(),
+                    system,
+                    root,
+                    store,
+                });
+            }
+        }
+        let remote_topology = setting(
+            "AIRLOCK_NESTED_WARM_TOPOLOGY_PATH",
+            "/run/airlock-warm/current-qubes-topology.json",
+        );
+
+        Ok(Self {
+            synced: topology_enabled,
+            remote_path: remote_topology,
+            sources: topology_sources,
+            domains,
+        })
+    }
+    fn install(&self, context: &Context) -> Result<()> {
+        let remote_topology = &self.remote_path;
+        if self.synced {
+            context.remote(&[
+                "sudo",
+                "-n",
+                "mkdir",
+                "-p",
+                Path::new(remote_topology)
+                    .parent()
+                    .context("remote topology parent")?
+                    .to_str()
+                    .context("remote path")?,
+            ])?;
+            install(
+                context,
+                &context.logs.join("vm-gui-current-qubes-topology.json"),
+                remote_topology,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl InputSync {
+    fn prepare(context: &Context, inputs_enabled: bool) -> Result<Self> {
+        let mut input_sources = BTreeSet::new();
+        let inputs = if inputs_enabled {
+            let evaluated: EvaluatedInputs = evaluate(
+                context,
+                "airlock.configInputs",
+                "vm-gui-current-config-inputs.json",
+            )?;
+            let inputs = ConfigurationInputs::from(evaluated);
+            input_sources.extend(inputs.inputs.values().map(|path| path.object().clone()));
+            context.save("vm-gui-current-config-inputs-manifest.json", &inputs)?;
+            inputs.inputs
+        } else {
+            BTreeMap::new()
+        };
+        let remote_inputs = setting(
+            "AIRLOCK_NESTED_WARM_CONFIG_INPUTS_PATH",
+            "/run/airlock-warm/config-inputs",
+        );
+        let system_inputs = setting(
+            "AIRLOCK_NESTED_WARM_CONFIG_INPUTS_SYSTEM_PATH",
+            "/etc/airlock/config-inputs",
+        );
+
+        Ok(Self {
+            synced: inputs_enabled,
+            remote_path: remote_inputs,
+            system_path: system_inputs,
+            sources: input_sources,
+            inputs,
+        })
+    }
+
+    fn install(&self, context: &Context) -> Result<()> {
+        if self.synced {
+            for directory in [&self.remote_path, &self.system_path] {
+                context.remote(&["sudo", "-n", "mkdir", "-p", directory])?;
+                install(
+                    context,
+                    &context
+                        .logs
+                        .join("vm-gui-current-config-inputs-manifest.json"),
+                    &format!("{directory}/manifest.json"),
+                )?;
+                for (name, source) in &self.inputs {
+                    let destination = format!("{directory}/{name}");
+                    if context.remote(&["mountpoint", "-q", &destination]).is_ok() {
+                        context.remote(&["sudo", "-n", "umount", &destination])?;
+                    }
+                    if context.remote(&["test", "-L", &destination]).is_ok()
+                        || (context.remote(&["test", "-e", &destination]).is_ok()
+                            && context.remote(&["test", "-d", &destination]).is_err())
+                    {
+                        context.remote(&["sudo", "-n", "rm", "-f", &destination])?;
+                    }
+                    context.remote(&["sudo", "-n", "mkdir", "-p", &destination])?;
+                    context.remote(&[
+                        "sudo",
+                        "-n",
+                        "mount",
+                        "--bind",
+                        source.as_str(),
+                        &destination,
+                    ])?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Only accept missing objects from the requested batch. A remote failure must
+/// stop the import instead of being interpreted as an empty destination store.
+fn missing_paths(batch: &[&StorePath], reply: &str) -> Result<BTreeSet<StorePath>> {
+    let mut missing = BTreeSet::new();
+    for line in reply.lines() {
+        let path = line.parse::<StorePath>()?;
+        ensure!(
+            batch.contains(&&path) && missing.insert(path),
+            "unexpected missing store path"
+        );
+    }
+    Ok(missing)
+}
+
+fn query_missing(context: &Context, closure: &BTreeSet<StorePath>) -> Result<BTreeSet<StorePath>> {
+    let paths = closure.iter().collect::<Vec<_>>();
+    let mut missing = BTreeSet::new();
+    // Bound SSH command length even with maximum-sized Nix object names.
+    for batch in paths.chunks(128) {
+        let mut command = vec![
+            "sudo",
+            "-n",
+            "nix-store",
+            "--check-validity",
+            "--print-invalid",
+        ];
+        command.extend(batch.iter().map(|path| path.as_str()));
+        missing.extend(missing_paths(batch, &context.remote(&command)?)?);
+    }
+    Ok(missing)
+}
+
+fn import_missing(context: &Context, closure: &BTreeSet<StorePath>) -> Result<usize> {
+    let missing = query_missing(context, closure)?;
+    if !missing.is_empty() {
+        let export = context.logs.join("vm-gui-warm-export.nar");
+        files(
+            Command::new("nix-store")
+                .arg("--export")
+                .args(missing.iter().map(|path| path.as_str())),
+            None,
+            &export,
+        )?;
+        let mut import = context.connection(false)?;
+        import.arg("sudo -n nix-store --import");
+        files(
+            &mut import,
+            Some(&export),
+            &context.logs.join("vm-gui-warm-import.log"),
+        )?;
+        ensure!(
+            query_missing(context, closure)?.is_empty(),
+            "warm import left unregistered store objects"
+        );
+        fs::remove_file(export)?;
+    }
+
+    Ok(missing.len())
+}
+
 /// Import the selected tool/artifact closure and install transient guest overrides.
 pub(super) fn execute(context: &Context) -> Result<()> {
     let topology_enabled = toggle("AIRLOCK_NESTED_WARM_SYNC_TOPOLOGY", true)?;
@@ -216,72 +435,15 @@ pub(super) fn execute(context: &Context) -> Result<()> {
         storage: package("airlock-dom0-service")?,
     };
     let adapter = package("airlock-qubes-storage-adapter")?;
-    let mut topology_sources = BTreeSet::new();
-    let mut domains = Vec::new();
-    if topology_enabled {
-        let topology = evaluate(
-            context,
-            "nixosConfigurations.vm-gui-config-dev.config.airlock.qubes.topology",
-            "vm-gui-current-qubes-topology.json",
-        )?;
-        topology_roots(&topology, &mut topology_sources)?;
-        topology_sources.insert(package("airlock-qubes-vm-kernel")?.to_string());
-        for domain in setting(
-            "AIRLOCK_NESTED_WARM_NIX_DOMAINS",
-            "sys-config-staging sys-config-validator sys-config-vault",
-        )
-        .split_whitespace()
-        {
-            ensure!(
-                domain
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)),
-                "invalid warm domain"
-            );
-            let system = context.build(
-                &format!(
-                    "nixosConfigurations.airlock-domain-{domain}.config.system.build.toplevel"
-                ),
-                None,
-            )?;
-            let root = context.build(
-                &format!("packages.x86_64-linux.airlock-domain-{domain}-root-image"),
-                None,
-            )?;
-            let store = context.build(
-                &format!("packages.x86_64-linux.airlock-domain-{domain}-store-closure"),
-                None,
-            )?;
-            topology_sources.extend([&system, &root, &store].map(ToString::to_string));
-            domains.push(DomainOutputs {
-                domain: domain.into(),
-                system,
-                root,
-                store,
-            });
-        }
-    }
-    let mut input_sources = BTreeSet::new();
-    let inputs = if inputs_enabled {
-        let evaluated: EvaluatedInputs = evaluate(
-            context,
-            "airlock.configInputs",
-            "vm-gui-current-config-inputs.json",
-        )?;
-        let inputs = ConfigurationInputs::from(evaluated);
-        input_sources.extend(inputs.inputs.values().map(|path| path.object().clone()));
-        context.save("vm-gui-current-config-inputs-manifest.json", &inputs)?;
-        inputs.inputs
-    } else {
-        BTreeMap::new()
-    };
+    let topology = TopologySync::prepare(context, topology_enabled)?;
+    let config_inputs = InputSync::prepare(context, inputs_enabled)?;
     let sources = programs
         .links()
         .into_iter()
         .map(|(_, source)| source.as_str())
         .chain(std::iter::once(adapter.as_str()))
-        .chain(topology_sources.iter().map(String::as_str))
-        .chain(input_sources.iter().map(StorePath::as_str))
+        .chain(topology.sources.iter().map(String::as_str))
+        .chain(config_inputs.sources.iter().map(StorePath::as_str))
         .collect::<BTreeSet<_>>();
     let closure = support::text(Command::new("nix-store").arg("-qR").args(&sources))?;
     let closure = closure
@@ -309,30 +471,7 @@ pub(super) fn execute(context: &Context) -> Result<()> {
             .context(format!("closure omits {program}"))?;
         bins.push(format!("{source}/bin"));
     }
-    let mut missing = Vec::new();
-    for source in &closure {
-        if context.remote(&["test", "-e", source.as_str()]).is_err() {
-            missing.push(source);
-        }
-    }
-    if !missing.is_empty() {
-        let export = context.logs.join("vm-gui-warm-export.nar");
-        files(
-            Command::new("nix-store")
-                .arg("--export")
-                .args(missing.iter().map(|path| path.as_str())),
-            None,
-            &export,
-        )?;
-        let mut import = context.connection(false)?;
-        import.arg("sudo -n nix-store --import");
-        files(
-            &mut import,
-            Some(&export),
-            &context.logs.join("vm-gui-warm-import.log"),
-        )?;
-        fs::remove_file(export)?;
-    }
+    let imported_paths = import_missing(context, &closure)?;
     let old = context
         .remote(&[
             "systemctl",
@@ -397,69 +536,8 @@ pub(super) fn execute(context: &Context) -> Result<()> {
         "/run/systemd/system/qubesd.service.d/zz-airlock-warm-tools.conf",
     )?;
     context.remote(&["sudo", "-n", "systemctl", "daemon-reload"])?;
-    let remote_topology = setting(
-        "AIRLOCK_NESTED_WARM_TOPOLOGY_PATH",
-        "/run/airlock-warm/current-qubes-topology.json",
-    );
-    if topology_enabled {
-        context.remote(&[
-            "sudo",
-            "-n",
-            "mkdir",
-            "-p",
-            Path::new(&remote_topology)
-                .parent()
-                .context("remote topology parent")?
-                .to_str()
-                .context("remote path")?,
-        ])?;
-        install(
-            context,
-            &context.logs.join("vm-gui-current-qubes-topology.json"),
-            &remote_topology,
-        )?;
-    }
-    let remote_inputs = setting(
-        "AIRLOCK_NESTED_WARM_CONFIG_INPUTS_PATH",
-        "/run/airlock-warm/config-inputs",
-    );
-    let system_inputs = setting(
-        "AIRLOCK_NESTED_WARM_CONFIG_INPUTS_SYSTEM_PATH",
-        "/etc/airlock/config-inputs",
-    );
-    if inputs_enabled {
-        for directory in [&remote_inputs, &system_inputs] {
-            context.remote(&["sudo", "-n", "mkdir", "-p", directory])?;
-            install(
-                context,
-                &context
-                    .logs
-                    .join("vm-gui-current-config-inputs-manifest.json"),
-                &format!("{directory}/manifest.json"),
-            )?;
-            for (name, source) in &inputs {
-                let destination = format!("{directory}/{name}");
-                if context.remote(&["mountpoint", "-q", &destination]).is_ok() {
-                    context.remote(&["sudo", "-n", "umount", &destination])?;
-                }
-                if context.remote(&["test", "-L", &destination]).is_ok()
-                    || (context.remote(&["test", "-e", &destination]).is_ok()
-                        && context.remote(&["test", "-d", &destination]).is_err())
-                {
-                    context.remote(&["sudo", "-n", "rm", "-f", &destination])?;
-                }
-                context.remote(&["sudo", "-n", "mkdir", "-p", &destination])?;
-                context.remote(&[
-                    "sudo",
-                    "-n",
-                    "mount",
-                    "--bind",
-                    source.as_str(),
-                    &destination,
-                ])?;
-            }
-        }
-    }
+    topology.install(context)?;
+    config_inputs.install(context)?;
     if restart {
         let _ = context.remote(&["sudo", "-n", "systemctl", "reset-failed", "qubesd.service"]);
         context.remote(&["sudo", "-n", "systemctl", "restart", "qubesd.service"])?;
@@ -468,19 +546,8 @@ pub(super) fn execute(context: &Context) -> Result<()> {
         schema: "airlock.nested-dom0-tool-sync.v1",
         status: CheckStatus::Passed,
         programs,
-        topology: TopologySync {
-            synced: topology_enabled,
-            remote_path: remote_topology,
-            sources: topology_sources,
-            domains,
-        },
-        config_inputs: InputSync {
-            synced: inputs_enabled,
-            remote_path: remote_inputs,
-            system_path: system_inputs,
-            sources: input_sources,
-            inputs,
-        },
+        topology,
+        config_inputs,
         storage_site: site,
         remote_bin_dir: bin,
         qubesd: QubesdOverride {
@@ -489,7 +556,7 @@ pub(super) fn execute(context: &Context) -> Result<()> {
             restarted: restart,
         },
         closure_paths_total: closure.len(),
-        imported_paths: missing.len(),
+        imported_paths,
     })?;
     context.save("vm-gui-sync-dom0-tools.json", &record)?;
     println!("{record}");
@@ -499,6 +566,18 @@ pub(super) fn execute(context: &Context) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_store_reply_cannot_expand_the_export() -> Result<()> {
+        let path: StorePath = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-item".parse()?;
+        let batch = [&path];
+        assert!(missing_paths(&batch, "")?.is_empty());
+        assert!(missing_paths(&batch, path.as_str())?.contains(&path));
+        assert!(missing_paths(&batch, &format!("{path}\n{path}")).is_err());
+        assert!(missing_paths(&batch, &format!("{path}-other")).is_err());
+        assert!(missing_paths(&batch, "unavailable").is_err());
+        Ok(())
+    }
 
     /// Opaque topology extensions may supply Nix roots, but another schema cannot.
     #[test]
