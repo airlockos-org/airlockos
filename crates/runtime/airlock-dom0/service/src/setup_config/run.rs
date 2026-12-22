@@ -260,17 +260,13 @@ fn prepare(session: &mut Session, status: &mut Display, domains: &[String]) -> R
 }
 
 fn reconcile(
-    request: &Request,
+    definitions: &[airlock_deployment_core::configuration::Definition],
     session: &mut Session,
     status: &mut Display,
     domains: &[String],
     boot: Option<&BootSetup>,
 ) -> Result<()> {
-    let definitions = session.topology.definitions(
-        request.script.to_str().context("setup script path")?,
-        &request.topology,
-    )?;
-    super::reconcile::apply_local(session, &definitions, domains, boot, |index, domain| {
+    super::reconcile::apply_local(session, definitions, domains, boot, |index, domain| {
         status.show(
             3,
             &format!(
@@ -335,19 +331,24 @@ impl Operation<'_> {
                 }
             }
             Self::Devices(domain) => devices::reconcile(session, domain.as_str()),
-            Self::Prepare => {
-                let domains = selected(session.topology.boot_domains()?, scope)?;
-                prepare(session, status, &domains)
-            }
             Self::Finish => {
                 // Refuse an invalid dependency graph before writing domain-backed defaults.
                 selected(session.topology.boot_domains()?, scope)?;
                 finish(session, status)
             }
-            Self::All => {
+            Self::Prepare | Self::All => {
                 let domains = selected(session.topology.boot_domains()?, scope)?;
+                // Check every VM against the same snapshot before changing global policy.
+                let definitions = session.topology.definitions(
+                    request.script.to_str().context("setup script path")?,
+                    &request.topology,
+                )?;
+                session.topology.global_preferences()?;
                 prepare(session, status, &domains)?;
-                reconcile(request, session, status, &domains, boot.as_ref())?;
+                if matches!(self, Self::Prepare) {
+                    return Ok(());
+                }
+                reconcile(&definitions, session, status, &domains, boot.as_ref())?;
                 finish(session, status)
             }
         }

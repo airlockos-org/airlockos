@@ -507,6 +507,37 @@ fn reconciled_topology_is_idempotent() -> Result<()> {
     Ok(())
 }
 
+/// An invalid VM must fail before even the global preparation phase publishes policy.
+#[test]
+fn invalid_domain_blocks_policy_publication() -> Result<()> {
+    let mut desired = topology();
+    desired["domains"]["app"] = domain("green", Value::Null);
+    desired["domains"]["app"]["features"]["--invalid"] = json!("value");
+    desired["qrexec_policy"]["rules"] = json!([
+        {"service":"airlock.PolicyProbe","argument":"*","source":"dom0","target":"sys-config-vault","action":"allow"}
+    ]);
+    let setup = Setup::new(desired, json!({}), json!({}))?;
+    for args in [vec![], vec!["--prepare-only"]] {
+        let result = setup.command("--apply")?.args(args).output()?;
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("invalid Qubes setting name"), "{error}");
+        assert!(
+            !setup
+                .peers
+                .path("policy.d/90-airlock.policy")
+                .try_exists()?
+        );
+        assert!(
+            !setup
+                .peers
+                .path("logs/task-preparation.json")
+                .try_exists()?
+        );
+    }
+    Ok(())
+}
+
 /// Policy refresh retries the fixed service even when a previous publication left matching bytes.
 #[test]
 fn policy_reconciliation_has_a_reload_fallback_and_is_idempotent() -> Result<()> {
