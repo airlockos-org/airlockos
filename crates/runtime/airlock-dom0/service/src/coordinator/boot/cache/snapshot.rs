@@ -1,243 +1,15 @@
 //! Compare saved Qubes XML and disk metadata before reusing an applied boot receipt.
 
 use super::*;
-use quick_xml::{Reader, events::Event};
+use airlock_machine_core::boot::artifacts::BootRequirements;
+use domain::Observation;
+use inventory::Inventory;
 use std::io::Read;
+use xml::{CanonicalNode, Node, xml};
 
-#[derive(Clone)]
-struct Node {
-    // XML element name from Qubes' saved configuration.
-    tag: String,
-    // Unescaped attribute values, sorted independently of XML formatting.
-    attrs: BTreeMap<String, String>,
-    // Trimmed element text; formatting whitespace carries no configuration meaning.
-    text: String,
-    // Ordered XML children before canonicalization and runtime-field filtering.
-    children: Vec<Node>,
-}
-
-/// Canonical XML tuple used by saved boot fingerprints.
-#[derive(Clone, serde::Serialize)]
-struct CanonicalNode<'a>(
-    /// Element name from the saved Qubes configuration.
-    &'a str,
-    /// Unescaped attributes in lexical key order.
-    Vec<(&'a String, &'a String)>,
-    /// Text with formatting whitespace removed.
-    &'a str,
-    /// Children sorted by their encoded representation.
-    Vec<CanonicalNode<'a>>,
-);
-
-impl Node {
-    fn matches_scratch(
-        &self,
-        name: &GuestName,
-        bytes: u64,
-        pools: &BTreeMap<String, BTreeMap<String, String>>,
-    ) -> bool {
-        let mut attrs = self.attrs.clone();
-        let pool = attrs.remove("pool").and_then(|key| pools.get(&key));
-        self.tag == "volume"
-            && self.children.is_empty()
-            && attrs.remove("name").as_deref() == Some("volatile")
-            && attrs.remove("vid") == Some(format!("appvms/{name}/volatile"))
-            && pool
-                .and_then(|p| p.get("driver"))
-                .is_some_and(|v| v == "file")
-            && attrs.remove("size").and_then(|v| v.parse::<u64>().ok()) == Some(bytes)
-            && attrs.remove("rw").as_deref() == Some("True")
-            && attrs.remove("ephemeral").as_deref() == Some("True")
-            && attrs.remove("revisions_to_keep").as_deref() == Some("0")
-            && ["save_on_stop", "snap_on_start"]
-                .iter()
-                .all(|key| attrs.remove(*key).is_none_or(|v| v == "False"))
-            && ["source", "domain"]
-                .iter()
-                .all(|key| attrs.remove(*key).is_none_or(|v| v.is_empty()))
-            && attrs.is_empty()
-    }
-
-    /// Exclude representational noise and keyboard state not owned by the declaration.
-    fn normalize(&mut self, owns_keyboard_layout: bool) {
-        // Qubes creates device collections lazily. An empty collection grants no
-        // assignments, regardless of when a loaded extension first serializes it.
-        self.children.retain(|node| {
-            !(node.tag == "devices"
-                && node.attrs.len() == 1
-                && node.attrs.contains_key("class")
-                && node.text.trim().is_empty()
-                && node.children.is_empty())
-        });
-
-        // The GUI reports the session's layout after login. Explicit settings,
-        // including an explicit reset, remain part of the startup comparison.
-        if !owns_keyboard_layout
-            && let Some(properties) = self.children.iter_mut().find(|n| n.tag == "properties")
-        {
-            properties.children.retain(|property| {
-                property
-                    .attrs
-                    .get("name")
-                    .is_none_or(|name| name != "keyboard_layout")
-            });
-        }
-    }
-
-    fn child(&self, tag: &str) -> Result<&Node> {
-        self.children
-            .iter()
-            .find(|n| n.tag == tag)
-            .context("incomplete Qubes configuration; use recovery")
-    }
-
-    fn attr(&self, key: &str) -> Result<&str> {
-        self.attrs
-            .get(key)
-            .map(String::as_str)
-            .context("missing Qubes XML attribute")
-    }
-
-    /// Resolve Qubes' fixed dom0 identity without inventing names for guest records.
-    fn domain_name(&self) -> Result<&str> {
-        let name = self
-            .child("properties")?
-            .children
-            .iter()
-            .find(|property| property.attrs.get("name").is_some_and(|key| key == "name"))
-            .map(|property| property.text.as_str());
-
-        // Upstream AdminVM defaults to dom0 and does not serialize that fixed name.
-        // A conflicting explicit property must not become an alias for a guest.
-        if self
-            .attrs
-            .get("class")
-            .is_some_and(|class| class == "AdminVM")
-        {
-            ensure!(
-                name.is_none_or(|name| name == "dom0"),
-                "AdminVM must be named dom0"
-            );
-            return Ok("dom0");
-        }
-
-        name.context("missing VM name")
-    }
-
-    /// Project the XML into the stable sequence hashed by boot receipts.
-    fn canonical(&self) -> CanonicalNode<'_> {
-        let mut children: Vec<_> = self.children.iter().map(Node::canonical).collect();
-        children.sort_by_cached_key(|child| {
-            serde_json::to_string(child).expect("XML snapshot consists of strings and arrays")
-        });
-        CanonicalNode(
-            &self.tag,
-            self.attrs.iter().collect(),
-            self.text.trim(),
-            children,
-        )
-    }
-}
-
-fn xml(path: &Path) -> Result<Node> {
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(state::LIMIT + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= state::LIMIT,
-        "Qubes XML exceeds size limit"
-    );
-    let mut reader = Reader::from_reader(bytes.as_slice());
-    let mut stack: Vec<Node> = Vec::new();
-    let mut root = None;
-    let mut count = 0;
-    loop {
-        let event = reader.read_event()?;
-        let empty = matches!(event, Event::Empty(_));
-        match event {
-            Event::Start(e) | Event::Empty(e) => {
-                count += 1;
-                ensure!(
-                    count <= 100000 && stack.len() < 128,
-                    "Qubes XML complexity exceeds limit"
-                );
-                let mut attrs = BTreeMap::new();
-                for attr in e.attributes() {
-                    let attr = attr?;
-                    ensure!(
-                        attrs
-                            .insert(
-                                String::from_utf8(attr.key.as_ref().to_vec())?,
-                                attr.decoded_and_normalized_value(
-                                    quick_xml::XmlVersion::Implicit1_0,
-                                    reader.decoder()
-                                )?
-                                .into_owned()
-                            )
-                            .is_none(),
-                        "duplicate XML attribute"
-                    );
-                }
-                let node = Node {
-                    tag: String::from_utf8(e.name().as_ref().to_vec())?,
-                    attrs,
-                    text: String::new(),
-                    children: Vec::new(),
-                };
-                if empty {
-                    if let Some(parent) = stack.last_mut() {
-                        parent.children.push(node);
-                    } else {
-                        ensure!(root.replace(node).is_none(), "multiple XML roots");
-                    }
-                } else {
-                    stack.push(node);
-                }
-            }
-            Event::Text(e) => {
-                if let Some(node) = stack.last_mut() {
-                    node.text
-                        .push_str(&quick_xml::escape::unescape(&e.decode()?)?);
-                } else {
-                    ensure!(e.decode()?.trim().is_empty(), "unexpected XML text");
-                }
-            }
-            Event::GeneralRef(e) => {
-                let node = stack.last_mut().context("unexpected XML entity")?;
-                if let Some(c) = e.resolve_char_ref()? {
-                    node.text.push(c);
-                } else {
-                    let name = e.decode()?;
-                    node.text.push_str(
-                        quick_xml::escape::resolve_predefined_entity(&name)
-                            .context("unsupported XML entity")?,
-                    );
-                }
-            }
-            Event::CData(e) => {
-                stack
-                    .last_mut()
-                    .context("unexpected XML data")?
-                    .text
-                    .push_str(&e.decode()?);
-            }
-            Event::End(_) => {
-                let node = stack.pop().context("unbalanced Qubes XML")?;
-                if let Some(parent) = stack.last_mut() {
-                    parent.children.push(node);
-                } else {
-                    ensure!(root.replace(node).is_none(), "multiple XML roots");
-                }
-            }
-            Event::Decl(_) | Event::Comment(_) | Event::PI(_) => {}
-            Event::Eof => break,
-            _ => bail!("unsupported Qubes XML content"),
-        }
-    }
-    ensure!(stack.is_empty(), "truncated Qubes XML");
-    root.context("missing Qubes XML root")
-}
+mod domain;
+mod inventory;
+mod xml;
 
 /// Existing six-element metadata sequence used in the boot fingerprint.
 #[derive(serde::Serialize)]
@@ -266,7 +38,7 @@ struct SharedFingerprint<'a> {
     // Canonical Qubes XML projection of global properties.
     prefs: CanonicalNode<'a>,
     // Pool, volume identity and owner in the original order.
-    owners: Vec<(&'a String, &'a String, &'a String)>,
+    owners: Vec<(&'a str, &'a str, &'a str)>,
     // Digest of the managed qrexec policy bytes.
     policy: String,
 }
@@ -293,36 +65,6 @@ struct DomainCategories<'a> {
     // The same persistent disk capacities.
     #[serde(rename = "persistent disks")]
     disks: &'a BTreeMap<PathBuf, u64>,
-}
-
-fn metadata(path: &Path) -> Result<ArtifactMetadata> {
-    let m = fs::metadata(path)
-        .with_context(|| format!("read required boot artifact {path}", path = path.display()))?;
-    ensure!(
-        m.is_file(),
-        "artifact is not a regular file: {}",
-        path.display()
-    );
-    Ok(ArtifactMetadata(
-        m.dev(),
-        m.ino(),
-        m.size(),
-        m.mtime() as i128 * 1000000000 + m.mtime_nsec() as i128,
-        m.ctime() as i128 * 1000000000 + m.ctime_nsec() as i128,
-        m.mode(),
-    ))
-}
-
-/// Index all saved domains while retaining duplicate checks across explicit and implicit names.
-fn domains(root: &Node) -> Result<BTreeMap<&str, &Node>> {
-    let mut domains = BTreeMap::new();
-    for domain in &root.child("domains")?.children {
-        ensure!(
-            domains.insert(domain.domain_name()?, domain).is_none(),
-            "duplicate VM name"
-        );
-    }
-    Ok(domains)
 }
 
 /// Category hashes explain a rejection; the complete hashes still decide reuse.
@@ -418,60 +160,14 @@ impl Snapshot {
 impl Coordinator {
     pub(super) fn boot_snapshot(
         &self,
-        requirements: &airlock_machine_core::boot::artifacts::BootRequirements<'_>,
+        requirements: &BootRequirements<'_>,
         names: &[GuestName],
     ) -> Result<Snapshot> {
-        let topology = requirements.inputs().topology();
         let root = xml(&configured_path(
             "AIRLOCK_QUBES_XML",
             "/var/lib/qubes/qubes.xml",
         )?)?;
-        let pools: BTreeMap<_, _> = root
-            .child("pools")?
-            .children
-            .iter()
-            .map(|p| Ok((p.attr("name")?.to_owned(), p.attrs.clone())))
-            .collect::<Result<_>>()?;
-        let domains = domains(&root)?;
-        let managed: BTreeSet<_> = names.iter().map(GuestName::as_str).collect();
-        let mut owners = BTreeMap::new();
-        for (name, d) in &domains {
-            if let Ok(volumes) = d.child("volume-config") {
-                for v in &volumes.children {
-                    if !["root", "private"].contains(&v.attr("name")?) {
-                        continue;
-                    }
-                    ensure!(
-                        !managed.contains(name)
-                            || v.attrs.get("source").is_none_or(String::is_empty),
-                        "{name}: persistent volume has a foreign source"
-                    );
-                    let key = (v.attr("pool")?.to_owned(), v.attr("vid")?.to_owned());
-                    if let Some(previous) = owners.insert(key, name.to_string()) {
-                        ensure!(
-                            !managed.contains(name) && !managed.contains(previous.as_str()),
-                            "{name}: persistent disk shared with {previous}"
-                        );
-                    }
-                }
-            }
-        }
-        for (name, d) in &domains {
-            if let Ok(volumes) = d.child("volume-config") {
-                for v in &volumes.children {
-                    for field in ["vid", "source"] {
-                        if let (Some(pool), Some(id)) = (v.attrs.get("pool"), v.attrs.get(field))
-                            && let Some(owner) = owners.get(&(pool.clone(), id.clone()))
-                        {
-                            ensure!(
-                                !managed.contains(owner.as_str()) || owner == name,
-                                "{name}: volume references {owner}'s persistent disk"
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        let inventory = Inventory::read(&root, names)?;
         let policy = crate::config::managed_policy()?;
         let mut policy_bytes = Vec::new();
         fs::File::open(policy)?
@@ -482,12 +178,13 @@ impl Coordinator {
             "policy exceeds size limit"
         );
         let shared_fields = SharedFingerprint {
-            pools: &pools,
-            labels: root.child("labels")?.canonical(),
-            prefs: root.child("properties")?.canonical(),
-            owners: owners
+            pools: &inventory.pools,
+            labels: inventory.labels.canonical(),
+            prefs: inventory.prefs.canonical(),
+            owners: inventory
+                .owners
                 .iter()
-                .map(|((pool, volume), guest)| (pool, volume, guest))
+                .map(|(&(pool, volume), &guest)| (pool, volume, guest))
                 .collect(),
             policy: format!("{:x}", Sha256::digest(policy_bytes)),
         };
@@ -499,139 +196,19 @@ impl Coordinator {
         let mut pending_root = None;
         let mut snapshots = BTreeMap::new();
         for name in names {
-            let mut node = (*domains
+            let domain = inventory
+                .domains
                 .get(name.as_str())
-                .context("startup VM missing; use recovery")?)
-            .clone();
-            if let Ok(tags) = node.child("tags") {
-                ensure!(
-                    !tags
-                        .children
-                        .iter()
-                        .any(|n| n.attrs.get("name").is_some_and(|s| s == "airlock-retired")),
-                    "startup VM is retired: {name}"
-                );
-            }
-            node.children.retain(|n| n.tag != "tags");
-            node.normalize(topology.domains[name].prefs.owns_keyboard_layout());
-            if let Some(features) = node.children.iter_mut().find(|n| n.tag == "features") {
-                if features.children.iter().any(|f| {
-                    f.attrs.get("name").is_some_and(|key| {
-                        key == airlock_deployment_core::storage::root_import::FEATURE
-                    }) && f.text == airlock_deployment_core::storage::root_import::PENDING
-                }) {
-                    // The import can have changed the disk size or its backing file. Neither
-                    // reuse nor receipt publication may consume this partial snapshot.
-                    pending_root.get_or_insert_with(|| name.clone());
-                    continue;
-                }
-                features.children.retain(|n| {
-                    n.attrs.get("name").is_some_and(|key| {
-                        topology.domains[name].features.contains_key(key)
-                            || key.starts_with("airlock-")
-                            || key.starts_with("service.")
-                    })
-                });
-            }
-            let contract = requirements.guest(name)?;
-            if let airlock_deployment_core::boot::artifacts::Guest::Hermit { .. } = contract {
-                ensure!(
-                    node.attr("class")? == "HermitVM",
-                    "{name}: Hermit backend requires HermitVM class"
-                );
-            }
-
-            let volumes = node
-                .children
-                .iter_mut()
-                .find(|n| n.tag == "volume-config")
-                .context("missing persistent volumes; use recovery")?;
-            let mut artifacts = BTreeMap::new();
-            match contract {
-                airlock_deployment_core::boot::artifacts::Guest::Hermit { executable, .. } => {
-                    // Qubes may add the declared encrypted scratch volume only when a native
-                    // guest starts. Validate its serialized metadata before excluding volatile
-                    // state below, so that this lifecycle change does not invalidate the cache.
-                    let scratch = topology.domains[name].backend.hermit_scratch();
-                    let admitted_scratch = match (scratch, volumes.children.as_slice()) {
-                        (Some(disk), [volume]) => volume.matches_scratch(name, disk.bytes, &pools),
-                        _ => false,
-                    };
-                    ensure!(
-                        volumes.children.is_empty() || admitted_scratch,
-                        "{name}: Hermit volumes must be empty or match the declared encrypted scratch contract"
-                    );
-                    // Persistent requirements still consist only of the authenticated executable.
-                    let path = PathBuf::from(executable);
-                    artifacts.insert(path.clone(), metadata(&path)?);
-                }
-                airlock_deployment_core::boot::artifacts::Guest::Nixos { .. } => {
-                    let kinds: BTreeSet<_> = volumes
-                        .children
-                        .iter()
-                        .map(|v| v.attr("name"))
-                        .collect::<Result<_>>()?;
-                    ensure!(
-                        contract
-                            .volumes()
-                            .iter()
-                            .all(|volume| kinds.contains(volume.name())),
-                        "{name}: persistent or closure volumes missing"
-                    );
-                }
-            }
-
-            let mut disks = BTreeMap::new();
-            volumes
-                .children
-                .retain(|v| v.attrs.get("name").is_none_or(|n| n != "volatile"));
-            for volume in &volumes.children {
-                let pool = pools.get(volume.attr("pool")?).context("missing pool")?;
-                let kind = volume.attr("name")?;
-                if ["root", "private"].contains(&kind)
-                    && pool.get("driver").is_some_and(|s| s == "file")
-                {
-                    let path = Path::new(pool.get("dir_path").context("missing pool directory")?)
-                        .join(format!("{}.img", volume.attr("vid")?));
-                    let m = fs::metadata(&path)?;
-                    ensure!(
-                        m.is_file() && m.len() >= volume.attr("size")?.parse::<u64>()?,
-                        "{name}: {kind} disk missing or truncated; use recovery"
-                    );
-                    disks.insert(path, m.len());
-                }
-                for field in ["view_path", "blob_map_path", "manifest_path"] {
-                    if let Some(path) = volume.attrs.get(field).filter(|s| !s.is_empty()) {
-                        let path = PathBuf::from(path);
-                        artifacts.insert(path.clone(), metadata(&path)?);
-                        if field == "manifest_path" {
-                            for p in crate::store::retained_root_files(
-                                &path,
-                                pool.get("root_dir").map(String::as_str),
-                            )? {
-                                artifacts.insert(p.clone(), metadata(&p)?);
-                            }
-                        }
-                    }
-                }
-                if kind == "kernel"
-                    && let Some(id) = volume.attrs.get("vid").filter(|s| !s.is_empty())
-                {
-                    let directory = Path::new(
-                        pool.get("dir_path")
-                            .map_or("/var/lib/qubes/vm-kernels", String::as_str),
-                    )
-                    .join(id);
-                    airlock_nix_core::runtime::kernel_bundle::check_required(&directory)
-                        .with_context(|| format!("{name}: incomplete VM kernel; use recovery"))?;
-                    for entry in fs::read_dir(directory)? {
-                        let p = entry?.path();
-                        if p.is_file() {
-                            artifacts.insert(p.clone(), metadata(&p)?);
-                        }
-                    }
-                }
-            }
+                .context("startup VM missing; use recovery")?;
+            let Some(Observation {
+                configuration: node,
+                artifacts,
+                disks,
+            }) = domain.observe(name, requirements, &inventory.pools)?
+            else {
+                pending_root.get_or_insert_with(|| name.clone());
+                continue;
+            };
             let configuration = node.canonical();
             let diagnostics = DomainCategories {
                 configuration: &configuration,
@@ -661,6 +238,7 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use inventory::domains;
 
     /// Parse domain fragments through the same bounded XML reader used at boot.
     fn configuration(domains: &str) -> Result<Node> {
@@ -769,6 +347,28 @@ mod tests {
         Ok(())
     }
 
+    /// Sorting and filtering must never select one of two competing configuration records.
+    #[test]
+    fn duplicate_sections_and_keyed_entries_block_observation() -> Result<()> {
+        let name: GuestName = "sys-gui".parse()?;
+        for extra in [
+            r#"<properties/>"#,
+            r#"<volume-config/><volume-config/>"#,
+            r#"<volume-config><volume name="root"/><volume name="root"/></volume-config>"#,
+            r#"<features/><features><feature name="prohibit-start">pending</feature></features>"#,
+            r#"<features><feature name="service.test">1</feature><feature name="service.test">0</feature></features>"#,
+            r#"<tags/><tags><tag name="airlock-retired"/></tags>"#,
+        ] {
+            let root = configuration(&format!(
+                r#"<domain><properties><property name="name">sys-gui</property></properties>{extra}</domain>"#
+            ))?;
+            let observed = domains(&root)
+                .and_then(|index| index["sys-gui"].configuration(&name, false, |_| false));
+            assert!(observed.is_err(), "{extra}");
+        }
+        Ok(())
+    }
+
     /// Both upstream's default representation and an explicit fixed name identify dom0.
     #[test]
     fn adminvm_default_name_coexists_with_explicit_guest_names() -> Result<()> {
@@ -787,7 +387,7 @@ mod tests {
             indexed.keys().copied().collect::<Vec<_>>(),
             ["dom0", "sys-gui"]
         );
-        assert_eq!(indexed["dom0"].attr("class")?, "AdminVM");
+        assert_eq!(indexed["dom0"].xml.attr("class")?, "AdminVM");
 
         let explicit = configuration(
             r#"
