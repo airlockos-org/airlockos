@@ -13,10 +13,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+#[cfg(feature = "artifacts")]
 mod inventory;
 
+#[cfg(feature = "artifacts")]
 pub use inventory::{Inventory, Tools};
 
+#[cfg(feature = "artifacts")]
 mod recipes;
 
 mod builders;

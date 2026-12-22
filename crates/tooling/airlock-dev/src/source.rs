@@ -5,7 +5,7 @@ use crate::{
     support::{self, git},
 };
 use airlock_nix_core::{
-    build_cache::{OfflineInputs, OfflineInputsSchema},
+    configuration::{OfflineInputs, OfflineInputsSchema},
     flake_lock::{ArchivedInput, FlakeArchive, FlakeLock},
     identity::{FileHash, SourceIdentity},
     runtime::{

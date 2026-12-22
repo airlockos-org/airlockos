@@ -63,11 +63,10 @@ pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 // Values are traversed without retaining a second copy of the record.
 #[derive(Clone, Copy)]
 pub(crate) enum JsonShape {
-    /// Object whose top-level keys may include the RPC error marker.
-    Object {
-        /// Presence includes an explicitly null error.
-        has_error: bool,
-    },
+    /// Object without a top-level RPC error marker.
+    Object,
+    /// Object with a top-level error key, including an explicit null.
+    ErrorObject,
     /// Array, primitive or null.
     Other,
 }
@@ -86,7 +85,7 @@ impl<'de> Deserialize<'de> for JsonShape {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<JsonShape, M::Error> {
                 let mut keys = HashSet::new();
                 while let Some(key) = map.next_key::<String>()? {
-                    if !keys.insert(key.clone()) {
+                    if let Some(key) = keys.replace(key) {
                         let excerpt: String = key.chars().take(80).collect();
                         return Err(de::Error::custom(format!(
                             "duplicate JSON object key {excerpt:?}"
@@ -96,8 +95,10 @@ impl<'de> Deserialize<'de> for JsonShape {
                     map.next_value::<JsonShape>()?;
                 }
 
-                Ok(JsonShape::Object {
-                    has_error: keys.contains("error"),
+                Ok(if keys.contains("error") {
+                    JsonShape::ErrorObject
+                } else {
+                    JsonShape::Object
                 })
             }
 

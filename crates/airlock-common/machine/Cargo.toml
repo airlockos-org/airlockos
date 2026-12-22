@@ -11,7 +11,7 @@ description = "Shared Airlock machine records, dependency semantics and pure pla
 path = "src/lib.rs"
 
 [features]
-controller-job = ["airlock-nix-core/artifacts"]
+controller-job = ["airlock-nix-core/build-publication"]
 
 [dependencies]
 airlock-firewall-parameters = { path = "../firewall-parameters" }

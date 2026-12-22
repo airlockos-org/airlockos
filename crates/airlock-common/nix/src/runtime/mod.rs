@@ -9,7 +9,7 @@ pub mod progress;
 
 pub mod protocol;
 
-#[cfg(feature = "artifacts")]
+#[cfg(feature = "source-archive")]
 pub mod source;
 
 use crate::{Error as CoreError, error::RemoteDiagnostics, job::StopReason};

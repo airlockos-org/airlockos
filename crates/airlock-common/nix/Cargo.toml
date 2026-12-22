@@ -19,7 +19,10 @@ required-features = ["artifacts"]
 default = []
 runtime = []
 job-writer = []
-artifacts = ["dep:airlock-store-packer", "runtime", "dep:anyhow", "dep:tar", "dep:flate2"]
+# Sending a Git checkout and reading job receipts do not require a store packer.
+source-archive = ["runtime", "dep:tar", "dep:flate2"]
+build-publication = ["dep:anyhow"]
+artifacts = ["dep:airlock-store-packer", "source-archive", "build-publication"]
 
 [dependencies]
 airlock-firewall-parameters = { path = "../firewall-parameters" }

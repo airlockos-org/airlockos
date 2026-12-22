@@ -321,19 +321,18 @@ fn checked_reply<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
     shape: JsonShape,
 ) -> Result<T> {
-    let JsonShape::Object { has_error } = shape else {
-        return Err(Error::Message("RPC response must be an object".into()));
-    };
-    if has_error {
-        let failure: RpcFailure = serde_json::from_slice(bytes)?;
-        return Err(Error::Remote {
-            operation: operation.to_owned(),
-            message: failure.error.to_string(),
-            details: Box::new(RemoteDiagnostics::Rpc(failure)),
-        });
+    match shape {
+        JsonShape::Other => Err(Error::Message("RPC response must be an object".into())),
+        JsonShape::Object => Ok(serde_json::from_slice(bytes)?),
+        JsonShape::ErrorObject => {
+            let failure: RpcFailure = serde_json::from_slice(bytes)?;
+            Err(Error::Remote {
+                operation: operation.to_owned(),
+                message: failure.error.to_string(),
+                details: Box::new(RemoteDiagnostics::Rpc(failure)),
+            })
+        }
     }
-
-    Ok(serde_json::from_slice(bytes)?)
 }
 
 /// Send a JSON request and return the caller's success type after checking the remote outcome.
@@ -356,15 +355,13 @@ pub fn rpc_decoded<T: serde::de::DeserializeOwned>(
 fn decode_rpc_output<T: serde::de::DeserializeOwned>(operation: &str, output: Output) -> Result<T> {
     let shape = rpc_shape(&output.stdout);
     if output.status.success()
-        && let Ok(shape @ (JsonShape::Other | JsonShape::Object { has_error: false })) = shape
+        && let Ok(shape @ (JsonShape::Other | JsonShape::Object)) = shape
     {
         return checked_reply(operation, &output.stdout, shape);
     }
 
     let failure = match &shape {
-        Ok(JsonShape::Object { has_error: true }) => {
-            Some(serde_json::from_slice::<RpcFailure>(&output.stdout)?)
-        }
+        Ok(JsonShape::ErrorObject) => Some(serde_json::from_slice::<RpcFailure>(&output.stdout)?),
         _ => None,
     };
     let stderr: String = String::from_utf8_lossy(&output.stderr)

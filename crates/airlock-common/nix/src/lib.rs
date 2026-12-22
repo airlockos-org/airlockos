@@ -10,6 +10,14 @@
 //! particular, the checked workflow in [`review`] is not a replacement for dom0's
 //! protected approval state or Qubes qrexec policy. Role-specific runtime
 //! executables use those existing services and keep observation read-only.
+//!
+//! The default API supports validation and observation. Only the controller needs
+//! the `job-writer` feature for [job::JobSnapshot] transitions. The
+//! `build-publication` feature provides receipts and request validation.
+//! The `source-archive` feature adds Git archive transport to `runtime`.
+//! Enabling `artifacts` adds both features, Nix inventory queries, packing
+//! and artifact transfer.
+//! Cargo unifies features, so only runtime authorization can grant permission.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -38,7 +46,7 @@ pub mod configuration;
 pub mod artifact;
 
 /// Reviewed build-output inventories using Nix's existing derivation and closure identities.
-#[cfg(feature = "artifacts")]
+#[cfg(feature = "build-publication")]
 pub mod build_cache;
 
 /// Shared metadata for builder closure inputs packaged in an image.
