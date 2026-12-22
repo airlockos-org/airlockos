@@ -22,3 +22,14 @@ pub(crate) fn machine_status() -> Result<MachineStatus> {
     let raw = result.checked("observe machine status")?;
     decode(&raw)
 }
+
+pub(crate) fn user_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    let uid = rustix::process::getuid().as_raw();
+    let runtime = format!("/run/user/{uid}");
+    cmd.env("XDG_RUNTIME_DIR", &runtime).env(
+        "DBUS_SESSION_BUS_ADDRESS",
+        format!("unix:path={runtime}/bus"),
+    );
+    cmd
+}

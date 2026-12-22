@@ -141,7 +141,7 @@ pub(super) fn execute(
     else {
         return Ok(None);
     };
-    let candidate = grant.header.source();
+    let candidate = grant.header().source();
     let Some((before, after)) =
         parameter_delta("/home/user/dev/airlockos-machine", &baseline, &candidate)?
     else {
@@ -155,9 +155,9 @@ pub(super) fn execute(
         candidate,
         before,
         after,
-        review_authorization: grant.id.clone(),
+        review_authorization: grant.id().clone(),
     };
-    let service = if grant.header.action.is_plan() {
+    let service = if grant.header().action.is_plan() {
         "airlock.Ctrl.MachinePlan"
     } else {
         "airlock.Ctrl.MachineApply"

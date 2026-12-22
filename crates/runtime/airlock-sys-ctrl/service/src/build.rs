@@ -1,25 +1,23 @@
 //! Nix and pool adapters. This module cannot create an approval grant; all
 //! evaluation/build entry points require the controller's checked grant.
 use super::{
-    Error, Result,
-    controller::Grant,
-    decode,
+    Error, Result, decode,
     process::{self, OwnedChild},
     protocol::{Action, identity},
     records, require,
+    review::Grant,
 };
 pub(super) use airlock_machine_core::controller_job::Outcome;
 use airlock_machine_core::controller_job::{
     BuiltRelease, ControllerReport, GuestTransfer, RootSizes,
 };
 use airlock_machine_core::model::{
-    GuestBackend, MANIFEST_SCHEMA, Manifest, NixosBackend, Plan as DeploymentPlan,
-    PlannedDeployment, Topology, TransferredMachineAdmission,
+    GuestBackend, MANIFEST_SCHEMA, Manifest, NixosBackend, PlannedDeployment, Topology,
+    TransferredMachineAdmission,
 };
 use airlock_nix_core::{
     admission::{AdmissionReceipt, ExpectedAdmission, GuestDeploymentRequest},
     identity::*,
-    review::PreparedPlan,
     root_artifact::RootDescriptor,
     runtime::{
         progress,
@@ -98,14 +96,14 @@ fn manifest(release: &StorePath, grant: &Grant) -> Result<()> {
     require(
         manifest.schema == MANIFEST_SCHEMA
             && manifest.profile.as_str() == profile()?
-            && manifest.revision == grant.header.revision
-            && manifest.lock_hash == grant.header.lock_hash,
+            && manifest.revision == grant.header().revision
+            && manifest.lock_hash == grant.header().lock_hash,
         "built release provenance differs from submitted source",
     )
 }
 
 fn name(grant: &Grant, kind: &str) -> String {
-    format!("{kind}-{}", grant.header.revision)
+    format!("{kind}-{}", grant.header().revision)
 }
 
 /// Saved identities and observations of one completed controller build.
@@ -138,7 +136,7 @@ fn build_release(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Res
         let release = &saved.release;
         let link = records::root()?.join(format!("{build_name}-release"));
         if saved.schema == MACHINE_SCHEMA
-            && saved.source == grant.header.source()
+            && saved.source == grant.header().source()
             && saved.builder == "components-v1"
             && physical(release.as_str()).join("release.json").is_file()
             && fs::read_link(&link).ok().as_deref() == Some(Path::new(release.as_str()))
@@ -159,13 +157,13 @@ fn build_release(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Res
         &[
             "machine",
             profile()?,
-            grant.header.revision.as_str(),
-            grant.header.lock_hash.as_str(),
+            grant.header().revision.as_str(),
+            grant.header().lock_hash.as_str(),
         ],
     )?)?;
     manifest(&release, grant)?;
     require(
-        identity(Path::new("/home/user/dev/airlockos-machine"))? == grant.header.source(),
+        identity(Path::new("/home/user/dev/airlockos-machine"))? == grant.header().source(),
         "controller checkout changed during release build",
     )?;
     lock.check_path()?;
@@ -194,7 +192,7 @@ fn build_release(store: &StateStore, grant: &Grant, lock: &OperationLock) -> Res
             schema: MACHINE_SCHEMA.into(),
             builder: "components-v1".into(),
             release: release.clone(),
-            source: grant.header.source(),
+            source: grant.header().source(),
             build_seconds: start.elapsed().as_secs_f64(),
             build_reused: None,
         },
@@ -231,7 +229,7 @@ impl OutcomeAdapters for Outcome {
     }
 
     fn checked(mut self, grant: &Grant) -> Result<Self> {
-        check_plan(self.planned_mut()?.plan(), grant)?;
+        grant.check_plan(self.planned_mut()?.plan())?;
         Ok(self)
     }
 }
@@ -252,7 +250,7 @@ impl Dispatch<'_> {
 
     fn rpc(&mut self, service: &str, request: &impl Serialize, grant: &Grant) -> Result<Outcome> {
         use airlock_nix_core::runtime::process::rpc_decoded;
-        let outcome = match grant.header.action {
+        let outcome = match grant.header().action {
             Action::MachinePlan | Action::GuestPlan => {
                 Outcome::Planned(rpc_decoded(service, request, None)?)
             }
@@ -289,7 +287,7 @@ impl Dispatch<'_> {
 #[cfg(test)]
 mod report_tests {
     use super::*;
-    use airlock_machine_core::model::StartedDeployment;
+    use airlock_machine_core::model::{Plan as DeploymentPlan, StartedDeployment};
     use serde_json::json;
 
     /// A failed secondary report must not erase the checked systemd unit.
@@ -381,20 +379,20 @@ pub(super) fn execute(
 ) -> Result<Outcome> {
     let mut dispatch = Dispatch { store, job };
     grant.check(lock)?;
-    if grant.header.action.is_machine() {
-        if grant.header.action != Action::MachineBuild
+    if grant.header().action.is_machine() {
+        if grant.header().action != Action::MachineBuild
             && let Some(result) =
                 firewall_settings::execute(grant, lock, profile()?, &mut dispatch)?
         {
             return Ok(result);
         }
         let release = progress::phase("building_release", || build_release(store, grant, lock))?;
-        if grant.header.action == Action::MachineBuild {
+        if grant.header().action == Action::MachineBuild {
             let publication = cache::publish(store, grant, lock, &release)?;
             return Ok(Outcome::Built(BuiltRelease {
                 schema: MachineDeploymentSchema::V2,
                 release,
-                source: grant.header.source(),
+                source: grant.header().source(),
                 build_publication: publication,
             }));
         }
@@ -404,7 +402,7 @@ pub(super) fn execute(
     }
 
     let target = grant
-        .header
+        .header()
         .target
         .as_ref()
         .ok_or_else(|| Error::Message("guest request has no target".into()))?;
@@ -423,11 +421,11 @@ pub(super) fn execute(
             &format!(".#nixosConfigurations.{configuration}.config.system.build.toplevel"),
         ],
     )?)?;
-    receipt.check_transfer(target, &grant.header.source())?;
+    receipt.check_transfer(target, &grant.header().source())?;
     let publication = cache::publish(store, grant, lock, &receipt.system)?;
     grant.check(lock)?;
-    let request = GuestDeploymentRequest::reviewed(receipt, grant.id.clone())?;
-    let service = if grant.header.action.is_plan() {
+    let request = GuestDeploymentRequest::reviewed(receipt, grant.id().clone())?;
+    let service = if grant.header().action.is_plan() {
         "airlock.Ctrl.GuestPlan"
     } else {
         "airlock.Ctrl.GuestApply"
@@ -440,16 +438,10 @@ pub(super) fn execute(
             store,
             &name(
                 grant,
-                &format!("guest-{target}-{}", grant.header.action.as_str()),
+                &format!("guest-{target}-{}", grant.header().action.as_str()),
             ),
         )
     })
-}
-
-fn check_plan(plan: &DeploymentPlan, grant: &Grant) -> Result<()> {
-    let prepared = PreparedPlan::new(grant.header.candidate()?, plan.clone())?;
-    grant.approval.scope().check(prepared.plan())?;
-    Ok(())
 }
 
 /// Select only Linux guests with immutable storage and root artifacts to send.
@@ -556,8 +548,8 @@ fn check_guest_admission(
         closure_source: backend.store.source.clone(),
         root_source: backend.root.source.clone(),
         kernel_name: backend.kernel.name.clone(),
-        source_revision: grant.header.revision.clone(),
-        lock_hash: grant.header.lock_hash.clone(),
+        source_revision: grant.header().revision.clone(),
+        lock_hash: grant.header().lock_hash.clone(),
         root_artifact: root.clone(),
     };
     receipt.check_expected(&expected)?;
@@ -589,23 +581,23 @@ fn send_release(
     )?;
 
     let plan_name = name(grant, "plan");
-    if grant.header.action.is_apply() && records::record_path(&plan_name)?.try_exists()? {
+    if grant.header().action.is_apply() && records::record_path(&plan_name)?.try_exists()? {
         let planned: PlannedDeployment<ControllerReport> = records::read_owned(&plan_name)?;
         if let Some(prepared) = planned.prepared_for(&transport) {
             grant.check(lock)?;
-            check_plan(planned.plan(), grant)?;
+            grant.check_plan(planned.plan())?;
             let outcome = dispatch.rpc(
                 "airlock.Ctrl.MachineApply",
                 &MachineDeploymentRequest {
                     schema: MachineDeploymentSchema::V2,
                     release: transport.clone(),
-                    revision: grant.header.revision.clone(),
-                    lock_hash: grant.header.lock_hash.clone(),
+                    revision: grant.header().revision.clone(),
+                    lock_hash: grant.header().lock_hash.clone(),
                     profile: ReleaseProfile::try_from(profile()?.to_owned())?,
                     paths: None,
                     receipts: None,
                     prepared: Some(prepared.clone()),
-                    review_authorization: Some(grant.id.clone()),
+                    review_authorization: Some(grant.id().clone()),
                 },
                 grant,
             )?;
@@ -675,9 +667,9 @@ fn send_release(
                 "--kernel-name",
                 &backend.kernel.name,
                 "--source-revision",
-                grant.header.revision.as_str(),
+                grant.header().revision.as_str(),
                 "--lock-hash",
-                grant.header.lock_hash.as_str(),
+                grant.header().lock_hash.as_str(),
             ],
         )?)?;
         let root = roots
@@ -706,7 +698,7 @@ fn send_release(
         })
         .collect();
 
-    let is_plan = grant.header.action.is_plan();
+    let is_plan = grant.header().action.is_plan();
     let action = if is_plan { "plan" } else { "apply" };
     let planning = progress::Span::start(if is_plan {
         "planning_machine"
@@ -777,13 +769,13 @@ fn send_transport<T: DeserializeOwned>(
     let header = MachineDeploymentRequest {
         schema: MachineDeploymentSchema::V2,
         release: transport.clone(),
-        revision: grant.header.revision.clone(),
-        lock_hash: grant.header.lock_hash.clone(),
+        revision: grant.header().revision.clone(),
+        lock_hash: grant.header().lock_hash.clone(),
         profile: ReleaseProfile::try_from(profile()?.to_owned())?,
         paths: Some(paths),
         receipts: Some(receipts),
         prepared: None,
-        review_authorization: Some(grant.id.clone()),
+        review_authorization: Some(grant.id().clone()),
     };
     let paths = header
         .paths

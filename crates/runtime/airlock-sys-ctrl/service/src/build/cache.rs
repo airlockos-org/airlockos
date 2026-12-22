@@ -27,13 +27,13 @@ pub(super) fn publish(
         None
     };
     let (request, registration) = match cached.filter(|request| {
-        request.revision == grant.header.revision
-            && request.lock_hash == grant.header.lock_hash
-            && request.target == grant.header.target
+        request.revision == grant.header().revision
+            && request.lock_hash == grant.header().lock_hash
+            && request.target == grant.header().target
             && request.result == *result
     }) {
         Some(mut request) => {
-            request.review_authorization = grant.id.clone();
+            request.review_authorization = grant.id().clone();
             (request, None)
         }
         None => {
@@ -205,10 +205,10 @@ fn inventory(grant: &Grant, result: &StorePath) -> Result<(Request, String)> {
         .map_err(|error| Error::Message(format!("build registration identity: {error:#}")))?;
     let request = Request {
         schema: SCHEMA.into(),
-        review_authorization: grant.id.clone(),
-        revision: grant.header.revision.clone(),
-        lock_hash: grant.header.lock_hash.clone(),
-        target: grant.header.target.clone(),
+        review_authorization: grant.id().clone(),
+        revision: grant.header().revision.clone(),
+        lock_hash: grant.header().lock_hash.clone(),
+        target: grant.header().target.clone(),
         result: result.clone(),
         derivation,
         paths: inventory.paths,
