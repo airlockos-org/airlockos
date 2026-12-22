@@ -54,7 +54,7 @@ pub(super) fn boot_system(cmdline: &str) -> Result<String> {
     Ok(system.to_owned())
 }
 
-pub(super) fn report_failure(sysroot: &Path, error: &anyhow::Error) {
+fn report_failure(sysroot: &Path, error: &anyhow::Error) {
     #[derive(Serialize)]
     struct BootFailure {
         /// Assembly error including context.
@@ -83,7 +83,7 @@ pub(super) fn report_failure(sysroot: &Path, error: &anyhow::Error) {
         write(
             &sysroot
                 .join("var/log/airlock-boot")
-                .join(format!("{}-host-store-failure.json", boot.trim())),
+                .join(format!("{id}-host-store-failure.json", id = boot.trim())),
             &value,
             0o600,
         )
@@ -93,7 +93,7 @@ pub(super) fn report_failure(sysroot: &Path, error: &anyhow::Error) {
     }
 }
 
-use super::exec::host::bind;
+use super::{ValidatedHost, exec::host as effects, mounts, views::MapGeometry};
 
 #[derive(Serialize)]
 struct AssembledBase<'a> {
@@ -115,170 +115,260 @@ pub(super) struct AssembleReport {
     generation: u64,
 }
 
-pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<AssembleReport> {
-    let root = sysroot.join(host::POOL.trim_start_matches('/'));
-    let storage = sysroot.join(host::HOST.trim_start_matches('/'));
-    mkdir_all(&storage)?;
-    let physical = |path: &Path| -> Result<PathBuf> {
-        ensure!(
-            path.is_absolute()
-                && !path
-                    .components()
-                    .any(|c| c == std::path::Component::ParentDir),
-            "invalid absolute host path"
-        );
-        Ok(sysroot.join(path.strip_prefix("/")?))
-    };
+/// The pool lock covers every mount, the running record and rollback on failure.
+struct Assembly<'a> {
+    // Staged filesystem seen by the initrd.
+    sysroot: &'a Path,
+    // Physical admission pool inside the staged filesystem.
+    root: PathBuf,
+    // Generation-independent host mount points.
+    storage: PathBuf,
+    // Prevent admission and retirement while assembling a generation.
+    _lock: PoolLock,
+}
 
-    let mut system = boot_system(cmdline)?;
-    ensure_pool(&root)?;
-    let _lock = PoolLock::acquire(&root.join("admission.lock"))?;
-    if system.contains("/specialisation/") {
-        let aliases: host::HostAliases = read(&root.join("host/aliases.json"))?;
-        system = aliases
-            .get(&system)
-            .context("unknown host boot specialisation")?
-            .to_string();
+/// Generation and mapping authenticated together under the assembly lock.
+struct Selected {
+    // Only a validated host receipt may supply boot inputs.
+    checked: ValidatedHost,
+    // Map whose backing paths have been relocated to this sysroot.
+    map: MapGeometry,
+    // Per-generation writable layer and database.
+    directory: PathBuf,
+}
+
+/// Nix metadata and duplicates checked before exposing the writable overlay.
+struct Prepared {
+    // Unmodified registration for the read-only lower store.
+    base: String,
+    // Registration including the live upper closure.
+    merged: String,
+    // Verified upper copies also present in the immutable base.
+    duplicates: Vec<PathBuf>,
+}
+
+fn physical(sysroot: &Path, path: &Path) -> Result<PathBuf> {
+    ensure!(
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir),
+        "invalid absolute host path"
+    );
+    Ok(sysroot.join(path.strip_prefix("/")?))
+}
+
+impl<'a> Assembly<'a> {
+    fn lock(sysroot: &'a Path) -> Result<Self> {
+        let root = sysroot.join(host::POOL.trim_start_matches('/'));
+        let storage = sysroot.join(host::HOST.trim_start_matches('/'));
+        mkdir_all(&storage)?;
+        ensure_pool(&root)?;
+        let lock = PoolLock::acquire(&root.join("admission.lock"))?;
+        Ok(Assembly {
+            sysroot,
+            root,
+            storage,
+            _lock: lock,
+        })
     }
 
-    let (checked, map) = host::boot_view(&root, &system)?;
-    let record = checked.receipt();
-    let generation = record.generation.get();
-    let generation_root = storage.join("generations").join(generation.to_string());
-    let upper = generation_root.join("upper");
-    mkdir_all(&upper)?;
-    mkdir_all(generation_root.join("work"))?;
+    fn select(&self, mut system: String) -> Result<Selected> {
+        let root = &self.root;
+        if system.contains("/specialisation/") {
+            let aliases: host::HostAliases = read(&root.join("host/aliases.json"))?;
+            system = aliases
+                .get(&system)
+                .context("unknown host boot specialisation")?
+                .to_string();
+        }
 
-    let registration = fs::read_to_string(physical(&record.registration)?)?;
-    let registered = builder::registration(&registration)?;
-    database::recover(&generation_root)?;
-    let old = if generation_root
-        .join("nix/var/nix/db/db.sqlite")
-        .try_exists()?
-    {
-        builder::registration(&database::dump(&generation_root)?)?
-    } else {
-        Default::default()
-    };
-    let saved: BTreeSet<_> = children(&upper)?
-        .iter()
-        .filter_map(|path| {
-            path.file_name()
-                .map(|name| format!("/nix/store/{}", name.to_string_lossy()))
+        let (checked, map) = host::boot_view(root, &system)?;
+
+        let generation = checked.receipt().generation.get();
+        let directory = self
+            .storage
+            .join("generations")
+            .join(generation.to_string());
+        mkdir_all(directory.join("upper"))?;
+        mkdir_all(directory.join("work"))?;
+        Ok(Selected {
+            checked,
+            map,
+            directory,
         })
-        .filter(|path| old.contains_key(path))
-        .collect();
-    let needed = builder::reference_closure(&old, &saved)?;
-    ensure!(
-        needed
-            .iter()
-            .all(|path| saved.contains(path) || registered.contains_key(path)),
-        "host upper references objects outside fixed view"
-    );
-    let upper_registration: String = needed.iter().map(|path| old[path].text.as_str()).collect();
-    let merged_registration = if needed.is_empty() {
-        registration.clone()
-    } else {
-        builder::merge(&[&registration, &upper_registration])?
-    };
+    }
 
-    let mut mounts = Vec::new();
-    let result = (|| -> Result<AssembleReport> {
+    fn prepare(&self, selected: &Selected) -> Result<Prepared> {
+        let generation_root = &selected.directory;
+        let upper = generation_root.join("upper");
+        let record = selected.checked.receipt();
+        let registration = fs::read_to_string(physical(self.sysroot, &record.registration)?)?;
+        let registered = builder::registration(&registration)?;
+        database::recover(generation_root)?;
+        let old = if generation_root
+            .join("nix/var/nix/db/db.sqlite")
+            .try_exists()?
+        {
+            builder::registration(&database::dump(generation_root)?)?
+        } else {
+            Default::default()
+        };
+
+        let mut saved = BTreeSet::new();
+        let mut duplicates = Vec::new();
+        for path in children(&upper)? {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .context("invalid upper object filename")?;
+            let store = format!("/nix/store/{name}");
+            if old.contains_key(&store) {
+                saved.insert(store.clone());
+            }
+            if registered.contains_key(&store) {
+                let metadata: segments::ObjectRecord = read(
+                    &self
+                        .root
+                        .join("objects/metadata")
+                        .join(format!("{name}.json")),
+                )?;
+                metadata.identity.check_name(name)?;
+                ensure!(
+                    tree_hash(&path)? == metadata.identity.tree_hash.as_str(),
+                    "upper differs from immutable object: {name}"
+                );
+                duplicates.push(path);
+            }
+        }
+        let needed = builder::reference_closure(&old, &saved)?;
+        ensure!(
+            needed
+                .iter()
+                .all(|path| saved.contains(path) || registered.contains_key(path)),
+            "host upper references objects outside fixed view"
+        );
+        let upper_registration: String =
+            needed.iter().map(|path| old[path].text.as_str()).collect();
+        let merged_registration = if needed.is_empty() {
+            registration.clone()
+        } else {
+            builder::merge(&[&registration, &upper_registration])?
+        };
+
+        Ok(Prepared {
+            base: registration,
+            merged: merged_registration,
+            duplicates,
+        })
+    }
+
+    fn mount_base(
+        &self,
+        selected: &Selected,
+        registration: &str,
+        mounts: &mut Mounts,
+    ) -> Result<()> {
+        let storage = &self.storage;
+        let record = selected.checked.receipt();
+        let generation = record.generation.get();
         let target = storage.join("bases").join(generation.to_string());
         mkdir_all(&target)?;
-        let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
-        ensure!(
-            !mountinfo
-                .lines()
-                .any(|line| line.split_whitespace().nth(4) == target.to_str()),
-            "host base already mounted"
-        );
-
-        let device = map.attach(&root, &format!("airlock-host-{generation}"))?;
+        mounts::ensure_unmounted(&fs::canonicalize(&target)?)?;
+        let metadata = physical(self.sysroot, &record.metadata_image)?;
+        let device = selected
+            .map
+            .attach(&self.root, &format!("airlock-host-{generation}"))?;
         eprintln!("Airlock host store: mounting EROFS base {generation}");
-        super::exec::host::mount_base(&device.device, &physical(&record.metadata_image)?, &target)?;
-        mounts.push(target.clone());
-
+        mounts.install(&target, || {
+            effects::mount_base(&device.device, &metadata, &target)
+        })?;
         let lower = storage.join("lower");
         let lower_store = lower.join("nix/store");
         mkdir_all(&lower_store)?;
         remove(&lower.join("nix/var/nix/db"))?;
         let scaffold = storage.join("lower-scaffold");
         mkdir_all(scaffold.join(".links"))?;
-        overlay(
-            &lower_store,
-            &format!(
-                "index=off,metacopy=off,redirect_dir=nofollow,lowerdir={}:{}",
-                target.display(),
-                scaffold.display()
-            ),
-            true,
-        )?;
-        mounts.push(lower_store);
 
-        super::exec::host::load_database(&lower, &registration)?;
+        mounts.install(&lower_store, || {
+            overlay(
+                &lower_store,
+                &format!(
+                    "index=off,metacopy=off,redirect_dir=nofollow,lowerdir={base}:{scaffold}",
+                    base = target.display(),
+                    scaffold = scaffold.display()
+                ),
+                true,
+            )
+        })?;
+        effects::load_database(&lower, registration)?;
         let db = lower.join("nix/var/nix/db");
-        bind(&db, &db)?;
-        mounts.push(db.clone());
-        super::exec::host::read_only(&db)?;
+        mounts.bind(&db, &db)?;
+        effects::read_only(&db)?;
         let active = storage.join("active");
         mkdir_all(&active)?;
-        bind(&generation_root, &active)?;
-        mounts.push(active);
+        mounts.bind(&selected.directory, &active)
+    }
+
+    fn mount_writable(
+        &self,
+        selected: &Selected,
+        prepared: Prepared,
+        mounts: &mut Mounts,
+    ) -> Result<()> {
+        let root = &self.root;
+        let sysroot = self.sysroot;
+        let generation_root = &selected.directory;
+        let record = selected.checked.receipt();
+        let generation = record.generation.get();
         let trash = generation_root.join("published-copies");
         mkdir_all(&trash)?;
-        for path in children(&upper)? {
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .context("invalid upper object filename")?;
-            if !registered.contains_key(&format!("/nix/store/{name}")) {
-                continue;
-            }
-            let metadata: segments::ObjectRecord =
-                read(&root.join("objects/metadata").join(format!("{name}.json")))?;
-            metadata.identity.check_name(name)?;
-            ensure!(
-                tree_hash(&path)? == metadata.identity.tree_hash.as_str(),
-                "upper differs from immutable object: {name}"
-            );
-            let destination = trash.join(name);
+        for path in prepared.duplicates {
+            let destination = trash.join(path.file_name().context("upper object filename")?);
             remove(&destination)?;
             fs::rename(&path, &destination)?;
-            sync_dir(&upper)?;
+            sync_dir(&trash)?;
+            sync_dir(&generation_root.join("upper"))?;
         }
-        let pin = records::running_path(&root, "dom0", generation, "host-upper")?;
+        // A failed assembly may leave a conservative pin. Release older pins only after publication.
+        let pin = records::running_path(root, "dom0", generation, "host-upper")?;
         let reference = records::running::RunningRef::new(
             "dom0",
             generation,
             "host-upper",
             record.manifest.clone(),
             record.closure_hash.clone(),
-            map.references("host-upper")?,
+            selected.map.references("host-upper")?,
         )?;
         write(&pin, &reference, 0o644)?;
         let merged = sysroot.join("nix/store");
         mkdir_all(&merged)?;
-        super::exec::host::mount_overlay(sysroot)?;
-        mounts.push(merged);
+
+        mounts.install(&merged, || effects::mount_overlay(sysroot))?;
+        require_init(sysroot, record.system.as_str())?;
         let own = generation_root.join("nix/var/nix/db/db.sqlite");
         let metadata_source = if own.try_exists()? {
             own
         } else {
             generation_root.join("seed-metadata.sqlite")
         };
-        database::replace(
-            sysroot,
-            &merged_registration,
-            &generation_root,
-            &metadata_source,
-        )?;
+        database::replace(sysroot, &prepared.merged, generation_root, &metadata_source)?;
         let database = sysroot.join("nix/var/nix/db");
         mkdir_all(&database)?;
-        bind(&generation_root.join("nix/var/nix/db"), &database)?;
-        mounts.push(database);
+
+        mounts.bind(&generation_root.join("nix/var/nix/db"), &database)
+    }
+
+    fn publish(&self, selected: Selected) -> Result<AssembleReport> {
+        let root = &self.root;
+        let record = selected.checked.receipt();
+        let generation = record.generation.get();
+        let system = record.system.to_string();
+        host_machine::restore(self.sysroot, &selected.checked)?;
+        remove(&selected.directory.join("published-copies"))?;
+        clean_links(&selected.directory.join("upper/.links"))?;
         write(
-            &storage.join("base.json"),
+            &self.storage.join("base.json"),
             &AssembledBase {
                 schema: "airlock.host-base.v2",
                 systems: [&system],
@@ -287,23 +377,8 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<AssembleReport> 
             },
             0o644,
         )?;
-        remove(&trash)?;
-        let links = upper.join(".links");
-        if links.is_dir() && !links.is_symlink() {
-            for link in children(&links)? {
-                let meta = fs::symlink_metadata(&link)?;
-                if meta.is_file() && meta.nlink() == 1 {
-                    remove(&link)?;
-                }
-            }
-            sync_dir(&links)?;
-        }
-        ensure!(
-            physical(Path::new(&system))?.join("init").is_file(),
-            "selected init missing from assembled view"
-        );
-        host_machine::restore(sysroot, &checked)?;
-        write(&root.join("host/running.json"), &record, 0o644)?;
+
+        write(&root.join("host/running.json"), record, 0o644)?;
         for directory in children(&root.join("running/dom0"))? {
             let old = directory
                 .file_name()
@@ -311,21 +386,81 @@ pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<AssembleReport> 
                 .context("invalid host pin generation")?
                 .parse::<u64>()?;
             if old != generation && directory.join("host-upper.json").try_exists()? {
-                records::running(&root, "dom0", old, "host-upper", false)?;
+                records::running(root, "dom0", old, "host-upper", false)?;
             }
         }
         Ok(AssembleReport {
             assembled: system,
             generation,
         })
-    })();
-    if let Err(error) = &result {
-        report_failure(sysroot, error);
-        for path in mounts.iter().rev() {
-            if let Err(error) = super::exec::host::unmount(path) {
+    }
+
+    fn run(&self, system: String, mounts: &mut Mounts) -> Result<AssembleReport> {
+        let selected = self.select(system)?;
+        let prepared = self.prepare(&selected)?;
+        self.mount_base(&selected, &prepared.base, mounts)?;
+        self.mount_writable(&selected, prepared, mounts)?;
+        self.publish(selected)
+    }
+}
+
+fn require_init(sysroot: &Path, system: &str) -> Result<()> {
+    ensure!(
+        physical(sysroot, Path::new(system))?.join("init").is_file(),
+        "selected init missing from assembled view"
+    );
+    Ok(())
+}
+
+fn clean_links(links: &Path) -> Result<()> {
+    if links.is_dir() && !links.is_symlink() {
+        for link in children(links)? {
+            let meta = fs::symlink_metadata(&link)?;
+            if meta.is_file() && meta.nlink() == 1 {
+                remove(&link)?;
+            }
+        }
+        sync_dir(links)?;
+    }
+
+    Ok(())
+}
+
+/// A failed mount is never ours to unmount. Release successful mounts in reverse order.
+#[derive(Default)]
+struct Mounts {
+    // Successful mount points, in dependency order.
+    targets: Vec<PathBuf>,
+}
+
+impl Mounts {
+    fn install(&mut self, target: &Path, mount: impl FnOnce() -> Result<()>) -> Result<()> {
+        mount()?;
+        self.targets.push(target.to_owned());
+        Ok(())
+    }
+
+    fn bind(&mut self, source: &Path, target: &Path) -> Result<()> {
+        self.install(target, || effects::bind(source, target))
+    }
+
+    fn rollback(self, mut unmount: impl FnMut(&Path) -> Result<()>) {
+        for path in self.targets.iter().rev() {
+            if let Err(error) = unmount(path) {
                 eprintln!("host mount cleanup failed: {error:#}");
             }
         }
+    }
+}
+
+pub(super) fn assemble(sysroot: &Path, cmdline: &str) -> Result<AssembleReport> {
+    let mut mounts = Mounts::default();
+    let request = boot_system(cmdline).and_then(|system| Ok((system, Assembly::lock(sysroot)?)));
+    let (system, assembly) = request.inspect_err(|error| report_failure(sysroot, error))?;
+    let result = assembly.run(system, &mut mounts);
+    if let Err(error) = &result {
+        report_failure(sysroot, error);
+        mounts.rollback(effects::unmount);
     }
     result
 }

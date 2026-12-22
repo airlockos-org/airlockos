@@ -302,13 +302,10 @@ pub(super) fn run(command: Request) -> Result<String> {
             firmware,
             dry_run,
         )?),
-        Operation::Assemble { sysroot } => {
-            let result = host_boot::assemble(&sysroot, &fs::read_to_string("/proc/cmdline")?);
-            if let Err(error) = &result {
-                host_boot::report_failure(&sysroot, error);
-            }
-            super::cli::reply(result?)
-        }
+        Operation::Assemble { sysroot } => super::cli::reply(host_boot::assemble(
+            &sysroot,
+            &fs::read_to_string("/proc/cmdline")?,
+        )?),
         Operation::MountOverlay { sysroot } => {
             host_boot::mount_overlay(&sysroot)?;
             super::cli::reply(HostReply::Mounted { mounted: true })
