@@ -19,26 +19,7 @@ export function describeWorkspace(identities, inventory) {
 }
 
 export function groupOccupiedWorkspaces(previous, workspaces, identities, inventory) {
-    const groups = new Map();
-    for (const workspace of workspaces) {
-        const description = describeWorkspace(identities.get(workspace) ?? [], inventory);
-        if (!description)
-            continue;
-        if (!groups.has(description.key))
-            groups.set(description.key, {...description, slots: []});
-        groups.get(description.key).slots.push(workspace);
-    }
-    const result = [];
-    // Retain the order of surviving groups; a new group joins the end.
-    for (const old of previous) {
-        const group = groups.get(old.key);
-        if (!group)
-            continue;
-        group.lastUsed = group.slots.includes(old.lastUsed) ? old.lastUsed : null;
-        result.push(group);
-        groups.delete(old.key);
-    }
-    return result.concat([...groups.values()]);
+    return groupOwnedWorkspaces(previous, workspaces, new Map(), identities, inventory);
 }
 
 // Ownership is assigned once, rather than inferred again after a manual move.
@@ -63,4 +44,28 @@ export function groupOwnedWorkspaces(previous, workspaces, owners, identities, i
         }
     }
     return result.concat([...groups.values()]);
+}
+
+// Decide ownership and removal from one consistent view of the window list.
+// Sticky windows count once, at their own workspace. Empty launch reservations survive.
+export function planLayout(workspaces, active, windows, owners, inventory, launches, unknown) {
+    const identities = new Map(workspaces.map(workspace => [workspace, []]));
+    for (const [workspace, identity] of windows)
+        identities.get(workspace)?.push(identity ?? unknown);
+
+    const reserved = new Set([...launches].map(launch => launch.workspace));
+    const occupied = workspaces.filter(slot => identities.get(slot).length || reserved.has(slot));
+    const keep = new Set(occupied.length ? occupied : [active]);
+    const remove = workspaces.filter(slot => !keep.has(slot));
+    const distance = slot => Math.abs(slot.index() - active.index());
+    const activate = keep.has(active) ? null : occupied.reduce((best, slot) =>
+        distance(slot) < distance(best) ? slot : best);
+
+    const retained = new Map();
+    for (const slot of occupied) {
+        const owner = owners.get(slot) ?? describeWorkspace(identities.get(slot), inventory);
+        if (owner?.kind === 'vm')
+            retained.set(slot, owner);
+    }
+    return {identities, retained, activate, remove};
 }

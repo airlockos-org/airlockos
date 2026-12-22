@@ -42,6 +42,10 @@ export class WindowIdentityCache {
         this._entries.set(window, {signal, identity: null});
     }
 
+    isWatching(window) {
+        return this._active && this._entries.has(window);
+    }
+
     get(window) {
         return this._entries.get(window)?.identity ?? null;
     }

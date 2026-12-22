@@ -1,6 +1,52 @@
 // Exercise real JavaScript models and Shell controllers through a Rust-owned process.
 const scenario=JSON.parse(process.env.AIRLOCK_JS_ARGUMENTS ?? "{}");
 switch(process.env.AIRLOCK_JS_SCENARIO) {
+case "lookup_rechecks_transient_and_cancellation": {
+    const ext = new Controller();
+    ext.enable();
+    const child = new Window(wm.workspaces[0]);
+    child.get_client_type = () => 0;
+    child.get_description = () => '0xabcdef app';
+    const absent = {...UNKNOWN, kind:'absent'};
+    ext._reader = () => ({get_successful: () => true,
+        communicate_utf8: () => [true, JSON.stringify(absent)]});
+    child.parent = new Window(wm.workspaces[0]);
+    assert.deepEqual(ext._resolveSync(child), LOCAL);
+    assert.equal(ext._cache.get(child), null);
+    child.parent = child;
+    assert.deepEqual(ext._resolveSync(child), UNKNOWN);
+    ext._read = async () => absent;
+    assert.deepEqual(await ext._resolve(child, ext._cache, ext._cancellable), UNKNOWN);
+    child.parent = new Window(wm.workspaces[0]);
+    ext._read = async () => UNKNOWN;
+    assert.deepEqual(await ext._resolve(child, ext._cache, ext._cancellable), UNKNOWN);
+    ext._read = async () => {
+        child.emit('unmanaged');
+        return {kind:'vm', name:'usr-home'};
+    };
+    assert.deepEqual(await ext._resolve(child, ext._cache, ext._cancellable), UNKNOWN);
+    assert.equal(ext._cache.get(child), null);
+    ext.disable();
+    break;
+}
+case "cancelled_scan_does_not_reconcile_new_session": {
+    const ext = new Controller();
+    ext.enable();
+    ext._watch(new Window(wm.workspaces[0]));
+    let complete;
+    ext._resolve = () => new Promise(resolve => { complete = resolve; });
+    const pending = ext._scan();
+    ext.disable();
+    ext.enable();
+    let reconciled = false;
+    ext._finishScan = () => { reconciled = true; };
+    complete(LOCAL);
+    await pending;
+    assert.equal(reconciled, false);
+    assert.equal(ext._identities.size, 0);
+    ext.disable();
+    break;
+}
 case "only_occupied_application_workspaces_form_groups": {
 const a={},b={},identities=new Map([[a,[]],[b,[LOCAL,{kind:'vm',name:'sys-gui'}]]]);
 assert.deepEqual(groupOccupiedWorkspaces([], [a,b], identities, inventory), []);
@@ -93,10 +139,10 @@ const ext=new Controller();ext.enable();finishInventory();
 ext._identities.set(homeWindow,{kind:'vm',name:'usr-home'});
 ext._identities.set(agentWindow,{kind:'vm',name:'usr-assistant'});ext._sync();
 const thumbnail=new ThumbnailPreview(agentWindow.workspace);
-assert.equal(ext._overviewActors.size,2);
-assert.match(ext._overviewActors.get(existing).border.style,/#3465a4/);
-assert.match(ext._overviewActors.get(thumbnail).border.style,/#cc0000/);
-assert.equal(ext._overviewActors.get(thumbnail).border.reactive,false);
+assert.equal(ext._overview._overviewActors.size,2);
+assert.match(ext._overview._overviewActors.get(existing).border.style,/#3465a4/);
+assert.match(ext._overview._overviewActors.get(thumbnail).border.style,/#cc0000/);
+assert.equal(ext._overview._overviewActors.get(thumbnail).border.reactive,false);
 const agent=ext._tabs[1];assert.match(agent.button.style,/rgba\(204,0,0,0.35\)/);
 agent.button.hover=true;agent.button.emit('notify::hover');assert.match(agent.button.style,/,0.45\)/);
 agent.button.emit('clicked');assert.match(agent.button.style,/,0.55\)/);
@@ -105,7 +151,7 @@ sources.get(ext._tooltipSource)();assert.match(ext._tooltip.text,/usr-assistant/
 overview.emit('window-drag-begin');assert.equal(ext._tooltip.visible,false);
 thumbnail.emit('notify::hover');assert.equal(ext._tooltipSource,0);
 overview.emit('window-drag-end');
-const record=ext._overviewActors.get(existing);ext.disable();
+const record=ext._overview._overviewActors.get(existing);ext.disable();
 assert.equal(record.border.destroyed,true);assert.equal(existing.reactive,false);
 assert.equal(WorkspacePreview.prototype._init,originalInit);
 

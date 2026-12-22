@@ -1,3 +1,4 @@
+import {OverviewDecorations} from './overview.js';
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -11,7 +12,7 @@ import * as WorkspaceThumbnail from 'resource:///org/gnome/shell/ui/workspaceThu
 import {Extension, InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
 import {WindowIdentityCache, LOCAL, UNKNOWN, validateIdentity, parseIdentityReply} from './identity.js';
 import {parseInventory} from './inventory.js';
-import {MAX_SLOTS, describeWorkspace, groupOwnedWorkspaces} from './model.js';
+import {MAX_SLOTS, describeWorkspace, groupOwnedWorkspaces, planLayout} from './model.js';
 
 const READER = '@identityReader@';
 const WORKSPACE_BUS = 'org.airlock.Workspaces';
@@ -58,8 +59,7 @@ export default class VMWorkspacesExtension extends Extension {
         this._preferences.set_int('num-workspaces', this._wm.n_workspaces);
         this._mutter.set_boolean('dynamic-workspaces', false);
         this._groups = [];
-        this._overviewActors = new Map();
-        this._thumbnailBoxes = new Map();
+        this._injections = new InjectionManager();
         this._dragging = false;
         this._indicator = new PanelMenu.Button(0.0, 'VM workspaces', true);
         this._indicator.reactive = false;
@@ -73,7 +73,14 @@ export default class VMWorkspacesExtension extends Extension {
         Main.panel.addToStatusArea('airlock-vm-workspaces', this._indicator, 0, 'right');
         this._tooltip = new St.Label({style_class: 'dash-label', visible: false, reactive: false});
         Main.layoutManager.addChrome(this._tooltip);
-        this._installOverview();
+        this._overview = new OverviewDecorations(this._wm, {
+            describe: workspace => describeWorkspace(this._workspaceWindows(workspace)
+                .map(window => this._identities.get(window) ?? UNKNOWN), this._inventory)
+                ?? this._owners.get(workspace),
+            show: record => this._showTooltip(record),
+            hide: () => this._hideTooltip(),
+        });
+        this._installWorkspaceInsertion();
         this._installMovePolicy();
         this._installLaunchService();
         const extension = this;
@@ -92,12 +99,12 @@ export default class VMWorkspacesExtension extends Extension {
             this._connect(Main.overview, `${kind}-drag-begin`, () => {
                 this._dragging = true;
                 this._hideTooltip();
-                this._refreshDragTargets();
+                this._overview.refreshDragTargets(this._dragging);
             });
             for (const end of ['end', 'cancelled'])
                 this._connect(Main.overview, `${kind}-drag-${end}`, () => {
                     this._dragging = false;
-                    this._refreshDragTargets();
+                    this._overview.refreshDragTargets(this._dragging);
                 });
         }
         this._connect(this._wm, 'workspace-switched', () => this._refresh());
@@ -175,6 +182,7 @@ export default class VMWorkspacesExtension extends Extension {
             window.disconnect(unmanaged);
             window.disconnect(sticky);
             window.disconnect(wmClass);
+            this._heldActors.delete(window);
             this._windows.delete(window);
             this._identities.delete(window);
             this._pendingPlacement.delete(window);
@@ -194,36 +202,18 @@ export default class VMWorkspacesExtension extends Extension {
     _sync() {
         const workspaces = Array.from({length: this._wm.n_workspaces},
             (_, index) => this._wm.get_workspace_by_index(index));
-        const identities = new Map(workspaces.map(workspace => [workspace,
-            this._workspaceWindows(workspace).map(window => this._identities.get(window) ?? UNKNOWN)]));
-        // Adopt existing homogeneous workspaces only once. Later moves never change ownership.
-        for (const workspace of workspaces) {
-            if (!this._owners.has(workspace)) {
-                const description = describeWorkspace(identities.get(workspace), this._inventory);
-                if (description?.kind === 'vm')
-                    this._owners.set(workspace, description);
-            }
-        }
-        const reserved = new Set([...this._launches.values()].map(launch => launch.workspace));
-        // A local system prompt may occupy a workspace, but gets no sys-gui tab.
-        const occupied = workspaces.filter(workspace => this._workspaceWindows(workspace).length || reserved.has(workspace));
-        const active = this._wm.get_active_workspace();
-        if (occupied.length && !occupied.includes(active)) {
-            const nearest = occupied.reduce((best, workspace) =>
-                Math.abs(workspace.index() - active.index()) < Math.abs(best.index() - active.index())
-                    ? workspace : best);
-            nearest.activate(global.get_current_time());
-        }
-        for (const workspace of workspaces) {
-            if (!occupied.includes(workspace) && (occupied.length || workspace !== active) && this._wm.n_workspaces > 1)
+        const windows = [...this._windows.keys()].map(window =>
+            [window.get_workspace(), this._identities.get(window)]);
+        const plan = planLayout(workspaces, this._wm.get_active_workspace(), windows,
+            this._owners, this._inventory, this._launches.values(), UNKNOWN);
+        this._owners = plan.retained;
+        plan.activate?.activate(global.get_current_time());
+        for (const workspace of plan.remove) {
+            if (this._wm.n_workspaces > 1)
                 this._wm.remove_workspace(workspace, global.get_current_time());
         }
-        for (const workspace of this._owners.keys()) {
-            if (workspace.index() < 0 || (!occupied.includes(workspace) && !reserved.has(workspace)))
-                this._owners.delete(workspace);
-        }
         this._groups = groupOwnedWorkspaces(this._groups, workspaces.filter(workspace => workspace.index() >= 0),
-            this._owners, identities, this._inventory);
+            this._owners, plan.identities, this._inventory);
         // Reorder workspace objects; existing windows stay attached to them.
         this._groups.flatMap(group => group.slots).forEach((workspace, index) => {
             if (workspace.index() !== index)
@@ -414,7 +404,7 @@ export default class VMWorkspacesExtension extends Extension {
                 tab.button.remove_style_class_name('active');
             }
         }
-        this._refreshOverview();
+        this._overview.refresh();
     }
 
     _styleTab(tab) {
@@ -426,142 +416,6 @@ export default class VMWorkspacesExtension extends Extension {
         const color = /^#[0-9a-f]{6}$/i.test(candidate) ? candidate : '#888888';
         const rgb = [1, 3, 5].map(index => parseInt(color.slice(index, index + 2), 16));
         tab.button.style = `background-color: rgba(${rgb.join(',')},${alpha});`;
-    }
-
-    _installOverview() {
-        this._injections = new InjectionManager();
-        const extension = this;
-        for (const [prototype, small] of [[Workspace.Workspace.prototype, false],
-            [WorkspaceThumbnail.WorkspaceThumbnail.prototype, true]]) {
-            this._injections.overrideMethod(prototype, '_init', original => function (...args) {
-                original.apply(this, args);
-                extension._decorateOverview(this, small);
-            });
-        }
-        this._injections.overrideMethod(Workspace.WorkspaceBackground.prototype,
-            '_updateBorderRadius', original => function (...args) {
-                original.apply(this, args);
-                const record = extension._overviewActors.get(this.get_parent());
-                if (record)
-                    extension._paintOverview(record);
-            });
-        this._installWorkspaceInsertion();
-        // Keep GNOME's moving selector, but give it the selected VM's colour.
-        for (const method of ['_init', '_updateIndicator', 'addThumbnails']) {
-            this._injections.overrideMethod(WorkspaceThumbnail.ThumbnailsBox.prototype,
-                method, original => function (...args) {
-                    const result = original.apply(this, args);
-                    extension._decorateThumbnailBox(this);
-                    return result;
-                });
-        }
-        // Also cover previews created before this extension was enabled.
-        const controls = Main.overview._overview.controls;
-        this._decorateThumbnailBox(controls._thumbnailsBox);
-        for (const actor of controls._thumbnailsBox?._thumbnails ?? [])
-            this._decorateOverview(actor, true);
-        for (const view of controls._workspacesDisplay?._workspacesViews ?? []) {
-            this._decorateThumbnailBox(view._thumbnails);
-            for (const actor of view._workspaces ?? view._workspacesView?._workspaces ?? [])
-                this._decorateOverview(actor, false);
-            for (const actor of view._thumbnails?._thumbnails ?? [])
-                this._decorateOverview(actor, true);
-        }
-    }
-
-    _decorateThumbnailBox(box) {
-        if (!this._active || !box?._indicator || !box._scrollAdjustment)
-            return;
-        if (!this._thumbnailBoxes.has(box)) {
-            const record = {style: box._indicator.get_style()};
-            record.destroySignal = box.connect('destroy', () => this._thumbnailBoxes.delete(box));
-            this._thumbnailBoxes.set(box, record);
-            box.add_style_class_name('airlock-workspace-thumbnails');
-        }
-        this._paintSelector(box);
-    }
-
-    _paintSelector(box) {
-        // Follow the nearest thumbnail as the native selector animates/swipes.
-        const index = Math.round(box._scrollAdjustment.value);
-        const workspace = this._wm.get_workspace_by_index(index) ?? this._wm.get_active_workspace();
-        const description = describeWorkspace(this._workspaceWindows(workspace)
-            .map(window => this._identities.get(window) ?? UNKNOWN), this._inventory) ?? this._owners.get(workspace);
-        const previous = this._thumbnailBoxes.get(box).style;
-        const style = previous ? `${previous}; ` : '';
-        box._indicator.style = `${style}border-color: ${description?.color ?? '#888888'}; border-radius: 0;`;
-    }
-
-    _decorateOverview(actor, small) {
-        if (!this._active || !actor.metaWorkspace || this._overviewActors.has(actor))
-            return;
-        // Large outlines sit above the wallpaper and below every window preview.
-        const border = new St.Widget({reactive: false, can_focus: false,
-            style_class: small ? 'airlock-overview-thumbnail-border' : 'airlock-overview-workspace-border'});
-        border.add_constraint(new Clutter.BindConstraint({
-            source: small ? actor : actor._background,
-            coordinate: small ? Clutter.BindCoordinate.SIZE : Clutter.BindCoordinate.ALL,
-        }));
-        if (small)
-            actor.add_child(border);
-        else
-            actor.insert_child_above(border, actor._background);
-        const record = {actor, border, small, workspace: actor.metaWorkspace, button: actor,
-            tooltipAbove: !small, reactive: actor.reactive, trackHover: actor.track_hover};
-        if (!small) {
-            record.backgroundStyle = actor._background.get_style();
-            record.geometrySource = actor._background._bin;
-            // Allocation completes after the radius update during the zoom animation.
-            record.geometrySource?.connectObject('notify::allocation',
-                () => this._paintOverview(record), border);
-        }
-        actor.reactive = true;
-        actor.track_hover = true;
-        record.hoverSignal = actor.connect('notify::hover', () => {
-            if (actor.hover && record.group && Main.overview.visible)
-                this._showTooltip(record);
-            else
-                this._hideTooltip();
-        });
-        record.destroySignal = actor.connect('destroy', () => {
-            this._hideTooltip();
-            this._overviewActors.delete(actor);
-        });
-        this._overviewActors.set(actor, record);
-        this._paintOverview(record);
-    }
-
-    _paintOverview(record) {
-        const {workspace, border} = record;
-        record.group = describeWorkspace(this._workspaceWindows(workspace)
-            .map(window => this._identities.get(window) ?? UNKNOWN), this._inventory) ?? this._owners.get(workspace);
-        const active = workspace === this._wm.get_active_workspace();
-        // GNOME's selector alone outlines the active small thumbnail.
-        const color = record.small && active ? 'transparent' : record.group?.color ?? 'transparent';
-        let radius = 0;
-        if (!record.small) {
-            const background = record.actor._background;
-            const scale = St.ThemeContext.get_for_stage(global.stage).scaleFactor;
-            const wallpaperScale = background._bin?.width > 0 && background._workarea?.width > 0
-                ? background._bin.width / background._workarea.width : 1;
-            radius = (background._bgManager?.backgroundActor?.content?.rounded_clip_radius ?? 0)
-                * wallpaperScale / scale;
-            const original = record.backgroundStyle ? `${record.backgroundStyle}; ` : '';
-            const backgroundStyle = `${original}border-radius: ${radius}px;`;
-            if (background.get_style() !== backgroundStyle)
-                background.style = backgroundStyle;
-            border.opacity = Math.round(255 * (background._stateAdjustment?.value ?? 1) * (active ? 1 : 0.7));
-        }
-        // Selected and unselected outlines share exactly the same outer and inner contours.
-        border.style = `border-color: ${color}; border-width: 2px; border-radius: ${radius}px;`;
-    }
-
-    _refreshDragTargets() {
-        for (const box of this._thumbnailBoxes.keys()) {
-            box._updateShouldShow();
-            if (!this._dragging)
-                box._clearDragPlaceholder();
-        }
     }
 
     _canInsert(box, position, owner) {
@@ -631,13 +485,6 @@ export default class VMWorkspacesExtension extends Extension {
         });
     }
 
-    _refreshOverview() {
-        for (const record of this._overviewActors.values())
-            this._paintOverview(record);
-        for (const box of this._thumbnailBoxes.keys())
-            this._paintSelector(box);
-    }
-
     _showTooltip(tab) {
         this._hideTooltip();
         if (this._dragging)
@@ -685,7 +532,7 @@ export default class VMWorkspacesExtension extends Extension {
         let identity = this._identities.get(window) ?? this._cache.get(window);
         // Failed reads are retried by the asynchronous scanner, not every move guard.
         if (!identity) {
-            identity = this._resolveSync(window, new Set());
+            identity = this._resolveSync(window);
             this._identities.set(window, validateIdentity(identity));
         }
         return identity;
@@ -706,11 +553,7 @@ export default class VMWorkspacesExtension extends Extension {
         if (destinationOwner)
             return destinationOwner.key === owner.key;
         // A new, unowned slot can join this VM, but cannot contain foreign or unknown windows.
-        const compatible = this._workspaceWindows(workspace).filter(other => other !== window)
-            .every(other => {
-                const otherIdentity = this._identities.get(other) ?? this._cache.get(other);
-                return otherIdentity?.kind === 'local' || this._owner(otherIdentity)?.key === owner.key;
-            });
+        const compatible = this._compatible(workspace, owner, window);
         if (compatible && claim)
             this._owners.set(workspace, owner);
         return compatible;
@@ -803,13 +646,18 @@ export default class VMWorkspacesExtension extends Extension {
         return description?.kind === 'vm' ? description : null;
     }
 
+    _compatible(workspace, owner, window) {
+        return this._workspaceWindows(workspace).every(other => {
+            if (other === window)
+                return true;
+            const identity = this._identities.get(other) ?? this._cache.get(other);
+            return identity?.kind === 'local' || this._owner(identity)?.key === owner.key;
+        });
+    }
+
     _destination(owner, current = null, window = null) {
         const belongs = workspace => this._owners.get(workspace)?.key === owner.key;
-        const usable = workspace => belongs(workspace) && this._workspaceWindows(workspace)
-            .filter(other => other !== window).every(other => {
-                const identity = this._identities.get(other);
-                return identity?.kind === 'local' || this._owner(identity)?.key === owner.key;
-            });
+        const usable = workspace => belongs(workspace) && this._compatible(workspace, owner, window);
         const pending = [...this._launches.values()].reverse().find(launch => launch.owner.key === owner.key);
         if (pending && usable(pending.workspace))
             return pending.workspace;
@@ -866,36 +714,57 @@ export default class VMWorkspacesExtension extends Extension {
             return;
         // The existing trusted reader has its own two-second process deadline.
         // For this POC, a synchronous first lookup runs before Shell can paint.
-        const identity = this._resolveSync(window, new Set());
+        const identity = this._resolveSync(window);
         this._identities.set(window, validateIdentity(identity));
         if (identity.kind !== 'unknown')
             this._placeNewWindow(window, identity);
     }
 
-    _resolveSync(window, seen) {
-        if (!window || seen.has(window))
-            return UNKNOWN;
-        seen.add(window);
-        const cached = this._cache.get(window);
-        if (cached)
-            return cached;
-        if (window.get_client_type() === Meta.WindowClientType.WAYLAND)
-            return LOCAL;
-        const xid = /^(0x[0-9a-fA-F]+)\s/.exec(window.get_description())?.[1];
-        if (!xid)
-            return UNKNOWN;
+    // First-paint and background reads share one policy. Only an explicit
+    // absence may follow a transient parent. Never cache an inherited identity.
+    *_lookup(window, cache) {
+        const seen = new Set();
+        while (window && !seen.has(window)) {
+            seen.add(window);
+            const cached = cache.get(window);
+            if (cached)
+                return cached;
+            if (window.get_client_type() === Meta.WindowClientType.WAYLAND)
+                return LOCAL;
+            const xid = /^(0x[0-9a-fA-F]+)\s/.exec(window.get_description())?.[1];
+            if (!xid)
+                return UNKNOWN;
+            cache.watch(window);
+            const identity = yield xid;
+            if (!cache.isWatching(window))
+                return UNKNOWN;
+            if (identity.kind !== 'absent') {
+                cache.remember(window, identity);
+                return validateIdentity(identity);
+            }
+            window = window.get_transient_for();
+        }
+        return UNKNOWN;
+    }
+
+    _resolveSync(window) {
         try {
-            const process = Gio.Subprocess.new([READER, xid],
-                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
-            const [, stdout] = process.communicate_utf8(null, null);
-            const identity = process.get_successful() ? parseIdentityReply(stdout) : UNKNOWN;
-            if (identity.kind === 'absent')
-                return this._resolveSync(window.get_transient_for(), seen);
-            this._cache.remember(window, identity);
-            return validateIdentity(identity);
+            const lookup = this._lookup(window, this._cache);
+            let step = lookup.next();
+            while (!step.done) {
+                const process = this._reader(step.value);
+                const [, stdout] = process.communicate_utf8(null, null);
+                step = lookup.next(process.get_successful() ? parseIdentityReply(stdout) : UNKNOWN);
+            }
+            return step.value;
         } catch (_error) {
             return UNKNOWN;
         }
+    }
+
+    _reader(xid) {
+        return Gio.Subprocess.new([READER, xid],
+            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
     }
 
     _holdActor(actor) {
@@ -984,32 +853,15 @@ export default class VMWorkspacesExtension extends Extension {
             for (const window of [...this._windows.keys()]) {
                 if (!this._active || cancellable.is_cancelled())
                     break;
-                const identity = await this._resolve(window, cache, cancellable, new Set());
+                const identity = await this._resolve(window, cache, cancellable);
                 if (!this._active || cancellable.is_cancelled() || !this._windows.has(window))
                     continue;
                 this._identities.set(window, validateIdentity(identity));
                 if (this._pendingPlacement.has(window) && identity.kind !== 'unknown')
                     this._placeNewWindow(window, identity);
             }
-            if (this._active) {
-                for (const window of this._windows.keys())
-                    this._enforceWorkspace(window);
-                for (const [window, held] of this._heldActors) {
-                    if (!this._windows.has(window)) {
-                        this._heldActors.delete(window);
-                    } else if (GLib.get_monotonic_time() - held.since > 5000000) {
-                        // Failed identity is never guessed into another VM's workspace.
-                        const workspace = this._wm.append_new_workspace(false, global.get_current_time());
-                        this._moveInternally(window, workspace);
-                        this._pendingPlacement.delete(window);
-                        this._releaseActor(window);
-                        Main.notify('Airlock', 'A window with unverified VM origin was placed in an isolated, neutral workspace.');
-                    }
-                }
-                this._sync();
-                if (this._heldActors.size)
-                    this._queue();
-            }
+            if (this._active && this._cancellable === cancellable && !cancellable.is_cancelled())
+                this._finishScan();
         } catch (error) {
             if (this._active)
                 console.error(`Airlock workspace identity: ${error.message}`);
@@ -1022,26 +874,38 @@ export default class VMWorkspacesExtension extends Extension {
         }
     }
 
-    async _resolve(window, cache, cancellable, seen) {
-        if (seen.has(window) || cancellable.is_cancelled())
-            return UNKNOWN;
-        seen.add(window);
-        const cached = cache.get(window);
-        if (cached)
-            return cached;
-        if (window.get_client_type() === Meta.WindowClientType.WAYLAND)
-            return LOCAL;
-        const xid = /^(0x[0-9a-fA-F]+)\s/.exec(window.get_description())?.[1];
-        if (!xid)
-            return UNKNOWN;
-        cache.watch(window);
-        const identity = await this._read(xid, cancellable);
-        if (identity.kind === 'absent') {
-            const parent = window.get_transient_for();
-            return parent ? this._resolve(parent, cache, cancellable, seen) : UNKNOWN;
+    _finishScan() {
+        for (const window of this._windows.keys())
+            this._enforceWorkspace(window);
+        for (const [window, held] of this._heldActors) {
+            if (!this._windows.has(window)) {
+                this._heldActors.delete(window);
+            } else if (GLib.get_monotonic_time() - held.since > 5000000) {
+                // Failed identity is never guessed into another VM's workspace.
+                const workspace = this._wm.append_new_workspace(false, global.get_current_time());
+                this._moveInternally(window, workspace);
+                this._pendingPlacement.delete(window);
+                this._releaseActor(window);
+                Main.notify('Airlock', 'A window with unverified VM origin was placed in an isolated, neutral workspace.');
+            }
         }
-        cache.remember(window, identity);
-        return identity;
+        this._sync();
+        if (this._heldActors.size)
+            this._queue();
+    }
+
+    async _resolve(window, cache, cancellable) {
+        const lookup = this._lookup(window, cache);
+        let step = lookup.next();
+        while (!step.done) {
+            if (cancellable.is_cancelled())
+                return UNKNOWN;
+            const identity = await this._read(step.value, cancellable);
+            if (cancellable.is_cancelled())
+                return UNKNOWN;
+            step = lookup.next(identity);
+        }
+        return step.value;
     }
 
     _read(xid, cancellable) {
@@ -1050,8 +914,13 @@ export default class VMWorkspacesExtension extends Extension {
                 resolve(UNKNOWN);
                 return;
             }
-            const process = Gio.Subprocess.new([READER, xid],
-                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+            let process;
+            try {
+                process = this._reader(xid);
+            } catch (_error) {
+                resolve(UNKNOWN);
+                return;
+            }
             this._process = process;
             process.communicate_utf8_async(null, cancellable, (source, result) => {
                 if (this._process === process)
@@ -1095,24 +964,7 @@ export default class VMWorkspacesExtension extends Extension {
         this._internalMoves.clear();
         this._cache.clear();
         this._injections?.clear();
-        for (const [box, record] of this._thumbnailBoxes) {
-            box.disconnect(record.destroySignal);
-            box._indicator.style = record.style;
-            box.remove_style_class_name('airlock-workspace-thumbnails');
-        }
-        this._thumbnailBoxes.clear();
-        for (const record of this._overviewActors.values()) {
-            record.actor.disconnect(record.hoverSignal);
-            record.actor.disconnect(record.destroySignal);
-            record.actor.reactive = record.reactive;
-            record.actor.track_hover = record.trackHover;
-            if (!record.small) {
-                record.geometrySource?.disconnectObject(record.border);
-                record.actor._background.style = record.backgroundStyle;
-            }
-            record.border.destroy();
-        }
-        this._overviewActors.clear();
+        this._overview.destroy();
         this._hideTooltip();
         Main.layoutManager.removeChrome(this._tooltip);
         this._tooltip.destroy();
