@@ -1,6 +1,8 @@
 //! Inspect installed commands without executing them or borrowing the builder's command PATH.
 //! Store membership is checked after every symlink, including interpreters and ELF dependencies.
 
+mod units;
+
 use airlock_nix_core::{command::Contract, runtime::process};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
@@ -75,7 +77,7 @@ struct View<'a> {
     // Physical store directory supplied by the caller or image builder.
     physical: &'a Path,
     // Entire object names admitted to this VM's view, excluding neighbouring VM objects.
-    objects: BTreeSet<PathBuf>,
+    objects: &'a BTreeSet<PathBuf>,
 }
 
 /// A runtime-created resource is reported separately from a missing immutable dependency.
@@ -188,7 +190,7 @@ struct Inspector<'a> {
     // External readelf selected by the build recipe, never by an inspected command.
     readelf: &'a Path,
     // Trusted launcher's content digest, identifying renamed or copied native commands.
-    launcher: Vec<u8>,
+    launcher: &'a [u8],
     // Reference binary length avoids hashing unrelated large ELF programs.
     launcher_size: u64,
     // Visited /etc directory identities, preventing recursive alias loops.
@@ -275,52 +277,7 @@ impl Inspector<'_> {
         }
         let bytes = fs::read(&physical)?;
         if bytes.starts_with(b"#!") {
-            let line = bytes
-                .split(|byte| *byte == b'\n')
-                .next()
-                .context("empty shebang")?;
-            let line = std::str::from_utf8(line)?;
-            let interpreter = line[2..]
-                .split_whitespace()
-                .next()
-                .context("missing script interpreter")?;
-            self.executable(Path::new(interpreter), inherited)?;
-            let script = std::str::from_utf8(&bytes)?;
-            self.text(script, inherited)?;
-            for line in script.lines().skip(1) {
-                // Nix makeWrapper uses exec -a "$0" PROGRAM. Tokenization handles
-                // quoted names without evaluating shell expansions or running code.
-                let mut words = shlex::Shlex::new(line.trim());
-                let Some(mut program) = words.next() else {
-                    continue;
-                };
-                if program == "exec" {
-                    while let Some(word) = words.next() {
-                        match word.as_str() {
-                            "-a" => {
-                                words.next();
-                            }
-                            "-c" | "-l" => {}
-                            "--" => {
-                                program = words.next().unwrap_or_default();
-                                break;
-                            }
-                            _ => {
-                                program = word;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if program.starts_with("/nix/store/")
-                    && !program
-                        .chars()
-                        .any(|ch| matches!(ch, '$' | '*' | '?' | '['))
-                {
-                    self.executable(Path::new(&program), inherited)?;
-                }
-            }
-            return Ok(());
+            return self.script(&bytes, inherited);
         }
         ensure!(
             bytes.starts_with(b"\x7fELF"),
@@ -330,44 +287,101 @@ impl Inspector<'_> {
         if metadata.len() == self.launcher_size
             && Sha256::digest(&bytes).as_slice() == self.launcher
         {
-            let mut name = logical
-                .file_name()
-                .context("launcher filename")?
-                .to_os_string();
-            name.push(".json");
-            let (_, contract_path) = self.view.resolve(&logical.with_file_name(name))?;
-            let contract = Contract::read_path(&contract_path)?;
-            self.report.contracts.insert(logical.clone());
-            ensure!(
-                Path::new(&contract.program).is_absolute(),
-                "native command program must be absolute: {}",
-                logical.display()
-            );
-            self.executable(Path::new(&contract.program), inherited)?;
-            for value in &contract.args {
-                // A complete immutable argv path is an installed resource, unlike
-                // optional PATH directories or partial paths inside shell text.
-                let path = value
-                    .split_once('=')
-                    .map_or(value.as_str(), |(_, value)| value);
-                if path.starts_with("/nix/store/")
-                    && !path
-                        .chars()
-                        .any(|ch| ch.is_whitespace() || matches!(ch, '$' | '\'' | '"' | ';'))
-                {
-                    self.view.resolve(Path::new(path))?;
+            self.launcher_contract(&logical, inherited)?;
+        }
+        self.elf(&logical, &physical, inherited)
+    }
+
+    fn script(&mut self, bytes: &[u8], inherited: &[PathBuf]) -> Result<()> {
+        let line = bytes
+            .split(|byte| *byte == b'\n')
+            .next()
+            .context("empty shebang")?;
+        let line = std::str::from_utf8(line)?;
+        let interpreter = line[2..]
+            .split_whitespace()
+            .next()
+            .context("missing script interpreter")?;
+        self.executable(Path::new(interpreter), inherited)?;
+        let script = std::str::from_utf8(bytes)?;
+        self.text(script, inherited)?;
+        for line in script.lines().skip(1) {
+            // Nix makeWrapper uses exec -a "$0" PROGRAM. Tokenization handles
+            // quoted names without evaluating shell expansions or running code.
+            let mut words = shlex::Shlex::new(line.trim());
+            let Some(mut program) = words.next() else {
+                continue;
+            };
+            if program == "exec" {
+                while let Some(word) = words.next() {
+                    match word.as_str() {
+                        "-a" => {
+                            words.next();
+                        }
+                        "-c" | "-l" => {}
+                        "--" => {
+                            program = words.next().unwrap_or_default();
+                            break;
+                        }
+                        _ => {
+                            program = word;
+                            break;
+                        }
+                    }
                 }
-                self.text(value, inherited)?;
             }
-            for value in contract.env.values().chain(contract.prefix_env.values()) {
-                self.text(value, inherited)?;
+            if program.starts_with("/nix/store/")
+                && !program
+                    .chars()
+                    .any(|ch| matches!(ch, '$' | '*' | '?' | '['))
+            {
+                self.executable(Path::new(&program), inherited)?;
             }
         }
+        Ok(())
+    }
 
+    fn launcher_contract(&mut self, logical: &Path, inherited: &[PathBuf]) -> Result<()> {
+        let mut name = logical
+            .file_name()
+            .context("launcher filename")?
+            .to_os_string();
+        name.push(".json");
+        let (_, contract_path) = self.view.resolve(&logical.with_file_name(name))?;
+        let contract = Contract::read_path(&contract_path)?;
+        self.report.contracts.insert(logical.to_path_buf());
+        ensure!(
+            Path::new(&contract.program).is_absolute(),
+            "native command program must be absolute: {}",
+            logical.display()
+        );
+        self.executable(Path::new(&contract.program), inherited)?;
+        for value in &contract.args {
+            // A complete immutable argv path is an installed resource, unlike
+            // optional PATH directories or partial paths inside shell text.
+            let path = value
+                .split_once('=')
+                .map_or(value.as_str(), |(_, value)| value);
+            if path.starts_with("/nix/store/")
+                && !path
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || matches!(ch, '$' | '\'' | '"' | ';'))
+            {
+                self.view.resolve(Path::new(path))?;
+            }
+            self.text(value, inherited)?;
+        }
+        for value in contract.env.values().chain(contract.prefix_env.values()) {
+            self.text(value, inherited)?;
+        }
+        Ok(())
+    }
+
+    fn elf(&mut self, logical: &Path, physical: &Path, inherited: &[PathBuf]) -> Result<()> {
         let output = process::run(
             Command::new(self.readelf)
                 .args(["--wide", "--program-headers", "--dynamic"])
-                .arg(&physical)
+                .arg(physical)
                 .env("LC_ALL", "C"),
             None,
             Some(Duration::from_secs(15)),
@@ -550,226 +564,85 @@ impl Inspector<'_> {
         }
         Ok(())
     }
-
-    /// Apply service drop-in resets before checking commands, then follow actual startup dependencies.
-    fn unit(&mut self, name: &str, required: bool) -> Result<()> {
-        if self.visited_units.contains(name)
-            || name.ends_with(".device")
-            || name.ends_with(".mount")
-        {
-            return Ok(());
-        }
-        let directory = self.view.system.join("etc/systemd/system");
-        let mut found = self.view.resolve(&directory.join(name));
-        if found.is_err()
-            && let Some((prefix, instance)) = name.split_once('@')
-            && let Some((_, suffix)) = instance.rsplit_once('.')
-        {
-            found = self
-                .view
-                .resolve(&directory.join(format!("{prefix}@.{suffix}")));
-        }
-        let (logical, physical) = match found {
-            Ok(value) => value,
-            Err(error)
-                if error
-                    .downcast_ref::<RuntimePath>()
-                    .is_some_and(|path| path.path == Path::new("/dev/null")) =>
-            {
-                return Ok(());
-            }
-            Err(error)
-                if !required
-                    && error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                self.report.deferred.insert(directory.join(name));
-                return Ok(());
-            }
-            Err(error) => return Err(error).with_context(|| format!("startup unit {name}")),
-        };
-        self.visited_units.insert(name.into());
-        ensure!(
-            self.visited_units.len() < 10_000,
-            "too many startup unit dependencies"
-        );
-        let mut files = vec![physical];
-        let canonical = logical
-            .file_name()
-            .and_then(|name| name.to_str())
-            .context("unit filename")?;
-        let mut names = vec![canonical, name];
-        names.sort();
-        names.dedup();
-        for alias in names {
-            let directory = self
-                .view
-                .system
-                .join("etc/systemd/system")
-                .join(format!("{alias}.d"));
-            if let Ok((_, physical)) = self.view.resolve(&directory) {
-                let mut entries = fs::read_dir(physical)?.collect::<std::io::Result<Vec<_>>>()?;
-                entries.sort_by_key(|entry| entry.file_name());
-                for entry in entries {
-                    if entry
-                        .path()
-                        .extension()
-                        .is_some_and(|extension| extension == "conf")
-                    {
-                        files.push(self.view.resolve(&directory.join(entry.file_name()))?.1);
-                    }
-                }
-            }
-        }
-        let mut values: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-        for file in files {
-            for line in fs::read_to_string(file)?.lines() {
-                let Some((key, value)) = line.split_once('=') else {
-                    continue;
-                };
-                let key = key.trim();
-                if key.starts_with("Exec")
-                    || ["Requires", "Wants", "BindsTo", "Requisite"].contains(&key)
-                {
-                    let values = values.entry(key.into()).or_default();
-                    if value.trim().is_empty() {
-                        values.clear();
-                    } else {
-                        values.push(value.trim().to_owned());
-                    }
-                }
-            }
-        }
-        for (key, values) in values {
-            if ["Requires", "Wants", "BindsTo", "Requisite"].contains(&key.as_str()) {
-                for dependency in values.iter().flat_map(|value| value.split_whitespace()) {
-                    if dependency.contains('%') {
-                        self.report.deferred.insert(directory.join(dependency));
-                    } else {
-                        self.unit(dependency, key != "Wants")?;
-                    }
-                }
-            } else if [
-                "ExecStart",
-                "ExecStartPre",
-                "ExecStartPost",
-                "ExecCondition",
-                "ExecStop",
-                "ExecStopPost",
-                "ExecReload",
-            ]
-            .contains(&key.as_str())
-            {
-                for value in values {
-                    let value = value.trim_start_matches(['-', '@', ':', '+', '!']);
-                    let Some(program) = value
-                        .split_whitespace()
-                        .next()
-                        .filter(|value| !value.is_empty())
-                    else {
-                        continue;
-                    };
-                    let program = PathBuf::from(program.trim_matches('"'));
-                    if program.is_absolute() {
-                        self.executable(&program, &[])
-                            .with_context(|| format!("{name} {key}"))?;
-                    } else {
-                        let mut search = vec![self.view.system.join("sw/bin")];
-                        for checked in &self.report.checked {
-                            if checked.ends_with("lib/systemd/systemd") {
-                                search.push(
-                                    checked.parent().context("systemd helper directory")?.into(),
-                                );
-                                search.push(
-                                    checked
-                                        .ancestors()
-                                        .nth(3)
-                                        .context("systemd package")?
-                                        .join("bin"),
-                                );
-                            }
-                        }
-                        let path = search
-                            .iter()
-                            .map(|directory| directory.join(&program))
-                            .find(|path| self.view.resolve(path).is_ok())
-                            .with_context(|| {
-                                format!(
-                                    "{name} {key}: missing service executable {}",
-                                    program.display()
-                                )
-                            })?;
-                        self.executable(&path, &[])?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
-/// Inspect a selected system before publishing its guest closure manifest.
-pub(crate) fn check(
-    system: &Path,
-    paths: &Path,
-    physical: &Path,
-    launcher: &Path,
-    readelf: &Path,
-) -> Result<Report> {
-    let objects: BTreeSet<PathBuf> = fs::read_to_string(paths)?
-        .lines()
-        .map(PathBuf::from)
-        .collect();
-    ensure!(
-        !objects.is_empty()
-            && objects
-                .iter()
-                .all(|path| path.parent() == Some(Path::new("/nix/store"))),
-        "invalid guest store-path inventory"
-    );
-    let mut inspector = Inspector {
-        view: View {
-            system,
-            physical,
+/// Captured evidence shared across system roots, with separate traversal state for each.
+pub(crate) struct Inputs {
+    // Exact set of store objects available to this guest.
+    objects: BTreeSet<PathBuf>,
+    // Identity and size come from one read of the trusted launcher.
+    launcher: [u8; 32],
+    // Skip hashing unrelated files of a different length.
+    launcher_size: u64,
+}
+
+impl Inputs {
+    pub(crate) fn new(paths: &[u8], launcher: &Path) -> Result<Self> {
+        let objects: BTreeSet<_> = std::str::from_utf8(paths)?
+            .lines()
+            .map(PathBuf::from)
+            .collect();
+        ensure!(
+            !objects.is_empty()
+                && objects
+                    .iter()
+                    .all(|path| path.parent() == Some(Path::new("/nix/store"))),
+            "invalid guest store-path inventory"
+        );
+
+        let bytes = fs::read(launcher)?;
+        Ok(Self {
             objects,
-        },
-        readelf,
-        launcher: Sha256::digest(fs::read(launcher)?).to_vec(),
-        launcher_size: fs::metadata(launcher)?.len(),
-        directories: BTreeSet::new(),
-        units: BTreeSet::new(),
-        visited_units: BTreeSet::new(),
-        report: Report {
-            schema: "airlock.boot-preflight.v1",
-            system: system.to_owned(),
-            checked: BTreeSet::new(),
-            contracts: BTreeSet::new(),
-            deferred: BTreeSet::new(),
-            errors: Vec::new(),
-        },
-    };
-    eprintln!("Boot preflight: inspecting {}", system.display());
-    for entry in ["activate", "init"] {
-        if let Err(error) = inspector.executable(&system.join(entry), &[]) {
-            inspector.report.errors.push(format!("{entry}: {error:#}"));
+            launcher: Sha256::digest(&bytes).into(),
+            launcher_size: bytes.len() as u64,
+        })
+    }
+
+    /// Collect failures across all entry points before deciding whether to publish.
+    pub(crate) fn check(&self, system: &Path, physical: &Path, readelf: &Path) -> Report {
+        let mut inspector = Inspector {
+            view: View {
+                system,
+                physical,
+                objects: &self.objects,
+            },
+            readelf,
+            launcher: &self.launcher,
+            launcher_size: self.launcher_size,
+            directories: BTreeSet::new(),
+            units: BTreeSet::new(),
+            visited_units: BTreeSet::new(),
+            report: Report {
+                schema: "airlock.boot-preflight.v1",
+                system: system.to_owned(),
+                checked: BTreeSet::new(),
+                contracts: BTreeSet::new(),
+                deferred: BTreeSet::new(),
+                errors: Vec::new(),
+            },
+        };
+        eprintln!("Boot preflight: inspecting {}", system.display());
+        for entry in ["activate", "init"] {
+            if let Err(error) = inspector.executable(&system.join(entry), &[]) {
+                inspector.report.errors.push(format!("{entry}: {error:#}"));
+            }
         }
-    }
-    if let Err(error) = inspector.etc(&system.join("etc"), Path::new("")) {
-        inspector.report.errors.push(format!("etc: {error:#}"));
-    }
-    for unit in inspector.units.clone() {
-        if let Err(error) = inspector.unit(&unit, true) {
-            inspector.report.errors.push(format!("{unit}: {error:#}"));
+        if let Err(error) = inspector.etc(&system.join("etc"), Path::new("")) {
+            inspector.report.errors.push(format!("etc: {error:#}"));
         }
+        for unit in inspector.units.clone() {
+            if let Err(error) = inspector.unit(&unit, true) {
+                inspector.report.errors.push(format!("{unit}: {error:#}"));
+            }
+        }
+        eprintln!(
+            "Boot preflight: {} commands/libraries, {} native contracts, {} failures",
+            inspector.report.checked.len(),
+            inspector.report.contracts.len(),
+            inspector.report.errors.len()
+        );
+        inspector.report
     }
-    eprintln!(
-        "Boot preflight: {} commands/libraries, {} native contracts, {} failures",
-        inspector.report.checked.len(),
-        inspector.report.contracts.len(),
-        inspector.report.errors.len()
-    );
-    Ok(inspector.report)
 }
 
 /// Emit diagnostic evidence without changing the selected store or any guest filesystem.
@@ -781,13 +654,8 @@ pub(crate) fn run(request: Request) -> Result<()> {
     } else {
         request.launcher
     };
-    let report = check(
-        &request.system,
-        &request.paths,
-        &request.store_root,
-        &launcher,
-        &request.readelf,
-    )?;
+    let inputs = Inputs::new(&fs::read(request.paths)?, &launcher)?;
+    let report = inputs.check(&request.system, &request.store_root, &request.readelf);
     if let Some(path) = request.report {
         fs::write(path, serde_json::to_vec_pretty(&report)?)?;
     }

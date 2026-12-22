@@ -1,5 +1,7 @@
 //! Prepare reproducible VM boot filesystems and closure manifests inside the image builder.
 
+mod root;
+
 use airlock_machine_core::model::guest_store_layout;
 use airlock_nix_core::{
     builder_seed::{BuilderSeed, BuilderSeedInputs, BuilderSeedSchema},
@@ -32,26 +34,7 @@ enum Operation {
     /// Inspect installed entry points against the exact guest store view without executing them.
     Preflight(crate::preflight::Request),
     /// Build the fixed empty-store boot filesystem and its descriptor.
-    Root {
-        /// New derivation output holding the filesystem and manifest.
-        #[arg(long)]
-        out: PathBuf,
-        /// Separate metadata output consumed without copying the filesystem.
-        #[arg(long)]
-        metadata: PathBuf,
-        /// Requested logical filesystem capacity in MiB.
-        #[arg(long)]
-        size_mib: u64,
-        /// Statically linked upstream BusyBox.
-        #[arg(long)]
-        busybox: PathBuf,
-        /// Native early boot initializer.
-        #[arg(long)]
-        init: PathBuf,
-        /// Native storage descriptor writer supplied as a build dependency.
-        #[arg(long)]
-        dom0: PathBuf,
-    },
+    Root(root::Request),
     /// Bind a built Hermit executable to its typed boot provenance.
     HermitArtifact {
         /// Final executable after stripping and removing build references.
@@ -109,18 +92,6 @@ fn run(command: &mut Command) -> Result<()> {
         "image preparation helper failed: {program}",
         program = command.get_program().to_string_lossy()
     );
-    Ok(())
-}
-
-/// Enumerate tree entries without following symlinks; return deterministic relative names.
-fn inventory(root: &Path, directory: &Path, entries: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        entries.push(entry.path().strip_prefix(root)?.to_owned());
-        if entry.file_type()?.is_dir() {
-            inventory(root, &entry.path(), entries)?;
-        }
-    }
     Ok(())
 }
 
@@ -222,164 +193,57 @@ fn builder_seed(
     })
 }
 
+/// Capture once so all selected systems are checked against the exact inventory published.
+fn manifest(
+    out: &Path,
+    paths: &Path,
+    settings: &Path,
+    launcher: Option<&Path>,
+    readelf: &Path,
+) -> Result<()> {
+    let settings: ClosureSettings = airlock_nix_core::state::read_json(settings, 16 * 1024 * 1024)?;
+    fs::create_dir_all(out)?;
+    let bytes = fs::read(paths)?;
+    if let Some(launcher) = launcher {
+        let roots = settings
+            .root_paths
+            .as_deref()
+            .filter(|roots| !roots.is_empty())
+            .context("boot preflight requires at least one system root")?;
+        let inputs = crate::preflight::Inputs::new(&bytes, launcher)?;
+        let reports: Vec<_> = roots
+            .iter()
+            .map(|system| inputs.check(system, Path::new("/nix/store"), readelf))
+            .collect();
+        write_json(
+            &out.join("boot-preflight.json"),
+            &serde_json::to_value(&reports)?,
+        )?;
+        for report in reports {
+            report.require_success()?;
+        }
+    }
+    let count = bytes.split_inclusive(|byte| *byte == b'\n').count();
+    fs::write(out.join("store-paths"), bytes)?;
+    write_json(
+        &out.join("manifest.json"),
+        &serde_json::to_value(ClosureManifest {
+            schema: "airlock.store-closure-manifest.v1",
+            name: settings.name,
+            root_paths: settings.root_paths,
+            store_paths_file: "store-paths",
+            object_count: count,
+            mountpoint: settings.mountpoint,
+            device: settings.device,
+            read_only: true,
+        })?,
+    )
+}
+
 pub(crate) fn main() -> Result<()> {
     match Args::parse().operation {
         Operation::Preflight(request) => crate::preflight::run(request),
-        Operation::Root {
-            out,
-            metadata,
-            size_mib,
-            busybox,
-            init,
-            dom0,
-        } => {
-            ensure!(size_mib > 0, "root filesystem capacity must be positive");
-            let size = size_mib
-                .checked_mul(1024 * 1024)
-                .context("root filesystem capacity overflow")?;
-            let temporary = tempfile::tempdir_in(std::env::current_dir()?)?;
-            let root = temporary.path().join("root");
-            for directory in [
-                "bin",
-                "dev",
-                "etc",
-                "home",
-                "lib/modules",
-                "nix/store",
-                "nix/var/nix/profiles",
-                "proc",
-                "run/qubes",
-                "rw",
-                "sbin",
-                "sys",
-                "tmp",
-                "usr/local",
-                "var/log/qubes",
-            ] {
-                fs::create_dir_all(root.join(directory))?;
-            }
-            fs::create_dir_all(&out)?;
-            symlink("/run", root.join("var/run"))?;
-            fs::copy(busybox, root.join("bin/busybox"))?;
-            fs::set_permissions(root.join("bin/busybox"), Permissions::from_mode(0o555))?;
-            symlink("/bin/busybox", root.join("sbin/modprobe"))?;
-            fs::set_permissions(root.join("nix/store"), Permissions::from_mode(0o555))?;
-            fs::copy(init, root.join("sbin/init"))?;
-            fs::set_permissions(root.join("sbin/init"), Permissions::from_mode(0o555))?;
-            fs::write(
-                out.join("MANAGED_BY_AIRLOCK"),
-                format!(
-                    r#"schema=airlock.nix-closure-root.v1
-contains_store=false
-init=/sbin/init
-store_mountpoint={mountpoint}
-store_device_default={device}
-store_blob_device_default={blob_device}
-store_formats={filesystem}
-"#,
-                    mountpoint = guest_store_layout::MOUNTPOINT,
-                    device = guest_store_layout::DEVICE,
-                    blob_device = guest_store_layout::BLOB_DEVICE,
-                    filesystem = guest_store_layout::FILESYSTEM,
-                ),
-            )?;
-            let mut paths = Vec::new();
-            inventory(&root, &root, &mut paths)?;
-            paths.sort();
-            let mut listing = File::create(out.join("root-files.txt"))?;
-            for path in &paths {
-                writeln!(listing, "./{path}", path = path.display())?;
-            }
-            // touch -h retains symlink identity; fakeroot retains root ownership in mkfs -d.
-            for path in
-                std::iter::once(root.clone()).chain(paths.iter().map(|path| root.join(path)))
-            {
-                run(Command::new("touch")
-                    .args(["-h", "-d", "@1", "--"])
-                    .arg(path))?;
-            }
-            let image = out.join("root.img");
-            File::create(&image)?.set_len(size)?;
-            run(Command::new("fakeroot")
-                .args([
-                    "mkfs.ext4",
-                    "-q",
-                    "-F",
-                    "-L",
-                    "nixroot",
-                    "-U",
-                    "00000000-0000-4000-8000-000000000001",
-                    "-O",
-                    "^has_journal",
-                    "-E",
-                    "hash_seed=00000000-0000-4000-8000-000000000001,lazy_itable_init=0",
-                    "-d",
-                ])
-                .arg(&root)
-                .arg(&image)
-                .env("E2FSPROGS_FAKE_TIME", "1")
-                .env("SOURCE_DATE_EPOCH", "1"))?;
-            let times = temporary.path().join("root-times.debugfs");
-            let mut script = File::create(&times)?;
-            for path in [PathBuf::from("/"), PathBuf::from("/lost+found")]
-                .into_iter()
-                .chain(paths.iter().map(|path| Path::new("/").join(path)))
-            {
-                for field in ["atime", "ctime", "mtime", "crtime"] {
-                    writeln!(
-                        script,
-                        "set_inode_field \"{path}\" {field} 1",
-                        path = path.display()
-                    )?;
-                }
-            }
-            drop(script);
-            run(Command::new("debugfs")
-                .args(["-w", "-f"])
-                .arg(times)
-                .arg(&image)
-                .env("E2FSPROGS_FAKE_TIME", "1")
-                .env("SOURCE_DATE_EPOCH", "1"))?;
-            fs::create_dir_all(&metadata)?;
-            run(Command::new(dom0)
-                .args(["storage", "image", "root-descriptor"])
-                .arg(&image)
-                .arg("--output")
-                .arg(metadata.join("root.json")))?;
-            #[derive(Serialize)]
-            struct ClosureRootLayout {
-                /// Format version of the reproducible root image manifest.
-                schema: &'static str,
-                /// Image filename relative to the output directory.
-                image: &'static str,
-                /// Whether the guest filesystem already contains a Nix store.
-                contains_store: bool,
-                /// Init entry point inside the guest filesystem.
-                init: &'static str,
-                /// Mountpoint for the externally supplied store.
-                store_mountpoint: &'static str,
-                /// Default guest device for the store metadata image.
-                store_device_default: &'static str,
-                /// Default guest device for the store's external file data.
-                store_blob_device_default: &'static str,
-                /// Filesystem formats accepted by this guest image.
-                store_formats: [&'static str; 1],
-            }
-
-            write_json(
-                &out.join("manifest.json"),
-                &serde_json::to_value(ClosureRootLayout {
-                    schema: "airlock.nix-closure-root-image.v1",
-                    image: "root.img",
-                    contains_store: false,
-                    init: "/sbin/init",
-                    store_mountpoint: guest_store_layout::MOUNTPOINT,
-                    store_device_default: guest_store_layout::DEVICE,
-                    store_blob_device_default: guest_store_layout::BLOB_DEVICE,
-                    store_formats: [guest_store_layout::FILESYSTEM],
-                })?,
-            )
-        }
+        Operation::Root(request) => request.build(),
         Operation::HermitArtifact {
             executable,
             identity,
@@ -414,58 +278,31 @@ store_formats={filesystem}
             settings,
             launcher,
             readelf,
-        } => {
-            let settings: ClosureSettings =
-                airlock_nix_core::state::read_json(&settings, 16 * 1024 * 1024)?;
-            fs::create_dir_all(&out)?;
-            if let Some(launcher) = launcher {
-                let roots = settings
-                    .root_paths
-                    .as_deref()
-                    .filter(|roots| !roots.is_empty())
-                    .context("boot preflight requires at least one system root")?;
-                let mut reports = Vec::new();
-                for system in roots {
-                    let report = crate::preflight::check(
-                        system,
-                        &paths,
-                        Path::new("/nix/store"),
-                        &launcher,
-                        &readelf,
-                    )?;
-                    reports.push(report);
-                }
-                write_json(
-                    &out.join("boot-preflight.json"),
-                    &serde_json::to_value(&reports)?,
-                )?;
-                for report in reports {
-                    report.require_success()?;
-                }
-            }
-            let bytes = fs::read(paths)?;
-            let count = bytes.iter().filter(|byte| **byte == b'\n').count();
-            fs::write(out.join("store-paths"), bytes)?;
-            write_json(
-                &out.join("manifest.json"),
-                &serde_json::to_value(ClosureManifest {
-                    schema: "airlock.store-closure-manifest.v1",
-                    name: settings.name,
-                    root_paths: settings.root_paths,
-                    store_paths_file: "store-paths",
-                    object_count: count,
-                    mountpoint: settings.mountpoint,
-                    device: settings.device,
-                    read_only: true,
-                })?,
-            )
-        }
+        } => manifest(&out, &paths, &settings, launcher.as_deref(), &readelf),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Preserve the captured bytes and count an unterminated last inventory entry.
+    #[test]
+    fn closure_manifest_counts_every_record() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = tmp.path().join("paths");
+        let settings = tmp.path().join("settings");
+        let out = tmp.path().join("out");
+        let bytes = b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-one\n/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-two";
+        fs::write(&paths, bytes)?;
+        fs::write(&settings, "{}")?;
+        manifest(&out, &paths, &settings, None, Path::new("unused"))?;
+        assert_eq!(fs::read(out.join("store-paths"))?, bytes);
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("manifest.json"))?)?;
+        assert_eq!(record["object_count"], 2);
+        Ok(())
+    }
 
     /// Hermit build evidence hashes the final executable and binds the supplied source identities.
     #[test]
