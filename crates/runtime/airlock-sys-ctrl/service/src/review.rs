@@ -17,6 +17,7 @@ use airlock_nix_core::{
     },
     state::{OperationLock, StateStore},
 };
+
 mod window;
 
 /// Require the protected approval to match the source and request being checked.

@@ -1,26 +1,23 @@
-use super::records::JobSnapshot;
-use super::{
-    Error, Result, deployment, emit, now, process,
+//! Admit submitted archives and launch one detached review worker at a time.
+use crate::{
+    Result, emit, now,
+    process::{self, user_command},
     protocol::{self, Header},
-    records, report, require,
+    records::{self, JobSnapshot},
+    recovery, repo, report, require, worker,
 };
-use crate::deployment::Completion;
-use crate::{process::user_command, protected::Preparation, recovery, repo, review::Review};
-use airlock_machine_core::controller_job::Outcome;
-
 use airlock_nix_core::{
-    identity::*,
-    job::{JobStatus, JobStatusRequest, StopReason},
-    state::{OperationKind, OperationLock, StateStore},
+    identity::JobId,
+    job::{JobStatusRequest, StopReason},
+    state::{OperationKind, StateStore},
 };
 use clap::{Parser, Subcommand};
-
 use std::{
     fs::File,
     io::Seek,
     process::{Command, ExitCode, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Parser)]
@@ -62,7 +59,7 @@ pub(crate) fn main() -> ExitCode {
 fn run(command: ControllerCommand) -> Result<u8> {
     match command {
         ControllerCommand::Serve => serve(),
-        ControllerCommand::Work { request_id } => work(request_id),
+        ControllerCommand::Work { request_id } => worker::run(request_id),
         ControllerCommand::Retry { request_id } => retry(request_id),
         ControllerCommand::Observe => observe(),
         ControllerCommand::ReviewStatusServe => {
@@ -77,34 +74,6 @@ fn run(command: ControllerCommand) -> Result<u8> {
     }
 }
 
-fn acquire(store: &StateStore, id: Option<&JobId>) -> Result<OperationLock> {
-    let owner = records::owner(
-        if id.is_some() {
-            "Controller review"
-        } else {
-            "Source submission"
-        },
-        if id.is_some() {
-            "Review and build a submitted configuration"
-        } else {
-            "Validate and import proposed machine configuration"
-        },
-        if id.is_some() {
-            OperationKind::Review
-        } else {
-            OperationKind::SourceImport
-        },
-    )?;
-    Ok(store.try_operation(
-        &records::operation_key()?,
-        if let Some(id) = id {
-            owner.with_job(id.clone())
-        } else {
-            owner
-        },
-    )?)
-}
-
 fn serve() -> Result<u8> {
     let caller = std::env::var("QREXEC_REMOTE_DOMAIN").unwrap_or_default();
     require(
@@ -113,7 +82,12 @@ fn serve() -> Result<u8> {
     )?;
 
     let store = records::initialize()?;
-    let lock = acquire(&store, None)?;
+    let owner = records::owner(
+        "Source submission",
+        "Validate and import proposed machine configuration",
+        OperationKind::SourceImport,
+    )?;
+    let lock = store.try_operation(&records::operation_key()?, owner)?;
     recovery::ensure_idle()?;
 
     let mut upload = crate::upload::Upload::new();
@@ -246,121 +220,6 @@ fn wait(id: &JobId) -> Result<u8> {
     }
 }
 
-/// Always release the lease, preserving the primary error when both fail.
-/// Dispatch has already persisted any checked apply receipt.
-fn finish_preparation(
-    outcome: Result<Completion>,
-    release: impl FnOnce() -> Result<()>,
-) -> Result<Option<Outcome>> {
-    let released = release();
-    let completion = outcome?;
-    released.map_err(|error| Error::Message(format!("preparation release failed: {error}")))?;
-    Ok(match completion {
-        Completion::Built(value) => Some(Outcome::Built(*value)),
-        Completion::Planned(value) => Some(Outcome::Planned(*value)),
-        Completion::HandedOff => None,
-    })
-}
-
-/// Controller diagnostics cannot retract an acknowledged deployment.
-fn record_worker_error(store: &StateStore, job: &mut JobSnapshot, error: &Error) -> Result<()> {
-    if job.status() != JobStatus::DeploymentStarted {
-        let reason = match error {
-            Error::Stopped(reason) => *reason,
-            Error::Core(airlock_nix_core::Error::StaleReview) => StopReason::StaleReview,
-            _ => {
-                let detail = error.to_string();
-                if detail.contains("scope_exceeded") {
-                    StopReason::ScopeExceeded
-                } else if detail.contains("stale_review") {
-                    StopReason::StaleReview
-                } else {
-                    StopReason::Failed
-                }
-            }
-        };
-
-        job.stop(reason)?;
-    }
-    let control_error = match error {
-        Error::Remote { details, .. } => Some((**details).clone()),
-        _ => None,
-    };
-    job.record_failure(error.to_string(), control_error);
-    records::save_job(store, job)
-}
-
-fn work(id: JobId) -> Result<u8> {
-    let store = records::initialize()?;
-    let start = Instant::now();
-    let mut lock = loop {
-        match acquire(&store, Some(&id)) {
-            Ok(lock) => break lock,
-            Err(Error::Core(airlock_nix_core::Error::Busy { .. }))
-                if start.elapsed() < Duration::from_secs(30) =>
-            {
-                thread::sleep(Duration::from_millis(100))
-            }
-            Err(e) => return Err(e),
-        }
-    };
-
-    let mut job = records::job(&id)?;
-    require(
-        job.status() == JobStatus::Queued,
-        "controller job has already been started",
-    )?;
-
-    let header = job
-        .request()
-        .cloned()
-        .ok_or_else(|| Error::Message("job request missing".into()))?;
-    header.candidate()?;
-
-    let progress_directory = records::root()?.join("progress").join(id.as_str());
-    let _recording = match airlock_nix_core::runtime::progress::record_to(&progress_directory) {
-        Ok(recording) => Some(recording),
-        Err(error) => {
-            eprintln!("progress recording unavailable: {error}");
-            None
-        }
-    };
-    let result = airlock_nix_core::runtime::progress::phase("request", || {
-        let grant = airlock_nix_core::runtime::progress::phase("awaiting_source_approval", || {
-            let review = Review::begin(&header)?;
-            job.awaiting(review.id().clone())?;
-            records::save_job(&store, &mut job)?;
-            lock.update_phase("awaiting_approval".into())?;
-            review.authorize(&store)
-        })?;
-        job.approved(grant.id())?;
-        records::save_job(&store, &mut job)?;
-        lock.update_phase("building".into())?;
-
-        let preparation =
-            airlock_nix_core::runtime::progress::phase("acquiring_preparation", || {
-                Preparation::start(&grant)
-            })?;
-        let outcome = deployment::execute(&store, &grant, &lock, &mut job);
-        finish_preparation(outcome, || preparation.finish())
-    });
-
-    match result {
-        Ok(pending) => {
-            if let Some(payload) = pending {
-                job.finish_with_result(payload)?;
-                records::save_job(&store, &mut job)?;
-            }
-            lock.update_phase(job.status().as_str().into())?;
-            Ok(0)
-        }
-        Err(error) => {
-            record_worker_error(&store, &mut job, &error)?;
-            Err(error)
-        }
-    }
-}
-
 fn observe() -> Result<u8> {
     let status = process::machine_status()?;
 
@@ -373,58 +232,4 @@ fn observe() -> Result<u8> {
         records::save(&store, "current", &status)?;
     }
     Ok(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use airlock_nix_core::job::Handoff;
-    use serde_json::json;
-
-    use crate::fixtures::approved_apply;
-
-    /// The durable receipt precedes cleanup and survives its failure diagnostic.
-    #[test]
-    fn release_failure_preserves_started_job() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let store = StateStore::initialize(root.path())?;
-        let mut job = approved_apply()?;
-        job.begin_handoff()?;
-        let record = store.record::<JobSnapshot>(
-            records::key(&records::job_key(job.request_id()))?,
-            records::LIMIT,
-        )?;
-        let unit = "airlock-machine-deploy-123-456";
-        let started = Outcome::Started(serde_json::from_value(json!({
-            "unit": unit, "plan": airlock_machine_core::model::Plan::default(),
-        }))?);
-        job.finish_with_result(started)?;
-        records::save_job(&store, &mut job)?;
-        let error = finish_preparation(Ok(Completion::HandedOff), || {
-            assert_eq!(
-                record.read()?.value().unwrap().status(),
-                JobStatus::DeploymentStarted
-            );
-            Err(Error::Message("lost acknowledgement".into()))
-        })
-        .err()
-        .expect("release failed");
-        record_worker_error(&store, &mut job, &error)?;
-
-        let snapshot = record.read()?;
-        let saved = snapshot.value().unwrap();
-        assert_eq!(saved.status(), JobStatus::DeploymentStarted);
-        assert_eq!(saved.handoff(), Some(Handoff::Confirmed));
-        assert_eq!(serde_json::to_value(saved)?["result"]["unit"], unit);
-        let mut missing_receipt = serde_json::to_value(saved)?;
-        missing_receipt["result"] = serde_json::Value::Null;
-        assert!(serde_json::from_value::<JobSnapshot>(missing_receipt).is_err());
-        assert!(
-            saved
-                .failure_message()
-                .unwrap()
-                .contains("lost acknowledgement")
-        );
-        Ok(())
-    }
 }

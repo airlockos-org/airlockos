@@ -24,6 +24,8 @@ mod review;
 
 mod upload;
 
+mod worker;
+
 use airlock_nix_core::runtime::{
     Error, Result, decode, emit, home, now, protocol, report, require,
 };
