@@ -82,6 +82,38 @@ fn native_mapping_keeps_scale_color_and_motion_independent() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn derived_settings_are_owned_only_until_their_inputs_disappear() -> Result<()> {
+    let mut baseline = Settings::with_backend(None, None).capture("sys-gui".parse()?);
+    let wanted = Snapshot {
+        reduced_motion: Setting::Supported(ReducedMotion::Reduce),
+        high_contrast: Setting::Supported(true),
+        ..Snapshot::default()
+    };
+    let next = mapping::plan(&wanted, &baseline, 1, &Assets::empty());
+    assert_eq!(
+        next.managed,
+        [Key::Motion, Key::Animations, Key::Contrast, Key::GtkTheme]
+            .into_iter()
+            .collect()
+    );
+    baseline.managed = next.managed;
+    baseline.values.insert(
+        Key::Animations,
+        settings::Saved {
+            user: Some("true".into()),
+            effective: "true".into(),
+        },
+    );
+    let restored = mapping::plan(&Snapshot::default(), &baseline, 1, &Assets::empty());
+    assert!(restored.managed.is_empty());
+    assert_eq!(restored.settings[&Key::Animations].as_deref(), Some("true"));
+    baseline.managed = restored.managed;
+    let settled = mapping::plan(&Snapshot::default(), &baseline, 1, &Assets::empty());
+    assert!(!settled.settings.contains_key(&Key::Animations));
+    Ok(())
+}
+
 /// Readiness belongs to the current binding and has a finite degraded fallback even with no agent.
 #[test]
 fn readiness_is_optional_bound_to_configuration_and_bounded() -> Result<()> {
