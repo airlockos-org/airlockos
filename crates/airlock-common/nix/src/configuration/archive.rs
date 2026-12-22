@@ -1,6 +1,15 @@
 //! Candidate manifests, staging outcomes and vault archive evidence.
 
-use super::*;
+use super::{
+    SubmittedConfiguration, ValidationRecord, invalid, optional_revision, references, vault,
+};
+use crate::{
+    Result,
+    admission::CheckStatus,
+    identity::{ConfigurationHash, GitRevision},
+};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// Candidate manifest shared by staging, the vault, the validator, and dom0.
 #[derive(Debug, Deserialize, Serialize)]

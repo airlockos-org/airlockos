@@ -276,3 +276,60 @@ fn candidate_reads_preserve_exact_bytes_and_reject_redirected_or_oversized_membe
         Err(airlock_nix_core::Error::RecordTooLarge { .. })
     ));
 }
+
+#[test]
+fn resolution_changes_only_declared_source_fields_and_requires_explicit_clearance() {
+    let candidate = || {
+        let (submitted, mut record, mut raw, actual) = evidence();
+        let mut host = system();
+        host["dom0"]["profile"] = json!({
+            "source_ref":{"attr":"profile"}, "extension":{"preserved":true}
+        });
+        let mut guests = topology();
+        guests["templates"] =
+            json!({"direct":{"source":"original"}, "built":{"source_ref":{"attr":"vm"}}});
+        raw.system = serde_json::to_vec(&host).unwrap();
+        raw.topology = serde_json::to_vec(&guests).unwrap();
+        let hashes = record.artifacts.as_mut().unwrap();
+        hashes.system = content_hash(&raw.system);
+        hashes.topology = content_hash(&raw.topology);
+        ValidatedConfiguration::check(&submitted, record, raw, actual).unwrap()
+    };
+    let updates = [
+        SourceUpdate {
+            location: SourceLocation::Host("dom0.profile"),
+            source: "/resolved/profile".into(),
+        },
+        SourceUpdate {
+            location: SourceLocation::Template("built".into()),
+            source: "/resolved/guest".into(),
+        },
+    ];
+    let sealed = candidate().resolved(&updates).unwrap();
+    for defect in ["missing-clear", "empty", "extension", "direct"] {
+        let mut host: Value = serde_json::from_slice(sealed.system_bytes()).unwrap();
+        let mut guests: Value = serde_json::from_slice(sealed.topology_bytes()).unwrap();
+        let profile = &mut host["dom0"]["profile"];
+        match defect {
+            "missing-clear" => {
+                profile.as_object_mut().unwrap().remove("source_ref");
+            }
+            "empty" => profile["source"] = json!(""),
+            "extension" => profile["extension"]["preserved"] = json!(false),
+            "direct" => guests["templates"]["direct"]["source"] = json!("substituted"),
+            _ => unreachable!(),
+        }
+        let host = serde_json::to_vec(&host).unwrap();
+        let guests = serde_json::to_vec(&guests).unwrap();
+        let record = ResolutionRecord {
+            schema: ResolutionSchema::V1,
+            input: sealed.record().input.clone(),
+            topology: content_hash(&guests),
+            system: content_hash(&host),
+        };
+        assert!(
+            ResolvedConfiguration::restore(candidate(), record, guests, host).is_err(),
+            "accepted {defect}"
+        );
+    }
+}

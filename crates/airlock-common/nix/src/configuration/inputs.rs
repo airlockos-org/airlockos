@@ -1,6 +1,11 @@
 //! Pinned inputs and their projection into the evaluation environment.
 
-use super::*;
+use crate::{
+    identity::{GitRevision, LockHash},
+    store_path::StoreArtifact,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 crate::wire::string_enum! {
     /// Format of the pinned flake input manifest placed in the builder image.
@@ -112,7 +117,7 @@ pub struct ConfigurationInputs {
     /// Supported input archive format.
     pub schema: ConfigurationInputsSchema,
     /// Exact locations of the transmitted input roots or their child directories.
-    pub inputs: BTreeMap<String, crate::store_path::StoreArtifact>,
+    pub inputs: BTreeMap<String, StoreArtifact>,
 }
 
 /// Named outputs from the legacy Nix expression that produces input sources.
@@ -120,15 +125,15 @@ pub struct ConfigurationInputs {
 #[serde(rename_all = "camelCase")]
 pub struct EvaluatedInputs {
     /// Nixpkgs source selected for the configuration.
-    nixpkgs: crate::store_path::StoreArtifact,
+    nixpkgs: StoreArtifact,
     /// Legacy Nixpkgs source carrying the supported libvirt version.
-    nixpkgs_libvirt105: crate::store_path::StoreArtifact,
+    nixpkgs_libvirt105: StoreArtifact,
     /// Upstream NixOS Qubes source.
-    nixos_qubes: crate::store_path::StoreArtifact,
+    nixos_qubes: StoreArtifact,
     /// Shared Airlock support library source.
-    airlock_support: crate::store_path::StoreArtifact,
+    airlock_support: StoreArtifact,
     /// Optional Airlock application authoring source in older inputs.
-    airlock_apps: Option<crate::store_path::StoreArtifact>,
+    airlock_apps: Option<StoreArtifact>,
 }
 
 impl From<EvaluatedInputs> for ConfigurationInputs {

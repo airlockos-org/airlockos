@@ -1,6 +1,18 @@
 //! Validator wire evidence and its binding to independently measured artifacts.
 
-use super::*;
+use super::{CandidateManifest, file_hash, invalid};
+use crate::{
+    Result,
+    admission::CheckStatus,
+    identity::{ConfigurationHash, GitRevision},
+};
+use airlock_machine_planning::validation as verified;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 /// Mandatory successful checks, in the order used by the independent completeness specification.
 pub const REQUIRED_CHECKS: [CheckKind; 11] = [
@@ -320,7 +332,7 @@ impl ConfigurationIdentity {
 }
 
 impl ValidationRecord {
-    /// Read the claimed content identity; only [`ValidatedConfiguration::check`] authenticates it.
+    /// Read the claimed content identity; only [`super::ValidatedConfiguration::check`] authenticates it.
     pub fn identity(&self) -> Result<ConfigurationIdentity> {
         let artifacts = self
             .artifacts
@@ -337,9 +349,7 @@ impl ValidationRecord {
             prepared: self.prepared_source.as_ref().map(|p| p.sha256.clone()),
         })
     }
-}
 
-impl ValidationRecord {
     /// Bind the declared results to the independent measurements of this submission.
     pub(super) fn authenticate(
         &self,

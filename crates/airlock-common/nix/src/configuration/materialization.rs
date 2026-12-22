@@ -1,6 +1,10 @@
 //! Materialized guest source descriptors and their validated projection.
 
-use super::*;
+use super::topology;
+use crate::{Error, Result, identity::GuestName};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Fixed outcome describing the Linux domains whose sources were materialized.
 #[derive(Deserialize, Serialize)]
