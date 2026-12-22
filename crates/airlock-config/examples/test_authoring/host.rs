@@ -2,6 +2,21 @@
 
 use super::*;
 
+/// Qubes joins policy packages into one directory, so inspect the exact installed destination.
+pub(super) fn policy_text(lib: &NixValue, config: &NixValue, file: &str) -> NixValue {
+    let destination = format!("/etc/qubes/policy.d/{file}");
+    lib.clone()
+        .select("findFirst")
+        .call(NixValue::function(|package| {
+            package
+                .attr_or("destination", "")
+                .equals(destination.clone())
+        }))
+        .call(NixValue::builtin("throw").call(format!("missing policy package for {destination}")))
+        .call(config.clone().select("virtualisation.qubes.packages"))
+        .select("text")
+}
+
 /// Describe the host evaluation boundary using caller-supplied source trees.
 pub(super) fn expression() -> NixValue {
     NixValue::function_attrs(
@@ -143,40 +158,17 @@ fn host_expression_2(bindings_2: NixValue, arguments_1: NixValue) -> NixValue {
                 let when_false = {
                     let when_false = {
                         let when_true = {
-                            let field_gui = arguments_1
-                                .clone()
-                                .select("lib")
-                                .clone()
-                                .select_segments(["findFirst"])
-                                .call(NixValue::function(|p| {
-                                    p.clone().attr_or("destination", NixValue::from("")).equals(
-                                        NixValue::from(
-                                            "/etc/qubes/policy.d/50-airlock-sys-gui.policy",
-                                        ),
-                                    )
-                                }))
-                                .call(
-                                    NixValue::builtin("throw")
-                                        .call(NixValue::from("missing GUI policy")),
-                                )
-                                .call(bindings_2.clone().select("cfg").clone().select_segments([
-                                    "virtualisation",
-                                    "qubes",
-                                    "packages",
-                                ]))
-                                .select_segments(["text"]);
-
+                            let lib = arguments_1.clone().select("lib");
+                            let config = bindings_2.clone().select("cfg");
                             NixValue::record([
                                 (
                                     "capture",
-                                    bindings_2.clone().select("cfg").clone().select_segments([
-                                        "environment",
-                                        "etc",
-                                        "qubes/policy.d/45-airlock-screen-capture.policy",
-                                        "text",
-                                    ]),
+                                    policy_text(&lib, &config, "45-airlock-screen-capture.policy"),
                                 ),
-                                ("gui", field_gui),
+                                (
+                                    "gui",
+                                    policy_text(&lib, &config, "50-airlock-sys-gui.policy"),
+                                ),
                             ])
                         };
 

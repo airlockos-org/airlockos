@@ -27,36 +27,11 @@ fn physical_expression_body(
 ) -> NixValue {
     {
         let field_normal = {
-            // Physical Qubes owns policy.d as one joined directory, populated by policy packages.
-            let capture_policy = arguments_1
-                .clone()
-                .select_segments(["lib", "findFirst"])
-                .call(NixValue::function(|package| {
-                    package
-                        .attr_or("destination", "")
-                        .equals("/etc/qubes/policy.d/45-airlock-screen-capture.policy")
-                }))
-                .call(NixValue::builtin("throw").call("missing physical capture policy package"))
-                .call(
-                    normal
-                        .clone()
-                        .select_segments(["virtualisation", "qubes", "packages"]),
-                );
-
-            let diagnostic_policy = arguments_1
-                .clone()
-                .select_segments(["lib", "findFirst"])
-                .call(NixValue::function(|package| {
-                    package
-                        .attr_or("destination", "")
-                        .equals("/etc/qubes/policy.d/44-airlock-diagnostics.policy")
-                }))
-                .call(NixValue::builtin("throw").call("missing physical diagnostic policy package"))
-                .call(
-                    normal
-                        .clone()
-                        .select_segments(["virtualisation", "qubes", "packages"]),
-                );
+            let lib = arguments_1.clone().select("lib");
+            let capture_policy =
+                host::policy_text(&lib, &normal, "45-airlock-screen-capture.policy");
+            let diagnostic_policy =
+                host::policy_text(&lib, &normal, "44-airlock-diagnostics.policy");
 
             let policy_directory_conflicts = arguments_1
                 .clone()
@@ -141,8 +116,8 @@ fn physical_expression_body(
                         "script",
                     ]),
                 ),
-                ("capturePolicy", capture_policy.select("text")),
-                ("diagnosticPolicy", diagnostic_policy.select("text")),
+                ("capturePolicy", capture_policy),
+                ("diagnosticPolicy", diagnostic_policy),
                 ("policyDirectoryConflicts", policy_directory_conflicts),
                 (
                     "release",
