@@ -1,5 +1,8 @@
-//! Snapshot machine source and emit a complete, inspectable Nix input in an ignored build directory.
-//! Preparation never evaluates Nix or authorizes a build or deployment.
+//! Capture indexed machine sources, emit generated artifacts and lease the resulting tree.
+//!
+//! [`prepare_leased`] and [`reuse_leased`] use Git and file inventories without running Nix.
+//! [`components`] captures evaluation inputs only after approval. [`component_build`]
+//! runs the evaluator and rechecks each realized output before recording completion.
 
 pub mod cache;
 
@@ -9,30 +12,29 @@ pub mod component_build;
 
 mod compiler;
 
+mod crates;
+
 mod machine;
 
 mod packaged;
-
-pub use compiler::compile;
-pub use machine::run_machine;
-
-mod crates;
 
 mod source;
 
 mod tree;
 
-use airlock_nix_core::configuration::PreparedSourceReceipt;
-use source::snapshot;
-use tree::{Inventory, digest, mirror};
+pub use compiler::compile;
+pub use machine::run_machine;
 
+use airlock_nix_core::configuration::PreparedSourceReceipt;
 use sha2::{Digest, Sha256};
+use source::snapshot;
 use std::{
     error::Error,
     fs,
     path::{Path, PathBuf},
     process::Command,
 };
+use tree::{Inventory, digest, mirror};
 
 /// Errors from source capture, Rust compilation or artifact publication.
 type Result<T> = std::result::Result<T, Box<dyn Error>>;

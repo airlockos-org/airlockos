@@ -11,24 +11,29 @@ use rusix::{IntoRusixValue, nixos::NixosModule};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod access;
+
 mod declare;
+
 mod error;
-mod role;
-mod snapshot;
 
-pub use snapshot::{HostSnapshot, MachineSnapshot, VmSnapshot};
-
-pub use role::*;
-
-pub(crate) use access::DiagnosticGrants;
 mod freeze;
+
+mod role;
+
+mod snapshot;
 
 #[cfg(doctest)]
 mod type_constraints;
 
+pub(crate) use access::DiagnosticGrants;
 use airlock_machine_core::settings::Grant;
 pub use airlock_machine_core::settings::SettingsRead;
 pub use error::AuthoringError;
+pub use role::{
+    Assistant, Command, Controller, Firewall, Gui, GuiDisplay, Isolated, NetworkDriver, Personal,
+    ProvidesNetwork, Role, UsesGui,
+};
+pub use snapshot::{HostSnapshot, MachineSnapshot, VmSnapshot};
 
 /// Editable native firewall resource settings, validated before topology generation.
 pub use airlock_firewall_parameters::Document as FirewallParameters;
@@ -292,7 +297,7 @@ impl VmHandle<Gui> {
 
 /// Internal reference retaining the exact VM declaration used by a typed connection.
 #[derive(Clone)]
-pub(crate) struct VmReference {
+struct VmReference {
     /// Keeps the referenced VM alive even before it is registered with a machine.
     definition: Rc<VmDefinition>,
 }

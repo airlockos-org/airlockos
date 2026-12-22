@@ -1,69 +1,83 @@
 //! Author, validate and compile connected Airlock machines through Rusix.
-//! Rust assembles the machine; NixOS evaluates its modules and deferred build recipes.
+//!
+//! Declare VMs with [`model::Vm`], register their dependencies with [`model::Machine::add`]
+//! and call [`model::Machine::finish`] to validate the graph and freeze permissions.
+//! Changes to handles after that point apply only to later snapshots.
+//!
+//! [`generate`] produces deferred VM factories and host composition from the snapshot.
+//! [`export_snapshot`] also writes diagnostic maps for inspection. Use [`export_installation`]
+//! for the smaller set of expressions consumed by a system build.
+//!
+//! [`preparation::prepare_leased`] checks the checkout again after emission and protects the
+//! published tree from cleanup. Building components is a separate operation. A prepared
+//! tree or a successful build does not authorize deployment.
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
-mod assembly;
-
-mod nixos;
-
-mod boot_units;
-
-mod qrexec_routes;
-
-mod network_routes;
-
-mod commands;
-
 pub mod components;
-
-mod firewall;
-
-mod host;
-
-mod inputs;
-
-mod input;
-
-mod dev_terminal;
-
-mod topology;
-
-mod system_plan;
 
 pub mod inspection;
 
-mod lowering;
-
-mod packages;
-
-mod image;
-
-mod flakes;
-
-pub mod runtime;
+pub mod model;
 
 pub mod preparation;
 
 pub mod profiles;
 
-pub mod model;
+pub mod review;
+
+pub mod runtime;
+
+mod assembly;
+
+mod boot_units;
+
+mod commands;
+
+mod dev_terminal;
 
 mod displays;
 
-mod release;
+mod export;
 
-pub mod review;
+mod firewall;
 
-mod vm_modules;
-
-mod vm_build;
+mod flakes;
 
 mod hermit_build;
 
+mod host;
+
+mod image;
+
+mod input;
+
+mod inputs;
+
+mod lowering;
+
+mod network_routes;
+
+mod nixos;
+
+mod packages;
+
+mod qrexec_routes;
+
+mod release;
+
+mod system_plan;
+
+mod topology;
+
 mod vm;
 
+mod vm_build;
+
+mod vm_modules;
+
+pub use export::{export, export_installation, export_machine, export_snapshot};
 use rusix::{IntoConfig, interop::PackageFunction};
 use std::path::Path;
 
@@ -126,10 +140,6 @@ pub fn desktop_module() -> Result<rusix::nixos::NixosArtifact, String> {
     crate::compile_module(&components::desktop::module())
         .map_err(|diagnostic| diagnostic.render(Path::new(".")))
 }
-
-mod export;
-
-pub use export::{export, export_installation, export_machine, export_snapshot};
 
 /// Compile the nested bootstrap machine with factories indexed by VM identity.
 pub fn bootstrap_configuration() -> Result<rusix::Generated, Box<dyn std::error::Error>> {
