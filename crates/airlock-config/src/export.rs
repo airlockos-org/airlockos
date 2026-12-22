@@ -60,10 +60,7 @@ impl Export {
             .map_err(|diagnostic| diagnostic.render(Path::new(".")))?;
         std::fs::write(output.join(format!("{name}.nix")), &artifact.module.source)?;
         if matches!(self, Self::Inspection) {
-            std::fs::write(
-                output.join(format!("{name}.json")),
-                serde_json::to_vec_pretty(&artifact)?,
-            )?;
+            write_metadata(&output.join(format!("{name}.json")), &artifact)?;
         }
         Ok(())
     }
@@ -106,16 +103,13 @@ fn write_snapshot(
             screen_capture: &'a [airlock_machine_core::services::CaptureConnection],
         }
 
-        std::fs::write(
-            output.join("connections.json"),
-            serde_json::to_vec_pretty(&Connections {
+        write_metadata(
+            &output.join("connections.json"),
+            &Connections {
                 screen_capture: machine.capture_connections(),
-            })?,
+            },
         )?;
-        std::fs::write(
-            output.join("default.json"),
-            serde_json::to_vec_pretty(&generated)?,
-        )?;
+        write_metadata(&output.join("default.json"), &generated)?;
     }
 
     Ok(())
@@ -155,5 +149,19 @@ pub fn export_machine(
     preparation::components::export(physical, directory, "usb-lab")?;
     preparation::components::export(&qemu, directory, "qemu-lab")?;
 
+    Ok(())
+}
+
+/// Diagnostic source maps can exceed a gigabyte. Stream them into the staging directory
+/// and surface the final buffered write error before returning a successful export.
+fn write_metadata(
+    path: &Path,
+    value: &impl serde::Serialize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufWriter, Write};
+
+    let mut writer = BufWriter::new(std::fs::File::create(path)?);
+    serde_json::to_writer_pretty(&mut writer, value)?;
+    writer.flush()?;
     Ok(())
 }
