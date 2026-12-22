@@ -58,6 +58,15 @@ enum Publication {
         Snapshot),
 }
 
+/// Broad observations that can close more than one source gate.
+#[derive(Clone, Copy)]
+enum Invalidation {
+    /// Removing the policy tree requires fresh completion markers for every source.
+    Reset,
+    /// A mapping write can invalidate translation before a policy reload.
+    Mappings,
+}
+
 /// One native source membership and its independently published policy.
 struct Slot {
     /// Exact normalized address from the current complete membership projection.
@@ -452,6 +461,53 @@ impl View {
         true
     }
 
+    /// Visit each current member exactly once. Mapping changes leave supported
+    /// members (including their revision history) untouched. A repair alone
+    /// cannot reopen a blocked member without another policy completion write.
+    fn invalidate(&mut self, cache: &Cache, event: Invalidation)
+        requires old(self).valid(), cache.valid(), old(self).phase() == Phase::Synchronized,
+        ensures final(self).valid(), final(self).phase() == old(self).phase(),
+            final(self).revision() == old(self).revision(), final(self).config == old(self).config,
+            final(self).network_revision == old(self).network_revision,
+            final(self).slots@.len() == old(self).slots@.len(),
+            event is Reset ==> final(self).all_waiting(),
+            forall|j: int| 0 <= j < final(self).slots@.len() ==>
+                Self::invalidated(old(self).slots@[j], final(self).slots@[j], event, *cache, old(self).config, old(self).generation),
+    {
+        let mut i = 0;
+        while i < self.slots.len()
+            invariant self.valid(), cache.valid(), self.phase == Phase::Synchronized,
+                self.config == old(self).config, self.network_revision == old(self).network_revision,
+                self.generation == old(self).generation,
+                i <= self.slots.len() == old(self).slots@.len(),
+                forall|j: int| i <= j < self.slots@.len() ==> self.slots@[j] == old(self).slots@[j],
+                forall|j: int| 0 <= j < i ==>
+                    Self::invalidated(old(self).slots@[j], self.slots@[j], event, *cache, self.config, self.generation),
+            decreases self.slots.len()-i,
+        {
+            match event {
+                Invalidation::Reset => self.publish(i, Publication::Waiting),
+                Invalidation::Mappings => match &self.config {
+                    Some(config) if !policy::mapping_supported(cache, &self.slots[i].source, config) => {
+                        self.publish(i, Publication::Blocked(Rejection::Mapping));
+                    }
+                    _ => (),
+                },
+            }
+            i += 1;
+        }
+    }
+
+    /// Exact per-source effect, including the history used to reject queued output.
+    closed spec fn invalidated(before: Slot, after: Slot, event: Invalidation, cache: Cache, config: Option<Config>, generation: u64) -> bool {
+        match event {
+            Invalidation::Reset => after == (Slot { source: before.source, publication: Publication::Waiting, changed_at: generation }),
+            Invalidation::Mappings => if config.is_some() && !policy::mapping_valid(cache, before.source, config.unwrap()) {
+                after == (Slot { source: before.source, publication: Publication::Blocked(Rejection::Mapping), changed_at: generation })
+            } else { after == before },
+        }
+    }
+
     /// Apply one exact local watch observation after its native mutation was
     /// committed to the private replica. A source's first descendant mutation
     /// blocks it before another packet operation; only a live empty root WRITE
@@ -463,6 +519,7 @@ impl View {
             !accepted ==> final(self).phase() == Phase::Lost,
             accepted == (old(self).phase() == Phase::Synchronized && old(self).revision() < u64::MAX),
             accepted ==> final(self).phase() == Phase::Synchronized && final(self).revision() == old(self).revision()+1,
+            accepted && removed && (key@ == b"/"@ || key@ == b"/qubes-firewall/"@) ==> final(self).all_waiting(),
             accepted ==> (forall|source: Ip, end: int| policy::source_path(key@, source, end) ==>
                 ((removed || end < key@.len()) ==> !final(self).has_complete(source))
                     && ((!removed && end == key@.len()) ==> final(self).has_complete(source) == (
@@ -476,50 +533,15 @@ impl View {
         if !matches!(self.phase, Phase::Synchronized) { self.disconnect(); return false; }
         if !self.advance() { return false; }
         let ghost plain = !network_key(key@) && !mapping_key(key@) && key@.len() > 16;
-        if configuration_key(key) || (removed && *key == *b"/".as_slice()) { self.configuration(cache); }
-        if removed && (*key == *b"/".as_slice() || *key == *b"/qubes-firewall/".as_slice()) {
-            proof {
-                if key@.len() == 1 { assert(key@ =~= b"/"@); }
-                else { assert(key@ =~= b"/qubes-firewall/"@); }
-            }
-            let mut i = 0;
-            while i < self.slots.len()
-                invariant self.valid(), cache.valid(), self.phase == Phase::Synchronized,
-                    key@ == b"/"@ || key@ == b"/qubes-firewall/"@,
-                    old(self).phase() == Phase::Synchronized, self.generation == old(self).revision()+1,
-                    plain == (!network_key(key@) && !mapping_key(key@) && key@.len() > 16),
-                    plain ==> self.slots@ == old(self).slots@,
-                    i <= self.slots.len() <= 2*MAX_CLIENTS,
-                decreases self.slots.len()-i,
-            {
-                self.publish(i, Publication::Waiting);
-                i += 1;
-            }
+        let reset = removed && *key == *b"/".as_slice();
+        if configuration_key(key) || reset { self.configuration(cache); }
+        if reset || (removed && *key == *b"/qubes-firewall/".as_slice()) {
+            self.invalidate(cache, Invalidation::Reset);
+        } else if key.starts_with(b"/mapped-ip/") {
+            proof { assert(key@.subrange(0, 11) =~= b"/mapped-ip/"@); }
+            self.invalidate(cache, Invalidation::Mappings);
         }
-        let mapped = key.starts_with(b"/mapped-ip/");
-        proof { if mapped { assert(key@.subrange(0, 11) =~= b"/mapped-ip/"@); } assert(mapped == mapping_key(key@)); }
-        if mapped {
-            // Native map changes occur before upstream completion on attachment.
-            // Do not retain an old translation decision across those writes.
-            let mut i = 0;
-            while i < self.slots.len()
-                invariant self.valid(), cache.valid(), self.phase == Phase::Synchronized,
-                    mapping_key(key@),
-                    old(self).phase() == Phase::Synchronized, self.generation == old(self).revision()+1,
-                    plain == (!network_key(key@) && !mapping_key(key@) && key@.len() > 16),
-                    plain ==> self.slots@ == old(self).slots@,
-                    i <= self.slots.len() <= 2*MAX_CLIENTS,
-                decreases self.slots.len()-i,
-            {
-                match &self.config {
-                    Some(config) if !policy::mapping_supported(cache, &self.slots[i].source, config) => {
-                        self.publish(i, Publication::Blocked(Rejection::Mapping));
-                    }
-                    _ => (),
-                }
-                i += 1;
-            }
-        }
+
         let path = match Path::parse(key) { Some(value) => value, None => return true };
         proof {
             assert(key@.len() > 16);

@@ -186,3 +186,33 @@ fn dns_query_tracks_its_source_instead_of_every_publication() {
     engine.dns.tick(&view, 3, &mut engine.random);
     assert!(engine.dns.pending.is_none());
 }
+
+/// Unsupported translation closes its owner immediately. A repair still needs
+/// fresh publication, while deleting the policy tree closes every member.
+#[test]
+fn mapping_repair_needs_republication_and_tree_removal_revokes_all() {
+    let (mut cache, mut view) = configured();
+    resolve(&mut view, 0, 100);
+    let unaffected = Ip::from_ipv4([10, 137, 0, 8]);
+    let mapped = Ip::from_ipv4([10, 137, 0, 9]);
+    let key = "/mapped-ip/10.137.0.9/visible-ip";
+    let before = view.generation();
+    assert!(view.policy(&mapped).is_some());
+    write(&mut cache, &mut view, key, "10.137.0.10");
+    assert!(view.policy(&mapped).is_none());
+    assert!(!view.source_unchanged(&mapped, before));
+    write(&mut cache, &mut view, key, "10.137.0.9");
+    assert!(view.policy(&mapped).is_none());
+    write(&mut cache, &mut view, "/qubes-firewall/10.137.0.9", "");
+    assert!(view.policy(&mapped).is_some());
+    assert!(view.source_unchanged(&unaffected, before));
+    assert!(view.policy(&unaffected).is_some());
+
+    let key = b"/qubes-firewall/";
+    assert!(cache.remove(key) > 0);
+    assert!(view.changed(&cache, key, true));
+    for source in [mapped, unaffected] {
+        assert!(view.policy(&source).is_none());
+        assert!(!view.source_unchanged(&source, before));
+    }
+}
