@@ -187,11 +187,25 @@ fn assistant_workspace_uses_existing_management_interfaces() -> Result<()> {
         );
     }
     includes(&report["intro"], "~/airlockos-machine");
-    for action in ["plan", "apply", "status", "verify", "resume", "rollback"] {
+    for action in ["plan", "apply", "review-status", "status"] {
         includes(
             &report["instructions"],
             &format!("airlock machine {action}"),
         );
+    }
+    // The guest control RPC only admits observations. Both installed guides
+    // must direct verification and recovery to the operator in dom0.
+    for field in ["instructions", "operations"] {
+        for action in ["verify", "resume", "rollback"] {
+            includes(
+                &report[field],
+                &format!("sudo airlock-dom0-service {action}"),
+            );
+            assert!(
+                !text(&report[field]).contains(&format!("airlock machine {action}")),
+                "{field} directs the guest to perform {action}"
+            );
+        }
     }
     Ok(())
 }
