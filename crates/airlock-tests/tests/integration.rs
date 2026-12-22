@@ -17,7 +17,7 @@ mod preflight;
 #[path = "native/journal.rs"]
 mod journal;
 
-#[path = "native/storage.rs"]
+#[path = "native/storage/mod.rs"]
 mod storage;
 
 #[path = "native/input.rs"]
@@ -86,7 +86,7 @@ mod window_identity;
 #[path = "native/workspace.rs"]
 mod workspace;
 
-#[path = "native/storage_integrity.rs"]
+#[path = "native/storage_integrity/mod.rs"]
 mod storage_integrity;
 
 #[path = "native/host_store.rs"]

@@ -1,6 +1,7 @@
 //! Private machine state and inert Qubes peers for whole-machine transaction tests.
 
 use super::*;
+pub use crate::common::read_json as read;
 use std::{
     io::{Read, Write},
     os::unix::net::UnixListener,
@@ -79,11 +80,6 @@ pub fn save(path: impl AsRef<Path>, value: &Value) -> Result<()> {
     fs::create_dir_all(path.parent().context("fixture parent")?)?;
     fs::write(path, serde_json::to_vec(value)?)?;
     Ok(())
-}
-
-/// Decode a completed artifact rather than reaching into the coordinator's private Rust types.
-pub fn read(path: impl AsRef<Path>) -> Result<Value> {
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
 /// One disposable root contains both releases, Qubes replies, host tools and namespace mount sources.
@@ -460,6 +456,16 @@ impl Machine {
         let identity = context["request_id"].as_str().unwrap();
         self.run(&["review-bind", identity, &self.candidate], None, true)?;
         Ok(identity.to_owned())
+    }
+
+    /// Apply only the fixture candidate, leaving approval and expected-state checks to the scenario.
+    pub fn apply_candidate(&self, success: bool) -> Result<Value> {
+        self.run(&["apply", &self.candidate], None, success)
+    }
+
+    /// Reconcile the same foreground scope for initial boot, reuse and rejection tests.
+    pub fn setup_gui(&self, success: bool) -> Result<Value> {
+        self.run(&["boot-setup", "--gui", SETUP, "--apply"], None, success)
     }
 
     /// Read exact helper argument arrays to distinguish activation from read-only validation.

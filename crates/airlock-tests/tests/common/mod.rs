@@ -196,3 +196,8 @@ pub fn contract_argument(contract: &mut serde_json::Value, name: &str, value: &s
         .context("native option value")? = value.into();
     Ok(())
 }
+
+/// Decode a completed artifact without depending on the producing service's private types.
+pub fn read_json(path: impl AsRef<Path>) -> Result<serde_json::Value> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}

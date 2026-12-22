@@ -93,14 +93,11 @@ pub(super) fn mixed() -> Result<Machine> {
 fn namespace_mixed_hermit_failure_recovers_through_the_checked_plan() -> Result<()> {
     for recovery in ["resume", "rollback"] {
         let mut machine = mixed()?;
-        error(
-            &machine.run(&["apply", &machine.candidate], None, false)?,
-            "human-approved",
-        );
+        error(&machine.apply_candidate(false)?, "human-approved");
         machine.approve(None)?;
         machine.data["fail"] = json!("airlock-setup-config");
         machine.persist()?;
-        machine.run(&["apply", &machine.candidate], None, false)?;
+        machine.apply_candidate(false)?;
         assert_eq!(
             read(machine.path("machine/latest.json"))?["phase"],
             "failed"
@@ -147,10 +144,7 @@ fn namespace_hermit_image_is_rechecked_before_deployment_effects() -> Result<()>
     fs::write(&path, bytes)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o444))?;
 
-    error(
-        &machine.run(&["apply", &machine.candidate], None, false)?,
-        "digest mismatch",
-    );
+    error(&machine.apply_candidate(false)?, "digest mismatch");
     assert!(!machine.path("machine/latest.json").exists());
     assert!(!machine.calls()?.iter().any(|call| {
         ["qvm-shutdown", "qvm-start", "nix-env"]
