@@ -148,8 +148,13 @@ impl Listener {
             .arg("--bind")
             .arg(peers.path("run"))
             .arg("/run/airlock")
-            .args(["--proc", "/proc", "--dev", "/dev"])
-            .arg(common::binary("AIRLOCK_DOM0_BIN", "airlock-dom0-service"))
+            .args(["--proc", "/proc", "--dev", "/dev"]);
+        let service = common::binary("AIRLOCK_DOM0_BIN", "airlock-dom0-service");
+        let peer = common::binary("AIRLOCK_TEST_PEER_BIN", "airlock-test-peer");
+        common::bind_executable(&mut command, &service);
+        common::bind_executable(&mut command, &peer);
+        command
+            .arg(service)
             .args(["input", "events", "--target", "sys-gui"])
             .env("AIRLOCK_INPUT_QUBES_SOCKET", peers.path("qubesd.sock"))
             .env("AIRLOCK_INPUT_SYSTEMCTL", peers.path("bin/systemctl"))

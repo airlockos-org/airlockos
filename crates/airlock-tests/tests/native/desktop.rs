@@ -784,9 +784,9 @@ fn namespace_style_defaults_and_rejections() -> Result<()> {
             .arg("--bind")
             .arg(peers.path("persistent"))
             .arg("/rw")
-            .args(["--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev"])
-            .arg(&binary)
-            .arg("gui-style");
+            .args(["--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev"]);
+        common::bind_executable(&mut command, &binary);
+        command.arg(&binary).arg("gui-style");
         if boot {
             command.arg("--boot");
         }

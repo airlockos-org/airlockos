@@ -181,8 +181,12 @@ fn child(case: &str) -> Result<()> {
         ])
         .arg(root)
         .arg("/var/lib/airlock");
+    let test = std::env::current_exe()?;
+    common::bind_executable(&mut command, &test);
+    common::bind_executable(&mut command, common::peer());
+    common::bind_executable(&mut command, &common::binary("AIRLOCK_CLI_BIN", "airlock"));
     command
-        .arg(std::env::current_exe()?)
+        .arg(test)
         .args([
             "--ignored",
             "--exact",

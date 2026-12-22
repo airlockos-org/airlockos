@@ -6,7 +6,7 @@ pub mod peers;
 
 pub mod desktop;
 
-pub use airlock_tests::process::{json, run};
+pub use airlock_tests::process::{binary, json, run};
 use airlock_vm_service::support::Output;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -105,24 +105,10 @@ pub fn namespace_tmpfs(command: &Command, fixture: &Path, mounts: &[&str]) -> Re
     Ok(isolated)
 }
 
-/// Locate an explicitly prepared executable beside this Cargo test's profile directory.
-pub fn binary(variable: &str, name: &str) -> PathBuf {
-    let path = std::env::var_os(variable)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join(name)
-        });
-    assert!(
-        path.is_file(),
-        "explicitly prepare {name} or set {variable}: {path:?}"
-    );
-    fs::canonicalize(path).unwrap()
+/// Isolated /run and /tmp mounts may hide Cargo outputs. Restore just the
+/// executable needed by the fixture, keeping the surrounding mount private.
+pub fn bind_executable(command: &mut Command, executable: &Path) {
+    command.arg("--ro-bind").arg(executable).arg(executable);
 }
 
 /// The test-only peer is built by Cargo as part of this package's integration targets.
