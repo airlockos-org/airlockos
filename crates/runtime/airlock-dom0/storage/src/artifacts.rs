@@ -110,617 +110,22 @@ fn objects<'a>(
     Ok(objects)
 }
 
-fn receive_members(
-    input: &mut dyn BufRead,
-    staging: &Path,
-    allowed: Option<&BTreeSet<String>>,
-    descriptor: Option<&root::Descriptor>,
-    payload_limit: Option<u64>,
-) -> Result<(Manifest<'static>, BTreeMap<String, Fragment>)> {
-    // A pipe read can return just one byte. Preserve the signature while sniffing
-    // compression instead of assuming fill_buf supplies a complete magic number.
-    let mut signature = [0; 2];
-    input.read_exact(&mut signature)?;
-    let reader = std::io::Cursor::new(signature).chain(input);
-    let compressed = signature == [0x1f, 0x8b];
-    let reader: Box<dyn Read + '_> = if compressed {
-        Box::new(flate2::read::GzDecoder::new(reader))
-    } else {
-        Box::new(reader)
-    };
-    let mut archive = tar::Archive::new(reader);
-    let mut manifest = None;
-    let mut fragments = BTreeMap::new();
-    let segment_target = pool_cli::target(None)?;
-    let mut remaining = payload_limit.unwrap_or(u64::MAX);
-    let mut segment_number = 0u64;
-    let mut segment_size = 0u64;
-    for member in archive.entries()? {
-        let mut member = member?;
-        ensure!(
-            member.header().entry_type().is_file(),
-            "artifact member is not a regular file"
-        );
-        let name = member
-            .path()?
-            .to_str()
-            .context("non-UTF8 artifact path")?
-            .to_owned();
-        let size = member.size();
-        remaining = remaining
-            .checked_sub(size)
-            .context("artifact exceeds publication byte budget")?;
-        if name == "manifest.json" {
-            ensure!(
-                manifest.is_none() && size <= MAX_MESSAGE as u64,
-                "invalid or duplicate manifest"
-            );
-            let mut bytes = Vec::new();
-            member.read_to_end(&mut bytes)?;
-            manifest = Some(airlock_nix_core::state::parse_json(
-                &bytes,
-                Path::new("artifact manifest"),
-            )?);
-            continue;
-        }
-        let (target, offset, entry) = if name == "root.sparse" {
-            ensure!(
-                size <= descriptor
-                    .map(root::Descriptor::payload_bytes)
-                    .unwrap_or(64 * 1024u64.pow(3)),
-                "root exceeds negotiated payload size"
-            );
-            (staging.join(&name), 0, None)
-        } else {
-            let name = name
-                .strip_prefix("objects/")
-                .and_then(|s| s.strip_suffix(".tar"))
-                .context("unexpected artifact member")?;
-            component(name)?;
-            artifact::validate_store_path(&format!("/nix/store/{name}"))?;
-            let placement = airlock_deployment_core::retention::allocation::place(
-                segment_size,
-                size,
-                segment_target,
-            )
-            .context("invalid received segment fragment")?;
-            if placement.rollover {
-                segment_number = segment_number
-                    .checked_add(1)
-                    .context("segment number overflow")?;
-            }
-            segment_size = placement.end;
-            (
-                staging.join(format!("segment-{segment_number}")),
-                placement.offset,
-                Some(name),
-            )
-        };
-        ensure!(
-            !fragments.contains_key(&name) && allowed.is_none_or(|a| a.contains(&name)),
-            "duplicate or unrequested artifact fragment"
-        );
-        let mut output = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&target)?;
-        output.seek(SeekFrom::Start(offset))?;
-        let available = rustix::fs::statvfs(staging)?;
-        ensure!(
-            size.checked_add(if payload_limit.is_some() {
-                2 * 1024u64.pow(3)
-            } else {
-                64 * 1024 * 1024
-            })
-            .is_some_and(
-                |required| required <= available.f_bavail.saturating_mul(available.f_frsize)
-            ),
-            "insufficient pool space for fragment"
-        );
-        let (sha256, identity) = if let Some(entry) = entry {
-            let mut buffered = std::io::BufWriter::new(&mut output);
-            let mut receiving = progress::Span::start("receiving_object");
-            receiving.object(entry);
-            let identity = artifact::fragment::inspect(
-                &mut member,
-                progress::CountingWriter::new(&mut buffered, &mut receiving, size),
-                size,
-                entry,
-            )?;
-            buffered.flush()?;
-            receiving.complete();
-            (identity.sha256.clone(), Some(identity))
-        } else {
-            let mut digest = Sha256::new();
-            let mut received = 0;
-            let mut buffer = [0; 1024 * 1024];
-            loop {
-                let count = member.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                digest.update(&buffer[..count]);
-                output.write_all(&buffer[..count])?;
-                received += count as u64;
-            }
-            ensure!(received == size, "truncated root payload");
-            (hex(&digest.finalize()), None)
-        };
-        // Staging is disposable. Durability is established once, when validated
-        // segments are published; flushing every incoming member adds no recovery guarantee.
-        fragments.insert(
-            name,
-            Fragment {
-                path: target,
-                offset,
-                size,
-                sha256,
-                identity,
-            },
-        );
-    }
-    if compressed {
-        // Tar stops at its first zero block, potentially before gzip checks its
-        // CRC and trailer. Finish only the compressed member: plain duplex tar
-        // intentionally leaves the sender's pipe open while awaiting our reply.
-        let mut padding = Vec::new();
-        archive.into_inner().take(32769).read_to_end(&mut padding)?;
-        ensure!(
-            padding.len() <= 32768 && padding.iter().all(|byte| *byte == 0),
-            "unexpected compressed artifact trailer"
-        );
-    }
-    Ok((manifest.context("artifact lacks manifest.json")?, fragments))
+/// Identities pinned by negotiation for as long as the admission lock is held.
+#[derive(Default)]
+struct Pins {
+    // Exact object trees that must not be sent again.
+    objects: BTreeMap<StorePath, TreeHash>,
+    // The existing root was checked against the descriptor.
+    root: bool,
 }
 
-/// Verify that received bytes and pinned objects together supply exactly the final manifest.
-fn validate_payload<'a>(
-    manifest: &'a Manifest<'_>,
-    fragments: &BTreeMap<String, Fragment>,
-    domain: &str,
-    reused: &BTreeMap<StorePath, TreeHash>,
-    root_reused: bool,
-) -> Result<BTreeMap<String, &'a Object>> {
-    let objects = objects(manifest, domain, false)?;
-    let mut expected = BTreeSet::new();
-    for object in objects.values() {
-        if let Some(old) = reused.get(&object.identity.path) {
-            ensure!(
-                object.tree_hash.as_ref() == Some(old),
-                "existing object hash mismatch"
-            );
-            continue;
-        }
-        let member = &object.identity.fragment;
-        expected.insert(member.as_str());
-        let fragment = fragments.get(member).context("artifact fragment missing")?;
-        ensure!(
-            object.fragment_size == Some(fragment.size)
-                && object.fragment_sha256.as_deref() == Some(fragment.sha256.as_str()),
-            "artifact fragment checksum mismatch"
-        );
-        let received = fragment
-            .identity
-            .as_ref()
-            .context("missing validated tree")?;
-        ensure!(
-            object.tree_hash.as_ref().map(TreeHash::as_str) == Some(received.tree_hash.as_str()),
-            "artifact tree checksum mismatch"
-        );
-    }
-    if let Some(descriptor) = manifest
-        .identity
-        .root_artifact
-        .as_ref()
-        .filter(|_| !root_reused)
-    {
-        expected.insert("root.sparse");
-        let fragment = fragments
-            .get("root.sparse")
-            .context("missing root payload")?;
-        ensure!(
-            descriptor.payload_bytes() == fragment.size && descriptor.sha256 == fragment.sha256,
-            "root payload checksum mismatch"
-        );
-    }
-    ensure!(
-        expected == fragments.keys().map(String::as_str).collect(),
-        "artifact has unlisted fragments"
-    );
-    Ok(objects)
-}
+mod negotiation;
+mod publication;
+mod retained;
+mod staging;
 
-/// Bind the ordinary missing-object protocol to one protected build preparation.
-fn build_candidate(
-    inventory: &Manifest<'_>,
-    expected: &airlock_nix_core::build_cache::Request,
-    objects: &BTreeMap<String, &Object>,
-) -> Result<()> {
-    use airlock_nix_core::build_cache::DOMAIN;
-    let header = &inventory.identity;
-    let offer = &header.source;
-    ensure!(
-        header.schema == Schema::Incremental
-            && offer.domain.as_str() == DOMAIN
-            && offer.system == expected.derivation
-            && offer.closure_source.as_ref() == expected.derivation.as_str()
-            && offer.root_source.is_empty()
-            && header.root_artifact.is_none()
-            && offer.kernel_name.is_empty()
-            && offer.source_revision.as_ref() == expected.revision.as_str()
-            && offer.lock_hash == expected.lock_hash,
-        "artifact differs from prepared build publication"
-    );
-    ensure!(
-        objects.len() == expected.paths.len(),
-        "build object inventory changed"
-    );
-    for object in objects.values() {
-        let identity = &object.identity;
-        ensure!(
-            expected.paths.get(&identity.path) == Some(&identity.nar_size),
-            "build object metadata changed"
-        );
-    }
-    let registration = header
-        .build_registration
-        .as_deref()
-        .context("missing build registration")?;
-    expected.check_registration(registration)?;
-    builder::verify_registration(registration, objects)?;
-    Ok(())
-}
-
-/// Match the typed probe to protected candidate coordinates before consulting retained generations.
-fn check_probe(
-    probe: &OfferedSource<'_>,
-    expected: Option<&ExpectedAdmission>,
-    domain: &str,
-) -> Result<()> {
-    ensure!(probe.domain.as_str() == domain, "artifact target mismatch");
-    artifact::validate_provenance(&probe.source_revision, probe.lock_hash.as_str())?;
-    if let Some(expected) = expected {
-        expected.root_artifact.validate()?;
-        ensure!(
-            probe.domain == expected.domain
-                && probe.system == expected.system
-                && probe.closure_source == expected.closure_source.as_str()
-                && probe.root_source == expected.root_source.as_str()
-                && probe.kernel_name == expected.kernel_name
-                && probe.source_revision == expected.source_revision.as_str()
-                && probe.lock_hash == expected.lock_hash,
-            "artifact probe differs from prepared candidate"
-        );
-    }
-    Ok(())
-}
-
-/// Require the final offer to bind the root descriptor as well as the source coordinates.
-fn check_offer(
-    manifest: &Manifest<'_>,
-    expected: Option<&ExpectedAdmission>,
-    domain: &str,
-) -> Result<()> {
-    let identity = &manifest.identity;
-    check_probe(&identity.source, expected, domain)?;
-    if let Some(expected) = expected {
-        ensure!(
-            identity.root_artifact.as_ref() == Some(&expected.root_artifact),
-            "artifact root differs from prepared candidate"
-        );
-    }
-    Ok(())
-}
-
-fn reuse(
-    root: &Path,
-    probe: &OfferedSource<'_>,
-    domain: &str,
-    approved_by: &str,
-) -> Result<Option<(AdmissionReceipt, Vec<StorePath>)>> {
-    let namespace = super::runtime_namespace(domain);
-    let mut paths = records::manifests(root)?;
-    paths.sort_by_key(|p| {
-        p.parent()
-            .and_then(Path::file_name)
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0)
-    });
-    for path in paths.into_iter().rev() {
-        let manifest: GenerationManifest = read(&path)?;
-        let details = &manifest.details;
-        if !records::checked_commit(root, &manifest)?
-            || manifest.domain != namespace
-            || manifest.system != probe.system
-            || manifest.store.source.as_deref() != Some(probe.closure_source.as_ref())
-            || details.root_source() != Some(probe.root_source.as_ref())
-            || details.kernel_name() != Some(probe.kernel_name.as_ref())
-            || !details.provenance.as_ref().is_some_and(|provenance| {
-                provenance.source_revision.as_str() == probe.source_revision.as_ref()
-                    && provenance.lock_hash == probe.lock_hash
-            })
-            || !details.approval.as_ref().is_some_and(|approval| {
-                approval.approved_by == approved_by
-                    && approval.source == probe.closure_source
-                    && matches!(approval.transport, Some(AdmissionTransport::Qrexec))
-                    && approval.diagnostics.is_empty()
-            })
-            || !details
-                .verification
-                .as_ref()
-                .is_some_and(|result| result.status == CheckOutcome::Passed)
-            || !manifest
-                .retention
-                .as_ref()
-                .is_some_and(|retention| retention.retain)
-        {
-            continue;
-        }
-        let generation = manifest.generation;
-        ensure!(
-            path == records::manifest_path(root, &namespace, generation.get())?,
-            "retained manifest names a different generation"
-        );
-        views::verified_attachment(root, &manifest.store.binding)?;
-        let paths = manifest
-            .store
-            .paths
-            .context("retained closure paths are missing")?;
-        for path in &paths {
-            ensure!(
-                segments::reusable(root, path.as_str())?.is_some(),
-                "retained guest object missing"
-            );
-        }
-        let image = records::verified_root_image(root, details.root.as_ref())?;
-        let root_artifact = manifest
-            .details
-            .root
-            .and_then(|root| root.artifact.flatten());
-        let traffic = ArtifactTraffic {
-            objects_total: Some(paths.len()),
-            objects_reused: Some(paths.len()),
-            objects_admitted: Some(0),
-            objects_transferred: Some(0),
-            payload_bytes_transferred: Some(0),
-            root_reused: Some(image.is_some()),
-            root_payload_bytes_transferred: Some(0),
-            root_logical_bytes: Some(root_artifact.as_ref().map(root::Descriptor::logical_bytes)),
-            root_allocated_bytes: image
-                .map(fs::metadata)
-                .transpose()?
-                .map(|metadata| metadata.blocks() * 512),
-        };
-        return Ok(Some((
-            AdmissionReceipt {
-                schema: GenerationReceiptSchema::Admission,
-                status: CheckStatus::Passed,
-                transport: AdmissionTransport::Qrexec,
-                domain: probe.domain.clone(),
-                generation,
-                current_generation: records::current(root, &namespace)?
-                    .map(GenerationId::try_from)
-                    .transpose()?,
-                previous_generation: Some(manifest.details.previous_generation.flatten()),
-                activated: false,
-                retained: true,
-                manifest: path,
-                system: probe.system.clone(),
-                root_source: probe.root_source.as_ref().into(),
-                root_artifact,
-                kernel_name: probe.kernel_name.to_string(),
-                closure_hash: manifest
-                    .store
-                    .closure_hash
-                    .context("missing closure hash")?,
-                source_revision: probe.source_revision.as_ref().parse()?,
-                lock_hash: probe.lock_hash.clone(),
-                generation_reused: Some(true),
-                traffic,
-                timings: None,
-                diagnostics: Default::default(),
-            },
-            paths,
-        )));
-    }
-    Ok(None)
-}
-
-fn admit(
-    root: &Path,
-    manifest: &Manifest<'_>,
-    fragments: &BTreeMap<String, Fragment>,
-    domain: &str,
-    approved_by: &str,
-    reused: &BTreeMap<StorePath, TreeHash>,
-    root_reused: bool,
-) -> Result<(AdmissionReceipt, Option<f64>)> {
-    let validation_start = std::time::Instant::now();
-    let objects = progress::phase("validating_manifest", || {
-        validate_payload(manifest, fragments, domain, reused, root_reused)
-    })?;
-    let validation_seconds = validation_start.elapsed().as_secs_f64();
-    let header = &manifest.identity;
-    let source = &header.source;
-    // The receipt requires the Git revision before any root or object is installed.
-    let revision: GitRevision = source.source_revision.as_ref().parse()?;
-    let descriptor = &header.root_artifact;
-    let root_image = if let Some(descriptor) = descriptor {
-        Some(if root_reused {
-            root::reusable(root, descriptor)?.context("negotiated root missing")?
-        } else {
-            root::install(
-                root,
-                &fragments
-                    .get("root.sparse")
-                    .context("missing root fragment")?
-                    .path,
-                descriptor,
-            )?
-        })
-    } else {
-        None
-    };
-    if let Some((mut receipt, old_paths)) = reuse(root, source, domain, approved_by)? {
-        let paths = objects.keys().map(String::as_str);
-        let matching_objects = objects.iter().all(|(path, object)| {
-            segments::reusable(root, path).is_ok_and(|saved| {
-                saved.is_some_and(|saved| object.tree_hash.as_ref() == Some(saved.tree_hash()))
-            })
-        });
-        let matching_registration = header.build_registration.as_deref().is_none_or(|incoming| {
-            receipt.manifest.parent().is_some_and(|directory| {
-                fs::read_to_string(directory.join("registration"))
-                    .is_ok_and(|saved| saved == incoming)
-            })
-        });
-        if matching_registration
-            && receipt.root_artifact == *descriptor
-            && old_paths.iter().map(StorePath::as_str).eq(paths)
-            && matching_objects
-        {
-            let package_fragments = fragments
-                .iter()
-                .filter(|(name, _)| name.as_str() != "root.sparse");
-            receipt.traffic.objects_transferred = Some(package_fragments.clone().count());
-            receipt.traffic.payload_bytes_transferred =
-                Some(package_fragments.map(|(_, fragment)| fragment.size).sum());
-            receipt.traffic.root_reused = Some(root_reused);
-            receipt.traffic.root_payload_bytes_transferred = Some(
-                fragments
-                    .get("root.sparse")
-                    .map_or(0, |fragment| fragment.size),
-            );
-            return Ok((receipt, None));
-        }
-    }
-    let namespace = super::runtime_namespace(domain);
-    let mut groups: BTreeMap<&Path, Vec<segments::ReceivedFragment<'_>>> = BTreeMap::new();
-    let mut existing = BTreeSet::new();
-    for (path, object) in &objects {
-        if let Some(saved) = segments::reusable(root, path)? {
-            ensure!(
-                object.tree_hash.as_ref() == Some(saved.tree_hash()),
-                "existing object hash mismatch"
-            );
-            existing.insert(path.clone());
-            continue;
-        }
-        ensure!(
-            !reused.contains_key(&object.identity.path),
-            "missing pinned object"
-        );
-        let fragment = fragments
-            .get(&object.identity.fragment)
-            .context("missing requested object")?;
-        groups
-            .entry(&fragment.path)
-            .or_default()
-            .push(segments::ReceivedFragment {
-                logical: path,
-                offset: fragment.offset,
-                size: fragment.size,
-                identity: fragment
-                    .identity
-                    .as_ref()
-                    .context("missing validated fragment")?,
-            });
-    }
-
-    let total = objects.len();
-    let published = super::admission::Validated {
-        domain: &namespace,
-        system: source.system.clone(),
-        paths: objects.keys().cloned().collect(),
-        root_source: &source.root_source,
-        artifact: descriptor.clone(),
-        kernel: &source.kernel_name,
-        source: source.closure_source.as_ref(),
-        approval: GenerationApproval {
-            approved_by: approved_by.to_owned(),
-            source: source.closure_source.to_string(),
-            transport: Some(AdmissionTransport::Qrexec),
-            diagnostics: Default::default(),
-        },
-        verification: VerificationReport {
-            status: CheckOutcome::Passed,
-            evidence: VerificationEvidence {
-                mode: Some(Some("transferred-artifact".into())),
-                verified_objects: Some(Some(total)),
-                ..VerificationEvidence::default()
-            },
-            diagnostics: Default::default(),
-        },
-        target: pool_cli::target(None)?,
-        previous_index: None,
-        device: guest_store_layout::DEVICE,
-        blob_device: guest_store_layout::BLOB_DEVICE,
-        mountpoint: guest_store_layout::MOUNTPOINT,
-        registration: header.build_registration.as_deref(),
-        origin: super::admission::Origin::Transfer {
-            groups,
-            existing,
-            provenance: GenerationProvenance {
-                source_revision: revision.clone(),
-                lock_hash: source.lock_hash.clone(),
-                artifact_schema: Some(Some(header.schema)),
-                diagnostics: Default::default(),
-            },
-        },
-    }
-    .publish(root)?;
-
-    let package_fragments = fragments
-        .iter()
-        .filter(|(name, _)| name.as_str() != "root.sparse");
-    let traffic = ArtifactTraffic {
-        objects_total: Some(total),
-        objects_admitted: Some(published.added),
-        objects_reused: Some(total - published.added),
-        objects_transferred: Some(package_fragments.clone().count()),
-        payload_bytes_transferred: Some(package_fragments.map(|(_, fragment)| fragment.size).sum()),
-        root_reused: Some(root_reused),
-        root_payload_bytes_transferred: Some(
-            fragments
-                .get("root.sparse")
-                .map_or(0, |fragment| fragment.size),
-        ),
-        root_logical_bytes: Some(descriptor.as_ref().map(root::Descriptor::logical_bytes)),
-        root_allocated_bytes: root_image
-            .as_ref()
-            .map(fs::metadata)
-            .transpose()?
-            .map(|metadata| metadata.blocks() * 512),
-    };
-    Ok((
-        AdmissionReceipt {
-            schema: GenerationReceiptSchema::Admission,
-            status: CheckStatus::Passed,
-            transport: AdmissionTransport::Qrexec,
-            domain: source.domain.clone(),
-            generation: published.manifest.generation,
-            current_generation: published.current,
-            previous_generation: Some(published.previous),
-            activated: published.activated,
-            retained: true,
-            manifest: published.path,
-            system: source.system.clone(),
-            root_source: source.root_source.as_ref().into(),
-            root_artifact: descriptor.clone(),
-            kernel_name: source.kernel_name.to_string(),
-            closure_hash: published.closure.try_into()?,
-            source_revision: revision,
-            lock_hash: source.lock_hash.clone(),
-            generation_reused: None,
-            traffic,
-            timings: None,
-            diagnostics: Default::default(),
-        },
-        Some(validation_seconds),
-    ))
-}
+use negotiation::Offer;
+use retained::reuse;
 
 /// Exactly one protected admission scope; ordinary guest transfers may omit a candidate binding.
 pub(super) enum Expectation<'a> {
@@ -745,157 +150,71 @@ pub(super) fn receive(
     incremental: bool,
     expectation: Expectation<'_>,
 ) -> Result<AdmissionReceipt> {
-    let (identity, build) = match expectation {
-        Expectation::Guest(identity) => (identity, None),
-        Expectation::Build(request) => (None, Some(request)),
-    };
     component(domain)?;
     ensure_pool(pool)?;
     let _lock = PoolLock::acquire(&pool.join("admission.lock"))?;
-    ensure!(
-        build.is_none() || incremental,
-        "build publication requires negotiation"
-    );
-    let offer: Option<SenderOffer> = incremental.then(|| read_message(input)).transpose()?;
-    let inventory = match offer {
-        Some(SenderOffer::Probe(probe)) => {
-            ensure!(
-                build.is_none(),
-                "build publication cannot probe guest generations"
-            );
-            check_probe(&probe.source, identity, domain)?;
-            if let Some((receipt, _)) = reuse(pool, &probe.source, domain, approved_by)? {
-                if let Some(identity) = identity {
-                    ensure!(
-                        receipt.root_artifact.as_ref() == Some(&identity.root_artifact),
-                        "reused root differs from candidate"
-                    );
-                }
-                return Ok(receipt);
-            }
-            write_message(
-                output,
-                &ProbeMiss {
-                    schema: Schema::Probe,
-                    reuse: false,
-                },
-            )?;
-            Some(read_message(input)?)
-        }
-        Some(SenderOffer::Inventory(inventory)) => Some(*inventory),
-        None => None,
+    let negotiated = match negotiation::negotiate(
+        input,
+        output,
+        pool,
+        domain,
+        approved_by,
+        incremental,
+        &expectation,
+    )? {
+        Offer::Reuse(receipt) => return Ok(*receipt),
+        Offer::Incremental(request) => Some(request),
+        Offer::Full => None,
     };
-    let mut reused = BTreeMap::new();
-    let mut allowed = None;
-    let mut root_reused = false;
-    if let Some(inventory) = &inventory {
-        let header = &inventory.identity;
-        ensure!(
-            header.schema == Schema::Incremental,
-            "unsupported incremental inventory"
-        );
-        ensure!(
-            build.is_some() || header.build_registration.is_none(),
-            "build registration requires protected build admission"
-        );
-        check_offer(inventory, identity, domain)?;
-        let objects = objects(inventory, domain, true)?;
-        if let Some(expected) = build {
-            build_candidate(inventory, expected, &objects)?;
-        }
-
-        let mut requested = BTreeSet::new();
-        let mut missing = Vec::new();
-
-        for (path, object) in objects {
-            ensure!(
-                object.fragment_size.is_none() && object.fragment_sha256.is_none(),
-                "inventory contains transfer evidence"
-            );
-            if let Some(existing) = segments::reusable(pool, &path)? {
-                let hash = existing.tree_hash().clone();
-                ensure!(
-                    object
-                        .tree_hash
-                        .as_ref()
-                        .is_none_or(|offered| offered == &hash),
-                    "existing object hash mismatch"
-                );
-                reused.insert(object.identity.path.clone(), hash);
-            } else {
-                requested.insert(object.identity.fragment.clone());
-                missing.push(object.identity.path.clone());
-            }
-        }
-        if let Some(descriptor) = &header.root_artifact {
-            root_reused = root::reusable(pool, descriptor)?.is_some();
-            if !root_reused {
-                let available = rustix::fs::statvfs(pool)?;
-                let needed = descriptor
-                    .payload_bytes()
-                    .checked_mul(2)
-                    .and_then(|bytes| bytes.checked_add(64 * 1024 * 1024))
-                    .context("root admission space overflow")?;
-                ensure!(
-                    available.f_bavail.saturating_mul(available.f_frsize) >= needed,
-                    "insufficient pool space for root artifact admission"
-                );
-                requested.insert("root.sparse".into());
-            }
-        }
-        let reply = MissingObjects {
-            schema: Schema::Request,
-            missing,
-            missing_root: header.root_artifact.is_some() && !root_reused,
-            reused_tree_hashes: reused,
-        };
-        write_message(output, &reply)?;
-        reused = reply.reused_tree_hashes;
-        allowed = Some(requested);
-    }
     let temporary = tempfile::tempdir_in(pool.join("tmp"))?;
-    let descriptor = inventory
+    let descriptor = negotiated
         .as_ref()
-        .and_then(|inventory| inventory.identity.root_artifact.as_ref());
+        .and_then(|request| request.inventory.identity.root_artifact.as_ref());
     let receive_start = std::time::Instant::now();
     let (manifest, fragments) = progress::phase("receiving_payload", || {
-        receive_members(
+        staging::receive_members(
             input,
             temporary.path(),
-            allowed.as_ref(),
+            negotiated.as_ref().map(|request| &request.requested),
             descriptor,
-            build.map(|_| airlock_nix_core::build_cache::MAX_BYTES),
+            matches!(expectation, Expectation::Build(_))
+                .then_some(airlock_nix_core::build_cache::MAX_BYTES),
         )
     })?;
     let receive_seconds = receive_start.elapsed().as_secs_f64();
-    if let Some(inventory) = &inventory {
+    let pins = if let Some(request) = negotiated {
         ensure!(
-            manifest.matches_inventory(inventory),
+            manifest.matches_inventory(&request.inventory),
             "artifact differs from negotiated inventory"
         );
+        request.pins
     } else {
         ensure!(
             manifest.identity.schema == Schema::Full,
             "incremental artifacts require negotiation"
         );
-        check_offer(&manifest, identity, domain)?;
-    }
-    ensure!(
-        build.is_some() || manifest.identity.build_registration.is_none(),
-        "build registration requires protected build admission"
-    );
+        let Expectation::Guest(identity) = expectation else {
+            anyhow::bail!("build publication requires negotiation")
+        };
+        negotiation::check_offer(&manifest, identity, domain)?;
+        ensure!(
+            manifest.identity.build_registration.is_none(),
+            "build registration requires protected build admission"
+        );
+        Pins::default()
+    };
     let admission_start = std::time::Instant::now();
-    let (mut receipt, validation_seconds) = progress::phase("admitting_artifacts", || {
-        admit(
-            pool,
-            &manifest,
-            &fragments,
-            domain,
-            approved_by,
-            &reused,
-            root_reused,
-        )
-    })?;
+    let (mut receipt, validation_seconds) =
+        progress::phase("admitting_artifacts", || -> Result<_> {
+            let validation_start = std::time::Instant::now();
+            let checked = progress::phase("validating_manifest", || {
+                publication::Checked::validate(&manifest, &fragments, domain, &pins)
+            })?;
+            let elapsed = validation_start.elapsed().as_secs_f64();
+            let receipt = checked.admit(pool, approved_by)?;
+            let validation = (receipt.generation_reused != Some(true)).then_some(elapsed);
+            Ok((receipt, validation))
+        })?;
     receipt.timings = Some(Some(ArtifactTimings {
         receive_seconds: Some(receive_seconds),
         admission_seconds: Some(admission_start.elapsed().as_secs_f64()),

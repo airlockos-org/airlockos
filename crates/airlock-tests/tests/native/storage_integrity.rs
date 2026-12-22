@@ -238,6 +238,37 @@ fn artifact_negotiation_rejects_changed_prepared_identity_and_bad_frames() -> Re
         );
         assert!(manifests(&store.pool.join("domains"))?.is_empty());
     }
+    // A pinned object contributes its verified tree, never transfer evidence for absent bytes.
+    let full = store.artifact()?;
+    common::json(&mut store.receiver(), Some(full.clone()))?;
+    let before = manifests(&store.pool.join("domains"))?;
+    let mut wire = Vec::new();
+    let payload = archive(full, |members| {
+        let mut final_manifest: Value = serde_json::from_slice(&members["manifest.json"])?;
+        final_manifest["schema"] = json!("airlock.pool-artifact.v4");
+        let mut offer = final_manifest.clone();
+        for object in offer["objects"].as_array_mut().unwrap() {
+            let object = object.as_object_mut().unwrap();
+            object.remove("fragment_size");
+            object.remove("fragment_sha256");
+        }
+        wire = serde_json::to_vec(&offer)?;
+        wire.push(b'\n');
+        members.clear();
+        members.insert("manifest.json".into(), serde_json::to_vec(&final_manifest)?);
+        Ok(())
+    })?;
+    wire.extend(payload);
+    let output = common::run(&mut receiver(), Some(wire))?;
+    assert!(!output.status.success());
+    let response = String::from_utf8(output.stdout)?;
+    assert!(
+        response.contains("pinned artifact carries transfer evidence"),
+        "{response}"
+    );
+    assert_eq!(manifests(&store.pool.join("domains"))?, before);
+    assert_eq!(fs::read_dir(store.pool.join("tmp"))?.count(), 0);
+
     for message in [b"{}".as_slice(), b"{invalid}\n", b"[]\n"] {
         let output = common::run(&mut receiver(), Some(message.to_vec()))?;
         assert!(!output.status.success());
