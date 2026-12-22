@@ -69,8 +69,25 @@ impl Relationships {
     /// Wire projection and standard collection traversal remain adapter boundaries;
     /// this observation does not authorize an undeclared or changed live relationship.
     pub fn network_clients(&self, provider: &GuestName) -> Result<Vec<GuestName>> {
-        let default = self.defaults().netvm;
         let mut clients = Vec::new();
+        self.visit_network(|client, target| {
+            if target == provider.as_str() {
+                clients.push(client.clone());
+            }
+        })?;
+        Ok(clients)
+    }
+
+    /// Count every resolved link once, including inherited defaults.
+    pub(crate) fn client_counts(&self) -> Result<BTreeMap<String, usize>> {
+        let mut counts = BTreeMap::new();
+        self.visit_network(|_, provider| *counts.entry(provider).or_default() += 1)?;
+        Ok(counts)
+    }
+
+    fn visit_network(&self, mut visit: impl FnMut(&GuestName, String)) -> Result<()> {
+        let default = self.defaults().netvm;
+
         for (name, domain) in &self.domains {
             let target = airlock_machine_planning::topology::resolve(
                 &typed_reference(&domain.netvm),
@@ -78,12 +95,11 @@ impl Relationships {
                 name.as_str(),
             )
             .map_err(|error| relationship_error(name.as_str(), error))?;
-            if target.as_deref() == Some(provider.as_str()) {
-                clients.push(name.clone());
+            if let Some(provider) = target {
+                visit(name, provider);
             }
         }
-
-        Ok(clients)
+        Ok(())
     }
 
     /// Resolve all declared dependency kinds; optionally omit display-provider edges.

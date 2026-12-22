@@ -111,6 +111,11 @@ fn inherited_disabled_external_and_gui_relationships_keep_their_meaning() {
         graph.dependencies(true).unwrap()[&home],
         names(&["sys-net", "sys-audio", "sys-usb"])
     );
+    let provider = "sys-net".parse().unwrap();
+    assert_eq!(
+        graph.network_clients(&provider).unwrap(),
+        vec![home.clone()]
+    );
     // The external providers remain visible to admission, but cannot become declared lifecycle targets.
     assert_eq!(graph.ordered().unwrap().len(), 3);
 
@@ -121,7 +126,9 @@ fn inherited_disabled_external_and_gui_relationships_keep_their_meaning() {
         graph.dependencies(false).unwrap()[&home],
         names(&["sys-audio", "sys-usb"])
     );
+    assert!(graph.network_clients(&provider).unwrap().is_empty());
     graph.domains.get_mut(&home).unwrap().netvm = VmReference::Empty;
+    assert!(graph.network_clients(&provider).unwrap().is_empty());
     assert!(!graph.dependencies(false).unwrap()[&home].contains(&"sys-net".parse().unwrap()));
 }
 
