@@ -3,8 +3,6 @@
 
 use crate::wire::string_enum;
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -16,9 +14,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PREFIX: &str = "@airlock-progress ";
-// Leave room for framing below Linux PIPE_BUF; shared stderr writers must not interleave JSON.
-const MAX_EVENT: usize = 4000;
+mod framing;
+
+use framing::wire;
+pub use framing::{Frames, receive};
+
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 string_enum! {
@@ -195,13 +196,12 @@ pub struct Span {
     started: Instant,
     // Last counter publication, limiting disk and transport overhead.
     updated: Instant,
-    // Whether a terminal event has already been emitted.
-    finished: bool,
 }
 
 impl Span {
     /// Announce a stage immediately so blocked helpers remain visible to observers.
     pub fn start(stage: &str) -> Self {
+        let started = Instant::now();
         let source = fs::read_to_string("/proc/sys/kernel/hostname")
             .unwrap_or_else(|_| "unknown".into())
             .trim()
@@ -222,12 +222,11 @@ impl Span {
             metrics: Metrics::default(),
             error: None,
         };
-        emit(&event);
+        emit(&event, started);
         Self {
             event,
-            started: Instant::now(),
-            updated: Instant::now(),
-            finished: false,
+            started,
+            updated: started,
         }
     }
 
@@ -238,7 +237,7 @@ impl Span {
     }
 
     fn publish_update(&mut self) {
-        if self.updated.elapsed() >= Duration::from_millis(250) {
+        if self.updated.elapsed() >= PROGRESS_INTERVAL {
             self.publish(StageState::Progress, None);
         }
     }
@@ -264,7 +263,6 @@ impl Span {
     /// Close a successful stage and retain its final counters.
     pub fn complete(mut self) {
         self.publish(StageState::Completed, None);
-        self.finished = true;
     }
 
     fn publish(&mut self, state: StageState, error: Option<String>) {
@@ -272,14 +270,14 @@ impl Span {
         self.event.timestamp = super::now();
         self.event.elapsed_seconds = self.started.elapsed().as_secs_f64();
         self.event.error = error;
-        emit(&self.event);
+        emit(&self.event, self.started);
         self.updated = Instant::now();
     }
 }
 
 impl Drop for Span {
     fn drop(&mut self) {
-        if !self.finished {
+        if !self.event.state.is_terminal() {
             self.publish(
                 StageState::Failed,
                 Some("stage interrupted before completion".into()),
@@ -306,68 +304,27 @@ pub fn phase<T, E: std::fmt::Display>(
             .err()
             .map(|error| error.to_string().chars().take(4096).collect()),
     );
-    span.finished = true;
     result
 }
 
-fn emit(event: &Event) {
+/// Keep the last published local counters for heartbeat and helper observations.
+/// Remote frames go directly to the recorder and never register local stages.
+fn emit(event: &Event, started: Instant) {
     ACTIVE.with_borrow_mut(|active| {
         if event.state.is_terminal() {
             active.remove(&event.id);
-        } else if event.state != StageState::Heartbeat {
-            let started = active
-                .get(&event.id)
-                .map(|(_, start)| *start)
-                .unwrap_or_else(Instant::now);
+        } else {
             active.insert(event.id.clone(), (event.clone(), started));
         }
     });
+    send(event);
+}
+
+fn send(event: &Event) {
     observe(event);
     if let Some(frame) = wire(event) {
         let _ = io::stderr().lock().write_all(frame.as_bytes());
     }
-}
-
-/// Encode one atomic pipe write, retaining full local diagnostics but bounding remote detail text.
-fn wire(event: &Event) -> Option<String> {
-    let mut event = event.clone();
-    event.error = event.error.map(|error| error.chars().take(512).collect());
-    if let Some(Some(activity)) = &mut event.metrics.activity {
-        *activity = activity.chars().take(256).collect();
-    }
-    let mut bytes = serde_json::to_string(&event).ok()?;
-    if bytes.len() > MAX_EVENT {
-        event.metrics = Metrics {
-            details_truncated: Some(true),
-            ..Metrics::default()
-        };
-        bytes = serde_json::to_string(&event).ok()?;
-    }
-    (bytes.len() <= MAX_EVENT).then(|| format!("{PREFIX}{bytes}\n"))
-}
-
-/// Accept a bounded remote diagnostic frame. It carries no authorization or filesystem coordinates.
-pub fn receive(line: &[u8]) -> bool {
-    let Some(bytes) = line.strip_prefix(PREFIX.as_bytes()) else {
-        return false;
-    };
-    if bytes.len() > MAX_EVENT {
-        return false;
-    }
-    let Ok(event) = serde_json::from_slice::<Event>(bytes) else {
-        return false;
-    };
-    if event.id.len() > 256
-        || event.source.len() > 128
-        || event.stage.len() > 128
-        || !event.elapsed_seconds.is_finite()
-        || event.elapsed_seconds < 0.0
-        || !event.timestamp.is_finite()
-    {
-        return false;
-    }
-    observe(&event);
-    true
 }
 
 fn observe(event: &Event) {
@@ -601,57 +558,6 @@ pub fn status(directory: &Path) -> io::Result<Option<ProgressSnapshot>> {
     }
 }
 
-/// Consume bounded stderr lines while preserving diagnostics and forwarding progress frames.
-/// Each capture owns its buffer so simultaneous helpers cannot splice their events together.
-#[derive(Default)]
-pub struct Frames {
-    // Incomplete stderr line; oversized lines are passed through as ordinary diagnostics.
-    pending: Vec<u8>,
-    // Oversized lines are plain diagnostics and cannot become truncated valid events.
-    passthrough: bool,
-}
-
-impl Frames {
-    /// Record complete progress frames and return ordinary diagnostics. Set
-    /// `forward` when the caller already forwards the original stderr bytes;
-    /// otherwise recognized frames are forwarded here, without duplication.
-    pub fn push(&mut self, bytes: &[u8], forward: bool) -> Vec<u8> {
-        let mut diagnostics = Vec::new();
-        for byte in bytes {
-            if self.passthrough {
-                diagnostics.push(*byte);
-                if *byte == b'\n' {
-                    self.passthrough = false;
-                }
-            } else if *byte == b'\n' {
-                let progress = receive(&self.pending);
-                if !progress {
-                    activity(&self.pending);
-                    diagnostics.extend_from_slice(&self.pending);
-                    diagnostics.push(b'\n');
-                } else if !forward {
-                    let _ = io::stderr()
-                        .lock()
-                        .write_all(&[self.pending.as_slice(), b"\n"].concat());
-                }
-                self.pending.clear();
-            } else {
-                self.pending.push(*byte);
-                if self.pending.len() > MAX_EVENT + PREFIX.len() {
-                    diagnostics.append(&mut self.pending);
-                    self.passthrough = true;
-                }
-            }
-        }
-        diagnostics
-    }
-
-    /// Return the final incomplete line as diagnostics, never as a progress frame.
-    pub fn finish(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.pending)
-    }
-}
-
 /// Count bytes accepted by a writer without buffering or inventing a completion percentage.
 pub struct CountingWriter<'a, W> {
     // Original writer, including its normal error and backpressure behavior.
@@ -689,68 +595,49 @@ impl<W: Write> Write for CountingWriter<'_, W> {
     }
 }
 
+/// Reserve one sampling interval on the emitter's monotonic clock.
+fn due(last: &mut Option<Instant>, interval: Duration) -> bool {
+    if last.is_some_and(|time| time.elapsed() < interval) {
+        return false;
+    }
+    *last = Some(Instant::now());
+    true
+}
+
 /// Refresh local elapsed durations while helpers block, without claiming byte or build progress.
 pub fn heartbeat() {
-    let due = PULSE.with_borrow_mut(|last| {
-        if last.is_some_and(|last| last.elapsed() < Duration::from_secs(1)) {
-            return false;
-        }
-        *last = Some(Instant::now());
-        true
-    });
-    if !due {
+    if !PULSE.with_borrow_mut(|last| due(last, Duration::from_secs(1))) {
         return;
     }
-    let events = ACTIVE.with_borrow(|active| {
-        active
-            .values()
-            .map(|(event, started)| {
-                let mut event = event.clone();
-                event.state = StageState::Heartbeat;
-                event.timestamp = super::now();
-                event.elapsed_seconds = started.elapsed().as_secs_f64();
-                event
-            })
-            .collect::<Vec<_>>()
+
+    ACTIVE.with_borrow(|active| {
+        for (event, started) in active.values() {
+            let mut pulse = event.clone();
+            pulse.state = StageState::Heartbeat;
+            pulse.timestamp = super::now();
+            pulse.elapsed_seconds = started.elapsed().as_secs_f64();
+            send(&pulse);
+        }
     });
-    for event in events {
-        emit(&event);
-    }
 }
 
 /// Attach bounded helper diagnostics to the innermost local stage, with rate limiting.
 fn activity(bytes: &[u8]) {
-    if bytes.is_empty() {
+    if bytes.is_empty() || !ACTIVITY_AT.with_borrow_mut(|last| due(last, PROGRESS_INTERVAL)) {
         return;
     }
-    let due = ACTIVITY_AT.with_borrow_mut(|last| {
-        if last.is_some_and(|last| last.elapsed() < Duration::from_millis(250)) {
-            return false;
+
+    ACTIVE.with_borrow_mut(|active| {
+        if let Some((event, started)) = active.values_mut().max_by_key(|(_, start)| *start) {
+            event.state = StageState::Progress;
+            event.timestamp = super::now();
+            event.elapsed_seconds = started.elapsed().as_secs_f64();
+            event.metrics.activity = Some(Some(
+                String::from_utf8_lossy(bytes).chars().take(1024).collect(),
+            ));
+            send(event);
         }
-        *last = Some(Instant::now());
-        true
     });
-    if !due {
-        return;
-    }
-    let event = ACTIVE.with_borrow(|active| {
-        active
-            .values()
-            .max_by_key(|(_, start)| *start)
-            .map(|(event, start)| {
-                let mut event = event.clone();
-                event.state = StageState::Progress;
-                event.timestamp = super::now();
-                event.elapsed_seconds = start.elapsed().as_secs_f64();
-                event.metrics.activity = Some(Some(
-                    String::from_utf8_lossy(bytes).chars().take(1024).collect(),
-                ));
-                event
-            })
-    });
-    if let Some(event) = event {
-        emit(&event);
-    }
 }
 
 /// Retain helper stderr in the current private request log, independently of progress sampling.
@@ -768,114 +655,4 @@ pub(crate) fn diagnostic(bytes: &[u8]) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    /// Frames survive arbitrary pipe boundaries; remote clocks never determine durations or approval.
-    #[test]
-    fn frames_publish_progress_and_failure_without_changing_authority() -> io::Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let _recording = record_to(temporary.path())?;
-        let result = phase("request", || -> Result<(), io::Error> {
-            let span = Span::start("building_system");
-            let mut remote = span.event.clone();
-            remote.id = "dom0:receive:1".into();
-            remote.source = "dom0".into();
-            remote.stage = "receiving_payload".into();
-            remote.timestamp = super::super::now() + 86400.0;
-            remote.elapsed_seconds = 2.5;
-            remote.metrics =
-                serde_json::from_value(json!({"bytes_completed":10,"bytes_total":20}))?;
-            let frame = format!("{PREFIX}{}\n", serde_json::to_string(&remote)?);
-            let mut frames = Frames::default();
-            for chunk in frame.as_bytes().chunks(7) {
-                frames.push(chunk, true);
-            }
-            let events = fs::read_to_string(temporary.path().join("events.jsonl"))?;
-            let observed: Value = serde_json::from_str(events.lines().last().unwrap())?;
-            assert_eq!(observed["stage"], "receiving_payload");
-            assert_eq!(observed["elapsed_seconds"], 2.5);
-            assert_eq!(observed["metrics"]["bytes_completed"], 10);
-            assert!(observed.get("decision").is_none());
-            remote.state = StageState::Failed;
-            remote.error = Some("receiver rejected checksum".into());
-            assert!(receive(
-                format!("{PREFIX}{}", serde_json::to_string(&remote)?).as_bytes()
-            ));
-            span.complete();
-            Err(io::Error::other("transfer failed"))
-        });
-        assert!(result.is_err());
-        let observed = serde_json::to_value(status(temporary.path())?.unwrap())?;
-        assert_eq!(observed["current"]["state"], "failed");
-        assert_eq!(observed["current"]["error"], "transfer failed");
-        assert!(observed["active"].as_array().unwrap().is_empty());
-        assert!(!receive(b"@airlock-progress {}"));
-        let mut large = Span::start("bounded_diagnostics");
-        large.event.error = Some("界".repeat(4000));
-        large.event.metrics.activity = Some(Some("界".repeat(4000)));
-        let encoded = wire(&large.event).unwrap();
-        assert!(encoded.len() <= 4096);
-        assert!(receive(encoded.trim_end().as_bytes()));
-        large.complete();
-        for path in ["events.jsonl", "status.json", "tools.stderr.log"] {
-            assert_eq!(
-                fs::metadata(temporary.path().join(path))?
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-        }
-        Ok(())
-    }
-
-    /// A blocked real child still emits heartbeats, and its stderr remains available after failure.
-    #[test]
-    fn blocked_helpers_keep_elapsed_status_and_stderr() -> io::Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let _recording = record_to(temporary.path())?;
-        let mut span = Span::start("building_system");
-        let result = super::super::process::run(
-            std::process::Command::new(std::env::current_exe()?).args([
-                "--ignored",
-                "--exact",
-                "runtime::progress::tests::progress_child",
-                "--nocapture",
-            ]),
-            None,
-            Some(Duration::from_secs(10)),
-        )
-        .map_err(io::Error::other)?;
-        assert!(!result.status.success());
-        assert!(!String::from_utf8_lossy(&result.stderr).contains(PREFIX));
-        let observed = serde_json::to_value(status(temporary.path())?.unwrap())?;
-        assert!(observed["current"]["elapsed_seconds"].as_f64().unwrap() >= 1.0);
-        assert!(
-            observed["last_observation_at"].as_f64().unwrap()
-                >= observed["last_progress_at"].as_f64().unwrap()
-        );
-        assert!(
-            fs::read_to_string(temporary.path().join("tools.stderr.log"))?
-                .contains("fixture compiler error")
-        );
-        span.update_bytes(0, 1);
-        drop(span);
-        assert_eq!(
-            status(temporary.path())?.unwrap().current.event.state,
-            StageState::Failed
-        );
-        Ok(())
-    }
-
-    /// Subprocess fixture used by the bounded transport test above.
-    #[test]
-    #[ignore = "child fixture invoked by blocked_helpers_keep_elapsed_status_and_stderr"]
-    fn progress_child() {
-        let _span = Span::start("child_build");
-        eprintln!("fixture compiler error");
-        std::thread::sleep(Duration::from_millis(1200));
-        panic!("expected child failure");
-    }
-}
+mod tests;
