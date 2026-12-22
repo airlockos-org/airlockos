@@ -6,13 +6,11 @@ use super::records::{
     manifest::{GenerationManifest, GenerationRoot, Retention, StoreView},
 };
 use super::{
-    GenerationMatch, GenerationMatchOutcome, GenerationMatchSchema, fs::*, records, root, segments,
-    views,
+    GenerationMatch, GenerationMatchOutcome, GenerationMatchSchema, fs::*, records, views,
 };
 use airlock_machine_core::model::{
-    AdmissionTimings, GenerationApproval, GenerationEvidence, GenerationMeasurements,
-    GenerationObservation, GenerationSchema, GenerationStore, StorageReceiptEvidence,
-    VerificationEvidence, VerificationReport,
+    GenerationEvidence, GenerationMeasurements, GenerationObservation, GenerationSchema,
+    GenerationStore, StorageReceiptEvidence, VerificationReport,
 };
 use airlock_nix_core::{
     admission::CheckStatus, configuration::CheckOutcome, identity::GenerationId,
@@ -24,7 +22,6 @@ use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::Instant,
 };
 
 /// Inputs fixed by the caller before a new immutable generation is admitted.
@@ -112,242 +109,40 @@ pub(super) fn guest_receipt(
     })
 }
 
-fn verification(
-    paths: &[String],
-    mode: &str,
-    recursive: bool,
-) -> Result<VerificationReport<CheckOutcome>> {
-    let summary = |status, reason: &str| VerificationReport {
-        status,
-        evidence: VerificationEvidence {
-            mode: Some(Some(mode.into())),
-            reason: Some(Some(reason.into())),
-            ..VerificationEvidence::default()
-        },
-        diagnostics: Default::default(),
-    };
-    if paths.is_empty() {
-        return Ok(summary(CheckOutcome::Passed, "no new objects"));
-    }
-    match mode {
-        "none" => {
-            return Ok(summary(CheckOutcome::Skipped, "verification disabled"));
-        }
-        "tree" => {
-            return Ok(summary(
-                CheckOutcome::Passed,
-                "deterministic tree hashes computed during admission",
-            ));
-        }
-        "nix-store" | "nix-store-trust" => {}
-        _ => anyhow::bail!("unsupported verification mode"),
-    }
-    failpoint("verification-before-command")?;
-    let (args, stdout) = super::exec::image::verify(paths, recursive, mode == "nix-store")?;
-    failpoint("verification-after-command")?;
-    Ok(VerificationReport {
-        status: CheckOutcome::Passed,
-        evidence: VerificationEvidence {
-            mode: Some(Some(mode.into())),
-            command: Some(Some(args)),
-            stdout: Some(Some(stdout)),
-            stderr: Some(Some(String::new())),
-            ..VerificationEvidence::default()
-        },
-        diagnostics: Default::default(),
-    })
-}
+mod local;
 
-pub(super) fn admit(args: &Admission<'_>) -> Result<AdmittedGeneration> {
-    admit_paths(args, store_paths(args.source, args.system)?, None, None)
-}
+pub(super) use local::{admit, admit_paths};
 
-/// Registered local closures supply their validated inventory directly. Publish
-/// registration and any host intent while the generation is still private.
-pub(super) fn admit_paths(
-    args: &Admission<'_>,
-    paths: Vec<String>,
-    registration: Option<&str>,
-    boot: Option<&super::host::BootPlan>,
-) -> Result<AdmittedGeneration> {
-    let started = Instant::now();
-    let root = args.pool;
-    let namespace = PoolNamespace::new(args.domain)?;
-    entry(args.system)?;
-    let system = args.system.parse()?;
-    let mut cached = std::collections::BTreeMap::new();
-    if args.verification == "incremental" {
-        for path in &paths {
-            if let Some(value) = segments::reusable(root, path)? {
-                cached.insert(path.clone(), value);
-            }
-        }
-    }
-
-    let verified = super::progress::phase(
-        &format!("{domain}: verifying objects", domain = args.domain),
-        || {
-            Ok(if args.verification == "incremental" {
-                let additions: Vec<_> = paths
-                    .iter()
-                    .filter(|path| !cached.contains_key(*path))
-                    .cloned()
-                    .collect();
-                let mut result = verification(&additions, "nix-store", false)?;
-                result.evidence.mode = Some(Some("incremental".into()));
-                result.evidence.verified_objects = Some(Some(additions.len()));
-                result.evidence.reused_objects = Some(Some(cached.len()));
-                result
-            } else {
-                verification(&[args.system.to_owned()], args.verification, true)?
-            })
-        },
-    )?;
-    let verification_seconds = started.elapsed().as_secs_f64();
-
-    let artifact = if args.root_source.is_empty() {
-        None
-    } else {
-        Some(root::admit(
-            root,
-            Path::new(args.root_source),
-            args.physical,
-        )?)
-    };
-
-    let total = paths.len();
-    let published = super::admission::Validated {
-        domain: args.domain,
-        system,
-        paths,
-        root_source: args.root_source,
-        artifact,
-        kernel: args.kernel,
-        source: args.source_identity,
-        approval: GenerationApproval {
-            approved_by: args.approved_by.into(),
-            source: args.approval_source.into(),
-            transport: None,
-            diagnostics: Default::default(),
-        },
-        verification: verified,
-        registration,
-        target: args.segment_target,
-        previous_index: args.previous_index,
-        device: args.device,
-        blob_device: args.blob_device,
-        mountpoint: args.mountpoint,
-        origin: super::admission::Origin::Local {
-            physical: args.physical,
-            boot,
-            activate: args.activate,
-            retain: args.retain,
-            cached,
-        },
-    }
-    .publish(root)?;
-
-    let manifest = published.manifest;
-    let generation = manifest.generation;
+/// Fresh admissions and subsequent observations use the same committed coordinates.
+fn storage_identity(manifest: &GenerationManifest) -> Result<crate::model::StorageIdentity> {
     let view = &manifest.store;
-    let timings = AdmissionTimings {
-        preparation: published.preparation,
-        object_verification_seconds: verification_seconds,
-        object_admission_seconds: published.object_seconds,
-        view_preparation_seconds: published.view_seconds,
-    };
-    let canonical_view_image = view
-        .canonical_image
-        .clone()
-        .context("missing canonical image")?;
-    let view_backend = view
-        .view_backend
-        .clone()
-        .context("missing storage backend")?;
-    let metadata_image = view
-        .metadata_image
-        .clone()
-        .context("missing metadata image")?;
-    let blob_map = view.blob_map.clone().context("missing blob map")?;
-    let blob_logical_size = view.blob_logical_size.context("missing blob size")?;
-    let image = view.image.clone().context("missing generation image")?;
-    let blob_volume = view.blob_volume.clone();
-
-    let admitted = published.admitted;
-    let reused = published.reused;
-    let read_only = manifest.store.read_only;
-    let admitted_count = admitted.len().try_into()?;
-    let reused_count = reused.len().try_into()?;
-    let evidence = StorageReceiptEvidence {
-        view: (&manifest.store).into(),
-        status: Some(CheckStatus::Passed),
-        timings: Some(timings),
-        previous_generation: Some(published.previous),
-        current_generation: Some(published.current),
-        activated: Some(published.activated),
-        retained: Some(args.retain),
-        verification: Some(manifest.details.verification),
-        store: Some(manifest.store),
-        admitted: Some(
-            admitted
-                .into_iter()
-                .map(|object| object.into_observation())
-                .collect(),
-        ),
-        reused: Some(
-            reused
-                .into_iter()
-                .map(|object| object.into_observation())
-                .collect(),
-        ),
-        canonical_view_image: Some(Some(canonical_view_image)),
-    };
-
-    Ok(crate::model::GenerationReceipt {
-        schema: Some(airlock_nix_core::admission::GenerationReceiptSchema::Admission),
-        domain: namespace,
-        identity: crate::model::StorageIdentity {
-            generation,
-            system: args.system.into(),
-            root_source: args.root_source.into(),
-            source: args.source_identity.into(),
-            kernel_name: args.kernel.into(),
-            mode: crate::model::StoreMode::SharedClosure,
-            device: args.device.into(),
-            blob_device: args.blob_device.into(),
-            mountpoint: args.mountpoint.into(),
-            view_backend,
-        },
-        manifest: published.path,
-        metadata_image,
-        blob_map,
-        blob_logical_size,
-        closure_hash: published.closure,
-        approval_source: None,
-        view_image: Some(image.clone()),
-        image: Some(image),
-        blob_volume,
-        view_created: published.created,
-        measurements: GenerationMeasurements {
-            objects: crate::model::GenerationObjectCounts {
-                objects_total: Some(Some(total.try_into()?)),
-                objects_admitted: Some(admitted_count),
-                objects_reused: Some(Some(reused_count)),
-            },
-            view_size: Some(published.view_size),
-            root_image: None,
-            root_artifact: Some(
-                manifest
-                    .details
-                    .root
-                    .as_ref()
-                    .and_then(GenerationRoot::artifact)
-                    .cloned(),
-            ),
-        },
-        read_only,
-        pool_root: Some(root.to_owned()),
-        evidence,
+    let details = &manifest.details;
+    Ok(crate::model::StorageIdentity {
+        generation: manifest.generation,
+        system: manifest.system.to_string(),
+        root_source: details
+            .root
+            .as_ref()
+            .and_then(|root| root.source.clone())
+            .context("missing root source")?,
+        source: view.source.clone().context("missing closure source")?,
+        kernel_name: details
+            .kernel
+            .as_ref()
+            .context("missing kernel selection")?
+            .name
+            .clone(),
+        mode: view.mode.context("missing storage mode")?,
+        device: view.device.clone().context("missing metadata device")?,
+        blob_device: view.blob_device.clone().context("missing blob device")?,
+        mountpoint: view
+            .mountpoint
+            .clone()
+            .context("missing storage mountpoint")?,
+        view_backend: view
+            .view_backend
+            .clone()
+            .context("missing storage backend")?,
     })
 }
 
@@ -786,6 +581,7 @@ pub(super) fn observe_generation(
     generation: u64,
 ) -> Result<GenerationObservation> {
     let manifest = records::load_generation(root, domain, generation)?;
+    let identity = storage_identity(&manifest)?;
     let root_image = records::verified_root_image(root, manifest.details.root.as_ref())?;
     let view = manifest.store;
     let details = manifest.details;
@@ -825,21 +621,7 @@ pub(super) fn observe_generation(
     let receipt = crate::model::GenerationReceipt {
         schema: None,
         domain: domain.parse()?,
-        identity: crate::model::StorageIdentity {
-            generation: manifest.generation,
-            system: manifest.system.to_string(),
-            root_source: details
-                .root
-                .and_then(|root| root.source)
-                .context("missing root source")?,
-            source: view.source.context("missing closure source")?,
-            kernel_name: details.kernel.context("missing kernel selection")?.name,
-            mode: view.mode.context("missing storage mode")?,
-            device: view.device.context("missing metadata device")?,
-            blob_device: view.blob_device.context("missing blob device")?,
-            mountpoint: view.mountpoint.context("missing storage mountpoint")?,
-            view_backend: view.view_backend.context("missing storage backend")?,
-        },
+        identity,
         manifest: records::manifest_path(logical, domain, generation)?,
         metadata_image: view.metadata_image.context("missing metadata image")?,
         blob_map: view.blob_map.context("missing blob map")?,
