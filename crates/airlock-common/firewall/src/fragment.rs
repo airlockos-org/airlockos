@@ -79,6 +79,40 @@ pub(crate) struct Part {
     pub first_complete: bool,
 }
 
+impl Part {
+    /// Check the wire bounds before reserving a slot. Only the first fragment
+    /// can establish the complete post-fragment header chain.
+    fn checked_end(&self) -> (result: Option<usize>)
+        requires self.layout.valid(), self.payload@.len() <= wire::FRAME_BYTES,
+        ensures result.is_some() ==> result.unwrap() == self.offset + self.payload@.len()
+            && self.offset < result.unwrap() <= 65_535 - (self.layout.prefix - 40)
+            && self.offset % 8 == 0 && (self.more ==> self.payload@.len() % 8 == 0)
+            && (self.offset == 0 ==> self.first_complete && self.fragment_headers_after == 0
+                && self.extensions + self.extensions_after <= 8),
+    {
+        let bytes = self.payload.len();
+        if bytes == 0 || self.layout.prefix + 8 + bytes > MTU
+            || self.offset > 65_535 || bytes > 65_535 - self.offset
+            || self.offset + bytes > 65_535 - (self.layout.prefix - 40)
+            || !self.offset.is_multiple_of(8) || (self.more && !bytes.is_multiple_of(8)) {
+            return None;
+        }
+
+        if self.extensions > 8 || self.routing || self.authenticated
+            || matches!(self.layout.protocol, 0 | 44)
+            || self.options.iter().any(|kind: &u8| -> (reject: bool)
+                ensures reject == (*kind >= 64),
+            { *kind >= 64 }) {
+            return None;
+        }
+        if self.offset == 0 && (!self.first_complete || self.fragment_headers_after != 0
+            || self.extensions_after > 8 || self.extensions + self.extensions_after > 8) {
+            return None;
+        }
+        Some(self.offset + self.payload.len())
+    }
+}
+
 /// An incomplete assembly's retained authority and resource reservation.
 struct Slot {
     /// Exact native source link; None is the separately bounded upstream pool.
@@ -159,6 +193,54 @@ impl Slot {
             }
         }
         assert(initialized =~= received);
+    }
+
+    /// Only a successful append permits retaining this slot. Neither the
+    /// original endpoint nor the expiry time may change as fragments arrive.
+    fn append(&mut self, mac: [u8; 6], part: &Part, end: usize) -> (accepted: bool)
+        requires old(self).valid(), part.layout.valid(), part.offset % 8 == 0,
+            part.offset < end <= 65_535, end == part.offset + part.payload@.len(),
+        ensures accepted ==> final(self).valid() && final(self).owner == old(self).owner
+            && final(self).deadline == old(self).deadline && final(self).mac == old(self).mac
+            && final(self).ranges@ == old(self).ranges@.push((part.offset, end)),
+    {
+        if self.mac != mac || self.layout.prefix != part.layout.prefix
+            || self.layout.previous != part.layout.previous || self.layout.protocol != part.layout.protocol
+            || self.ranges.len() == 64 || (!self.ranges.is_empty() && self.prefix != part.prefix) {
+            return false;
+        }
+
+        // A known end must be repeated exactly by the final fragment. Every
+        // non-final fragment must leave room for at least one more byte.
+        if matches!(self.end, Some(length) if (part.more && end >= length) || (!part.more && end != length)) {
+            return false;
+        }
+
+        // etherparse merges overlaps. Discard even identical retransmissions
+        // (RFC 5722) and never truncate a range accepted before the final one.
+        if self.ranges.iter().any(|range: &(usize, usize)| -> (conflict: bool)
+            ensures conflict == ((part.offset < range.1 && range.0 < end) || (!part.more && range.1 > end)),
+        { (part.offset < range.1 && range.0 < end) || (!part.more && range.1 > end) }) {
+            return false;
+        }
+
+        let ghost previous = *self;
+        if !codec::add(&mut self.buffer, part.offset, part.more, &part.payload) {
+            return false;
+        }
+        self.ranges.push((part.offset, end));
+        self.layout.chunk = self.layout.chunk.max(part.layout.chunk);
+        if !part.more { self.end = Some(end); }
+        proof {
+            assert(self.layout.valid());
+            assert(self.ranges@.len() <= 64);
+            assert(codec::bounded(self.buffer));
+            assert(codec::intervals(self.buffer) <= self.ranges@.len());
+            assert(codec::end(self.buffer) == match self.end { Some(length) => Some(length as nat), None => None });
+            self.received_image(previous, part.offset, end, part.payload@);
+            assert(self.valid());
+        }
+        true
     }
 
 }
@@ -249,13 +331,7 @@ impl Reassembly {
             && complete.unwrap().1.prefix < complete.unwrap().0@.len() <= wire::DATAGRAM_BYTES,
     {
         self.expire(None, now);
-        if part.payload.is_empty() || part.layout.prefix + 8 + part.payload.len() > MTU || part.offset > 65_535 || part.payload.len() > 65_535 - part.offset
-            || part.offset + part.payload.len() > 65_535 - (part.layout.prefix - 40)
-            || part.extensions > 8 || part.routing || part.authenticated || matches!(part.layout.protocol, 0 | 44)
-            || part.options.iter().any(|kind: &u8| -> (reject: bool) ensures reject == (*kind >= 64), { *kind >= 64 })
-            || (part.more && !part.payload.len().is_multiple_of(8)) || !part.offset.is_multiple_of(8)
-            || (part.offset == 0 && (!part.first_complete || part.fragment_headers_after != 0 || part.extensions_after > 8 || part.extensions + part.extensions_after > 8)) { return None; }
-        let end = part.offset + part.payload.len();
+        let end = part.checked_end()?;
         packet::set_ipv6_length(part.prefix.as_mut_slice(), 0);
         let key = self.slots.iter().position(|slot: &Slot| -> (same: bool)
             requires slot.valid(),
@@ -301,39 +377,13 @@ impl Reassembly {
             assert(self.valid());
         }
         let ghost before_admission = *self;
-        let slot = &self.slots[index];
-        // etherparse intentionally merges overlaps. Reject the whole assembly
-        // first, including identical retransmitted ranges (RFC 5722).
-        if slot.mac != mac || slot.layout.prefix != part.layout.prefix || slot.layout.previous != part.layout.previous
-            || slot.layout.protocol != part.layout.protocol || slot.ranges.len() == 64
-            || (key.is_some() && slot.prefix != part.prefix)
-            || slot.ranges.iter().any(|range: &(usize, usize)| -> (overlap: bool) ensures overlap == (part.offset < range.1 && range.0 < end), { part.offset < range.1 && range.0 < end })
-            || (!part.more && slot.ranges.iter().any(|range: &(usize, usize)| -> (beyond: bool) ensures beyond == (range.1 > end), { range.1 > end }))
-            || slot.end.is_some_and(|length: usize| -> (conflict: bool) ensures conflict == (end > length || (part.more && end >= length) || (!part.more && end != length)), { end > length || (part.more && end >= length) || (!part.more && end != length) }) {
+        if !self.slots[index].append(mac, &part, end) {
+            // A conflict or uncertain library append poisons the entire assembly.
             self.slots.remove(index);
             proof { self.removed(before_admission, index as int); }
             return None;
         }
-        let slot = &mut self.slots[index];
-        let ghost previous = *slot;
-        if !codec::add(&mut slot.buffer, part.offset, part.more, &part.payload) {
-            self.slots.remove(index);
-            proof { self.removed(before_admission, index as int); }
-            return None;
-        }
-        slot.ranges.push((part.offset, end));
-        slot.layout.chunk = slot.layout.chunk.max(part.layout.chunk);
-        if !part.more { slot.end = Some(end); }
-        proof {
-            assert(slot.layout.valid());
-            assert(slot.ranges@.len() <= 64);
-            assert(codec::bounded(slot.buffer));
-            assert(codec::intervals(slot.buffer) <= slot.ranges@.len());
-            assert(codec::end(slot.buffer) == match slot.end { Some(length) => Some(length as nat), None => None });
-            slot.received_image(previous, part.offset, end, part.payload@);
-            assert(slot.valid());
-        }
-        let complete = codec::complete(&slot.buffer);
+        let complete = codec::complete(&self.slots[index].buffer);
         proof { self.updated(before_admission, index as int); }
         if !complete { return None; }
         let ghost before_complete = *self;
@@ -512,4 +562,55 @@ pub(crate) fn emit(bytes: &[u8], layout: Layout, cursor: usize) -> (fragment: Op
     Some((fragment, end))
 }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn part(offset: usize, more: bool, byte: u8) -> Part {
+        Part {
+            source: Ip::from_ipv6([0, 0, 0, 0, 0, 0, 0, 1]),
+            destination: Ip::from_ipv6([0, 0, 0, 0, 0, 0, 0, 2]),
+            prefix: vec![0; 40],
+            layout: Layout {
+                prefix: 40,
+                previous: 6,
+                protocol: 17,
+                chunk: 8,
+                id: 1,
+            },
+            offset,
+            more,
+            payload: vec![byte; 8],
+            extensions: 0,
+            options: vec![],
+            routing: false,
+            authenticated: false,
+            extensions_after: 0,
+            fragment_headers_after: 0,
+            first_complete: true,
+        }
+    }
+
+    #[test]
+    fn invalid_first_header_never_reserves_and_overlap_discards_the_whole_assembly() {
+        let mut table = Reassembly::new();
+        let mac = [1; 6];
+        let mut invalid = part(0, true, 1);
+        invalid.first_complete = false;
+        assert!(table.receive(None, mac, invalid, 1).is_none());
+        assert!(table.slots.is_empty());
+
+        for _ in 0..2 {
+            assert!(table.receive(None, mac, part(0, true, 1), 2).is_none());
+        }
+        assert!(table.slots.is_empty());
+        assert!(table.receive(None, mac, part(8, false, 2), 3).is_none());
+        let (packet, _) = table.receive(None, mac, part(0, true, 3), 4).unwrap();
+        assert_eq!(&packet[40..48], &[3; 8]);
+        assert_eq!(&packet[48..], &[2; 8]);
+        assert!(table.slots.is_empty());
+    }
 }
