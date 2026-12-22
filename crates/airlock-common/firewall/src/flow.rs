@@ -9,11 +9,17 @@
 //! Hermit application. This module adds only the required outbound mapping and
 //! transport lifecycle; BTreeMap, ChaCha and checksum updates remain library code.
 
+mod transport;
+
+use transport::{State, initial};
+#[cfg(verus_keep_ghost)]
+use transport::{initiating, tcp_admissible};
+
 use crate::diagnostics::{Meters, Occupancy, Peaks, Ports, Reclamation};
 use crate::{
     MAX_FLOWS, SECOND,
     engine::Owner,
-    wire::{Packet, Tcp, Tuple},
+    wire::{Packet, Tuple},
 };
 use airlock_qubes_network::address::Ip;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -37,47 +43,6 @@ const HOLD: u64 = 120 * SECOND;
 
 /// RFC 4787 default UDP inactivity interval, independent of TCP/ICMP timers.
 const UDP_IDLE: u64 = 300 * SECOND;
-
-/// TCP states distinguished by the completed handshake and independent FINs.
-#[derive(Clone, Copy)]
-pub(crate) enum State {
-    /// Only the initiating SYN has been accepted.
-    Syn { /// Exact initial sequence, also required for SYN retries.
-        client: u32 },
-    /// Server SYN/ACK accepted, final client ACK still required.
-    SynAck { /// Initial client sequence.
-        client: u32, /// Initial server sequence.
-        server: u32 },
-    /// Handshake completed; both directions require ACK for stream traffic.
-    Established { /// Client has sent FIN.
-        client_fin: bool, /// Remote has sent FIN.
-        server_fin: bool },
-    /// UDP request/reply or ICMP echo request/reply state.
-    Datagram,
-    /// No packet can extend or revive this NAT lease.
-    Retired,
-}
-
-/// SYN admission is independent of arbitrary stream payload and ACK claims.
-pub(crate) open spec fn initiating(tcp: Tcp) -> bool { tcp.syn && !tcp.ack && !tcp.fin && !tcp.rst && tcp.payload == 0 }
-
-/// Permitted handshake/control events. This is a router's connection-tracking
-/// contract, not an endpoint's sequence-window or stream-reassembly contract.
-pub(crate) open spec fn tcp_admissible(state: State, tcp: Tcp, outbound: bool) -> bool {
-    match state {
-        State::Syn { client } =>
-            (outbound && initiating(tcp) && tcp.seq == client)
-            || (!outbound && tcp.ack && tcp.acknowledge == client.wrapping_add(1)
-                && (tcp.rst || (tcp.syn && !tcp.fin && tcp.payload == 0))),
-        State::SynAck { client, server } =>
-            (!outbound && tcp.syn && tcp.ack && !tcp.fin && !tcp.rst && tcp.payload == 0
-                && tcp.seq == server && tcp.acknowledge == client.wrapping_add(1))
-            || (outbound && initiating(tcp) && tcp.seq == client)
-            || (outbound && tcp.ack && !tcp.syn && tcp.seq == client.wrapping_add(1) && tcp.acknowledge == server.wrapping_add(1)),
-        State::Established { .. } => !tcp.syn && tcp.ack,
-        _ => false,
-    }
-}
 
 /// One peer authorization, including the pre-DNAT tuple for client replies.
 /// UDP peers from one socket share a translated port, never reply authority.
@@ -228,55 +193,26 @@ impl Flow {
         if !self.live(now) && !(outbound && packet.tuple.proto == 17
             && matches!(self.state, State::Datagram) && now < u64::MAX) { return false; }
         if packet.tuple.icmp() && packet.icmp != if outbound { packet.tuple.request() } else { packet.tuple.reply() } { return false; }
-        let mut timeout = if packet.tuple.icmp() { 10 * SECOND } else { UDP_IDLE };
-        if packet.tuple.proto == 6 {
-            let tcp = packet.tcp;
-            let next = match self.state {
-                State::Syn { client } => {
-                    if outbound && initial(tcp) && tcp.seq == client { self.state }
-                    else if !outbound && tcp.syn && tcp.ack && !tcp.rst && !tcp.fin
-                        && tcp.payload == 0 && tcp.acknowledge == client.wrapping_add(1) {
-                        State::SynAck { client, server: tcp.seq }
-                    } else if !outbound && tcp.rst && tcp.ack && tcp.acknowledge == client.wrapping_add(1) { State::Retired }
-                    else { return false; }
-                }
-                State::SynAck { client, server } => {
-                    if (!outbound && tcp.syn && tcp.ack && !tcp.fin && !tcp.rst && tcp.payload == 0
-                        && tcp.seq == server && tcp.acknowledge == client.wrapping_add(1))
-                        || (outbound && initial(tcp) && tcp.seq == client) { self.state }
-                    else if outbound && tcp.ack && !tcp.syn && tcp.seq == client.wrapping_add(1)
-                        && tcp.acknowledge == server.wrapping_add(1) {
-                        if tcp.rst { State::Retired } else { State::Established { client_fin: tcp.fin, server_fin: false } }
-                    } else { return false; }
-                }
-                State::Established { client_fin, server_fin } => {
-                    if tcp.syn || !tcp.ack { return false; }
-                    if tcp.rst { State::Retired }
-                    else { State::Established { client_fin: client_fin || (outbound && tcp.fin),
-                        server_fin: server_fin || (!outbound && tcp.fin) } }
-                }
-                _ => return false,
-            };
-            timeout = match next {
-                State::Established { client_fin: false, server_fin: false } => 300 * SECOND,
-                State::Established { .. } => 30 * SECOND,
-                _ => 30 * SECOND,
-            };
-            if matches!(next, State::Retired) { self.retire(now); }
-            else { self.state = next; }
-        }
-        if !matches!(self.state, State::Retired) {
-            self.charged_active = true;
-            self.deadline = now.saturating_add(timeout); self.release = self.deadline.saturating_add(HOLD);
-        }
+        let timeout = if packet.tuple.proto == 6 {
+            let Some(next) = self.state.tcp(packet.tcp, outbound) else { return false; };
+            if matches!(next, State::Retired) {
+                self.retire(now);
+                return true;
+            }
+            self.state = next;
+            next.tcp_idle()
+        } else if packet.tuple.icmp() {
+            10 * SECOND
+        } else {
+            UDP_IDLE
+        };
+
+        self.charged_active = true;
+        self.deadline = now.saturating_add(timeout);
+        self.release = self.deadline.saturating_add(HOLD);
         true
     }
 }
-
-/// First outbound TCP segment cannot carry data or acknowledge another stream.
-fn initial(tcp: Tcp) -> (initial: bool)
-    ensures initial == initiating(tcp),
-{ tcp.syn && !tcp.ack && !tcp.fin && !tcp.rst && tcp.payload == 0 }
 
 /// Initialization data for one already permitted outbound mapping, without any
 /// resource authority. Kept together to preserve the original route decision.
