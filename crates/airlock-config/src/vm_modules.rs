@@ -21,10 +21,82 @@ pub(crate) fn keyboard_layout(config: NixValue) -> NixValue {
     )
 }
 
+/// Assemble module precedence once, including desktop contributions and the user's override.
+pub(crate) fn for_guest(inputs: &Inputs, vm: &VmSnapshot) -> Vec<NixValue> {
+    let role = &vm.role;
+    let (mut modules, physical_settings) = match vm.physical_gui_target() {
+        Some(target) => {
+            let (base, display) = physical_gui(inputs, vm, target.as_str());
+            (base, Some(display))
+        }
+        None => (vec![inline(inputs, vm).as_expression()], None),
+    };
+    if matches!(
+        role,
+        Role::Gui { .. } | Role::Personal { .. } | Role::Assistant { .. } | Role::Controller { .. }
+    ) {
+        modules.push(nix_record! {
+            "services": nix_record! {
+                "xserver": nix_record! {
+                    "xkb": nix_record! {
+                        "layout": inputs.lib.mk_default().call(vm.keyboard_layout.as_str()),
+                    },
+                },
+            },
+        });
+    }
+
+    match role {
+        Role::Personal { .. } => modules.push(crate::vm::personal()),
+        Role::Controller { .. } => {
+            modules.push(crate::vm::application_gui());
+            modules.extend(crate::vm::worker_modules(crate::vm::WorkerRole::Controller));
+        }
+        Role::Assistant { .. } => modules.push(crate::vm::development()),
+        _ => {}
+    }
+
+    if !vm.modules.is_empty() {
+        modules.push(
+            inputs
+                .modules_directory()
+                .join_relative(&format!("{name}.nix", name = vm.name))
+                .expect("validated VM module name")
+                .as_expression(),
+        );
+    }
+
+    modules.extend(crate::network_routes::guest(vm, inputs));
+    // Display settings follow GNOME to preserve package ordering. User modules come last.
+    modules.extend(physical_settings);
+    modules.push(user_configuration(inputs, vm.name.as_str()));
+
+    modules
+}
+
+/// Import the VM's optional user module through ordinary NixOS module merging.
+/// The path remains a Nix input: Rust never reads or embeds the module contents.
+pub(crate) fn user_configuration(inputs: &Inputs, name: &str) -> NixValue {
+    let directory = inputs.user_modules_directory();
+    let path = directory
+        .join_relative(&format!("{name}.nix"))
+        .expect("validated VM name");
+    let imports = NixValue::if_else(
+        directory.as_expression().equals(NixValue::null()),
+        NixValue::list([]),
+        NixValue::if_else(
+            NixValue::builtin("pathExists").call(path.clone()),
+            NixValue::list([path.as_expression()]),
+            NixValue::list([]),
+        ),
+    );
+    nix_record! { "imports": imports }
+}
+
 /// Builds the inline NixOS module that supplies a VM's hostname and role settings.
 /// Named arguments request each VM's own library or package set where needed;
 /// outer builder inputs remain deferred until Nix evaluates the returned module.
-pub(crate) fn inline(inputs: &Inputs, vm: &VmSnapshot) -> PackageFunction {
+fn inline(inputs: &Inputs, vm: &VmSnapshot) -> PackageFunction {
     let role = &vm.role;
     let name = &vm.name;
     let arguments: &[&str] = match role {
@@ -159,17 +231,12 @@ pub(crate) fn inline(inputs: &Inputs, vm: &VmSnapshot) -> PackageFunction {
 }
 
 /// Supplies the USB lab GUI's account, hardware and display configuration.
-/// Host-side PCI assignment stays with the machine hardware profile. The final
-/// element contains display settings, appended after desktop modules during lowering.
-pub(crate) fn physical_gui(inputs: &Inputs, vm: &VmSnapshot) -> Vec<NixValue> {
-    let Role::Gui {
-        default_application,
-        ..
-    } = &vm.role
-    else {
-        unreachable!("physical GUI modules require a GUI role");
-    };
-
+/// Return display settings separately so adding a base module cannot change the override order.
+fn physical_gui(
+    inputs: &Inputs,
+    vm: &VmSnapshot,
+    default_application: &str,
+) -> (Vec<NixValue>, NixValue) {
     let force = |value: NixValue| inputs.lib.mk_force().call(value);
     let login = nix_record! {
         "users": nix_record! {
@@ -193,7 +260,7 @@ pub(crate) fn physical_gui(inputs: &Inputs, vm: &VmSnapshot) -> Vec<NixValue> {
                 "sysGuiGuest": nix_record! {
                     "displayMode": "physical-amd-lab",
                     "physicalDesktopOnBoot": true,
-                    "defaultApplicationVM": default_application.as_str(),
+                    "defaultApplicationVM": default_application,
                 },
                 "devDom0Terminal": nix_record! {
                     "guest": nix_record! {
@@ -223,7 +290,7 @@ pub(crate) fn physical_gui(inputs: &Inputs, vm: &VmSnapshot) -> Vec<NixValue> {
         (Vec::<(&str, NixValue)>::new(), config)
     });
 
-    vec![login, amd_panel(), configuration.as_expression()]
+    (vec![login, amd_panel()], configuration.as_expression())
 }
 
 /// Disable panel self-refresh on the lab's internal AMD display to avoid DMCUB/flip stalls.

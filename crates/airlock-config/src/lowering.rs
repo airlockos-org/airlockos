@@ -1,7 +1,9 @@
 //! Converts typed VM intent into lazy calls to Airlock's existing Nix builders.
 
 use crate::inputs::args::{self, Inputs};
-use crate::model::{GuiDisplay, Label, MachineSnapshot, MiB, Role, Virtualization, VmSnapshot};
+use crate::model::{
+    GuestBackend, HermitApplication, Label, MachineSnapshot, MiB, Role, Virtualization, VmSnapshot,
+};
 use airlock_machine_planning::network_routes::FORWARDING_FLAG;
 use rusix::interop::raw::{NixRepresentation, NixValue};
 use rusix::interop::{NixAttrs, NixCallable, NixExpression, PackageFunction};
@@ -99,28 +101,19 @@ pub(crate) fn builders(machine: &MachineSnapshot) -> PackageFunction {
                     .mk_airlock_qube_builders()
                     .call(system)
                     .bind(|builders| match vm.backend {
-                        crate::model::GuestBackend::Nixos => builders
+                        GuestBackend::Nixos => builders
                             .mk_nix_native_domain()
                             .try_call(domain(&inputs, vm))
                             .expect("statically structured domain arguments"),
-                        crate::model::GuestBackend::Hermit { application, scratch } => {
-                            builders.mk_hermit_domain().call(nix_record! {
-                                "name": vm.name.as_str(),
-                                "application": match application { crate::model::HermitApplication::Clipboard => "clipboard", crate::model::HermitApplication::Firewall => "firewall" },
-                                "upstream": vm.role.uplink().map_or_else(NixValue::null, |upstream| upstream.as_str().into()),
-                                "memory": i64::from(vm.settings.memory.bounds().0.0),
-                                "vcpus": i64::from(vm.settings.vcpus),
-                                "autostart": vm.settings.autostart.unwrap_or(false),
-                                "ipv6": vm.features.get("ipv6").is_some_and(|value| value == "1"),
-                                "clipboardAuthority": vm.features.get("airlock-clipboard-authority").map_or_else(NixValue::null, |name| name.as_str().into()),
-                                "firewallParameters": vm.features.get(airlock_firewall_parameters::FEATURE).map_or_else(NixValue::null, |value| value.as_str().into()),
-                                "firewallSettingsSource": vm.features.get(crate::model::FIREWALL_SETTINGS_SOURCE).map_or_else(NixValue::null, |value| value.as_str().into()),
-                                "scratchMiB": scratch.map_or_else(NixValue::null, |size| i64::from(size.0).into()),
-                                "compiledApplication": inputs.extra_vm_special_args().as_expression()
-                                    .attr_or("airlockCompiledApplications", nix_record! {})
-                                    .attr_or(vm.name.as_str(), NixValue::null()),
-                            })
-                        }
+                        GuestBackend::Hermit {
+                            application,
+                            scratch,
+                        } => builders.mk_hermit_domain().call(native_arguments(
+                            &inputs,
+                            vm,
+                            application,
+                            scratch,
+                        )),
                     })
             });
 
@@ -140,6 +133,44 @@ pub(crate) fn builders(machine: &MachineSnapshot) -> PackageFunction {
     })
 }
 
+/// The builder and the component input catalogue must select the same native application.
+pub(crate) fn native_profile(application: HermitApplication) -> &'static str {
+    match application {
+        HermitApplication::Clipboard => "clipboard",
+        HermitApplication::Firewall => "firewall",
+    }
+}
+
+fn native_arguments(
+    inputs: &Inputs,
+    vm: &VmSnapshot,
+    application: HermitApplication,
+    scratch: Option<MiB>,
+) -> NixValue {
+    let (MiB(memory), _) = vm.settings.memory.bounds();
+    let feature = |key: &str| {
+        vm.features
+            .get(key)
+            .map_or_else(NixValue::null, |value| value.as_str().into())
+    };
+    nix_record! {
+        "name": vm.name.as_str(),
+        "application": native_profile(application),
+        "upstream": vm.role.uplink().map_or_else(NixValue::null, |upstream| upstream.as_str().into()),
+        "memory": i64::from(memory),
+        "vcpus": i64::from(vm.settings.vcpus),
+        "autostart": vm.settings.autostart.unwrap_or(false),
+        "ipv6": vm.features.get("ipv6").is_some_and(|value| value == "1"),
+        "clipboardAuthority": feature("airlock-clipboard-authority"),
+        "firewallParameters": feature(airlock_firewall_parameters::FEATURE),
+        "firewallSettingsSource": feature(crate::model::FIREWALL_SETTINGS_SOURCE),
+        "scratchMiB": scratch.map_or_else(NixValue::null, |size| i64::from(size.0).into()),
+        "compiledApplication": inputs.extra_vm_special_args().as_expression()
+            .attr_or("airlockCompiledApplications", nix_record! {})
+            .attr_or(vm.name.as_str(), NixValue::null()),
+    }
+}
+
 /// Translates one VM into the existing builder's role, resource and module arguments.
 /// Preserves omitted versus explicit-null preferences and module order so the
 /// Rust-authored definition retains the original Nix behavior and derivation identity.
@@ -150,35 +181,33 @@ pub(crate) fn domain(inputs: &Inputs, vm: &VmSnapshot) -> DomainArguments {
     let mut features = BTreeMap::from([("airlock-managed", "1"), ("airlock-role", name.as_str())]);
     let mut services = BTreeMap::from([("network-manager", false)]);
 
-    let (vm_role, autostart, virtualization) = match role {
-        Role::Service | Role::Isolated { .. } => ("base", false.into(), Virtualization::Pvh),
+    let physical_gui = vm.physical_gui_target().is_some();
+    let (vm_role, autostart, virt_mode) = match role {
+        Role::Service | Role::Isolated { .. } => ("base", false.into(), None),
         Role::NetworkDriver { .. } => {
             features.insert("airlock-boot-foreground", "1");
             features.insert("airlock-auto-network-pci", "1");
             features.insert("airlock-network-provider", name.as_str());
             services.insert("network-manager", true);
-            ("sys-net", true.into(), Virtualization::Hvm)
+            ("sys-net", true.into(), Some(Virtualization::Hvm))
         }
         Role::Firewall { .. } => {
             features.insert("airlock-boot-foreground", "1");
             features.insert("airlock-network-provider", name.as_str());
             features.insert("servicevm", "1");
-            ("sys-firewall", !inputs.network_debug(), Virtualization::Pvh)
+            ("sys-firewall", !inputs.network_debug(), None)
         }
         Role::Personal { .. } => {
             features.insert("airlock-boot-foreground", "1");
             features.insert("airlock-label-color", "0x6b7a3d");
             features.insert("airlock-gui-reconnect", "1");
             features.insert("menu-items", "*");
-            ("base", true.into(), Virtualization::Pvh)
+            ("base", true.into(), None)
         }
-        Role::Gui {
-            display: GuiDisplay::PhysicalAmd,
-            ..
-        } => {
+        Role::Gui { .. } if physical_gui => {
             features = BTreeMap::from([("video-model", "none"), ("airlock-role", "sys-gui")]);
             services = BTreeMap::from([("guivm", true), ("guivm-gui-agent", false)]);
-            ("sys-gui", false.into(), Virtualization::Hvm)
+            ("sys-gui", false.into(), Some(Virtualization::Hvm))
         }
         Role::Gui { .. } => {
             features.extend([
@@ -187,10 +216,10 @@ pub(crate) fn domain(inputs: &Inputs, vm: &VmSnapshot) -> DomainArguments {
                 ("servicevm", "1"),
             ]);
             services.extend([("guivm", true), ("guivm-gui-agent", true)]);
-            ("sys-gui", true.into(), Virtualization::Pvh)
+            ("sys-gui", true.into(), None)
         }
         // Background boot starts the controller after the assistant is ready.
-        Role::Controller { .. } => ("sys-ctrl", true.into(), Virtualization::Pvh),
+        Role::Controller { .. } => ("sys-ctrl", true.into(), None),
         Role::Assistant { .. } => {
             features.extend([
                 ("airlock-label-color", "0xd3d3d3"),
@@ -200,11 +229,11 @@ pub(crate) fn domain(inputs: &Inputs, vm: &VmSnapshot) -> DomainArguments {
                 ("airlock-network-provider", "0"),
             ]);
             services.extend([("qubes-firewall", false), (FORWARDING_FLAG, false)]);
-            ("usr-assistant", true.into(), Virtualization::Pvh)
+            ("usr-assistant", true.into(), Some(Virtualization::Pvh))
         }
         Role::Command { .. } => {
             features.insert("airlock-role", "cmd");
-            ("cmd", false.into(), Virtualization::Pvh)
+            ("cmd", false.into(), None)
         }
     };
 
@@ -223,68 +252,11 @@ pub(crate) fn domain(inputs: &Inputs, vm: &VmSnapshot) -> DomainArguments {
         ]);
     }
 
-    let physical_gui = matches!(
-        role,
-        Role::Gui {
-            display: GuiDisplay::PhysicalAmd,
-            ..
-        }
-    );
-    let mut modules = if physical_gui {
-        crate::vm_modules::physical_gui(inputs, vm)
-    } else {
-        vec![crate::vm_modules::inline(inputs, vm).as_expression()]
-    };
-    // Physical display settings follow GNOME so package ordering matches the machine.
-    let physical_settings = if physical_gui { modules.pop() } else { None };
-
-    if matches!(
-        role,
-        Role::Gui { .. } | Role::Personal { .. } | Role::Assistant { .. } | Role::Controller { .. }
-    ) {
-        modules.push(nix_record! {
-            "services": nix_record! {
-                "xserver": nix_record! {
-                    "xkb": nix_record! {
-                        "layout": inputs.lib.mk_default().call(vm.keyboard_layout.as_str()),
-                    },
-                },
-            },
-        });
-    }
-
-    if matches!(role, Role::Personal { .. }) {
-        modules.push(crate::vm::personal());
-    }
-
-    if matches!(role, Role::Controller { .. }) {
-        modules.push(crate::vm::application_gui());
-        modules.extend(crate::vm::worker_modules(crate::vm::WorkerRole::Controller));
-    }
-
-    if matches!(role, Role::Assistant { .. }) {
-        modules.push(crate::vm::development());
-    }
-
-    if !vm.modules.is_empty() {
-        modules.push(
-            inputs
-                .modules_directory()
-                .join_relative(&format!("{name}.nix", name = vm.name))
-                .expect("validated VM module name")
-                .as_expression(),
-        );
-    }
-
-    modules.extend(crate::network_routes::guest(vm, inputs));
-    modules.extend(physical_settings);
-    modules.push(user_configuration(inputs, &name));
-
     DomainArguments {
         name: name.clone(),
         vm_role,
         minimal: !matches!(role, Role::Personal { .. }),
-        modules,
+        modules: crate::vm_modules::for_guest(inputs, vm),
         root_image_size_mi_b: vm.settings.root_image,
         kernel_name: inputs.airlock_qubes_vm_kernel_name(),
         label: vm.settings.label,
@@ -302,12 +274,7 @@ pub(crate) fn domain(inputs: &Inputs, vm: &VmSnapshot) -> DomainArguments {
             } else {
                 provider.then_some(true)
             },
-            virt_mode: match virtualization {
-                Virtualization::Hvm => Some(Virtualization::Hvm),
-                Virtualization::Pvh => {
-                    matches!(role, Role::Assistant { .. }).then_some(Virtualization::Pvh)
-                }
-            },
+            virt_mode,
         },
         features: features
             .into_iter()
@@ -352,25 +319,6 @@ pub(crate) fn domain(inputs: &Inputs, vm: &VmSnapshot) -> DomainArguments {
             })
         },
     }
-}
-
-/// Import the VM's optional user module through ordinary NixOS module merging.
-/// The path remains a Nix input: Rust never reads or embeds the module contents.
-pub(crate) fn user_configuration(inputs: &Inputs, name: &str) -> NixValue {
-    let directory = inputs.user_modules_directory();
-    let path = directory
-        .join_relative(&format!("{name}.nix"))
-        .expect("validated VM name");
-    let imports = NixValue::if_else(
-        directory.as_expression().equals(NixValue::null()),
-        NixValue::list([]),
-        NixValue::if_else(
-            NixValue::builtin("pathExists").call(path.clone()),
-            NixValue::list([path.as_expression()]),
-            NixValue::list([]),
-        ),
-    );
-    nix_record! { "imports": imports }
 }
 
 /// Preserve the common reference type's omission, null, empty and named Nix values.

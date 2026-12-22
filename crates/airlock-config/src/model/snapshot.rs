@@ -29,6 +29,19 @@ pub struct VmSnapshot {
     pub diagnostic_sources: Vec<airlock_diagnostics::Source>,
 }
 
+impl VmSnapshot {
+    /// The physical GUI needs a display-specific module and explicit device preferences.
+    pub(crate) fn physical_gui_target(&self) -> Option<&VmName> {
+        match &self.role {
+            Role::Gui {
+                display: GuiDisplay::PhysicalAmd,
+                default_application,
+            } => Some(default_application),
+            _ => None,
+        }
+    }
+}
+
 /// Resolved host settings captured with the VM configurations.
 #[derive(Clone)]
 pub struct HostSnapshot {

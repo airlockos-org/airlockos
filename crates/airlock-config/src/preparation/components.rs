@@ -10,7 +10,7 @@
 //! arbitrary Nix modules retain the full source rather than guessing their imports.
 
 use super::{Inventory, Result, cache, mirror, output};
-use crate::model::{GuestBackend, HermitApplication, MachineSnapshot};
+use crate::model::{GuestBackend, MachineSnapshot};
 use airlock_nix_core::{
     flake_lock::{FlakeLock, LockInput},
     identity::GuestName,
@@ -84,11 +84,7 @@ pub(crate) fn export(machine: &MachineSnapshot, directory: &Path, profile: &str)
         let scope = match vm.backend {
             GuestBackend::Nixos => Scope::FullSnapshot,
             GuestBackend::Hermit { application, .. } => Scope::Hermit {
-                application: match application {
-                    HermitApplication::Clipboard => "clipboard",
-                    HermitApplication::Firewall => "firewall",
-                }
-                .into(),
+                application: crate::lowering::native_profile(application).into(),
             },
         };
         let members = match &scope {

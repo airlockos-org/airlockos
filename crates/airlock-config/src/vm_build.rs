@@ -390,123 +390,148 @@ fn domain_constructor(sources: &Sources, pkgs: &NixValue) -> NixValue {
                 ("storeDevice", guest_store_layout::DEVICE.into()),
                 ("storeBlobDevice", guest_store_layout::BLOB_DEVICE.into()),
             ];
-            let configuration = sources.nixpkgs.clone().select("lib.nixosSystem").call(nix_record! {
-                "system": sources.system.clone(),
-                "specialArgs": nix_record! {
-                    "airlockAppsSource": sources.apps.root(),
-                    "airlockConfigInputs": request.clone().select("airlockConfigInputs"),
-                    "airlockPrebuiltTemplateSources": request.clone().select("airlockPrebuiltTemplateSources"),
-                }
-                .merge_attrs(request.clone().select("extraSpecialArgs")),
-                "modules": NixValue::concat_lists([
-                    NixValue::list([
-                        crate::vm::minimal(
-                            request.clone().select("minimal"),
-                            request.clone().select("guestRole"),
-                        ),
-                        sources
-                            .qubes
-                            .join_relative("nixos/modules/virtualisation/qubes")
-                            .unwrap()
-                            .as_expression(),
-                        crate::vm::system(&sources.machine, &sources.apps),
-                        crate::boot_units::guest(&sources.apps, request.clone().select("guestRole")),
-                        crate::qrexec_routes::guest(&sources.apps, request.clone().select("name")),
-                        guest_artifacts(sources, pkgs, &request),
-                        nix_record! {
-                            "nixpkgs": nix_record! {
-                                "pkgs": pkgs.clone(),
-                            },
-                            "airlock": nix_record! {
-                                "qubeGuest": nix_record! {
-                                    "enable": true,
-                                    "role": request.clone().select("guestRole"),
-                                },
-                            },
-                            "system": nix_record! {
-                                "nixos": nix_record! {
-                                    "versionSuffix": sources.nixpkgs.clone().select("lib.mkForce").call(""),
-                                },
-                            },
-                        },
-                    ]),
-                    request.clone().select("modules"),
-                ]),
-            });
-            let result = configuration.bind(|configuration| {
-                let images = Images {
-                    pkgs,
-                    workspace: &sources.apps,
-                };
-                let options = kernel_options(
-                    configuration.clone(),
-                    &request.clone().merge_attrs(nix_record! {
-                        "storeFormat": guest_store_layout::FILESYSTEM,
-                    }),
-                );
-
-                options.bind(|options| {
-                    let root = images
-                        .root(root_capacity(sources, &request))
-                        .as_expression();
-                    let manifest = images
-                        .boot_manifest(
-                            request.clone().select("storeArtifactName"),
-                            NixValue::list([configuration
-                                .clone()
-                                .select("config.system.build.toplevel")]),
-                            request.clone().select("storeDevice"),
-                            "/nix/store".into(),
-                        )
-                        .as_expression();
-                    let artifacts = airlock_build::crate_graph::artifacts(
-                        pkgs,
-                        NixValue::concat_lists([
-                            configuration
-                                .clone()
-                                .select("config.environment.systemPackages"),
-                            NixValue::list([root.clone(), manifest.clone()]),
-                        ]),
-                    );
-                    nix_record! {
-                        "configuration": configuration.clone(),
-                        "configurationName": request.clone().select("configurationName"),
-                        "rootImageName": request.clone().select("rootImageName"),
-                        "storeArtifactName": request.clone().select("storeArtifactName"),
-                        "rootImage": root,
-                        "storeArtifact": manifest,
-                        "buildArtifacts": artifacts,
-                        "kernelopts": options.clone(),
-                        "domain": descriptor(sources, &request, configuration, options),
-                    }
-                })
-            });
+            let result = guest_system(sources, pkgs, &request)
+                .bind(|configuration| domain_outputs(sources, pkgs, &request, configuration));
 
             (defaults, result)
         },
     )
 }
 
+/// Compose the module list lazily. The user's contributions follow the platform defaults.
+fn guest_system(sources: &Sources, pkgs: &NixValue, request: &NixValue) -> NixValue {
+    sources.nixpkgs.clone().select("lib.nixosSystem").call(nix_record! {
+        "system": sources.system.clone(),
+        "specialArgs": nix_record! {
+            "airlockAppsSource": sources.apps.root(),
+            "airlockConfigInputs": request.clone().select("airlockConfigInputs"),
+            "airlockPrebuiltTemplateSources": request.clone().select("airlockPrebuiltTemplateSources"),
+        }
+        .merge_attrs(request.clone().select("extraSpecialArgs")),
+        "modules": NixValue::concat_lists([
+            NixValue::list([
+                crate::vm::minimal(
+                    request.clone().select("minimal"),
+                    request.clone().select("guestRole"),
+                ),
+                sources
+                    .qubes
+                    .join_relative("nixos/modules/virtualisation/qubes")
+                    .unwrap()
+                    .as_expression(),
+                crate::vm::system(&sources.machine, &sources.apps),
+                crate::boot_units::guest(&sources.apps, request.clone().select("guestRole")),
+                crate::qrexec_routes::guest(&sources.apps, request.clone().select("name")),
+                guest_artifacts(sources, pkgs, request),
+                nix_record! {
+                    "nixpkgs": nix_record! {
+                        "pkgs": pkgs.clone(),
+                    },
+                    "airlock": nix_record! {
+                        "qubeGuest": nix_record! {
+                            "enable": true,
+                            "role": request.clone().select("guestRole"),
+                        },
+                    },
+                    "system": nix_record! {
+                        "nixos": nix_record! {
+                            "versionSuffix": sources.nixpkgs.clone().select("lib.mkForce").call(""),
+                        },
+                    },
+                },
+            ]),
+            request.clone().select("modules"),
+        ]),
+    })
+}
+
+/// Select the kernel options, image references and Qubes descriptor from one evaluated guest.
+fn domain_outputs(
+    sources: &Sources,
+    pkgs: &NixValue,
+    request: &NixValue,
+    configuration: NixValue,
+) -> NixValue {
+    let options = kernel_options(
+        configuration.clone(),
+        &request.clone().merge_attrs(nix_record! {
+            "storeFormat": guest_store_layout::FILESYSTEM,
+        }),
+    );
+
+    options.bind(|options| {
+        let BootImages { root, manifest } = boot_images(
+            sources,
+            pkgs,
+            request,
+            configuration.clone().select("config.system.build.toplevel"),
+        );
+        let artifacts = airlock_build::crate_graph::artifacts(
+            pkgs,
+            NixValue::concat_lists([
+                configuration
+                    .clone()
+                    .select("config.environment.systemPackages"),
+                NixValue::list([root.clone(), manifest.clone()]),
+            ]),
+        );
+        nix_record! {
+            "configuration": configuration.clone(),
+            "configurationName": request.clone().select("configurationName"),
+            "rootImageName": request.clone().select("rootImageName"),
+            "storeArtifactName": request.clone().select("storeArtifactName"),
+            "rootImage": root,
+            "storeArtifact": manifest,
+            "buildArtifacts": artifacts,
+            "kernelopts": options.clone(),
+            "domain": descriptor(sources, request, configuration, options),
+        }
+    })
+}
+
+/// Both the domain descriptor and the system build manifest describe this same boot pair.
+struct BootImages {
+    /// Empty-store root with a separate metadata output.
+    root: NixValue,
+    /// External store closure required by this system.
+    manifest: NixValue,
+}
+
+fn boot_images(
+    sources: &Sources,
+    pkgs: &NixValue,
+    request: &NixValue,
+    system: NixValue,
+) -> BootImages {
+    let images = Images {
+        pkgs,
+        workspace: &sources.apps,
+    };
+    let root = images.root(root_capacity(sources, request)).as_expression();
+    let manifest = images
+        .boot_manifest(
+            request.clone().select("storeArtifactName"),
+            NixValue::list([system]),
+            request.clone().select("storeDevice"),
+            "/nix/store".into(),
+        )
+        .as_expression();
+    BootImages { root, manifest }
+}
+
 /// Build one deployable guest bundle from the same configuration used by its boot closure.
 /// Keeping this outside the runtime closure avoids a dependency cycle through the system itself.
 fn guest_artifacts(sources: &Sources, pkgs: &NixValue, request: &NixValue) -> NixValue {
     ContextualModule::new(|context| {
-        let images = Images { pkgs, workspace: &sources.apps };
-        let root = images.root(root_capacity(sources, request)).as_expression();
         let system = context.config.select("system.build.toplevel");
-        let closure = images.boot_manifest(
-            request.clone().select("storeArtifactName"),
-            NixValue::list([system.clone()]),
-            request.clone().select("storeDevice"),
-            "/nix/store".into(),
-        );
+        let BootImages {root, manifest:closure} = boot_images(sources,pkgs,request,system.clone());
         let manifest = pkgs.clone().select("writeText").call("airlock-guest-artifacts.json")
             .call(NixValue::builtin("toJSON").call(nix_record! {
                 "domain": request.clone().select("name"),
                 "system": system.to_text(),
                 "root_source": nix_text!("{root}/root.img", root = root.clone()),
                 "root_metadata": nix_text!("{metadata}/root.json", metadata = root.select("metadata")),
-                "closure_source": closure.as_expression().to_text(),
+                "closure_source": closure.to_text(),
                 "kernel_name": request.clone().select("kernelName"),
             }));
 

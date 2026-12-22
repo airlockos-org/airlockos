@@ -46,23 +46,17 @@ pub(crate) fn network_provider(role: NixValue) -> NixValue {
 pub(crate) fn module_constructors() -> NixValue {
     NixValue::function(|source| {
         let source = NixPath::from_source_text(source.to_text().into_expr::<String>());
+        let constructor = |module: fn(&NixPath, &airlock_build::Workspace) -> NixValue| {
+            NixValue::function(|apps| {
+                let apps = NixPath::from_source_text(apps.to_text().into_expr::<String>());
+                module(&source, &airlock_build::Workspace::new(apps))
+            })
+        };
         rusix::nix_record! {
-            "profiles": NixValue::function(|apps| {
-                let apps = NixPath::from_source_text(apps.to_text().into_expr::<String>());
-                crate::host::nested::profiles(&source, &airlock_build::Workspace::new(apps))
-            }),
-            "topology": NixValue::function(|apps| {
-                let apps = NixPath::from_source_text(apps.to_text().into_expr::<String>());
-                crate::topology::module(&source, &airlock_build::Workspace::new(apps))
-            }),
-            "deployment": NixValue::function(|apps| {
-                let apps = NixPath::from_source_text(apps.to_text().into_expr::<String>());
-                crate::host::deployment::module(&source, &airlock_build::Workspace::new(apps))
-            }),
-            "dom0": NixValue::function(|apps| {
-                let apps = NixPath::from_source_text(apps.to_text().into_expr::<String>());
-                crate::host::dom0::module(&source, &airlock_build::Workspace::new(apps))
-            }),
+            "profiles": constructor(crate::host::nested::profiles),
+            "topology": constructor(crate::topology::module),
+            "deployment": constructor(crate::host::deployment::module),
+            "dom0": constructor(crate::host::dom0::module),
             "network": network::constructor(),
             "privateStore": private_store::constructor(),
             "configuration": configuration::constructor(),
