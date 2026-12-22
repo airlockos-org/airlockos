@@ -315,6 +315,14 @@ fn assistant_admission_binds_boot_artifacts() -> Result<()> {
     let mut peers = Peers::new()?;
     setup(&mut peers, "", &machine)?;
     let root = guest_outputs(&peers)?;
+    let invalid = common::run(
+        command(&peers)?
+            .args(["build", "admit", "dom0"])
+            .env("AIRLOCK_MACHINE_REPO", &machine),
+        None,
+    )?;
+    assert!(!invalid.status.success());
+    assert!(peers.calls()?.is_empty());
     peers.rules(
         "installed-compiler",
         json!([{ "stdout": "path:/prepared-machine\n" }]),

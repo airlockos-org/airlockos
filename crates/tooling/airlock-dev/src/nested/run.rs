@@ -1,6 +1,7 @@
 //! QEMU image/overlay preparation; upstream QEMU and Nix retain their existing roles.
 
 use super::*;
+use std::os::unix::fs::PermissionsExt;
 
 /// Delete only a generated file or symlink, refusing a directory at a selected state path.
 pub(super) fn remove(path: &Path) -> Result<()> {
@@ -96,12 +97,15 @@ fn backing(context: &Context, directory: &Path, attribute: &str, skip: bool) -> 
 
 fn publish(pending: tempfile::NamedTempFile, target: &Path) -> Result<()> {
     ensure!(
-        pending.as_file().metadata()?.len() > 0,
+        fs::symlink_metadata(pending.path())?.len() > 0,
         "empty nested VM artifact"
     );
-    pending.as_file().sync_all()?;
-    pending.persist_noclobber(target)?;
-    airlock_fs::sync_published_parent(target)?;
+    airlock_fs::publish_new(
+        target,
+        airlock_fs::ParentSymlinks::Follow,
+        fs::Permissions::from_mode(0o600),
+        pending.into_temp_path(),
+    )?;
     Ok(())
 }
 

@@ -12,6 +12,7 @@ use serde::Serialize;
 use std::{
     fs,
     io::{BufRead, BufReader},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -148,6 +149,7 @@ fn publish(admissions: &Path, mut receipt: AdmissionReceipt) -> Result<()> {
         .path()
         .file_name()
         .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(".pending-"))
         .context("missing receipt filename")?;
     let path = admissions.join(format!("admission.{token}.json"));
     receipt.diagnostics.remove("receipt_path");
@@ -156,9 +158,12 @@ fn publish(admissions: &Path, mut receipt: AdmissionReceipt) -> Result<()> {
         receipt_path: &path,
     };
     serde_json::to_writer_pretty(&mut file, &record)?;
-    file.as_file().sync_all()?;
-    file.persist_noclobber(&path)?;
-    airlock_fs::sync_published_parent(&path)?;
+    airlock_fs::publish_new(
+        &path,
+        airlock_fs::ParentSymlinks::Reject,
+        fs::Permissions::from_mode(0o600),
+        file.into_temp_path(),
+    )?;
     println!("{record}", record = serde_json::to_string(&record)?);
     Ok(())
 }

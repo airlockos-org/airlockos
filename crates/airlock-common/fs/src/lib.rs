@@ -171,19 +171,13 @@ fn sync_record<E>(
     file.sync_all().map_err(before("sync record", path))
 }
 
-/// Publish a file already built in the destination directory without copying its contents.
-///
-/// Finish all writes first and keep the directory and temporary path stable. The file
-/// currently at the temporary path receives its final permissions and is synced before
-/// rename. If `before_sync` or the directory sync fails, the replacement is already
-/// visible and its durability is unconfirmed.
-pub fn replace_prepared(
+/// Sync the final inode in the destination directory, retaining its parent for the barrier.
+fn sync_prepared(
     path: &Path,
     parent_symlinks: ParentSymlinks,
     permissions: Permissions,
-    temporary: tempfile::TempPath,
-    before_sync: impl FnOnce() -> io::Result<()>,
-) -> Result<(), ReplaceError<Infallible>> {
+    temporary: &Path,
+) -> Result<(File, File), ReplaceError<Infallible>> {
     let (parent, directory) = open_parent(path, parent_symlinks)?;
     let parent = std::path::absolute(parent).map_err(before("resolve state directory", parent))?;
     if temporary.parent() != Some(parent.as_path()) {
@@ -196,7 +190,7 @@ pub fn replace_prepared(
     // A path-based builder may have replaced the file originally reserved for it.
     let file = File::from(
         open(
-            &*temporary,
+            temporary,
             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::empty(),
         )
@@ -214,6 +208,45 @@ pub fn replace_prepared(
         )));
     }
     sync_record(path, &file, permissions)?;
+
+    Ok((file, directory))
+}
+
+/// Publish a complete new file with the same durability guarantees as [replace_prepared].
+/// A pre-existing destination is a conflict, including a dangling symlink. Keep
+/// the temporary path and parent stable until the publication attempt returns.
+pub fn publish_new(
+    path: &Path,
+    parent_symlinks: ParentSymlinks,
+    permissions: Permissions,
+    temporary: tempfile::TempPath,
+) -> Result<(), ReplaceError<Infallible>> {
+    let (_file, directory) = sync_prepared(path, parent_symlinks, permissions, &temporary)?;
+    temporary
+        .persist_noclobber(path)
+        .map_err(|error| before("publish new record", path)(error.error))?;
+    directory
+        .sync_all()
+        .map_err(|source| ReplaceError::PublishedButNotDurable {
+            path: path.to_owned(),
+            source,
+        })
+}
+
+/// Publish a file already built in the destination directory without copying its contents.
+///
+/// Finish all writes first and keep the directory and temporary path stable. The file
+/// currently at the temporary path receives its final permissions and is synced before
+/// rename. If `before_sync` or the directory sync fails, the replacement is already
+/// visible and its durability is unconfirmed.
+pub fn replace_prepared(
+    path: &Path,
+    parent_symlinks: ParentSymlinks,
+    permissions: Permissions,
+    temporary: tempfile::TempPath,
+    before_sync: impl FnOnce() -> io::Result<()>,
+) -> Result<(), ReplaceError<Infallible>> {
+    let (file, directory) = sync_prepared(path, parent_symlinks, permissions, &temporary)?;
 
     publish(
         path,
@@ -320,6 +353,36 @@ mod tests {
             Err(ReplaceError::PublishedButNotDurable { .. })
         ));
         assert_eq!(fs::read(path)?, b"new");
+        Ok(())
+    }
+
+    #[test]
+    fn publish_new_preserves_conflicting_entries() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("record");
+        let publish = |value: &[u8]| {
+            let mut file = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+            file.write_all(value).unwrap();
+            publish_new(
+                &path,
+                ParentSymlinks::Reject,
+                Permissions::from_mode(0o600),
+                file.into_temp_path(),
+            )
+        };
+        symlink("absent", &path)?;
+        assert!(matches!(
+            publish(b"new"),
+            Err(ReplaceError::BeforeRename { .. })
+        ));
+        assert_eq!(fs::read_link(&path)?, Path::new("absent"));
+        fs::remove_file(&path)?;
+        publish(b"original").map_err(io::Error::other)?;
+        assert!(matches!(
+            publish(b"replacement"),
+            Err(ReplaceError::BeforeRename { .. })
+        ));
+        assert_eq!(fs::read(&path)?, b"original");
         Ok(())
     }
 
