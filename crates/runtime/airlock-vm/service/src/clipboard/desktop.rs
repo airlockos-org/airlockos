@@ -2,6 +2,8 @@
 //! Ownership notifications publish local changes; owning our proxy selection never
 //! republishes it. INCR transfers preserve large binary formats without file paths.
 
+mod receive;
+
 use super::{Client, Reply, Request};
 use airlock_clipboard_core::shared::{
     self, DEFAULT_CAPACITY, Format, Generation, MAX_FORMATS, Offer,
@@ -40,6 +42,23 @@ struct Sending {
     size: usize,
     /// Fixed transaction deadline; application stalls do not retain unbounded work.
     deadline: Instant,
+}
+
+impl Sending {
+    /// Never splice replacement bytes into a live transfer or read beyond its declaration.
+    fn chunk(&self, read: impl FnOnce(Request) -> Result<Reply>) -> Vec<u8> {
+        if Instant::now() >= self.deadline || self.offset >= self.size {
+            return Vec::new();
+        }
+        match read(Request::Read {
+            generation: self.generation,
+            format: self.format,
+            offset: self.offset,
+        }) {
+            Ok(Reply::Data(bytes)) if bytes.len() <= self.size - self.offset => bytes,
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Desktop state owned by one graphical user and one authenticated Hermit connection.
@@ -83,153 +102,6 @@ impl Desktop {
     /// Check that asynchronous conversion still belongs to the same local owner.
     fn still_owner(&self, owner: Window) -> Result<bool> {
         Ok(self.x.get_selection_owner(self.clipboard)?.reply()?.owner == owner)
-    }
-
-    /// Read a property with a hard bound, optionally deleting it to advance INCR.
-    fn property(&self, delete: bool) -> Result<xproto::GetPropertyReply> {
-        let reply = self
-            .x
-            .get_property(
-                delete,
-                self.window,
-                self.property,
-                AtomEnum::ANY,
-                0,
-                (DEFAULT_CAPACITY / 4 + 1) as u32,
-            )?
-            .reply()?;
-        ensure!(
-            reply.bytes_after == 0 && reply.value.len() <= DEFAULT_CAPACITY,
-            "clipboard representation exceeds capacity"
-        );
-        Ok(reply)
-    }
-
-    /// Wait for one source conversion while retaining unrelated desktop events.
-    fn next_until(&mut self, deadline: Instant) -> Result<Event> {
-        loop {
-            if let Some(event) = self.x.poll_for_event()? {
-                return Ok(event);
-            }
-            ensure!(
-                Instant::now() < deadline,
-                "clipboard source did not complete conversion"
-            );
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    /// Convert one selection target, supporting exact binary INCR reconstruction.
-    fn convert(&mut self, owner: Window, target: Atom) -> Result<Option<xproto::GetPropertyReply>> {
-        self.x
-            .delete_property(self.window, self.property)?
-            .check()?;
-        self.x
-            .convert_selection(
-                self.window,
-                self.clipboard,
-                target,
-                self.property,
-                CURRENT_TIME,
-            )?
-            .check()?;
-        self.x.flush()?;
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let event = self.next_until(deadline)?;
-            match event {
-                Event::SelectionNotify(event)
-                    if event.requestor == self.window
-                        && event.selection == self.clipboard
-                        && event.target == target =>
-                {
-                    if event.property == NONE {
-                        return Ok(None);
-                    }
-                    ensure!(
-                        event.property == self.property,
-                        "unexpected clipboard property"
-                    );
-                    break;
-                }
-                Event::PropertyNotify(event)
-                    if event.window == self.window && event.atom == self.property => {}
-                event => {
-                    ensure!(
-                        self.deferred.len() < 4096,
-                        "clipboard event backlog exceeded"
-                    );
-                    self.deferred.push_back(event);
-                }
-            }
-        }
-        ensure!(
-            self.still_owner(owner)?,
-            "clipboard source changed during conversion"
-        );
-        let mut reply = self.property(false)?;
-        if reply.type_ != self.incr {
-            self.x
-                .delete_property(self.window, self.property)?
-                .check()?;
-            return Ok(Some(reply));
-        }
-        ensure!(
-            reply.format == 32
-                && reply.value32().is_some_and(|mut sizes| sizes
-                    .next()
-                    .is_some_and(|size| size as usize <= DEFAULT_CAPACITY)),
-            "invalid incremental clipboard offer"
-        );
-        reply.value.clear();
-        reply.format = 0;
-        self.x
-            .delete_property(self.window, self.property)?
-            .check()?;
-        self.x.flush()?;
-        loop {
-            let event = self.next_until(deadline)?;
-            match event {
-                Event::PropertyNotify(event)
-                    if event.window == self.window
-                        && event.atom == self.property
-                        && event.state == Property::NEW_VALUE =>
-                {
-                    let chunk = self.property(true)?;
-                    if reply.format == 0 {
-                        reply.format = chunk.format;
-                        reply.type_ = chunk.type_;
-                    }
-                    ensure!(
-                        chunk.format == reply.format && chunk.type_ == reply.type_,
-                        "incremental clipboard type changed"
-                    );
-                    ensure!(
-                        reply.value.len() + chunk.value.len() <= DEFAULT_CAPACITY,
-                        "clipboard representation exceeds capacity"
-                    );
-                    if chunk.value.is_empty() {
-                        break;
-                    }
-                    reply.value.extend_from_slice(&chunk.value);
-                    self.x.flush()?;
-                }
-                Event::PropertyNotify(event)
-                    if event.window == self.window && event.atom == self.property => {}
-                event => {
-                    ensure!(
-                        self.deferred.len() < 4096,
-                        "clipboard event backlog exceeded"
-                    );
-                    self.deferred.push_back(event);
-                }
-            }
-        }
-        ensure!(
-            self.still_owner(owner)?,
-            "clipboard source changed during conversion"
-        );
-        Ok(Some(reply))
     }
 
     /// Publish one local selection; file offers stay local and clear shared availability.
@@ -487,52 +359,23 @@ impl Desktop {
         else {
             return Ok(());
         };
-        let sending = &mut self.sending[index];
-        if Instant::now() >= sending.deadline || sending.offset == sending.size {
-            self.x
-                .change_property8(
-                    PropMode::REPLACE,
-                    window,
-                    property,
-                    sending.request.target,
-                    &[],
-                )?
-                .check()?;
+        let transfer = &mut self.sending[index];
+        // X requires a zero-length terminator both after the final chunk and
+        // when the immutable offer is no longer available.
+        let bytes = transfer.chunk(|request| self.client.request(request));
+        self.x
+            .change_property8(
+                PropMode::REPLACE,
+                window,
+                property,
+                transfer.request.target,
+                &bytes,
+            )?
+            .check()?;
+        if bytes.is_empty() {
             self.sending.remove(index);
         } else {
-            let result = self.client.request(Request::Read {
-                generation: sending.generation,
-                format: sending.format,
-                offset: sending.offset,
-            });
-            let bytes = match result {
-                Ok(Reply::Data(bytes))
-                    if !bytes.is_empty() && bytes.len() <= sending.size - sending.offset =>
-                {
-                    bytes
-                }
-                _ => {
-                    // Abort an invalidated transfer; never splice replacement content
-                    // into the old generation. A source change relinquishes ownership.
-                    let target = sending.request.target;
-                    self.sending.remove(index);
-                    self.x
-                        .change_property8(PropMode::REPLACE, window, property, target, &[])?
-                        .check()?;
-                    self.x.flush()?;
-                    return Ok(());
-                }
-            };
-            sending.offset += bytes.len();
-            self.x
-                .change_property8(
-                    PropMode::REPLACE,
-                    window,
-                    property,
-                    sending.request.target,
-                    &bytes,
-                )?
-                .check()?;
+            transfer.offset += bytes.len();
         }
         self.x.flush()?;
         Ok(())
@@ -677,4 +520,36 @@ pub(super) fn run(client: Client) -> Result<()> {
         desktop.x.flush()?;
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Replacement, expiry and the advertised byte boundary all end the old paste.
+#[test]
+fn paste_reads_only_the_reserved_generation_and_remaining_bytes() {
+    let mut transfer = Sending {
+        request: Default::default(),
+        generation: Generation::from_wire(42),
+        format: 3,
+        offset: 4,
+        size: 6,
+        deadline: Instant::now() + Duration::from_secs(120),
+    };
+    assert_eq!(transfer.chunk(|request| {
+        assert!(matches!(request, Request::Read { generation, format: 3, offset: 4 } if generation.get()==42));
+        Ok(Reply::Data(vec![1,2]))
+    }), [1,2]);
+    assert!(
+        transfer
+            .chunk(|_| Ok(Reply::Data(vec![1, 2, 3])))
+            .is_empty()
+    );
+    assert!(
+        transfer
+            .chunk(|_| Ok(Reply::Generation(Generation::from_wire(43))))
+            .is_empty()
+    );
+    transfer.offset = 6;
+    assert!(transfer.chunk(|_| panic!("read past end")).is_empty());
+    transfer.offset = 4;
+    transfer.deadline = Instant::now();
+    assert!(transfer.chunk(|_| panic!("read after expiry")).is_empty());
 }

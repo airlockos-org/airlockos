@@ -29,6 +29,46 @@ pub(super) fn run(directory: &Path) -> Result<()> {
     pump(directory, &mut input, &mut output, LEASE)
 }
 
+/// One complete snapshot remains in flight until every byte has been accepted.
+/// A stalled subscriber cannot extend its deadline by making partial progress.
+struct Pending {
+    /// Framed snapshot, kept intact for comparison after delivery.
+    frame: Vec<u8>,
+    /// Length of the prefix already accepted by the output descriptor.
+    sent: usize,
+    /// Absolute bound for this frame including all retries.
+    deadline: Instant,
+}
+
+impl Pending {
+    fn new(frame: Vec<u8>) -> Self {
+        Self {
+            frame,
+            sent: 0,
+            deadline: Instant::now() + WRITE_WAIT,
+        }
+    }
+
+    /// Perform at most one write per turn so input rejection and lease expiry stay responsive.
+    fn write(&mut self, output: &mut impl Write) -> Result<bool> {
+        ensure!(
+            Instant::now() < self.deadline,
+            "preferences subscriber is not reading"
+        );
+        match output.write(&self.frame[self.sent..]) {
+            Ok(0) => bail!("preferences output closed"),
+            Ok(count) => self.sent += count,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(self.sent == self.frame.len())
+    }
+}
+
 /// Use nonblocking descriptor I/O so input, disconnects and deadlines remain observable.
 pub(super) fn pump<R: Read + std::os::fd::AsFd, W: Write + std::os::fd::AsFd>(
     directory: &Path,
@@ -56,9 +96,7 @@ pub(super) fn pump<R: Read + std::os::fd::AsFd, W: Write + std::os::fd::AsFd>(
     let started = Instant::now();
     let mut input_open = true;
     let mut previous = Vec::new();
-    let mut pending = Vec::new();
-    let mut sent = 0;
-    let mut write_started = Instant::now();
+    let mut pending = None;
     let mut dirty = true;
     let mut expires = started + INITIAL_WAIT;
     loop {
@@ -78,42 +116,28 @@ pub(super) fn pump<R: Read + std::os::fd::AsFd, W: Write + std::os::fd::AsFd>(
             }
         }
 
-        if pending.is_empty() && (dirty || Instant::now() >= expires) {
+        if pending.is_none() && (dirty || Instant::now() >= expires) {
             dirty = false;
             match feed::current(directory) {
                 Ok((frame, lifetime)) => {
                     expires = Instant::now() + lifetime;
                     if frame != previous {
-                        pending = frame;
-                        sent = 0;
-                        write_started = Instant::now();
+                        pending = Some(Pending::new(frame));
                     }
                 }
                 Err(_) if previous.is_empty() && started.elapsed() < INITIAL_WAIT => {}
                 Err(error) => return Err(error),
             }
         }
-        if !pending.is_empty() {
-            ensure!(
-                write_started.elapsed() < WRITE_WAIT,
-                "preferences subscriber is not reading"
-            );
-            match output.write(&pending[sent..]) {
-                Ok(0) => bail!("preferences output closed"),
-                Ok(count) => sent += count,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) => {}
-                Err(error) => return Err(error.into()),
-            }
-            if sent == pending.len() {
-                previous = std::mem::take(&mut pending);
+        if let Some(mut frame) = pending.take() {
+            if frame.write(output)? {
+                previous = frame.frame;
+            } else {
+                pending = Some(frame);
             }
         }
 
-        let output_events = if pending.is_empty() {
+        let output_events = if pending.is_none() {
             PollFlags::empty()
         } else {
             PollFlags::OUT
@@ -127,14 +151,11 @@ pub(super) fn pump<R: Read + std::os::fd::AsFd, W: Write + std::os::fd::AsFd>(
         }
         // A queued change is read immediately once an in-flight frame finishes.
         // Otherwise sleep until actual I/O or the nearest meaningful deadline.
-        if pending.is_empty() && dirty {
+        if pending.is_none() && dirty {
             continue;
         }
-        let deadline = (started + lease).min(if pending.is_empty() {
-            expires
-        } else {
-            write_started + WRITE_WAIT
-        });
+        let deadline =
+            (started + lease).min(pending.as_ref().map_or(expires, |frame| frame.deadline));
         let remaining = deadline.saturating_duration_since(Instant::now());
         let timeout = Timespec {
             tv_sec: remaining.as_secs() as i64,
@@ -183,4 +204,20 @@ pub(super) fn pump<R: Read + std::os::fd::AsFd, W: Write + std::os::fd::AsFd>(
             dirty = true;
         }
     }
+}
+
+/// Short writes retain the exact suffix and never refresh the transaction deadline.
+#[test]
+fn partial_output_keeps_one_deadline() -> Result<()> {
+    let mut pending = Pending::new(vec![1, 2, 3]);
+    let deadline = pending.deadline;
+    let mut output = [0; 3];
+    assert!(!pending.write(&mut &mut output[..1])?);
+    assert_eq!(pending.deadline, deadline);
+    assert!(pending.write(&mut &mut output[1..])?);
+    assert_eq!(output, [1, 2, 3]);
+    let mut expired = Pending::new(vec![1]);
+    expired.deadline = Instant::now();
+    assert!(expired.write(&mut Vec::new()).is_err());
+    Ok(())
 }
