@@ -65,15 +65,47 @@ pub struct ContextView {
     visible: Vec<bool>,
     /// Displayed source rows and collapsed gap markers in rendering order.
     pub entries: Vec<DisplayRow>,
+    /// Widest displayed source row for this immutable file and visibility set.
+    width: std::cell::OnceCell<usize>,
 }
 
 impl ContextView {
+    /// Align replacement blocks with the same number of rows as the side-by-side renderer.
+    pub fn from_operations(operations: &[similar::DiffOp]) -> Self {
+        Self::new(
+            operations
+                .iter()
+                .flat_map(|op| {
+                    std::iter::repeat_n(
+                        op.tag() != similar::DiffTag::Equal,
+                        op.old_range().len().max(op.new_range().len()),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Measure once after each fold change, regardless of how many frames are painted.
+    pub fn max_width(&self, width: impl Fn(usize) -> usize) -> usize {
+        *self.width.get_or_init(|| {
+            self.entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    DisplayRow::Source(index) => Some(width(*index)),
+                    DisplayRow::Gap { .. } => None,
+                })
+                .max()
+                .unwrap_or_default()
+        })
+    }
+
     /// Group changed rows into stable hunks and show their default surrounding context.
     pub fn new(changed: Vec<bool>) -> Self {
         let mut view = Self {
             visible: vec![false; changed.len()],
             sections: sections(&changed),
             entries: Vec::new(),
+            width: Default::default(),
         };
         view.reset();
         view
@@ -117,6 +149,7 @@ impl ContextView {
     }
 
     fn rebuild(&mut self) {
+        self.width.take();
         self.entries.clear();
         let mut index = 0;
         while index < self.visible.len() {

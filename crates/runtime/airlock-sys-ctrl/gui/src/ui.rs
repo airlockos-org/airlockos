@@ -31,7 +31,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use plan::effects_summary;
-use source::{DiffRow, operations, rows};
+use source::{DiffRow, rows};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -68,8 +68,6 @@ pub struct Controller {
     scroll_to_selection: bool,
     /// Aligned baseline and candidate rows for the selected file.
     diff_rows: Vec<DiffRow>,
-    /// Per-file diff operations cached for building highlighted rows.
-    diff_ops: Vec<Vec<similar::DiffOp>>,
     /// Per-file context folding state retained while switching files.
     context_views: Vec<ContextView>,
     /// Repository-wide hunk destinations paired with file indices.
@@ -117,28 +115,15 @@ impl Controller {
             .map_err(|error| format!("{error:#}"));
         let effects = review.plan().map(PlannedEffects::from_plan);
 
-        let diff_ops: Vec<_> = review.files.iter().map(operations).collect();
-        let diff_rows = review
-            .files
-            .first()
-            .map(|file| rows(file, &diff_ops[0]))
-            .unwrap_or_default();
+        let diff_rows = review.files.first().map(rows).unwrap_or_default();
         let mut sections = Vec::new();
-        let context_views = diff_ops
+        let context_views = review
+            .files
             .iter()
             .enumerate()
-            .map(|(file, ops)| {
-                let flags: Vec<_> = ops
-                    .iter()
-                    .flat_map(|op| {
-                        std::iter::repeat_n(
-                            op.tag() != similar::DiffTag::Equal,
-                            op.old_range().len().max(op.new_range().len()),
-                        )
-                    })
-                    .collect();
-                let view = ContextView::new(flags);
-                sections.extend(view.sections.iter().map(|section| (file, *section)));
+            .map(|(index, file)| {
+                let view = ContextView::from_operations(&file.operations);
+                sections.extend(view.sections.iter().map(|section| (index, *section)));
                 view
             })
             .collect();
@@ -171,7 +156,6 @@ impl Controller {
             collapsed_folders: BTreeSet::new(),
             scroll_to_selection: false,
             diff_rows,
-            diff_ops,
             context_views,
             sections,
             active_section,

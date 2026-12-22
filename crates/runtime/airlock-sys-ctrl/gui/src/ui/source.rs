@@ -22,15 +22,9 @@ pub(super) struct DiffRow {
     right: Option<CodeLine>,
 }
 
-pub(super) fn operations(file: &FileChange) -> Vec<similar::DiffOp> {
-    TextDiff::configure()
-        .timeout(std::time::Duration::from_millis(250))
-        .diff_lines(&file.before, &file.after)
-        .ops()
-        .to_vec()
-}
-
-pub(super) fn rows(file: &FileChange, ops: &[similar::DiffOp]) -> Vec<DiffRow> {
+/// Build syntax and inline emphasis only for the selected file, using
+/// the exact line alignment that produced its review counts.
+pub(super) fn rows(file: &FileChange) -> Vec<DiffRow> {
     let starts = |source: &str| {
         let mut offset = 0;
         source
@@ -52,7 +46,7 @@ pub(super) fn rows(file: &FileChange, ops: &[similar::DiffOp]) -> Vec<DiffRow> {
         .diff_lines(&file.before, &file.after);
 
     let mut result = Vec::new();
-    for op in ops {
+    for op in &file.operations {
         let mut deleted = Vec::new();
         let mut inserted = Vec::new();
         for change in diff.iter_inline_changes(op) {
@@ -117,7 +111,7 @@ impl Controller {
         if self.selected != index {
             self.selected = index;
             self.source_selection = SourceSelection::default();
-            self.diff_rows = rows(&self.review.files[index], &self.diff_ops[index]);
+            self.diff_rows = rows(&self.review.files[index]);
         }
 
         self.active_section = self.sections.iter().position(|(file, _)| *file == index);
@@ -275,18 +269,15 @@ impl Controller {
         });
 
         let available = ui.available_width();
-        let max_chars = self.context_views[self.selected]
-            .entries
-            .iter()
-            .filter_map(|entry| match entry {
-                DisplayRow::Source(index) => Some(&self.diff_rows[*index]),
-                DisplayRow::Gap { .. } => None,
-            })
-            .flat_map(|row| [&row.left, &row.right])
-            .filter_map(|line| line.as_ref())
-            .map(|line| line.job.text.chars().count())
-            .max()
-            .unwrap_or(0);
+        let max_chars = self.context_views[self.selected].max_width(|index| {
+            let row = &self.diff_rows[index];
+            [&row.left, &row.right]
+                .into_iter()
+                .flatten()
+                .map(|line| line.job.text.chars().count())
+                .max()
+                .unwrap_or_default()
+        });
         let character_width =
             ui.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(syntax::FONT_SIZE), ' '));
         let column_width =

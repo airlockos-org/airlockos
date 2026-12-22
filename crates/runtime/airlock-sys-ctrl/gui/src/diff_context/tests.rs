@@ -149,3 +149,18 @@ fn navigation_respects_file_and_section_boundaries() {
         );
     }
 }
+
+/// Repainting never remeasures text. Revealing or hiding the widest line invalidates the measurement.
+#[test]
+fn width_follows_folded_rows() {
+    let mut context = view(50, &[1]);
+    let width = |i| if i == 48 { 100 } else { 10 };
+    assert_eq!(context.max_width(width), 10);
+    assert_eq!(context.max_width(|_| panic!("remeasured")), 10);
+    context.expand(5, 50, true);
+    assert_eq!(context.max_width(width), 100);
+    context.reset();
+    assert_eq!(context.max_width(width), 10);
+    context.show_all();
+    assert_eq!(context.max_width(width), 100);
+}

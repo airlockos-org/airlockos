@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
-use similar::{ChangeTag, TextDiff};
+use similar::TextDiff;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
@@ -169,6 +169,9 @@ pub struct FileChange {
     pub additions: usize,
     /// Number of removed text lines reported for this file.
     pub deletions: usize,
+    /// Alignment behind the displayed counts and hunk positions. Never part of the review wire data.
+    #[serde(skip)]
+    pub(crate) operations: Vec<similar::DiffOp>,
 }
 
 /// Complete review material binding source changes and supplied deployment effects to a digest.
@@ -377,14 +380,15 @@ fn change(
     let diff = TextDiff::configure()
         .timeout(std::time::Duration::from_millis(250))
         .diff_lines(&before, &after);
-    let additions = diff
-        .iter_all_changes()
-        .filter(|line| line.tag() == ChangeTag::Insert)
-        .count();
-    let deletions = diff
-        .iter_all_changes()
-        .filter(|line| line.tag() == ChangeTag::Delete)
-        .count();
+    let operations = diff.ops().to_vec();
+    let mut additions = 0;
+    let mut deletions = 0;
+    for op in &operations {
+        if op.tag() != similar::DiffTag::Equal {
+            additions += op.new_range().len();
+            deletions += op.old_range().len();
+        }
+    }
 
     FileChange {
         path,
@@ -401,6 +405,7 @@ fn change(
         before,
         after,
         opaque,
+        operations,
         additions,
         deletions,
     }
@@ -875,4 +880,20 @@ mod plan_tests {
         );
         Ok(())
     }
+}
+
+#[test]
+fn review_totals_match_alignment_without_exporting_rendering_state() {
+    let file = change(
+        "sample".into(),
+        None,
+        None,
+        "same\nold\n".into(),
+        "same\nnew\nmore".into(),
+        None,
+    );
+    assert_eq!((file.additions, file.deletions), (2, 1));
+    let wire = serde_json::to_value(&file).unwrap();
+    assert!(wire.get("operations").is_none());
+    assert_eq!(wire["before"], "same\nold\n");
 }
