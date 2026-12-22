@@ -130,11 +130,7 @@ impl Outcome {
 /// Enumerate all responsibilities for each VM in the independently selected setup scope.
 /// Scope selection/JSON interpretation remain ordinary Rust; invocation logs are not inputs.
 pub(super) fn domains(topology: &TopologyDomains<BootDomain>, scope: Scope) -> Result<Vec<String>> {
-    ensure!(
-        scope != Scope::Single,
-        "single helper is not a complete setup scope"
-    );
-    let mut domains = super::super::run::selected_domains(&topology.domains, scope)?;
+    let mut domains = super::super::partition::selected(topology, scope)?;
     domains.sort();
     Ok(domains)
 }

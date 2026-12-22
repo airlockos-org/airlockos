@@ -78,3 +78,32 @@ fn completion_cannot_promote_preparation_prediction_or_failed_helpers() {
         .is_none()
     );
 }
+
+/// Pending work belongs in diagnostics and still blocks deployment completion.
+#[test]
+fn standalone_reports_require_applied_coverage_and_visible_blockers() {
+    use airlock_deployment_core::setup::tasks::{self, Outcome};
+    let mut report = evidence();
+    let mut results: Vec<_> = tasks::required(&[])
+        .unwrap()
+        .into_iter()
+        .map(|task| Outcome {
+            task,
+            evidence: evidence(),
+        })
+        .collect();
+    results[0].evidence.pending = true;
+    assert!(!tasks::standalone(&report, &[], &results));
+    report.pending = true;
+    assert!(tasks::standalone(&report, &[], &results));
+    assert!(!tasks::standalone(&report, &["app".into()], &results));
+    assert!(!tasks::check(
+        &report,
+        &tasks::required(&[]).unwrap(),
+        &results
+    ));
+    results[0].evidence.applied = false;
+    assert!(!tasks::standalone(&report, &[], &results));
+    report.applied = false;
+    assert!(!tasks::standalone(&report, &[], &results));
+}

@@ -193,8 +193,13 @@ fn lines<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
 /// Merge diagnostic helper reports and require independent task outcomes for a final result.
 /// Finalization is idempotent; it never changes VM or storage state.
 pub(super) fn finalize(path: &Path) -> Result<()> {
-    let directory = path.parent().context("setup result directory")?;
     let mut root: SetupReport = crate::state::read(path)?;
+    finalize_attempt(path, &mut root)
+}
+
+/// Keep the session's original task and invocation identity through aggregation.
+pub(super) fn finalize_attempt(path: &Path, root: &mut SetupReport) -> Result<()> {
+    let directory = path.parent().context("setup result directory")?;
     let run = root.run_id.clone();
     if root.rust_reconciled.as_ref() == Some(&run) {
         return Ok(());
@@ -309,12 +314,36 @@ pub(super) fn finalize(path: &Path) -> Result<()> {
         }
     }
     root.rust_reconciled = Some(run);
-    save(path, &root)?;
-    tasks::publish(directory, &root)?;
+    save(path, root)?;
+    tasks::publish(directory, root)?;
     if root.phase == Phase::PrepareOnly {
-        save(&directory.join("setup-prepare.json"), &root)?;
+        save(&directory.join("setup-prepare.json"), root)?;
     }
     Ok(())
+}
+
+impl SetupReport {
+    /// Validate the exact topology being published and preserve all outstanding work.
+    pub(crate) fn require_standalone(&self, topology: &Value, scope: Scope) -> Result<()> {
+        ensure!(
+            self.rust_reconciled.as_ref() == Some(&self.run_id)
+                && self.scope == scope
+                && fingerprint(topology)? == self.topology_hash,
+            "standalone setup report differs from the finalized topology or scope"
+        );
+        let boot = TopologyDomains::deserialize(topology)?;
+        let domains = tasks::domains(&boot, scope)?;
+        let outcomes = self
+            .task_results
+            .iter()
+            .map(tasks::Outcome::verified)
+            .collect::<Vec<_>>();
+        ensure!(
+            verified::tasks::standalone(&self.evidence(), &domains, &outcomes),
+            "standalone setup requires applied outcomes for every requested task"
+        );
+        Ok(())
+    }
 }
 
 /// Manual setup helpers publish one receipt for a VM and phase in the current run.
@@ -409,6 +438,10 @@ pub(super) fn helper_directory_for(
 pub(crate) fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
+    ensure!(
+        bytes.len() as u64 <= crate::state::LIMIT,
+        "setup evidence exceeds size limit"
+    );
     crate::store::replace_record(path, &bytes, 0o600)
 }
 

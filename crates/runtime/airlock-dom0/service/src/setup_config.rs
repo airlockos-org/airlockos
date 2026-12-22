@@ -9,6 +9,10 @@ pub(crate) mod devices;
 
 pub(crate) mod definitions;
 
+mod partition;
+
+mod preparation;
+
 mod run;
 
 pub(crate) use run::BootInvocation;

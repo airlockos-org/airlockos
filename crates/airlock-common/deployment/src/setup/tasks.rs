@@ -89,16 +89,25 @@ pub fn required(domains: &[String]) -> (out: Option<Vec<Task>>)
     Some(tasks)
 }
 
-/// One requirement has a distinct, matching and successful outcome.
-pub open spec fn ready(root: Evidence, required: Seq<Task>, outcomes: Seq<Outcome>, i: int) -> bool {
+/// A diagnostic may record pending work only when the parent preserves that blocker.
+pub open spec fn accounted(diagnostic: bool, root: Evidence, required: Seq<Task>, outcomes: Seq<Outcome>, i: int) -> bool {
     (required[i].domain@.len() == 0 <==> required[i].kind == Kind::Preparation)
         && same(required[i], outcomes[i].task)
         && super::same_run(root, outcomes[i].evidence)
         && (required[i].kind == Kind::Preparation ==> outcomes[i].evidence.scope@ == root.scope@)
         && (required[i].kind != Kind::Preparation ==> outcomes[i].evidence.scope@ == "single"@)
         && outcomes[i].evidence.passed && outcomes[i].evidence.applied == root.applied
-        && !outcomes[i].evidence.pending && outcomes[i].evidence.unsupported == 0
+        && (if diagnostic {
+            (outcomes[i].evidence.pending ==> root.pending) && outcomes[i].evidence.unsupported <= root.unsupported
+        } else {
+            !outcomes[i].evidence.pending && outcomes[i].evidence.unsupported == 0
+        })
         && forall|j: int| 0 <= j < i ==> !same(required[i], #[trigger] required[j])
+}
+
+/// Completion requires each matching task to have no remaining blockers.
+pub open spec fn ready(root: Evidence, required: Seq<Task>, outcomes: Seq<Outcome>, i: int) -> bool {
+    accounted(false, root, required, outcomes, i)
 }
 
 /// Exact canonical correspondence rules out missing, extra and substituted outcomes.
@@ -123,15 +132,16 @@ fn contains(tasks: &[Task], task: &Task) -> (found: bool)
     false
 }
 
-/// Check every requirement; a missing invocation log cannot turn missing work into success.
-pub fn check(root: &Evidence, required: &[Task], outcomes: &[Outcome]) -> (yes: bool)
-    ensures yes ==> covered(*root, required@, outcomes@),
+fn check_tasks(diagnostic: bool, root: &Evidence, required: &[Task], outcomes: &[Outcome]) -> (yes: bool)
+    ensures yes ==> required.len() == outcomes.len()
+        && forall|i: int| 0 <= i < required.len() ==>
+            #[trigger] accounted(diagnostic, *root, required@, outcomes@, i),
 {
     if required.len() != outcomes.len() { return false; }
     let mut i = 0;
     while i < required.len()
         invariant 0 <= i <= required.len(), required.len() == outcomes.len(),
-            forall|k: int| 0 <= k < i ==> #[trigger] ready(*root, required@, outcomes@, k),
+            forall|k: int| 0 <= k < i ==> #[trigger] accounted(diagnostic, *root, required@, outcomes@, k),
         decreases required.len() - i,
     {
         let e = &outcomes[i].evidence;
@@ -140,15 +150,41 @@ pub fn check(root: &Evidence, required: &[Task], outcomes: &[Outcome]) -> (yes: 
             || e.run != root.run || e.topology != root.topology
             || (matches!(required[i].kind, Kind::Preparation) && e.scope != root.scope)
             || (!matches!(required[i].kind, Kind::Preparation) && e.scope.as_str() != "single")
-            || !e.passed || e.applied != root.applied || e.pending || e.unsupported != 0 { return false; }
+            || !e.passed || e.applied != root.applied { return false; }
+        if diagnostic {
+            if (e.pending && !root.pending) || e.unsupported > root.unsupported { return false; }
+        } else if e.pending || e.unsupported != 0 { return false; }
         if contains(&required[0..i], &required[i]) { return false; }
         assert forall|j: int| 0 <= j < i implies !same(required[i as int], #[trigger] required[j]) by {
             assert(!same(required@.subrange(0, i as int)[j], required[i as int]));
         }
-        assert(ready(*root, required@, outcomes@, i as int));
+        assert(accounted(diagnostic, *root, required@, outcomes@, i as int));
         i += 1;
     }
     true
+}
+
+/// Check every requirement; a missing invocation log cannot turn missing work into success.
+pub fn check(root: &Evidence, required: &[Task], outcomes: &[Outcome]) -> (yes: bool)
+    ensures yes ==> covered(*root, required@, outcomes@),
+{
+    check_tasks(false, root, required, outcomes)
+}
+
+/// A standalone report can preserve restart or unsupported work. It cannot
+/// promote a prediction, partial phase or failed task into applied state.
+pub fn standalone(root: &Evidence, domains: &[String], outcomes: &[Outcome]) -> (ok: bool)
+    ensures ok ==> root.passed && root.applied && root.final_phase
+        && (root.scope@ == "all"@ || root.scope@ == "deferred"@)
+        && exists|tasks: Seq<Task>| requirements(domains@, tasks)
+            && tasks.len() == outcomes.len()
+            && forall|i: int| 0 <= i < tasks.len() ==>
+                #[trigger] accounted(true, *root, tasks, outcomes@, i),
+{
+    let Some(tasks) = required(domains) else { return false; };
+    root.passed && root.applied && root.final_phase
+        && (root.scope.as_str() == "all" || root.scope.as_str() == "deferred")
+        && check_tasks(true, root, &tasks, outcomes)
 }
 
 impl CompletedSetup {

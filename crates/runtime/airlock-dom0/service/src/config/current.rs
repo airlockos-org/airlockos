@@ -2,7 +2,7 @@
 
 use super::{candidate, publish_group};
 use crate::{
-    setup_config::report::{CombinedBoot, ExpectedSetup},
+    setup_config::report::{CombinedBoot, ExpectedSetup, Scope, SetupReport},
     state::public_save,
     store,
 };
@@ -70,8 +70,10 @@ pub(crate) enum Setup<'a> {
     Standalone {
         /// Topology supplied by the operator.
         topology: &'a Path,
-        /// Finished session receipt.
-        report: &'a Path,
+        /// In-memory result of this attempt, including any deferred work.
+        report: &'a SetupReport,
+        /// Partition requested independently of the reported task results.
+        scope: Scope,
     },
     Boot {
         /// Entire selected topology across both scopes.
@@ -85,15 +87,24 @@ impl Setup<'_> {
     pub(crate) fn publish(self, state: &Path) -> Result<()> {
         let current = state.join(TOPOLOGY);
         let receipt = state.join(REPORT);
-        publish_group(state, GROUP, || match self {
-            Self::Standalone { topology, report } => {
-                store::copy_record(topology, &current)?;
-                store::copy_record(report, &receipt)
+        match self {
+            Self::Standalone {
+                topology,
+                report,
+                scope,
+            } => {
+                let bytes = candidate::bytes(topology)?;
+                report.require_standalone(&parse_json(&bytes, topology)?, scope)?;
+                let mode = fs::metadata(topology)?.permissions().mode() & 0o777;
+                publish_group(state, GROUP, || {
+                    store::replace_record(&current, &bytes, mode)?;
+                    crate::setup_config::report::save(&receipt, report)
+                })
             }
-            Self::Boot { topology, report } => {
+            Self::Boot { topology, report } => publish_group(state, GROUP, || {
                 public_save(&current, topology)?;
                 public_save(&receipt, report)
-            }
-        })
+            }),
+        }
     }
 }

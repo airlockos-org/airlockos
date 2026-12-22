@@ -4,8 +4,8 @@ use super::{
     backend::SetupBackendDomain,
     devices::DeviceDomain,
     policy::{Paths, PolicyInput},
+    preparation::Preparation,
     report::{Counts, Mode, Phase, Schema, Scope, SetupEvent, SetupPaths, SetupReport},
-    run::Preparation,
     selection::BootSetup,
     wire::{BootDomain, QubesScalar, TopologyDomains},
 };
@@ -590,9 +590,7 @@ impl Session {
         };
         let file = self.directory.join("setup-config.json");
         super::report::save(&file, &self.result)?;
-        super::report::finalize(&file)?;
-        self.result = crate::state::read(&file)?;
-        Ok(())
+        super::report::finalize_attempt(&file, &mut self.result)
     }
 }
 

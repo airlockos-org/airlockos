@@ -239,19 +239,34 @@ fn setup_completion_requires_every_configured_vm_task() -> Result<()> {
     setup.peers.run(&mut configure)?;
     // Independent task snapshots retain all three per-VM outcomes without the helper list.
     fs::write(setup.peers.path("logs/rust-setup-helpers.jsonl"), "")?;
-    let mut finish = setup.command("--apply")?;
-    finish
-        .arg("--finish-only")
-        .env("AIRLOCK_SETUP_RUN_ID", "123");
-    setup.peers.run(&mut finish)?;
+    let finish = || -> Result<Command> {
+        let mut command = setup.command("--apply")?;
+        command
+            .arg("--finish-only")
+            .env("AIRLOCK_SETUP_RUN_ID", "123");
+        Ok(command)
+    };
+    setup.peers.run(&mut finish()?)?;
     assert_eq!(setup.result()?["task_results"].as_array().unwrap().len(), 4);
 
-    fs::remove_file(setup.peers.path("logs/task-app-devices.json"))?;
-    let mut finish = setup.command("--apply")?;
-    finish
-        .arg("--finish-only")
-        .env("AIRLOCK_SETUP_RUN_ID", "123");
-    let result = finish.output()?;
+    // Even an otherwise successful VM receipt cannot claim a whole setup scope.
+    let current = setup.peers.path("state/current-setup.json");
+    let accepted = fs::read(&current)?;
+    let devices = setup.peers.path("logs/task-app-devices.json");
+    let mut outcome: Value = setup.peers.read("logs/task-app-devices.json")?;
+    outcome["scope"] = json!("all");
+    fs::write(&devices, serde_json::to_vec(&outcome)?)?;
+    let rejected = finish()?.output()?;
+    assert!(!rejected.status.success());
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        error.contains("standalone setup requires applied outcomes"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&current)?, accepted);
+
+    fs::remove_file(devices)?;
+    let result = finish()?.output()?;
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("setup task"));
     // The failed finish cannot reuse the earlier finalized success.
