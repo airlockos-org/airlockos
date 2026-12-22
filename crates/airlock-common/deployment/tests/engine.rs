@@ -86,12 +86,15 @@ fn every_prefix_requires_exact_evidence_or_stops_for_recovery() {
                 if (command == CopyPrivate && !copies) || (command == Reconnect && !reconnect) {
                     continue;
                 }
+                assert!(engine.expects(expected));
                 assert_eq!(engine.command(), command);
                 for wrong in replies().filter(|&e| e != expected) {
                     let mut replay = begin(&mut published(), route).unwrap();
                     for &receipt in &prefix {
                         replay.observe(receipt);
                     }
+                    assert!(!replay.expects(wrong));
+                    assert_eq!(replay.command(), command);
                     replay.observe(wrong);
                     let stopped = match command {
                         JournalBinding | SelectBoot | Publish => PreserveJournal,
@@ -99,6 +102,7 @@ fn every_prefix_requires_exact_evidence_or_stops_for_recovery() {
                     };
                     assert_eq!(replay.command(), stopped, "{command:?} received {wrong:?}");
                     for late in replies() {
+                        assert!(!replay.expects(late));
                         replay.observe(late);
                         assert_eq!(replay.command(), stopped);
                     }
@@ -108,6 +112,7 @@ fn every_prefix_requires_exact_evidence_or_stops_for_recovery() {
             }
             assert_eq!(engine.command(), Done);
             for late in replies() {
+                assert!(!engine.expects(late));
                 engine.observe(late);
                 assert_eq!(engine.command(), PreserveJournal);
             }

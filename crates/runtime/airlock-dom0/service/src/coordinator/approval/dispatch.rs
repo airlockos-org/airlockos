@@ -18,7 +18,39 @@ impl<'gate> Dispatch<'gate> {
         self.engine.command()
     }
 
-    pub(in crate::coordinator) fn observe(&mut self, evidence: Evidence) {
+    /// Run an effect only if its success receipt is the one the engine expects.
+    /// The borrow prevents callbacks from advancing the cursor themselves.
+    pub(in crate::coordinator) fn perform<T>(
+        &mut self,
+        receipt: Evidence,
+        effect: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        ensure!(
+            self.engine.expects(receipt),
+            "deployment command {command:?} cannot produce {receipt:?}",
+            command = self.command()
+        );
+        let result = effect(self);
+        self.engine.observe(if result.is_ok() {
+            receipt
+        } else {
+            Evidence::Interrupted
+        });
+        result
+    }
+
+    /// Stop on an error outside an effect, including session setup or a rejected step.
+    pub(in crate::coordinator) fn interrupt(&mut self) {
+        if !matches!(
+            self.command(),
+            DeploymentCommand::RecordFailure | DeploymentCommand::PreserveJournal
+        ) {
+            self.engine.observe(Evidence::Interrupted);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn observe(&mut self, evidence: Evidence) {
         self.engine.observe(evidence);
     }
 

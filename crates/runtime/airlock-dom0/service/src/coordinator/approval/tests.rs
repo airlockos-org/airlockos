@@ -994,6 +994,15 @@ fn effect_requests() -> Result<()> {
     assert!(durable.start(&active, &target).is_err());
     assert!(durable.shutdown(&active, &target, &no_dependents).is_err());
     let mut dispatch = durable.begin(&record)?;
+    // A callback for the wrong step must never run.
+    assert!(
+        dispatch
+            .perform(Evidence::Published, |_| -> Result<()> {
+                panic!("publication ran before staging");
+            })
+            .is_err()
+    );
+    assert_eq!(dispatch.command(), DeploymentCommand::Stage);
     assert!(dispatch.start(&active, &target).is_err());
     assert!(dispatch.shutdown(&active, &target, &no_dependents).is_err());
     reach_start(&mut dispatch);
@@ -1113,7 +1122,22 @@ fn effect_requests() -> Result<()> {
     }
     statuses.sort();
     assert_eq!(statuses, [None, Some(0), Some(1)]);
-    dispatch.observe(Evidence::Interrupted);
+    // A returned error stops the engine even if the caller tries the same command again.
+    assert!(
+        dispatch
+            .perform(Evidence::Started, |_| -> Result<()> {
+                anyhow::bail!("lost start response")
+            })
+            .is_err()
+    );
+    assert_eq!(dispatch.command(), DeploymentCommand::RecordFailure);
+    assert!(
+        dispatch
+            .perform(Evidence::Started, |_| -> Result<()> {
+                panic!("start replayed after a lost response");
+            })
+            .is_err()
+    );
     assert!(dispatch.start(&active, &target).is_err());
     let engine = dispatch.into_engine();
     durable.finish(&engine);

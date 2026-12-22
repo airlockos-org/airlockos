@@ -134,6 +134,18 @@ impl Engine {
         ensures out == self.current(),
     { self.command }
 
+    /// Check the intended acknowledgment before running its adapter. This leaves the
+    /// cursor untouched until the caller has the actual result of the requested effect.
+    pub fn expects(&self, evidence: Evidence) -> (ok: bool)
+        ensures
+            ok ==> !(evidence is Interrupted),
+            forall|next: Command| #[trigger] valid_step(self.current(), evidence, self.path(), next)
+                ==> (ok == (!(next is RecordFailure) && !(next is PreserveJournal))),
+    {
+        let next = transition(self.command, evidence, self.route);
+        !matches!(next, Command::RecordFailure | Command::PreserveJournal)
+    }
+
     /// Invalid, repeated and interrupted acknowledgments cannot dispatch another effect.
     pub fn observe(&mut self, evidence: Evidence)
         ensures
