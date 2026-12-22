@@ -1,5 +1,6 @@
 //! Define disposable nested Xen hosts and their minimal graphics validation profile.
 
+use crate::nixos::strings;
 use airlock_build::Workspace;
 use rusix::{
     interop::{
@@ -343,9 +344,4 @@ pub(crate) fn kernels(kernel: NixValue) -> NixValue {
             "source": kernel.select("package").to_text(),
         },
     }]))
-}
-
-/// Collect fixed systemd, boot and user group identifiers.
-fn strings(values: &[&str]) -> NixValue {
-    NixValue::list(values.iter().map(|value| (*value).into()))
 }

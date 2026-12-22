@@ -1,6 +1,7 @@
 //! Expose the development loopback proxy through the selected Qubes updates-proxy service.
 
 use super::{Host, assertion, strings};
+use crate::nixos::SystemModule;
 use rusix::{interop::raw::NixValue, nix_record, nix_text};
 
 /// Keep host development traffic on qrexec and avoid installing a default route through DHCP.

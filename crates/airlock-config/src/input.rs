@@ -2,6 +2,7 @@
 //! Admission uses Qubes lifecycle events and explicit receiver readiness, never VM autostart.
 
 use crate::commands::Launch;
+use crate::nixos::strings;
 use airlock_build::{Application, Workspace, tools::Tool, upstream};
 use airlock_machine_core::services::qrexec::Call;
 use rusix::{
@@ -472,9 +473,4 @@ fn policy(context: &ModuleContext, target: NixValue) -> NixValue {
         "#,
             rules = rules,
         ))
-}
-
-/// Preserve static dependency and capability list order.
-fn strings(values: &[&str]) -> NixValue {
-    NixValue::list(values.iter().map(|value| (*value).into()))
 }

@@ -1,6 +1,7 @@
 //! Order topology setup, mutable Qubes policy and configuration bootstrap at host startup.
 
 use crate::commands::Launch;
+use crate::nixos::strings;
 use airlock_build::tools::Tool;
 use rusix::{interop::raw::NixValue, nix_record, nix_text, nixos::ModuleContext};
 
@@ -246,9 +247,4 @@ fn policy(context: &ModuleContext, tools: &NixValue) -> NixValue {
             },
         },
     }
-}
-
-/// Preserve dependency order in systemd lists.
-fn strings(values: &[&str]) -> NixValue {
-    NixValue::list(values.iter().map(|value| (*value).into()))
 }

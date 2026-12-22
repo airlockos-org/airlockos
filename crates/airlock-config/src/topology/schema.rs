@@ -1,5 +1,6 @@
 //! Describe the accepted machine topology once for module merging and exported configuration validation.
 
+use crate::nixos::strings;
 use airlock_machine_core::model::guest_store_layout;
 use rusix::{interop::raw::NixValue, nix_record};
 
@@ -539,9 +540,4 @@ impl Schema<'_> {
             "qrexecPolicy": self.option(self.policy(), Some(nix_record! {}), "Topology-owned Qubes policy."),
         }
     }
-}
-
-/// Convert fixed protocol choices without losing declaration order.
-fn strings(values: &[&str]) -> NixValue {
-    NixValue::list(values.iter().map(|value| (*value).into()))
 }

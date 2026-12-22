@@ -1,5 +1,6 @@
 //! Provide a physical dom0 console image for diagnosing Xen and generic USB boot.
 
+use crate::nixos::strings;
 use rusix::{
     interop::{
         NixPath,
@@ -192,9 +193,4 @@ pub(crate) fn module() -> NixValue {
             )
     })
     .into_expression()
-}
-
-/// Preserve the order of boot driver, console and user group declarations.
-fn strings(values: &[&str]) -> NixValue {
-    NixValue::list(values.iter().map(|value| (*value).into()))
 }

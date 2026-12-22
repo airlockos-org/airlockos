@@ -8,6 +8,7 @@ mod policy;
 mod network;
 
 use crate::commands::Launch;
+use crate::nixos::{SystemModule, optional, strings};
 use airlock_build::{Application, Workspace, adapters, tools::Tool, upstream};
 use rusix::{
     interop::{
@@ -57,45 +58,15 @@ struct Host<'a> {
     workspace: &'a Workspace,
 }
 
+impl SystemModule for Host<'_> {
+    const SETTINGS: &'static str = "airlock.dom0";
+
+    fn context(&self) -> &ModuleContext {
+        self.context
+    }
+}
+
 impl Host<'_> {
-    /// Read a dom0 capability or resource setting after machine overrides are merged.
-    fn setting(&self, name: &str) -> NixValue {
-        self.context
-            .config
-            .clone()
-            .select("airlock.dom0")
-            .select(name)
-    }
-
-    /// Select a host package while retaining the machine's overlays.
-    fn package(&self, name: &str) -> NixValue {
-        self.context.pkgs.clone().select(name)
-    }
-
-    /// Supply an ordinary machine-overridable value.
-    fn default(&self, value: impl Into<NixValue>) -> NixValue {
-        self.context
-            .lib
-            .clone()
-            .select("mkDefault")
-            .call(value.into())
-    }
-
-    /// Contribute definitions only when the selected capability is enabled.
-    fn when(&self, enabled: NixValue, value: NixValue) -> NixValue {
-        self.context
-            .lib
-            .clone()
-            .select("mkIf")
-            .call(enabled)
-            .call(value)
-    }
-
-    /// Select optional packages or service dependencies lazily.
-    fn optional(&self, enabled: NixValue, value: NixValue) -> NixValue {
-        NixValue::if_else(enabled, value, NixValue::list([]))
-    }
-
     /// Combine Qubes baseline, storage integration, GUI relay and development networking.
     fn configuration(&self) -> NixValue {
         let store = Application::Dom0
@@ -122,7 +93,7 @@ impl Host<'_> {
         let maximum = self.setting("dom0Resources.maxMemoryMiB");
         let opt_outs = NixValue::concat_lists([
             strings(&["dedicated-sys-net", "dedicated-sys-usb"]),
-            self.optional(
+            optional(
                 self.setting("gui.enable").equals(false),
                 strings(&["dom0-is-gui"]),
             ),
@@ -143,11 +114,11 @@ impl Host<'_> {
                 .as_expression()
         });
         let packages = NixValue::concat_lists([
-            self.optional(
+            optional(
                 self.setting("observability.enable"),
                 NixValue::list([upstream::observation(&self.context.pkgs).as_expression()]),
             ),
-            self.optional(self.setting("testingTools.enable"), NixValue::list(tools)),
+            optional(self.setting("testingTools.enable"), NixValue::list(tools)),
         ]);
 
         nix_record! {
@@ -513,9 +484,4 @@ fn assertion(condition: NixValue, message: &str) -> NixValue {
         "assertion": condition,
         "message": message,
     }
-}
-
-/// Preserve declared package, service and rule order.
-fn strings(values: &[&str]) -> NixValue {
-    NixValue::list(values.iter().map(|value| (*value).into()))
 }

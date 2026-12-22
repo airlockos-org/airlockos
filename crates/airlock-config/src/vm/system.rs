@@ -8,6 +8,7 @@ mod rpc;
 mod services;
 
 use super::{configuration, gui, network, private_store};
+use crate::nixos::{SystemModule, optional, strings};
 use airlock_build::{Application, Workspace};
 use rusix::{
     interop::{
@@ -48,31 +49,20 @@ pub(super) fn module(source: &NixPath, workspace: &Workspace) -> NixValue {
     .into_expression()
 }
 
+impl SystemModule for System<'_> {
+    const SETTINGS: &'static str = "airlock.qubeGuest";
+
+    fn context(&self) -> &ModuleContext {
+        self.context
+    }
+}
+
 impl System<'_> {
     /// Build the local native guest adapter with the captured application workspace.
     fn native(&self) -> NixValue {
         Application::VmService
             .build(&self.context.pkgs, self.workspace)
             .as_expression()
-    }
-
-    /// Select the target system's package, preserving its overlays and platform.
-    fn package(&self, name: &str) -> NixValue {
-        self.context.pkgs.clone().select(name)
-    }
-
-    /// Collect target packages in their declared search order.
-    fn packages(&self, names: &[&str]) -> NixValue {
-        NixValue::list(names.iter().map(|name| self.package(name)))
-    }
-
-    /// Read a merged VM setting supplied by the machine's composition.
-    fn setting(&self, name: &str) -> NixValue {
-        self.context
-            .config
-            .clone()
-            .select("airlock.qubeGuest")
-            .select(name)
     }
 
     /// Identify an enabled role without comparing a machine's VM name.
@@ -85,25 +75,6 @@ impl System<'_> {
         NixValue::builtin("elem")
             .call(self.setting("role"))
             .call(NixValue::list(roles.iter().map(|role| (*role).into())))
-    }
-
-    /// Delay a conditional definition until NixOS evaluates its option values.
-    fn when(&self, condition: NixValue, value: NixValue) -> NixValue {
-        self.context
-            .lib
-            .clone()
-            .select("mkIf")
-            .call(condition)
-            .call(value)
-    }
-
-    /// Supply an ordinary overrideable default to the surrounding machine.
-    fn default(&self, value: impl Into<NixValue>) -> NixValue {
-        self.context
-            .lib
-            .clone()
-            .select("mkDefault")
-            .call(value.into())
     }
 
     /// Quote one complete shell argument while retaining store dependencies.
@@ -122,11 +93,6 @@ impl System<'_> {
             .clone()
             .select("makeBinPath")
             .call(packages)
-    }
-
-    /// Include a list only when the role has the required capability.
-    fn optional(&self, condition: NixValue, values: NixValue) -> NixValue {
-        NixValue::if_else(condition, values, NixValue::list([]))
     }
 
     /// Identify configuration roles whose repositories need initialization before qrexec starts.
@@ -264,7 +230,7 @@ impl System<'_> {
                 "qubes-core-qubesdb",
                 "util-linux",
             ]),
-            self.optional(
+            optional(
                 uses_nix,
                 NixValue::concat_lists([
                     NixValue::list([nix.clone(), self.package("nix")]),
@@ -370,7 +336,7 @@ impl System<'_> {
                 },
                 "kernelModules": NixValue::concat_lists([
                     strings(&["xen-evtchn", "xen-gntalloc", "xen-gntdev", "xen-privcmd"]),
-                    self.optional(self.network_provider(), strings(&["xen-netback"])),
+                    optional(self.network_provider(), strings(&["xen-netback"])),
                 ]),
                 "kernelParams": strings(&["console=hvc0"]),
             },
@@ -553,9 +519,4 @@ impl System<'_> {
             },
         }
     }
-}
-
-/// Preserve declaration order for static systemd dependencies and kernel-module lists.
-fn strings(values: &[&str]) -> NixValue {
-    NixValue::list(values.iter().map(|value| (*value).into()))
 }

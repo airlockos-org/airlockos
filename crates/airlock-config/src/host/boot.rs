@@ -1,5 +1,6 @@
 //! Supervise boot stages without allowing a failed hardware check to become a successful boot.
 
+use crate::nixos::strings;
 use airlock_build::{Workspace, script::substitute, tools::Tool};
 use airlock_machine_core::boot::{
     BOOT_UNIT_OVERHEAD_SECONDS, GUEST_HELPER_SECONDS, GUI_OBSERVATION_SECONDS,
@@ -476,9 +477,4 @@ fn console(context: &ModuleContext, service: &NixValue, recovery: bool) -> NixVa
         "TTYReset": true,
         "TTYVHangup": true,
     }
-}
-
-/// Preserve static systemd dependency order.
-fn strings(values: &[&str]) -> NixValue {
-    NixValue::list(values.iter().map(|value| (*value).into()))
 }

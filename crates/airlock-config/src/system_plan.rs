@@ -1,5 +1,6 @@
 //! Describe host activation and reboot requirements in the runtime's existing deployment format.
 
+use crate::nixos::strings;
 use crate::topology::{
     normalize::{is_set, map_attrs, non_null, require, source},
     schema::Schema,
@@ -339,9 +340,4 @@ fn action(kind: &str, component: &NixValue) -> NixValue {
 /// Include an action only when its request is enabled.
 fn optional(enabled: NixValue, action: NixValue) -> NixValue {
     NixValue::if_else(enabled, NixValue::list([action]), NixValue::list([]))
-}
-
-/// Preserve supported operation spellings at the exported library boundary.
-fn strings(values: &[&str]) -> NixValue {
-    NixValue::list(values.iter().map(|value| (*value).into()))
 }

@@ -2,6 +2,7 @@
 //! The relay retains its small X11 session; physical desktop policy belongs to the GNOME component.
 
 use crate::commands::Launch;
+use crate::nixos::{SystemModule, optional, strings};
 use airlock_build::{Application, Workspace};
 use airlock_sys_gui_service::authoring::{self, Sources};
 use rusix::{
@@ -42,36 +43,15 @@ struct Gui<'a> {
     context: &'a ModuleContext,
 }
 
+impl SystemModule for Gui<'_> {
+    const SETTINGS: &'static str = "airlock.sysGuiGuest";
+
+    fn context(&self) -> &ModuleContext {
+        self.context
+    }
+}
+
 impl Gui<'_> {
-    /// Select a display setting after the machine's modules have been merged.
-    fn setting(&self, name: &str) -> NixValue {
-        self.context
-            .config
-            .clone()
-            .select("airlock.sysGuiGuest")
-            .select(name)
-    }
-
-    /// Select an executable or library from this VM's packages.
-    fn package(&self, name: &str) -> NixValue {
-        self.context.pkgs.clone().select(name)
-    }
-
-    /// Collect target packages in declaration order.
-    fn packages(&self, names: &[&str]) -> NixValue {
-        NixValue::list(names.iter().map(|name| self.package(name)))
-    }
-
-    /// Delay a conditional definition until the NixOS fixed point is available.
-    fn when(&self, condition: NixValue, value: NixValue) -> NixValue {
-        self.context
-            .lib
-            .clone()
-            .select("mkIf")
-            .call(condition)
-            .call(value)
-    }
-
     /// Override upstream defaults where the Qubes display relay owns service startup.
     fn force(&self, value: impl Into<NixValue>) -> NixValue {
         self.context
@@ -79,20 +59,6 @@ impl Gui<'_> {
             .clone()
             .select("mkForce")
             .call(value.into())
-    }
-
-    /// Supply a setting that the machine's selected desktop may override normally.
-    fn default(&self, value: impl Into<NixValue>) -> NixValue {
-        self.context
-            .lib
-            .clone()
-            .select("mkDefault")
-            .call(value.into())
-    }
-
-    /// Select a list of packages or dependencies only when its capability is enabled.
-    fn optional(&self, condition: NixValue, value: NixValue) -> NixValue {
-        NixValue::if_else(condition, value, NixValue::list([]))
     }
 
     /// Build either an RPC executable file or an interactive command package.
@@ -291,7 +257,7 @@ impl Gui<'_> {
                     airlock_build::desktop::DESKTOP_ID,
                 ),
             ]),
-            self.optional(
+            optional(
                 self.setting("enableXfce"),
                 NixValue::list([
                     self.package("xfce4-session"),
@@ -300,18 +266,18 @@ impl Gui<'_> {
                     self.package("xfdesktop"),
                 ]),
             ),
-            self.optional(
+            optional(
                 self.setting("applicationMenus.enable"),
                 NixValue::list([service.clone()]),
             ),
-            self.optional(
+            optional(
                 self.setting("defaultApplicationVM")
                     .equals(NixValue::null())
                     .equals(false),
                 self.web_links(&launcher),
             ),
         ]);
-        let qubes_gui = self.optional(hybrid.clone(), strings(&["qubes-gui-agent.service"]));
+        let qubes_gui = optional(hybrid.clone(), strings(&["qubes-gui-agent.service"]));
         let physical_boot = hybrid
             .clone()
             .equals(false)
@@ -328,7 +294,7 @@ impl Gui<'_> {
             Launch::vm(vm_service.clone(), ["input-startup".into()]).contract(),
             false,
         );
-        let input_dependency = self.optional(
+        let input_dependency = optional(
             login_gate.clone(),
             strings(&["airlock-input-startup.service"]),
         );
@@ -447,7 +413,7 @@ impl Gui<'_> {
                         },
                     }),
                     "display-manager": nix_record! {
-                        "wantedBy": self.force(self.optional(
+                        "wantedBy": self.force(optional(
                             physical_boot.and(login_gate.equals(false)),
                             strings(&["graphical.target"]),
                         )),
@@ -498,7 +464,7 @@ impl Gui<'_> {
                             "f /run/qubes-service/guivm 0644 root root - -",
                             "f /run/qubes-service-environment 0644 root root - -",
                         ]),
-                        self.optional(
+                        optional(
                             hybrid,
                             strings(&["f /run/qubes-service/guivm-gui-agent 0644 root root - -"]),
                         ),
@@ -782,9 +748,4 @@ impl Gui<'_> {
 
         NixValue::record(files)
     }
-}
-
-/// Preserve the declaration order of static service dependencies and desktop categories.
-fn strings(values: &[&str]) -> NixValue {
-    NixValue::list(values.iter().map(|value| (*value).into()))
 }

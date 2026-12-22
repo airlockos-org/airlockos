@@ -1,5 +1,6 @@
 //! Order deployment reconciliation after the guarded desktop and physical input startup.
 
+use crate::nixos::{optional, strings};
 use rusix::{interop::raw::NixValue, nix_record, nix_text, nixos::ModuleContext};
 
 /// Preserve the split-startup dependency graph and serialized generation maintenance.
@@ -275,14 +276,4 @@ pub(super) fn configuration(
             ])),
         },
     }
-}
-
-/// Include optional dependency edges without changing the order of the remaining edges.
-fn optional(condition: NixValue, values: NixValue) -> NixValue {
-    NixValue::if_else(condition, values, NixValue::list([]))
-}
-
-/// Preserve static service dependency order.
-fn strings(values: &[&str]) -> NixValue {
-    NixValue::list(values.iter().map(|value| (*value).into()))
 }

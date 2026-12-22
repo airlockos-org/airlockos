@@ -10,6 +10,7 @@ mod services;
 
 pub(crate) mod normalize;
 
+use crate::nixos::strings;
 use rusix::{
     interop::{NixExpression, raw::NixValue},
     nix_record,
@@ -53,11 +54,6 @@ pub(crate) fn library() -> NixValue {
             "reservedQrexecServices": strings(schema::RESERVED_SERVICES),
         }
     })
-}
-
-/// Preserve static protocol enumeration order at the Nix export boundary.
-fn strings(values: &[&str]) -> NixValue {
-    NixValue::list(values.iter().map(|value| (*value).into()))
 }
 
 /// Install topology materialization and configuration transport using native application recipes.

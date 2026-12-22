@@ -2,6 +2,7 @@
 //! Physical interfaces belong to NetworkManager; QubesDB supplies addressing on VM uplinks.
 
 use crate::commands::Launch;
+use crate::nixos::strings;
 use airlock_build::{Application, Workspace, script::substitute};
 use airlock_machine_planning::network_routes::forwarding_marker;
 use rusix::{
@@ -334,7 +335,6 @@ fn services(
             .call(condition)
             .call(value)
     };
-    let names = |values: &[&str]| NixValue::list(values.iter().map(|value| (*value).into()));
     let agent = package("qubes-core-agent-linux");
     let systemd = context.config.clone().select("systemd.package");
     let once = |fields: NixValue| {
@@ -350,8 +350,8 @@ fn services(
         (AntiSpoofing.service(),
             nix_record! {
                 "description": "Qubes anti-spoofing firewall rules",
-                "before": names(&["network-pre.target"]),
-                "requiredBy": names(&["network-pre.target"]),
+                "before": strings(&["network-pre.target"]),
+                "requiredBy": strings(&["network-pre.target"]),
                 "path": NixValue::list([package("nftables")]),
                 "serviceConfig": once(nix_record! {
                     "ExecStart": nix_text!(
@@ -366,8 +366,8 @@ fn services(
             &[],
             nix_record! {
                 "description": "Qubes base firewall settings",
-                "before": names(&["network-pre.target"]),
-                "requiredBy": names(&["network-pre.target"]),
+                "before": strings(&["network-pre.target"]),
+                "requiredBy": strings(&["network-pre.target"]),
                 "path": path.clone(),
                 "serviceConfig": once(nix_record! {
                     "ExecStart": tools.firewall.clone().to_text(),
@@ -378,9 +378,9 @@ fn services(
             &["network-pre.target", "qubes-sysinit.service"],
             nix_record! {
                 "description": "Qubes network forwarding setup",
-                "wantedBy": names(&["multi-user.target"]),
+                "wantedBy": strings(&["multi-user.target"]),
                 "wants": NixValue::list([BaseFirewall.unit().into(), "qubes-sysinit.service".into()]),
-                "before": names(&["network.target"]),
+                "before": strings(&["network.target"]),
                 "path": path.clone(),
                 "unitConfig": nix_record! {
                     "ConditionPathExists": forwarding_marker(),
@@ -406,10 +406,10 @@ fn services(
                     driver.clone(),
                     nix_record! {
                         "description": "Prepare persistent NetworkManager state for the network driver domain",
-                        "wants": names(&["airlock-qubes-rw-init.service"]),
-                        "requires": names(&["airlock-qubes-rw-init.service"]),
-                        "after": names(&["airlock-qubes-rw-init.service"]),
-                        "before": names(&["NetworkManager.service"]),
+                        "wants": strings(&["airlock-qubes-rw-init.service"]),
+                        "requires": strings(&["airlock-qubes-rw-init.service"]),
+                        "after": strings(&["airlock-qubes-rw-init.service"]),
+                        "before": strings(&["NetworkManager.service"]),
                         "path": NixValue::list([package("coreutils")]),
                         "script": airlock_build::native::hook(&context.pkgs, "airlock-networkmanager-state",
                             Launch::vm(
@@ -424,12 +424,12 @@ fn services(
                 "NetworkManager": when(
                     driver,
                     nix_record! {
-                        "wants": names(&[
+                        "wants": strings(&[
                             "airlock-network-driver-networkmanager-state.service",
                             "qubes-sysinit.service",
                         ]),
-                        "requires": names(&["airlock-network-driver-networkmanager-state.service"]),
-                        "after": names(&[
+                        "requires": strings(&["airlock-network-driver-networkmanager-state.service"]),
+                        "after": strings(&[
                             "airlock-network-driver-networkmanager-state.service",
                             "qubes-sysinit.service",
                         ]),
@@ -442,10 +442,10 @@ fn services(
                     provider.clone(),
                     nix_record! {
                         "description": "Qubes firewall updater",
-                        "wantedBy": names(&["multi-user.target"]),
-                        "wants": names(&["qubes-iptables.service"]),
-                        "after": names(&["qubes-iptables.service"]),
-                        "before": names(&["qubes-network.service"]),
+                        "wantedBy": strings(&["multi-user.target"]),
+                        "wants": strings(&["qubes-iptables.service"]),
+                        "after": strings(&["qubes-iptables.service"]),
+                        "before": strings(&["qubes-network.service"]),
                         "path": path.clone(),
                         "unitConfig": nix_record! {
                             "ConditionPathExists": "/run/qubes-service/qubes-firewall",
@@ -462,8 +462,8 @@ fn services(
                     provider.clone(),
                     nix_record! {
                         "description": "Qubes updates proxy",
-                        "wantedBy": names(&["multi-user.target"]),
-                        "after": names(&["qubes-iptables.service"]),
+                        "wantedBy": strings(&["multi-user.target"]),
+                        "after": strings(&["qubes-iptables.service"]),
                         "unitConfig": nix_record! {
                             "ConditionPathExists": "|/run/qubes-service/qubes-updates-proxy",
                         },
@@ -481,18 +481,18 @@ fn services(
                 ),
                 "qubes-network-uplink@": nix_record! {
                     "description": "Qubes network uplink setup",
-                    "after": names(&[
+                    "after": strings(&[
                         "network-pre.target",
                         "qubes-db.service",
                         "qubes-sysinit.service",
                     ]),
-                    "requires": names(&[
+                    "requires": strings(&[
                         "network-pre.target",
                         "qubes-db.service",
                         "qubes-sysinit.service",
                     ]),
-                    "before": names(&["network.target"]),
-                    "wants": names(&["network.target"]),
+                    "before": strings(&["network.target"]),
+                    "wants": strings(&["network.target"]),
                     "path": NixValue::concat_lists([
                         packages.qubes_path.clone(),
                         NixValue::list([
@@ -515,10 +515,10 @@ fn services(
                 // Reconcile frontends whose add event occurred before the root filesystem's udev rules.
                 "qubes-network-uplink": nix_record! {
                     "description": "Configure Qubes uplinks already discovered in the initrd",
-                    "wantedBy": names(&["multi-user.target"]),
-                    "requires": names(&["qubes-db.service", "qubes-sysinit.service"]),
-                    "wants": names(&["systemd-udev-settle.service"]),
-                    "after": names(&[
+                    "wantedBy": strings(&["multi-user.target"]),
+                    "requires": strings(&["qubes-db.service", "qubes-sysinit.service"]),
+                    "wants": strings(&["systemd-udev-settle.service"]),
+                    "after": strings(&[
                         "qubes-db.service",
                         "qubes-sysinit.service",
                         "systemd-udev-settle.service",
@@ -537,10 +537,10 @@ fn services(
                     provider,
                     nix_record! {
                         "enable": true,
-                        "wantedBy": names(&["multi-user.target"]),
-                        "wants": names(&["proc-xen.mount"]),
-                        "requires": names(&["proc-xen.mount"]),
-                        "after": names(&["proc-xen.mount", "systemd-modules-load.service"]),
+                        "wantedBy": strings(&["multi-user.target"]),
+                        "wants": strings(&["proc-xen.mount"]),
+                        "requires": strings(&["proc-xen.mount"]),
+                        "after": strings(&["proc-xen.mount", "systemd-modules-load.service"]),
                         "path": path.clone(),
                         "overrideStrategy": "asDropin",
                         "serviceConfig": nix_record! {

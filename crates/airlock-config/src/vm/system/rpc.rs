@@ -2,6 +2,7 @@
 
 use super::System;
 use crate::commands::Launch;
+use crate::nixos::SystemModule;
 use airlock_build::Application;
 use rusix::{
     interop::{

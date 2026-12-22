@@ -6,6 +6,8 @@
 
 mod assembly;
 
+mod nixos;
+
 mod boot_units;
 
 mod qrexec_routes;

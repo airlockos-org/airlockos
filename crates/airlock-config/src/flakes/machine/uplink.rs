@@ -1,6 +1,7 @@
 //! Exercise the production uplink service graph with real udev events and harmless dummy interfaces.
 
 use super::Build;
+use crate::nixos::strings;
 use airlock_build::Application;
 use rusix::interop::raw::NixRepresentation;
 use rusix::{interop::raw::NixValue, nix_record, nix_text};
@@ -149,9 +150,4 @@ pub(super) fn fixture(build: &Build) -> NixValue {
                 machine.copy_from_machine("/tmp/uplink-hotplug.json")
         "#),
         })
-}
-
-/// Preserve exact udev match strings and systemd dependency identities.
-fn strings(values: &[&str]) -> NixValue {
-    NixValue::list(values.iter().map(|value| (*value).into()))
 }

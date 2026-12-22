@@ -1,5 +1,6 @@
 //! Reserve the selected physical GPU for the GUI VM and perform one guarded boot handoff.
 
+use crate::nixos::strings;
 use airlock_build::{Workspace, tools::Tool};
 use rusix::{
     interop::{
@@ -407,9 +408,4 @@ fn assertion(condition: NixValue, message: &str) -> NixValue {
         "assertion": condition,
         "message": message,
     }
-}
-
-/// Preserve static dependency and kernel-parameter order.
-fn strings(values: &[&str]) -> NixValue {
-    NixValue::list(values.iter().map(|value| (*value).into()))
 }

@@ -2,6 +2,7 @@
 
 use super::{System, strings};
 use crate::commands::Launch;
+use crate::nixos::{SystemModule, optional};
 use rusix::{interop::raw::NixValue, nix_record, nix_text};
 
 /// Install upstream service packages and the Airlock ordering needed for writable VM state.
@@ -140,7 +141,7 @@ pub(super) fn configuration(system: &System<'_>, nix: &NixValue, programs: &NixV
                     "python3.pkgs.qubes-core-qrexec.domU",
                     "qubes-linux-utils",
                 ]),
-                system.optional(
+                optional(
                     system.network_provider(),
                     system.packages(&["qubes-vmm-xen"]),
                 ),
@@ -232,7 +233,7 @@ fn input_mount(system: &System<'_>) -> NixValue {
 
 /// Initialize exactly the configured repository role, as its unprivileged owner.
 fn initialization(system: &System<'_>, nix: &NixValue, programs: &NixValue) -> NixValue {
-    let mounts = system.optional(
+    let mounts = optional(
         system.imports_inputs(),
         strings(&["airlock-config-inputs-mount.service"]),
     );
@@ -365,11 +366,11 @@ fn command_workspace(system: &System<'_>) -> NixValue {
 /// Start qrexec after role initialization, with the network-provider ordering required by Qubes.
 fn qrexec(system: &System<'_>) -> NixValue {
     let initialization = NixValue::concat_lists([
-        system.optional(
+        optional(
             system.configuration_role(),
             strings(&["airlock-config-guest-init.service"]),
         ),
-        system.optional(
+        optional(
             system.role("cmd"),
             strings(&["airlock-cmd-guest-init.service"]),
         ),
@@ -399,7 +400,7 @@ fn qrexec(system: &System<'_>) -> NixValue {
             system.context.lib.clone().select("mkForce").call(provider),
             normal,
         ),
-        "before": system.optional(system.network_provider(), strings(&["network.target"])),
+        "before": optional(system.network_provider(), strings(&["network.target"])),
         "aliases": strings(&["qubes-core-agent.service"]),
         "overrideStrategy": "asDropin",
         "unitConfig": nix_record! {
