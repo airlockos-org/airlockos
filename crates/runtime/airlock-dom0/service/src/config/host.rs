@@ -179,96 +179,53 @@ pub(super) fn execute(system_path: &Path) -> Result<()> {
     execute_locked(system_path, &super::writer(&state)?)
 }
 
-/// A full apply keeps the shared writer through archival.
-pub(super) fn execute_locked(system_path: &Path, _guard: &fs::File) -> Result<()> {
-    let mut operation = Operation::new("config-system")?;
-    let document: Value = crate::state::configuration(system_path)?;
-    let system = SystemConfiguration::deserialize(&document)?;
-    let plan = &system.plan;
-    publish_pending(&operation, plan, true)?;
-    let state = io::path("AIRLOCK_SYSTEM_STATE_DIR", "/var/lib/airlock/system");
-    let etc = io::path("AIRLOCK_SYSTEM_ETC_DIR", "/etc/airlock");
-    let profile_path = io::path(
-        "AIRLOCK_SYSTEM_PROFILE",
-        "/nix/var/nix/profiles/airlock-system",
-    );
-    let host_profile = io::path(
-        "AIRLOCK_HOST_SYSTEM_PROFILE",
-        "/nix/var/nix/profiles/system",
-    );
-    let current_link = io::path("AIRLOCK_HOST_CURRENT_SYSTEM_LINK", "/run/current-system");
-    fs::create_dir_all(&state)?;
-    super::Generation::System.advance(&state)?;
-    fs::create_dir_all(&etc)?;
-    io::save(&operation.file("config-apply-system-plan.json"), plan)?;
-    io::save(&state.join("last-system.json"), &document)?;
-    io::save(&state.join("last-plan.json"), plan)?;
-    let profile_declaration = system.dom0.profile.as_ref();
-    let host = system
-        .dom0
-        .nixos
-        .as_ref()
-        .and_then(|nixos| nixos.system.as_ref());
-    let source = profile_declaration
-        .and_then(|profile| profile.artifact.source.as_deref())
-        .unwrap_or("");
-    let host_source = host
-        .and_then(|host| host.artifact.source.as_deref())
-        .unwrap_or("");
-    let switch_action = host.and_then(|host| host.switch_action).unwrap_or_default();
-    let action = switch_action.as_str();
-    let activation_log = operation.file("config-system-profile-activation.log");
-    let host_log = operation.file("config-system-host-activation.log");
-    let mut receipt = ApplyReceipt {
-        schema: ApplySchema::V1,
-        status: ApplyStatus::Passed,
-        reason: Some("system plan applied".into()),
-        activation: ActivationEvidence {
-            profile_status: Some(ApplyStatus::Skipped),
-            host_system_status: Some(ApplyStatus::Skipped),
-            systemd_status: Some(ApplyStatus::Skipped),
-            host_system_source: Some(host_source.into()),
-            host_system_source_physical: Some(PathBuf::new()),
-            host_system_switch_action: Some(switch_action),
-        },
-        reboot: plan.into(),
-        paths: ApplyPaths {
-            profile_source: Some(Some(source.to_owned())),
-            profile_source_physical: Some(Some(if source.is_empty() {
-                PathBuf::new()
-            } else {
-                physical(Path::new(source))
-            })),
-            profile: Some(Some(profile_path.clone())),
-            host_system_profile: Some(Some(host_profile.clone())),
-            host_current_system_link: Some(Some(current_link.clone())),
-            host_current_system: Some(Some(PathBuf::new())),
-            state_dir: Some(Some(state.clone())),
-            etc_dir: Some(Some(etc.clone())),
-            system: Some(Some(system_path.to_owned())),
-            plan: Some(Some(operation.file("config-apply-system-plan.json"))),
-            build_log: Some(Some(operation.file("config-apply-system-builds.log"))),
-            activation_log: Some(Some(activation_log.clone())),
-            host_system_activation_log: Some(Some(host_log.clone())),
-            systemd_actions: Some(Some(operation.file("config-system-systemd-actions.json"))),
-            systemd_actions_log: Some(Some(operation.file("config-system-systemd-actions.log"))),
-        },
-        systemd_actions_result: None,
-        details: BTreeMap::new(),
-    };
-    // Both skipped and failed activations retain an initialized service-action receipt.
-    io::save(
-        &operation.file("config-system-systemd-actions.json"),
-        &skipped_service_actions("no systemd live actions declared"),
-    )?;
-    let result: Result<()> = (|| {
+mod attempt;
+use attempt::{Paths, Sources};
+
+/// Both executable paths are checked before either profile is changed.
+struct Activation<'a> {
+    // Management profile and optional activation action.
+    profile: Option<Management<'a>>,
+    // NixOS switch explicitly enabled by the declaration.
+    host: Option<Switch<'a>>,
+}
+
+struct Management<'a> {
+    // Declared profile source.
+    source: &'a str,
+    // Checked executable beneath the selected source.
+    executable: PathBuf,
+    // Whether to run the executable after selecting the profile.
+    action: ActivationAction,
+}
+
+struct Switch<'a> {
+    // Source selected through the Nix profile manager.
+    source: &'a str,
+    // Physical path used for rollback comparison.
+    path: PathBuf,
+    // Checked NixOS switch program.
+    executable: PathBuf,
+    // Mode requested by the host declaration.
+    action: airlock_nix_core::configuration::system::SwitchAction,
+}
+
+impl<'a> Activation<'a> {
+    fn check(system: &'a SystemConfiguration) -> Result<Self> {
         for (component, artifact) in system.dom0.sources() {
             ensure!(
                 artifact.source_ref.is_none(),
                 "unresolved host source for {component}"
             );
         }
-        if !source.is_empty() {
+        let Sources {
+            source,
+            host_source,
+            switch_action,
+            profile_declaration,
+            enabled,
+        } = Sources::read(system);
+        let profile = if !source.is_empty() {
             let source_path = physical(Path::new(source));
             let declaration = profile_declaration.context("missing profile declaration")?;
             let activation =
@@ -278,45 +235,15 @@ pub(super) fn execute_locked(system_path: &Path, _guard: &fs::File) -> Result<()
                 "dom0 profile activation command is missing or not executable: {activation}",
                 activation = activation.display()
             );
-            profile(&mut operation, source, &profile_path)
-                .context("installing dom0 profile failed")?;
-            if declaration.activation_action.unwrap_or_default() == ActivationAction::Run {
-                operation
-                    .logged(
-                        Tool::Activate(&activation),
-                        &[],
-                        &activation_log,
-                        &[
-                            (
-                                "AIRLOCK_SYSTEM_JSON".into(),
-                                system_path.as_os_str().to_owned(),
-                            ),
-                            (
-                                "AIRLOCK_SYSTEM_PLAN_JSON".into(),
-                                operation
-                                    .file("config-apply-system-plan.json")
-                                    .into_os_string(),
-                            ),
-                            (
-                                "AIRLOCK_SYSTEM_STATE_DIR".into(),
-                                state.as_os_str().to_owned(),
-                            ),
-                            ("AIRLOCK_SYSTEM_ETC_DIR".into(), etc.as_os_str().to_owned()),
-                            (
-                                "AIRLOCK_SYSTEM_PROFILE".into(),
-                                profile_path.as_os_str().to_owned(),
-                            ),
-                        ],
-                    )
-                    .context("dom0 profile activation failed")?;
-            } else {
-                fs::write(&activation_log, "profile activation not requested\n")?;
-            }
-            receipt.activation.profile_status = Some(ApplyStatus::Passed);
+            Some(Management {
+                source,
+                executable: activation,
+                action: declaration.activation_action.unwrap_or_default(),
+            })
         } else {
-            fs::write(&activation_log, "no dom0 profile source declared\n")?;
-        }
-        if host.and_then(|host| host.enable) == Some(true) {
+            None
+        };
+        let host = if enabled {
             ensure!(
                 !host_source.is_empty(),
                 "dom0 NixOS system is enabled but source is empty"
@@ -327,56 +254,50 @@ pub(super) fn execute_locked(system_path: &Path, _guard: &fs::File) -> Result<()
                 source_path.is_dir() && executable(&switch),
                 "dom0 NixOS switch-to-configuration is missing or not executable"
             );
-            receipt.activation.host_system_source_physical = Some(source_path.clone());
+            Some(Switch {
+                source: host_source,
+                path: source_path,
+                executable: switch,
+                action: switch_action,
+            })
+        } else {
+            None
+        };
+        Ok(Self { profile, host })
+    }
 
-            // Save the rollback target before switching. A retry of the same
-            // generation must retain the earlier target.
-            let previous = state.join("previous-host-system");
-            let current = match fs::symlink_metadata(&host_profile) {
-                Ok(_) => {
-                    Some(fs::canonicalize(&host_profile).context("resolve previous host profile")?)
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    ensure!(
-                        !previous.try_exists()?,
-                        "missing host profile with existing rollback evidence"
-                    );
-                    None
-                }
-                Err(error) => return Err(error.into()),
-            };
-            if let Some(current) = current
-                && current != source_path
-            {
-                crate::store::replace_record(
-                    &previous,
-                    format!("{current}\n", current = current.display()).as_bytes(),
-                    0o600,
-                )?;
-            }
-
-            profile(&mut operation, host_source, &host_profile)
-                .context("installing dom0 NixOS system profile failed")?;
-            operation
-                .logged(Tool::Switch(&switch), &[action.into()], &host_log, &[])
-                .with_context(|| format!("dom0 NixOS switch-to-configuration {action} failed"))?;
+    fn apply(
+        self,
+        operation: &mut Operation,
+        paths: &Paths,
+        system_path: &Path,
+        dom0: &Dom0,
+        receipt: &mut ApplyReceipt,
+    ) -> Result<()> {
+        if let Some(management) = self.profile {
+            receipt.activation.profile_status = Some(ApplyStatus::Failed);
+            management.install(operation, paths, system_path)?;
+            receipt.activation.profile_status = Some(ApplyStatus::Passed);
+        } else {
+            fs::write(
+                operation.file("config-system-profile-activation.log"),
+                "no dom0 profile source declared\n",
+            )?;
+        }
+        if let Some(host) = self.host {
+            receipt.activation.host_system_source_physical = Some(host.path.clone());
+            receipt.activation.host_system_status = Some(ApplyStatus::Failed);
+            host.install(operation, paths)?;
             receipt.paths.host_current_system =
-                Some(Some(fs::read_link(&current_link).unwrap_or_default()));
-            for (name, value) in [
-                ("current-host-system", host_source.to_owned()),
-                (
-                    "current-host-system-profile",
-                    host_profile.to_string_lossy().into_owned(),
-                ),
-                ("current-host-system-switch-action", action.to_owned()),
-            ] {
-                fs::write(state.join(name), format!("{value}\n"))?;
-            }
+                Some(Some(fs::read_link(&paths.current).unwrap_or_default()));
             receipt.activation.host_system_status = Some(ApplyStatus::Passed);
         } else {
-            fs::write(&host_log, "dom0 NixOS system generation is not enabled\n")?;
+            fs::write(
+                operation.file("config-system-host-activation.log"),
+                "dom0 NixOS system generation is not enabled\n",
+            )?;
         }
-        match services(&mut operation, &system.dom0) {
+        match services(operation, dom0) {
             Ok(actions) => {
                 receipt.activation.systemd_status = Some(actions.status);
             }
@@ -386,36 +307,111 @@ pub(super) fn execute_locked(system_path: &Path, _guard: &fs::File) -> Result<()
             }
         }
         Ok(())
-    })();
-    if let Err(error) = &result {
-        receipt.status = ApplyStatus::Failed;
-        receipt.reason = Some(error.to_string());
     }
-    receipt.systemd_actions_result =
-        Some(crate::state::read(&operation.file("config-system-systemd-actions.json")).ok());
-    io::save(
-        &operation.file(super::Generation::System.receipt()),
-        &receipt,
-    )?;
-    let mut saved_receipt = serde_json::to_vec_pretty(&receipt)?;
-    saved_receipt.push(b'\n');
-    crate::store::replace_record(&state.join("last-apply.json"), &saved_receipt, 0o600)?;
-    io::save(&etc.join("system.json"), &document)?;
-    io::save(&etc.join("system-plan.json"), plan)?;
-    for (source, destination) in [
-        ("config-apply-system-builds.json", "last-system-builds.json"),
-        (
-            "config-system-systemd-actions.json",
-            "last-systemd-actions.json",
-        ),
-    ] {
-        if operation.file(source).is_file() {
-            fs::copy(operation.file(source), state.join(destination))?;
+}
+
+impl Management<'_> {
+    fn install(self, operation: &mut Operation, paths: &Paths, system_path: &Path) -> Result<()> {
+        let activation_log = operation.file("config-system-profile-activation.log");
+        let activation = self.executable;
+        profile(operation, self.source, &paths.profile)
+            .context("installing dom0 profile failed")?;
+        if self.action == ActivationAction::Run {
+            operation
+                .logged(
+                    Tool::Activate(&activation),
+                    &[],
+                    &activation_log,
+                    &[
+                        (
+                            "AIRLOCK_SYSTEM_JSON".into(),
+                            system_path.as_os_str().to_owned(),
+                        ),
+                        (
+                            "AIRLOCK_SYSTEM_PLAN_JSON".into(),
+                            operation
+                                .file("config-apply-system-plan.json")
+                                .into_os_string(),
+                        ),
+                        (
+                            "AIRLOCK_SYSTEM_STATE_DIR".into(),
+                            paths.state.as_os_str().to_owned(),
+                        ),
+                        (
+                            "AIRLOCK_SYSTEM_ETC_DIR".into(),
+                            paths.etc.as_os_str().to_owned(),
+                        ),
+                        (
+                            "AIRLOCK_SYSTEM_PROFILE".into(),
+                            paths.profile.as_os_str().to_owned(),
+                        ),
+                    ],
+                )
+                .context("dom0 profile activation failed")?;
+        } else {
+            fs::write(&activation_log, "profile activation not requested\n")?;
         }
+        Ok(())
     }
-    fs::write(
-        operation.file("config-system-apply.log"),
-        format!("{receipt}\n", receipt = serde_json::to_string(&receipt)?),
-    )?;
+}
+
+impl Switch<'_> {
+    fn install(self, operation: &mut Operation, paths: &Paths) -> Result<()> {
+        paths.preserve_previous(&self.path)?;
+        let host_profile = &paths.host;
+        let host_source = self.source;
+        let action = self.action.as_str();
+        let host_log = operation.file("config-system-host-activation.log");
+        profile(operation, host_source, host_profile)
+            .context("installing dom0 NixOS system profile failed")?;
+        operation
+            .logged(
+                Tool::Switch(&self.executable),
+                &[action.into()],
+                &host_log,
+                &[],
+            )
+            .with_context(|| format!("dom0 NixOS switch-to-configuration {action} failed"))?;
+        for (name, value) in [
+            ("current-host-system", host_source.to_owned()),
+            (
+                "current-host-system-profile",
+                host_profile.to_string_lossy().into_owned(),
+            ),
+            ("current-host-system-switch-action", action.to_owned()),
+        ] {
+            crate::store::replace_record(
+                &paths.state.join(name),
+                format!("{value}\n").as_bytes(),
+                0o600,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// A full apply keeps the shared writer through archival.
+pub(super) fn execute_locked(system_path: &Path, _guard: &fs::File) -> Result<()> {
+    let mut operation = Operation::new("config-system")?;
+    let document: Value = crate::state::configuration(system_path)?;
+    let system = SystemConfiguration::deserialize(&document)?;
+    publish_pending(&operation, &system.plan, true)?;
+    let paths = Paths::load();
+    fs::create_dir_all(&paths.state)?;
+    super::Generation::System.advance(&paths.state)?;
+    fs::create_dir_all(&paths.etc)?;
+    io::save(&paths.state.join("last-system.json"), &document)?;
+    io::save(&paths.state.join("last-plan.json"), &system.plan)?;
+    let mut receipt = paths.receipt(&operation, system_path, &system);
+    let result = Activation::check(&system).and_then(|activation| {
+        activation.apply(
+            &mut operation,
+            &paths,
+            system_path,
+            &system.dom0,
+            &mut receipt,
+        )
+    });
+    paths.publish(&operation, receipt, &document, &system.plan, &result)?;
     result
 }

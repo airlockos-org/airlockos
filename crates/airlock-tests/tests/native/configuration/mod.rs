@@ -424,6 +424,41 @@ fn configuration_profile_activation_cannot_escape_its_source() -> Result<()> {
     Ok(())
 }
 
+/// Bad switch inputs must stop both profile selections before any activation.
+#[test]
+fn configuration_checks_the_host_switch_before_changing_either_profile() -> Result<()> {
+    let mut config = Config::new()?;
+    config.system["dom0"]["profile"]["source"] = json!(config.path("candidate/profile"));
+    config.system["dom0"]["nixos"]["system"] =
+        json!({"enable": true, "source": config.path("missing-host")});
+    config.write("host.json", &config.system)?;
+    let output = common::run(
+        config
+            .native(&["config", "host"])?
+            .arg("--system")
+            .arg(config.path("host.json")),
+        None,
+    )?;
+    assert!(!output.status.success());
+    let receipt = config.read("logs/config-system-apply.json")?;
+    assert!(
+        receipt["reason"]
+            .as_str()
+            .unwrap()
+            .contains("switch-to-configuration is missing"),
+        "{receipt}"
+    );
+    assert_eq!(receipt["profile_status"], "skipped");
+    assert!(!config.path("state/profile-activated").exists());
+    assert!(
+        config
+            .path("profiles/airlock-system")
+            .symlink_metadata()
+            .is_err()
+    );
+    Ok(())
+}
+
 /// Exercise legacy partial copies, a failed Git commit, and a lost success reply.
 fn retry_deployment_archive(config: &Config, id: &str) -> Result<()> {
     let repo = config.path("vault-archive");
@@ -537,7 +572,7 @@ fn configuration_activation_persists_live_boot_and_failed_outcomes() -> Result<(
         assert_eq!(applied["profile_status"], "passed");
         assert_eq!(
             applied["host_system_status"],
-            if fail { "skipped" } else { "passed" }
+            if fail { "failed" } else { "passed" }
         );
         let source = config.path(&format!(
             "state/sources/{commit}/dom0.nixos.system",
