@@ -1,6 +1,7 @@
 //! Keep the explicitly selected development terminal behind Qubes policy and normal dom0 sudo.
 //! The terminal transports an unprivileged PTY; it grants no password-free administration.
 
+use crate::commands::Launch;
 use rusix::{
     interop::{NixExpression, raw::NixValue},
     nix_record, nix_text,
@@ -92,37 +93,54 @@ fn host(context: &ModuleContext, cfg: &NixValue) -> NixValue {
     let package = |name| context.pkgs.clone().select(name);
     let shell = airlock_build::native::writer(&context.pkgs, false)
         .call("airlock-dev-dom0-login")
-        .call(crate::commands::contract(
-            &context.pkgs,
-            "shell",
-            [
-                ("utilLinux", package("util-linux")),
-                ("ncurses", package("ncurses")),
-                ("coreutils", package("coreutils")),
-                ("bash", package("bashInteractive")),
-            ],
-        ));
+        .call(
+            Launch::vm(
+                crate::commands::service(&context.pkgs),
+                [
+                    "desktop".into(),
+                    "terminal-shell".into(),
+                    "--shell".into(),
+                    crate::commands::path(package("bashInteractive"), "/bin/bash"),
+                    "--stty".into(),
+                    crate::commands::path(package("coreutils"), "/bin/stty"),
+                    "--terminfo".into(),
+                    crate::commands::path(package("ncurses"), "/share/terminfo"),
+                ],
+            )
+            .contract(),
+        );
     let handler = airlock_build::native::writer(&context.pkgs, false)
         .call("airlock-dev-dom0-shell")
-        .call(crate::commands::contract(
-            &context.pkgs,
-            "handler",
-            [
-                ("utilLinux", package("util-linux")),
-                ("coreutils", package("coreutils")),
-                (
-                    "callers",
+        .call(
+            Launch::vm(
+                crate::commands::service(&context.pkgs),
+                [
+                    "desktop".into(),
+                    "terminal-handler".into(),
+                    "--callers".into(),
                     context
                         .lib
                         .clone()
                         .select("concatStringsSep")
                         .call(" ")
-                        .call(cfg.clone().select("callers")),
-                ),
-                ("user", cfg.clone().select("user")),
-                ("shell", shell),
-            ],
-        ));
+                        .call(cfg.clone().select("callers"))
+                        .to_text(),
+                    "--user".into(),
+                    cfg.clone().select("user").to_text(),
+                    "--script".into(),
+                    crate::commands::path(package("util-linux"), "/bin/script"),
+                    "--logger".into(),
+                    crate::commands::path(package("util-linux"), "/bin/logger"),
+                    "--id".into(),
+                    crate::commands::path(package("coreutils"), "/bin/id"),
+                    "--shell".into(),
+                    shell.to_text(),
+                    "--".into(),
+                ],
+            )
+            .forward_args()
+            .contract(),
+        );
     let user = NixValue::builtin("getAttr")
         .call(cfg.clone().select("user"))
         .call(context.config.clone().select("users.users"));
@@ -186,14 +204,21 @@ fn client(context: &ModuleContext) -> NixValue {
     let package = |name| context.pkgs.clone().select(name);
     let client = airlock_build::native::writer(&context.pkgs, false)
         .call("airlock-dev-dom0-terminal-client")
-        .call(crate::commands::contract(
-            &context.pkgs,
-            "client",
-            [
-                ("coreutils", package("coreutils")),
-                ("qrexec", package("python3.pkgs.qubes-core-qrexec.domU")),
-            ],
-        ));
+        .call(
+            Launch::vm(
+                crate::commands::service(&context.pkgs),
+                [
+                    "desktop".into(),
+                    "terminal-client".into(),
+                    "--qrexec".into(),
+                    crate::commands::path(
+                        package("python3.pkgs.qubes-core-qrexec.domU"),
+                        "/bin/qrexec-client-vm",
+                    ),
+                ],
+            )
+            .contract(),
+        );
 
     client.bind(|client| {
         let command = airlock_build::native::writer(&context.pkgs, true)

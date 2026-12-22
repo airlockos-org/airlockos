@@ -1,6 +1,7 @@
 //! Route Nix commands to writable private stores without weakening build-worker admission.
 
 use super::WorkerRole;
+use crate::commands::Launch;
 use airlock_build::{Application, Workspace};
 use rusix::{
     interop::{
@@ -48,17 +49,23 @@ pub(super) fn package(lib: &NixValue, pkgs: &NixValue, settings: &NixValue) -> N
         .call(NixValue::list([pkgs.clone().select("util-linux")]));
     let wrapper = airlock_build::native::writer(pkgs, false)
         .call("airlock-config-nix")
-        .call(crate::commands::contract(
-            pkgs,
-            "private-store",
-            [
-                ("service", native),
-                ("path", runtime_path),
-                ("nix", pkgs.clone().select("nix")),
-                ("storeRoot", root),
-                ("pinned", NixValue::if_else(selected, "--pinned", "")),
-            ],
-        ));
+        .call(
+            Launch::vm(
+                native,
+                [
+                    "nix".into(),
+                    "--executable".into(),
+                    crate::commands::path(pkgs.clone().select("nix"), "/bin/nix"),
+                    "--root".into(),
+                    root.to_text(),
+                ],
+            )
+            .optional(NixValue::if_else(selected, "--pinned", ""))
+            .append("--")
+            .forward_args()
+            .prefix("PATH", runtime_path)
+            .contract(),
+        );
 
     pkgs.clone()
         .select("runCommand")

@@ -1,6 +1,7 @@
 //! Preserve Qubes startup ordering and initialize private state before accepting RPCs.
 
 use super::{System, strings};
+use crate::commands::Launch;
 use rusix::{interop::raw::NixValue, nix_record, nix_text};
 
 /// Install upstream service packages and the Airlock ordering needed for writable VM state.
@@ -66,16 +67,20 @@ pub(super) fn configuration(system: &System<'_>, nix: &NixValue, programs: &NixV
             "script": airlock_build::native::hook(
                 &system.context.pkgs,
                 "airlock-private-storage-init",
-                crate::commands::contract(
-                    &system.context.pkgs,
-                    "private-storage-init",
+                Launch::vm(
+                    system.native(),
                     [
-                        ("agent", agent.clone()),
-                        ("bash", system.package("bash")),
-                        ("user", system.setting("user")),
-                        ("service", system.native()),
+                        "runtime".into(),
+                        "private-storage".into(),
+                        "--agent".into(),
+                        agent.clone().to_text(),
+                        "--bash".into(),
+                        crate::commands::path(system.package("bash"), "/bin/bash"),
+                        "--user".into(),
+                        system.setting("user").to_text(),
                     ],
-                ),
+                )
+                .contract(),
             ),
             "serviceConfig": oneshot(),
             "unitConfig": nix_record! {
@@ -205,21 +210,22 @@ fn input_mount(system: &System<'_>) -> NixValue {
             "qubes-qrexec-agent.service",
         ]),
         "path": system.packages(&["coreutils", "gnused", "jq", "util-linux"]),
-        "script": airlock_build::native::hook(&system.context.pkgs, "airlock-inputs-mount", crate::commands::contract(&system.context.pkgs, "inputs-mount", [
-                ("service", system.native()),
-                (
-                    "inputsPath",
-                    system.setting("configInputsPath"),
-                ),
-                (
-                    "storeRoot",
-                    system.setting("configNixStoreRoot"),
-                ),
-                (
-                    "publicInputs",
+        "script": airlock_build::native::hook(&system.context.pkgs, "airlock-inputs-mount",
+            Launch::vm(
+                system.native(),
+                [
+                    "runtime".into(),
+                    "mount-inputs".into(),
+                    "--inputs".into(),
+                    system.setting("configInputsPath").to_text(),
+                    "--store".into(),
+                    system.setting("configNixStoreRoot").to_text(),
+                    "--public".into(),
                     "/etc/airlock/config-inputs".into(),
-                ),
-            ])),
+                ],
+            )
+            .contract(),
+        ),
         "serviceConfig": oneshot(),
     }
 }
@@ -278,18 +284,24 @@ fn initialization(system: &System<'_>, nix: &NixValue, programs: &NixValue) -> N
         ]),
         "before": strings(&["qubes-qrexec-agent.service"]),
         "path": system.packages(&["coreutils", "qubes-core-qubesdb", "util-linux"]),
-        "script": airlock_build::native::hook(&system.context.pkgs, "airlock-configuration-init", crate::commands::contract(&system.context.pkgs, "configuration-init", [
-                ("service", system.native()),
-                ("role", system.setting("role")),
-                ("utilLinux", system.package("util-linux")),
-                ("user", system.setting("user")),
-                ("coreutils", system.package("coreutils")),
-                (
-                    "path",
-                    system.role_path(system.setting("role"), nix),
-                ),
-                ("command", command),
-            ])),
+        "script": airlock_build::native::hook(&system.context.pkgs, "airlock-configuration-init",
+            Launch::vm(
+                system.native(),
+                [
+                    "runtime".into(),
+                    "configuration-init".into(),
+                    "--role".into(),
+                    system.setting("role").to_text(),
+                    "--user".into(),
+                    system.setting("user").to_text(),
+                    "--path".into(),
+                    system.role_path(system.setting("role"), nix).to_text(),
+                    "--command".into(),
+                    command.to_text(),
+                ],
+            )
+            .contract(),
+        ),
         "serviceConfig": oneshot(),
         "unitConfig": nix_record! {
             "OnFailure": strings(&["airlock-config-guest-init-diagnostics.service"]),

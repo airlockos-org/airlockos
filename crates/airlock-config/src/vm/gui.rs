@@ -1,6 +1,7 @@
 //! Compose the physical GNOME display and the existing nested Qubes display relay.
 //! The relay retains its small X11 session; physical desktop policy belongs to the GNOME component.
 
+use crate::commands::Launch;
 use airlock_build::{Application, Workspace};
 use airlock_sys_gui_service::authoring::{self, Sources};
 use rusix::{
@@ -155,24 +156,20 @@ impl Gui<'_> {
     fn configuration(&self, service: NixValue, vm_service: NixValue) -> NixValue {
         let launcher = self.script(
             "airlock-launch-qube-app",
-            crate::commands::contract(
-                &self.context.pkgs,
-                "app-launcher",
-                [
-                    ("service", service.clone()),
-                    (
-                        "workspace",
-                        NixValue::if_else(
-                            self.context
-                                .config
-                                .clone()
-                                .select("services.desktopManager.gnome.enable"),
-                            "--workspace",
-                            "",
-                        ),
-                    ),
-                ],
-            ),
+            Launch::new(
+                crate::commands::path(service.clone(), "/bin/airlock-sys-gui-service"),
+                ["launch".into()],
+            )
+            .optional(NixValue::if_else(
+                self.context
+                    .config
+                    .clone()
+                    .select("services.desktopManager.gnome.enable"),
+                "--workspace",
+                "",
+            ))
+            .forward_args()
+            .contract(),
             true,
         );
 
@@ -185,30 +182,51 @@ impl Gui<'_> {
         let agent = self.package("qubes-gui-agent-linux");
         let login = self.script(
             "airlock-gui-login-xserver",
-            crate::commands::contract(
-                &self.context.pkgs,
-                "login-xserver",
+            // Xephyr retains LightDM access while Qubes shared memory uses the boot-assigned qubes group.
+            Launch::new(
+                crate::commands::path(self.package("util-linux"), "/bin/setpriv"),
                 [
-                    ("coreutils", self.package("coreutils")),
-                    ("bash", self.package("bash")),
-                    ("xdpyinfo", self.package("xdpyinfo")),
-                    ("daemon", self.package("qubes-gui-daemon")),
-                    ("xserver", self.package("xorg-server")),
-                    ("utilLinux", self.package("util-linux")),
+                    "--regid".into(),
+                    "qubes".into(),
+                    "--keep-groups".into(),
+                    "--".into(),
+                    crate::commands::path(
+                        crate::commands::service(&self.context.pkgs),
+                        "/bin/airlock-vm-service",
+                    ),
+                    "desktop".into(),
+                    "login-xserver".into(),
+                    "--probe".into(),
+                    crate::commands::path(self.package("xdpyinfo"), "/bin/xdpyinfo"),
+                    "--server".into(),
+                    crate::commands::path(self.package("xorg-server"), "/bin/Xephyr"),
+                    "--preload".into(),
+                    crate::commands::path(
+                        self.package("qubes-gui-daemon"),
+                        "/lib/qubes-gui-daemon/shmoverride.so",
+                    ),
+                    "--".into(),
                 ],
-            ),
+            )
+            .forward_args()
+            .contract(),
             false,
         );
         let physical = self.script(
             "airlock-gui-physical-xserver",
-            crate::commands::contract(
-                &self.context.pkgs,
-                "physical-xserver",
-                [
-                    ("daemon", self.package("qubes-gui-daemon")),
-                    ("xserver", self.package("xorg-server")),
-                ],
-            ),
+            Launch::new(
+                crate::commands::path(self.package("xorg-server"), "/bin/Xorg"),
+                [],
+            )
+            .forward_args()
+            .set(
+                "LD_PRELOAD",
+                crate::commands::path(
+                    self.package("qubes-gui-daemon"),
+                    "/lib/qubes-gui-daemon/shmoverride.so",
+                ),
+            )
+            .contract(),
             false,
         );
         let sync = self.script(
@@ -220,21 +238,32 @@ impl Gui<'_> {
             },
             true,
         );
-        let poweroff = self.context.lib.clone().select("hiPrio").call(self.script(
-            "xfce4-session-logout",
-            crate::commands::contract(
-                &self.context.pkgs,
-                "poweroff-session-action",
-                [
-                    (
-                        "admin",
-                        self.package("python3.pkgs.qubes-core-admin-client"),
-                    ),
-                    ("xfceSession", self.package("xfce4-session")),
-                ],
+        let poweroff = self.context.lib.clone().select("hiPrio").call(
+            self.script(
+                "xfce4-session-logout",
+                Launch::vm(
+                    crate::commands::service(&self.context.pkgs),
+                    [
+                        "desktop".into(),
+                        "power-action".into(),
+                        "--qvm-run".into(),
+                        crate::commands::path(
+                            self.package("python3.pkgs.qubes-core-admin-client"),
+                            "/bin/qvm-run",
+                        ),
+                        "--logout".into(),
+                        crate::commands::path(
+                            self.package("xfce4-session"),
+                            "/bin/xfce4-session-logout",
+                        ),
+                        "--".into(),
+                    ],
+                )
+                .forward_args()
+                .contract(),
+                true,
             ),
-            true,
-        ));
+        );
         let packages = NixValue::concat_lists([
             self.packages(&[
                 "qubes-gui-agent-linux",
@@ -296,11 +325,7 @@ impl Gui<'_> {
         );
         let input_startup = self.script(
             "airlock-input-startup",
-            crate::commands::contract(
-                &self.context.pkgs,
-                "input-startup",
-                [("service", vm_service.clone())],
-            ),
+            Launch::vm(vm_service.clone(), ["input-startup".into()]).contract(),
             false,
         );
         let input_dependency = self.optional(
@@ -561,11 +586,20 @@ impl Gui<'_> {
         let target = NixValue::if_else(target.clone().equals(NixValue::null()), "", target);
         let command = self.script(
             "airlock-open-url",
-            crate::commands::contract(
-                &self.context.pkgs,
-                "open-url-launcher",
-                [("launcher", launcher.clone()), ("target", target)],
-            ),
+            Launch::vm(
+                crate::commands::service(&self.context.pkgs),
+                [
+                    "desktop".into(),
+                    "url-launcher".into(),
+                    "--launcher".into(),
+                    crate::commands::path(launcher.clone(), "/bin/airlock-launch-qube-app"),
+                    "--target".into(),
+                    target.to_text(),
+                    "--".into(),
+                ],
+            )
+            .forward_args()
+            .contract(),
             true,
         );
         let desktop = self.package("makeDesktopItem").call(nix_record! {
@@ -617,27 +651,35 @@ impl Gui<'_> {
         .into();
         let receive = self.script(
             "airlock-receive-qube-appmenus",
-            crate::commands::contract(
-                &self.context.pkgs,
-                "receive-appmenus",
+            Launch::new(
+                crate::commands::path(self.package("coreutils"), "/bin/timeout"),
                 [
-                    ("coreutils", self.package("coreutils")),
-                    ("service", service.clone()),
+                    "--signal=TERM".into(),
+                    "--kill-after=5s".into(),
+                    "90s".into(),
+                    crate::commands::path(service.clone(), "/bin/airlock-sys-gui-service"),
+                    "menus".into(),
+                    "receive".into(),
                 ],
-            ),
+            )
+            .empty_service_argument()
+            .contract(),
             false,
         );
         let session = self.script(
             "airlock-gui-login-session",
-            crate::commands::contract(
-                &self.context.pkgs,
-                "gui-session",
+            Launch::vm(
+                crate::commands::service(&self.context.pkgs),
                 [
-                    ("utilLinux", self.package("util-linux")),
-                    ("systemd", self.package("systemd")),
-                    ("coreutils", self.package("coreutils")),
+                    "desktop".into(),
+                    "gui-session".into(),
+                    "--systemctl".into(),
+                    crate::commands::path(self.package("systemd"), "/bin/systemctl"),
+                    "--journalctl".into(),
+                    crate::commands::path(self.package("systemd"), "/bin/journalctl"),
                 ],
-            ),
+            )
+            .contract(),
             false,
         );
         let xfce = self.script(

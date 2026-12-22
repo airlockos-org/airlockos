@@ -1,5 +1,6 @@
 //! Order topology setup, mutable Qubes policy and configuration bootstrap at host startup.
 
+use crate::commands::Launch;
 use airlock_build::tools::Tool;
 use rusix::{interop::raw::NixValue, nix_record, nix_text, nixos::ModuleContext};
 
@@ -194,25 +195,25 @@ fn command(tools: &NixValue, tool: Tool, arguments: &str) -> NixValue {
 fn policy(context: &ModuleContext, tools: &NixValue) -> NixValue {
     let script = airlock_build::native::writer(&context.pkgs, false)
         .call("airlock-qubes-policy-path")
-        .call(crate::commands::contract(
-            &context.pkgs,
-            "policy-path",
-            [
-                ("service", tools.clone().select(Tool::Dom0.export_name())),
-                ("static", "/etc/qubes/policy.d".into()),
-                (
-                    "runtime",
+        .call(
+            Launch::new(
+                crate::commands::path(
+                    tools.clone().select(Tool::Dom0.export_name()),
+                    "/bin/airlock-dom0-service",
+                ),
+                [
+                    "config".into(),
+                    "policy-paths".into(),
+                    "--static-dir".into(),
+                    "/etc/qubes/policy.d".into(),
+                    "--runtime-dir".into(),
                     airlock_machine_core::services::policy_directory().into(),
-                ),
-                (
-                    "managed",
+                    "--managed-file".into(),
                     airlock_machine_core::services::policy_filename().into(),
-                ),
-                ("coreutils", context.pkgs.clone().select("coreutils")),
-                ("find", context.pkgs.clone().select("findutils")),
-                ("grep", context.pkgs.clone().select("gnugrep")),
-            ],
-        ));
+                ],
+            )
+            .contract(),
+        );
     let daemon = context
         .pkgs
         .clone()

@@ -1,6 +1,7 @@
 //! Forward application windows through the Qubes GUI agent and its graphical user session.
 //! Application VMs run no desktop shell; the GUI VM owns the display and window management.
 
+use crate::commands::Launch;
 use airlock_build::{Application, Workspace, script::substitute};
 use rusix::{
     interop::{
@@ -52,16 +53,25 @@ fn session(context: &ModuleContext) -> NixValue {
     }));
     let autostart = airlock_build::native::writer(&context.pkgs, false)
         .call("qubes-session-autostart")
-        .call(crate::commands::contract(
-            &context.pkgs,
-            "autostart",
-            [
-                ("coreAgent", package("qubes-core-agent-linux")),
-                ("coreAgentSource", package("qubes-core-agent-linux.src")),
-                ("sitePackages", package("python3.sitePackages")),
-                ("python", python),
-            ],
-        ));
+        .call(
+            Launch::new(
+                crate::commands::path(python, "/bin/python"),
+                [crate::commands::path(
+                    package("qubes-core-agent-linux.src"),
+                    "/app-menu/qubes-session-autostart",
+                )],
+            )
+            .forward_args()
+            .prefix(
+                "PYTHONPATH",
+                NixValue::concat_text([
+                    package("qubes-core-agent-linux").to_text(),
+                    "/".into(),
+                    package("python3.sitePackages").to_text(),
+                ]),
+            )
+            .contract(),
+        );
     let upstream = package("runCommand")
         .call("airlock-qubes-app-session")
         .call(nix_record! {})
@@ -77,24 +87,26 @@ fn session(context: &ModuleContext) -> NixValue {
 
     airlock_build::native::writer(&context.pkgs, false)
         .call("airlock-qubes-scaled-session")
-        .call(crate::commands::contract(
-            &context.pkgs,
-            "session",
-            [
-                ("scale", scale.clone()),
-                (
-                    "layout",
-                    crate::vm_modules::keyboard_layout(context.config.clone()),
-                ),
-                ("setxkbmap", package("setxkbmap")),
-                (
-                    "cursorSize",
-                    NixValue::builtin("mul").call(24_i64).call(scale),
-                ),
-                ("coreutils", package("coreutils")),
-                ("session", upstream),
-            ],
-        ))
+        .call(
+            Launch::vm(
+                crate::commands::service(&context.pkgs),
+                [
+                    "desktop".into(),
+                    "app-session".into(),
+                    "--session".into(),
+                    upstream.to_text(),
+                    "--setxkbmap".into(),
+                    crate::commands::path(package("setxkbmap"), "/bin/setxkbmap"),
+                    "--layout".into(),
+                    crate::vm_modules::keyboard_layout(context.config.clone()).to_text(),
+                    "--scale".into(),
+                    scale.clone().to_text(),
+                    "--cursor-size".into(),
+                    NixValue::builtin("mul").call(24_i64).call(scale).to_text(),
+                ],
+            )
+            .contract(),
+        )
 }
 
 /// Bind RPC implementations once before installing their files and user-routing contracts.
@@ -115,19 +127,36 @@ fn rpc_files(context: &ModuleContext) -> NixValue {
         ));
     let monitor_layout = script(
         "airlock-qubes-set-monitor-layout",
-        crate::commands::contract(
-            &context.pkgs,
-            "monitor-layout",
+        Launch::new(
+            crate::commands::path(package("coreutils"), "/bin/timeout"),
             [
-                ("path", path),
-                ("coreutils", package("coreutils")),
-                ("agent", package("qubes-gui-agent-linux")),
+                "--signal=TERM".into(),
+                "--kill-after=5s".into(),
+                "60s".into(),
+                crate::commands::path(
+                    package("qubes-gui-agent-linux"),
+                    "/bin/qubes-set-monitor-layout",
+                ),
             ],
-        ),
+        )
+        .forward_args()
+        .set("PATH", path)
+        .contract(),
     );
     let open_url = script(
         "airlock-open-url-in-vm",
-        crate::commands::contract(&context.pkgs, "open-url", [("glib", package("glib.bin"))]),
+        Launch::vm(
+            crate::commands::service(&context.pkgs),
+            [
+                "desktop".into(),
+                "open-url".into(),
+                "--gio".into(),
+                crate::commands::path(package("glib.bin"), "/bin/gio"),
+                "--shell".into(),
+                crate::commands::path(context.pkgs.clone().select("bash"), "/bin/bash"),
+            ],
+        )
+        .contract(),
     );
 
     let workspace = Workspace::new(NixPath::from_source_text(
@@ -135,16 +164,14 @@ fn rpc_files(context: &ModuleContext) -> NixValue {
     ));
     let ready = script(
         "airlock-app-session-ready",
-        crate::commands::contract(
-            &context.pkgs,
-            "session-ready",
-            [(
-                "service",
-                Application::VmService
-                    .build(pkgs, &workspace)
-                    .as_expression(),
-            )],
-        ),
+        Launch::vm(
+            Application::VmService
+                .build(pkgs, &workspace)
+                .as_expression(),
+            ["session-ready".into()],
+        )
+        .forward_args()
+        .contract(),
     );
     let user_config = nix_text!(
         "force-user='{user}'\n",

@@ -1,6 +1,7 @@
 //! Forward trusted physical input across the dom0-to-GUI Qubes boundary.
 //! Admission uses Qubes lifecycle events and explicit receiver readiness, never VM autostart.
 
+use crate::commands::Launch;
 use airlock_build::{Application, Workspace, tools::Tool, upstream};
 use airlock_machine_core::services::qrexec::Call;
 use rusix::{
@@ -132,35 +133,37 @@ fn receiver(context: &ModuleContext, proxy: NixValue, workspace: &Workspace) -> 
     }
     let device = script(
         "airlock-input-device",
-        crate::commands::contract(&context.pkgs, "device-receiver", [("proxy", proxy.clone())]),
+        Launch::new(
+            crate::commands::path(proxy.clone(), "/bin/input-proxy-receiver"),
+            ["--keyboard".into(), "--mouse".into(), "--tablet".into()],
+        )
+        .only_from("dom0")
+        .empty_service_argument()
+        .contract(),
     );
-    let handlers = SERVICES
-        .map(|service| format!("--handler /etc/qubes-rpc/{service}"))
-        .join(" ");
+    let mut handlers = vec!["input-receiver-ready".into()];
+    for name in std::iter::once(Call::InputDevice.service()).chain(SERVICES) {
+        handlers.extend(["--handler".into(), format!("/etc/qubes-rpc/{name}").into()]);
+    }
     let vm_service = Application::VmService
         .build(&context.pkgs, workspace)
         .as_expression();
     let ready = script(
         "airlock-input-receiver-ready",
-        crate::commands::contract(
-            &context.pkgs,
-            "receiver-ready",
-            [
-                ("handlers", handlers.into()),
-                ("service", vm_service.clone()),
-            ],
-        ),
+        Launch::vm(vm_service.clone(), handlers).contract(),
     );
     let initialization = script(
         "airlock-input-initialization",
-        crate::commands::contract(
-            &context.pkgs,
-            "input-initialization",
+        Launch::vm(
+            vm_service,
             [
-                ("service", vm_service),
-                ("systemd", context.pkgs.clone().select("systemd")),
+                "input-initialization".into(),
+                "--systemctl".into(),
+                crate::commands::path(context.pkgs.clone().select("systemd"), "/bin/systemctl"),
             ],
-        ),
+        )
+        .only_from("dom0")
+        .contract(),
     );
     files.extend([
         (
@@ -245,23 +248,33 @@ fn sender(
         .select("python3.pkgs.qubes-core-qrexec.dom0");
     let connect = airlock_build::native::writer(&context.pkgs, false)
         .call("airlock-connect-gui-input")
-        .call(crate::commands::contract(
-            &context.pkgs,
-            "connect-input",
-            [
-                (
-                    "admin",
+        .call(
+            Launch::new(
+                crate::commands::path(service.clone(), "/bin/airlock-dom0-service"),
+                [
+                    "input".into(),
+                    "connect".into(),
+                    "--target".into(),
+                    target.clone().to_text(),
+                ],
+            )
+            .prefix(
+                "PATH",
+                NixValue::concat_text([
                     context
                         .pkgs
                         .clone()
-                        .select("python3.pkgs.qubes-core-admin-client"),
-                ),
-                ("quotedTarget", target.clone()),
-                ("service", service.clone()),
-                ("qrexec", qrexec.clone()),
-                ("systemd", context.pkgs.clone().select("systemd")),
-            ],
-        ));
+                        .select("python3.pkgs.qubes-core-admin-client")
+                        .to_text(),
+                    "/bin:".into(),
+                    qrexec.clone().to_text(),
+                    "/bin:".into(),
+                    context.pkgs.clone().select("systemd").to_text(),
+                    "/bin".into(),
+                ]),
+            )
+            .contract(),
+        );
     let boot = context
         .config
         .clone()

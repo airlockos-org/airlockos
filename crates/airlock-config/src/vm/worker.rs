@@ -1,6 +1,7 @@
 //! Install private-store build commands and the controller's review RPC endpoints.
 
 use super::WorkerRole;
+use crate::commands::Launch;
 use airlock_build::{Application, Workspace};
 use rusix::{
     interop::{
@@ -91,6 +92,31 @@ pub(super) fn store(role: WorkerRole) -> NixValue {
     .into_expression()
 }
 
+/// All worker entry points must share repository, state, cache and store selection.
+fn worker_command(
+    service: NixValue,
+    cfg: &NixValue,
+    operation: impl IntoIterator<Item = NixValue>,
+) -> Launch {
+    let user = cfg.clone().select("user");
+    let args = [
+        "worker".into(),
+        "--repo".into(),
+        cfg.clone().select("configRepoPath").to_text(),
+        "--state".into(),
+        nix_text!(
+            "/home/{user}/.local/share/airlock/machine-build",
+            user = user.clone()
+        )
+        .into(),
+        "--cache".into(),
+        nix_text!("/home/{user}/.cache/airlock-machine-source", user = user).into(),
+        "--store".into(),
+        cfg.clone().select("configNixStoreRoot").to_text(),
+    ];
+    Launch::vm(service, args.into_iter().chain(operation))
+}
+
 /// Seed an absent checkout from its admitted archive and retain offline input dependencies.
 pub(super) fn seed() -> NixValue {
     ContextualModule::with_arguments(["specialArgs"], |context| {
@@ -100,8 +126,18 @@ pub(super) fn seed() -> NixValue {
             .attr_or("airlockMachineSeedArchive", NixValue::null());
         let offline = arguments.attr_or("airlockMachineOfflineInputs", NixValue::null());
         let cfg = context.config.select("airlock.qubeGuest");
-        let native_workspace = Workspace::new(NixPath::from_source_text(context.pkgs.clone().select("airlockAppsSource").to_text().into_expr::<String>()));
-        let native = Application::VmService.build(&context.pkgs, &native_workspace).as_expression();
+        let seed = worker_command(
+            crate::commands::service(&context.pkgs),
+            &cfg,
+            [
+                "seed".into(),
+                "--archive".into(),
+                archive.clone().to_text(),
+                "--user".into(),
+                cfg.clone().select("user").to_text(),
+            ],
+        )
+        .contract();
         let dependencies =
             NixValue::builtin("map")
                 .call(NixValue::builtin("storePath"))
@@ -129,15 +165,7 @@ pub(super) fn seed() -> NixValue {
                 ]
                 .map(|name| context.pkgs.clone().select(name)),
             ),
-            "script": airlock_build::native::hook(&context.pkgs, "airlock-machine-seed", crate::commands::contract(&context.pkgs, "machine-seed", [
-                    ("service", native),
-                    ("repo", cfg.clone().select("configRepoPath")),
-                    ("user", cfg.clone().select("user")),
-                    ("state", nix_text!("/home/{user}/.local/share/airlock/machine-build", user=cfg.clone().select("user")).into()),
-                    ("cache", nix_text!("/home/{user}/.cache/airlock-machine-source", user=cfg.clone().select("user")).into()),
-                    ("storeRoot", cfg.select("configNixStoreRoot")),
-                    ("archive", archive.clone()),
-                ])),
+            "script": airlock_build::native::hook(&context.pkgs, "airlock-machine-seed", seed),
             "serviceConfig": nix_record! {
                 "Type": "oneshot",
             },
@@ -173,19 +201,8 @@ pub(super) fn module(role: WorkerRole) -> NixValue {
         let pkgs = &context.pkgs;
         let package = |name| pkgs.clone().select(name);
         let quote = |value: NixValue| context.lib.clone().select("escapeShellArg").call(value);
-        let repo = cfg.clone().select("configRepoPath");
         let user = cfg.clone().select("user");
-        let state: NixValue = nix_text!(
-            "/home/{user}/.local/share/airlock/machine-build",
-            user = user.clone(),
-        )
-        .into();
-        let cache: NixValue = nix_text!(
-            "/home/{user}/.cache/airlock-machine-source",
-            user = user.clone(),
-        )
-        .into();
-        let store = cfg.select("configNixStoreRoot");
+        let store = cfg.clone().select("configNixStoreRoot");
         let store_directory: NixValue =
             nix_text!("{store}/nix/store", store = store.clone()).into();
         let binary = |name, script| {
@@ -193,12 +210,7 @@ pub(super) fn module(role: WorkerRole) -> NixValue {
                 .call(name)
                 .call(script)
         };
-        let native_workspace = Workspace::new(NixPath::from_source_text(
-            package("airlockAppsSource").to_text().into_expr::<String>(),
-        ));
-        let native = Application::VmService
-            .build(pkgs, &native_workspace)
-            .as_expression();
+        let native = crate::commands::service(pkgs);
         let runtime_path = context
             .lib
             .clone()
@@ -206,47 +218,31 @@ pub(super) fn module(role: WorkerRole) -> NixValue {
             .call(NixValue::list(
                 ["coreutils", "gitMinimal", "util-linux", "gnumake"].map(package),
             ));
-        let source_tool = binary(
-            "airlock-usr-assistant-machine-source",
-            crate::commands::contract(
-                &context.pkgs,
-                "machine-source",
-                [
-                    ("service", native.clone()),
-                    ("repo", repo.clone()),
-                    ("state", state.clone()),
-                    ("cache", cache.clone()),
-                    ("storeRoot", store.clone()),
-                    ("path", runtime_path.clone()),
-                ],
-            ),
-        );
-        let build_tool = binary(
-            "airlock-usr-assistant-machine-build",
-            crate::commands::contract(
-                &context.pkgs,
-                "machine-build",
-                [
-                    ("service", native.clone()),
-                    ("repo", repo),
-                    ("state", state),
-                    ("cache", cache),
-                    ("storeRoot", store.clone()),
-                    ("path", runtime_path),
-                ],
-            ),
-        );
+        let worker = |operation: &str| {
+            worker_command(native.clone(), &cfg, [operation.into()])
+                .forward_args()
+                .prefix("PATH", runtime_path.clone())
+                .contract()
+        };
+        let source_tool = binary("airlock-usr-assistant-machine-source", worker("source"));
+        let build_tool = binary("airlock-usr-assistant-machine-build", worker("build"));
         let nix_store = binary(
             "airlock-config-nix-store",
-            crate::commands::contract(
-                &context.pkgs,
-                "config-nix-store",
+            Launch::vm(
+                native,
                 [
-                    ("service", native),
-                    ("storeRoot", store),
-                    ("nix", package("nix")),
+                    "nix".into(),
+                    "--executable".into(),
+                    crate::commands::path(package("nix"), "/bin/nix-store"),
+                    "--root".into(),
+                    store.to_text(),
+                    "--pinned".into(),
+                    "--store-command".into(),
+                    "--".into(),
                 ],
-            ),
+            )
+            .forward_args()
+            .contract(),
         );
 
         let tools = nix_record! {

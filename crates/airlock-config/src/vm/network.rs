@@ -1,6 +1,7 @@
 //! Compose upstream Qubes network services and preserve their Xen frontend lifecycle.
 //! Physical interfaces belong to NetworkManager; QubesDB supplies addressing on VM uplinks.
 
+use crate::commands::Launch;
 use airlock_build::{Application, Workspace, script::substitute};
 use airlock_machine_planning::network_routes::forwarding_marker;
 use rusix::{
@@ -92,14 +93,15 @@ fn configuration(
     ]);
     let dnat = script(
         "airlock-qubes-setup-dnat-to-ns",
-        crate::commands::contract(
-            &context.pkgs,
-            "dnat",
-            [
-                ("python", packages.python.clone()),
-                ("agent", agent.clone()),
-            ],
-        ),
+        Launch::new(
+            crate::commands::path(packages.python.clone(), "/bin/python"),
+            [crate::commands::path(
+                agent.clone(),
+                "/lib/qubes/qubes-setup-dnat-to-ns",
+            )],
+        )
+        .forward_args()
+        .contract(),
     );
 
     dnat.bind(|dnat| {
@@ -126,11 +128,16 @@ fn configuration(
             ));
         let firewall = script(
             "airlock-qubes-iptables-start",
-            crate::commands::contract(
-                &context.pkgs,
-                "firewall",
-                [("agent", agent.clone()), ("service", native(context))],
-            ),
+            Launch::vm(
+                native(context),
+                [
+                    "runtime".into(),
+                    "firewall".into(),
+                    "--agent".into(),
+                    agent.clone().to_text(),
+                ],
+            )
+            .contract(),
         );
         let tinyproxy = package("writeText")
             .call("tinyproxy-updates.conf")
@@ -404,7 +411,13 @@ fn services(
                         "after": names(&["airlock-qubes-rw-init.service"]),
                         "before": names(&["NetworkManager.service"]),
                         "path": NixValue::list([package("coreutils")]),
-                        "script": airlock_build::native::hook(&context.pkgs, "airlock-networkmanager-state", crate::commands::contract(&context.pkgs, "networkmanager-state", [("service", native(context))])),
+                        "script": airlock_build::native::hook(&context.pkgs, "airlock-networkmanager-state",
+                            Launch::vm(
+                                    native(context),
+                                    ["runtime".into(), "network-manager-state".into()],
+                                )
+                                .contract(),
+                        ),
                         "serviceConfig": once(nix_record! {}),
                     },
                 ),
@@ -511,7 +524,13 @@ fn services(
                         "systemd-udev-settle.service",
                     ]),
                     "path": NixValue::list([package("coreutils"), systemd]),
-                    "script": airlock_build::native::hook(&context.pkgs, "airlock-existing-uplinks", crate::commands::contract(&context.pkgs, "existing-uplinks", [("service", native(context))])),
+                    "script": airlock_build::native::hook(&context.pkgs, "airlock-existing-uplinks",
+                        Launch::vm(
+                                native(context),
+                                ["runtime".into(), "existing-uplinks".into()],
+                            )
+                            .contract(),
+                    ),
                     "serviceConfig": once(nix_record! {}),
                 },
                 "xendriverdomain": when(
@@ -561,43 +580,43 @@ fn files(
     let agent = package("qubes-core-agent-linux");
     let hook = script(
         "airlock-qubes-nmhook",
-        crate::commands::contract(
-            &context.pkgs,
-            "networkmanager-hook",
+        Launch::vm(
+            native(context),
             [
-                ("service", native(context)),
-                (
-                    "path",
-                    context
-                        .lib
-                        .clone()
-                        .select("escapeShellArg")
-                        .call(context.lib.clone().select("makeBinPath").call(path.clone())),
-                ),
-                ("dnat", dnat),
+                "runtime".into(),
+                "network-hook".into(),
+                "--dnat".into(),
+                dnat.to_text(),
+                "--".into(),
             ],
-        ),
+        )
+        .forward_args()
+        .prefix(
+            "PATH",
+            context
+                .lib
+                .clone()
+                .select("escapeShellArg")
+                .call(context.lib.clone().select("makeBinPath").call(path.clone())),
+        )
+        .contract(),
     );
     let external = script(
         "airlock-qubes-external-ip",
-        crate::commands::contract(
-            &context.pkgs,
-            "external-ip",
-            [
-                (
-                    "path",
-                    context
-                        .lib
-                        .clone()
-                        .select("escapeShellArg")
-                        .call(context.lib.clone().select("makeBinPath").call(path.clone())),
-                ),
-                ("service", native(context)),
-                ("iproute", package("iproute2")),
-                ("grep", package("gnugrep")),
-                ("qubesdb", package("qubes-core-qubesdb")),
-            ],
-        ),
+        Launch::vm(
+            native(context),
+            ["runtime".into(), "external-ip".into(), "--".into()],
+        )
+        .forward_args()
+        .prefix(
+            "PATH",
+            context
+                .lib
+                .clone()
+                .select("escapeShellArg")
+                .call(context.lib.clone().select("makeBinPath").call(path.clone())),
+        )
+        .contract(),
     );
     let xen = package("symlinkJoin").call(nix_record! {
         "name": "airlock-xen-driver-domain-etc",
@@ -610,7 +629,11 @@ fn files(
     });
     let proxy = script(
         "airlock-qubes-updates-proxy-rpc-service",
-        crate::commands::contract(&context.pkgs, "updates-rpc", [("socat", package("socat"))]),
+        Launch::new(
+            crate::commands::path(package("socat"), "/bin/socat"),
+            ["STDIO".into(), "TCP:127.0.0.1:8082".into()],
+        )
+        .contract(),
     );
     let rules = NixValue::record(
         [

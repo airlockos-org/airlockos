@@ -2,6 +2,7 @@
 //! volume and expose a fixed local enrollment operation. Enabling Tailscale,
 //! SSH access and firewall policy remain explicit VM choices.
 
+use crate::commands::Launch;
 use airlock_build::Application;
 use rusix::{
     interop::raw::{NixRepresentation, NixValue},
@@ -41,16 +42,30 @@ pub(super) fn module() -> NixValue {
         ).into();
         let enrollment_window = airlock_build::native::writer(pkgs, true)
             .call("airlock-connect-tailscale")
-            .call(crate::commands::contract(
-                pkgs,
-                "tailscale-window",
-                [
-                    ("console", pkgs.clone().select("gnome-console")),
-                    ("service", native),
-                    ("enrollment", local_enrollment.clone()),
-                    ("title", nix_text!("Connect Tailscale — {hostname}", hostname = context.config.clone().select("networking.hostName")).into()),
-                ],
-            ));
+            .call(Launch::new(
+                    crate::commands::path(
+                        pkgs.clone().select("gnome-console"),
+                        "/bin/kgx",
+                    ),
+                    [
+                        "--gapplication-app-id".into(),
+                        airlock_build::desktop::TAILSCALE_ID.into(),
+                        "--title".into(),
+                        nix_text!(
+                            "Connect Tailscale — {hostname}",
+                            hostname =
+                                context.config.clone().select("networking.hostName")
+                        )
+                        .into(),
+                        "--".into(),
+                        crate::commands::path(native, "/bin/airlock-vm-service"),
+                        "desktop".into(),
+                        "tailscale-enrollment".into(),
+                        "--enrollment".into(),
+                        local_enrollment.clone().to_text(),
+                    ],
+                )
+                .contract());
         let enrollment_desktop = pkgs.clone().select("makeDesktopItem").call(nix_record! {
             "name": "airlock-tailscale",
             "desktopName": "Connect Tailscale",

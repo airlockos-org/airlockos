@@ -1,6 +1,7 @@
 //! Install Qubes RPC endpoints with explicit target users and shared application discovery.
 
 use super::System;
+use crate::commands::Launch;
 use airlock_build::Application;
 use rusix::{
     interop::{
@@ -79,17 +80,15 @@ pub(super) fn configuration(system: &System<'_>, programs: &NixValue) -> NixValu
             script(
                 system,
                 "airlock-nix-store-runtime-check-qrexec",
-                crate::commands::contract(
-                    &system.context.pkgs,
-                    "store-check",
-                    [
-                        ("service", system.native()),
-                        (
-                            "path",
-                            system.bin_path(system.packages(&["coreutils", "util-linux"])),
-                        ),
-                    ],
-                ),
+                Launch::vm(
+                    system.native(),
+                    ["runtime".into(), "store-check".into()],
+                )
+                .set(
+                    "PATH",
+                    system.bin_path(system.packages(&["coreutils", "util-linux"])),
+                )
+                .contract(),
             ),
             None,
             None,

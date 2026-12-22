@@ -7,6 +7,7 @@ mod policy;
 
 mod network;
 
+use crate::commands::Launch;
 use airlock_build::{Application, Workspace, adapters, tools::Tool, upstream};
 use rusix::{
     interop::{
@@ -361,21 +362,36 @@ impl Host<'_> {
     fn gui(&self) -> NixValue {
         let xorg = airlock_build::native::writer(&self.context.pkgs, false)
             .call("X-qubes-shmoverride")
-            .call(crate::commands::contract(
-                &self.context.pkgs,
-                "xorg",
-                [
-                    ("daemon", self.package("qubes-gui-daemon")),
-                    ("xserver", self.package("xorg-server")),
-                ],
-            ));
+            .call(
+                Launch::new(
+                    crate::commands::path(self.package("xorg-server"), "/bin/X"),
+                    [],
+                )
+                .forward_args()
+                .prefix(
+                    "LD_PRELOAD",
+                    crate::commands::path(
+                        self.package("qubes-gui-daemon"),
+                        "/lib/qubes-gui-daemon/shmoverride.so",
+                    ),
+                )
+                .contract(),
+            );
         let poweroff = airlock_build::native::writer(&self.context.pkgs, false)
             .call("airlock-dom0-poweroff")
-            .call(crate::commands::contract(
-                &self.context.pkgs,
-                "poweroff",
-                [("systemd", self.package("systemd"))],
-            ));
+            .call(
+                Launch::new(
+                    "/run/wrappers/bin/sudo".into(),
+                    [
+                        "-n".into(),
+                        crate::commands::path(self.package("systemd"), "/bin/systemctl"),
+                        "poweroff".into(),
+                    ],
+                )
+                .only_from("sys-gui")
+                .empty_service_argument()
+                .contract(),
+            );
         let session = self
             .package("runCommand")
             .call("airlock-sys-gui-session")
