@@ -960,6 +960,41 @@ fn unrelated_receipts_are_rejected() -> Result<()> {
     Ok(())
 }
 
+/// A complete-looking cache entry cannot redefine the closure or become its own new baseline.
+#[test]
+fn cached_view_reuse_checks_original_metadata_and_order() -> Result<()> {
+    for file in ["store.erofs", "object-refs", "store.blob-map.json"] {
+        let store = Store::new()?;
+        let first = store.admit(true)?;
+        let original = manifests(&store)?;
+        let image = Path::new(first["canonical_metadata_image"].as_str().unwrap());
+        let target = image.with_file_name(file);
+        let bytes = if file == "store.blob-map.json" {
+            let mut map = read(&target)?;
+            map["extents"].as_array_mut().unwrap().reverse();
+            serde_json::to_vec(&map)?
+        } else {
+            b"substituted\n".to_vec()
+        };
+        fs::remove_file(&target)?;
+        fs::write(&target, bytes)?;
+        let result = common::run(&mut store.admission(), None)?;
+        assert!(!result.status.success(), "{file}");
+        let reply: Value = serde_json::from_slice(&result.stdout)?;
+        let error = reply["error"]
+            .as_str()
+            .context("view verification failure")?;
+        let expected = match file {
+            "store.erofs" => "retained view checksum mismatch",
+            "object-refs" => "view object references differ",
+            _ => "view extent order or trailer differs",
+        };
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(manifests(&store)?, original);
+    }
+    Ok(())
+}
+
 /// A missing blob map blocks running pins. Repair must sync the image before restoring the map.
 #[test]
 fn missing_map_cannot_create_an_empty_pin() -> Result<()> {

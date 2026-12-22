@@ -731,7 +731,7 @@ pub(super) fn admit(
     )
 }
 
-const TRAILER_BYTES: u64 = 1024;
+pub(super) const TRAILER_BYTES: u64 = 1024;
 
 pub(super) fn eof(root: &Path, transaction: &str, target: u64) -> Result<FragmentRecord> {
     let path = object_metadata(root, ".tar-eof")?;
