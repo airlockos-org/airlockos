@@ -46,7 +46,7 @@ impl Inspector<'_> {
         }
         let directory = self.view.system.join("etc/systemd/system");
         let mut found = self.view.resolve(&directory.join(name));
-        if found.is_err()
+        if found.as_ref().is_err_and(missing)
             && let Some((prefix, instance)) = name.split_once('@')
             && let Some((_, suffix)) = instance.rsplit_once('.')
         {
@@ -63,12 +63,7 @@ impl Inspector<'_> {
             {
                 return Ok(());
             }
-            Err(error)
-                if !required
-                    && error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-            {
+            Err(error) if !required && missing(&error) => {
                 self.report.deferred.insert(directory.join(name));
                 return Ok(());
             }
@@ -113,7 +108,7 @@ impl Inspector<'_> {
                 .system
                 .join("etc/systemd/system")
                 .join(format!("{alias}.d"));
-            if let Ok((_, physical)) = self.view.resolve(&directory) {
+            if let Some((_, physical)) = self.view.optional(&directory)? {
                 let mut entries = fs::read_dir(physical)?.collect::<std::io::Result<Vec<_>>>()?;
                 entries.sort_by_key(|entry| entry.file_name());
                 for entry in entries {

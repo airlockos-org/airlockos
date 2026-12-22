@@ -2,6 +2,9 @@
 //! Store membership is checked after every symlink, including interpreters and ELF dependencies.
 
 mod units;
+mod view;
+
+use view::{RuntimePath, View, missing};
 
 use airlock_nix_core::{command::Contract, runtime::process};
 use anyhow::{Context, Result, bail, ensure};
@@ -67,119 +70,6 @@ impl Report {
             errors = self.errors.join("\n")
         );
         Ok(())
-    }
-}
-
-/// Logical store resolution never follows an absolute symlink into the workstation's store.
-struct View<'a> {
-    // Root of the guest's selected logical system.
-    system: &'a Path,
-    // Physical store directory supplied by the caller or image builder.
-    physical: &'a Path,
-    // Entire object names admitted to this VM's view, excluding neighbouring VM objects.
-    objects: &'a BTreeSet<PathBuf>,
-}
-
-/// A runtime-created resource is reported separately from a missing immutable dependency.
-#[derive(Debug)]
-struct RuntimePath {
-    // Logical target which activation or the kernel supplies after boot.
-    path: PathBuf,
-}
-
-impl std::fmt::Display for RuntimePath {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "runtime path outside the immutable store: {}",
-            self.path.display()
-        )
-    }
-}
-
-impl std::error::Error for RuntimePath {}
-
-impl View<'_> {
-    /// Interpret only aliases established by NixOS activation, never the workstation's aliases.
-    fn alias(&self, path: &Path) -> PathBuf {
-        if let Ok(relative) = path.strip_prefix("/run/current-system") {
-            self.system.join(relative)
-        } else if let Ok(relative) = path.strip_prefix("/etc") {
-            self.system.join("etc").join(relative)
-        } else if path == Path::new("/bin/sh") {
-            self.system.join("sw/bin/sh")
-        } else if path == Path::new("/usr/bin/env") {
-            self.system.join("sw/bin/env")
-        } else {
-            path.to_owned()
-        }
-    }
-
-    /// Normalize relative symlink targets without allowing traversal above filesystem root.
-    fn normalize(path: &Path) -> Result<PathBuf> {
-        let mut result = PathBuf::new();
-        for part in path.components() {
-            match part {
-                Component::RootDir => result.push("/"),
-                Component::Normal(part) => result.push(part),
-                Component::CurDir => {}
-                Component::ParentDir => ensure!(result.pop(), "path escapes root"),
-                Component::Prefix(_) => bail!("unsupported path prefix"),
-            }
-        }
-        ensure!(result.is_absolute(), "expected an absolute path");
-        Ok(result)
-    }
-
-    /// Resolve installed NixOS aliases and require every symlink destination to remain in the view.
-    fn resolve(&self, path: &Path) -> Result<(PathBuf, PathBuf)> {
-        let path = self.alias(path);
-        let mut logical = Self::normalize(&path)?;
-        for _ in 0..64 {
-            let relative = logical
-                .strip_prefix("/nix/store")
-                .map_err(|_| RuntimePath {
-                    path: logical.clone(),
-                })?;
-            let parts: Vec<_> = relative.components().collect();
-            ensure!(!parts.is_empty(), "dependency names the store itself");
-            let object = Path::new("/nix/store").join(parts[0].as_os_str());
-            ensure!(
-                self.objects.contains(&object),
-                "dependency absent from this VM's store view: {}",
-                object.display()
-            );
-            let mut prefix = self.physical.to_path_buf();
-            let mut redirected = false;
-            for (index, part) in parts.iter().enumerate() {
-                prefix.push(part.as_os_str());
-                let metadata = fs::symlink_metadata(&prefix).with_context(|| {
-                    format!("missing installed dependency {}", logical.display())
-                })?;
-                if metadata.is_symlink() {
-                    let target = fs::read_link(&prefix)?;
-                    let parent =
-                        Path::new("/nix/store").join(parts[..index].iter().collect::<PathBuf>());
-                    let target = if target.is_absolute() {
-                        target
-                    } else {
-                        parent.join(target)
-                    };
-                    logical = Self::normalize(
-                        &self.alias(&target.join(parts[index + 1..].iter().collect::<PathBuf>())),
-                    )?;
-                    redirected = true;
-                    break;
-                }
-            }
-            if !redirected {
-                return Ok((logical, prefix));
-            }
-        }
-        bail!(
-            "installed dependency contains a symlink loop: {}",
-            path.display()
-        )
     }
 }
 
@@ -538,7 +428,7 @@ impl Inspector<'_> {
                     "{name}.mode",
                     name = path.file_name().context("entry name")?.to_string_lossy()
                 ));
-                if let Ok((_, mode)) = self.view.resolve(&mode) {
+                if let Some((_, mode)) = self.view.optional(&mode)? {
                     let mode = fs::read_to_string(mode)?;
                     ensure!(
                         matches!(mode.trim(), "symlink" | "direct-symlink"),
@@ -578,17 +468,14 @@ pub(crate) struct Inputs {
 
 impl Inputs {
     pub(crate) fn new(paths: &[u8], launcher: &Path) -> Result<Self> {
-        let objects: BTreeSet<_> = std::str::from_utf8(paths)?
+        let objects = std::str::from_utf8(paths)?
             .lines()
-            .map(PathBuf::from)
-            .collect();
-        ensure!(
-            !objects.is_empty()
-                && objects
-                    .iter()
-                    .all(|path| path.parent() == Some(Path::new("/nix/store"))),
-            "invalid guest store-path inventory"
-        );
+            .map(|line| {
+                let object: airlock_nix_core::store_path::StorePath = line.parse()?;
+                Ok(PathBuf::from(object.as_str()))
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
+        ensure!(!objects.is_empty(), "invalid guest store-path inventory");
 
         let bytes = fs::read(launcher)?;
         Ok(Self {
@@ -657,7 +544,7 @@ pub(crate) fn run(request: Request) -> Result<()> {
     let inputs = Inputs::new(&fs::read(request.paths)?, &launcher)?;
     let report = inputs.check(&request.system, &request.store_root, &request.readelf);
     if let Some(path) = request.report {
-        fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+        crate::support::atomic(&path, &serde_json::to_vec_pretty(&report)?)?;
     }
     report.require_success()
 }
