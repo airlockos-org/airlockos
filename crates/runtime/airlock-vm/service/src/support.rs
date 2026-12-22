@@ -17,7 +17,7 @@ const RECORD_LIMIT: u64 = 32 * 1024 * 1024;
 
 mod process;
 
-pub use process::{Input, Output, run};
+pub use process::{Input, Output, run, run_files};
 
 /// Resolve an executable override used by packaging or isolated command fixtures.
 pub fn tool(variable: &str, default: &str) -> std::ffi::OsString {

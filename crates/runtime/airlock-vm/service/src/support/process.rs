@@ -185,10 +185,6 @@ impl Transfer {
 }
 
 fn capture(mut file: File) -> Result<Vec<u8>> {
-    ensure!(
-        file.metadata()?.len() <= LIMIT,
-        "helper exceeded output limit"
-    );
     file.rewind()?;
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes)?;
@@ -203,13 +199,64 @@ fn capture(mut file: File) -> Result<Vec<u8>> {
 pub fn run(command: &mut Command, input: Option<Input>, timeout: Duration) -> Result<Output> {
     let stdout = tempfile::tempfile()?;
     let stderr = tempfile::tempfile()?;
+    command.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    let status = supervise(
+        command,
+        input,
+        &stdout,
+        &stderr,
+        timeout,
+        Duration::from_millis(1),
+    )?;
+    Ok(Output {
+        status,
+        stdout: capture(stdout)?,
+        stderr: capture(stderr)?,
+    })
+}
+
+/// Route an already opened file directly to a helper, preserving its diagnostics on failure.
+/// The caller supplies private, empty output files and checks the exit status before use.
+pub fn run_files(
+    command: &mut Command,
+    input: File,
+    stdout: &File,
+    stderr: &File,
+    timeout: Duration,
+) -> Result<ExitStatus> {
+    command.stdin(input);
+    supervise(
+        command,
+        None,
+        stdout,
+        stderr,
+        timeout,
+        Duration::from_millis(20),
+    )
+}
+
+fn check_size(stdout: &File, stderr: &File) -> Result<()> {
+    ensure!(
+        stdout.metadata()?.len() <= LIMIT && stderr.metadata()?.len() <= LIMIT,
+        "helper exceeded output limit"
+    );
+    Ok(())
+}
+
+fn supervise(
+    command: &mut Command,
+    input: Option<Input>,
+    stdout: &File,
+    stderr: &File,
+    timeout: Duration,
+    idle: Duration,
+) -> Result<ExitStatus> {
     let child = command
         .process_group(0)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
         .spawn()
@@ -236,10 +283,7 @@ pub fn run(command: &mut Command, input: Option<Input>, timeout: Duration) -> Re
         .checked_add(timeout)
         .context("helper timeout is too large")?;
     loop {
-        ensure!(
-            stdout.metadata()?.len() <= LIMIT && stderr.metadata()?.len() <= LIMIT,
-            "helper exceeded output limit"
-        );
+        check_size(stdout, stderr)?;
         ensure!(Instant::now() < deadline, "helper timed out");
 
         let mut progressed = false;
@@ -257,15 +301,13 @@ pub fn run(command: &mut Command, input: Option<Input>, timeout: Duration) -> Re
             break;
         }
         if !progressed {
-            thread::sleep(Duration::from_millis(1));
+            thread::sleep(idle);
         }
     }
 
-    Ok(Output {
-        status: group.finish()?,
-        stdout: capture(stdout)?,
-        stderr: capture(stderr)?,
-    })
+    let status = group.finish()?;
+    check_size(stdout, stderr)?;
+    Ok(status)
 }
 
 #[cfg(test)]
@@ -274,12 +316,38 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn file_backed_helper_preserves_the_selected_range_and_failure_diagnostics() -> Result<()> {
+        let mut input = tempfile::tempfile()?;
+        input.write_all(b"headerpayload")?;
+        input.seek(std::io::SeekFrom::Start(6))?;
+        let mut output = tempfile::tempfile()?;
+        let mut diagnostics = tempfile::tempfile()?;
+        let root = tempfile::tempdir()?;
+        let status = run_files(
+            Command::new("cat").arg("-").arg(root.path().join("absent")),
+            input,
+            &output,
+            &diagnostics,
+            Duration::from_secs(5),
+        )?;
+        assert!(!status.success());
+        output.rewind()?;
+        let mut bytes = Vec::new();
+        output.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"payload");
+        assert!(diagnostics.stream_position()? > 0);
+        Ok(())
+    }
+
+    #[test]
     fn late_output_cannot_be_silently_truncated() -> Result<()> {
         let mut capture_file = tempfile::tempfile()?;
         capture_file.set_len(LIMIT)?;
         capture_file.seek(std::io::SeekFrom::End(0))?;
         capture_file.write_all(b"!")?;
-        assert!(capture(capture_file).is_err());
+        let empty = tempfile::tempfile()?;
+        assert!(check_size(&capture_file, &empty).is_err());
+        assert!(check_size(&empty, &capture_file).is_err());
         Ok(())
     }
 }

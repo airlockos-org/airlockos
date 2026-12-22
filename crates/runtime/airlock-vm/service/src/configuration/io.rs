@@ -171,39 +171,20 @@ pub(super) fn clone(directory: &Path, target: &Path, commit: &GitRevision) -> Re
 }
 
 /// Run a file-backed import without buffering its NAR input or allowing unbounded diagnostics.
-/// The existing common child guard owns and reaps the direct upstream helper on every outcome.
+/// The VM helper supervisor bounds both outputs and tears down the private process group.
 pub(super) fn files(
     command: &mut Command,
     input: &Path,
     output: &Path,
     errors: &Path,
 ) -> Result<()> {
-    use std::{process::Stdio, time::Instant};
-    let output = File::create(output)?;
-    let errors = File::create(errors)?;
-    command
-        .stdin(Stdio::from(File::open(input)?))
-        .stdout(Stdio::from(output.try_clone()?))
-        .stderr(Stdio::from(errors.try_clone()?));
-    let mut child = process::OwnedChild(command.spawn()?);
-    let deadline = Instant::now() + Duration::from_secs(3600);
-    let status = loop {
-        if let Some(status) = child.0.try_wait()? {
-            break status;
-        }
-        ensure!(Instant::now() < deadline, "configuration import timed out");
-        ensure!(
-            output.metadata()?.len() <= 32 * 1024 * 1024
-                && errors.metadata()?.len() <= 32 * 1024 * 1024,
-            "configuration import output exceeded its limit"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let status = airlock_vm_service::support::run_files(
+        command,
+        File::open(input)?,
+        &File::create(output)?,
+        &File::create(errors)?,
+        Duration::from_secs(3600),
+    )?;
     ensure!(status.success(), "configuration import failed: {status}");
-    ensure!(
-        output.metadata()?.len() <= 32 * 1024 * 1024
-            && errors.metadata()?.len() <= 32 * 1024 * 1024,
-        "configuration import output exceeded its limit"
-    );
     Ok(())
 }
