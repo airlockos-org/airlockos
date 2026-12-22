@@ -1,10 +1,12 @@
 //! Content-bound configuration validation shared by the offline validator, dom0 and vault.
-//! Checked values describe source and content; existing Qubes policy and explicit administration supply permission.
-
+//! Qubes policy and explicit administration supply permission.
 //!
-//! [ValidatedConfiguration::check] binds submitted files to complete validator evidence.
-//! [ValidatedConfiguration::resolved] and [ResolvedConfiguration::restore] enforce the
-//! same allowed changes before [ResolvedConfiguration::inputs] exposes private snapshots.
+//! [Checking a candidate](crate::configuration::ValidatedConfiguration::check) binds
+//! submitted files to complete validator evidence. Both
+//! [resolution](crate::configuration::ValidatedConfiguration::resolved) and
+//! [restoration](crate::configuration::ResolvedConfiguration::restore) enforce the
+//! same constraints before exposing
+//! [private snapshots](crate::configuration::ResolvedConfiguration::inputs).
 
 use crate::Error;
 use serde::{Deserialize, Serialize};
