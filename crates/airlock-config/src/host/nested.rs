@@ -284,7 +284,7 @@ fn config_system(source: &NixPath, workspace: &Workspace) -> NixValue {
             },
         })
         .key("airlock.host.controller-bootstrap")
-        .import_value(machine.settings_module())
+        .import_value(super::settings_module(&machine))
         .import_value(crate::network_routes::module(
             &machine,
             workspace,

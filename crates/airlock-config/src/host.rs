@@ -138,7 +138,7 @@ pub(crate) fn modules(host: &HostSnapshot, machine: &MachineSnapshot) -> Package
 
         let mut modules = vec![
             nested::vm(true),
-            machine.settings_module(),
+            settings_module(machine),
             configuration,
             crate::network_routes::module(
                 machine,
@@ -182,4 +182,28 @@ pub(crate) fn modules(host: &HostSnapshot, machine: &MachineSnapshot) -> Package
 
         (Vec::<(&str, NixValue)>::new(), NixValue::list(modules))
     })
+}
+
+/// Supply permissions only for endpoints selected by this boot profile.
+fn settings_module(machine: &MachineSnapshot) -> NixValue {
+    use rusix::nixos::{ContextualModule, ModuleBody};
+    ContextualModule::new(|ctx| {
+        let domains = ctx.config.clone().select("airlock.qubes.domains");
+        let grants = machine.settings_reads().map(|grant| {
+            let selected = domains
+                .clone()
+                .has_attr(grant.reader.as_str())
+                .and(domains.clone().has_attr(grant.target.as_str()));
+            let json = serde_json::to_string(grant).expect("settings grant serializes");
+            ctx.lib
+                .clone()
+                .select("optional")
+                .call(selected)
+                .call(NixValue::builtin("fromJSON").call(json))
+        });
+        ModuleBody::new(nix_record! { "airlock": nix_record! { "dom0": nix_record! {
+            "settingsReads": NixValue::concat_lists(grants.collect::<Vec<_>>()),
+        } } })
+    })
+    .into_expression()
 }

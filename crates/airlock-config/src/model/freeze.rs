@@ -49,13 +49,12 @@ impl Machine {
         crate::components::preferences::configure(&mut vms, &publishers, host.as_ref());
         crate::components::screen_capture::configure(&mut vms, &captures);
         crate::components::clipboard::configure(&mut vms, &mut clipboards, host.as_ref())?;
-        if let Some(observer) = &self.diagnostic_observer {
-            self.check_reference("diagnostics", "observer", &observer.definition)?;
+        if let Some(grants) = &self.diagnostics {
+            self.check_reference("diagnostics", "observer", &grants.observer.definition)?;
         }
         let diagnostics = crate::components::diagnostics::configure(
             &mut vms,
-            self.diagnostic_observer.as_ref().map(VmReference::name),
-            &self.diagnostic_grants,
+            self.diagnostics.as_ref(),
             host.is_some(),
         )?;
 
@@ -126,17 +125,8 @@ impl Machine {
         host: Option<&HostSnapshot>,
     ) -> Result<ReferenceSetting, AuthoringError> {
         if let Some(gui) = vm.definition.gui.borrow().as_ref() {
-            let definition =
-                gui.definition
-                    .upgrade()
-                    .ok_or_else(|| AuthoringError::MissingDependency {
-                        vm: vm.name().to_owned(),
-                        relation: "GUI",
-                        target: gui.name.to_string(),
-                    })?;
-            self.check_reference(vm.name(), "GUI", &definition)?;
-
-            return Ok(ReferenceSetting::Named(gui.name.as_vm_name().clone()));
+            let name = gui.resolve(self, vm.name(), "GUI")?;
+            return Ok(ReferenceSetting::Named(name.as_vm_name().clone()));
         }
 
         match &vm.definition.role {
@@ -236,17 +226,10 @@ impl Machine {
 
     fn capture(&self, vm: &VmReference) -> Result<Option<CaptureConnection>, AuthoringError> {
         let definition = &vm.definition;
-        if let Some(target) = definition.capture.borrow().as_ref() {
-            let declaration =
-                target
-                    .definition
-                    .upgrade()
-                    .ok_or_else(|| AuthoringError::MissingDependency {
-                        vm: vm.name().to_owned(),
-                        relation: "capture destination",
-                        target: target.name.to_string(),
-                    })?;
-            self.check_reference(vm.name(), "capture destination", &declaration)?;
+        if let Some(capture) = definition.capture.borrow().as_ref() {
+            let destination = capture
+                .target
+                .resolve(self, vm.name(), "capture destination")?;
 
             let gnome_components = definition
                 .modules
@@ -262,9 +245,9 @@ impl Machine {
             }
 
             return Ok(Some(CaptureConnection {
-                allow_open: target.allow_open,
+                allow_open: capture.allow_open,
                 source: definition.name.clone(),
-                target: target.name.clone(),
+                target: destination.clone(),
             }));
         }
 

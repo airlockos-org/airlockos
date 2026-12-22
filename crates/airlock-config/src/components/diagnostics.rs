@@ -1,7 +1,7 @@
 //! A frozen observer relationship supplies endpoint contracts and exact Qubes permissions.
 //! Automatic approval deliberately permits raw evidence; sources are not secret-free.
 
-use crate::model::{AuthoringError, Machine, VmHandle, VmSnapshot};
+use crate::model::{AuthoringError, DiagnosticGrants, Machine, VmHandle, VmSnapshot};
 use airlock_build::{Application, Workspace, native};
 use airlock_diagnostics::{
     ApprovalMode, CONFIG_SCHEMA, CallerId, OUTPUT_LIMIT, Probe, RELAY_SCHEMA, RelayConfig,
@@ -12,7 +12,7 @@ use rusix::{
     nix_record, nix_text,
     nixos::{ContextualModule, ModuleBody, ModuleContext, NixosModule},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 pub use airlock_diagnostics::{Reader, Source, SourceId};
 
@@ -159,10 +159,10 @@ fn select_readers(
 /// Freeze component sources and derive both sides of the observer connection.
 pub(crate) fn configure(
     vms: &mut [VmSnapshot],
-    observer: Option<&str>,
-    grants: &BTreeMap<String, BTreeSet<String>>,
+    grants: Option<&DiagnosticGrants>,
     host: bool,
 ) -> Result<Option<Access>, AuthoringError> {
+    let observer = grants.map(DiagnosticGrants::observer);
     // Validate declarations even when diagnostic access has not been enabled.
     let mut endpoints = Vec::new();
     for vm in vms.iter_mut() {
@@ -178,16 +178,17 @@ pub(crate) fn configure(
                 .callers
                 .push("dom0".parse().expect("static identity"));
         }
-        if let Some(selected) = grants.get(vm.name.as_str()) {
+        if let Some(selected) = grants.and_then(|g| g.readers(vm.name.as_str())) {
             select_readers(&mut config, selected)?;
             vm.modules.push(endpoint(config.clone(), None));
             endpoints.push(config);
         }
     }
-    let Some(observer) = observer else {
+    let Some(grants) = grants else {
         return Ok(None);
     };
-    if let Some(selected) = grants.get("dom0") {
+    let observer = grants.observer();
+    if let Some(selected) = grants.readers("dom0") {
         if !host {
             return Err(AuthoringError::InvalidDiagnostics {
                 reason: "dom0 readers require a configured host".into(),

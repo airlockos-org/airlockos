@@ -3,16 +3,24 @@
 
 // Reuse the runtime identity that excludes dom0 from VM targets.
 use airlock_machine_core::{
-    model::{GuestReferences, HostReferences, ProviderClaim, VmReference as ReferenceSetting},
-    relationships::{Relationships, VmRelationships},
+    model::VmReference as ReferenceSetting,
     services::{CaptureConnection, ClipboardConnection},
 };
 use airlock_nix_core::identity::GuestName as VmName;
 use rusix::{IntoRusixValue, nixos::NixosModule};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod access;
 mod declare;
 mod error;
+mod role;
+mod snapshot;
+
+pub use snapshot::{HostSnapshot, MachineSnapshot, VmSnapshot};
+
+pub use role::*;
+
+pub(crate) use access::DiagnosticGrants;
 mod freeze;
 
 #[cfg(doctest)]
@@ -262,10 +270,8 @@ impl VmModule {
 struct CaptureTarget {
     /// Whether the sender may also open received captures.
     allow_open: bool,
-    /// External identity retained for diagnostics if an unregistered handle expires.
-    name: VmName,
-    /// Exact declaration whose membership must be checked at finalization.
-    definition: Weak<VmDefinition>,
+    /// Exact unregistered or registered capture destination.
+    target: DeferredReference,
 }
 
 impl VmHandle<Gui> {
@@ -279,8 +285,7 @@ impl VmHandle<Gui> {
     pub(crate) fn capture_to(&self, target: &VmHandle<Personal>, allow_open: bool) {
         *self.reference.definition.capture.borrow_mut() = Some(CaptureTarget {
             allow_open,
-            name: target.name().clone(),
-            definition: Rc::downgrade(&target.reference.definition),
+            target: target.reference.deferred(),
         });
     }
 }
@@ -297,6 +302,14 @@ impl VmReference {
     /// Membership checks use the declaration's owner, never a name lookup.
     pub fn name(&self) -> &str {
         self.definition.name.as_str()
+    }
+
+    /// Keep a diagnostic name even when an unregistered endpoint is dropped.
+    fn deferred(&self) -> DeferredReference {
+        DeferredReference {
+            name: self.definition.name.clone(),
+            definition: Rc::downgrade(&self.definition),
+        }
     }
 
     /// Copies configuration with resolved identities and the validated display choice.
@@ -351,7 +364,7 @@ struct VmDefinition {
     /// Ordered contributions; only short internal appends and snapshot reads borrow them.
     modules: RefCell<Vec<VmModule>>,
     /// Optional explicit display assignment, resolved only when the machine finishes.
-    gui: RefCell<Option<GuiReference>>,
+    gui: RefCell<Option<DeferredReference>>,
     /// Optional capture destination resolved together with the machine configuration.
     capture: RefCell<Option<CaptureTarget>>,
     /// Hermit service selected by the GUI clipboard component.
@@ -360,246 +373,39 @@ struct VmDefinition {
     diagnostic_sources: RefCell<Vec<airlock_diagnostics::Source>>,
 }
 
-/// A display assignment that cannot keep a GUI/application reference cycle alive.
-struct GuiReference {
-    /// Preserves a useful diagnostic even if the unregistered GUI was dropped.
+/// A display or capture link can point back to its owner through the GUI's launch target.
+struct DeferredReference {
+    /// Useful for errors after an unregistered endpoint has been dropped.
     name: VmName,
-    /// Display providers may point back to their default application, so this edge is weak.
+    /// Break reference cycles while retaining declaration identity.
     definition: Weak<VmDefinition>,
+}
+
+impl DeferredReference {
+    fn resolve(
+        &self,
+        machine: &Machine,
+        vm: &str,
+        relation: &'static str,
+    ) -> Result<&VmName, AuthoringError> {
+        let definition =
+            self.definition
+                .upgrade()
+                .ok_or_else(|| AuthoringError::MissingDependency {
+                    vm: vm.to_owned(),
+                    relation,
+                    target: self.name.to_string(),
+                })?;
+        machine.check_reference(vm, relation, &definition)?;
+        Ok(&self.name)
+    }
 }
 
 impl<R: UsesGui> VmHandle<R> {
     /// Selects an explicit GUI provider; `finish` checks its registration and ownership.
     /// Display links may be assigned after registration and do not affect network ordering.
     pub fn set_gui(&self, gui: &VmHandle<Gui>) {
-        *self.reference.definition.gui.borrow_mut() = Some(GuiReference {
-            name: gui.reference.definition.name.clone(),
-            definition: Rc::downgrade(&gui.reference.definition),
-        });
-    }
-}
-
-/// PCI-owning network driver; may supply an uplink to another VM.
-#[derive(Clone)]
-pub struct NetworkDriver;
-
-/// Firewall VM; may supply a filtered uplink to another VM.
-#[derive(Clone)]
-pub struct Firewall;
-
-/// Personal application VM; may be the GUI's default application.
-#[derive(Clone)]
-pub struct Personal;
-
-/// GUI session VM, connected to a personal application VM.
-#[derive(Clone)]
-pub struct Gui;
-
-/// Build controller VM.
-#[derive(Clone)]
-pub struct Controller;
-
-/// Interactive development VM.
-#[derive(Clone)]
-pub struct Assistant;
-
-/// Command-line application VM.
-#[derive(Clone)]
-pub struct Command;
-
-/// Application VM with no network connection and no implicit display provider.
-#[derive(Clone)]
-pub struct Isolated;
-
-/// Keeps network-provider and GUI-client capabilities under the model's control.
-mod sealed {
-    /// Restricts network-capable roles to those provided by this model.
-    pub trait NetworkRole {}
-
-    impl NetworkRole for super::NetworkDriver {}
-
-    impl NetworkRole for super::Firewall {}
-
-    /// Limits display assignments to application roles, avoiding GUI startup cycles.
-    pub trait GuiClient {}
-
-    impl GuiClient for super::Personal {}
-
-    impl GuiClient for super::Controller {}
-
-    impl GuiClient for super::Assistant {}
-
-    impl GuiClient for super::Command {}
-
-    impl GuiClient for super::Isolated {}
-}
-
-/// Roles that may supply another VM's network connection.
-pub trait ProvidesNetwork: sealed::NetworkRole {}
-
-impl ProvidesNetwork for NetworkDriver {}
-
-impl ProvidesNetwork for Firewall {}
-
-/// Application roles that can use a GUI VM for display.
-pub trait UsesGui: sealed::GuiClient {}
-
-impl UsesGui for Personal {}
-
-impl UsesGui for Controller {}
-
-impl UsesGui for Assistant {}
-
-impl UsesGui for Command {}
-
-impl UsesGui for Isolated {}
-
-/// Display transport selected when declaring a GUI VM.
-#[derive(Clone, Copy)]
-pub enum GuiDisplay {
-    /// Forward the desktop to dom0 through Qubes GUI transport.
-    Virtual,
-    /// Render directly on the USB lab machine's assigned AMD GPU.
-    PhysicalAmd,
-}
-
-/// Each role carries the settings it needs, rather than independent optional fields.
-#[derive(Clone)]
-pub enum Role<R> {
-    /// A stateless service with no implicit network, GUI, or writable storage.
-    Service,
-    /// Runs a minimal application system without network or display access by default.
-    Isolated {
-        /// Persistent user state, separate from the immutable system closure.
-        private_volume: GiB,
-    },
-    /// Owns network PCI devices and supplies connectivity to downstream VMs.
-    NetworkDriver {
-        /// Persistent NetworkManager state belongs to the PCI-owning network driver.
-        private_volume: GiB,
-    },
-    /// Filters traffic received from its registered upstream provider.
-    Firewall {
-        /// Network provider from which this firewall receives its uplink.
-        uplink: R,
-    },
-    /// Runs user applications with persistent files and a network connection.
-    Personal {
-        /// Network provider through which the user's applications connect.
-        uplink: R,
-        /// Persistent user files are stored independently of the immutable VM system.
-        private_volume: GiB,
-    },
-    /// Hosts the GUI session and selects the personal VM opened at startup.
-    Gui {
-        /// Application VM opened when the GUI session starts.
-        default_application: R,
-        /// Determines virtualization, display services and physical hardware configuration.
-        display: GuiDisplay,
-    },
-    /// Builds machine candidates using its persistent build store and history.
-    Controller {
-        /// Provider used to fetch sources and dependencies for machine builds.
-        uplink: R,
-        /// Candidate history and the writable build store.
-        private_volume: GiB,
-    },
-    /// Provides a persistent interactive development workspace.
-    Assistant {
-        /// Provider used by the interactive development environment.
-        uplink: R,
-        /// Persistent workspace and build state.
-        private_volume: GiB,
-    },
-    /// Runs command-line applications with their own persistent user files.
-    Command {
-        /// Provider used by command-line applications.
-        uplink: R,
-        /// Persistent user files.
-        private_volume: GiB,
-    },
-}
-
-impl<R> Role<R> {
-    /// Replaces declaration references with resolved values when freezing configuration.
-    fn map_references<T>(&self, map: impl Fn(&R) -> T) -> Role<T> {
-        match self {
-            Self::Service => Role::Service,
-            Self::Isolated { private_volume } => Role::Isolated {
-                private_volume: *private_volume,
-            },
-            Self::NetworkDriver { private_volume } => Role::NetworkDriver {
-                private_volume: *private_volume,
-            },
-            Self::Firewall { uplink } => Role::Firewall {
-                uplink: map(uplink),
-            },
-            Self::Personal {
-                uplink,
-                private_volume,
-            } => Role::Personal {
-                uplink: map(uplink),
-                private_volume: *private_volume,
-            },
-            Self::Gui {
-                default_application,
-                display,
-            } => Role::Gui {
-                default_application: map(default_application),
-                display: *display,
-            },
-            Self::Controller {
-                uplink,
-                private_volume,
-            } => Role::Controller {
-                uplink: map(uplink),
-                private_volume: *private_volume,
-            },
-            Self::Assistant {
-                uplink,
-                private_volume,
-            } => Role::Assistant {
-                uplink: map(uplink),
-                private_volume: *private_volume,
-            },
-            Self::Command {
-                uplink,
-                private_volume,
-            } => Role::Command {
-                uplink: map(uplink),
-                private_volume: *private_volume,
-            },
-        }
-    }
-
-    /// Returns the declared provider for roles that consume another VM's network.
-    /// The PCI-owning driver and the isolated GUI have no upstream VM.
-    pub fn uplink(&self) -> Option<&R> {
-        match self {
-            Self::Service
-            | Self::Isolated { .. }
-            | Self::NetworkDriver { .. }
-            | Self::Gui { .. } => None,
-            Self::Firewall { uplink }
-            | Self::Personal { uplink, .. }
-            | Self::Controller { uplink, .. }
-            | Self::Assistant { uplink, .. }
-            | Self::Command { uplink, .. } => Some(uplink),
-        }
-    }
-
-    /// Returns persistent capacity for roles that own writable state.
-    /// Firewall and GUI roles omit this setting and retain their builder defaults.
-    pub fn private_volume(&self) -> Option<GiB> {
-        match self {
-            Self::Isolated { private_volume }
-            | Self::NetworkDriver { private_volume }
-            | Self::Personal { private_volume, .. }
-            | Self::Controller { private_volume, .. }
-            | Self::Assistant { private_volume, .. }
-            | Self::Command { private_volume, .. } => Some(*private_volume),
-            Self::Service | Self::Firewall { .. } | Self::Gui { .. } => None,
-        }
+        *self.reference.definition.gui.borrow_mut() = Some(gui.reference.deferred());
     }
 }
 
@@ -657,30 +463,6 @@ impl Memory {
     }
 }
 
-/// An owned view of VM configuration for inspection and Nix lowering.
-/// Editing this value cannot mutate a declaration or its registered machine.
-#[derive(Clone)]
-pub struct VmSnapshot {
-    /// Machine default for graphical sessions, before this VM's module overrides.
-    pub keyboard_layout: String,
-    /// Operating system and executable selection, independent of the service role.
-    pub backend: GuestBackend,
-    /// Validated Airlock identity, shared with the runtime's existing name type.
-    pub name: VmName,
-    /// Independent Rust-authored NixOS contributions composed for this VM.
-    pub modules: Vec<NixosModule>,
-    /// Carries the network/storage choices allowed for the VM role.
-    pub role: Role<VmName>,
-    /// Resource and presentation choices captured at finalization.
-    pub settings: VmSettings,
-    /// Additional Qubes features supplied through the validated VM handle.
-    pub features: BTreeMap<String, String>,
-    /// Resolved Qubes display preference: omit to inherit, null to disable, name to select.
-    pub guivm: ReferenceSetting,
-    /// Component-owned evidence inventory frozen with the VM configuration.
-    pub diagnostic_sources: Vec<airlock_diagnostics::Source>,
-}
-
 /// Choices that can be edited without invalidating existing VM connections.
 #[derive(Clone, Copy)]
 pub struct VmSettings {
@@ -697,6 +479,17 @@ pub struct VmSettings {
 }
 
 impl VmSettings {
+    /// Native applications have no Linux boot filesystem or memory balloon.
+    fn native(label: Label, memory: MiB) -> Self {
+        Self {
+            autostart: None,
+            label,
+            root_image: MiB(0),
+            memory: Memory::Fixed(memory),
+            vcpus: 1,
+        }
+    }
+
     /// Supplies personal-VM resource defaults that other application roles override.
     fn application() -> Self {
         Self {
@@ -726,21 +519,6 @@ struct HostBindings {
     controller: VmReference,
 }
 
-/// Resolved host settings captured with the VM configurations.
-#[derive(Clone)]
-pub struct HostSnapshot {
-    /// Selects physical boot composition or the nested bootstrap environment.
-    pub platform: HostPlatform,
-    /// Validated default GUI identity.
-    pub gui: VmName,
-    /// Validated default network identity.
-    pub network: VmName,
-    /// Validated pool-admission caller identity.
-    pub controller: VmName,
-    /// Linux service VM serving the development qrexec proxy, independently of the default NetVM.
-    pub updates_proxy: Option<VmName>,
-}
-
 /// Host environment whose boot and deployment configuration accompanies the VMs.
 #[derive(Clone, Copy, Default)]
 pub enum HostPlatform {
@@ -749,140 +527,6 @@ pub enum HostPlatform {
     Bootstrap,
     /// Physical USB installation with normal, graphics-validation and recovery boots.
     UsbLab,
-}
-
-/// A validated machine configuration detached from all editable handles.
-/// Only `Machine::finish` can construct it; consumers receive shared read-only views.
-pub struct MachineSnapshot {
-    /// Reviewed settings permissions for named readers and targets.
-    settings_reads: BTreeSet<Grant>,
-    /// Identity of the builder that registered the captured declarations.
-    owner: Rc<()>,
-    /// Complete VM configurations captured in registration order.
-    vms: Vec<VmSnapshot>,
-    /// Host relationships, absent for partial models without configured host bindings.
-    host: Option<HostSnapshot>,
-    /// Immutable capture relationships used by endpoint lowering and host policy.
-    captures: Vec<CaptureConnection>,
-    /// Frozen clipboard membership shared by installed endpoints and policy.
-    clipboards: Vec<ClipboardConnection>,
-    /// Validated diagnostic client and the exact installed endpoint inventory.
-    diagnostics: Option<crate::components::diagnostics::Access>,
-}
-
-impl MachineSnapshot {
-    /// Supply permissions only for endpoints selected by this boot profile.
-    pub(crate) fn settings_module(&self) -> rusix::interop::raw::NixValue {
-        use rusix::{
-            interop::raw::NixValue,
-            nix_record,
-            nixos::{ContextualModule, ModuleBody},
-        };
-        ContextualModule::new(|ctx| {
-            let domains = ctx.config.clone().select("airlock.qubes.domains");
-            let grants = self.settings_reads.iter().map(|grant| {
-                let selected = domains
-                    .clone()
-                    .has_attr(grant.reader.as_str())
-                    .and(domains.clone().has_attr(grant.target.as_str()));
-                let json = serde_json::to_string(grant).expect("settings grant serializes");
-                ctx.lib
-                    .clone()
-                    .select("optional")
-                    .call(selected)
-                    .call(NixValue::builtin("fromJSON").call(json))
-            });
-            ModuleBody::new(nix_record! { "airlock": nix_record! { "dom0": nix_record! {
-                "settingsReads": NixValue::concat_lists(grants.collect::<Vec<_>>()),
-            } } })
-        })
-        .into_expression()
-    }
-
-    /// Borrow configured GUI clipboards with their exact admitted participants.
-    pub fn clipboard_connections(&self) -> &[ClipboardConnection] {
-        &self.clipboards
-    }
-
-    /// Borrow the frozen diagnostic relationship used by endpoint installation and Qubes policy.
-    pub fn diagnostic_access(&self) -> Option<&crate::components::diagnostics::Access> {
-        self.diagnostics.as_ref()
-    }
-
-    /// Check that a handle belongs to this snapshot, including snapshots made before later registrations.
-    pub(crate) fn contains<R, B>(&self, handle: &VmHandle<R, B>) -> bool {
-        handle
-            .reference
-            .definition
-            .owner
-            .get()
-            .is_some_and(|owner| Rc::ptr_eq(owner, &self.owner))
-            && self.vms.iter().any(|vm| &vm.name == handle.name())
-    }
-
-    /// Returns resolved capture connections, including the exact source and destination identities.
-    pub fn capture_connections(&self) -> &[CaptureConnection] {
-        &self.captures
-    }
-
-    /// Project frozen references into the same dependency semantics used by dom0.
-    /// The returned view is independently owned; it cannot mutate this snapshot.
-    pub fn relationships(&self) -> Relationships {
-        let domains = self
-            .vms
-            .iter()
-            .map(|vm| {
-                let netvm = vm.role.uplink().map_or(ReferenceSetting::Disabled, |name| {
-                    ReferenceSetting::Named(name.as_vm_name().clone())
-                });
-
-                (
-                    vm.name.clone(),
-                    VmRelationships {
-                        netvm,
-                        template: ReferenceSetting::Disabled,
-                        prefs: GuestReferences {
-                            guivm: vm.guivm.clone().into(),
-                            ..GuestReferences::default()
-                        },
-                        service_providers: [
-                            "airlock-clipboard-authority",
-                            "airlock-clipboard-service",
-                        ]
-                        .iter()
-                        .filter_map(|key| {
-                            vm.features
-                                .get(*key)
-                                .map(|value| ProviderClaim::Named(value.clone()))
-                        })
-                        .collect(),
-                        ..VmRelationships::default()
-                    },
-                )
-            })
-            .collect();
-
-        let prefs = self
-            .host
-            .as_ref()
-            .map_or_else(HostReferences::default, |host| HostReferences {
-                default_guivm: ReferenceSetting::Named(host.gui.as_vm_name().clone()).into(),
-                default_netvm: ReferenceSetting::Named(host.network.as_vm_name().clone()).into(),
-                ..HostReferences::default()
-            });
-
-        Relationships { domains, prefs }
-    }
-
-    /// Visits the frozen VM definitions without allowing mutation of the snapshot.
-    pub fn vms(&self) -> impl Iterator<Item = &VmSnapshot> {
-        self.vms.iter()
-    }
-
-    /// Returns the frozen host defaults and admission relationship when configured.
-    pub fn host(&self) -> Option<&HostSnapshot> {
-        self.host.as_ref()
-    }
 }
 
 /// Editable machine assembly; network dependencies must be registered first.
@@ -906,10 +550,8 @@ pub struct Machine {
     updates_proxy: Option<VmReference>,
     /// Boot environment captured alongside the resolved host relationships.
     platform: HostPlatform,
-    /// Diagnostic source declaration, checked for exact machine membership at finalization.
-    diagnostic_observer: Option<VmReference>,
-    /// Reader IDs per registered target for the current observer.
-    diagnostic_grants: BTreeMap<String, BTreeSet<String>>,
+    /// Replacing the observer also replaces every reader grant.
+    diagnostics: Option<DiagnosticGrants>,
 }
 
 impl Machine {
@@ -922,110 +564,6 @@ impl Machine {
             });
         }
         self.keyboard_layout = Some(layout.to_owned());
-        Ok(())
-    }
-
-    /// Admit a registered Linux VM to this GUI's selected shared clipboard.
-    /// Display assignment is checked again at finalization. Changing the clipboard
-    /// service does not transfer this grant to the replacement.
-    pub fn allow_clipboard<R>(
-        &mut self,
-        gui: &VmHandle<Gui>,
-        participant: &VmHandle<R>,
-    ) -> Result<(), AuthoringError> {
-        self.check_reference("clipboard", "GUI", &gui.reference.definition)?;
-        self.check_reference(
-            gui.reference.name(),
-            "clipboard participant",
-            &participant.reference.definition,
-        )?;
-        let service = gui.reference.definition.clipboard.borrow();
-        let service = service
-            .as_ref()
-            .ok_or_else(|| AuthoringError::InvalidClipboard {
-                reason: "connect the GUI clipboard service before adding participants".into(),
-            })?;
-        self.check_reference(
-            gui.reference.name(),
-            "clipboard service",
-            &service.definition,
-        )?;
-        self.clipboard_members.insert((
-            gui.name().clone(),
-            service.definition.name.clone(),
-            participant.name().clone(),
-        ));
-        Ok(())
-    }
-
-    /// Grant one reader a setting or the Manager view of one registered VM.
-    pub fn allow_settings_read<R, B, T, U>(
-        &mut self,
-        reader: &VmHandle<R, B>,
-        target: &VmHandle<T, U>,
-        read: SettingsRead,
-    ) -> Result<(), AuthoringError> {
-        self.check_reference(
-            reader.name().as_str(),
-            "settings reader",
-            &reader.reference.definition,
-        )?;
-        self.check_reference(
-            reader.name().as_str(),
-            "settings target",
-            &target.reference.definition,
-        )?;
-        if !read.valid() {
-            return Err(AuthoringError::InvalidSettingsRead {
-                reader: reader.name().to_string(),
-                target: target.name().to_string(),
-            });
-        }
-        self.settings_reads.insert(Grant {
-            reader: reader.name().clone(),
-            target: target.name().clone(),
-            read,
-        });
-        Ok(())
-    }
-
-    /// Designate the diagnostic client without granting permissions until finalization and deployment.
-    pub(crate) fn set_diagnostic_observer<R>(&mut self, observer: &VmHandle<R>) {
-        self.diagnostic_observer = Some(observer.reference.clone());
-        self.diagnostic_grants.clear();
-        self.diagnostic_grants.insert(
-            observer.name().to_string(),
-            BTreeSet::from(["services".into()]),
-        );
-    }
-
-    /// Add readers on a registered VM for the current observer. Finalization checks
-    /// each ID against that VM's catalog. Logs require their own IDs.
-    pub fn allow_diagnostics<R>(
-        &mut self,
-        target: &VmHandle<R>,
-        readers: &[&str],
-    ) -> Result<(), AuthoringError> {
-        self.check_reference("diagnostics", "target", &target.reference.definition)?;
-        self.grant_readers(target.name().as_str(), readers)
-    }
-
-    /// Add dom0 readers. Each retained console requires its own console-VM ID.
-    pub fn allow_host_diagnostics(&mut self, readers: &[&str]) -> Result<(), AuthoringError> {
-        self.grant_readers("dom0", readers)
-    }
-
-    /// Accumulate exact selections without granting future additions to a catalog.
-    fn grant_readers(&mut self, target: &str, readers: &[&str]) -> Result<(), AuthoringError> {
-        if self.diagnostic_observer.is_none() || readers.is_empty() {
-            return Err(AuthoringError::InvalidDiagnostics {
-                reason: "select an observer and at least one reader".into(),
-            });
-        }
-        self.diagnostic_grants
-            .entry(target.into())
-            .or_default()
-            .extend(readers.iter().map(|id| id.to_string()));
         Ok(())
     }
 

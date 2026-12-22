@@ -1101,6 +1101,12 @@ fn hermit_firewall_parameters_survive_snapshot_validation() {
         parameters
     );
 
+    assert!(matches!(frozen.settings.label, model::Label::Green));
+    assert_eq!(frozen.settings.root_image.0, 0);
+    assert_eq!(frozen.settings.memory.bounds(), (MiB(256), MiB(256)));
+    assert_eq!(frozen.settings.vcpus, 1);
+    assert_eq!(frozen.role.uplink(), Some(network.name()));
+
     assert!(firewall.set_feature(FEATURE, "{}").is_err());
     assert!(
         firewall

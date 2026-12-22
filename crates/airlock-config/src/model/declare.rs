@@ -22,37 +22,24 @@ impl Vm {
         memory: MiB,
         application: HermitApplication,
     ) -> Result<VmHandle<Service, Hermit>, AuthoringError> {
-        Ok(Self::hermit_definition(
-            Self::nixos(name, memory)?,
-            memory,
-            application,
-            None,
-        ))
+        Self::hermit_service(name, memory, application, None)
     }
 
-    /// Convert only a fresh declaration, before references can clone its definition.
-    /// Both native profiles keep Linux volumes, modules and display capabilities absent.
-    fn hermit_definition<R>(
-        mut vm: VmHandle<R>,
+    fn hermit_service(
+        name: &str,
         memory: MiB,
         application: HermitApplication,
         scratch: Option<MiB>,
-    ) -> VmHandle<R, Hermit> {
-        let definition =
-            Rc::get_mut(&mut vm.reference.definition).expect("new declaration has no clones");
-        definition.backend = GuestBackend::Hermit {
-            application,
-            scratch,
-        };
-        let mut settings = definition.settings.get();
-        settings.root_image = MiB(0);
-        settings.memory = Memory::Fixed(memory);
-        settings.vcpus = 1;
-        definition.settings.set(settings);
-        VmHandle {
-            reference: vm.reference,
-            role: PhantomData,
-        }
+    ) -> Result<VmHandle<Service, Hermit>, AuthoringError> {
+        Self::create(
+            name,
+            Role::Service,
+            GuestBackend::Hermit {
+                application,
+                scratch,
+            },
+            VmSettings::native(Label::Khaki, memory),
+        )
     }
 
     /// Declare a Hermit service with one encrypted, nonpersistent scratch disk.
@@ -63,12 +50,7 @@ impl Vm {
         application: HermitApplication,
         scratch: MiB,
     ) -> Result<VmHandle<Service, Hermit>, AuthoringError> {
-        Ok(Self::hermit_definition(
-            Self::nixos(name, memory)?,
-            memory,
-            application,
-            Some(scratch),
-        ))
+        Self::hermit_service(name, memory, application, Some(scratch))
     }
 
     /// Declare the bounded native dual-stack firewall with one explicit upstream.
@@ -77,12 +59,17 @@ impl Vm {
         name: &str,
         uplink: &VmHandle<R, B>,
     ) -> Result<VmHandle<Firewall, Hermit>, AuthoringError> {
-        let vm = Self::hermit_definition(
-            Self::firewall(name, uplink)?,
-            MiB(256),
-            HermitApplication::Firewall,
-            None,
-        );
+        let vm = Self::create(
+            name,
+            Role::Firewall {
+                uplink: uplink.reference.clone(),
+            },
+            GuestBackend::Hermit {
+                application: HermitApplication::Firewall,
+                scratch: None,
+            },
+            VmSettings::native(Label::Green, MiB(256)),
+        )?;
         vm.set_firewall_parameters(FirewallParameters::default())?;
         Ok(vm)
     }
@@ -95,6 +82,16 @@ impl Vm {
         role: Role<VmReference>,
         settings: VmSettings,
     ) -> Result<VmHandle<R>, AuthoringError> {
+        Self::create(name, role, GuestBackend::Nixos, settings)
+    }
+
+    // Choose the backend before sharing the declaration with any other handle.
+    fn create<R, B>(
+        name: &str,
+        role: Role<VmReference>,
+        backend: GuestBackend,
+        settings: VmSettings,
+    ) -> Result<VmHandle<R, B>, AuthoringError> {
         let name = name
             .parse::<VmName>()
             .map_err(|error| AuthoringError::InvalidName {
@@ -104,7 +101,7 @@ impl Vm {
 
         let definition = Rc::new(VmDefinition {
             name,
-            backend: GuestBackend::Nixos,
+            backend,
             role,
             owner: OnceCell::new(),
             settings: Cell::new(settings),
