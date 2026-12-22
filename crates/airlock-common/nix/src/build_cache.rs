@@ -5,19 +5,19 @@
 use crate::{
     admission::{AdmissionReceipt, TransferCounts},
     identity::{GitRevision, GuestName, LockHash, ReviewId},
-    runtime::process,
     store_path::StorePath,
     wire::string_enum,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-    process::Command,
-    time::Duration,
-};
+use std::collections::BTreeMap;
+
+mod inventory;
+
+pub use inventory::{Inventory, Tools};
+
+mod recipes;
 
 mod builders;
 
@@ -94,14 +94,10 @@ impl Request {
                     .all(|(path, size)| self.paths.get(path) == Some(size)),
             "derivation metadata differs from build inventory"
         );
-        let total = self.paths.values().try_fold(0u64, |sum, size| {
+        self.paths.values().try_fold(0u64, |sum, size| {
             airlock_machine_planning::build_publication::charge(self.paths.len(), sum, *size)
                 .context("build inventory exceeds its count or byte limit")
         })?;
-        ensure!(
-            total <= MAX_BYTES,
-            "build publication exceeds transfer budget"
-        );
         Ok(())
     }
 
@@ -298,274 +294,6 @@ impl std::borrow::Borrow<AdmissionReceipt> for BuildPublicationReceipt {
     }
 }
 
-/// Installed Nix adapters; callers choose the existing worker overlay or host store.
-pub struct Tools<'a> {
-    /// Nix command for reading derivations and path metadata.
-    pub nix: &'a str,
-    /// Nix store command for querying registered closures and exporting registrations.
-    pub nix_store: &'a str,
-}
-
-/// Completed-build observations split by their two transfer destinations.
-pub struct Inventory {
-    /// Full reference-complete compilation input closure, admitted directly into the shared pool.
-    pub paths: BTreeMap<StorePath, u64>,
-    /// Original derivation and its source closure, authenticated in dom0 before pool admission.
-    pub metadata: BTreeMap<StorePath, u64>,
-}
-
-impl Tools<'_> {
-    /// Query a completed result's derivation without evaluating or building anything.
-    /// Image registrations may omit the recorded deriver; Nix then locates a retained recipe.
-    /// Ambiguous recipes fail closed before the inventory checks its declared output.
-    pub fn deriver(&self, result: &StorePath) -> Result<StorePath> {
-        let raw = self.run(self.nix_store, &["--query", "--deriver", result.as_str()])?;
-        let recorded = std::str::from_utf8(&raw)?.trim();
-        if recorded != "unknown-deriver" && !recorded.is_empty() {
-            return Ok(recorded.parse()?);
-        }
-
-        let raw = self.run(
-            self.nix_store,
-            &["--query", "--valid-derivers", result.as_str()],
-        )?;
-        let mut recipes = std::str::from_utf8(&raw)?.lines();
-        let derivation = recipes
-            .next()
-            .context("seeded result has no retained recipe")?;
-        ensure!(
-            recipes.next().is_none(),
-            "seeded result has ambiguous retained recipes"
-        );
-        Ok(derivation.parse()?)
-    }
-
-    fn run(&self, program: &str, args: &[&str]) -> Result<Vec<u8>> {
-        Ok(process::run(
-            Command::new(program).args(args),
-            None,
-            Some(Duration::from_secs(120)),
-        )?
-        .checked("query completed build inputs")?)
-    }
-
-    fn query(&self, roots: &[StorePath], options: &[&str]) -> Result<BTreeSet<StorePath>> {
-        let mut result = BTreeSet::new();
-        for chunk in roots.chunks(128) {
-            let mut args = vec!["--query"];
-            args.extend_from_slice(options);
-            args.extend(chunk.iter().map(StorePath::as_str));
-            for line in std::str::from_utf8(&self.run(self.nix_store, &args)?)?.lines() {
-                result.insert(line.parse()?);
-                ensure!(
-                    result.len() <= MAX_PATHS,
-                    "build closure exceeds object limit"
-                );
-            }
-        }
-        Ok(result)
-    }
-
-    /// Read bounded batches of recipes; Nix computes the complete dependency traversal.
-    fn recipes(&self, derivation: &StorePath, result: &StorePath) -> Result<Recipes> {
-        ensure!(
-            self.query(std::slice::from_ref(derivation), &["--outputs"])?
-                .contains(result),
-            "completed result differs from original derivation"
-        );
-        let metadata = self.query(std::slice::from_ref(derivation), &["--requisites"])?;
-        let derivations: Vec<_> = metadata
-            .iter()
-            .filter(|p| p.as_str().ends_with(".drv"))
-            .cloned()
-            .collect();
-        let mut selected = Vec::new();
-        for chunk in derivations.chunks(32) {
-            let mut args = vec![
-                "--extra-experimental-features",
-                "nix-command",
-                "derivation",
-                "show",
-                "--no-pretty",
-            ];
-            args.extend(chunk.iter().map(StorePath::as_str));
-            #[derive(Deserialize)]
-            #[serde(untagged)]
-            enum Derivations {
-                Versioned {
-                    // Nix serialization format version.
-                    version: u64,
-                    // Responses indexed by derivation store path.
-                    derivations: BTreeMap<String, Recipe>,
-                },
-                Legacy(
-                    // Earlier Nix versions return the path map directly.
-                    BTreeMap<String, Recipe>,
-                ),
-            }
-
-            #[derive(Deserialize)]
-            struct Recipe {
-                // Environment of a traditional derivation.
-                env: Option<RecipeMarker>,
-                // Attributes of a structured derivation.
-                #[serde(rename = "structuredAttrs")]
-                structured_attrs: Option<RecipeMarker>,
-            }
-
-            #[derive(Deserialize)]
-            struct RecipeMarker {
-                // Marker emitted only by Airlock's reusable application recipes.
-                #[serde(rename = "AIRLOCK_BUILD_ARTIFACT")]
-                selected: Option<MarkerValue>,
-            }
-
-            #[derive(Deserialize)]
-            #[serde(untagged)]
-            enum MarkerValue {
-                Text(
-                    // The exact string "1" opts in to publication.
-                    String,
-                ),
-                // Other JSON forms do not opt in.
-                Other(serde::de::IgnoredAny),
-            }
-
-            let raw: Derivations = serde_json::from_slice(&self.run(self.nix, &args)?)?;
-            let graph = match raw {
-                Derivations::Versioned {
-                    version,
-                    derivations,
-                } => {
-                    ensure!(version == 4, "unsupported Nix derivation JSON version");
-                    derivations
-                }
-                Derivations::Legacy(derivations) => derivations,
-            };
-            let mut received = BTreeSet::new();
-            for (name, entry) in graph {
-                let path = store_path(&name)?;
-                ensure!(
-                    chunk.contains(&path) && received.insert(path.clone()),
-                    "unexpected Nix derivation response"
-                );
-                if [entry.env, entry.structured_attrs].into_iter().flatten().any(
-                    |marker| matches!(marker.selected, Some(MarkerValue::Text(value)) if value == "1"),
-                ) {
-                    selected.push(path.clone());
-                }
-            }
-            ensure!(
-                received.len() == chunk.len(),
-                "incomplete Nix derivation response"
-            );
-        }
-        ensure!(
-            !selected.is_empty(),
-            "build has no reusable Airlock application recipes"
-        );
-        Ok(Recipes { metadata, selected })
-    }
-
-    /// Read actual NAR sizes from Nix, accepting its supported array/map response forms.
-    pub fn metadata(&self, paths: &BTreeSet<StorePath>) -> Result<BTreeMap<StorePath, u64>> {
-        let ordered: Vec<_> = paths.iter().cloned().collect();
-        let mut result = BTreeMap::new();
-        for chunk in ordered.chunks(128) {
-            let mut args = vec![
-                "--extra-experimental-features",
-                "nix-command",
-                "path-info",
-                "--json",
-            ];
-            args.extend(chunk.iter().map(StorePath::as_str));
-            let raw: crate::path_info::PathInfo<crate::path_info::NarSize> =
-                crate::state::parse_json(&self.run(self.nix, &args)?, Path::new("nix path-info"))?;
-            for (path, value) in raw.into_paths()? {
-                ensure!(chunk.contains(&path), "unexpected Nix metadata path");
-                ensure!(
-                    result.insert(path, value.nar_size).is_none(),
-                    "duplicate Nix metadata path"
-                );
-            }
-        }
-        ensure!(
-            result.keys().cloned().collect::<BTreeSet<_>>() == *paths,
-            "incomplete Nix metadata"
-        );
-        Ok(result)
-    }
-
-    /// Inventory registered objects of the completed build and its selected application recipes.
-    pub fn inventory(&self, derivation: &StorePath, result: &StorePath) -> Result<Inventory> {
-        let recipes = self.recipes(derivation, result)?;
-        let metadata = self.metadata(&recipes.metadata)?;
-        let mut paths = recipes.metadata;
-        paths.extend(self.query(&recipes.selected, &["--requisites", "--include-outputs"])?);
-        ensure!(
-            paths.len() <= MAX_PATHS,
-            "build closure exceeds object limit"
-        );
-        Ok(Inventory {
-            paths: self.metadata(&paths)?,
-            metadata,
-        })
-    }
-
-    /// Verify the first transfer without requiring compiled objects in dom0's own Nix store.
-    /// Allowed package identities come from the original recipes, including target/feature variants.
-    pub fn prepare(&self, request: &Request) -> Result<()> {
-        request.validate()?;
-        let recipes = self.recipes(&request.derivation, &request.result)?;
-        ensure!(
-            self.metadata(&recipes.metadata)? == request.metadata,
-            "imported build recipe metadata differs"
-        );
-        let inputs = self.query(&recipes.selected, &["--requisites"])?;
-        let derivations: Vec<_> = inputs
-            .iter()
-            .filter(|path| path.as_str().ends_with(".drv"))
-            .cloned()
-            .collect();
-        let mut allowed = recipes.metadata;
-        // Nix resolves fixed-output identities even when derivation JSON omits their paths.
-        // This queries declarations; it neither builds nor imports compiled outputs in dom0.
-        allowed.extend(self.query(&derivations, &["--outputs"])?);
-        allowed.extend(inputs);
-        ensure!(
-            request.paths.keys().all(|path| allowed.contains(path)),
-            "publication includes unrelated build objects"
-        );
-        Ok(())
-    }
-
-    /// Preserve Nix's own dump/load representation rather than inventing a registration encoder.
-    pub fn registration(&self, paths: &BTreeMap<StorePath, u64>) -> Result<String> {
-        let ordered: Vec<_> = paths.keys().collect();
-        let mut registration = String::new();
-        for chunk in ordered.chunks(128) {
-            let mut args = vec!["--dump-db"];
-            args.extend(chunk.iter().map(|path| path.as_str()));
-            registration.push_str(std::str::from_utf8(&self.run(self.nix_store, &args)?)?);
-            ensure!(
-                registration.len() <= 64 * 1024 * 1024,
-                "build registration exceeds limit"
-            );
-        }
-        Ok(registration)
-    }
-}
-
-/// Nix JSON v4 uses store basenames; earlier supported output uses absolute store paths.
-fn store_path(value: &str) -> Result<StorePath> {
-    Ok(if value.starts_with("/nix/store/") {
-        value.to_owned()
-    } else {
-        format!("/nix/store/{value}")
-    }
-    .parse()?)
-}
-
 /// Hash the unchanged upstream registration representation with the existing digest library.
 pub fn registration_hash(registration: &str) -> Result<LockHash> {
     Ok(format!(
@@ -573,12 +301,4 @@ pub fn registration_hash(registration: &str) -> Result<LockHash> {
         digest = Sha256::digest(registration.as_bytes())
     )
     .parse()?)
-}
-
-/// Recipe observations, not authority to publish their declared outputs.
-struct Recipes {
-    // Complete registered derivation/source closure returned by Nix.
-    metadata: BTreeSet<StorePath>,
-    // Actual marked application recipes inside that closure.
-    selected: Vec<StorePath>,
 }

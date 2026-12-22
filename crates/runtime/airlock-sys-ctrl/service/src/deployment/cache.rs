@@ -124,7 +124,13 @@ fn publication_request(
             (request, None)
         }
         None => {
-            let (request, registration) = inventory(grant, result)?;
+            let (request, registration) = TOOLS
+                .publication_request(grant.header(), grant.id(), result)
+                .map_err(|error| {
+                    Error::Message(format!(
+                        "build completed; publication inventory failed: {error:#}"
+                    ))
+                })?;
             (request, Some(registration))
         }
     };
@@ -228,40 +234,6 @@ fn record_transfer<T>(
             Err(error)
         }
     }
-}
-
-/// Freeze the actual Nix result's reusable inputs once, after source approval.
-fn inventory(grant: &Grant, result: &StorePath) -> Result<(Request, String)> {
-    let derivation = TOOLS.deriver(result).map_err(|error| {
-        Error::Message(format!(
-            "build completed; publication inventory failed: {error:#}"
-        ))
-    })?;
-    let inventory = TOOLS.inventory(&derivation, result).map_err(|error| {
-        Error::Message(format!(
-            "build completed; publication inventory failed: {error:#}"
-        ))
-    })?;
-    let registration = TOOLS.registration(&inventory.paths).map_err(|error| {
-        Error::Message(format!(
-            "build completed; Nix registration failed: {error:#}"
-        ))
-    })?;
-    let registration_sha256 = airlock_nix_core::build_cache::registration_hash(&registration)
-        .map_err(|error| Error::Message(format!("build registration identity: {error:#}")))?;
-    let request = Request {
-        schema: SCHEMA.into(),
-        review_authorization: grant.id().clone(),
-        revision: grant.header().revision.clone(),
-        lock_hash: grant.header().lock_hash.clone(),
-        target: grant.header().target.clone(),
-        result: result.clone(),
-        derivation,
-        paths: inventory.paths,
-        metadata: inventory.metadata,
-        registration_sha256,
-    };
-    Ok((request, registration))
 }
 
 #[cfg(test)]
