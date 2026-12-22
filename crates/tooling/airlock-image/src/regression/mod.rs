@@ -258,13 +258,23 @@ fn usb_result_discovery_stays_within_its_store_output() -> Result<()> {
     let image = output.join("seed.img");
     fs::write(&image, b"fixture")?;
     let link = temporary.path().join("result");
-    symlink(logical, &link)?;
-    assert_eq!(usb::result_image(&link, Some(&root))?, image);
+    symlink(&logical, &link)?;
+    let mut publication = usb::image::Publication::open(&link, Some(&root))?;
+    assert_eq!(publication.path, image);
+    assert_eq!(publication.output, logical);
     fs::remove_file(&image)?;
     let outside = temporary.path().join("outside.img");
     fs::write(&outside, b"outside")?;
-    symlink(outside, image)?;
-    assert!(usb::result_image(&link, Some(&root)).is_err());
+    symlink(&outside, image)?;
+    assert!(usb::image::Publication::open(&link, Some(&root)).is_err());
+    fs::remove_file(&link)?;
+    let redirect = format!("/nix/store/{hash}-redirect.img", hash = "b".repeat(32));
+    symlink(&outside, root.join(redirect.trim_start_matches('/')))?;
+    symlink(&redirect, &link)?;
+    assert!(usb::image::Publication::open(&link, Some(&root)).is_err());
+    fs::remove_file(&link)?;
+    symlink("outside.img", &link)?;
+    assert_eq!(std::io::read_to_string(&mut publication.file)?, "fixture");
     Ok(())
 }
 

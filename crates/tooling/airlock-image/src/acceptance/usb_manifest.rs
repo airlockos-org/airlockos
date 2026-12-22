@@ -48,7 +48,7 @@ pub(super) fn capture<'a>(
         .context("prepared source root")?;
     let root = &inputs.source_store_root;
     let directory = physical(root, output.as_str())?;
-    let image = result_image(&directory, None)?;
+    let image = result_image(&directory)?;
     let relative = image
         .strip_prefix(&directory)
         .context("image outside selected output")?;

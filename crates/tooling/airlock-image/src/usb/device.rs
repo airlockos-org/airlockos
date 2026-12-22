@@ -4,10 +4,11 @@ use crate::support::{output, root_only, run};
 use airlock_provisioning_core as verified;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::BTreeMap,
     fmt,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     os::fd::AsRawFd,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
@@ -42,11 +43,7 @@ pub struct UsbTarget {
 impl UsbTarget {
     /// Resolve one attached USB disk without opening it for writing or changing its mounts.
     pub(super) fn inspect(serial: &str) -> Result<Self> {
-        let disk = inspect(&select(serial)?, false)?;
-        ensure!(
-            disk.serial.as_deref() == Some(serial),
-            "USB serial changed during selection"
-        );
+        let (_, disk) = selected(serial)?;
         disk.target()
     }
 }
@@ -348,7 +345,17 @@ pub(super) fn opened(file: &File) -> Result<verified::OpenedDisk> {
     })
 }
 
-pub(crate) fn select(serial: &str) -> Result<PathBuf> {
+pub(super) fn selected(serial: &str) -> Result<(PathBuf, Disk)> {
+    let by_id = select(serial)?;
+    let disk = inspect(&by_id, false)?;
+    ensure!(
+        disk.serial.as_deref() == Some(serial),
+        "USB serial changed during selection"
+    );
+    Ok((by_id, disk))
+}
+
+fn select(serial: &str) -> Result<PathBuf> {
     ensure!(!serial.trim().is_empty(), "Supply a non-empty USB serial.");
     let inventory = disks()?;
 
@@ -382,6 +389,29 @@ pub(crate) fn select(serial: &str) -> Result<PathBuf> {
         matches.len()
     );
     matches.into_values().next().context("missing selected USB")
+}
+
+/// Open only a freshly checked unused incarnation, without following a device symlink.
+pub(super) fn writer(by_id: &Path, info: &Disk) -> Result<File> {
+    let again = checked(by_id)?;
+    info.same_disk(&again)?;
+    let before = fs::metadata(&info.name)?;
+    ensure!(
+        before.file_type().is_block_device(),
+        "USB disappeared before opening"
+    );
+    let destination = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags((rustix::fs::OFlags::EXCL | rustix::fs::OFlags::NOFOLLOW).bits() as i32)
+        .open(&info.name)?;
+    ensure!(
+        destination.metadata()?.file_type().is_block_device()
+            && destination.metadata()?.rdev() == before.rdev(),
+        "USB device changed while opening."
+    );
+
+    Ok(destination)
 }
 
 pub(crate) fn unmount(device: &Path, selected: &Disk) -> Result<()> {

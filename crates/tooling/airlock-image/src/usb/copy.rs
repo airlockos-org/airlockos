@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{File, Metadata},
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -39,6 +39,12 @@ fn version(metadata: &Metadata) -> verified::ImageVersion {
     }
 }
 
+pub(super) fn has_gpt(file: &File) -> Result<bool> {
+    let mut header = [0; 8];
+    file.read_exact_at(&mut header, 512)?;
+    Ok(&header == b"EFI PART")
+}
+
 /// Pinned source descriptor and the evidence obtained by hashing that exact file.
 pub(super) struct CheckedSource {
     // Opened source, never reopened by pathname for copying.
@@ -55,9 +61,7 @@ impl CheckedSource {
         publication: Option<String>,
         authority: &verified::Authority,
     ) -> Result<Self> {
-        file.seek(SeekFrom::Start(512))?;
-        let mut header = [0; 8];
-        file.read_exact(&mut header)?;
+        let gpt = has_gpt(&file)?;
         file.rewind()?;
         let mut hash = Sha256::new();
         let mut bytes = vec![0; CHUNK];
@@ -76,7 +80,7 @@ impl CheckedSource {
             digest,
             publication,
             after.is_file(),
-            &header == b"EFI PART",
+            gpt,
         )
         .context(
             "image changed while hashing, is not a regular GPT image, or has an invalid digest",
