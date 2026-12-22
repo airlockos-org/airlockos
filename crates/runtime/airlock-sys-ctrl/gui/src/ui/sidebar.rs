@@ -47,213 +47,266 @@ impl Controller {
             .resizable(true)
             .frame(egui::Frame::new().fill(PANEL).inner_margin(14.0))
             .show(ctx, |ui| {
-                let all_rows =
-                    self.file_tree
-                        .rows(&self.review.files, &self.filter, &BTreeSet::new());
-                let matching: Vec<_> = all_rows
-                    .iter()
-                    .filter_map(|row| match row.kind {
-                        RowKind::File { index } => Some(index),
-                        _ => None,
-                    })
-                    .collect();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Changed files").strong().size(15.0));
-                    let count = if self.filter.trim().is_empty() {
-                        self.review.files.len().to_string()
-                    } else {
-                        format!("{matching} / {total}", matching = matching.len(), total = self.review.files.len())
-                    };
-                    ui.label(RichText::new(count).size(12.0).color(MUTED));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let removed: usize =
-                            self.review.files.iter().map(|file| file.deletions).sum();
-                        let added: usize =
-                            self.review.files.iter().map(|file| file.additions).sum();
-                        ui.label(
-                            RichText::new(format!("−{removed}"))
-                                .monospace()
-                                .size(11.0)
-                                .color(RED),
-                        );
-                        ui.label(
-                            RichText::new(format!("+{added}"))
-                                .monospace()
-                                .size(11.0)
-                                .color(GREEN),
-                        );
-                    });
-                });
-
-                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let clear_width = icons::BUTTON_SIZE;
-                    let margin = egui::Margin::symmetric(10, 8);
-                    let text_width = (ui.available_width() - clear_width - ui.spacing().item_spacing.x - margin.sum().x).max(40.0);
-                    let filter_id = ui.make_persistent_id("file-filter");
-                    let previous_cursor = egui::TextEdit::load_state(ui.ctx(), filter_id)
-                        .and_then(|state| state.cursor.char_range());
-                    let mut filter = egui::TextEdit::singleline(&mut self.filter)
-                            .id(filter_id)
-                            .hint_text("Find a file or folder…")
-                            .margin(margin)
-                            .min_size(Vec2::new(0.0, 36.0))
-                            .vertical_align(egui::Align::Center)
-                            .desired_width(text_width)
-                            .show(ui);
-                    self.filter_has_focus = filter.response.has_focus();
-                    if filter.response.contains_pointer() && ui.input(|input| input.pointer.secondary_pressed()) {
-                        filter.state.cursor.set_char_range(previous_cursor);
-                        filter.state.clone().store(ui.ctx(), filter_id);
-                    }
-                    selection::text_edit_menu(&mut filter, &self.filter, true);
-                    if icons::button(ui, Icon::Clear, "Clear file filter", !self.filter.is_empty()).clicked()
-                    {
-                        self.filter.clear();
-                    }
-                });
-
-                icons::row(ui, |ui| {
-                    let searching = !self.filter.trim().is_empty();
-                    if icons::button(ui, Icon::CollapseAll, "Collapse all folders", !searching).clicked()
-                    {
-                        self.collapsed_folders = all_rows
-                            .iter()
-                            .filter_map(|row| match row.kind {
-                                RowKind::Folder { .. } => Some(row.path.clone()),
-                                _ => None,
-                            })
-                            .collect();
-                    }
-                    if icons::button(ui, Icon::ExpandAll, "Expand all folders", !searching).clicked()
-                    {
-                        self.collapsed_folders.clear();
-                    }
-                });
-                ui.add_space(6.0);
-
-                let visible =
-                    self.file_tree
-                        .rows(&self.review.files, &self.filter, &self.collapsed_folders);
-                let mut select = None;
-                let mut navigate = None;
-                let tree_height = (ui.available_height() - icons::BUTTON_SIZE - 28.0).max(100.0);
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    if visible.is_empty() {
-                        ui.add_space(18.0);
-                        ui.label(
-                            RichText::new(if self.review.files.is_empty() {
-                                "No changed files."
-                            } else {
-                                "No files match this filter."
-                            })
-                            .color(MUTED),
-                        );
-                    }
-
-                    let mut scroll = egui::ScrollArea::vertical()
-                        .id_salt("file-tree")
-                        .auto_shrink([false, false])
-                        .max_height(tree_height);
-                    if self.scroll_to_selection {
-                        if let Some(position) = visible.iter().position(|row| matches!(row.kind, RowKind::File { index } if index == self.selected)) {
-                            scroll = scroll.vertical_scroll_offset((position as f32 * 29.0 - tree_height / 2.0).max(0.0));
-                        }
-                        self.scroll_to_selection = false;
-                    }
-                    scroll.show_rows(ui, 29.0, visible.len(), |ui, range| {
-                            for index in range {
-                                let row = &visible[index];
-                                let response = tree_row(ui, row, &self.review.files, self.selected);
-                                if response.clicked() {
-                                    response.request_focus();
-                                }
-                                let activated = response.clicked()
-                                    || response.has_focus()
-                                        && ui.input(|input| {
-                                            input.key_pressed(egui::Key::Enter)
-                                                || input.key_pressed(egui::Key::Space)
-                                        });
-                                if response.has_focus() {
-                                    if ui.input(|input| input.key_pressed(egui::Key::ArrowDown)) {
-                                        navigate = Some(true);
-                                    }
-                                    if ui.input(|input| input.key_pressed(egui::Key::ArrowUp)) {
-                                        navigate = Some(false);
-                                    }
-                                }
-                                if activated {
-                                    match row.kind {
-                                        RowKind::File { index } => select = Some(index),
-                                        RowKind::Folder { open, .. }
-                                            if self.filter.trim().is_empty() =>
-                                        {
-                                            if open {
-                                                self.collapsed_folders.insert(row.path.clone());
-                                            } else {
-                                                self.collapsed_folders.remove(&row.path);
-                                            }
-                                        }
-                                        _ => (),
-                                    }
-                                }
-                            }
-                        });
-                });
-
-                ui.separator();
-                icons::row(ui, |ui| {
-                    let position = matching.iter().position(|index| *index == self.selected);
-                    ui.label(
-                        RichText::new(
-                            position
-                                .map(|position| format!("{number} of {count}", number = position + 1, count = matching.len()))
-                                .unwrap_or_else(|| "No selection in filter".into()),
-                        )
-                        .size(11.0)
-                        .color(MUTED),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icons::button(ui, Icon::Next, "Next changed file",
-                                !matching.is_empty()
-                                    && position
-                                        .is_none_or(|position| position + 1 < matching.len()),
-                            ).clicked()
-                        {
-                            navigate = Some(true);
-                        }
-                        if icons::button(ui, Icon::Previous, "Previous changed file",
-                                !matching.is_empty()
-                                    && position.is_none_or(|position| position > 0),
-                            ).clicked()
-                        {
-                            navigate = Some(false);
-                        }
-                    });
-
-                    if let Some(forward) = navigate {
-                        let position = match (forward, position) {
-                            (true, Some(position)) => {
-                                (position + 1).min(matching.len().saturating_sub(1))
-                            }
-                            (false, Some(position)) => position.saturating_sub(1),
-                            (true, None) => 0,
-                            (false, None) => matching.len().saturating_sub(1),
-                        };
-                        select = matching.get(position).copied();
-                    }
-                });
-
-                if let Some(index) = select {
+                self.file_tree.filter(&self.review.files, &self.filter);
+                self.summary(ui);
+                self.filter_box(ui);
+                self.file_tree.filter(&self.review.files, &self.filter);
+                self.folder_controls(ui);
+                let row_action = self.file_rows(ui);
+                let navigation = self.navigation(ui).or(row_action);
+                if let Some(action) = navigation
+                    && let Some(index) = action.resolve(self.file_tree.matching(), self.selected)
+                {
                     self.file_tree
                         .reveal(&self.review.files, index, &mut self.collapsed_folders);
                     self.select_file(index);
-                    if navigate.is_some() {
+                    if !matches!(action, Navigation::Select(_)) {
                         self.scroll_to_selection = true;
-                        ctx.memory_mut(|memory| memory.request_focus(tree_id(&self.review.files[index].path)));
+                        ctx.memory_mut(|memory| {
+                            memory.request_focus(tree_id(&self.review.files[index].path))
+                        });
                     }
                 }
             });
+    }
+
+    fn summary(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Changed files").strong().size(15.0));
+            let count = if self.filter.trim().is_empty() {
+                self.review.files.len().to_string()
+            } else {
+                format!(
+                    "{matching} / {total}",
+                    matching = self.file_tree.matching().len(),
+                    total = self.review.files.len()
+                )
+            };
+            ui.label(RichText::new(count).size(12.0).color(MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let removed: usize = self.review.files.iter().map(|file| file.deletions).sum();
+                let added: usize = self.review.files.iter().map(|file| file.additions).sum();
+                ui.label(
+                    RichText::new(format!("−{removed}"))
+                        .monospace()
+                        .size(11.0)
+                        .color(RED),
+                );
+                ui.label(
+                    RichText::new(format!("+{added}"))
+                        .monospace()
+                        .size(11.0)
+                        .color(GREEN),
+                );
+            });
+        });
+    }
+
+    fn filter_box(&mut self, ui: &mut egui::Ui) {
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 36.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let clear_width = icons::BUTTON_SIZE;
+                let margin = egui::Margin::symmetric(10, 8);
+                let text_width = (ui.available_width()
+                    - clear_width
+                    - ui.spacing().item_spacing.x
+                    - margin.sum().x)
+                    .max(40.0);
+                let filter_id = ui.make_persistent_id("file-filter");
+                let previous_cursor = egui::TextEdit::load_state(ui.ctx(), filter_id)
+                    .and_then(|state| state.cursor.char_range());
+                let mut filter = egui::TextEdit::singleline(&mut self.filter)
+                    .id(filter_id)
+                    .hint_text("Find a file or folder…")
+                    .margin(margin)
+                    .min_size(Vec2::new(0.0, 36.0))
+                    .vertical_align(egui::Align::Center)
+                    .desired_width(text_width)
+                    .show(ui);
+                self.filter_has_focus = filter.response.has_focus();
+                if filter.response.contains_pointer()
+                    && ui.input(|input| input.pointer.secondary_pressed())
+                {
+                    filter.state.cursor.set_char_range(previous_cursor);
+                    filter.state.clone().store(ui.ctx(), filter_id);
+                }
+                selection::text_edit_menu(&mut filter, &self.filter, true);
+                if icons::button(
+                    ui,
+                    Icon::Clear,
+                    "Clear file filter",
+                    !self.filter.is_empty(),
+                )
+                .clicked()
+                {
+                    self.filter.clear();
+                }
+            },
+        );
+    }
+
+    fn folder_controls(&mut self, ui: &mut egui::Ui) {
+        icons::row(ui, |ui| {
+            let searching = !self.filter.trim().is_empty();
+            if icons::button(ui, Icon::CollapseAll, "Collapse all folders", !searching).clicked() {
+                self.collapsed_folders = self.file_tree.folders();
+            }
+            if icons::button(ui, Icon::ExpandAll, "Expand all folders", !searching).clicked() {
+                self.collapsed_folders.clear();
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    fn file_rows(&mut self, ui: &mut egui::Ui) -> Option<Navigation> {
+        let visible = self.file_tree.visible(&self.collapsed_folders);
+        let mut navigate = None;
+        let tree_height = (ui.available_height() - icons::BUTTON_SIZE - 28.0).max(100.0);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if visible.is_empty() {
+                ui.add_space(18.0);
+                ui.label(
+                    RichText::new(if self.review.files.is_empty() {
+                        "No changed files."
+                    } else {
+                        "No files match this filter."
+                    })
+                    .color(MUTED),
+                );
+            }
+
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt("file-tree")
+                .auto_shrink([false, false])
+                .max_height(tree_height);
+            if self.scroll_to_selection {
+                if let Some(position) = visible.iter().position(
+                    |row| matches!(row.kind, RowKind::File { index } if index == self.selected),
+                ) {
+                    scroll = scroll.vertical_scroll_offset(
+                        (position as f32 * ROW_HEIGHT - tree_height / 2.0).max(0.0),
+                    );
+                }
+                self.scroll_to_selection = false;
+            }
+            scroll.show_rows(ui, ROW_HEIGHT, visible.len(), |ui, range| {
+                for index in range {
+                    let row = visible[index];
+                    let response = tree_row(ui, row, &self.review.files, self.selected);
+                    if response.clicked() {
+                        response.request_focus();
+                    }
+                    let activated = response.clicked()
+                        || response.has_focus()
+                            && ui.input(|input| {
+                                input.key_pressed(egui::Key::Enter)
+                                    || input.key_pressed(egui::Key::Space)
+                            });
+                    if response.has_focus() {
+                        if ui.input(|input| input.key_pressed(egui::Key::ArrowDown)) {
+                            navigate = Some(Navigation::Next);
+                        }
+                        if ui.input(|input| input.key_pressed(egui::Key::ArrowUp)) {
+                            navigate = Some(Navigation::Previous);
+                        }
+                    }
+                    if activated {
+                        match row.kind {
+                            RowKind::File { index } => navigate = Some(Navigation::Select(index)),
+                            RowKind::Folder { open, .. } if self.filter.trim().is_empty() => {
+                                if open {
+                                    self.collapsed_folders.insert(row.path.clone());
+                                } else {
+                                    self.collapsed_folders.remove(&row.path);
+                                }
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+            });
+        });
+
+        navigate
+    }
+
+    fn navigation(&self, ui: &mut egui::Ui) -> Option<Navigation> {
+        let mut navigate = None;
+        let matching = self.file_tree.matching();
+        ui.separator();
+        icons::row(ui, |ui| {
+            let position = matching.iter().position(|index| *index == self.selected);
+            ui.label(
+                RichText::new(
+                    position
+                        .map(|position| {
+                            format!(
+                                "{number} of {count}",
+                                number = position + 1,
+                                count = matching.len()
+                            )
+                        })
+                        .unwrap_or_else(|| "No selection in filter".into()),
+                )
+                .size(11.0)
+                .color(MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::button(
+                    ui,
+                    Icon::Next,
+                    "Next changed file",
+                    !matching.is_empty()
+                        && position.is_none_or(|position| position + 1 < matching.len()),
+                )
+                .clicked()
+                {
+                    navigate = Some(Navigation::Next);
+                }
+                if icons::button(
+                    ui,
+                    Icon::Previous,
+                    "Previous changed file",
+                    !matching.is_empty() && position.is_none_or(|position| position > 0),
+                )
+                .clicked()
+                {
+                    navigate = Some(Navigation::Previous);
+                }
+            });
+        });
+        navigate
+    }
+}
+
+const ROW_HEIGHT: f32 = 29.0;
+
+#[derive(Clone, Copy)]
+enum Navigation {
+    Select(
+        /// Original review index of an activated file row.
+        usize,
+    ),
+    Next,
+    Previous,
+}
+
+impl Navigation {
+    fn resolve(self, matching: &[usize], selected: usize) -> Option<usize> {
+        if let Self::Select(index) = self {
+            return Some(index);
+        }
+        let current = matching.iter().position(|index| *index == selected);
+        let last = matching.len().checked_sub(1)?;
+        let next = if matches!(self, Self::Next) {
+            current.map_or(0, |index| (index + 1).min(last))
+        } else {
+            current.map_or(last, |index| index.saturating_sub(1))
+        };
+        Some(matching[next])
     }
 }
 
@@ -264,7 +317,7 @@ fn tree_row(
     selected: usize,
 ) -> egui::Response {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 29.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), egui::Sense::hover());
     let response = ui
         .interact(
             rect,
@@ -323,115 +376,12 @@ fn tree_row(
     let text_left = center.x + 30.0;
     let reserved = match row.kind {
         RowKind::Folder { open, count } => {
-            let offsets = if open {
-                [
-                    Vec2::new(-3.0, -2.0),
-                    Vec2::new(0.0, 1.0),
-                    Vec2::new(3.0, -2.0),
-                ]
-            } else {
-                [
-                    Vec2::new(-1.0, -3.0),
-                    Vec2::new(2.0, 0.0),
-                    Vec2::new(-1.0, 3.0),
-                ]
-            };
-            ui.painter().add(egui::Shape::line(
-                offsets.into_iter().map(|offset| center + offset).collect(),
-                Stroke::new(1.3_f32, MUTED),
-            ));
-            let origin = center + Vec2::new(10.0, -6.0);
-            let outline = [
-                (0.0, 1.0),
-                (5.0, 1.0),
-                (7.0, 3.0),
-                (14.0, 3.0),
-                (14.0, 12.0),
-                (0.0, 12.0),
-                (0.0, 1.0),
-            ];
-            ui.painter().add(egui::Shape::line(
-                outline
-                    .into_iter()
-                    .map(|(x, y)| origin + Vec2::new(x, y))
-                    .collect(),
-                Stroke::new(1.1_f32, BRAND),
-            ));
-            ui.painter().text(
-                rect.right_center() - Vec2::new(8.0, 0.0),
-                egui::Align2::RIGHT_CENTER,
-                count.to_string(),
-                FontId::proportional(11.0),
-                MUTED,
-            );
+            folder_icon(ui, rect, center, open, count);
             34.0
         }
         RowKind::File { index } => {
             let file = &files[index];
-            let origin = center + Vec2::new(12.0, -6.0);
-            let outline = [
-                (0.0, 0.0),
-                (7.0, 0.0),
-                (11.0, 4.0),
-                (11.0, 13.0),
-                (0.0, 13.0),
-                (0.0, 0.0),
-            ];
-            ui.painter().add(egui::Shape::line(
-                outline
-                    .into_iter()
-                    .map(|(x, y)| origin + Vec2::new(x, y))
-                    .collect(),
-                Stroke::new(1.0_f32, MUTED),
-            ));
-            ui.painter().add(egui::Shape::line(
-                vec![
-                    origin + Vec2::new(7.0, 0.0),
-                    origin + Vec2::new(7.0, 4.0),
-                    origin + Vec2::new(11.0, 4.0),
-                ],
-                Stroke::new(1.0_f32, MUTED),
-            ));
-            let (status, color) = match file.status.as_str() {
-                "Added" => ("A", GREEN),
-                "Deleted" => ("D", RED),
-                _ => ("M", ACCENT),
-            };
-            let right = rect.right_center() - Vec2::new(8.0, 0.0);
-            let font = FontId::monospace(11.0);
-            if file.opaque.is_some() {
-                ui.painter()
-                    .text(right, egui::Align2::RIGHT_CENTER, "!", font, RED);
-            } else if file.additions == 0 && file.deletions == 0 {
-                ui.painter()
-                    .text(right, egui::Align2::RIGHT_CENTER, "mode", font, MUTED);
-            } else {
-                if file.additions > 0 {
-                    ui.painter().text(
-                        right - Vec2::new(37.0, 0.0),
-                        egui::Align2::RIGHT_CENTER,
-                        format!("+{count}", count = compact_count(file.additions)),
-                        font.clone(),
-                        GREEN,
-                    );
-                }
-                if file.deletions > 0 {
-                    ui.painter().text(
-                        right,
-                        egui::Align2::RIGHT_CENTER,
-                        format!("−{count}", count = compact_count(file.deletions)),
-                        font,
-                        RED,
-                    );
-                }
-            }
-            ui.painter().text(
-                right - Vec2::new(82.0, 0.0),
-                egui::Align2::RIGHT_CENTER,
-                status,
-                FontId::monospace(11.0),
-                color,
-            );
+            file_icon(ui, rect, center, file);
             108.0
         }
     };
@@ -452,6 +402,121 @@ fn tree_row(
         FOREGROUND,
     );
 
+    row_menu(row, files, response)
+}
+
+fn folder_icon(ui: &egui::Ui, rect: egui::Rect, center: egui::Pos2, open: bool, count: usize) {
+    let offsets = if open {
+        [
+            Vec2::new(-3.0, -2.0),
+            Vec2::new(0.0, 1.0),
+            Vec2::new(3.0, -2.0),
+        ]
+    } else {
+        [
+            Vec2::new(-1.0, -3.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(-1.0, 3.0),
+        ]
+    };
+    ui.painter().add(egui::Shape::line(
+        offsets.into_iter().map(|offset| center + offset).collect(),
+        Stroke::new(1.3_f32, MUTED),
+    ));
+    let origin = center + Vec2::new(10.0, -6.0);
+    let outline = [
+        (0.0, 1.0),
+        (5.0, 1.0),
+        (7.0, 3.0),
+        (14.0, 3.0),
+        (14.0, 12.0),
+        (0.0, 12.0),
+        (0.0, 1.0),
+    ];
+    ui.painter().add(egui::Shape::line(
+        outline
+            .into_iter()
+            .map(|(x, y)| origin + Vec2::new(x, y))
+            .collect(),
+        Stroke::new(1.1_f32, BRAND),
+    ));
+    ui.painter().text(
+        rect.right_center() - Vec2::new(8.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        count.to_string(),
+        FontId::proportional(11.0),
+        MUTED,
+    );
+}
+
+fn file_icon(ui: &egui::Ui, rect: egui::Rect, center: egui::Pos2, file: &FileChange) {
+    let origin = center + Vec2::new(12.0, -6.0);
+    let outline = [
+        (0.0, 0.0),
+        (7.0, 0.0),
+        (11.0, 4.0),
+        (11.0, 13.0),
+        (0.0, 13.0),
+        (0.0, 0.0),
+    ];
+    ui.painter().add(egui::Shape::line(
+        outline
+            .into_iter()
+            .map(|(x, y)| origin + Vec2::new(x, y))
+            .collect(),
+        Stroke::new(1.0_f32, MUTED),
+    ));
+    ui.painter().add(egui::Shape::line(
+        vec![
+            origin + Vec2::new(7.0, 0.0),
+            origin + Vec2::new(7.0, 4.0),
+            origin + Vec2::new(11.0, 4.0),
+        ],
+        Stroke::new(1.0_f32, MUTED),
+    ));
+    let (status, color) = match file.status.as_str() {
+        "Added" => ("A", GREEN),
+        "Deleted" => ("D", RED),
+        _ => ("M", ACCENT),
+    };
+    let right = rect.right_center() - Vec2::new(8.0, 0.0);
+    let font = FontId::monospace(11.0);
+    if file.opaque.is_some() {
+        ui.painter()
+            .text(right, egui::Align2::RIGHT_CENTER, "!", font, RED);
+    } else if file.additions == 0 && file.deletions == 0 {
+        ui.painter()
+            .text(right, egui::Align2::RIGHT_CENTER, "mode", font, MUTED);
+    } else {
+        if file.additions > 0 {
+            ui.painter().text(
+                right - Vec2::new(37.0, 0.0),
+                egui::Align2::RIGHT_CENTER,
+                format!("+{count}", count = compact_count(file.additions)),
+                font.clone(),
+                GREEN,
+            );
+        }
+        if file.deletions > 0 {
+            ui.painter().text(
+                right,
+                egui::Align2::RIGHT_CENTER,
+                format!("−{count}", count = compact_count(file.deletions)),
+                font,
+                RED,
+            );
+        }
+    }
+    ui.painter().text(
+        right - Vec2::new(82.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        status,
+        FontId::monospace(11.0),
+        color,
+    );
+}
+
+fn row_menu(row: &TreeRow, files: &[FileChange], response: egui::Response) -> egui::Response {
     let tooltip = match row.kind {
         RowKind::Folder { count, .. } => {
             format!(
@@ -514,5 +579,20 @@ fn compact_count(count: usize) -> String {
         format!("{count:.1}k", count = count as f32 / 1000.0)
     } else {
         count.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Navigation::{Next, Previous};
+
+    #[test]
+    fn navigation_enters_filtered_results_from_either_end_and_stops_at_boundaries() {
+        let matching = [4, 1, 3];
+        assert_eq!(Next.resolve(&matching, 0), Some(4));
+        assert_eq!(Previous.resolve(&matching, 0), Some(3));
+        assert_eq!(Next.resolve(&matching, 3), Some(3));
+        assert_eq!(Previous.resolve(&matching, 4), Some(4));
+        assert_eq!(Next.resolve(&[], 0), None);
     }
 }
