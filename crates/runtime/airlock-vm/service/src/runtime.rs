@@ -5,9 +5,9 @@ mod workspace;
 
 use airlock_nix_core::{
     configuration::{ConfigurationInputs, INPUT_NAMES},
-    runtime::process,
     state,
 };
+use airlock_vm_service::support;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use std::{
@@ -122,12 +122,11 @@ enum Action {
 
 /// Capture one small upstream command without unbounded inherited pipes.
 fn text(command: &mut Command) -> Result<String> {
-    Ok(String::from_utf8(
-        process::run(command, None, Some(Duration::from_secs(120)))?
-            .checked("guest runtime helper")?,
-    )?
-    .trim_end_matches('\n')
-    .into())
+    Ok(
+        String::from_utf8(support::run(command, None, Duration::from_secs(120))?.checked()?)?
+            .trim_end_matches('\n')
+            .into(),
+    )
 }
 
 /// Preserve a failing command's status rather than masking it with later setup.

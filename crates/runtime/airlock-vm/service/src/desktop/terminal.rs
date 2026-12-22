@@ -130,7 +130,11 @@ impl Handler {
                 && (args.is_empty() || (args.len() == 1 && args[0].is_empty())),
             "this service accepts no arguments"
         );
-        let identity = Command::new(id).arg("-un").output()?;
+        let identity = airlock_vm_service::support::run(
+            Command::new(id).arg("-un"),
+            None,
+            Duration::from_secs(30),
+        )?;
         ensure!(
             identity.status.success() && String::from_utf8(identity.stdout)?.trim() == user,
             "unexpected dom0 execution user"

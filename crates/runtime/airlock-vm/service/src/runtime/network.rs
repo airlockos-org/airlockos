@@ -1,7 +1,7 @@
 //! Local guest network reconciliation and bounded enrollment operations.
 
 use super::{run, text};
-use airlock_nix_core::runtime::process;
+use airlock_vm_service::support;
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
@@ -70,10 +70,10 @@ fn enroll_tailscale() -> Result<()> {
         "No network route in this VM. Check sys-net and sys-firewall, then retry."
     );
     ensure!(
-        process::run(
+        support::run(
             Command::new("getent").args(["ahostsv4", "controlplane.tailscale.com"]),
             None,
-            Some(Duration::from_secs(5))
+            Duration::from_secs(5)
         )?
         .status
         .success(),

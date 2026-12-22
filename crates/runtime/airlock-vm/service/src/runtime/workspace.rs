@@ -1,7 +1,7 @@
 //! Initialize a guest checkout without replacing user guidance or effective Git settings.
 
 use super::run;
-use airlock_nix_core::runtime::process;
+use airlock_vm_service::support;
 use anyhow::{Result, ensure};
 use clap::Args;
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command, time::Duration};
@@ -81,13 +81,13 @@ impl GitIdentity {
             ("user.name", "Airlock User"),
             ("user.email", "user@airlock.invalid"),
         ] {
-            let result = process::run(
+            let result = support::run(
                 Command::new("git")
                     .arg("-C")
                     .arg(&repo)
                     .args(["config", "--get", key]),
                 None,
-                Some(Duration::from_secs(30)),
+                Duration::from_secs(30),
             )?;
             match result.status.code() {
                 Some(0) => {
@@ -97,7 +97,7 @@ impl GitIdentity {
                 }
                 Some(1) => {}
                 _ => {
-                    result.checked("read effective Git identity")?;
+                    result.checked()?;
                     anyhow::bail!("unexpected Git identity status");
                 }
             }
