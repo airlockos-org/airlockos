@@ -1,6 +1,8 @@
 //! Compose the physical GNOME display and the existing nested Qubes display relay.
 //! The relay retains its small X11 session; physical desktop policy belongs to the GNOME component.
 
+mod display;
+
 use crate::commands::Launch;
 use crate::nixos::{SystemModule, optional, strings};
 use airlock_build::{Application, Workspace};
@@ -146,55 +148,59 @@ impl Gui<'_> {
     fn install(&self, service: NixValue, vm_service: NixValue, launcher: NixValue) -> NixValue {
         let hybrid = self.setting("displayMode").equals("hybrid");
         let agent = self.package("qubes-gui-agent-linux");
-        let login = self.script(
-            "airlock-gui-login-xserver",
-            // Xephyr retains LightDM access while Qubes shared memory uses the boot-assigned qubes group.
-            Launch::new(
-                crate::commands::path(self.package("util-linux"), "/bin/setpriv"),
-                [
-                    "--regid".into(),
-                    "qubes".into(),
-                    "--keep-groups".into(),
-                    "--".into(),
-                    crate::commands::path(
-                        crate::commands::service(&self.context.pkgs),
-                        "/bin/airlock-vm-service",
+        let web_links = self
+            .setting("defaultApplicationVM")
+            .equals(NixValue::null())
+            .equals(false);
+
+        nix_record! {
+            "airlock": nix_record! {
+                "inputProxy": nix_record! {
+                    "receiver": nix_record! {
+                        "enable": self.default(hybrid.clone().equals(false)),
+                    },
+                },
+            },
+            "boot": nix_record! {
+                "kernelModules": strings(&["xen-gntalloc", "xen-gntdev", "xen-evtchn"]),
+            },
+            "environment": nix_record! {
+                "systemPackages": self.desktop_packages(&service,launcher,web_links.clone()),
+                "etc": self.files(&service, &agent, &hybrid),
+            },
+            "services": self.display_services(&agent, &hybrid),
+            "systemd": self.startup(&service,vm_service,agent,hybrid),
+            "security": nix_record! {
+                "pam": nix_record! {
+                    "services": nix_record! {
+                        "qubes-gui-agent": nix_record! {
+                            "rootOK": true,
+                            "startSession": true,
+                        },
+                    },
+                },
+            },
+            "xdg": nix_record! {
+                "mime": nix_record! {
+                    "defaultApplications": self.when(
+                        web_links,
+                        nix_record! {
+                            "x-scheme-handler/http": "airlock-open-url.desktop",
+                            "x-scheme-handler/https": "airlock-open-url.desktop",
+                        },
                     ),
-                    "desktop".into(),
-                    "login-xserver".into(),
-                    "--probe".into(),
-                    crate::commands::path(self.package("xdpyinfo"), "/bin/xdpyinfo"),
-                    "--server".into(),
-                    crate::commands::path(self.package("xorg-server"), "/bin/Xephyr"),
-                    "--preload".into(),
-                    crate::commands::path(
-                        self.package("qubes-gui-daemon"),
-                        "/lib/qubes-gui-daemon/shmoverride.so",
-                    ),
-                    "--".into(),
-                ],
-            )
-            .forward_args()
-            .contract(),
-            false,
-        );
-        let physical = self.script(
-            "airlock-gui-physical-xserver",
-            Launch::new(
-                crate::commands::path(self.package("xorg-server"), "/bin/Xorg"),
-                [],
-            )
-            .forward_args()
-            .set(
-                "LD_PRELOAD",
-                crate::commands::path(
-                    self.package("qubes-gui-daemon"),
-                    "/lib/qubes-gui-daemon/shmoverride.so",
-                ),
-            )
-            .contract(),
-            false,
-        );
+                },
+            },
+        }
+    }
+
+    /// Install link handlers under exactly the same condition as their MIME defaults.
+    fn desktop_packages(
+        &self,
+        service: &NixValue,
+        launcher: NixValue,
+        web_links: NixValue,
+    ) -> NixValue {
         let sync = self.script(
             "airlock-sync-qube-appmenus",
             nix_record! {
@@ -230,7 +236,7 @@ impl Gui<'_> {
                 true,
             ),
         );
-        let packages = NixValue::concat_lists([
+        NixValue::concat_lists([
             self.packages(&[
                 "qubes-gui-agent-linux",
                 "qubes-gui-daemon",
@@ -270,231 +276,8 @@ impl Gui<'_> {
                 self.setting("applicationMenus.enable"),
                 NixValue::list([service.clone()]),
             ),
-            optional(
-                self.setting("defaultApplicationVM")
-                    .equals(NixValue::null())
-                    .equals(false),
-                self.web_links(&launcher),
-            ),
-        ]);
-        let qubes_gui = optional(hybrid.clone(), strings(&["qubes-gui-agent.service"]));
-        let physical_boot = hybrid
-            .clone()
-            .equals(false)
-            .and(self.setting("physicalDesktopOnBoot"));
-
-        let login_gate = physical_boot.clone().and(
-            self.context
-                .config
-                .clone()
-                .select("airlock.inputProxy.receiver.enable"),
-        );
-        let input_startup = self.script(
-            "airlock-input-startup",
-            Launch::vm(vm_service.clone(), ["input-startup".into()]).contract(),
-            false,
-        );
-        let input_dependency = optional(
-            login_gate.clone(),
-            strings(&["airlock-input-startup.service"]),
-        );
-
-        nix_record! {
-            "airlock": nix_record! {
-                "inputProxy": nix_record! {
-                    "receiver": nix_record! {
-                        "enable": self.default(hybrid.clone().equals(false)),
-                    },
-                },
-            },
-            "boot": nix_record! {
-                "kernelModules": strings(&["xen-gntalloc", "xen-gntdev", "xen-evtchn"]),
-            },
-            "environment": nix_record! {
-                "systemPackages": packages,
-                "etc": self.files(&service, &agent, &hybrid),
-            },
-            "services": nix_record! {
-                "udev": nix_record! {
-                    "packages": NixValue::list([agent.clone()]),
-                },
-                "xserver": nix_record! {
-                    "enable": true,
-                    "desktopManager": nix_record! {
-                        "xfce": nix_record! {
-                            "enable": self.setting("enableXfce"),
-                        },
-                        "xterm": nix_record! {
-                            "enable": false,
-                        },
-                    },
-                    "displayManager": nix_record! {
-                        "xserverBin": self
-                            .context
-                            .lib
-                            .clone()
-                            .select("mkOverride")
-                            .call(50_i64)
-                            .call(NixValue::if_else(hybrid.clone(), login, physical)),
-                        "xserverArgs": self.when(hybrid.clone(), self.force(NixValue::list([]))),
-                        "lightdm": nix_record! {
-                            "enable": self.default(true),
-                            "extraConfig": self.when(
-                                hybrid.clone(),
-                                nix_text!(r#"
-                                logind-check-graphical=false
-                                minimum-vt=8
-                            "#)
-                                .into(),
-                            ),
-                            "extraSeatDefaults": self.when(
-                                hybrid.clone(),
-                                nix_text!(r#"
-                                type=xlocal
-                                xserver-share=true
-                            "#)
-                                .into(),
-                            ),
-                        },
-                    },
-                },
-                "displayManager": nix_record! {
-                    "defaultSession": "xfce",
-                    "autoLogin": nix_record! {
-                        "enable": false,
-                    },
-                },
-            },
-            "systemd": nix_record! {
-                "defaultUnit": self.when(
-                    hybrid.clone().equals(false),
-                    self.force(NixValue::if_else(
-                        physical_boot.clone().and(login_gate.clone().equals(false)),
-                        "graphical.target",
-                        "multi-user.target",
-                    )),
-                ),
-                "packages": NixValue::list([agent]),
-                "targets": nix_record! {
-                    // Upstream graphical.target itself wants GDM. Boot multi-user first and
-                    // release the entire graphical target from dom0's input-ready handoff.
-                    "airlock-input-initialized": self.when(login_gate.clone(), nix_record! {
-                        "wants": strings(&["graphical.target", "display-manager.service"]),
-                    }),
-                },
-                "services": nix_record! {
-                    "airlock-app-launch-console": nix_record! {
-                        "description": "Retain application launch failures in the Xen console log",
-                        "wantedBy": strings(&["multi-user.target"]),
-                        "serviceConfig": nix_record! {
-                            "ExecStart": nix_text!(
-                                "{systemd}/bin/journalctl --boot --follow --no-tail --no-pager --output=cat --identifier=airlock-app-launch-status",
-                                systemd = self.context.config.clone().select("systemd.package"),
-                            ),
-                            "StandardOutput": "journal+console",
-                        },
-                    },
-                    // Reserve tty1 for startup progress and the greeter; other VTs keep recovery consoles.
-                    "getty@tty1": nix_record! {
-                        "enable": self.when(login_gate.clone(), false.into()),
-                    },
-                    "airlock-input-startup": self.when(login_gate.clone(), nix_record! {
-                        "description": "Show startup while dom0 initializes input forwarding",
-                        "wantedBy": strings(&["multi-user.target"]),
-                        "before": strings(&["display-manager.service"]),
-                        "after": strings(&["systemd-udev-trigger.service"]),
-                        "partOf": strings(&["display-manager.service"]),
-                        "serviceConfig": nix_record! {
-                            "Type": "oneshot",
-                            "RemainAfterExit": true,
-                            "ExecStartPre": nix_text!("-{kbd}/bin/chvt 1", kbd = self.package("kbd")),
-                            "ExecStart": input_startup.to_text(),
-                            "TimeoutStartSec": 15_i64,
-                        },
-                    }),
-                    "display-manager": nix_record! {
-                        "wantedBy": self.force(optional(
-                            physical_boot.and(login_gate.equals(false)),
-                            strings(&["graphical.target"]),
-                        )),
-                        "requires": NixValue::concat_lists([
-                            strings(&["airlock-qubes-rw-init.service", "systemd-user-sessions.service"]),
-                            qubes_gui.clone(),
-                            input_dependency.clone(),
-                        ]),
-                        "after": NixValue::concat_lists([
-                            strings(&["airlock-qubes-rw-init.service"]),
-                            qubes_gui,
-                            input_dependency,
-                        ]),
-                        "serviceConfig": nix_record! {
-                            "ExecStartPre": nix_text!(
-                                "{service}/bin/airlock-vm-service runtime private-storage-check",
-                                service = vm_service,
-                            ),
-                        },
-                    },
-                    "qubes-gui-agent": nix_record! {
-                        "enable": hybrid.clone(),
-                        "wantedBy": strings(&["multi-user.target"]),
-                        "after": strings(&[
-                            "qubes-db.service",
-                            "qubes-qrexec-agent.service",
-                            "systemd-user-sessions.service",
-                        ]),
-                        "unitConfig": nix_record! {
-                            "ConditionPathExists": self.force(""),
-                        },
-                        "path": self.packages(&[
-                            "coreutils",
-                            "gnused",
-                            "qubes-core-agent-linux",
-                            "qubes-core-qubesdb",
-                            "shadow",
-                            "util-linux",
-                            "systemd",
-                        ]),
-                    },
-                },
-                "user": self.menu_refresh(&service),
-                "tmpfiles": nix_record! {
-                    "rules": NixValue::concat_lists([
-                        strings(&[
-                            "d /var/log/qubes 2775 root qubes - -",
-                            "f /run/qubes-service/guivm 0644 root root - -",
-                            "f /run/qubes-service-environment 0644 root root - -",
-                        ]),
-                        optional(
-                            hybrid,
-                            strings(&["f /run/qubes-service/guivm-gui-agent 0644 root root - -"]),
-                        ),
-                    ]),
-                },
-            },
-            "security": nix_record! {
-                "pam": nix_record! {
-                    "services": nix_record! {
-                        "qubes-gui-agent": nix_record! {
-                            "rootOK": true,
-                            "startSession": true,
-                        },
-                    },
-                },
-            },
-            "xdg": nix_record! {
-                "mime": nix_record! {
-                    "defaultApplications": self.when(
-                        self.setting("defaultApplicationVM")
-                            .equals(NixValue::null())
-                            .equals(false),
-                        nix_record! {
-                            "x-scheme-handler/http": "airlock-open-url.desktop",
-                            "x-scheme-handler/https": "airlock-open-url.desktop",
-                        },
-                    ),
-                },
-            },
-        }
+            optional(web_links, self.web_links(&launcher)),
+        ])
     }
 
     /// Refresh menus within the authenticated desktop session rather than a root system service.
