@@ -10,7 +10,7 @@ use rusix::{
 
 mod base;
 
-mod recovery;
+use super::recovery;
 
 /// Compose normal, graphics-validation and independent recovery boot configurations.
 /// VM descriptors already include any prepared-store substitutions made by the image builder.
@@ -79,7 +79,7 @@ pub(crate) fn module(
             .call(NixValue::function(|_| NixValue::function(force)))
             .call(standalone);
 
-        let recovery = recovery::module(&inputs, build, source.clone());
+        let recovery = recovery::module(&inputs, &build.workspace, source.clone(), recovery::Carrier::Usb);
         let graphics = graphics(&inputs);
         let normal = normal(
             &inputs,

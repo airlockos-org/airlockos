@@ -14,7 +14,9 @@ mod diagnostics;
 
 pub(crate) mod nested;
 
-mod store;
+pub(crate) mod store;
+
+pub(crate) mod recovery;
 
 mod boot;
 

@@ -1,18 +1,42 @@
 //! Configure an independent recovery system that does not mount the normal machine's pool at boot.
 
-use super::{ModuleContext, NixValue, PhysicalBuild};
-use rusix::{nix_record, nix_text};
+use airlock_build::Workspace;
+use rusix::{interop::raw::NixValue, nix_record, nix_text, nixos::ModuleContext};
+
+/// Boot media differ in storage drivers, root label and local operator credentials.
+#[derive(Clone, Copy)]
+pub(crate) enum Carrier {
+    Usb,
+    Qemu,
+}
 
 /// Use the parent kernel and Xen with a separate userspace, read-only store and no Nix daemon.
 /// Packages come from the recovery system's own module arguments, not the parent's package set.
-pub(super) fn module(inputs: &ModuleContext, build: &PhysicalBuild, source: NixValue) -> NixValue {
-    let diagnostics = super::super::diagnostics::module(&build.workspace);
+pub(crate) fn module(
+    inputs: &ModuleContext,
+    workspace: &Workspace,
+    source: NixValue,
+    carrier: Carrier,
+) -> NixValue {
+    let (root, drivers, credentials) = match carrier {
+        Carrier::Usb => (
+            "/dev/disk/by-label/airlock-usb",
+            &["nvme", "xhci_pci", "usb_storage", "uas", "sd_mod", "ahci"][..],
+            nix_record! { "hashedPasswordFile": "/var/lib/airlock/usb/local-password.hash" },
+        ),
+        Carrier::Qemu => (
+            "/dev/disk/by-label/nixos",
+            &["virtio_blk", "virtio_pci", "virtio_scsi"][..],
+            nix_record! { "password": "airlock" },
+        ),
+    };
+    let diagnostics = super::diagnostics::module(workspace);
     let kernel = inputs.config.clone().select("boot.kernelPackages");
     let xen = inputs.config.clone().select("virtualisation.xen.package");
 
     NixValue::function_attrs_open(["pkgs"], |arguments| {
         let pkgs = arguments.clone().select("pkgs");
-        let storage = airlock_build::Application::Dom0.build(&pkgs, &build.workspace);
+        let storage = airlock_build::Application::Dom0.build(&pkgs, workspace);
 
         let mut packages = vec![rusix::interop::raw::NixRepresentation::as_expression(
             &storage,
@@ -24,7 +48,7 @@ pub(super) fn module(inputs: &ModuleContext, build: &PhysicalBuild, source: NixV
         (
             Vec::<(&str, NixValue)>::new(),
             nix_record! {
-                "imports": NixValue::list([diagnostics, crate::boot_units::initrd::module(&build.workspace, true)]),
+                "imports": NixValue::list([diagnostics, crate::boot_units::initrd::module(workspace, true)]),
                 "virtualisation": nix_record! {
                     "xen": nix_record! {
                         "enable": true,
@@ -38,8 +62,7 @@ pub(super) fn module(inputs: &ModuleContext, build: &PhysicalBuild, source: NixV
                             "enable": true,
                         },
                         "availableKernelModules": NixValue::list(
-                            ["nvme", "xhci_pci", "usb_storage", "uas", "sd_mod", "ahci"]
-                                .map(Into::into),
+                            drivers.iter().copied().map(Into::into),
                         ),
                     },
                     "loader": nix_record! {
@@ -54,7 +77,7 @@ pub(super) fn module(inputs: &ModuleContext, build: &PhysicalBuild, source: NixV
                 },
                 "fileSystems": nix_record! {
                     "/": nix_record! {
-                        "device": "/dev/disk/by-label/airlock-usb",
+                        "device": root,
                         "fsType": "ext4",
                     },
                     "/boot": nix_record! {
@@ -101,8 +124,7 @@ pub(super) fn module(inputs: &ModuleContext, build: &PhysicalBuild, source: NixV
                             "isNormalUser": true,
                             "uid": 1000,
                             "extraGroups": NixValue::list(["wheel".into()]),
-                            "hashedPasswordFile": "/var/lib/airlock/usb/local-password.hash",
-                        },
+                        }.merge_attrs(credentials),
                         "root": nix_record! {
                             "hashedPassword": "!",
                         },

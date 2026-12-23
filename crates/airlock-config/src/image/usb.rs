@@ -137,20 +137,25 @@ pub(super) fn prepared_configuration(
     }
 }
 
-/// Insert runtime seeding around upstream activation while guarding the expected assembly hooks.
-fn disk(
+/// Both carriers must boot a validated host generation with independent recovery.
+/// Seed the pool before activation, then seal it after the boot entries exist.
+pub(super) fn installation(
     context: &ModuleContext,
-    workspace: &Workspace,
+    native: &NixValue,
     unified: &NixValue,
     runtime: &NixValue,
-) -> NixValue {
-    let native = Application::Dom0
-        .build(&context.pkgs, workspace)
-        .as_expression();
+    carrier: crate::host::recovery::Carrier,
+) -> (NixValue, NixValue) {
+    let (recovery_name, label) = match carrier {
+        crate::host::recovery::Carrier::Usb => ("usb-text-recovery", "USB"),
+        crate::host::recovery::Carrier::Qemu => ("qemu-recovery", "QEMU"),
+    };
     let recovery = context
         .config
         .clone()
-        .select("specialisation.usb-text-recovery.configuration.system.build.toplevel");
+        .select("specialisation")
+        .select(recovery_name)
+        .select("configuration.system.build.toplevel");
     let closure = context
         .pkgs
         .clone()
@@ -162,11 +167,13 @@ fn disk(
         context
             .config
             .clone()
-            .select("airlock.image.preparedStoreMode"),
+            .select("airlock")
+            .attr_or("image", nix_record! {})
+            .attr_or("preparedStoreMode", "go-rwx"),
     );
     let install: NixValue = nix_text!(
         r#"
-        echo "USB image: installing prepared Qubes runtime state" >&2
+        echo "{label} image: installing prepared Qubes runtime state" >&2
         if test -e /mnt/var/lib/qubes/qubes.xml; then
           echo "Refusing to replace an existing Qubes database during image preparation" >&2
           exit 1
@@ -174,17 +181,18 @@ fn disk(
 
         # Reconstruct sparse allocation even when a substituted seed contains dense files.
         mkdir -p /mnt/var/lib/airlock/closure-store
-        {native}/bin/airlock-dom0-service storage build-progress --label "USB image: copying unified store" -- \
+        {native}/bin/airlock-dom0-service storage build-progress --label "{label} image: copying unified store" -- \
           cp -a --sparse=always {unified}/pool/. /mnt/var/lib/airlock/closure-store/
-        {native}/bin/airlock-dom0-service storage build-progress --label "USB image: setting store permissions" -- \
+        {native}/bin/airlock-dom0-service storage build-progress --label "{label} image: setting store permissions" -- \
           chmod -R {mode} /mnt/var/lib/airlock/closure-store
         mkdir -p /mnt/var/lib/qubes
-        {native}/bin/airlock-dom0-service storage build-progress --label "USB image: copying VM disks and Qubes state" -- \
+        {native}/bin/airlock-dom0-service storage build-progress --label "{label} image: copying VM disks and Qubes state" -- \
           cp -a --sparse=always {runtime}/qubes/. /mnt/var/lib/qubes/
         cp -a {runtime}/pool-selections/. /mnt/var/lib/airlock/closure-store/
         chmod -R u+rwX /mnt/var/lib/qubes
         cp {runtime}/receipt.json /mnt/var/lib/airlock/prepared-runtime.json
     "#,
+        label = label,
         unified = unified.clone(),
         native = native.clone(),
         mode = mode,
@@ -194,16 +202,37 @@ fn disk(
     let ownership: NixValue = nix_text!(
         r#"
         # Activation must create the installed qubes group before resolving its GID.
-        {native}/bin/airlock-dom0-service storage build-progress --label "USB image: setting Qubes ownership" -- \
+        {native}/bin/airlock-dom0-service storage build-progress --label "{label} image: setting Qubes ownership" -- \
           nixos-enter --root /mnt -- chown -R root:qubes /var/lib/qubes
         chmod 0660 /mnt/var/lib/qubes/qubes.xml
         {native}/bin/airlock-dom0-service storage image install-host /mnt {closure}/store-paths {recovery}
     "#,
+        label = label,
         native = native.clone(),
         closure = closure,
         recovery = recovery,
     )
     .into();
+    (install, ownership)
+}
+
+/// Insert runtime seeding around upstream activation while guarding the expected assembly hooks.
+fn disk(
+    context: &ModuleContext,
+    workspace: &Workspace,
+    unified: &NixValue,
+    runtime: &NixValue,
+) -> NixValue {
+    let native = Application::Dom0
+        .build(&context.pkgs, workspace)
+        .as_expression();
+    let (install, ownership) = installation(
+        context,
+        &native,
+        unified,
+        runtime,
+        crate::host::recovery::Carrier::Usb,
+    );
     let marker = context
         .pkgs
         .clone()

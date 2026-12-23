@@ -112,7 +112,8 @@ fn host(
         });
         let mut modules = vec![
             build.output("nixosModules.dom0"), build.shared.clone().select("profiles.development"),
-            settings(&identity, &build.source), release,
+            settings(&identity, &build.source, &build.workspace), release,
+            crate::host::store::module(&build.workspace),
             nix_record! { "system": nix_record! { "extraDependencies": NixValue::list([kernel.clone().select("package")]) } },
         ];
         if let Some(prepared) = prepared {
@@ -131,14 +132,45 @@ fn host(
 }
 
 /// Select the lab's source identity and the second virtual NIC already provided by the runner.
-fn settings(identity: &NixValue, source: &NixPath) -> NixValue {
+fn settings(
+    identity: &NixValue,
+    source: &NixPath,
+    workspace: &airlock_build::Workspace,
+) -> NixValue {
     ContextualModule::new(|context| {
         let force = |value: NixValue| context.lib.clone().select("mkForce").call(value);
+        let boot_source = nix_record! {
+            "revision": identity.clone().select("revision"),
+            "timestamp": identity.clone().select("timestamp"),
+        };
+        let recovery = crate::host::recovery::module(
+            &context,
+            workspace,
+            boot_source.clone(),
+            crate::host::recovery::Carrier::Qemu,
+        );
         ModuleBody::new(nix_record! {
+            "environment": nix_record! {
+                "etc": nix_record! {
+                    "airlock/boot-role": nix_record! { "text": "normal\n" },
+                },
+            },
+            "specialisation": nix_record! {
+                "qemu-recovery": nix_record! {
+                    "inheritParentConfig": false,
+                    "configuration": recovery,
+                },
+            },
             "image": nix_record! {
                 "baseName": force("airlock-qemu-lab".into()),
             },
             "airlock": nix_record! {
+                "dom0": nix_record! {
+                    "bootMenu": nix_record! {
+                        "enable": true,
+                        "source": boot_source,
+                    },
+                },
                 "machineDeployment": nix_record! {
                     "profile": force("qemu-lab".into()),
                     "initialSource": NixValue::if_else(

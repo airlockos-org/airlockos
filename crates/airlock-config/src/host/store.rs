@@ -10,7 +10,7 @@ use rusix::{
 };
 
 /// Install early host-store assembly and the daemon backend shared with the runtime service.
-pub(super) fn module(workspace: &Workspace) -> NixValue {
+pub(crate) fn module(workspace: &Workspace) -> NixValue {
     ContextualModule::new(|context| {
         let package = |name| context.pkgs.clone().select(name);
         let storage = Application::Dom0
