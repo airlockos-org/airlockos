@@ -2,8 +2,12 @@
 //! The image includes the VM artifacts consumed by the existing boot setup service.
 
 use super::Build;
+use airlock_build::Application;
 use rusix::{
-    interop::{NixExpression, NixPath, raw::NixValue},
+    interop::{
+        NixExpression, NixPath,
+        raw::{NixRepresentation, NixValue},
+    },
     nix_record, nix_text,
     nixos::{ContextualModule, ModuleBody},
 };
@@ -31,21 +35,29 @@ pub(super) fn image(build: &Build) -> NixValue {
             &build.workspace,
             entries.clone(),
             seed_inputs().select("airlockMachineOfflineInputs"),
-            virtualization_inputs(build),
+            lab_builder_inputs(build),
         )
         .bind(|prepared| host(build, entries, Some(prepared), NixValue::null()))
     })
 }
 
-/// The first lab plan otherwise rebuilds Xen and its QEMU device model inside
-/// sys-ctrl. Reuse the public package outputs required by the release, keeping
-/// host configuration, debug outputs and VM runtime stores out of this addition.
-fn virtualization_inputs(build: &Build) -> Vec<NixValue> {
+/// The first plan otherwise rebuilds Xen, its device model and the Qubes-enabled
+/// service in sys-ctrl. Seed their public outputs without copying host configuration
+/// or changing the stores exposed to running VMs.
+fn lab_builder_inputs(build: &Build) -> Vec<NixValue> {
+    let service = Application::Dom0Qubes
+        .build(
+            &build.output("nixosConfigurations.qemu-lab.pkgs"),
+            &build.workspace,
+        )
+        .as_expression()
+        .select("unwrapped.out");
     let virtualization = build.output("nixosConfigurations.qemu-lab.config.virtualisation.xen");
     let xen = virtualization.clone().select("package");
     let qemu = virtualization.select("qemu.package");
 
     vec![
+        service,
         xen.clone().select("out"),
         xen.clone().select("boot"),
         xen.clone().select("dev"),
