@@ -75,6 +75,7 @@ pub(super) fn execute(
                         "{uuid}",
                         uuid = airlock_tests::peers::registration_uuid(data, name)
                     ),
+                    _ if let Some(value) = data["prefs"][name][key].as_str() => println!("{value}"),
                     _ => {}
                 }
             }

@@ -407,6 +407,23 @@ impl Coordinator {
             &release.manifest.retire_domains,
             rollback,
         )?;
+        // Recheck prepared candidates before any disruption. A failed attempt
+        // can already have selected a new release without switching its disks,
+        // so recovery to the previous release uses its pinned observations.
+        if !rollback {
+            for (name, generation) in &release.manifest.staged_generations {
+                if running.contains(name) && !p.stop.contains(name) {
+                    ensure!(
+                        baseline
+                            .manifest
+                            .staged_generations
+                            .get(name)
+                            .is_none_or(|g| g == generation),
+                        "{name}: storage generation differs without a planned stop"
+                    );
+                }
+            }
+        }
         let trash = self.active_trash()?;
         p.restore = Self::restore_targets(release, &trash);
         for (name, record) in &trash {

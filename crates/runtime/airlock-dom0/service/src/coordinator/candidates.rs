@@ -139,6 +139,56 @@ impl Coordinator {
         Ok(path)
     }
 
+    /// Admission is revision-specific. An unchanged guest can therefore acquire a
+    /// new receipt even though planning correctly leaves its running VM alone.
+    /// Preserve the selected storage and its actual provenance as a pair.
+    fn retain_unchanged_guests(
+        &self,
+        prepared: &mut Release,
+        bindings: &mut BTreeMap<GuestName, GenerationBinding>,
+    ) -> Result<()> {
+        let baseline = self.baseline()?;
+        baseline.trust()?;
+        for (name, generation) in &mut prepared.manifest.staged_generations {
+            let Some(&selected) = baseline.manifest.staged_generations.get(name) else {
+                continue;
+            };
+            if *generation == selected
+                || baseline.topology.domains.get(name).map(|d| &d.backend)
+                    != Some(&prepared.topology.domains[name].backend)
+            {
+                continue;
+            }
+            ensure!(
+                baseline.manifest.guest_root_artifacts.get(name)
+                    == prepared.manifest.guest_root_artifacts.get(name),
+                "{name}: unchanged guest backend has different root evidence"
+            );
+            // Check retention, transfer approval and provenance against the
+            // original release before also requiring live selection.
+            let info = self.checked_generation(&baseline, name, selected, false)?;
+            bindings
+                .get_mut(name)
+                .context("missing checked guest binding")?
+                .retain_selected(info)
+                .with_context(|| format!("{name}: checking selected storage"))?;
+            *generation = selected;
+            prepared.manifest.guest_provenance.insert(
+                name.clone(),
+                baseline
+                    .manifest
+                    .guest_provenance
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| Provenance {
+                        revision: baseline.manifest.revision.clone(),
+                        lock_hash: baseline.manifest.lock_hash.clone(),
+                    }),
+            );
+        }
+        baseline.recheck()
+    }
+
     /// Bind exact guest receipts and the retained host view into an immutable machine candidate.
     pub fn machine_bind(
         &self,
@@ -208,10 +258,12 @@ impl Coordinator {
                 .insert(name, bound.generation().try_into()?);
         }
         let mut prepared = Release::load(&r.path)?;
-        prepared.manifest = manifest.clone();
+        prepared.manifest = manifest;
         for (name, generation) in &prepared.manifest.staged_generations {
             self.validate_generation(&prepared, name, *generation, false)?;
         }
+        self.retain_unchanged_guests(&mut prepared, &mut checked_receipts)?;
+        let mut manifest = prepared.manifest;
         r.recheck()?;
 
         let _recording = self.progress(&format!(

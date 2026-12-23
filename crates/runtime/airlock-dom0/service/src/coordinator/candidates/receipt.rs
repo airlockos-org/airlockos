@@ -28,6 +28,19 @@ pub(in crate::coordinator) struct GenerationBinding {
     closure_hash: airlock_nix_core::identity::ClosureHash,
 }
 
+impl GenerationBinding {
+    /// Keep the selected identity only when the freshly admitted closure agrees.
+    pub(super) fn retain_selected(&mut self, selected: GenerationInfo) -> Result<()> {
+        anyhow::ensure!(
+            selected.selected && self.closure_hash == selected.store.closure_hash,
+            "unchanged backend requires the selected generation and the same closure hash"
+        );
+        self.generation = selected.generation;
+        self.manifest = selected.manifest;
+        Ok(())
+    }
+}
+
 impl CheckedAdmission {
     /// Authenticate receipt claims against independently inspected, verified and retained storage.
     pub(super) fn check(receipt: AdmissionReceipt, info: GenerationInfo) -> Result<Self> {

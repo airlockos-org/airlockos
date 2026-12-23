@@ -129,7 +129,7 @@ impl Coordinator {
             .map(|_| ())
     }
 
-    fn checked_generation(
+    pub(super) fn checked_generation(
         &self,
         r: &Release,
         name: &GuestName,

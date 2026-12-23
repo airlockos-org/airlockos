@@ -466,7 +466,12 @@ impl Machine {
 
     /// Construct a bound pool admission receipt from the upstream generation under inspection.
     pub fn receipt(&self) -> Value {
-        let info = &self.data["generations"]["usr-home:2"];
+        self.receipt_for("usr-home")
+    }
+
+    /// Report the second admitted generation in this guest's own namespace.
+    pub fn receipt_for(&self, name: &str) -> Value {
+        let info = &self.data["generations"][format!("{name}:2")];
         let mut receipt = json!({"schema": "airlock.closure-store.admission.v1", "status": "passed",
             "transport": "qrexec", "activated": false, "retained": true, "current_generation":1, "source_revision": "e".repeat(40),
             "lock_hash": lock_hash(), "closure_hash": info["store"]["closure_hash"]});
@@ -481,7 +486,7 @@ impl Machine {
         ] {
             receipt[key] = info[key].clone();
         }
-        receipt["domain"] = json!("usr-home");
+        receipt["domain"] = json!(name);
         receipt
     }
 
