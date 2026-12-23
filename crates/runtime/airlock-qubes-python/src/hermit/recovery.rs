@@ -9,13 +9,13 @@
 //! is outstanding. Its start/pre-spawn/XML/unpause boundaries recheck queued
 //! activation, including cancellation and a changed reviewed generation.
 
+mod task;
+
 use super::{artifact, network};
 use airlock_machine_planning::network_recovery::{Binding, Power, Recovery, Stage, Ticket};
 use airlock_nix_core::hermit_artifact::Descriptor;
-use pyo3::{
-    prelude::*,
-    types::{PyDict, PyType},
-};
+use pyo3::{prelude::*, types::PyType};
+use task::{Complete, Effect, Pending, own_task, schedule};
 
 /// Private runtime state, separate from persistent Qubes features and policy.
 const ATTRIBUTE: &str = "_airlock_native_network_recovery";
@@ -88,34 +88,6 @@ impl Context {
     }
 }
 
-/// Distinguish waiting for a lock from actually owning one through teardown.
-enum Effect {
-    /// Asyncio has not yet transferred ownership of this startup lock.
-    Acquire(
-        /// Qubes startup lock whose acquisition is owned by the pending standard Task.
-        Py<PyAny>,
-    ),
-    /// This exact lock remains held until Qubes finishes its stop operation.
-    Stop(
-        /// Successfully acquired lock released only after this stop operation settles.
-        Py<PyAny>,
-    ),
-    /// Qubes' own start owns the startup lock and checks the activation guards.
-    Start,
-}
-
-/// One retained operation; callback identity, ticket and lock ownership cannot drift apart.
-struct Pending {
-    /// Exact stdlib asyncio Task completing this operation.
-    task: Py<PyAny>,
-    /// Sole consuming permission for the verified transition.
-    ticket: Ticket,
-    /// Original generation/provider/boot observations for this attempt.
-    context: Context,
-    /// Actual resource ownership appropriate to the operation.
-    effect: Effect,
-}
-
 /// Per-VM event-loop state; a weak VM reference avoids a permanent Python reference cycle.
 #[pyclass(module = "airlock_qubes")]
 struct Coordinator {
@@ -127,13 +99,6 @@ struct Coordinator {
     state: Recovery,
     /// At most one task, retained even after explicit cancellation of intent.
     pending: Option<Pending>,
-}
-
-/// Native callback registered on a standard asyncio Task.
-#[pyclass(module = "airlock_qubes")]
-struct Complete {
-    /// Own the coordinator until its dispatched effect has settled.
-    owner: Py<Coordinator>,
 }
 
 /// Translate the current Qubes state without treating pause or uncertainty as halt.
@@ -169,26 +134,6 @@ fn coordinator(vm: &Bound<'_, PyAny>) -> PyResult<Option<Py<Coordinator>>> {
         return Ok(None);
     }
     Ok(Some(vm.getattr(ATTRIBUTE)?.extract()?))
-}
-
-/// Identify callbacks inside the owned Qubes operation, including upstream's failure cleanup.
-fn own_task(owner: &Py<Coordinator>, py: Python<'_>) -> PyResult<bool> {
-    let task = owner
-        .borrow(py)
-        .pending
-        .as_ref()
-        .map(|pending| pending.task.clone_ref(py));
-    let Some(task) = task else {
-        return Ok(false);
-    };
-    let current = match py.import("asyncio")?.call_method0("current_task") {
-        Ok(current) => current,
-        Err(error) if error.is_instance_of::<pyo3::exceptions::PyRuntimeError>(py) => {
-            return Ok(false);
-        }
-        Err(error) => return Err(error),
-    };
-    Ok(task.bind(py).is(&current))
 }
 
 /// Record bounded diagnostic detail without introducing another string codec.
@@ -309,20 +254,26 @@ pub(super) fn guard(vm: &Bound<'_, PyAny>, manual_start: bool) -> PyResult<()> {
         }
         return Ok(());
     }
-    let allowed = {
+    // Peer checks execute Python. Recheck the pending identity afterwards without
+    // holding a coordinator borrow across potentially reentrant Qubes callbacks.
+    let snapshot = owner.borrow(vm.py()).pending.as_ref().map(|pending| {
+        (
+            pending.task.clone_ref(vm.py()),
+            pending.context.snapshot(vm.py()),
+        )
+    });
+    let allowed = if let Some((task, context)) = snapshot {
+        let peer = context.peer(vm)?;
         let state = owner.borrow(vm.py());
-        match state.pending.as_ref() {
-            Some(pending) => {
-                let step = match pending.effect {
-                    Effect::Start => Stage::Start,
-                    Effect::Stop(_) => Stage::Stop,
-                    Effect::Acquire(_) => Stage::Lock,
-                };
-                let peer = pending.context.peer(vm)?;
-                peer != 0 && state.state.permits(&pending.ticket, step, peer)
-            }
-            None => false,
-        }
+        peer != 0
+            && state.pending.as_ref().is_some_and(|pending| {
+                pending.task.bind(vm.py()).is(task.bind(vm.py()))
+                    && state
+                        .state
+                        .permits(&pending.ticket, pending.effect.stage(), peer)
+            })
+    } else {
+        false
     };
     if !allowed {
         return Err(crate::exception(
@@ -353,7 +304,8 @@ pub(super) fn upstream_started(
 
 /// Queue one lock acquisition; completion rechecks the VM rather than trusting this snapshot.
 fn drive(owner: &Py<Coordinator>, py: Python<'_>) -> PyResult<()> {
-    let vm = owner.borrow(py).vm.bind(py).call0()?;
+    let weak = owner.borrow(py).vm.clone_ref(py);
+    let vm = weak.bind(py).call0()?;
     if vm.is_none() || owner.borrow(py).pending.is_some() {
         return Ok(());
     }
@@ -380,223 +332,40 @@ fn drive(owner: &Py<Coordinator>, py: Python<'_>) -> PyResult<()> {
         return Ok(());
     };
     let serial = ticket.sequence();
-    let prepared = (|| {
+    let queued = (|| {
         let lock = vm.getattr("startup_lock")?;
-        let waiting = lock.call_method0("acquire")?;
-        let args = PyDict::new(py);
-        args.set_item("timeout", 30)?;
-        let waiting = py
-            .import("asyncio")?
-            .call_method("wait_for", (waiting,), Some(&args))?;
         report(&vm, "queued", peer)?;
-        Ok((lock.unbind(), waiting.unbind()))
+        schedule(owner, &vm, context, ticket, Effect::Acquire(lock.unbind()))
     })();
-    let (lock, waiting) = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            owner.borrow_mut(py).state.fail_active(serial);
-            return Err(error);
-        }
-    };
-    schedule(owner, py, context, ticket, Effect::Acquire(lock), waiting)
-}
-
-/// Retain a standard deferred Task before it can execute a Qubes operation.
-/// Direct Task construction avoids an optional eager task factory running before
-/// callback identity is installed. CPython/asyncio owns scheduling and cancellation.
-fn schedule(
-    owner: &Py<Coordinator>,
-    py: Python<'_>,
-    context: Context,
-    ticket: Ticket,
-    effect: Effect,
-    coroutine: Py<PyAny>,
-) -> PyResult<()> {
-    let serial = ticket.sequence();
-    let prepared = (|| {
-        let asyncio = py.import("asyncio")?;
-        let args = PyDict::new(py);
-        args.set_item("loop", asyncio.call_method0("get_running_loop")?)?;
-        let callback = Py::new(
-            py,
-            Complete {
-                owner: owner.clone_ref(py),
-            },
-        )?;
-        let task = asyncio
-            .getattr("Task")?
-            .call((coroutine.bind(py),), Some(&args))?;
-        Ok((task, callback))
-    })();
-    let (task, callback) = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            owner.borrow_mut(py).state.fail_active(serial);
-            let closed = coroutine.bind(py).call_method0("close");
-            if let Effect::Stop(lock) = effect {
-                lock.bind(py).call_method0("release")?;
-            }
-            closed?;
-            return Err(error);
-        }
-    };
-    owner.borrow_mut(py).pending = Some(Pending {
-        task: task.clone().unbind(),
-        ticket,
-        context,
-        effect,
-    });
-    if let Err(error) = task.call_method1("add_done_callback", (callback,)) {
+    if queued.is_err() {
         owner.borrow_mut(py).state.fail_active(serial);
-        // This stdlib Task is still deferred; no coroutine effect has run yet.
-        task.call_method0("cancel")?;
-        let pending = owner.borrow_mut(py).pending.take();
-        if let Some(Pending {
-            effect: Effect::Stop(lock),
-            ..
-        }) = pending
-        {
-            lock.bind(py).call_method0("release")?;
-        }
-        return Err(error);
     }
-    Ok(())
+    queued
 }
 
-/// Use Qubes' base coroutine while keeping explicit user-facing methods cancellative.
-fn lifecycle(
-    vm: &Bound<'_, PyAny>,
-    name: &str,
-    kwargs: Option<&Bound<'_, PyDict>>,
-) -> PyResult<Py<PyAny>> {
-    Ok(vm
-        .py()
-        .import("qubes.vm.qubesvm")?
-        .getattr("QubesVM")?
-        .getattr(name)?
-        .call((vm,), kwargs)?
-        .unbind())
-}
-
-#[pymethods]
-impl Complete {
-    /// Consume only the original Task's result and release every acquired lock explicitly.
-    #[pyo3(signature = (task=None))]
-    fn __call__(&self, py: Python<'_>, task: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
-        let Some(task) = task else {
-            return drive(&self.owner, py);
-        };
-        let pending = {
-            let mut owner = self.owner.borrow_mut(py);
-            if !owner
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.task.bind(py).is(task))
-            {
-                return Ok(());
-            }
-            owner.pending.take()
-        };
-        let Some(pending) = pending else {
-            return Ok(());
-        };
-        let serial = pending.ticket.sequence();
-        let result = task.call_method0("result");
-        let mut held = match &pending.effect {
-            Effect::Acquire(lock) if result.is_ok() => Some(lock.clone_ref(py)),
-            Effect::Stop(lock) => Some(lock.clone_ref(py)),
-            _ => None,
-        };
-        let vm_result = self.owner.borrow(py).vm.bind(py).call0();
-        let vm = match vm_result {
-            Ok(vm) => vm,
-            Err(error) => {
-                self.owner.borrow_mut(py).state.fail_active(serial);
-                if let Some(lock) = held {
-                    lock.bind(py).call_method0("release")?;
-                }
-                return Err(error);
-            }
-        };
-        let advanced = if vm.is_none() {
-            self.owner.borrow_mut(py).state.fail(pending.ticket);
-            Ok(())
-        } else {
-            advance(&self.owner, py, &vm, pending, result, &mut held)
-        };
-        if let Some(lock) = held {
-            lock.bind(py).call_method0("release")?;
-        }
-        if let Err(error) = advanced {
-            self.owner.borrow_mut(py).state.fail_active(serial);
-            if !vm.is_none() {
-                report(&vm, "failed", error)?;
-            }
-        }
-        if !vm.is_none() {
-            drive(&self.owner, py)?;
-        }
-        Ok(())
-    }
-}
-
-/// Advance a completed standard operation with fresh protected and Qubes observations.
+/// Recheck live observations before consuming the planner ticket. No scheduling or
+/// lock manipulation is allowed until this step has selected the next operation.
 fn advance(
     owner: &Py<Coordinator>,
-    py: Python<'_>,
     vm: &Bound<'_, PyAny>,
-    pending: Pending,
-    result: PyResult<Bound<'_, PyAny>>,
-    held: &mut Option<Py<PyAny>>,
-) -> PyResult<()> {
-    let peer = pending.context.peer(vm)?;
-    match pending.effect {
-        Effect::Acquire(_) => {
-            if !result?.extract::<bool>()? {
-                return Err(crate::exception(
-                    py,
-                    "QubesException",
-                    "startup lock was not acquired",
-                ));
+    context: &Context,
+    ticket: Ticket,
+    stage: Stage,
+    result: PyResult<()>,
+) -> PyResult<Option<(Ticket, Stage)>> {
+    let py = vm.py();
+    let peer = context.peer(vm)?;
+    match stage {
+        Stage::Lock => {
+            result?;
+            let observed = context.original_power(vm)?;
+            let next = owner.borrow_mut(py).state.locked(ticket, observed, peer);
+            if matches!(next, Some((_, Stage::Stop))) {
+                report(vm, "stopping", peer)?;
             }
-            if held.is_none() {
-                owner.borrow_mut(py).state.fail(pending.ticket);
-                return Ok(());
-            }
-            let observed = pending.context.original_power(vm)?;
-            let next = owner
-                .borrow_mut(py)
-                .state
-                .locked(pending.ticket, observed, peer);
-            if let Some((ticket, step)) = next {
-                if step == Stage::Stop {
-                    let args = PyDict::new(py);
-                    args.set_item("force", true)?;
-                    args.set_item("wait", true)?;
-                    args.set_item("timeout", 30)?;
-                    let coroutine = lifecycle(vm, "shutdown", Some(&args))?;
-                    report(vm, "stopping", peer)?;
-                    let Some(lock) = held.take() else {
-                        return Err(crate::exception(
-                            py,
-                            "QubesException",
-                            "missing recovery startup lock",
-                        ));
-                    };
-                    schedule(
-                        owner,
-                        py,
-                        pending.context,
-                        ticket,
-                        Effect::Stop(lock),
-                        coroutine,
-                    )?;
-                } else {
-                    start(owner, py, vm, pending.context, ticket, held)?;
-                }
-            }
+            Ok(next)
         }
-        Effect::Stop(_) => {
+        Stage::Stop => {
             if let Err(error) = result {
                 let missing = py.import("qubes.exc")?.getattr("QubesVMNotStartedError")?;
                 if !error.value(py).is_instance(&missing)? {
@@ -604,76 +373,70 @@ fn advance(
                 }
             }
             let halted = matches!(power(vm)?, Power::Halted);
-            let next = owner
+            Ok(owner
                 .borrow_mut(py)
                 .state
-                .stopped(pending.ticket, halted, peer);
-            if let Some(ticket) = next {
-                start(owner, py, vm, pending.context, ticket, held)?;
-            }
+                .stopped(ticket, halted, peer)
+                .map(|ticket| (ticket, Stage::Start)))
         }
-        Effect::Start => {
+        Stage::Start => {
             result?;
-            let Power::Running { xid } = power(vm)? else {
-                return Err(crate::exception(
-                    py,
-                    "QubesException",
-                    "recovery start did not produce a running domain",
-                ));
-            };
-            let boot = airlock_dom0_hermit::running_network_boot(
-                &pending.context.name,
-                &pending.context.image,
-                &pending.context.generation,
-                u32::from(xid),
-            )
-            .map_err(|error| crate::exception(py, "QubesException", error))?;
-            let Some(boot) = boot else {
-                return Err(crate::exception(
-                    py,
-                    "QubesException",
-                    "recovery start has no protected boot evidence",
-                ));
-            };
-            if boot.challenge == pending.context.challenge || boot.upstream != peer {
-                return Err(crate::exception(
-                    py,
-                    "QubesException",
-                    "recovery start is stale",
-                ));
-            }
-            let Some(binding) = Binding::new(xid, boot.upstream) else {
-                return Err(crate::exception(
-                    py,
-                    "QubesException",
-                    "invalid recovery domain identity",
-                ));
-            };
-            if owner.borrow_mut(py).state.complete(pending.ticket, binding) {
-                let mut context = pending.context;
-                context.challenge = boot.challenge;
-                owner.borrow_mut(py).context = Some(context);
-                report(vm, "started", xid)?;
-            }
+            verify_start(owner, vm, context, ticket, peer)?;
+            Ok(None)
         }
     }
-    Ok(())
 }
 
-/// Release the old startup lock before Qubes' start acquires it normally.
-fn start(
+/// A returned start only counts when a new protected boot names the expected upstream.
+fn verify_start(
     owner: &Py<Coordinator>,
-    py: Python<'_>,
     vm: &Bound<'_, PyAny>,
-    context: Context,
+    context: &Context,
     ticket: Ticket,
-    held: &mut Option<Py<PyAny>>,
+    peer: u16,
 ) -> PyResult<()> {
-    if let Some(lock) = held.take() {
-        lock.bind(py).call_method0("release")?;
+    let py = vm.py();
+    let Power::Running { xid } = power(vm)? else {
+        return Err(crate::exception(
+            py,
+            "QubesException",
+            "recovery start did not produce a running domain",
+        ));
+    };
+    let boot = airlock_dom0_hermit::running_network_boot(
+        &context.name,
+        &context.image,
+        &context.generation,
+        u32::from(xid),
+    )
+    .map_err(|error| crate::exception(py, "QubesException", error))?;
+    let Some(boot) = boot else {
+        return Err(crate::exception(
+            py,
+            "QubesException",
+            "recovery start has no protected boot evidence",
+        ));
+    };
+    if boot.challenge == context.challenge || boot.upstream != peer {
+        return Err(crate::exception(
+            py,
+            "QubesException",
+            "recovery start is stale",
+        ));
     }
-    let args = PyDict::new(py);
-    args.set_item("start_guid", false)?;
-    let coroutine = lifecycle(vm, "start", Some(&args))?;
-    schedule(owner, py, context, ticket, Effect::Start, coroutine)
+    let Some(binding) = Binding::new(xid, boot.upstream) else {
+        return Err(crate::exception(
+            py,
+            "QubesException",
+            "invalid recovery domain identity",
+        ));
+    };
+    if owner.borrow_mut(py).state.complete(ticket, binding) {
+        let mut context = context.snapshot(py);
+        context.challenge = boot.challenge;
+        owner.borrow_mut(py).context = Some(context);
+        report(vm, "started", xid)?;
+    }
+
+    Ok(())
 }
