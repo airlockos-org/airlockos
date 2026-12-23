@@ -112,8 +112,10 @@ fn usages(reply: &str, owner: &VmName, kind: Kind) -> Result<Vec<Usage>> {
             ),
             "unsupported PCI assignment mode"
         );
+        // Assigned and Attached return the literal device ID after a colon.
+        // Only outbound qrexec arguments escape colons and wildcards.
         ensure!(
-            head == argument(backend.as_str(), port, identity) && seen.insert(head.to_owned()),
+            head == format!("{backend}+{port}:{identity}") && seen.insert(head.to_owned()),
             "conflicting or duplicate PCI usage identity"
         );
         uses.push(Usage {

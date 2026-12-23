@@ -132,6 +132,14 @@ fn pci(
     volume: &str,
     payload: &[u8],
 ) -> Result<String> {
+    // This fixture assigns by port. Qubes serializes wildcard assignments
+    // differently in its Assigned response and the corresponding command.
+    let assignment_head = || -> Result<String> {
+        let port = volume
+            .strip_suffix("+_")
+            .context("expected a wildcard PCI assignment")?;
+        Ok(format!("{port}:*"))
+    };
     Ok(match method {
         "admin.vm.device.pci.Available" => data["pci_available"]
             .as_str()
@@ -146,16 +154,17 @@ fn pci(
             if data["pci_assigned"].is_null() {
                 data["pci_assigned"] = json!({});
             }
-            data["pci_assigned"][domain] = json!(format!("{volume} {payload}"));
+            data["pci_assigned"][domain] = json!(format!("{} {payload}", assignment_head()?));
             data["pci_assign_count"] = json!(data["pci_assign_count"].as_u64().unwrap_or(0) + 1);
             save(root.join("data.json"), data)?;
             String::new()
         }
         "admin.vm.device.pci.Unassign" => {
+            let head = assignment_head()?;
             ensure!(
                 data["pci_assigned"][domain]
                     .as_str()
-                    .is_some_and(|s| s.starts_with(&format!("{volume} "))),
+                    .is_some_and(|s| s.starts_with(&format!("{head} "))),
                 "unexpected PCI unassignment"
             );
             data["pci_assigned"].as_object_mut().unwrap().remove(domain);

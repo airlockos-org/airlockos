@@ -2,9 +2,24 @@
 
 use super::*;
 
-/// Upstream virtual-device properties encode identity independently of the row's qarg head.
+/// Upstream virtual-device properties encode identity independently of the literal reply head.
 fn fields(port: &str, identity: &str) -> String {
     format!("device_id='{identity}' port_id='{port}' devclass='pci' backend_domain='dom0'")
+}
+
+/// Captured from admin.vm.device.pci.Assigned in the QEMU lab with Qubes 4.3.44.
+#[test]
+fn assigned_reply_and_unassign_argument_have_distinct_wire_formats() -> Result<()> {
+    let reply = "dom0+00_03.0:* device_id='*' port_id='00_03.0' devclass='pci' backend_domain='dom0' mode='required' frontend_domain='sys-net' _no-strict-reset='True'\n";
+    let rows = usages(reply, &"sys-net".parse()?, Kind::Assigned)?;
+    let [row] = rows.as_slice() else {
+        anyhow::bail!("expected one assignment")
+    };
+    assert_eq!(
+        argument(&row.backend, &row.port, &row.identity),
+        "dom0+00_03.0+_"
+    );
+    Ok(())
 }
 
 #[test]
@@ -15,7 +30,7 @@ fn exact_wildcard_and_concrete_rows_round_trip() -> Result<()> {
         ("00_1c.0-00_00.0", "8086:153a::p020000"),
         ("0001_40_01.0-00_00.0", "0000:0000::?******"),
     ] {
-        let head = argument("dom0", port, identity);
+        let head = format!("dom0+{port}:{identity}");
         let reply = format!(
             "{head} {fields} mode='required' frontend_domain='usr-assistant' _no-strict-reset='True'",
             fields = fields(port, identity)
@@ -32,11 +47,12 @@ fn exact_wildcard_and_concrete_rows_round_trip() -> Result<()> {
 fn malformed_incomplete_conflicting_and_duplicate_records_fail_closed() -> Result<()> {
     let owner: VmName = "usr-assistant".parse()?;
     let valid = format!(
-        "dom0+01_00.0+_ {fields} mode='required'",
+        "dom0+01_00.0:* {fields} mode='required'",
         fields = fields("01_00.0", "*")
     );
     for reply in [
-        valid.replace("dom0+01_00.0+_", "dom0+02_00.0+_"),
+        valid.replace("dom0+01_00.0:*", "dom0+02_00.0:*"),
+        valid.replace("dom0+01_00.0:*", "dom0+01_00.0+_"),
         valid.replace(" mode='required'", ""),
         valid.replace("device_id='*'", ""),
         valid.replace("mode='required'", "mode='future-mode'"),
@@ -103,7 +119,7 @@ fn complete_snapshot_and_uncertain_unassignment_reconcile_without_duplicate_effe
         fields = fields("00_1c.0-00_00.0", "8086:153a::p020000")
     );
     let assigned = format!(
-        "dom0+00_1c.0-00_00.0+_ {fields} mode='required'",
+        "dom0+00_1c.0-00_00.0:* {fields} mode='required'",
         fields = fields("00_1c.0-00_00.0", "*")
     );
     let mut complete = Vec::new();
@@ -336,7 +352,7 @@ fn replacement_and_lost_reply_reconcile_exact_assignment_without_repeating_compl
 -> Result<()> {
     let (devices, durable) = device_gate()?;
     let old = format!(
-        "dom0+01_00.0+_ {fields} mode='required' _no-strict-reset='False'",
+        "dom0+01_00.0:* {fields} mode='required' _no-strict-reset='False'",
         fields = fields("01_00.0", "*")
     );
     let o = device_observation(usages(&old, &"sys-net".parse()?, Kind::Assigned)?, "Halted");
@@ -380,7 +396,7 @@ fn replacement_and_lost_reply_reconcile_exact_assignment_without_repeating_compl
                 let props = properties(text)?;
                 assert_eq!(props["_no-strict-reset"], "True");
                 assert_eq!(props["frontend_domain"], "sys-net");
-                recorded = format!("{arg} {text}");
+                recorded = format!("dom0+01_00.0:* {text}");
                 assignments += 1;
                 anyhow::bail!("assigned successfully, then reply lost")
             }
