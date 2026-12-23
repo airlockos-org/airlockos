@@ -85,34 +85,40 @@ fn boot_setup(context: &Context, warm: bool) -> Result<()> {
     Ok(())
 }
 
+fn observed_power(reply: &str, domain: &str) -> Result<Option<String>> {
+    let mut found = None;
+    for line in reply.lines() {
+        let (name, state) = line.split_once('|').context("invalid qvm-ls reply")?;
+        ensure!(
+            !name.is_empty() && !state.is_empty() && !state.contains('|'),
+            "invalid qvm-ls columns"
+        );
+        if name == domain {
+            ensure!(found.is_none(), "ambiguous power state for {domain}");
+            found = Some(state.to_owned());
+        }
+    }
+    Ok(found)
+}
+
 /// Shut down explicit warm targets, waiting for observed Halted before storage reconfiguration.
 fn stop_warm(context: &Context) -> Result<()> {
     if !toggle("AIRLOCK_NESTED_WARM_STOP_NIX_DOMAINS", false)? {
         return Ok(());
     }
-    for domain in setting(
-        "AIRLOCK_NESTED_WARM_NIX_DOMAINS",
-        "sys-config-staging sys-config-validator sys-config-vault",
-    )
-    .split_whitespace()
-    {
+    for guest in super::warm::domains()? {
+        let domain = guest.as_str();
         let state = || -> Result<Option<String>> {
-            Ok(context
-                .remote(&[
-                    "sudo",
-                    "-n",
-                    "qvm-ls",
-                    "--raw-data",
-                    "--fields",
-                    "NAME,STATE",
-                    "--no-spinner",
-                ])?
-                .lines()
-                .find_map(|line| {
-                    line.split_once('|')
-                        .filter(|(name, _)| *name == domain)
-                        .map(|(_, state)| state.split('|').next().unwrap_or("").into())
-                }))
+            let reply = context.remote(&[
+                "sudo",
+                "-n",
+                "qvm-ls",
+                "--raw-data",
+                "--fields",
+                "NAME,STATE",
+                "--no-spinner",
+            ])?;
+            observed_power(&reply, domain)
         };
         match state()?.as_deref() {
             None | Some("Halted") => continue,
@@ -132,9 +138,10 @@ fn stop_warm(context: &Context) -> Result<()> {
                     context.remote(&["sudo", "-n", "qvm-kill", domain])?;
                 }
             }
-            _ => {
-                let _ = context.remote(&["sudo", "-n", "qvm-kill", domain]);
+            Some("Paused" | "Suspended" | "Transient" | "Halting" | "Dying") => {
+                context.remote(&["sudo", "-n", "qvm-kill", domain])?;
             }
+            _ => anyhow::bail!("unrecognized power state for {domain}"),
         }
         let deadline = Instant::now() + Duration::from_secs(30);
         while state()?.as_deref() != Some("Halted") {
@@ -260,7 +267,7 @@ pub(super) fn execute(context: &Context) -> Result<()> {
     let keep = toggle("AIRLOCK_KEEP_VM", false)?;
     let warm = toggle("AIRLOCK_SYNC_DOM0_TOOLS", false)?;
     let mut session = session::Session::new(keep)?;
-    let _owner = scenario::begin(&context.logs)?;
+    let _owner = scenario::begin(context)?;
     let result: Result<()> = (|| {
         session.start(context)?;
         let overrides = prepare(context, warm)?;
@@ -282,5 +289,17 @@ pub(super) fn execute(context: &Context) -> Result<()> {
         "nested GUI smoke completed; evidence: {directory}",
         directory = context.logs.display()
     );
+    Ok(())
+}
+
+#[test]
+fn ambiguous_warm_power_state_is_not_a_shutdown_target() -> Result<()> {
+    assert_eq!(
+        observed_power("x|Halted\ny|Running", "x")?.as_deref(),
+        Some("Halted")
+    );
+    for text in ["x|Halted\nx|Running", "broken", "x|Running|Halted", "x|"] {
+        assert!(observed_power(text, "x").is_err());
+    }
     Ok(())
 }

@@ -106,6 +106,14 @@ impl Context {
         })
     }
 
+    fn lock_logs(&self) -> Result<File> {
+        let owner = File::open(&self.logs)?;
+        owner
+            .try_lock()
+            .context("nested evidence directory is in use")?;
+        Ok(owner)
+    }
+
     /// Reinvoke a native subcommand with exact arguments and the same source checkout.
     fn native(&self, args: &[&str]) -> Result<Command> {
         // Cargo may replace the executable during a long image build. Procfs keeps
@@ -194,15 +202,17 @@ impl Context {
             command.arg("--no-link");
         }
         let output = support::text(&mut command)?;
+        let source: StorePath = single_output(&output)?
+            .parse()
+            .context("unexpected Nix output path")?;
         if let Some(link) = link {
             airlock_fs::sync_published_parent(link)?;
+            ensure!(
+                fs::read_link(link)? == Path::new(source.as_str()),
+                "published VM build link differs from its output"
+            );
         }
-        let source = output
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .context("Nix build did not return an output path")?;
-        source.parse().context("unexpected Nix output path")
+        Ok(source)
     }
 
     /// Record informational JSON evidence atomically.
@@ -216,6 +226,15 @@ impl Context {
             let _ = support::atomic(&self.logs.join(name), text.as_bytes());
         }
     }
+}
+
+fn single_output(output: &str) -> Result<&str> {
+    let mut lines = output.lines().filter(|line| !line.trim().is_empty());
+    let path = lines
+        .next()
+        .context("image build returned no output path")?;
+    ensure!(lines.next().is_none(), "expected a single VM build output");
+    Ok(path)
 }
 
 /// A previous attempt cannot supply evidence for a new run.
@@ -288,7 +307,10 @@ pub(crate) fn execute(root: &Path, action: Action) -> Result<u8> {
                 .unwrap_or(1)
                 .try_into()?);
         }
-        Action::Sync => warm::execute(&context)?,
+        Action::Sync => {
+            let _owner = context.lock_logs()?;
+            warm::execute(&context)?;
+        }
         Action::Smoke => smoke::execute(&context)?,
         Action::Baseline => baseline::execute(&context)?,
         Action::BootFlow => baseline::boot_flow(&context)?,
@@ -299,6 +321,14 @@ pub(crate) fn execute(root: &Path, action: Action) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vm_build_cannot_choose_between_multiple_outputs() -> Result<()> {
+        assert_eq!(single_output("/one\n")?, "/one");
+        assert!(single_output("/one\n/two\n").is_err());
+        assert!(single_output("").is_err());
+        Ok(())
+    }
 
     /// Failure to prepare a replacement must leave the prior VM base usable.
     #[test]

@@ -28,11 +28,9 @@ pub(super) fn owns(name: &str) -> bool {
 }
 
 /// Hold the evidence directory across removal, execution and diagnostics.
-pub(super) fn begin(logs: &Path) -> Result<File> {
-    let owner = File::open(logs)?;
-    owner
-        .try_lock()
-        .context("nested evidence directory is in use")?;
+pub(super) fn begin(context: &Context) -> Result<File> {
+    let owner = context.lock_logs()?;
+    let logs = &context.logs;
     for prefix in prefixes() {
         for suffix in SUFFIXES {
             super::super::invalidate(&logs.join(format!("vm-gui-{prefix}.{suffix}")))?;
@@ -310,8 +308,12 @@ fn old_guest_success_cannot_fill_a_missing_attempt() -> Result<()> {
     let schema = "airlock.config-boot-verify.v1";
     let passed = serde_json::json!({"schema":schema,"status":"passed"});
     support::record(&result, &passed)?;
-    let _owner = begin(logs)?;
-    assert!(begin(logs).is_err());
+    let context = Context {
+        root: logs.into(),
+        logs: logs.into(),
+    };
+    let _owner = begin(&context)?;
+    assert!(begin(&context).is_err());
     let remote = result.with_extension("remote.json");
     support::record(&remote, &passed)?;
     assert!(publish(b"", &result, schema).is_err());

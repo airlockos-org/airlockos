@@ -34,10 +34,7 @@ pub(super) fn resolve(
         "--print-build-logs",
         "--show-trace",
     ]))?;
-    let output_path = output_text
-        .lines()
-        .rfind(|line| !line.trim().is_empty())
-        .context("image build returned no output path")?;
+    let output_path = single_output(&output_text)?;
     let source = environment::physical(Path::new(output_path));
     ensure!(
         source.is_dir(),
