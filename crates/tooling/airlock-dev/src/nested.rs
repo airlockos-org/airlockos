@@ -216,9 +216,19 @@ impl Context {
     /// Copy remote evidence without allowing a missing diagnostic to change the test result.
     fn collect(&self, source: &str, name: &str) {
         if let Ok(text) = self.remote(&["sudo", "-n", "cat", source]) {
-            let _ = fs::write(self.logs.join(name), text);
+            let _ = support::atomic(&self.logs.join(name), text.as_bytes());
         }
     }
+}
+
+/// A previous attempt cannot supply evidence for a new run.
+fn invalidate(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => airlock_fs::sync_published_parent(path)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }
 
 /// Stream large NAR/archive transfers through files rather than bounded text captures.
