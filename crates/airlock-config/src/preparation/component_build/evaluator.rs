@@ -102,13 +102,19 @@ impl<'a> Nix<'a> {
         .success())
     }
 
-    /// Evaluate a single flake output in pure mode with its captured lock unchanged.
-    pub(super) fn evaluate(&self, root: &Root, attribute: &str, apply: &str) -> Result<Recipe> {
+    /// Evaluate named selections from one pure flake output under a single captured lock.
+    pub(super) fn evaluate(
+        &self,
+        root: &Root,
+        attribute: &str,
+        selectors: &BTreeMap<String, NixValue>,
+    ) -> Result<BTreeMap<String, Recipe>> {
+        let apply = selection(selectors)?;
         let source = format!(
             "path:{path}#{attribute}",
             path = self.physical(&root.source).display()
         );
-        let result: Recipe = reply(&run(
+        let result = reply(&run(
             command(self.program).args([
                 "eval",
                 "--json",
@@ -118,16 +124,13 @@ impl<'a> Nix<'a> {
                 "pure-eval",
                 "true",
                 "--apply",
-                apply,
+                &apply,
                 &source,
             ]),
             EVALUATION_LIMIT,
             "evaluate component recipe",
         )?)?;
-        ensure!(
-            result.derivation.as_str().ends_with(".drv"),
-            "Nix did not return a component derivation"
-        );
+        validate(selectors, &result)?;
         Ok(result)
     }
 
@@ -190,6 +193,34 @@ impl<'a> Nix<'a> {
     }
 }
 
+fn selection(selectors: &BTreeMap<String, NixValue>) -> Result<String> {
+    expression(NixValue::function(|entry| {
+        NixValue::record(
+            selectors
+                .iter()
+                .map(|(key, select)| (key.clone(), select.clone().call(entry.clone()))),
+        )
+    }))
+}
+
+/// Reject the entire response before rooting any of its recipes.
+fn validate(
+    selectors: &BTreeMap<String, NixValue>,
+    recipes: &BTreeMap<String, Recipe>,
+) -> Result<()> {
+    ensure!(
+        recipes.keys().eq(selectors.keys()),
+        "evaluated component names differ from request"
+    );
+    for recipe in recipes.values() {
+        ensure!(
+            recipe.derivation.as_str().ends_with(".drv"),
+            "Nix did not return a component derivation"
+        );
+    }
+    Ok(())
+}
+
 /// Render trusted authoring code with request values embedded only as serialized data.
 pub(super) fn expression(value: NixValue) -> Result<String> {
     Ok(rusix::compile_value(value)
@@ -200,6 +231,83 @@ pub(super) fn expression(value: NixValue) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exercise the generated selectors with Nix, independent of the machine store.
+    #[test]
+    #[ignore = "requires an explicit Nix evaluator run"]
+    fn grouped_selectors_bind_each_guest_to_its_own_output() -> Result<()> {
+        use super::super::Stage;
+        use rusix::nix_record;
+        let mut selectors = BTreeMap::new();
+        for guest in ["usr-work", "usr-home"] {
+            let name = guest.parse()?;
+            let request = Stage::Guest {
+                profile: "qemu-lab",
+                name: &name,
+                native: None,
+            };
+            selectors.insert(request.target().0, request.selector()?);
+        }
+        let factory = expression(NixValue::function(|guest| {
+            nix_record! {
+                "drvPath": guest.clone().select("profile"),
+                "outPath": guest.select("name"),
+            }
+        }))?;
+        let output = run(
+            command(Path::new("nix")).args([
+                "eval",
+                "--store",
+                "dummy://",
+                "--offline",
+                "--json",
+                "--expr",
+                &factory,
+                "--apply",
+                &selection(&selectors)?,
+            ]),
+            QUERY_LIMIT,
+            "check guest selections",
+        )?;
+        let results: serde_json::Value = reply(&output)?;
+        for guest in ["usr-work", "usr-home"] {
+            assert_eq!(
+                results[format!("guest-{guest}")],
+                serde_json::json!({"derivation":"qemu-lab","output":guest})
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_requires_the_exact_names_and_all_derivations() -> Result<()> {
+        let selectors = BTreeMap::from([
+            ("usr-work".into(), NixValue::function(|x| x)),
+            ("usr-home".into(), NixValue::function(|x| x)),
+        ]);
+        let recipe = Recipe {
+            derivation: "/nix/store/00000000000000000000000000000000-guest.drv".parse()?,
+            output: "/nix/store/00000000000000000000000000000000-guest".parse()?,
+        };
+        let mut recipes = BTreeMap::from([("usr-home".to_owned(), recipe.clone())]);
+        assert!(validate(&selectors, &recipes).is_err());
+        recipes.insert("usr-work".into(), recipe.clone());
+        validate(&selectors, &recipes)?;
+        recipes.insert("sys-net".into(), recipe.clone());
+        assert!(validate(&selectors, &recipes).is_err());
+        recipes.remove("usr-home");
+        assert!(validate(&selectors, &recipes).is_err());
+        recipes.remove("sys-net");
+        recipes.insert(
+            "usr-home".into(),
+            Recipe {
+                derivation: recipe.output.clone(),
+                ..recipe
+            },
+        );
+        assert!(validate(&selectors, &recipes).is_err());
+        Ok(())
+    }
 
     /// A successful build reply alone cannot stand in for its selected output.
     #[test]

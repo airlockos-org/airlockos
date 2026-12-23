@@ -236,7 +236,7 @@ impl Stage<'_> {
     }
 
     /// Keep the full dynamic request in the identity, including completed dependency pairs.
-    fn select_recipe(&self) -> Result<String> {
+    fn selector(&self) -> Result<NixValue> {
         // Keep the original sorted object encoding in the generated recipe identity.
         let arguments = match self {
             Self::Native { .. } => None,
@@ -245,7 +245,7 @@ impl Stage<'_> {
             }
         };
 
-        expression(NixValue::function(|value| {
+        Ok(NixValue::function(|value| {
             let selected = match &arguments {
                 Some(arguments) => {
                     value.call(NixValue::builtin("fromJSON").call(arguments.clone()))
@@ -262,10 +262,27 @@ impl Stage<'_> {
     }
 }
 
-/// Complete one stage before publishing it; incomplete or mismatched work is never evidence.
-fn stage(nix: &Nix<'_>, cache: &mut Cache<'_>, root: &Root, request: Stage<'_>) -> Result<Saved> {
+/// A checked cache decision for one independent recipe. A retention slot is
+/// assigned only at publication, so cold stages never reserve the same slot.
+struct Pending {
+    /// Stable component key used for lookup and response correlation.
+    name: String,
+    /// Flake entry point shared by all members of a group.
+    attribute: &'static str,
+    /// Replay identity derived from this component alone.
+    input: LockHash,
+    /// Pure function selecting this recipe from the flake entry point.
+    selector: NixValue,
+    /// Previous recipe only if its inputs and registration still match.
+    retained: Option<Recipe>,
+    /// Cache decision for progress reporting.
+    reason: &'static str,
+}
+
+fn prepare(nix: &Nix<'_>, cache: &Cache<'_>, root: &Root, request: Stage<'_>) -> Result<Pending> {
     let (name, attribute) = request.target();
-    let apply = request.select_recipe()?;
+    let selector = request.selector()?;
+    let apply = expression(selector.clone())?;
     let input = digest(&(
         "airlock.component-recipe.v1",
         &root.source,
@@ -293,6 +310,64 @@ fn stage(nix: &Nix<'_>, cache: &mut Cache<'_>, root: &Root, request: Stage<'_>) 
         }
     };
 
+    Ok(Pending {
+        name,
+        attribute,
+        input,
+        selector,
+        retained,
+        reason,
+    })
+}
+
+/// Only independent requests for the same pure flake function may share an
+/// evaluator. Keep group membership out of every component's replay key.
+fn evaluate(nix: &Nix<'_>, root: &Root, stages: &[Pending]) -> Result<BTreeMap<String, Recipe>> {
+    let mut missing = BTreeMap::new();
+    for stage in stages.iter().filter(|s| s.retained.is_none()) {
+        ensure!(
+            stage.attribute == stages[0].attribute,
+            "mixed component entry points"
+        );
+        ensure!(
+            missing
+                .insert(stage.name.clone(), stage.selector.clone())
+                .is_none(),
+            "duplicate component"
+        );
+    }
+    if missing.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    progress::phase("evaluating_component", || {
+        nix.evaluate(root, stages[0].attribute, &missing)
+    })
+    .with_context(|| format!("evaluate components {:?}", missing.keys()))
+}
+
+fn stage(nix: &Nix<'_>, cache: &mut Cache<'_>, root: &Root, request: Stage<'_>) -> Result<Saved> {
+    let pending = prepare(nix, cache, root, request)?;
+    let mut evaluated = evaluate(nix, root, std::slice::from_ref(&pending))?;
+    realize(nix, cache, root, pending, &mut evaluated)
+}
+
+/// Complete and durably publish each realization independently.
+fn realize(
+    nix: &Nix<'_>,
+    cache: &mut Cache<'_>,
+    root: &Root,
+    pending: Pending,
+    evaluated: &mut BTreeMap<String, Recipe>,
+) -> Result<Saved> {
+    let Pending {
+        name,
+        input,
+        retained,
+        reason,
+        ..
+    } = pending;
+    let slot = cache.slot(&name)?;
+    let previous = cache.slots[slot].as_ref();
     let mut span = progress::Span::start(&format!("component_{name}"));
     let mut metrics = progress::Metrics::default();
     metrics.evaluation = Some(progress::ComponentProgress {
@@ -303,13 +378,9 @@ fn stage(nix: &Nix<'_>, cache: &mut Cache<'_>, root: &Root, request: Stage<'_>) 
         capture_reason: root.reason.clone(),
     });
     span.update(metrics);
-    let recipe = match retained {
-        Some(recipe) => recipe,
-        None => progress::phase("evaluating_component", || {
-            nix.evaluate(root, attribute, &apply)
-        })
-        .with_context(|| format!("evaluate {name}"))?,
-    };
+    let recipe = retained
+        .or_else(|| evaluated.remove(&name))
+        .context("missing evaluated recipe")?;
     progress::phase("realizing_component", || {
         nix.realize(&recipe, &cache.links, slot)
     })
@@ -373,13 +444,13 @@ fn descriptor_key(name: &GuestName) -> String {
 }
 
 impl GuestBuild<'_> {
-    fn realize(
+    fn prepare(
         &self,
         nix: &Nix<'_>,
         cache: &mut Cache<'_>,
         host: &Root,
         evidence: &mut BTreeMap<String, Saved>,
-    ) -> Result<Saved> {
+    ) -> Result<Pending> {
         let native = if let Some(root) = self.native {
             let result = stage(nix, cache, root, Stage::Native { name: self.name })?;
             let recipe = result.recipe.clone();
@@ -395,7 +466,7 @@ impl GuestBuild<'_> {
             name: self.name,
             native,
         };
-        stage(nix, cache, host, request)
+        prepare(nix, cache, host, request)
     }
 }
 
@@ -450,11 +521,21 @@ pub fn build(request: Request<'_>) -> Result<StorePath> {
     )?;
     let mut evidence = BTreeMap::new();
     let mut descriptors = BTreeMap::new();
-    for guest in guests {
+    // Bound the live NixOS module graphs independently of the machine size.
+    for group in guests.chunks(3) {
+        let mut pending = Vec::with_capacity(group.len());
+        for guest in group {
+            operation.check_path()?;
+            pending.push(guest.prepare(&nix, &mut cache, host, &mut evidence)?);
+        }
         operation.check_path()?;
-        let result = guest.realize(&nix, &mut cache, host, &mut evidence)?;
-        descriptors.insert(guest.name, result.recipe.clone());
-        evidence.insert(result.name.clone(), result);
+        let mut evaluated = evaluate(&nix, host, &pending)?;
+        for (guest, stage) in group.iter().zip(pending) {
+            operation.check_path()?;
+            let result = realize(&nix, &mut cache, host, stage, &mut evaluated)?;
+            descriptors.insert(guest.name, result.recipe.clone());
+            evidence.insert(result.name.clone(), result);
+        }
     }
 
     operation.check_path()?;
@@ -494,7 +575,10 @@ mod tests {
             guest.target(),
             ("guest-usr-home".into(), "airlock.buildGuestComponent")
         );
-        assert_ne!(native.select_recipe()?, guest.select_recipe()?);
+        assert_ne!(
+            expression(native.selector()?)?,
+            expression(guest.selector()?)?
+        );
         let original = json!({"profile":"usb-lab", "name":name, "native":null});
         assert_eq!(
             serde_json::to_string(&serde_json::to_value(guest)?)?,
