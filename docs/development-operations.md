@@ -242,6 +242,12 @@ all 7,002 stored extents and file indexes after timing. These isolated runs
 used unoptimized test binaries and excluded transfer and builder refresh.
 Measure a fresh first plan to establish the end-to-end saving.
 
+During the second serial replay, native `sys-firewall` stopped when client
+discovery timed out. The XenStore `backend/vif` directory lookup took 816 ms
+against a 500 ms deadline. The cause of the delay is unresolved. Starting
+`sys-firewall` through Qubes restored readiness and the existing deployment
+passed verification. Check firewall liveness alongside timings on future runs.
+
 The Hermit cutover profiles keep `usr-assistant`, `sys-ctrl` and the development
 UpdatesProxy on Linux `sys-firewall-old`. Native `sys-firewall` is the default
 for reviewed application clients. Both paths share `sys-net`. After restarting
