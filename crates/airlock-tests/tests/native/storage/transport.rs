@@ -176,7 +176,18 @@ fn gzip_trailer_is_checked_after_split_signature() -> Result<()> {
         let mut input = job.take_stdin().context("gzip receiver input")?;
         input.write_all(&payload[..1])?;
         input.flush()?;
-        std::thread::sleep(Duration::from_millis(50));
+        // The receiver must consume the first signature byte in a separate read.
+        airlock_tests::process::wait_for(
+            Duration::from_secs(5),
+            "receiver to drain the first gzip byte",
+            || {
+                anyhow::ensure!(
+                    job.running()?,
+                    "receiver exited before the rest of the gzip stream"
+                );
+                Ok(rustix::io::ioctl_fionread(&input)? == 0)
+            },
+        )?;
         input.write_all(&payload[1..])?;
         drop(input);
         let status = job.wait(Duration::from_secs(30)).with_context(|| {

@@ -634,18 +634,38 @@ fn menu_inventory_is_queried_only_after_lock_ownership() -> Result<()> {
     menus.data["domains"] = json!([vm("usr-home", HOME, false)]);
     menus.run(&["reconcile"], true)?;
     let queried = menus.calls("inventory")?.len();
+    use rustix::fs::inotify;
+    let lock_path = menus.state(".locks/operation-inventory.lock");
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(menus.state(".locks/operation-inventory.lock"))?;
+        .open(&lock_path)?;
     rustix::fs::flock(lock.as_fd(), rustix::fs::FlockOperation::LockExclusive)?;
+    // Observe this private lock file being opened by the contender. A running
+    // child alone cannot prove it has reached the inventory operation.
+    let watch = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
+    inotify::add_watch(&watch, &lock_path, inotify::WatchFlags::OPEN)?;
+    let mut buffer = [std::mem::MaybeUninit::uninit(); 512];
+    let mut events = inotify::Reader::new(&watch, &mut buffer);
     let logs = menus.temporary.path().join("lock-waiter");
     let mut child = airlock_tests::system::Job::spawn(&mut menus.command(&["reconcile"]), &logs)?;
-    for _ in 0..10 {
-        assert!(child.running()?);
-        assert_eq!(menus.calls("inventory")?.len(), queried);
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    airlock_tests::process::wait_for(
+        Duration::from_secs(5),
+        "menu reconciler to open the held inventory lock",
+        || {
+            anyhow::ensure!(
+                child.running()?,
+                "reconcile exited before the inventory lock was released"
+            );
+            match events.next() {
+                Ok(event) => Ok(event.events().contains(inotify::ReadFlags::OPEN)),
+                Err(rustix::io::Errno::AGAIN) => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        },
+    )?;
+    assert_eq!(menus.calls("inventory")?.len(), queried);
+
     menus.data["domains"] = json!([vm("usr-work", WORK, false)]);
     menus.persist()?;
     rustix::fs::flock(lock.as_fd(), rustix::fs::FlockOperation::Unlock)?;

@@ -40,14 +40,14 @@ fn usb_install_log_streams_and_preserves_failure_and_recent_runs() -> Result<()>
     let partial = fs::read_to_string(failed_run.join("console.log"))?;
     assert!(partial.contains("output before input"));
     // stdout and stderr are separate pipes, so wait for the observer to drain both.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !fs::read_to_string(failed_run.join("console.log"))?.contains("diagnostic before input") {
-        ensure!(
-            Instant::now() < deadline,
-            "stderr was not streamed before child exit"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    airlock_tests::process::wait_for(
+        Duration::from_secs(5),
+        "stderr before installer exit",
+        || {
+            Ok(fs::read_to_string(failed_run.join("console.log"))?
+                .contains("diagnostic before input"))
+        },
+    )?;
 
     // A later successful start keeps latest even if the older command fails afterwards.
     let mut newer =
