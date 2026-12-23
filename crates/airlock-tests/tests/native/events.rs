@@ -7,17 +7,9 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     net::Shutdown,
-    os::unix::{
-        net::{UnixListener, UnixStream},
-        process::CommandExt,
-    },
+    os::unix::{net::UnixStream, process::CommandExt},
     process::{Child, Command, Stdio},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    thread,
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
@@ -33,6 +25,8 @@ struct State {
 
 /// One owned native listener, its upstream API server and private systemd command namespace.
 struct Listener {
+    // Join the API server before removing the fixture state it serves.
+    _server: common::server::Server,
     // Owns sockets, runtime lock files, process logs and inert command configuration.
     peers: Peers,
     // Bubblewrap leader owns the production service and relays its exit code.
@@ -43,10 +37,6 @@ struct Listener {
     connections: mpsc::Receiver<UnixStream>,
     // Authoritative state-query replies, never inferred from event delivery timing.
     state: Arc<Mutex<State>>,
-    // Cancels the server accept loop during cleanup, including after failed assertions.
-    stopping: Arc<AtomicBool>,
-    // Server is joined before its fixture directory is removed.
-    worker: Option<thread::JoinHandle<Result<()>>>,
 }
 
 /// Encode one complete upstream event, including the terminating empty keyword field.
@@ -63,65 +53,49 @@ impl Listener {
             json!([{"exists":"systemctl-failure","exit":1},{}]),
         )?;
         fs::create_dir(peers.path("run"))?;
-        let server = UnixListener::bind(peers.path("qubesd.sock"))?;
-        server.set_nonblocking(true)?;
         let state = Arc::new(Mutex::new(State {
             power: "Halted".into(),
             hang: false,
             requests: Vec::new(),
         }));
-        let stopping = Arc::new(AtomicBool::new(false));
         let (send, connections) = mpsc::channel();
         let observed = Arc::clone(&state);
-        let stop = Arc::clone(&stopping);
-        let worker = thread::spawn(move || -> Result<()> {
-            let mut pending = Vec::new();
-            while !stop.load(Ordering::Relaxed) {
-                let (mut peer, _) = match server.accept() {
-                    Ok(value) => value,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                        continue;
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                peer.set_read_timeout(Some(Duration::from_secs(2)))?;
-                peer.set_write_timeout(Some(Duration::from_secs(2)))?;
-                let mut request = Vec::new();
-                let mut byte = [0];
-                loop {
-                    peer.read_exact(&mut byte)?;
-                    request.push(byte[0]);
-                    ensure!(request.len() <= 1024, "unbounded API request");
-                    if byte[0] == 0 {
-                        break;
-                    }
-                }
-                let mut state = observed.lock().unwrap();
-                state.requests.push(request.clone());
-                if request == b"admin.Events+ dom0 name dom0\0" {
-                    if send.send(peer).is_err() {
-                        break;
-                    }
-                } else if request == b"admin.vm.CurrentState+ dom0 name sys-gui\0" {
-                    if state.hang {
-                        pending.push(peer);
-                    } else {
-                        peer.write_all(
-                            format!(
-                                "0\0mem=0 mem_static_max=0 cputime=0 power_state={power}",
-                                power = state.power
-                            )
-                            .as_bytes(),
-                        )?;
-                        peer.shutdown(Shutdown::Both)?;
-                    }
-                } else {
-                    anyhow::bail!("unexpected admin API request: {request:?}");
+        let mut pending = Vec::new();
+        let server = common::server::Server::bind(&peers.path("qubesd.sock"), move |mut peer| {
+            let mut request = Vec::new();
+            let mut byte = [0];
+            loop {
+                peer.read_exact(&mut byte)?;
+                request.push(byte[0]);
+                ensure!(request.len() <= 1024, "unbounded API request");
+                if byte[0] == 0 {
+                    break;
                 }
             }
+            let mut state = observed.lock().unwrap();
+            state.requests.push(request.clone());
+            if request == b"admin.Events+ dom0 name dom0\0" {
+                send.send(peer)
+                    .map_err(|_| anyhow::anyhow!("event subscriber disappeared"))?;
+            } else if request == b"admin.vm.CurrentState+ dom0 name sys-gui\0" {
+                if state.hang {
+                    pending.push(peer);
+                } else {
+                    peer.write_all(
+                        format!(
+                            "0\0mem=0 mem_static_max=0 cputime=0 power_state={power}",
+                            power = state.power
+                        )
+                        .as_bytes(),
+                    )?;
+                    peer.shutdown(Shutdown::Both)?;
+                }
+            } else {
+                anyhow::bail!("unexpected admin API request: {request:?}");
+            }
+
             Ok(())
-        });
+        })?;
         let mut command = peers.command("bwrap")?;
         command.args([
             "--info-fd",
@@ -170,8 +144,7 @@ impl Listener {
             command,
             connections,
             state,
-            stopping,
-            worker: Some(worker),
+            _server: server,
         };
         listener.calls(1, true, Duration::from_secs(4))?;
         Ok(listener)
@@ -198,27 +171,24 @@ impl Listener {
 
     /// Wait for the requested observable systemd effects, keeping startup cleanup separate.
     fn calls(&self, count: usize, startup: bool, timeout: Duration) -> Result<Vec<Value>> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let mut calls: Vec<_> = self
+        let mut calls = Vec::new();
+        airlock_tests::process::wait_for(timeout, "input systemd operations", || {
+            calls = self
                 .peers
                 .calls()?
                 .into_iter()
+                .skip(usize::from(!startup))
                 .map(|call| call["args"].clone())
                 .collect();
-            if !startup && !calls.is_empty() {
-                calls.remove(0);
-            }
-            if calls.len() >= count {
-                return Ok(calls);
-            }
-            ensure!(
-                Instant::now() < deadline,
-                "missing input systemd operations: {calls:?}; {stderr}",
-                stderr = fs::read_to_string(self.peers.path("stderr"))?
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+            Ok(calls.len() >= count)
+        })
+        .with_context(|| {
+            format!(
+                "expected {count} input operations, saw {calls:?}. {stderr}",
+                stderr = fs::read_to_string(self.peers.path("stderr")).unwrap_or_default()
+            )
+        })?;
+        Ok(calls)
     }
 
     /// Signal the service itself so bubblewrap can relay a clean, intentional shutdown.
@@ -253,10 +223,6 @@ impl Drop for Listener {
                 rustix::process::Signal::KILL,
             );
             let _ = self.child.wait();
-        }
-        self.stopping.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
         }
     }
 }

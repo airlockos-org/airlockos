@@ -26,7 +26,7 @@ fn namespace_native_pci_assignment_rejects_foreign_ownership_and_reconciles_lost
     machine.data["pci_assigned"] = json!({"unmanaged-vm":"dom0+00_1c.0-00_00.0+_ device_id='*' port_id='00_1c.0-00_00.0' backend_domain='dom0' devclass='pci' mode='required'"});
     machine.persist()?;
     machine.approve(None)?;
-    let _api = Volumes::new(&machine)?;
+    let _api = qubesd::serve(&machine)?;
     error(&machine.apply_candidate(false)?, "ownership");
     machine.reload()?;
     assert!(machine.data["pci_assign_count"].is_null());

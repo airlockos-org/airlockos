@@ -210,7 +210,7 @@ fn namespace_maintenance_follows_verification_and_detects_wrong_runtime() -> Res
 #[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]
 fn namespace_private_volume_copy_resumes_without_overwriting_new_work() -> Result<()> {
     let mut machine = Machine::new()?;
-    let _volumes = Volumes::new(&machine)?;
+    let _volumes = qubesd::serve(&machine)?;
     machine.replacement()?;
     machine.approve(Some(
         json!({"allowed_vms": ["usr-home", "usr-new"], "allow_reboot": true}),
@@ -241,7 +241,7 @@ fn namespace_private_volume_copy_resumes_without_overwriting_new_work() -> Resul
     // Before a per-copy receipt exists, the prior authorised journal still fixes the source UUID.
     {
         let mut interrupted = Machine::new()?;
-        let _volumes = Volumes::new(&interrupted)?;
+        let _volumes = qubesd::serve(&interrupted)?;
         interrupted.replacement()?;
         interrupted.approve(Some(
             json!({"allowed_vms": ["usr-home", "usr-new"], "allow_reboot": true}),
@@ -275,7 +275,7 @@ fn namespace_private_volume_copy_resumes_without_overwriting_new_work() -> Resul
     // Successful external overwrite with a lost reply stays uncertain across repeated restarts.
     {
         let mut interrupted = Machine::new()?;
-        let _volumes = Volumes::new(&interrupted)?;
+        let _volumes = qubesd::serve(&interrupted)?;
         interrupted.replacement()?;
         interrupted.approve(Some(
             json!({"allowed_vms": ["usr-home", "usr-new"], "allow_reboot": true}),
@@ -300,7 +300,7 @@ fn namespace_private_volume_copy_resumes_without_overwriting_new_work() -> Resul
     }
 
     let mut machine = Machine::new()?;
-    let _volumes = Volumes::new(&machine)?;
+    let _volumes = qubesd::serve(&machine)?;
     machine.replacement()?;
     machine.data["selected"]["usr-new"] = json!(2);
     machine.persist()?;
@@ -330,7 +330,7 @@ fn namespace_private_volume_copy_resumes_without_overwriting_new_work() -> Resul
 #[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]
 fn namespace_trash_purge_rechecks_references_and_is_idempotent() -> Result<()> {
     let mut machine = Machine::new()?;
-    let _volumes = Volumes::new(&machine)?;
+    let _volumes = qubesd::serve(&machine)?;
     let topology = machine.replacement()?;
     // Exercise retirement recovery independently of private-copy receipts.
     let candidate = machine.physical(&machine.candidate);

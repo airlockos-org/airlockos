@@ -16,6 +16,8 @@ mod maintenance;
 
 mod devices;
 
+mod qubesd;
+
 use crate::common;
 use anyhow::{Context, Result, ensure};
 use fixture::*;
@@ -26,7 +28,6 @@ use std::{
     os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
 };
 
 /// Require a rejected action to expose the intended guard rather than a later incidental failure.

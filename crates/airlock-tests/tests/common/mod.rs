@@ -1,5 +1,7 @@
 //! Shared inert process boundaries; test execution never builds or provisions prerequisites.
 
+pub mod server;
+
 pub mod store;
 
 pub mod peers;
