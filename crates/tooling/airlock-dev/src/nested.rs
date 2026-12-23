@@ -15,10 +15,7 @@ mod evidence;
 pub(crate) mod qemu_lab;
 
 use crate::{environment, support};
-use airlock_nix_core::{
-    runtime::process::{self, OwnedChild},
-    store_path::StorePath,
-};
+use airlock_nix_core::{runtime::process, store_path::StorePath};
 use anyhow::{Context as AnyhowContext, Result, ensure};
 use clap::Subcommand;
 use serde_json::Value;
@@ -234,19 +231,19 @@ fn invalidate(path: &Path) -> Result<()> {
 /// Stream large NAR/archive transfers through files rather than bounded text captures.
 fn files(command: &mut Command, input: Option<&Path>, output: &Path) -> Result<()> {
     let diagnostics = output.with_extension("stderr.log");
-    let mut child = OwnedChild(
+    let child = process::ProcessGroup::spawn(
         command
             .stdin(match input {
                 Some(input) => Stdio::from(File::open(input)?),
                 None => Stdio::null(),
             })
             .stdout(File::create(output)?)
-            .stderr(File::create(&diagnostics)?)
-            .spawn()?,
-    );
+            .stderr(File::create(&diagnostics)?),
+    )?;
     let deadline = Instant::now() + Duration::from_secs(14400);
     loop {
-        if let Some(status) = child.0.try_wait()? {
+        if child.exited()? {
+            let status = child.finish()?;
             ensure!(
                 status.success(),
                 "transfer failed ({status}); see {diagnostics}",

@@ -2,53 +2,61 @@
 
 use super::*;
 
-/// Shared ownership serializes signal cleanup and status polling to prevent signalling a reused PID.
-type ChildState = std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>;
+use process::ProcessGroup;
+use std::process::{Child, ExitStatus};
 
-/// Only the QEMU child started by this invocation is terminated on ordinary scope exit.
-struct Vm {
-    /// Owned timeout/QEMU child, shared only with the cancellation listener.
-    child: ChildState,
-    /// Explicit diagnostic choice to leave this invocation's VM running.
-    keep: bool,
+/// A kept launcher deliberately outlives the runner. Only an owned group
+/// is terminated on scope exit or cancellation.
+enum Launcher {
+    Owned(ProcessGroup),
+    Kept(Child),
 }
 
-/// Terminate only a still-owned process group before reaping its reserved leader identity.
-fn terminate(state: &ChildState) {
-    if let Ok(mut state) = state.lock()
-        && let Some(mut child) = state.take()
-        && child.try_wait().ok().flatten().is_none()
-    {
-        if let Ok(pid) = i32::try_from(child.id())
-            && let Some(pid) = rustix::process::Pid::from_raw(pid)
-        {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+type ChildState = std::sync::Arc<std::sync::Mutex<Option<Launcher>>>;
+
+fn release(child: &ChildState) {
+    let mut slot = child.lock().unwrap_or_else(|poison| poison.into_inner());
+    slot.take();
+}
+
+fn poll(child: &ChildState) -> Result<Option<ExitStatus>> {
+    let mut slot = child
+        .lock()
+        .map_err(|_| anyhow::anyhow!("VM owner lock poisoned"))?;
+    match slot.as_mut().context("VM child no longer owned")? {
+        Launcher::Kept(child) => Ok(child.try_wait()?),
+        Launcher::Owned(group) if group.exited()? => {
+            let Some(Launcher::Owned(group)) = slot.take() else {
+                unreachable!()
+            };
+            Ok(Some(group.finish()?))
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        Launcher::Owned(_) => Ok(None),
     }
 }
 
-impl Vm {
-    /// Observe only this invocation's child while holding the cancellation ownership lock.
-    fn exited(&self) -> Result<bool> {
-        Ok(self
-            .child
-            .lock()
-            .map_err(|_| anyhow::anyhow!("VM owner lock poisoned"))?
-            .as_mut()
-            .context("VM child no longer owned")?
-            .try_wait()?
-            .is_some())
+fn running(child: &ChildState) -> Result<()> {
+    if let Some(status) = poll(child)? {
+        anyhow::bail!("VM launcher exited early ({status}); see QEMU log");
     }
+    Ok(())
 }
 
-impl Drop for Vm {
-    fn drop(&mut self) {
-        if !self.keep {
-            terminate(&self.child);
+fn wait_for_shutdown(child: &ChildState, timeout: Duration, required: bool) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = poll(child)? {
+            ensure!(
+                status.success(),
+                "VM launcher failed during shutdown ({status})"
+            );
+            return Ok(());
         }
+        if started.elapsed() >= timeout {
+            ensure!(!required, "VM did not shut down cleanly");
+            return Ok(());
+        }
+        thread::sleep(Duration::from_secs(2));
     }
 }
 
@@ -62,7 +70,7 @@ struct Cancellation {
 
 impl Cancellation {
     /// Preserve the shell runner's INT/TERM cleanup even during a blocking SSH or build command.
-    fn new(child: ChildState, keep: bool) -> Result<Self> {
+    fn new(child: ChildState) -> Result<Self> {
         let mut signals = signal_hook::iterator::Signals::new([
             signal_hook::consts::SIGINT,
             signal_hook::consts::SIGTERM,
@@ -70,9 +78,7 @@ impl Cancellation {
         let handle = signals.handle();
         let worker = thread::spawn(move || {
             if let Some(signal) = signals.forever().next() {
-                if !keep {
-                    terminate(&child);
-                }
+                release(&child);
                 std::process::exit(128 + signal);
             }
         });
@@ -95,8 +101,8 @@ impl Drop for Cancellation {
 /// Own the signal listener even when reusing a VM. Only a fresh launch
 /// gives this session permission to power off or terminate the guest.
 pub(super) struct Session {
-    /// A reused VM never acquires an owned process.
-    vm: Option<Vm>,
+    /// Reusing an SSH endpoint grants no shutdown authority.
+    reused: bool,
     /// Child slot visible to signal handling even while launching.
     child: ChildState,
     /// Preserve a newly launched VM for manual diagnostics.
@@ -108,9 +114,9 @@ pub(super) struct Session {
 impl Session {
     pub(super) fn new(keep: bool) -> Result<Self> {
         let child = ChildState::default();
-        let listener = Cancellation::new(child.clone(), keep)?;
+        let listener = Cancellation::new(child.clone())?;
         Ok(Self {
-            vm: None,
+            reused: false,
             child,
             keep,
             _cancellation: listener,
@@ -118,19 +124,17 @@ impl Session {
     }
 
     pub(super) fn start(&mut self, context: &Context) -> Result<()> {
-        let reuse = toggle("AIRLOCK_REUSE_WARM_VM", false)?
-            && context.remote(&["echo", "ssh-ready"]).is_ok();
-        if !reuse {
+        self.reused =
+            toggle("AIRLOCK_REUSE_WARM_VM", false)? && ssh_ready(context, Duration::from_secs(10));
+        if !self.reused {
             let log = context.logs.join("vm-gui-smoke-qemu.log");
             let output = File::create(&log)?;
+            let timeout = number("AIRLOCK_VM_RUN_TIMEOUT", 14400)?;
+            let start_wait = Duration::from_secs(number("AIRLOCK_VM_START_WAIT_SECONDS", timeout)?);
             let mut command = Command::new("timeout");
             command
-                .args([
-                    "-k",
-                    "20s",
-                    &number("AIRLOCK_VM_RUN_TIMEOUT", 14400)?.to_string(),
-                ])
-                .arg(std::env::current_exe()?)
+                .args(["-k", "20s", &timeout.to_string()])
+                .arg(format!("/proc/{}/exe", std::process::id()))
                 .arg("--repository-root")
                 .arg(&context.root)
                 .args(["nested", "run"])
@@ -148,83 +152,120 @@ impl Session {
                     .child
                     .lock()
                     .map_err(|_| anyhow::anyhow!("VM owner lock poisoned"))?;
-                *state = Some(command.spawn()?);
+                *state = Some(if self.keep {
+                    Launcher::Kept(command.spawn()?)
+                } else {
+                    Launcher::Owned(ProcessGroup::spawn(&mut command)?)
+                });
             }
-            let owned = self.vm.insert(Vm {
-                child: self.child.clone(),
-                keep: self.keep,
-            });
-            let deadline = Instant::now()
-                + Duration::from_secs(number(
-                    "AIRLOCK_VM_START_WAIT_SECONDS",
-                    number("AIRLOCK_VM_RUN_TIMEOUT", 14400)?,
-                )?);
-            while !fs::read_to_string(&log)
-                .unwrap_or_default()
-                .lines()
-                .any(|line| line == "starting VM")
-            {
-                ensure!(!owned.exited()?, "VM launcher exited; see QEMU log");
-                ensure!(
-                    Instant::now() < deadline,
-                    "VM did not start before deadline"
-                );
-                thread::sleep(Duration::from_secs(3));
-            }
+            wait_for_start(&self.child, &log, start_wait)?;
         }
 
-        ready(context, self.vm.as_ref())
+        ready(context, (!self.reused).then_some(&self.child))
     }
 
     pub(super) fn shutdown(&self, context: &Context) -> Result<()> {
-        if toggle("AIRLOCK_SHUTDOWN_VM_ON_SUCCESS", false)?
-            && !self.keep
-            && let Some(vm) = &self.vm
-        {
-            let _ = context.remote(&["sudo", "-n", "systemctl", "poweroff"]);
-            let deadline = Instant::now()
-                + Duration::from_secs(number("AIRLOCK_VM_SHUTDOWN_WAIT_SECONDS", 180)?);
-            while !vm.exited()? && Instant::now() < deadline {
-                thread::sleep(Duration::from_secs(2));
-            }
-            ensure!(
-                !toggle("AIRLOCK_REQUIRE_CLEAN_SHUTDOWN", false)? || vm.exited()?,
-                "VM did not shut down cleanly"
+        if self.reused {
+            return Ok(());
+        }
+        running(&self.child)?;
+        if !self.keep && toggle("AIRLOCK_SHUTDOWN_VM_ON_SUCCESS", false)? {
+            let timeout = Duration::from_secs(number("AIRLOCK_VM_SHUTDOWN_WAIT_SECONDS", 180)?);
+            let required = toggle("AIRLOCK_REQUIRE_CLEAN_SHUTDOWN", false)?;
+            // SSH may disconnect before systemctl can reply. Require the launcher's exit.
+            let started = Instant::now();
+            let _ = process::run(
+                context.connection(false)?.arg("sudo -n systemctl poweroff"),
+                None,
+                Some(timeout),
             );
+            wait_for_shutdown(
+                &self.child,
+                timeout.saturating_sub(started.elapsed()),
+                required,
+            )?;
         }
         Ok(())
     }
 
     /// Release our child before automatic collection while keeping signal handling active.
     pub(super) fn release(&mut self) {
-        self.vm.take();
+        release(&self.child);
     }
 }
 
-fn ready(context: &Context, vm: Option<&Vm>) -> Result<()> {
-    let deadline =
-        Instant::now() + Duration::from_secs(number("AIRLOCK_VM_SSH_WAIT_SECONDS", 240)?);
-    while context.remote(&["echo", "ssh-ready"]).is_err() {
-        ensure!(Instant::now() < deadline, "nested SSH did not become ready");
-        if let Some(vm) = vm {
-            ensure!(!vm.exited()?, "VM exited before SSH readiness");
+/// Inspect only new log bytes. A marker split across reads is still one line.
+fn wait_for_start(child: &ChildState, log: &Path, timeout: Duration) -> Result<()> {
+    use std::io::Read;
+    let mut stream = File::open(log)?;
+    let started = Instant::now();
+    let mut bytes = [0; 8192];
+    let marker = b"starting VM\n";
+    let mut index = 0;
+    loop {
+        running(child)?;
+        let count = stream.read(&mut bytes)?;
+        for byte in &bytes[..count] {
+            if marker.get(index) == Some(byte) {
+                index += 1;
+                if index == marker.len() {
+                    return Ok(());
+                }
+            } else {
+                index = if *byte == b'\n' { 0 } else { marker.len() };
+            }
         }
-        thread::sleep(Duration::from_secs(3));
+        ensure!(
+            started.elapsed() < timeout,
+            "VM did not start before deadline"
+        );
+        if count == 0 {
+            thread::sleep(Duration::from_secs(1));
+        }
     }
-    fs::write(
-        context.logs.join("vm-gui-observe.json"),
-        context.remote(&["airlock-observe-dom0"])?,
+}
+
+fn ssh_ready(context: &Context, timeout: Duration) -> bool {
+    let Ok(mut connection) = context.connection(false) else {
+        return false;
+    };
+    process::run(connection.arg("echo ssh-ready"), None, Some(timeout))
+        .is_ok_and(|reply| reply.status.success() && reply.stdout.trim_ascii() == b"ssh-ready")
+}
+
+fn ready(context: &Context, vm: Option<&ChildState>) -> Result<()> {
+    let started = Instant::now();
+    let timeout = Duration::from_secs(number("AIRLOCK_VM_SSH_WAIT_SECONDS", 240)?);
+    loop {
+        if let Some(vm) = vm {
+            running(vm)?;
+        }
+        let left = timeout.saturating_sub(started.elapsed());
+        ensure!(!left.is_zero(), "nested SSH did not become ready");
+        if ssh_ready(context, left.min(Duration::from_secs(10))) {
+            break;
+        }
+        thread::sleep(Duration::from_secs(3).min(left));
+    }
+    if let Some(vm) = vm {
+        running(vm)?;
+    }
+    support::atomic(
+        &context.logs.join("vm-gui-observe.json"),
+        context.remote(&["airlock-observe-dom0"])?.as_bytes(),
     )?;
-    fs::write(
-        context.logs.join("vm-gui-services.log"),
-        context.remote(&[
-            "systemctl",
-            "is-active",
-            "libvirtd",
-            "qubesd",
-            "qubes-db-dom0",
-            "qubes-qrexec-policy-daemon",
-        ])?,
+    support::atomic(
+        &context.logs.join("vm-gui-services.log"),
+        context
+            .remote(&[
+                "systemctl",
+                "is-active",
+                "libvirtd",
+                "qubesd",
+                "qubes-db-dom0",
+                "qubes-qrexec-policy-daemon",
+            ])?
+            .as_bytes(),
     )?;
 
     Ok(())
@@ -233,26 +274,48 @@ fn ready(context: &Context, vm: Option<&Vm>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Scope cleanup cancels the process it owns while an explicit keep request leaves it alive.
+
+    #[test]
+    fn shutdown_requires_a_successful_exit() -> Result<()> {
+        for code in [0, 1, 124] {
+            let child =
+                ProcessGroup::spawn(Command::new("sh").args(["-c", &format!("exit {code}")]))?;
+            let state = ChildState::default();
+            let start = Instant::now();
+            while !child.exited()? {
+                ensure!(start.elapsed() < Duration::from_secs(5), "child stuck");
+                thread::yield_now();
+            }
+            *state.lock().unwrap() = Some(Launcher::Owned(child));
+            assert_eq!(
+                wait_for_shutdown(&state, Duration::ZERO, true).is_ok(),
+                code == 0
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn vm_cleanup_respects_owned_and_kept_processes() -> Result<()> {
-        for keep in [false, true] {
-            let child = Command::new("sleep").arg("60").process_group(0).spawn()?;
-            let pid = rustix::process::Pid::from_child(&child);
-            let state: ChildState = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
-            let vm = Vm {
-                child: state.clone(),
-                keep,
-            };
-            assert!(!vm.exited()?);
-            drop(vm);
-            if keep {
-                assert!(rustix::process::test_kill_process(pid).is_ok());
-                terminate(&state);
-            } else {
-                assert!(state.lock().unwrap().is_none());
-            }
-        }
+        use rustix::process::{self, Pid, Signal, WaitOptions};
+        let state = ChildState::default();
+        let mut command = Command::new("sleep");
+        command.arg("60").process_group(0);
+        let child = command.spawn()?;
+        let pid = Pid::from_child(&child);
+        *state.lock().unwrap() = Some(Launcher::Kept(child));
+        release(&state);
+        process::kill_process(pid, Signal::KILL)?;
+        process::waitpid(Some(pid), WaitOptions::empty())?;
+        *state.lock().unwrap() = Some(Launcher::Owned(ProcessGroup::spawn(&mut command)?));
+        let mut log = tempfile::NamedTempFile::new()?;
+        use std::io::Write;
+        log.write_all(&vec![b'x'; 8188])?;
+        log.write_all(b"\nstarting VM\n")?;
+        wait_for_start(&state, log.path(), Duration::from_secs(1))?;
+        assert!(wait_for_shutdown(&state, Duration::ZERO, true).is_err());
+        release(&state);
+        assert!(state.lock().unwrap().is_none());
         Ok(())
     }
 }
