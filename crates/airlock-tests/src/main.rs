@@ -39,6 +39,16 @@ use std::{
     time::Duration,
 };
 
+/// Read one named command argument without guessing a Qubes command's option order.
+fn option<'a>(arguments: &'a [String], option: &str) -> Result<&'a str> {
+    arguments
+        .iter()
+        .position(|value| value == option)
+        .and_then(|index| arguments.get(index + 1))
+        .map(String::as_str)
+        .with_context(|| format!("missing argument {option}"))
+}
+
 /// Hold inherited pipes open until the test's cancellation or cleanup kills this process.
 fn hold() {
     std::thread::sleep(Duration::from_secs(30));

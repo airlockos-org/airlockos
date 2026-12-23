@@ -8,6 +8,7 @@ mod setup;
 
 mod storage;
 
+use crate::option;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 pub(crate) use setup::setup_report;
@@ -24,16 +25,6 @@ fn target(arguments: &[String]) -> Result<&str> {
 fn save(root: &Path, data: &Value) -> Result<()> {
     fs::write(root.join("data.json"), serde_json::to_vec(data)?)?;
     Ok(())
-}
-
-/// Read one named command argument without guessing a Qubes command's option order.
-fn option<'a>(arguments: &'a [String], option: &str) -> Result<&'a str> {
-    arguments
-        .iter()
-        .position(|value| value == option)
-        .and_then(|index| arguments.get(index + 1))
-        .map(String::as_str)
-        .with_context(|| format!("missing argument {option}"))
 }
 
 /// Persist only fixture data and return supplied upstream replies; production code owns every decision.
