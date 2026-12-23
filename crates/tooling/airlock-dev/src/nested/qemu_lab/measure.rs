@@ -1,11 +1,14 @@
 //! Follow a real controller request. Observation must never submit, approve or retry activation.
 
 mod power;
+mod recheck;
 
 use super::*;
 use airlock_machine_core::{
     controller_job::{JobStatusReply, Outcome},
-    model::{DeploymentOperation, MachineStatusPhase, OperationAuthority, Phase, Plan},
+    model::{
+        DeploymentOperation, MachineStatusPhase, OperationAuthority, Phase, Plan, TransactionId,
+    },
 };
 use airlock_nix_core::{
     identity::{GuestName, JobId, ReviewId},
@@ -48,6 +51,12 @@ pub(super) struct Args {
 /// Only the fields needed to correlate the detached operation with the reviewed request.
 #[derive(Deserialize)]
 struct Activation {
+    /// The selected transaction can be reused when the worker only verifies.
+    id: Option<TransactionId>,
+    /// Deployment directory recorded by dom0.
+    release: Option<PathBuf>,
+    /// Host closure used for the latest observation.
+    host_running: Option<StorePath>,
     /// A previous transaction can still be visible immediately after dispatch.
     operation: Option<DeploymentOperation>,
     /// Recorded effects may differ from the earlier preflight plan.
@@ -117,7 +126,7 @@ fn check_plan(plan: &Plan, args: &Args) -> Result<()> {
         .map(GuestName::as_vm_name)
         .collect::<BTreeSet<_>>();
 
-    // Whole-machine plans reconcile all declarations. Keep that opt-in separate
+    // Guest and machine plans reconcile declarations. Keep that opt-in separate
     // from restarts, generation staging and other effects on those same guests.
     let mut effects = plan.clone();
     if args.allow_reconcile {
@@ -201,10 +210,12 @@ enum Follow {
     /// Approval and planning are observed through usr-assistant.
     Controller,
     /// Only the corresponding protected decision can complete this request.
-    Dom0(
+    Dom0 {
         /// Protected approval linked to the controller job.
-        ReviewId,
-    ),
+        approval: ReviewId,
+        /// A recheck can retain a transaction with a different approval.
+        recheck: Option<recheck::Worker>,
+    },
     /// Either the plan was returned or the deployment was verified.
     Done,
 }
@@ -248,11 +259,22 @@ impl Follow {
                 if request.action.is_apply() =>
             {
                 check_plan(result.planned.plan(), args)?;
-                Ok(Self::Dom0(
-                    job.authorization_id()
+                Ok(Self::Dom0 {
+                    approval: job
+                        .authorization_id()
                         .context("deployment has no protected approval")?
                         .clone(),
-                ))
+                    recheck: recheck::Worker::for_plan(
+                        result.planned.plan(),
+                        result.unit.as_str(),
+                        result.planned.candidate().or(result
+                            .planned
+                            .report()
+                            .transport
+                            .release
+                            .as_deref()),
+                    ),
+                })
             }
             _ => anyhow::bail!(
                 "controller stopped at {status:?}: {detail}",
@@ -289,7 +311,7 @@ pub(super) fn run(instance: &Instance, record: &InstanceRecord, args: Args) -> R
             "observation timed out, inspect the existing request before retrying"
         );
 
-        let tracking = matches!(follow, Follow::Dom0(_));
+        let tracking = matches!(follow, Follow::Dom0 { .. });
         let (phase, next) = match follow {
             Follow::Controller => {
                 let bytes = observe(
@@ -315,7 +337,7 @@ pub(super) fn run(instance: &Instance, record: &InstanceRecord, args: Args) -> R
                     Follow::controller(reply, &args),
                 )
             }
-            Follow::Dom0(approval) => {
+            Follow::Dom0 { approval, recheck } => {
                 let bytes = observe(
                     instance,
                     record,
@@ -324,8 +346,12 @@ pub(super) fn run(instance: &Instance, record: &InstanceRecord, args: Args) -> R
                 .checked("lab activation observation")?;
                 support::atomic(&evidence.join("activation.json"), &bytes)?;
                 let status: Activation = serde_json::from_slice(&bytes)?;
-                let phase = status.phase(&approval, &args.revision)?;
-                if phase == Some(Phase::Complete) {
+                let mut phase = status.phase(&approval, &args.revision)?;
+                if let Some(worker) = &recheck
+                    && matches!(phase, None | Some(Phase::Complete))
+                {
+                    phase = worker.observe(instance, record, &status, &args.revision, &evidence)?;
+                } else if phase == Some(Phase::Complete) {
                     check_plan(
                         status.plan.as_ref().context("missing activated plan")?,
                         &args,
@@ -341,7 +367,7 @@ pub(super) fn run(instance: &Instance, record: &InstanceRecord, args: Args) -> R
                         "host reboot and local verification still required"
                     )),
                     Some(Phase::Complete) => Ok(Follow::Done),
-                    _ => Ok(Follow::Dom0(approval)),
+                    _ => Ok(Follow::Dom0 { approval, recheck }),
                 };
                 (label, next)
             }
@@ -349,7 +375,8 @@ pub(super) fn run(instance: &Instance, record: &InstanceRecord, args: Args) -> R
         };
 
         let poll_started_seconds = started.elapsed().as_secs_f64();
-        let domains = if previous.is_empty() || tracking || matches!(next, Ok(Follow::Dom0(_))) {
+        let domains = if previous.is_empty() || tracking || matches!(next, Ok(Follow::Dom0 { .. }))
+        {
             inventory(
                 &phase,
                 observe(
@@ -387,7 +414,7 @@ pub(super) fn run(instance: &Instance, record: &InstanceRecord, args: Args) -> R
         match follow {
             Follow::Done => return Ok(()),
             Follow::Controller => std::thread::sleep(Duration::from_secs(5)),
-            Follow::Dom0(_) => std::thread::sleep(Duration::from_secs(1)),
+            Follow::Dom0 { .. } => std::thread::sleep(Duration::from_secs(1)),
         }
     }
 }
@@ -469,7 +496,9 @@ mod tests {
 
         expected.apply = true;
         let next = Follow::controller(serde_json::from_value(wire.clone())?, &expected)?;
-        assert!(matches!(next, Follow::Dom0(id) if id.as_str() == "a".repeat(64)));
+        assert!(
+            matches!(next, Follow::Dom0 { approval, .. } if approval.as_str() == "a".repeat(64))
+        );
 
         wire["request_id"] = json!("0".repeat(32));
         assert!(Follow::controller(serde_json::from_value(wire)?, &expected).is_err());

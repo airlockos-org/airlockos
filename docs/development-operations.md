@@ -139,16 +139,19 @@ use the `qemu-lab` release profile through the existing reviewed deployment path
 To measure a reviewed update, submit it normally from usr-assistant and follow
 the returned job from the workstation with `airlock-dev qemu-lab --instance NAME
 measure --request-id JOB --revision COMMIT`. Specify each expected `--changed VM`
-and allow extra dependencies with `--affected VM`. Whole-machine plans can list
-unchanged VMs for configuration reconciliation. `--allow-reconcile` permits that
-list alone. Inspect the full plan before applying. Follow the separate apply job
+and allow extra dependencies with `--affected VM`. Guest and whole-machine plans
+can list unchanged VMs for configuration reconciliation and autostart.
+`--allow-reconcile` permits the configuration list alone. Include the other
+autostart names as `--affected VM`. Inspect the full plan before applying. Follow the separate apply job
 with `--apply`. A required reboot still needs a normal reboot and verification.
 The observer never submits, approves, resumes or rolls back a deployment.
 
 Compare cold and repeated plans for the same commit, then measure a single guest,
 multiple guests and a host update separately. Each observation saves controller
 timings and transfer evidence in `review.json` and the latest dom0 status during
-activation in `activation.json`. Use the monotonic `samples.jsonl` timeline for
+activation in `activation.json`. When a no-op reverifies the existing transaction,
+the observer also checks the detached unit's `worker.json` receipt against the
+selected release and current verification. Use the monotonic `samples.jsonl` timeline for
 phase changes. `interruptions.jsonl` bounds observed VM power interruptions,
 including polling latency. Check application readiness separately. A late start
 can miss an entire restart. Keep recovery exercises on a separate disposable disk

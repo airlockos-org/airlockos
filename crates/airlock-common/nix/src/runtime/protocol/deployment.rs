@@ -256,6 +256,11 @@ impl<Report, C> PlannedDeployment<Report, C> {
         })
     }
 
+    /// Borrow transfer evidence alongside the checked plan.
+    pub fn report(&self) -> &Report {
+        &self.0.report
+    }
+
     /// Borrow the report to add observations without changing the checked effects.
     pub fn report_mut(&mut self) -> &mut Report {
         &mut self.0.report
