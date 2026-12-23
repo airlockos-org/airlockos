@@ -155,7 +155,8 @@ fn domains(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
         ensure!(
             !power.is_empty()
                 && !xid.contains('|')
-                && (power != "Running" || xid.parse::<u32>().is_ok())
+                // The administrative domain has no guest XID in qvm-ls.
+                && (power != "Running" || (name == "dom0" && xid == "-") || xid.parse::<std::num::NonZeroU32>().is_ok())
                 && !name.is_empty()
                 && states.insert(name.into(), state.into()).is_none(),
             "invalid or repeated VM identity"
@@ -501,9 +502,11 @@ mod tests {
 
     #[test]
     fn domain_samples_keep_halted_vms_and_reject_ambiguous_rows() -> Result<()> {
-        let rows = domains(b"usr-home|Running|7\nusr-work|Halted|\n")?;
+        let rows = domains(b"dom0|Running|-\nusr-home|Running|7\nusr-work|Halted|-1\n")?;
+        assert_eq!(rows["dom0"], "Running|-");
+        assert!(domains(b"usr-home|Running|-\n").is_err());
         assert_eq!(rows["usr-home"], "Running|7");
-        assert_eq!(rows["usr-work"], "Halted|");
+        assert_eq!(rows["usr-work"], "Halted|-1");
         assert!(domains(b"usr-home|Running|7\nusr-home|Running|9\n").is_err());
         assert!(domains(b"usr-home|Running\n").is_err());
         Ok(())
