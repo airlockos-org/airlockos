@@ -172,7 +172,7 @@ target hardware before setting performance budgets.
 | First whole-machine build | 2,415 s on `c662b184` and 155 s on `7bc13a46` with the host pool and builder seed. Repeating the latter plan took 7 s. |
 | First activation on `7bc13a46` | Even the factory revision changed nine guest declarations and required a reboot. A storage snapshot mismatch stopped configuration. Resume succeeded, and the selected host verified after reboot. The snapshot difference remains unexplained. |
 | Unchanged deployed revision | Zero transferred paths. The detached worker reverified the transaction in 9 s without stopping guests. |
-| Single guest package change | Repeated plan 22 s. Apply through verification 181 s, including 129 s configuring VMs. Only `usr-home` restarted, with a 143 s upper bound on the observed power interruption. |
+| Single guest package change on `7bc13a46` | Repeated plan 22 s. Apply through verification 182 s, including 129 s configuring VMs. Only `usr-home` restarted, with a 143 s upper bound on the observed power interruption. |
 | Two guest package changes | Repeated plan 12 s. Activation refused a new storage generation for running `sys-ctrl`. Rollback restored the previous host and guest systems in 154 s. |
 
 The native coordinator regression in `b9f3c1e3` checks that two changed guests
@@ -201,16 +201,39 @@ the 128.73 s `configuring_vms` span gives the following breakdown.
 | Storage and setup helpers | 21 | 8.88 |
 | Time outside recorded commands | | 9.28 |
 
-Of the 500 reads, 447 targeted unchanged VMs and took 58.07 s. The deployment
-settings loop requests power before deciding whether a write is needed.
-Backend and device checks can also request power. The totals measure command
-time and do not establish how much a different implementation would save.
+Of the 500 reads, 447 targeted unchanged VMs and took 58.07 s. On this revision
+the settings loop requested power before deciding whether a write was needed.
+Backend and device checks could also request power.
 
 On a subsequent boot of this lab after the two-guest rollback, setup was
 terminated during `ensure-store` for `usr-assistant`. The setup unit required
 `qubesd.service`, which stopped during the offline update. The restart marker
 remained and the display manager failed. Check this dependency when testing
 recovery from a storage change. The earlier activation timings predate this boot.
+
+**Single-guest retest on `5b39e593`.** A fresh lab again stopped on a storage
+snapshot mismatch during initial machine activation. Running `resume`
+succeeded and the host and all 11 guests verified after reboot.
+The subsequent `tree` update to `usr-home` (machine revision `6f2c5b99`,
+transaction `1798066372792074462`) completed without recovery.
+
+| Elapsed seconds | `7bc13a46` | `5b39e593` |
+| --- | ---: | ---: |
+| Repeated plan | 21.7 | 22.4 |
+| Apply through verification | 181.9 | 73.2 |
+| dom0 activation within apply | 151.9 | 43.7 |
+| VM configuration within activation | 128.7 | 20.9 |
+| Upper bound on `usr-home` power interruption | 142.6 | 35.4 |
+
+The retest recorded 500 direct setting reads taking 0.31 s in total and 16
+full power listings during configuration. Only `usr-home` restarted. The
+running systems matched the selection and `tree` ran from the new profile.
+
+Measure the first plan separately from the repeated plan. The first plan for
+this update took 321.3 s including approval and 220.6 s publishing build
+inputs. Publication transferred 7,002 objects and spent 170.7 s awaiting
+dom0 admission.
+Reusing those inputs on the repeated plan avoided this cost.
 
 The Hermit cutover profiles keep `usr-assistant`, `sys-ctrl` and the development
 UpdatesProxy on Linux `sys-firewall-old`. Native `sys-firewall` is the default
