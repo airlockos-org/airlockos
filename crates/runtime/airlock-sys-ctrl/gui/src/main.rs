@@ -89,14 +89,15 @@ fn main() -> Result<()> {
         model::Review::demo()
     };
 
-    let approval = args
+    let session = args
         .approval_request
         .as_deref()
-        .map(|path| approval::load_request(path, &review))
+        .map(|path| approval::Session::load(path, &review))
         .transpose()?;
 
     if let Some(decision) = args.record_decision {
-        let path = review.record_decision(decision, args.decisions_dir.as_deref().unwrap())?;
+        let (_, path) = review.decide(decision, args.decisions_dir.as_deref())?;
+        let path = path.context("missing decision directory")?;
         println!("{}", path.display());
         return Ok(());
     }
@@ -112,49 +113,16 @@ fn main() -> Result<()> {
     }
 
     if args.print_review {
-        if let Some(request) = approval {
-            let session = approval::Session {
-                allowed_vms: request
-                    .scope()
-                    .allowed_vms()
-                    .iter()
-                    .map(|name| name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                request,
-                reply: Default::default(),
-            };
-            print!("{}", session.copy_text(&review.clipboard_report()?)?);
+        let report = review.clipboard_report()?;
+        if let Some(session) = session {
+            print!("{}", session.copy_text(&report)?);
         } else {
-            print!("{}", review.clipboard_report()?);
+            print!("{report}");
         }
         return Ok(());
     }
 
-    let reply: approval::Reply = Default::default();
-    let cancelled = approval
-        .as_ref()
-        .map(|request| {
-            approval::response(
-                request,
-                &review,
-                approval::ApprovalDecision::Cancelled,
-                request.scope().clone(),
-            )
-        })
-        .transpose()?;
-    let session = approval.map(|request| approval::Session {
-        allowed_vms: request
-            .scope()
-            .allowed_vms()
-            .iter()
-            .map(|name| name.as_str())
-            .collect::<Vec<_>>()
-            .join(", "),
-        request,
-        reply: reply.clone(),
-    });
-
+    let reply = session.as_ref().map(approval::Session::reply);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Airlock Control")
@@ -183,7 +151,11 @@ fn main() -> Result<()> {
     .map_err(|error| anyhow::anyhow!(error.to_string()))
     .context("opening Airlock Control")?;
 
-    if let Some(response) = reply.lock().unwrap().take().or(cancelled) {
+    if let Some(reply) = reply {
+        let response = reply
+            .lock()
+            .map_err(|_| anyhow::anyhow!("approval reply is unavailable"))?
+            .clone();
         println!("{}", serde_json::to_string(&response)?);
     }
 

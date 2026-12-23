@@ -176,13 +176,7 @@ impl Controller {
 
     fn blocker(&self) -> Option<&str> {
         if let Some(session) = &self.approval {
-            if session.scope().is_none() {
-                return Some("Enter valid permitted VM names in Deployment scope.");
-            }
-            if self.review.files.iter().any(|file| file.opaque.is_some()) {
-                return Some("Some changed files cannot be displayed. Approval is disabled.");
-            }
-            None
+            session.approval_scope().err()
         } else {
             self.review.approval_blocker()
         }

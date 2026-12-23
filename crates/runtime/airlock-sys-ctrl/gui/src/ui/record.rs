@@ -100,7 +100,7 @@ fn record_identities(
         record_field(
             ui,
             "Review SHA-256",
-            Some(&review.fingerprint),
+            Some(review.fingerprint()),
             "",
             feedback,
         );

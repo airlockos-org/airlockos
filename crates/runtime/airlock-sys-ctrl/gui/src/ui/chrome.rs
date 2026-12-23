@@ -81,7 +81,7 @@ impl Controller {
                             .clicked()
                         {
                             if let Some(session) = &self.approval {
-                                match session.finish(&self.review, ApprovalDecision::Approve) {
+                                match session.finish(ApprovalDecision::Approve) {
                                     Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                                     Err(error) => self.notice = Some(error.to_string()),
                                 }
@@ -95,7 +95,7 @@ impl Controller {
                             .clicked()
                         {
                             if let Some(session) = &self.approval {
-                                match session.finish(&self.review, ApprovalDecision::Reject) {
+                                match session.finish(ApprovalDecision::Reject) {
                                     Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                                     Err(error) => self.notice = Some(error.to_string()),
                                 }
@@ -233,17 +233,7 @@ impl Controller {
         }
 
         if finish {
-            let result = self.review.receipt(decision).and_then(|receipt| {
-                let path = if self.review.mode != "demo" {
-                    self.decisions_dir
-                        .as_ref()
-                        .map(|directory| self.review.record_decision(decision, directory))
-                        .transpose()?
-                } else {
-                    None
-                };
-                Ok((receipt, path))
-            });
+            let result = self.review.decide(decision, self.decisions_dir.as_deref());
             match result {
                 Ok((receipt, path)) => {
                     self.receipt = Some(receipt);

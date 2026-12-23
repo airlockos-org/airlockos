@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn folding_preserves_navigation_and_search_only_temporarily_reveals_children() {
-        let mut files = Review::demo().files;
+        let mut files = Review::demo().files.clone();
         files.truncate(2);
         files[0].path = "src/z.rs".into();
         files[1].path = "src/a.rs".into();

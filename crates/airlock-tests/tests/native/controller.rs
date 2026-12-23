@@ -504,6 +504,25 @@ fn plans_and_local_receipts_are_bound_and_exclusive() -> Result<()> {
     Ok(())
 }
 
+/// Inspect one bounded plan snapshot without following a substituted path.
+#[test]
+fn review_rejects_linked_or_oversized_plans() -> Result<()> {
+    let review = Review::new()?;
+    let link = review.temporary.path().join("linked-plan");
+    symlink(&review.plan, &link)?;
+    assert!(
+        !run(review.command(&["--inspect", "--plan"]).arg(link), None)?
+            .status
+            .success()
+    );
+
+    let mut bytes = fs::read(&review.plan)?;
+    bytes.resize(16 * 1024 * 1024 + 1, b' ');
+    fs::write(&review.plan, bytes)?;
+    assert!(review.inspect(true).is_err());
+    Ok(())
+}
+
 /// Opaque content blocks approval; source links and mode-only changes are reviewed without following external files.
 #[test]
 fn opaque_and_linked_source_cannot_expand_review_authority() -> Result<()> {

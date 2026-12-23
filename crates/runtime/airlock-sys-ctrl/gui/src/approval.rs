@@ -16,60 +16,71 @@ use std::{
 pub use airlock_nix_core::review::Decision as ApprovalDecision;
 
 /// Shared decision slot read by the launcher after the review window closes.
-pub type Reply = Arc<Mutex<Option<ReviewResponse>>>;
+pub type Reply = Arc<Mutex<ReviewResponse>>;
 
 pub const REBOOT_NOTICE: &str =
     "May be required. Confirmed after building; you choose when to restart.";
 
-/// Read a bounded request and reject mismatches with the displayed source.
-///
-/// The shared decoder also checks schema, target, identities and VM scope,
-/// rejects duplicate keys and refuses symlinks and non-regular files.
-pub fn load_request(path: &Path, review: &Review) -> Result<ReviewRequest> {
-    let request: ReviewRequest = read_json(path, 65536)?;
-    ensure!(
-        request.baseline().as_str() == review.baseline.commit
-            && request.source().revision.as_str() == review.candidate.commit
-            && Some(request.source().lock_hash.as_str()) == review.lock_hash.as_deref(),
-        "approval request differs from reviewed source"
-    );
-
-    Ok(request)
-}
-
-/// Bind the human choice and final scope to the request and displayed review.
-pub fn response(
-    request: &ReviewRequest,
-    review: &Review,
-    decision: ApprovalDecision,
-    scope: Scope,
-) -> Result<ReviewResponse> {
-    Ok(ReviewResponse {
-        schema: ResponseSchema::V1,
-        request_id: request.request_id().clone(),
-        revision: request.source().revision.clone(),
-        lock_hash: request.source().lock_hash.clone(),
-        review_fingerprint: review.fingerprint.parse()?,
-        decision,
-        scope,
-    })
-}
-
 /// Validated approval request, editable scope and response slot for one review window.
 pub struct Session {
     /// Validated launch request bound to the displayed source review.
-    pub request: ReviewRequest,
+    request: ReviewRequest,
     /// Editable VM scope text parsed when constructing the final decision.
     pub allowed_vms: String,
     /// Shared response slot consumed by the launching controller after window exit.
-    pub reply: Reply,
+    reply: Reply,
+    // Source visibility is fixed when the request is bound to the displayed review.
+    opaque: Option<&'static str>,
 }
 
 impl Session {
+    /// Bind the reply to the validated input once. Closing without a choice cancels it.
+    pub fn load(path: &Path, review: &Review) -> Result<Self> {
+        let request: ReviewRequest = read_json(path, 65536)?;
+        ensure!(
+            request.baseline().as_str() == review.baseline.commit
+                && request.source().revision.as_str() == review.candidate.commit
+                && Some(request.source().lock_hash.as_str()) == review.lock_hash.as_deref(),
+            "approval request differs from reviewed source"
+        );
+
+        Self::new(request, review)
+    }
+
+    fn new(request: ReviewRequest, review: &Review) -> Result<Self> {
+        let allowed_vms = request
+            .scope()
+            .allowed_vms()
+            .iter()
+            .map(|name| name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let reply = ReviewResponse {
+            schema: ResponseSchema::V1,
+            request_id: request.request_id().clone(),
+            revision: request.source().revision.clone(),
+            lock_hash: request.source().lock_hash.clone(),
+            review_fingerprint: review.fingerprint().parse()?,
+            decision: ApprovalDecision::Cancelled,
+            scope: request.scope().clone(),
+        };
+        Ok(Self {
+            request,
+            allowed_vms,
+            reply: Arc::new(Mutex::new(reply)),
+            opaque: review.opaque_blocker(),
+        })
+    }
+
+    /// Keep the result available to the launcher after the window is dropped.
+    pub fn reply(&self) -> Reply {
+        Arc::clone(&self.reply)
+    }
+
     /// Parse edited names with the controller's VM grammar and scope constraints.
     ///
     /// Approval covers a possible required reboot; the user still controls when it happens.
-    pub fn scope(&self) -> Option<Scope> {
+    fn scope(&self) -> Option<Scope> {
         let names = self
             .allowed_vms
             .split([',', ' ', '\n'])
@@ -80,19 +91,35 @@ impl Session {
         Scope::new(names, true).ok()
     }
 
-    /// Publish the human reply, returning validation errors without closing the window.
-    pub fn finish(&self, review: &Review, decision: ApprovalDecision) -> Result<()> {
+    /// Check the same pre-build conditions for button state and final submission.
+    pub fn approval_scope(&self) -> std::result::Result<Scope, &'static str> {
+        let scope = self
+            .scope()
+            .ok_or("Enter valid permitted VM names in Deployment scope.")?;
+        if let Some(reason) = self.opaque {
+            return Err(reason);
+        }
+        Ok(scope)
+    }
+
+    /// Only an explicit approval can change the scope supplied by the controller.
+    pub fn finish(&self, decision: ApprovalDecision) -> Result<()> {
         let scope = if decision == ApprovalDecision::Approve {
-            self.scope()
-                .ok_or_else(|| anyhow!("invalid permitted VM names"))?
+            self.approval_scope()
+                .map_err(|reason| anyhow!("{reason}"))?
         } else {
             self.request.scope().clone()
         };
-        let response = response(&self.request, review, decision, scope)?;
-        *self
+        let mut reply = self
             .reply
             .lock()
-            .map_err(|_| anyhow!("approval reply is unavailable"))? = Some(response);
+            .map_err(|_| anyhow!("approval reply is unavailable"))?;
+        ensure!(
+            reply.decision == ApprovalDecision::Cancelled,
+            "approval already recorded"
+        );
+        reply.scope = scope;
+        reply.decision = decision;
         Ok(())
     }
 
@@ -131,5 +158,55 @@ impl Session {
         })?);
         report.push('\n');
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Model a bound controller request with an initially unedited scope.
+    fn session() -> Result<Session> {
+        let request: ReviewRequest = serde_json::from_value(serde_json::json!({
+            "schema": "airlock.ctrl-approval-request.v1", "request_id": "a".repeat(64),
+            "baseline": "b".repeat(40), "revision": "c".repeat(40), "lock_hash": "d".repeat(64),
+            "family": "machine", "target": null,
+            "scope": {"allowed_vms": ["usr-home"], "allow_reboot": false}
+        }))?;
+        Session::new(request, &Review::demo())
+    }
+
+    /// Neither an invalid edit nor invisible source can be approved by bypassing the button.
+    #[test]
+    fn invalid_approval_preserves_cancellation_and_original_rejection_scope() -> Result<()> {
+        let mut session = session()?;
+        session.allowed_vms = "bad/name".into();
+        assert!(session.finish(ApprovalDecision::Approve).is_err());
+        session.allowed_vms = "sys-ctrl".into();
+        session.opaque = Some("opaque");
+        assert!(session.finish(ApprovalDecision::Approve).is_err());
+        assert_eq!(
+            session.reply.lock().unwrap().decision,
+            ApprovalDecision::Cancelled
+        );
+        session.finish(ApprovalDecision::Reject)?;
+        let reply = session.reply.lock().unwrap();
+        assert_eq!(reply.decision, ApprovalDecision::Reject);
+        assert_eq!(&reply.scope, session.request.scope());
+        Ok(())
+    }
+
+    /// The launcher sees one decision, with the scope the operator approved.
+    #[test]
+    fn approval_commits_edited_scope_once() -> Result<()> {
+        let mut session = session()?;
+        let reply = session.reply();
+        session.allowed_vms = "sys-ctrl".into();
+        session.finish(ApprovalDecision::Approve)?;
+        assert!(session.finish(ApprovalDecision::Reject).is_err());
+        let reply = reply.lock().unwrap();
+        assert_eq!(reply.decision, ApprovalDecision::Approve);
+        assert_eq!(reply.scope, session.scope().unwrap());
+        Ok(())
     }
 }
