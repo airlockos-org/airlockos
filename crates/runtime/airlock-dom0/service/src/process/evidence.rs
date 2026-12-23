@@ -25,6 +25,13 @@ struct CommandLog<'a> {
 }
 
 impl Deployment {
+    pub(super) fn save_evidence(&self, prefix: &str, record: &impl Serialize) -> Result<()> {
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        crate::state::save(&self.commands().join(format!("{prefix}-{id}.json")), record)
+    }
+
     pub(super) fn record(
         &self,
         program: &OsStr,
@@ -32,9 +39,6 @@ impl Deployment {
         outcome: &Result<Captured>,
         elapsed: Duration,
     ) -> Result<()> {
-        let id = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
         let child = outcome.as_ref().ok();
         let record = CommandLog {
             program: program.to_string_lossy(),
@@ -50,6 +54,6 @@ impl Deployment {
             error: outcome.as_ref().err().map(|error| format!("{error:#}")),
             elapsed_seconds: elapsed.as_secs_f64(),
         };
-        crate::state::save(&self.commands().join(format!("command-{id}.json")), &record)
+        self.save_evidence("command", &record)
     }
 }

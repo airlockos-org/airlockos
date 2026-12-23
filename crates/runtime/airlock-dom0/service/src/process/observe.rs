@@ -135,6 +135,28 @@ impl Runner {
         self.observe("qvm-tags", &[name.as_str(), "list"], NORMAL)
     }
 
+    /// Keep direct admin observations in the attempt's evidence alongside supervised commands.
+    pub(crate) fn admin_setting(
+        &self,
+        kind: Kind,
+        name: &GuestName,
+        key: &str,
+    ) -> Result<Option<String>> {
+        let start = Instant::now();
+        let result = crate::qubes::settings::read(kind, name, key)
+            .with_context(|| format!("read {program} {name} {key}", program = kind.program()));
+        if self.deploying() {
+            let record = serde_json::json!({
+                "domain": name, "setting": kind.program(), "key": key,
+                "value": result.as_ref().ok(),
+                "error": result.as_ref().err().map(|e| format!("{e:#}")),
+                "elapsed_seconds": start.elapsed().as_secs_f64(),
+            });
+            self.attempt()?.save_evidence("observation", &record)?;
+        }
+        result
+    }
+
     pub(crate) fn setting(&self, kind: Kind, name: &str, key: &str) -> Result<Captured> {
         self.capture_inner(
             OsStr::new(kind.program()),

@@ -11,7 +11,7 @@ use super::{
 };
 use crate::model::CheckStatus;
 use crate::process::Runner;
-use airlock_deployment_core::configuration::Definition;
+use airlock_deployment_core::configuration::{Definition, Kind};
 use airlock_nix_core::identity::{GuestName, LockHash};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, de::IgnoredAny};
@@ -244,13 +244,17 @@ pub(super) fn power_row<'a>(output: &'a str, domain: &str) -> Result<&'a str> {
     Ok(state)
 }
 
-/// Observe a declared VM setting using the caller's command policy.
+/// Read live values without starting a separate Python client for each key.
 pub(super) fn setting_value(
     runner: &Runner,
-    kind: airlock_deployment_core::configuration::Kind,
+    kind: Kind,
     domain: &str,
     key: &str,
 ) -> Result<Option<String>> {
+    let name: GuestName = domain.parse()?;
+    if crate::qubes::settings::available()? {
+        return runner.admin_setting(kind, &name, key);
+    }
     observed_setting(kind.program(), runner.setting(kind, domain, key)?)
 }
 
@@ -384,11 +388,15 @@ impl Session {
         }
         match (program, args) {
             ("qvm-features" | "qvm-prefs", [domain, key]) => {
-                let _: GuestName = domain.parse()?;
-                ensure!(
-                    !key.is_empty() && !key.starts_with('-'),
-                    "invalid setting key"
-                );
+                let kind = if program == "qvm-features" {
+                    Kind::Feature
+                } else {
+                    Kind::Property
+                };
+                writeln!(self.log, "+ read {program} {args:?}")?;
+                let value = setting_value(&self.runner, kind, domain, key)?;
+                writeln!(self.log, "{value:?}")?;
+                return Ok(value);
             }
             ("qubes-prefs", [_]) => self.runner.require_local()?,
             _ => anyhow::bail!("invalid setting observation"),
@@ -597,6 +605,54 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Compare each declared key on a stable QEMU image without issuing any mutations.
+    #[test]
+    #[ignore = "requires an idle Qubes lab dom0 with the image topology configured"]
+    fn live_setting_parity() -> Result<()> {
+        ensure!(crate::qubes::settings::available()?, "missing admin socket");
+        let path = Path::new("/etc/airlock/qubes-topology.json");
+        let topology: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let definitions = crate::setup_config::definitions::definitions(&topology, "setup", path)?;
+        let runner = Runner::default();
+        // Include durable evidence costs without touching any deployment transaction.
+        let journal = tempfile::tempdir_in("/var/lib/airlock")?;
+        let _session = runner.enter_deployment(journal.path().to_owned())?;
+        let mut count = 0;
+        let mut api = std::time::Duration::ZERO;
+        let mut cli = std::time::Duration::ZERO;
+        for vm in definitions {
+            for (kind, settings) in [
+                (Kind::Property, vm.properties),
+                (Kind::Feature, vm.features),
+                (Kind::Service, vm.services),
+            ] {
+                for setting in settings {
+                    let key = setting.name;
+                    let start = std::time::Instant::now();
+                    let current = setting_value(&runner, kind, &vm.name, &key)?;
+                    api += start.elapsed();
+                    let start = std::time::Instant::now();
+                    let expected =
+                        observed_setting(kind.program(), runner.setting(kind, &vm.name, &key)?)?;
+                    cli += start.elapsed();
+                    ensure!(
+                        current == expected,
+                        "different observations for {name} {key}",
+                        name = vm.name
+                    );
+                    count += 1;
+                }
+            }
+        }
+        ensure!(count > 0, "empty topology");
+        assert_eq!(
+            fs::read_dir(journal.path().join("commands"))?.count(),
+            2 * count
+        );
+        eprintln!("{count} reads, admin API {api:?}, command client {cli:?}");
+        Ok(())
+    }
 
     #[test]
     fn power_is_scoped_to_one_unambiguous_guest() {

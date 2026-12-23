@@ -2,6 +2,7 @@
 //! Dom0 remains the caller; this module introduces no RPC service or guest authority.
 
 pub(crate) mod pci;
+pub(crate) mod settings;
 
 use airlock_deployment_core::purge::{PurgeCleanup, Registration, RemoveRequest};
 use airlock_nix_core::identity::{BootId, GuestName, VmName};
@@ -18,23 +19,30 @@ pub use airlock_machine_core::model::Volume;
 
 pub use airlock_nix_core::review::PrivateVolumeIdentity as PrivateIdentity;
 
-fn call(domain: &VmName, method: &'static str, argument: &str, payload: &[u8]) -> Result<Vec<u8>> {
+const SOCKET: &str = "/var/run/qubesd.sock";
+
+fn header(domain: &VmName, method: &'static str, argument: &str) -> Result<String> {
     ensure!(
         argument.is_ascii() && argument.bytes().all(|b| b.is_ascii_graphic())
             || argument.is_empty(),
         "invalid Qubes admin argument"
     );
-    exchange(
-        &format!("{method}+{argument} dom0 name {domain}"),
-        method,
-        payload,
-    )
+    Ok(format!("{method}+{argument} dom0 name {domain}"))
+}
+
+fn call(domain: &VmName, method: &'static str, argument: &str, payload: &[u8]) -> Result<Vec<u8>> {
+    exchange(&header(domain, method, argument)?, method, payload)
 }
 
 /// Send a local admin request and accept only Qubes' explicit success response.
 fn exchange(header: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>> {
-    let mut stream = UnixStream::connect("/var/run/qubesd.sock")?;
-    stream.set_read_timeout(Some(Duration::from_secs(300)))?;
+    let response = request(header, payload, Duration::from_secs(300))?;
+    Ok(success(&response, method)?.to_vec())
+}
+
+fn request(header: &str, payload: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+    let mut stream = UnixStream::connect(SOCKET)?;
+    stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     stream.write_all(header.as_bytes())?;
     stream.write_all(&[0])?;
@@ -48,12 +56,16 @@ fn exchange(header: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>> {
         response.len() <= 4 * 1024 * 1024,
         "Qubes admin reply exceeds limit"
     );
+    Ok(response)
+}
+
+fn success<'a>(response: &'a [u8], method: &str) -> Result<&'a [u8]> {
     ensure!(
         response.starts_with(b"0\0"),
         "Qubes admin call {method} failed: {}",
-        String::from_utf8_lossy(&response).replace('\0', " ")
+        String::from_utf8_lossy(response).replace('\0', " ")
     );
-    Ok(response[2..].to_vec())
+    Ok(&response[2..])
 }
 
 /// Qubes resolves a uuid: destination to a VM object and holds its startup lock during removal.
