@@ -1,6 +1,9 @@
 //! Align source changes, navigate hunks and render selectable diff panes.
 
+mod cell;
+
 use super::*;
+use cell::{code_cell, copy_selection};
 
 /// One syntax-highlighted source line with its original identity and diff status.
 struct CodeLine {
@@ -202,86 +205,11 @@ impl Controller {
             return;
         };
 
-        ui.horizontal(|ui| {
-            copyable_label(
-                ui,
-                RichText::new(visible_path(&file.path)).strong().monospace(),
-                &file.path,
-            );
-            ui.label(RichText::new(format!("+{count}", count = file.additions)).color(GREEN));
-            ui.label(RichText::new(format!("−{count}", count = file.deletions)).color(RED));
-        });
-        if file.old_mode != file.new_mode {
-            ui.label(
-                RichText::new(format!(
-                    "File mode: {before} -> {after}",
-                    before = file.old_mode.as_deref().unwrap_or("absent"),
-                    after = file.new_mode.as_deref().unwrap_or("absent")
-                ))
-                .color(ACCENT),
-            );
-        }
-
-        if let Some(reason) = &file.opaque {
-            ui.label(RichText::new(reason).color(RED));
-            ui.monospace(format!(
-                "Before object: {object}",
-                object = file.old_oid.as_deref().unwrap_or("absent")
-            ));
-            ui.monospace(format!(
-                "After object:  {object}",
-                object = file.new_oid.as_deref().unwrap_or("absent")
-            ));
+        if !file_header(ui, file, &self.source_selection) {
             return;
         }
-
-        ui.separator();
-        for (label, content) in [("Baseline", &file.before), ("Candidate", &file.after)] {
-            if !content.is_empty() && !content.ends_with('\n') {
-                ui.label(
-                    RichText::new(format!("{label} has no final newline"))
-                        .color(MUTED)
-                        .size(12.0),
-                );
-            }
-        }
-
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.columns(2, |columns| {
-                column_header(
-                    &mut columns[0],
-                    "Baseline",
-                    MUTED,
-                    file,
-                    0,
-                    &self.source_selection,
-                );
-                column_header(
-                    &mut columns[1],
-                    "Candidate",
-                    ACCENT,
-                    file,
-                    1,
-                    &self.source_selection,
-                );
-            });
-        });
-
-        let available = ui.available_width();
-        let max_chars = self.context_views[self.selected].max_width(|index| {
-            let row = &self.diff_rows[index];
-            [&row.left, &row.right]
-                .into_iter()
-                .flatten()
-                .map(|line| line.job.text.chars().count())
-                .max()
-                .unwrap_or_default()
-        });
-        let character_width =
-            ui.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(syntax::FONT_SIZE), ' '));
-        let column_width =
-            (available / 2.0).max(max_chars as f32 * character_width + syntax::TEXT_LEFT + 16.0);
+        let view = &self.context_views[self.selected];
+        let column_width = column_width(ui, view, &self.diff_rows);
 
         // Keep selection focus alive when its starting row scrolls out of the virtual list.
         let focus_ids = [0, 1].map(|side| ui.id().with(("source-selection", self.selected, side)));
@@ -295,7 +223,7 @@ impl Controller {
         self.source_selection
             .keyboard(ui, [&file.before, &file.after]);
 
-        let entries = &self.context_views[self.selected].entries;
+        let entries = &view.entries;
         let active_range = self.active_section.map(|index| {
             let section = self.sections[index].1;
             section.start..section.end
@@ -339,38 +267,25 @@ impl Controller {
                         let row = &self.diff_rows[source_index];
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.push_id((self.selected, source_index, 0), |ui| {
-                                code_cell(
-                                    ui,
-                                    row.left.as_ref(),
-                                    column_width,
-                                    0,
-                                    (
-                                        focus_ids[0],
-                                        active_range
-                                            .as_ref()
-                                            .is_some_and(|range| range.contains(&source_index)),
-                                    ),
-                                    file,
-                                    &mut self.source_selection,
-                                );
-                            });
-                            ui.push_id((self.selected, source_index, 1), |ui| {
-                                code_cell(
-                                    ui,
-                                    row.right.as_ref(),
-                                    column_width,
-                                    1,
-                                    (
-                                        focus_ids[1],
-                                        active_range
-                                            .as_ref()
-                                            .is_some_and(|range| range.contains(&source_index)),
-                                    ),
-                                    file,
-                                    &mut self.source_selection,
-                                );
-                            });
+                            let active = active_range
+                                .as_ref()
+                                .is_some_and(|range| range.contains(&source_index));
+                            for (side, line) in [row.left.as_ref(), row.right.as_ref()]
+                                .into_iter()
+                                .enumerate()
+                            {
+                                ui.push_id((self.selected, source_index, side), |ui| {
+                                    code_cell(
+                                        ui,
+                                        line,
+                                        column_width,
+                                        side,
+                                        (focus_ids[side], active),
+                                        file,
+                                        &mut self.source_selection,
+                                    );
+                                });
+                            }
                         });
                     }
                 })
@@ -382,35 +297,120 @@ impl Controller {
             ui.ctx().request_repaint();
         }
 
-        if self.source_selection.dragging
-            && let Some(pointer) = ui.input(|input| input.pointer.interact_pos())
-            && pointer.x >= scroll.inner_rect.left()
-            && pointer.x <= scroll.inner_rect.right()
-        {
-            let edge = 18.0;
-            let delta = if pointer.y < scroll.inner_rect.top() + edge {
-                pointer.y - (scroll.inner_rect.top() + edge)
-            } else if pointer.y > scroll.inner_rect.bottom() - edge {
-                pointer.y - (scroll.inner_rect.bottom() - edge)
-            } else {
-                0.0
-            };
-            if delta != 0.0 {
-                let mut state = scroll.state;
-                let elapsed = ui.input(|input| input.stable_dt).min(0.05);
-                state.offset.y = (state.offset.y + delta.clamp(-60.0, 60.0) * elapsed * 12.0)
-                    .clamp(
-                        0.0,
-                        (scroll.content_size.y - scroll.inner_rect.height()).max(0.0),
-                    );
-                state.store(ui.ctx(), scroll.id);
-                ui.ctx().request_repaint();
-            }
-        }
+        finish_drag(ui, &mut self.source_selection, scroll);
+    }
+}
 
-        if !ui.input(|input| input.pointer.primary_down()) {
-            self.source_selection.dragging = false;
+/// An opaque file has object identities to inspect but no selectable diff.
+fn file_header(ui: &mut egui::Ui, file: &FileChange, selection: &SourceSelection) -> bool {
+    ui.horizontal(|ui| {
+        copyable_label(
+            ui,
+            RichText::new(visible_path(&file.path)).strong().monospace(),
+            &file.path,
+        );
+        ui.label(RichText::new(format!("+{count}", count = file.additions)).color(GREEN));
+        ui.label(RichText::new(format!("−{count}", count = file.deletions)).color(RED));
+    });
+    if file.old_mode != file.new_mode {
+        ui.label(
+            RichText::new(format!(
+                "File mode: {before} -> {after}",
+                before = file.old_mode.as_deref().unwrap_or("absent"),
+                after = file.new_mode.as_deref().unwrap_or("absent")
+            ))
+            .color(ACCENT),
+        );
+    }
+
+    if let Some(reason) = &file.opaque {
+        ui.label(RichText::new(reason).color(RED));
+        ui.monospace(format!(
+            "Before object: {object}",
+            object = file.old_oid.as_deref().unwrap_or("absent")
+        ));
+        ui.monospace(format!(
+            "After object:  {object}",
+            object = file.new_oid.as_deref().unwrap_or("absent")
+        ));
+        return false;
+    }
+
+    ui.separator();
+    for (label, content) in [("Baseline", &file.before), ("Candidate", &file.after)] {
+        if !content.is_empty() && !content.ends_with('\n') {
+            ui.label(
+                RichText::new(format!("{label} has no final newline"))
+                    .color(MUTED)
+                    .size(12.0),
+            );
         }
+    }
+
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.columns(2, |columns| {
+            for (side, (label, color)) in [("Baseline", MUTED), ("Candidate", ACCENT)]
+                .into_iter()
+                .enumerate()
+            {
+                column_header(&mut columns[side], label, color, file, side, selection);
+            }
+        });
+    });
+
+    true
+}
+
+fn column_width(ui: &mut egui::Ui, view: &ContextView, rows: &[DiffRow]) -> f32 {
+    let available = ui.available_width();
+    let max_chars = view.max_width(|index| {
+        let row = &rows[index];
+        [&row.left, &row.right]
+            .into_iter()
+            .flatten()
+            .map(|line| line.job.text.chars().count())
+            .max()
+            .unwrap_or_default()
+    });
+    let character_width =
+        ui.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(syntax::FONT_SIZE), ' '));
+
+    (available / 2.0).max(max_chars as f32 * character_width + syntax::TEXT_LEFT + 16.0)
+}
+
+fn finish_drag(
+    ui: &egui::Ui,
+    selection: &mut SourceSelection,
+    scroll: egui::scroll_area::ScrollAreaOutput<()>,
+) {
+    if selection.dragging
+        && let Some(pointer) = ui.input(|input| input.pointer.interact_pos())
+        && pointer.x >= scroll.inner_rect.left()
+        && pointer.x <= scroll.inner_rect.right()
+    {
+        let edge = 18.0;
+        let delta = if pointer.y < scroll.inner_rect.top() + edge {
+            pointer.y - (scroll.inner_rect.top() + edge)
+        } else if pointer.y > scroll.inner_rect.bottom() - edge {
+            pointer.y - (scroll.inner_rect.bottom() - edge)
+        } else {
+            0.0
+        };
+        if delta != 0.0 {
+            let mut state = scroll.state;
+            let elapsed = ui.input(|input| input.stable_dt).min(0.05);
+            state.offset.y = (state.offset.y + delta.clamp(-60.0, 60.0) * elapsed * 12.0).clamp(
+                0.0,
+                (scroll.content_size.y - scroll.inner_rect.height()).max(0.0),
+            );
+            state.store(ui.ctx(), scroll.id);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    if !ui.input(|input| input.pointer.primary_down()) {
+        selection.dragging = false;
     }
 }
 
@@ -433,14 +433,7 @@ fn column_header(
         );
         let (response, _) =
             egui::containers::menu::MenuButton::from_button(icons::control()).ui(ui, |ui| {
-                let selected = selection.text(source, side);
-                if ui
-                    .add_enabled(selected.is_some(), egui::Button::new("Copy selection"))
-                    .clicked()
-                {
-                    ui.ctx().copy_text(selected.unwrap().to_owned());
-                    ui.close();
-                }
+                copy_selection(ui, selection, source, side);
                 if ui.button("Copy file contents").clicked() {
                     ui.ctx().copy_text(source.clone());
                     ui.close();
@@ -505,185 +498,4 @@ fn context_gap(ui: &mut egui::Ui, start: usize, end: usize, width: f32) -> Optio
     });
 
     expand
-}
-
-fn code_cell(
-    ui: &mut egui::Ui,
-    line: Option<&CodeLine>,
-    width: f32,
-    side: usize,
-    focus: (egui::Id, bool),
-    file: &FileChange,
-    selection: &mut SourceSelection,
-) {
-    let (focus_id, active) = focus;
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(width, syntax::LINE_HEIGHT),
-        egui::Sense::click_and_drag(),
-    );
-    let background = match line.map(|line| line.kind) {
-        Some(ChangeTag::Delete) => Color32::from_rgb(58, 31, 40),
-        Some(ChangeTag::Insert) => Color32::from_rgb(23, 49, 40),
-        _ => BACKGROUND,
-    };
-    ui.painter().rect_filled(rect, 0.0, background);
-    if active {
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())),
-            0.0,
-            ACCENT,
-        );
-    }
-    if side == 1 {
-        ui.painter().line_segment(
-            [rect.left_top(), rect.left_bottom()],
-            Stroke::new(1.0_f32, BORDER),
-        );
-    }
-    ui.painter().line_segment(
-        [rect.right_top(), rect.right_bottom()],
-        Stroke::new(1.0_f32, BORDER),
-    );
-
-    let Some(line) = line else {
-        return;
-    };
-    ui.painter().text(
-        rect.left_center() + Vec2::new(34.0, 0.0),
-        egui::Align2::RIGHT_CENTER,
-        line.number.to_string(),
-        FontId::monospace(12.0),
-        MUTED,
-    );
-    let (marker, marker_color) = match line.kind {
-        ChangeTag::Delete => ("−", RED),
-        ChangeTag::Insert => ("+", GREEN),
-        ChangeTag::Equal => ("", MUTED),
-    };
-    ui.painter().text(
-        rect.left_center() + Vec2::new(46.0, 0.0),
-        egui::Align2::CENTER_CENTER,
-        marker,
-        FontId::monospace(12.0),
-        marker_color,
-    );
-
-    let mut galley = ui.painter().layout_job(line.job.clone());
-    let origin = rect.left_top() + Vec2::new(syntax::TEXT_LEFT, 0.0);
-    let source = if side == 0 { &file.before } else { &file.after };
-    let raw_line = source[line.source_start..].split('\n').next().unwrap_or("");
-    let pointer = ui.input(|input| input.pointer.interact_pos());
-    let pointer_byte = pointer.map(|position| {
-        line.source_start
-            + selection::source_byte(raw_line, galley.cursor_from_pos(position - origin).index)
-    });
-    let at_vertical_edge = pointer.is_some_and(|position| {
-        position.x >= rect.left()
-            && position.x <= rect.right()
-            && ((position.y < ui.clip_rect().top()
-                && rect.contains(egui::pos2(position.x, ui.clip_rect().top())))
-                || (position.y > ui.clip_rect().bottom()
-                    && rect.contains(egui::pos2(position.x, ui.clip_rect().bottom()))))
-    });
-
-    if response.contains_pointer() || selection.dragging && at_vertical_edge {
-        if response.contains_pointer() && ui.input(|input| input.pointer.primary_pressed()) {
-            let byte = pointer_byte.unwrap_or(line.source_start);
-            if !ui.input(|input| input.modifiers.shift) || selection.side != side {
-                selection.anchor = byte;
-            }
-            selection.side = side;
-            selection.cursor = byte;
-            selection.dragging = true;
-            selection.focus = Some(focus_id);
-            ui.memory_mut(|memory| memory.request_focus(focus_id));
-        }
-        if selection.dragging && selection.side == side {
-            selection.cursor = pointer_byte.unwrap_or(selection.cursor);
-            ui.ctx().request_repaint();
-        }
-    }
-
-    if response.triple_clicked() {
-        selection.anchor = line.source_start;
-        selection.cursor = (line.source_start + raw_line.len() + 1).min(source.len());
-    } else if response.double_clicked() {
-        let range = selection::word_range(source, pointer_byte.unwrap_or(line.source_start));
-        selection.anchor = range.start;
-        selection.cursor = range.end;
-    }
-
-    response.clone().on_hover_cursor(egui::CursorIcon::Text);
-    response.context_menu(|ui| {
-        let selected = selection.text(source, side);
-        if ui
-            .add_enabled(selected.is_some(), egui::Button::new("Copy selection"))
-            .clicked()
-        {
-            ui.ctx().copy_text(selected.unwrap().to_owned());
-            ui.close();
-        }
-        if ui.button("Copy line").clicked() {
-            ui.ctx().copy_text(raw_line.to_owned());
-            ui.close();
-        }
-        if ui
-            .button(if side == 0 {
-                "Copy baseline"
-            } else {
-                "Copy candidate"
-            })
-            .clicked()
-        {
-            ui.ctx().copy_text(source.clone());
-            ui.close();
-        }
-        if ui.button("Select all").clicked() {
-            selection.select_all(source, side, focus_id);
-            ui.memory_mut(|memory| memory.request_focus(focus_id));
-            ui.close();
-        }
-        ui.separator();
-        if ui.button("Copy file path").clicked() {
-            ui.ctx().copy_text(file.path.clone());
-            ui.close();
-        }
-    });
-
-    if selection.side == side {
-        let range = selection.range();
-        let start = range
-            .start
-            .saturating_sub(line.source_start)
-            .min(raw_line.len());
-        let end = range
-            .end
-            .saturating_sub(line.source_start)
-            .min(raw_line.len());
-        if start < end {
-            egui::text_selection::visuals::paint_text_selection(
-                &mut galley,
-                ui.visuals(),
-                &egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(selection::displayed_cursor(raw_line, start)),
-                    egui::text::CCursor::new(selection::displayed_cursor(raw_line, end)),
-                ),
-                None,
-            );
-        }
-        if range.start <= line.source_start + raw_line.len()
-            && range.end > line.source_start + raw_line.len()
-        {
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(
-                    origin + Vec2::new(galley.size().x, 0.0),
-                    Vec2::new(7.9, galley.size().y.max(13.0)),
-                ),
-                0.0,
-                ui.visuals().selection.bg_fill,
-            );
-        }
-    }
-
-    ui.painter().galley(origin, galley, Color32::WHITE);
 }
