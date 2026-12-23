@@ -3,7 +3,7 @@ use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, wa
 use std::{
     io,
     os::unix::process::CommandExt,
-    process::{Child, ChildStdin, Command, ExitStatus},
+    process::{Child, ChildStdin, ChildStdout, Command, ExitStatus},
 };
 
 /// A private process group whose leader remains unreaped until group cancellation.
@@ -29,6 +29,11 @@ impl ProcessGroup {
     /// Take the input pipe once if the caller configured piped stdin.
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
         self.leader.stdin.take()
+    }
+
+    /// Take a configured reply pipe while retaining group cleanup and the wait handle.
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.leader.stdout.take()
     }
 
     /// Observe termination without releasing the leader or its process group ID.

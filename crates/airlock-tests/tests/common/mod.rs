@@ -8,12 +8,12 @@ pub mod desktop;
 
 pub use airlock_tests::process::{binary, json, run};
 use airlock_vm_service::support::Output;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Locate the checked-out sources independently of the invocation directory.
@@ -131,7 +131,7 @@ pub fn run_file(command: &mut Command, bytes: &[u8]) -> Result<Output> {
     let mut input = tempfile::tempfile()?;
     input.write_all(bytes)?;
     input.rewind()?;
-    let mut job = airlock_tests::system::Job::spawn_input(command, temporary.path(), input.into())?;
+    let job = airlock_tests::system::Job::spawn_input(command, temporary.path(), input.into())?;
     let status = job.wait(Duration::from_secs(30))?;
     Ok(Output {
         status,
@@ -141,18 +141,14 @@ pub fn run_file(command: &mut Command, bytes: &[u8]) -> Result<Output> {
 }
 
 /// Poll observable state, with a bounded deadline instead of a fixed scheduling assumption.
-pub fn until(mut ready: impl FnMut() -> Result<bool>) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if ready()? {
-            return Ok(());
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "timed out waiting for fixture state"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+#[track_caller]
+pub fn until(ready: impl FnMut() -> Result<bool>) -> Result<()> {
+    let caller = std::panic::Location::caller();
+    airlock_tests::process::wait_for(
+        Duration::from_secs(3),
+        &format!("fixture state at {caller}"),
+        ready,
+    )
 }
 
 /// Install a copied launcher and a fixture-owned contract without invoking package builders.

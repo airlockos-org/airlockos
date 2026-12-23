@@ -487,7 +487,7 @@ fn application_lifetime_does_not_trigger_a_false_launch_failure() -> Result<()> 
         .env("AIRLOCK_SYSTEMD_CAT", peers.path("bin/systemd-cat"))
         .env("AIRLOCK_NOTIFY_SEND", peers.path("bin/notify-send"));
     let started = std::time::Instant::now();
-    let mut child =
+    let child =
         airlock_tests::system::Job::spawn(&mut command, &peers.path("application-lifetime"))?;
     assert!(child.wait(Duration::from_secs(120))?.success());
     assert!(started.elapsed() >= Duration::from_secs(91));

@@ -1,19 +1,21 @@
 //! Explicit system-test jobs retain unbounded build logs on disk and own process-group cancellation.
 
-use anyhow::{Result, ensure};
+use airlock_nix_core::runtime::process::ProcessGroup;
+use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use std::{
     fs::{self, File},
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
-    time::{Duration, Instant},
+    process::{Command, ExitStatus, Stdio},
+    time::Duration,
 };
 
 /// Own a long-running test process until it exits or its entire group is cancelled.
 pub struct Job {
     // Leader remains unreaped until cancellation or explicit completion.
-    child: Child,
+    child: ProcessGroup,
+    // Location of the command and diagnostic streams if completion fails.
+    logs: PathBuf,
 }
 
 impl Job {
@@ -26,47 +28,30 @@ impl Job {
     pub fn spawn_input(command: &mut Command, logs: &Path, input: Stdio) -> Result<Self> {
         fs::create_dir_all(logs)?;
         fs::write(logs.join("command.txt"), format!("{command:?}\n"))?;
-        let child = command
+        command
             .stdin(input)
             .stdout(File::create(logs.join("stdout.log"))?)
-            .stderr(File::create(logs.join("stderr.log"))?)
-            .process_group(0)
-            .spawn()?;
-        Ok(Self { child })
+            .stderr(File::create(logs.join("stderr.log"))?);
+        Ok(Self {
+            child: ProcessGroup::spawn(command)?,
+            logs: logs.to_owned(),
+        })
     }
 
     /// Take a piped input stream while retaining ownership and cancellation of the process group.
     pub fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
-        self.child.stdin.take()
+        self.child.take_stdin()
     }
 
     /// Observe liveness while retaining cancellation ownership.
     pub fn running(&mut self) -> Result<bool> {
-        Ok(self.child.try_wait()?.is_none())
+        Ok(!self.child.exited()?)
     }
 
     /// Wait under a finite deadline; cancellation remains guaranteed on error or panic.
-    pub fn wait(&mut self, timeout: Duration) -> Result<ExitStatus> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(status) = self.child.try_wait()? {
-                return Ok(status);
-            }
-            ensure!(Instant::now() < deadline, "system test job timed out");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = rustix::process::kill_process_group(
-                rustix::process::Pid::from_child(&self.child),
-                rustix::process::Signal::KILL,
-            );
-            let _ = self.child.wait();
-        }
+    pub fn wait(self, timeout: Duration) -> Result<ExitStatus> {
+        crate::process::finish(self.child, timeout)
+            .with_context(|| format!("job logs at {path}", path = self.logs.display()))
     }
 }
 
@@ -81,7 +66,7 @@ pub fn logs(name: &str) -> Result<PathBuf> {
 /// Execute a selected long-running check and retain its command, exit status and complete output streams.
 pub fn run(command: &mut Command, logs: &Path, timeout: Duration) -> Result<()> {
     println!("system test evidence: {path}", path = logs.display());
-    let mut job = Job::spawn(command, logs)?;
+    let job = Job::spawn(command, logs)?;
     let result = job.wait(timeout);
     let report = match &result {
         Ok(status) => json!({"success": status.success(), "exit_code": status.code()}),

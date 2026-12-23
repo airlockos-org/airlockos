@@ -1,12 +1,13 @@
 //! Shared native test prerequisites and bounded process execution; execution never provisions or builds them.
 
+use airlock_nix_core::runtime::process::ProcessGroup;
 use airlock_vm_service::support::{self, Input, Output};
 use anyhow::{Context, Result};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
+    process::{Command, ExitStatus},
+    time::{Duration, Instant},
 };
 
 /// Quote one literal argument for an explicitly selected fixture shell.
@@ -50,4 +51,28 @@ pub fn run(command: &mut Command, input: Option<Vec<u8>>) -> Result<Output> {
 /// Decode a successful process reply, retaining its diagnostics if it fails.
 pub fn json(command: &mut Command, input: Option<Vec<u8>>) -> Result<serde_json::Value> {
     serde_json::from_slice(&run(command, input)?.checked()?).context("decode native reply")
+}
+
+/// Wait for observed fixture state. Probe errors are final and a timeout identifies the missing evidence.
+pub fn wait_for(
+    timeout: Duration,
+    evidence: &str,
+    mut ready: impl FnMut() -> Result<bool>,
+) -> Result<()> {
+    let started = Instant::now();
+    while !ready().with_context(|| format!("checking {evidence}"))? {
+        let left = timeout.saturating_sub(started.elapsed());
+        anyhow::ensure!(
+            !left.is_zero(),
+            "timed out after {timeout:?} waiting for {evidence}"
+        );
+        std::thread::sleep(left.min(Duration::from_millis(10)));
+    }
+    Ok(())
+}
+
+/// Reap an observed leader and cancel remaining descendants on every return path.
+pub(crate) fn finish(group: ProcessGroup, timeout: Duration) -> Result<ExitStatus> {
+    wait_for(timeout, "fixture process exit", || Ok(group.exited()?))?;
+    Ok(group.finish()?)
 }

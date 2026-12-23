@@ -184,39 +184,40 @@ fn native_vm_setup_coordinates_root_private_and_shared_store() -> Result<()> {
     );
     // A killed backend can leave its Qubes helper alive. Recovery must wait until that
     // helper relinquishes the writer, even after the coordinating process is gone.
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     setup.peers.rules(
         "qvm-volume",
         json!([
-            {"prefix":["import"], "write":{"import-in-progress":"1"}, "delay_ms":1500}
+            {"prefix":["import"], "write":{"import-in-progress":"1"}, "wait_for":"release-import"}
         ]),
     )?;
-    let mut backend = setup
-        .command("--apply")?
-        .args(["--backend-only", "usr-home"])
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !setup.peers.path("import-in-progress").exists() {
+    let mut backend = airlock_nix_core::runtime::process::OwnedChild(
+        setup
+            .command("--apply")?
+            .args(["--backend-only", "usr-home"])
+            .spawn()?,
+    );
+    let wait = Duration::from_secs(10);
+    airlock_tests::process::wait_for(wait, "root import to start", || {
         anyhow::ensure!(
-            backend.try_wait()?.is_none() && Instant::now() < deadline,
-            "backend did not reach root import"
+            backend.0.try_wait()?.is_none(),
+            "backend exited before root import"
         );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    backend.kill()?;
-    backend.wait()?;
+        Ok(setup.peers.path("import-in-progress").try_exists()?)
+    })?;
+    backend.0.kill()?;
+    backend.0.wait()?;
     let lock = fs::File::open(setup.peers.path("state/root-import-locks/usr-home"))?;
     assert!(matches!(
         lock.try_lock(),
         Err(std::fs::TryLockError::WouldBlock)
     ));
-    while matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "root import helper did not release its lock"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    fs::write(setup.peers.path("release-import"), "")?;
+    airlock_tests::process::wait_for(wait, "root import lock release", || match lock.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    })?;
     Ok(())
 }
 

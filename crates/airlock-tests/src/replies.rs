@@ -131,6 +131,12 @@ pub(super) fn execute(specification: &Path, name: &str, args: &[String]) -> Resu
                 fs::write(path, value.as_str().context("peer file contents")?)?;
             }
         }
+        if let Some(marker) = rule["wait_for"].as_str() {
+            let path = local(root, marker)?;
+            airlock_tests::process::wait_for(std::time::Duration::from_secs(15), marker, || {
+                Ok(path.try_exists()?)
+            })?;
+        }
         if let Some(milliseconds) = rule["delay_ms"].as_u64() {
             std::thread::sleep(std::time::Duration::from_millis(milliseconds));
         }
