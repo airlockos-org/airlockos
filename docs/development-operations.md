@@ -179,6 +179,15 @@ The native coordinator regression in `b9f3c1e3` checks that two changed guests
 switch generations while an unchanged running guest keeps its verified storage
 and original provenance. The failed QEMU run predates this fix.
 
+On the same day, grouping up to three guest recipes per Nix evaluation reduced
+the first plan's component evaluations from 14 to 7 (82.5 s to 58.5 s).
+All 14 components still went through individual realization and verification.
+The first build took 154.8 s on `7bc13a46` and 133.8 s on `ef9b612c`.
+These were separate fresh images with different source pins. The latter plan
+took 188 s including 9.9 s awaiting approval. Repeating it returned the same
+release and plan in 7.25 s with an 85 ms build and zero paths transferred.
+Neither plan on `ef9b612c` was applied.
+
 The Hermit cutover profiles keep `usr-assistant`, `sys-ctrl` and the development
 UpdatesProxy on Linux `sys-firewall-old`. Native `sys-firewall` is the default
 for reviewed application clients. Both paths share `sys-net`. After restarting
