@@ -9,8 +9,22 @@ pub(super) fn erofs(args: &[String]) -> Result<()> {
         airlock_tests::peers::append(Path::new(&path), &json!(args))?;
     }
 
-    let [.., output, _] = args else {
-        bail!("missing EROFS output and source");
+    let output = match args {
+        [_, mode, _, _, _, _, output] if mode == "--tar=i" => {
+            // The cache builder streams an ordinary tar archive. Consume it as
+            // mkfs does, including the padding beyond the first zero header.
+            let mut archive = tar::Archive::new(std::io::stdin().lock());
+            let mut count = 0;
+            for entry in archive.entries()? {
+                entry?.path()?;
+                count += 1;
+            }
+            ensure!(count > 0, "empty EROFS input archive");
+            std::io::copy(&mut archive.into_inner(), &mut std::io::sink())?;
+            output
+        }
+        [.., output, _] => output,
+        _ => bail!("missing EROFS output and source"),
     };
     fs::write(output, b"index fixture")?;
     Ok(())
