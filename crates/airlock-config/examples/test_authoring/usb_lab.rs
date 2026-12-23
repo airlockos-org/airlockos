@@ -15,6 +15,7 @@ fn startup_units(config: NixValue, names: &[&str]) -> NixValue {
                 ("after", unit.clone().select("after")),
                 ("before", unit.clone().select("before")),
                 ("requires", unit.clone().select("requires")),
+                ("wants", unit.clone().select("wants")),
                 ("wantedBy", unit.clone().select("wantedBy")),
                 (
                     "failure",

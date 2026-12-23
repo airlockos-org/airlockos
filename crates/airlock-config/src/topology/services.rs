@@ -67,6 +67,8 @@ pub(super) fn configuration(context: &ModuleContext, cfg: &NixValue, tools: &Nix
         "airlock-setup-config": enabled(
             context,
             &setup,
+            // Wants and After bring up qubesd. Requires would kill setup when
+            // storage temporarily stops the daemon for an offline update.
             service(
                 "Set up the declared Airlock Qubes topology",
                 common,
@@ -80,7 +82,7 @@ pub(super) fn configuration(context: &ModuleContext, cfg: &NixValue, tools: &Nix
                         systemd = context.pkgs.clone().select("systemd"),
                     ),
                 },
-            ).merge_attrs(nix_record! { "requires": strings(&["qubesd.service"]) }),
+            ),
         ),
         "airlock-start-network-providers": enabled(
             context,

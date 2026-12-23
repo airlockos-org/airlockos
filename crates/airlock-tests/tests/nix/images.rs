@@ -444,6 +444,20 @@ fn usb_startup_gates_are_acyclic_and_preserve_health_budgets() -> Result<()> {
         })
     );
     let units = report["units"].as_object().unwrap();
+    for name in [
+        "airlock-setup-config.service",
+        "airlock-setup-config-deferred.service",
+    ] {
+        let setup = &units[name];
+        includes(&setup["wants"], "qubesd.service");
+        includes(&setup["after"], "qubesd.service");
+        assert!(
+            !setup["requires"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("qubesd.service"))
+        );
+    }
     let guest = &units["airlock-boot-guest@.service"];
     assert_eq!(guest["type"], "oneshot");
     assert_eq!(guest["remain"], true);
