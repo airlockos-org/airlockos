@@ -1,7 +1,8 @@
 //! Recovery records distinguish a returned reset from a display that a person verified.
 //! A reset helper owns its kernel lock through a blocked read, even after caller timeout.
 
-use super::Action;
+mod evidence;
+
 use airlock_nix_core::state::{OperationKind, OperationLock, OperationOwner, StateStore};
 use airlock_vm_service::{
     gpu::{Observation, observe},
@@ -16,7 +17,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Component, Path, PathBuf},
     process::Command,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -41,9 +42,9 @@ enum RecoveryStatus {
 }
 
 /// Operator-visible action of a top-level recovery command.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
-enum RecoveryAction {
+pub(super) enum RecoveryAction {
     /// Evidence was requested without changing the GPU.
     Capture,
     /// An explicit recovery was requested.
@@ -263,125 +264,6 @@ fn command(program: &str, args: &[&str], timeout: Duration) -> Result<Observatio
     observe(Command::new(executable).args(args), timeout)
 }
 
-/// Identify the capture which may need replacing when the combined evidence is too large.
-enum Capture {
-    /// Full bounded kernel history.
-    Kernel,
-    /// Recent kernel history used by recovery checks.
-    RecentKernel,
-    /// Recent display manager history.
-    Desktop,
-    /// Active GPU fence state.
-    Fences,
-    /// Loaded GPU firmware state.
-    Firmware,
-    /// Panel self-refresh evidence.
-    Psr,
-}
-
-fn capture_record(record: &Path, report: &mut RecoveryReport, field: Capture) -> Result<()> {
-    if serde_json::to_vec(report)?.len() > 8 * 1024 * 1024 {
-        // Keep earlier evidence. A partial capture cannot authorize recovery.
-        let omitted = || {
-            Some(RecentKernel::Omitted {
-                error: "total GPU evidence limit exceeded".into(),
-            })
-        };
-        match field {
-            Capture::Kernel => report.kernel = omitted(),
-            Capture::RecentKernel => report.recent_kernel = omitted(),
-            Capture::Desktop => report.desktop = omitted(),
-            Capture::Fences => report.fences = omitted(),
-            Capture::Firmware => report.firmware = omitted(),
-            Capture::Psr => {
-                report.psr = Some(PsrCapture::Omitted {
-                    error: "total GPU evidence limit exceeded".into(),
-                })
-            }
-        }
-        support::save(record, report)?;
-        anyhow::bail!("total GPU evidence limit exceeded");
-    }
-    support::save(record, report)
-}
-
-fn capture(directory: &Path, report: &mut RecoveryReport, record: &Path) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    report.kernel_release = Some(
-        fs::read_to_string("/proc/sys/kernel/osrelease")?
-            .trim()
-            .into(),
-    );
-    report.cmdline = Some(fs::read_to_string("/proc/cmdline")?.trim().into());
-
-    fn diagnostic(program: &str, args: &[&str], deadline: Instant) -> Result<Observation> {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .context("GPU diagnostic capture deadline exceeded")?;
-        command(program, args, remaining.min(Duration::from_secs(10)))
-    }
-    report.kernel = Some(RecentKernel::Captured(diagnostic(
-        "journalctl",
-        &["-k", "-b", "-n", "200", "--no-pager"],
-        deadline,
-    )?));
-    capture_record(record, report, Capture::Kernel)?;
-    report.recent_kernel = Some(RecentKernel::Captured(diagnostic(
-        "journalctl",
-        &[
-            "-k",
-            "-b",
-            "--since",
-            "5 minutes ago",
-            "-n",
-            "200",
-            "--no-pager",
-        ],
-        deadline,
-    )?));
-    capture_record(record, report, Capture::RecentKernel)?;
-    report.desktop = Some(RecentKernel::Captured(diagnostic(
-        "journalctl",
-        &["-b", "-u", "display-manager", "-n", "80", "--no-pager"],
-        deadline,
-    )?));
-    capture_record(record, report, Capture::Desktop)?;
-    let debugfs = |name: &str| -> Result<RecentKernel> {
-        let path = directory.join(name);
-        let path = path.to_str().context("non-UTF-8 GPU path")?;
-        Ok(RecentKernel::Captured(diagnostic(
-            "cat",
-            &[path],
-            deadline,
-        )?))
-    };
-    report.fences = Some(debugfs("amdgpu_fence_info")?);
-    capture_record(record, report, Capture::Fences)?;
-    report.firmware = Some(debugfs("amdgpu_firmware_info")?);
-    capture_record(record, report, Capture::Firmware)?;
-    report.psr = Some(PsrCapture::Captured(BTreeMap::new()));
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        if !entry.file_name().to_string_lossy().starts_with("eDP-") {
-            continue;
-        }
-        for name in ["psr_capability", "psr_state", "disallow_edp_enter_psr"] {
-            let file = entry.path().join(name);
-            if file.try_exists()? {
-                let key = file.to_str().context("non-UTF-8 PSR path")?;
-                let result = diagnostic("cat", &[key], deadline)?;
-                let Some(PsrCapture::Captured(observations)) = &mut report.psr else {
-                    anyhow::bail!("missing PSR diagnostics");
-                };
-                observations.insert(key.into(), result);
-                capture_record(record, report, Capture::Psr)?;
-            }
-        }
-    }
-    capture_record(record, report, Capture::Psr)?;
-    Ok(())
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Marker {
@@ -461,184 +343,227 @@ pub(super) fn reset() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn execute(action: Action, confirmed: bool) -> Result<()> {
+pub(super) fn execute(action: RecoveryAction, confirmed: bool) -> Result<()> {
     ensure!(
         rustix::process::geteuid().is_root(),
         "run as root in sys-gui using the existing administrative route"
     );
     ensure!(
-        matches!(action, Action::Capture) || confirmed,
+        matches!(action, RecoveryAction::Capture) || confirmed,
         "recovery requires --confirm-display-stall"
     );
     let _lock = lock(
         "recovery",
         "capture display evidence or perform an explicitly confirmed recovery",
     )?;
-    let reset_guard = lock(
+    // The helper takes this lock independently and may outlive its caller.
+    drop(lock(
         "reset",
         "refuse further operations while a GPU reset is still pending",
-    )?;
-    drop(reset_guard);
-    root(&logs())?;
-    let directory = device()?;
-    let started = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    let file = logs().join(format!(
-        "{}-{}.json",
-        started.as_nanos(),
-        std::process::id()
-    ));
-    let mut report = RecoveryReport {
-        physical_recovery_verified: false,
-        boot_id: boot()?,
-        gpu: directory
-            .file_name()
-            .and_then(|s| s.to_str())
-            .context("non-UTF-8 GPU identity")?
-            .into(),
-        action: match action {
-            Action::Capture => RecoveryAction::Capture,
-            Action::Recover => RecoveryAction::Recover,
-            Action::RestartDesktop => RecoveryAction::RestartDesktop,
-            Action::Reset => unreachable!(),
-        },
-        started_at: started.as_secs_f64(),
-        status: RecoveryStatus::Capturing,
-        recent_kernel: None,
-        reset: None,
-        psr: None,
-        kernel_release: None,
-        cmdline: None,
-        error: None,
-        kernel: None,
-        desktop: None,
-        fences: None,
-        firmware: None,
-        after_kernel: None,
-        restart: None,
-    };
-    support::save(&file, &report)?;
+    )?);
+    let mut attempt = Attempt::begin(action)?;
+    let result = attempt.run();
+    attempt.finish(result)
+}
 
-    let result = (|| -> Result<()> {
-        capture(&directory, &mut report, &file)?;
+/// Only complete helper observations can justify another operation.
+fn succeeded(observation: &Observation) -> bool {
+    observation.returncode == Some(0) && !observation.timeout && observation.error.is_none()
+}
+
+fn recent_flip_timeout(evidence: Option<&RecentKernel>) -> bool {
+    let Some(RecentKernel::Captured(recent)) = evidence else {
+        return false;
+    };
+    succeeded(recent)
+        && [
+            "flip_done timed out",
+            "flip_done or hw_done timed out",
+            "hw_done or flip_done timed out",
+        ]
+        .iter()
+        .any(|needle| recent.stdout.contains(needle))
+}
+
+/// One boot and device identity shared by capture, action and final reporting.
+struct Attempt {
+    // Verified debugfs directory, rechecked after the potentially slow capture.
+    directory: PathBuf,
+    // All stages publish to this one durable record.
+    file: PathBuf,
+    // Evidence, including partial observations on failure.
+    report: RecoveryReport,
+}
+
+impl Attempt {
+    fn begin(action: RecoveryAction) -> Result<Self> {
+        root(&logs())?;
+        let directory = device()?;
+        let started = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let file = logs().join(format!(
+            "{time}-{pid}.json",
+            time = started.as_nanos(),
+            pid = std::process::id()
+        ));
+        let report = RecoveryReport {
+            physical_recovery_verified: false,
+            boot_id: boot()?,
+            gpu: directory
+                .file_name()
+                .and_then(|s| s.to_str())
+                .context("non-UTF-8 GPU identity")?
+                .into(),
+            action,
+            started_at: started.as_secs_f64(),
+            status: RecoveryStatus::Capturing,
+            recent_kernel: None,
+            reset: None,
+            psr: None,
+            kernel_release: None,
+            cmdline: None,
+            error: None,
+            kernel: None,
+            desktop: None,
+            fences: None,
+            firmware: None,
+            after_kernel: None,
+            restart: None,
+        };
+        support::save(&file, &report)?;
+
+        Ok(Self {
+            directory,
+            file,
+            report,
+        })
+    }
+
+    fn run(&mut self) -> Result<()> {
+        evidence::capture(&self.directory, &mut self.report, &self.file)?;
         ensure!(
-            device()? == directory,
+            device()? == self.directory,
             "GPU recovery identity changed after evidence capture"
         );
 
-        match action {
-            Action::Capture => report.status = RecoveryStatus::Captured,
-            Action::Recover => {
-                ensure!(
-                    matches!(&report.recent_kernel, Some(RecentKernel::Captured(recent))
-                        if recent.returncode == Some(0) && [
-                            "flip_done timed out",
-                            "flip_done or hw_done timed out",
-                            "hw_done or flip_done timed out"
-                        ]
-                        .iter()
-                        .any(|needle| recent.stdout.contains(needle))),
-                    "no recent display flip timeout; reset refused"
-                );
-                let claim = runtime().join("reset-attempted.json");
-                ensure!(
-                    fs::symlink_metadata(&claim)
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-                    "GPU reset already attempted this boot"
-                );
-                support::save(
-                    &claim,
-                    &Marker {
-                        report: file.clone(),
-                        boot_id: report.boot_id,
-                        gpu: report.gpu.clone(),
-                    },
-                )?;
-                report.status = RecoveryStatus::ResetRequested;
-                support::save(&file, &report)?;
-                let reset = observe(
-                    Command::new(std::env::current_exe()?).args(["gpu", "reset"]),
-                    Duration::from_secs(25),
-                )?;
-                let success = reset.returncode == Some(0) && !reset.timeout;
-                report.status = if reset.timeout {
-                    RecoveryStatus::Unknown
-                } else {
-                    RecoveryStatus::ResetReturned
-                };
-                report.reset = Some(reset);
-                support::save(&file, &report)?;
-                report.after_kernel = Some(command(
-                    "journalctl",
-                    &["-k", "-b", "-n", "80", "--no-pager"],
-                    Duration::from_secs(10),
-                )?);
-                ensure!(
-                    success,
-                    "reset failed or timed out; inspect {}",
-                    file.display()
-                );
+        match self.report.action {
+            RecoveryAction::Capture => {
+                self.report.status = RecoveryStatus::Captured;
+                Ok(())
             }
-            Action::RestartDesktop => {
-                let previous: RecoveryReport = support::read(&marker()?.report)?
-                    .context("previous GPU reset report missing")?;
-                ensure!(
-                    previous.boot_id == report.boot_id && previous.gpu == report.gpu,
-                    "GPU recovery identity changed before desktop restart"
-                );
-                ensure!(
-                    previous
-                        .reset
-                        .as_ref()
-                        .is_some_and(|reset| reset.returncode == Some(0)
-                            && !reset.timeout
-                            && reset.error.is_none()),
-                    "previous reset did not finish successfully; desktop restart refused"
-                );
-                let claim = runtime().join("desktop-restart-attempted.json");
-                ensure!(
-                    fs::symlink_metadata(&claim)
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-                    "desktop restart already attempted this boot"
-                );
-                support::save(
-                    &claim,
-                    &DesktopRestartClaim {
-                        boot_id: boot()?,
-                        report: &file,
-                    },
-                )?;
-                let restart = command(
-                    "systemctl",
-                    &["restart", "display-manager"],
-                    Duration::from_secs(30),
-                )?;
-                let success = restart.returncode == Some(0) && !restart.timeout;
-                report.restart = Some(restart);
-                report.status = RecoveryStatus::DesktopRestartReturned;
-                ensure!(
-                    success,
-                    "desktop restart failed or timed out; inspect {}",
-                    file.display()
-                );
-            }
-            Action::Reset => unreachable!(),
-        }
-        Ok(())
-    })();
-    if let Err(error) = &result {
-        report.error = Some(format!("{error:#}"));
-        if report.status != RecoveryStatus::Unknown {
-            report.status = RecoveryStatus::Failed;
+            RecoveryAction::Recover => self.request_reset(),
+            RecoveryAction::RestartDesktop => self.restart_desktop(),
         }
     }
-    support::save(&file, &report)?;
-    println!(
-        "{}",
-        serde_json::to_string(&RecoveryReply {
-            report: &file,
-            status: report.status,
-            physical_recovery_verified: report.physical_recovery_verified,
-        })?
-    );
-    result
+
+    fn request_reset(&mut self) -> Result<()> {
+        let Self { report, file, .. } = self;
+        ensure!(
+            recent_flip_timeout(report.recent_kernel.as_ref()),
+            "no recent display flip timeout; reset refused"
+        );
+
+        let claim = runtime().join("reset-attempted.json");
+        ensure!(
+            fs::symlink_metadata(&claim).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "GPU reset already attempted this boot"
+        );
+        support::save(
+            &claim,
+            &Marker {
+                report: file.clone(),
+                boot_id: report.boot_id,
+                gpu: report.gpu.clone(),
+            },
+        )?;
+        report.status = RecoveryStatus::ResetRequested;
+        support::save(file, report)?;
+        let reset = observe(
+            Command::new(std::env::current_exe()?).args(["gpu", "reset"]),
+            Duration::from_secs(25),
+        )?;
+        let success = succeeded(&reset);
+        report.status = if reset.timeout {
+            RecoveryStatus::Unknown
+        } else {
+            RecoveryStatus::ResetReturned
+        };
+        report.reset = Some(reset);
+        support::save(file, report)?;
+        report.after_kernel = Some(command(
+            "journalctl",
+            &["-k", "-b", "-n", "80", "--no-pager"],
+            Duration::from_secs(10),
+        )?);
+        ensure!(
+            success,
+            "reset failed or timed out; inspect {path}",
+            path = file.display()
+        );
+        Ok(())
+    }
+
+    fn restart_desktop(&mut self) -> Result<()> {
+        let Self { report, file, .. } = self;
+        let marker = marker()?;
+        let previous: RecoveryReport =
+            support::read(&marker.report)?.context("previous GPU reset report missing")?;
+        ensure!(
+            previous.boot_id == report.boot_id
+                && previous.gpu == report.gpu
+                && marker.gpu == report.gpu,
+            "GPU recovery identity changed before desktop restart"
+        );
+        ensure!(
+            previous.reset.as_ref().is_some_and(succeeded),
+            "previous reset did not finish successfully; desktop restart refused"
+        );
+        let claim = runtime().join("desktop-restart-attempted.json");
+        ensure!(
+            fs::symlink_metadata(&claim).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "desktop restart already attempted this boot"
+        );
+        support::save(
+            &claim,
+            &DesktopRestartClaim {
+                boot_id: boot()?,
+                report: file,
+            },
+        )?;
+        let restart = command(
+            "systemctl",
+            &["restart", "display-manager"],
+            Duration::from_secs(30),
+        )?;
+        let success = succeeded(&restart);
+        report.restart = Some(restart);
+        report.status = RecoveryStatus::DesktopRestartReturned;
+        ensure!(
+            success,
+            "desktop restart failed or timed out; inspect {path}",
+            path = file.display()
+        );
+        Ok(())
+    }
+
+    fn finish(self, result: Result<()>) -> Result<()> {
+        let Self {
+            file, mut report, ..
+        } = self;
+        if let Err(error) = &result {
+            report.error = Some(format!("{error:#}"));
+            if report.status != RecoveryStatus::Unknown {
+                report.status = RecoveryStatus::Failed;
+            }
+        }
+        support::save(&file, &report)?;
+        println!(
+            "{}",
+            serde_json::to_string(&RecoveryReply {
+                report: &file,
+                status: report.status,
+                physical_recovery_verified: report.physical_recovery_verified,
+            })?
+        );
+        result
+    }
 }

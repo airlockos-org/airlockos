@@ -152,12 +152,16 @@ fn namespace_reset_and_desktop_restart_cannot_replay() -> Result<()> {
 #[test]
 #[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]
 fn namespace_failed_and_unknown_reset_preserve_restart_guard() -> Result<()> {
-    for unknown in [false, true] {
+    for damage in ["failed", "timeout", "capture error"] {
         let recovery = Recovery::new()?;
-        if unknown {
+        if damage != "failed" {
             recovery.run("recover", true)?.checked()?;
             let (path, mut report) = recovery.report()?;
-            report["reset"]["timeout"] = json!(true);
+            if damage == "timeout" {
+                report["reset"]["timeout"] = json!(true);
+            } else {
+                report["reset"]["error"] = json!("incomplete observation");
+            }
             fs::write(path, serde_json::to_vec(&report)?)?;
         } else {
             let control = recovery

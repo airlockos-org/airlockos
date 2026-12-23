@@ -29,9 +29,12 @@ enum Action {
 }
 
 pub(crate) fn execute(request: Request) -> Result<()> {
-    if matches!(request.action, Action::Reset) {
-        recovery::reset()
-    } else {
-        recovery::execute(request.action, request.confirm_display_stall)
-    }
+    use recovery::RecoveryAction;
+    let action = match request.action {
+        Action::Capture => RecoveryAction::Capture,
+        Action::Recover => RecoveryAction::Recover,
+        Action::RestartDesktop => RecoveryAction::RestartDesktop,
+        Action::Reset => return recovery::reset(),
+    };
+    recovery::execute(action, request.confirm_display_stall)
 }
