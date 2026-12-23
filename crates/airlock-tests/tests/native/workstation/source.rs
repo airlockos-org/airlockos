@@ -257,19 +257,15 @@ fn automatic_source_retention_preserves_pins_and_active_leases() -> Result<()> {
     };
 
     let fixture = Repository::new()?;
-    // Both executables contribute to the receipt. Cargo may replace its
-    // debug binaries during this scenario, including during a separate verify.
-    let snapshot = |name: &str, source: &std::path::Path| -> Result<std::path::PathBuf> {
-        let path = fixture.path(name);
-        if fs::hard_link(source, &path).is_err() {
-            fs::copy(source, &path)?;
-        }
-        Ok(path)
-    };
-    let dev = snapshot("airlock-dev", &binary("AIRLOCK_DEV_BIN", "airlock-dev"))?;
+    use airlock_tests::process::snapshot;
+
+    let dev = snapshot(
+        &binary("AIRLOCK_DEV_BIN", "airlock-dev"),
+        fixture.path("airlock-dev"),
+    )?;
     let generator = snapshot(
-        "crate2nix",
         &binary("AIRLOCK_TEST_PEER_BIN", "airlock-test-peer"),
+        fixture.path("crate2nix"),
     )?;
     let mut command = Command::new(dev);
     fixture.environment(&mut command);

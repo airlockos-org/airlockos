@@ -170,6 +170,7 @@ mod tests {
         let captured = Snapshot::capture(&root, &temporary.path().join("source"))?;
 
         let dev = airlock_tests::process::binary("AIRLOCK_DEV_BIN", "airlock-dev");
+        let dev = airlock_tests::process::snapshot(&dev, temporary.path().join("airlock-dev"))?;
         let result = captured
             .build_command(dev, &temporary.path().join("target"))
             .arg("--repository-root")

@@ -36,6 +36,23 @@ pub fn binary(variable: &str, name: &str) -> PathBuf {
     fs::canonicalize(path).unwrap()
 }
 
+/// Keep an executable at a stable path when its digest is part of a multi-step test receipt.
+/// Cargo replaces build products by name. Hold the original inode in a private temporary
+/// directory, copying the file when the test directory is on another filesystem.
+pub fn snapshot(source: &Path, destination: PathBuf) -> Result<PathBuf> {
+    let source = fs::canonicalize(source)?;
+    if let Err(error) = fs::hard_link(&source, &destination) {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(error.into());
+        }
+        let mut input = fs::File::open(&source)?;
+        let mut output = fs::File::create_new(&destination)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.set_permissions(input.metadata()?.permissions())?;
+    }
+    Ok(destination)
+}
+
 /// Give an explicitly prepared inert peer the command name expected by the implementation under test.
 pub fn peer_link(directory: &Path, name: &str) -> Result<PathBuf> {
     let path = directory.join(name);
@@ -75,4 +92,18 @@ pub fn wait_for(
 pub(crate) fn finish(group: ProcessGroup, timeout: Duration) -> Result<ExitStatus> {
     wait_for(timeout, "fixture process exit", || Ok(group.exited()?))?;
     Ok(group.finish()?)
+}
+
+#[test]
+fn executable_snapshot_survives_replacement_without_overwriting_a_prior_capture() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let build = directory.path().join("tool");
+    let next = directory.path().join("next");
+    fs::write(&build, "first")?;
+    let saved = snapshot(&build, directory.path().join("saved"))?;
+    fs::write(&next, "second")?;
+    fs::rename(next, &build)?;
+    assert!(snapshot(&build, saved.clone()).is_err());
+    assert_eq!(fs::read_to_string(saved)?, "first");
+    Ok(())
 }

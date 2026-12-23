@@ -2,7 +2,7 @@
 
 use airlock_tests::{
     dialogue::Dialogue,
-    process::{binary, peer_link, run},
+    process::{binary, run, snapshot},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -30,9 +30,19 @@ impl Gate {
     fn new() -> Result<Self> {
         let temporary = tempfile::tempdir()?;
         let root = temporary.path();
+        // The acceptance fingerprint includes the runner and bwrap. A concurrent
+        // Cargo build must not substitute either halfway through a cache scenario.
+        snapshot(
+            &binary("AIRLOCK_IMAGE_CHECK_BIN", "airlock-image-check"),
+            root.join("runner"),
+        )?;
+        let peer = snapshot(
+            &binary("AIRLOCK_TEST_PEER_BIN", "airlock-test-peer"),
+            root.join("peer"),
+        )?;
         fs::create_dir(root.join("tools"))?;
         for name in ["nix", "nix-store", "bwrap", "image-builder"] {
-            peer_link(&root.join("tools"), name)?;
+            symlink(&peer, root.join("tools").join(name))?;
         }
         fs::create_dir(root.join("machine"))?;
         fs::write(
@@ -154,7 +164,7 @@ impl Gate {
 
     /// Keep acceptance options before the variadic image-builder argument boundary.
     fn command_extra(&self, image: bool, extra: &[&str]) -> Command {
-        let mut command = Command::new(binary("AIRLOCK_IMAGE_CHECK_BIN", "airlock-image-check"));
+        let mut command = Command::new(self.path("runner"));
         command.current_dir(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
@@ -225,6 +235,13 @@ impl Gate {
         Ok((result.status.success(), report))
     }
 
+    /// Require the successful gate report before inspecting cache or receipt fields.
+    fn accepted(&self, image: bool) -> Result<Value> {
+        let (success, report) = self.invoke(image, &[])?;
+        ensure!(success, "unexpected acceptance failure: {report}");
+        Ok(report)
+    }
+
     /// Count durable trial or image-builder calls without requiring a file on rejected requests.
     fn calls(&self, name: &str) -> Result<Vec<String>> {
         if !self.path(name).exists() {
@@ -276,7 +293,7 @@ fn cached_acceptance_is_bound_to_exact_prepared_inputs() -> Result<()> {
     let build: Value = serde_json::from_str(&gate.calls("builds")?[0])?;
     assert!(build["seed"].as_str().unwrap().ends_with("/seed.tar.gz"));
     assert!(build["inputs"].as_str().unwrap().ends_with("/inputs.json"));
-    assert_eq!(gate.invoke(true, &[])?.1["cache"], "hit");
+    assert_eq!(gate.accepted(true)?["cache"], "hit");
     assert_eq!(gate.calls("trials")?.len(), 2);
     assert_eq!(gate.calls("builds")?.len(), 2);
 
@@ -291,13 +308,13 @@ fn cached_acceptance_is_bound_to_exact_prepared_inputs() -> Result<()> {
     assert_eq!(gate.calls("trials")?.len(), 4);
 
     fs::write(gate.path("seed.tar.gz"), "changed prepared seed")?;
-    let changed = gate.invoke(false, &[])?.1;
+    let changed = gate.accepted(false)?;
     assert_eq!(changed["cache"], "miss");
     fs::write(changed["receipt"].as_str().context("receipt")?, "{}")?;
-    assert_eq!(gate.invoke(false, &[])?.1["cache"], "miss");
+    assert_eq!(gate.accepted(false)?["cache"], "miss");
     let manifest = fs::read_to_string(gate.path("inputs.json"))?;
     fs::write(gate.path("inputs.json"), format!("{manifest} "))?;
-    assert_eq!(gate.invoke(false, &[])?.1["cache"], "miss");
+    assert_eq!(gate.accepted(false)?["cache"], "miss");
     assert_eq!(gate.calls("trials")?.len(), 10);
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(workspace)?)?,
