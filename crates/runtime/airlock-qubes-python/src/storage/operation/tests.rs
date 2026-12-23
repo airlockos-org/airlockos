@@ -134,7 +134,7 @@ impl Probe {
                 .as_ref()
                 .unwrap()
                 .bind(py)
-                .call_method0("cancel")?;
+                .call_method1("cancel", ("first interruption",))?;
             if let Some(skipped) = &slf.skipped {
                 skipped.bind(py).call_method0("cancel")?;
             }
@@ -149,7 +149,9 @@ impl Probe {
         let result = (|| -> PyResult<()> {
             if let Some(first) = &slf.first {
                 assert!(!first.bind(py).call_method0("done")?.extract::<bool>()?);
-                first.bind(py).call_method0("cancel")?;
+                first
+                    .bind(py)
+                    .call_method1("cancel", ("second interruption",))?;
             }
             assert!(!slf.next.bind(py).call_method0("done")?.extract::<bool>()?);
             assert_eq!(
@@ -242,6 +244,12 @@ fn blocked_work_keeps_loop_responsive_and_drains_cancellation() {
             values
                 .get_item(0)?
                 .is_instance(&py.import("asyncio")?.getattr("CancelledError")?)?
+        );
+        // gather synthesizes a cancellation result. Read the task's original exception.
+        let cancellation = first.call_method0("result").unwrap_err();
+        assert_eq!(
+            cancellation.value(py).str()?.to_str()?,
+            "first interruption"
         );
         assert!(values.get_item(1)?.is(target));
         assert!(
