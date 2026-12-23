@@ -137,10 +137,8 @@ fn namespace_unapproved_or_stale_candidates_cannot_disrupt_vms() -> Result<()> {
 #[test]
 #[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]
 fn namespace_machine_lock_preserves_readable_review_status() -> Result<()> {
-    let mut machine = Machine::new()?;
+    let machine = Machine::new()?;
     let identity = machine.approve(None)?;
-    machine.data["delay"] = json!("storage-host");
-    machine.persist()?;
     let replies = common::json(
         &mut machine.program(
             Path::new("/var/lib/airlock/bin/machine-lock-race"),
