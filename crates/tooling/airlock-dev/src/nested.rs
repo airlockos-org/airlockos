@@ -206,11 +206,7 @@ impl Context {
             .parse()
             .context("unexpected Nix output path")?;
         if let Some(link) = link {
-            airlock_fs::sync_published_parent(link)?;
-            ensure!(
-                fs::read_link(link)? == Path::new(source.as_str()),
-                "published VM build link differs from its output"
-            );
+            check_build_link(attribute, link, &source)?;
         }
         Ok(source)
     }
@@ -226,6 +222,29 @@ impl Context {
             let _ = support::atomic(&self.logs.join(name), text.as_bytes());
         }
     }
+}
+
+/// Nix appends the selected non-default output name to the requested link.
+/// The lab exports OVMF.fd, so a pre-existing unsuffixed link cannot prove publication.
+fn check_build_link(attribute: &str, link: &Path, source: &StorePath) -> Result<()> {
+    let mut published = link.as_os_str().to_owned();
+    if attribute == "ovmf-fd" {
+        published.push("-fd");
+    }
+    let published = Path::new(&published);
+
+    airlock_fs::sync_published_parent(published)?;
+    let target = fs::read_link(published).with_context(|| {
+        format!(
+            "read {attribute} build link {path}",
+            path = published.display()
+        )
+    })?;
+    ensure!(
+        target == Path::new(source.as_str()),
+        "published {attribute} link differs from its output"
+    );
+    Ok(())
 }
 
 fn single_output(output: &str) -> Result<&str> {
@@ -311,6 +330,23 @@ pub(crate) fn execute(root: &Path, action: Action) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firmware_requires_the_named_output_link_and_exact_store_target() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let requested = directory.path().join("result");
+        let published = directory.path().join("result-fd");
+        let source: StorePath = "/nix/store/00000000000000000000000000000000-OVMF-fd".parse()?;
+
+        link(Path::new(source.as_str()), &requested)?;
+        check_build_link("qemu-utils", &requested, &source)?;
+        assert!(check_build_link("ovmf-fd", &requested, &source).is_err());
+
+        link(Path::new("wrong"), &published)?;
+        assert!(check_build_link("ovmf-fd", &requested, &source).is_err());
+        link(Path::new(source.as_str()), &published)?;
+        check_build_link("ovmf-fd", &requested, &source)
+    }
 
     #[test]
     fn vm_build_cannot_choose_between_multiple_outputs() -> Result<()> {
