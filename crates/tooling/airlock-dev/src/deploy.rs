@@ -1,6 +1,8 @@
 //! Workstation submission and explicitly selected development repair transport.
 
+mod release;
 mod transfer;
+use release::{BuiltRelease, build, repair};
 
 mod smoke;
 
@@ -9,13 +11,9 @@ use crate::{
     support::{self, git, quote},
     transport::{self, Session},
 };
-use airlock_machine_core::development::{DevelopmentSnapshot, ReleaseLaunch, RepairSnapshot};
+use airlock_machine_core::development::ReleaseLaunch;
 use airlock_machine_core::model::PlannedDeployment;
-use airlock_nix_core::{
-    identity::{GitRevision, GuestName},
-    runtime::nix_single_build_output,
-    store_path::StorePath,
-};
+use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use clap::{Args as ClapArgs, ValueEnum};
 use serde::Serialize;
@@ -123,207 +121,6 @@ enum StyleAction {
     Apply,
 }
 
-/// Exact clean source coordinates recorded before the build and checked after it.
-#[derive(Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-struct CheckoutRevisions {
-    /// Application repository revision.
-    dev_revision: GitRevision,
-    /// Machine configuration repository revision.
-    os_revision: GitRevision,
-}
-
-/// Output identity used by both the workstation deploy command and its build report.
-#[derive(Serialize)]
-struct BuiltRelease {
-    /// Immutable machine release tree.
-    release: StorePath,
-    /// Source revisions bound to this output.
-    #[serde(flatten)]
-    revisions: CheckoutRevisions,
-}
-
-#[derive(Serialize)]
-struct ProfileBuild<'a> {
-    /// Immutable output and its source provenance.
-    #[serde(flatten)]
-    build: &'a BuiltRelease,
-    /// Machine profile used for the release build.
-    profile: &'static str,
-}
-
-#[derive(Serialize)]
-struct RepairBuild<'a> {
-    /// Immutable output of the repair build.
-    release: &'a StorePath,
-    /// Previously observed host state and the pinned repair inputs.
-    snapshot: &'a RepairSnapshot,
-}
-
-fn clean(root: &Path) -> Result<CheckoutRevisions> {
-    ensure!(
-        git(root, &["status", "--porcelain"])?.is_empty(),
-        "commit repository changes before deployment (including new files)"
-    );
-    let (_, machine) = repository::local(root)?;
-    Ok(CheckoutRevisions {
-        dev_revision: git(root, &["rev-parse", "HEAD"])?.parse()?,
-        os_revision: machine.parse()?,
-    })
-}
-
-/// Build one installable using the selected workstation repository and return its default output.
-fn nix_build(root: &Path, args: &[&str]) -> Result<StorePath> {
-    Ok(nix_single_build_output(&nix_output(root, args)?)?)
-}
-
-fn nix_output(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let (mut command, _source) = repository::command(root, args)?;
-    command.current_dir(root);
-    support::output(&mut command)
-}
-
-fn build(root: &Path, profile: Profile) -> Result<BuiltRelease> {
-    let revisions = clean(root)?;
-    let release = nix_build(
-        root,
-        &[
-            "build",
-            &format!(
-                "{}/airlock-machine#airlock-machine-release-{}",
-                root.display(),
-                profile.name()
-            ),
-            "--json",
-            "--no-link",
-        ],
-    )?;
-    ensure!(
-        clean(root)? == revisions,
-        "repository changed during build; retry from a clean commit"
-    );
-    let logs = airlock_dev_paths::path("AIRLOCK_LOG_DIR", "logs")?
-        .join("machine-deploy")
-        .join(revisions.dev_revision.as_str());
-    fs::create_dir_all(&logs)?;
-    let (mut pin, _source) = repository::command(
-        root,
-        &[
-            "build",
-            release.as_str(),
-            "--out-link",
-            logs.join("release").to_str().context("release link")?,
-        ],
-    )?;
-    support::output(&mut pin)?;
-    airlock_fs::sync_published_parent(&logs.join("release"))?;
-    let build = BuiltRelease { release, revisions };
-    support::record(
-        &logs.join("build.json"),
-        &serde_json::to_value(ProfileBuild {
-            build: &build,
-            profile: profile.name(),
-        })?,
-    )?;
-    Ok(build)
-}
-
-fn repair_snapshot(root: &Path, profile: Profile, session: &mut Session) -> Result<RepairSnapshot> {
-    let snapshot: DevelopmentSnapshot = serde_json::from_str(&session.command(&[
-        "/run/current-system/sw/bin/airlock-dom0-service",
-        "development-snapshot",
-    ])?)?;
-    ensure!(
-        snapshot.dev_mode && snapshot.profile.as_str() == profile.name(),
-        "host repair requires the matching development boot profile"
-    );
-    snapshot.check_topology()?;
-    let revision: GitRevision = if let Some(manifest) = &snapshot.manifest {
-        ensure!(
-            manifest.profile == snapshot.profile,
-            "selected release differs from the boot profile"
-        );
-        manifest.revision.clone()
-    } else {
-        repository::pinned(root, snapshot.boot.revision.as_str())?.parse()?
-    };
-    let lock = support::output(
-        Command::new("git")
-            .arg("-C")
-            .arg(root.join("airlock-machine"))
-            .args(["show", &format!("{revision}:flake.lock")]),
-    )?;
-    let hash = support::digest(&lock).parse()?;
-    ensure!(
-        snapshot
-            .manifest
-            .as_ref()
-            .is_none_or(|manifest| manifest.lock_hash == hash),
-        "selected machine lock differs from its committed source"
-    );
-    let baseline_flake = format!(
-        "git+{}?rev={revision}",
-        repository::file_uri(&root.join("airlock-machine"))?
-    );
-    Ok(RepairSnapshot {
-        host: snapshot.host,
-        profile: snapshot.profile,
-        boot: snapshot.boot,
-        topology: snapshot.topology,
-        topology_hash: snapshot.topology_hash,
-        revision,
-        lock_hash: hash,
-        baseline_flake,
-        repair_revision: git(&root.join("airlock-machine"), &["rev-parse", "HEAD"])?.parse()?,
-    })
-}
-
-fn repair(root: &Path, profile: Profile, session: &mut Session) -> Result<BuiltRelease> {
-    let starting = clean(root)?;
-    let snapshot = repair_snapshot(root, profile, session)?;
-    let logs = airlock_dev_paths::path("AIRLOCK_LOG_DIR", "logs")?
-        .join("machine-host-repair")
-        .join(starting.dev_revision.as_str());
-    fs::create_dir_all(&logs)?;
-    let path = logs.join("snapshot.json");
-    support::record(&path, &snapshot)?;
-    let (mut command, _source) = repository::command(
-        root,
-        &[
-            "build",
-            "--impure",
-            &format!("{}#airlock-machine-host-repair", root.display()),
-            "--json",
-            "--out-link",
-            logs.join("release").to_str().context("repair link")?,
-        ],
-    )?;
-    command
-        .current_dir(root)
-        .env("AIRLOCK_HOST_REPAIR_SNAPSHOT", &path);
-    let output = support::output(&mut command)?;
-    airlock_fs::sync_published_parent(&logs.join("release"))?;
-    ensure!(
-        clean(root)? == starting,
-        "repository changed during the host repair build"
-    );
-    let release = nix_single_build_output(&output)?;
-    support::record(
-        &logs.join("build.json"),
-        &serde_json::to_value(RepairBuild {
-            release: &release,
-            snapshot: &snapshot,
-        })?,
-    )?;
-    Ok(BuiltRelease {
-        release,
-        revisions: CheckoutRevisions {
-            dev_revision: starting.dev_revision,
-            os_revision: snapshot.revision,
-        },
-    })
-}
-
 fn confirm(message: &str) -> Result<bool> {
     eprint!("{message} [y/N] ");
     io::stderr().flush()?;
@@ -341,7 +138,7 @@ fn engine(session: &mut Session) -> Result<String> {
 enum Route<'a> {
     Build,
     Reviewed(&'a str),
-    Guest(&'a str),
+    Guest(&'a str, &'a str),
     Release(&'a str),
     Coordinator(&'a str),
 }
@@ -370,6 +167,13 @@ fn route(args: &Args) -> Result<Route<'_>> {
         args.profile != Profile::UsbGuiLab || action == Operation::Build || args.development_shell,
         "usb-gui-lab operations require --development-shell"
     );
+    if let Some(path) = args.receipt.as_deref() {
+        ensure!(
+            action.guest(),
+            "--receipt is only valid for guest activation"
+        );
+        transfer::validate_receipt_path(path)?;
+    }
     if let Some(target) = &args.target {
         transport::target(target)?;
     }
@@ -379,7 +183,9 @@ fn route(args: &Args) -> Result<Route<'_>> {
     }
     let target = args.target.as_deref().context("--target is required")?;
     Ok(match action {
-        Operation::GuestPlan | Operation::GuestApply => Route::Guest(target),
+        Operation::GuestPlan | Operation::GuestApply => {
+            Route::Guest(target, args.receipt.as_deref().context("missing receipt")?)
+        }
         _ if !args.development_shell => Route::Reviewed(target),
         Operation::Plan | Operation::Apply => Route::Release(target),
         _ => Route::Coordinator(target),
@@ -400,26 +206,8 @@ fn reviewed(root: &Path, target: &str, action: Operation) -> Result<u8> {
 }
 
 fn update_engine(root: &Path, target: &str, args: &Args, session: &mut Session) -> Result<String> {
-    let starting = clean(root)?;
-    let logs = airlock_dev_paths::path("AIRLOCK_LOG_DIR", "logs")?;
-    fs::create_dir_all(&logs)?;
-    let package = nix_build(
-        root,
-        &[
-            "build",
-            &format!("{}/airlock-machine#airlock-dom0-service", root.display()),
-            "--json",
-            "--out-link",
-            logs.join("machine-coordinator")
-                .to_str()
-                .context("coordinator link")?,
-        ],
-    )?;
-    airlock_fs::sync_published_parent(&logs.join("machine-coordinator"))?;
-    ensure!(
-        clean(root)? == starting,
-        "repository changed during coordinator build"
-    );
+    let built = release::coordinator(root)?;
+    let package = &built.release;
     transfer::send(
         root,
         target,
@@ -432,7 +220,7 @@ fn update_engine(root: &Path, target: &str, args: &Args, session: &mut Session) 
 
 fn guest_command(
     args: &Args,
-    target: &str,
+    receipt: transfer::ReceiptDocument,
     session: &mut Session,
     updated: Option<String>,
 ) -> Result<Option<Vec<String>>> {
@@ -441,7 +229,6 @@ fn guest_command(
         Some(path) => path,
         None => engine(session)?,
     };
-    let receipt = transfer::receipt(target, args.receipt.as_deref().context("missing receipt")?)?;
     let path = transfer::install_receipt(session, &receipt)?;
     let preview = session.command(&[&engine, "guest-plan", &path])?;
     println!("{preview}");
@@ -451,7 +238,7 @@ fn guest_command(
         return Ok(None);
     }
     let command = if args.development_shell {
-        let plan: PlannedDeployment = serde_json::from_str(&preview)?;
+        let plan: PlannedDeployment = airlock_nix_core::runtime::decode(preview.as_bytes())?;
         let candidate = plan.candidate().context("guest plan candidate")?;
         ensure!(
             candidate.parent() == Some(Path::new("/var/lib/airlock/machine/candidates"))
@@ -483,16 +270,9 @@ fn release_command(
     let action = args.action;
     let release = build.release.as_str();
     transfer::send(root, target, args.bridge_vm.as_str(), release, session)?;
-    let manifest: ReleaseLaunch = serde_json::from_str(&session.command(&[
-        "cat",
-        "--",
-        &format!("{release}/release.json"),
-    ])?)?;
-    ensure!(
-        manifest.revision == build.revisions.os_revision
-            && manifest.profile.as_str() == args.profile.name(),
-        "built release provenance does not match the requested commit/profile"
-    );
+    let raw = session.command(&["cat", "--", &format!("{release}/release.json")])?;
+    let manifest: ReleaseLaunch = airlock_nix_core::runtime::decode(raw.as_bytes())?;
+    build.verify(&manifest, args.profile)?;
     let engine = manifest.coordinator.as_str();
     println!("{}", session.command(&[engine, "plan", release])?);
     if action == Operation::Plan
@@ -537,7 +317,7 @@ fn dispatch(session: &mut Session, action: Operation, command: Vec<String>) -> R
 pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
     let (mut session, command) = match route(&args)? {
         Route::Build => {
-            support::print(&serde_json::to_value(build(root, args.profile)?)?)?;
+            support::print(&build(root, args.profile)?)?;
             return Ok(0);
         }
         Route::Reviewed(target) => return reviewed(root, target, args.action),
@@ -550,25 +330,28 @@ pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
                 let built = build(root, args.profile)?;
                 (Session::connect(target)?, built)
             };
-            support::print(&serde_json::to_value(&built)?)?;
+            support::print(&built)?;
             let command = release_command(root, &args, target, &mut session, built)?;
             (session, command)
         }
-        selected @ (Route::Guest(target) | Route::Coordinator(target)) => {
+        Route::Guest(target, path) => {
+            let receipt = transfer::receipt(target, path)?;
             let mut session = Session::connect(target)?;
             let updated = args
                 .update_coordinator
                 .then(|| update_engine(root, target, &args, &mut session))
                 .transpose()?;
-            let command = if matches!(selected, Route::Guest(_)) {
-                guest_command(&args, target, &mut session, updated)?
-            } else {
-                Some(vec![
-                    updated.unwrap_or_else(|| "/var/lib/airlock/machine/controller".into()),
-                    args.action.name().into(),
-                ])
-            };
+            let command = guest_command(&args, receipt, &mut session, updated)?;
             (session, command)
+        }
+        Route::Coordinator(target) => {
+            let mut session = Session::connect(target)?;
+            let engine = if args.update_coordinator {
+                update_engine(root, target, &args, &mut session)?
+            } else {
+                "/var/lib/airlock/machine/controller".into()
+            };
+            (session, Some(vec![engine, args.action.name().into()]))
         }
     };
     match command {
@@ -595,13 +378,12 @@ struct StylePlan {
 
 pub(crate) fn style(root: &Path, args: Style) -> Result<()> {
     let (machine, revision) = repository::local(root)?;
-    let mut style: airlock_nix_core::configuration::GuiStyleRequest =
-        serde_json::from_slice(&support::output(
-            Command::new("git")
-                .arg("-C")
-                .arg(machine)
-                .args(["show", "HEAD:assets/sys-gui/gnome/gui-style.json"]),
-        )?)?;
+    let mut style: airlock_nix_core::configuration::GuiStyleRequest = serde_json::from_slice(
+        &support::output(Command::new("git").arg("-C").arg(machine).args([
+            "show",
+            &format!("{revision}:assets/sys-gui/gnome/gui-style.json"),
+        ]))?,
+    )?;
     ensure!(
         style.revision.is_none() && style.is_supported(),
         "invalid committed GUI style"

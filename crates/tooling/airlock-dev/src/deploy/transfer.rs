@@ -30,17 +30,20 @@ pub(super) fn send(
     release: &str,
     session: &mut Session,
 ) -> Result<()> {
-    let output = super::nix_output(root, &["path-info", "--recursive", "--json", release])?;
+    let (mut command, _source) =
+        crate::repository::command(root, &["path-info", "--recursive", "--json", release])?;
+    let output = support::output(command.current_dir(root))?;
     let value: PathInfo<NarSize> = parse_json(&output, Path::new("workstation Nix output"))?;
     let paths = value.into_paths()?;
-    let inventory = session.run(
-        "nix --extra-experimental-features nix-command path-info --all",
-        Duration::from_secs(120),
-    )?;
-    let valid: BTreeSet<_> = inventory.lines().collect();
+    ensure!(
+        paths.contains_key(&release.parse()?),
+        "workstation closure omits selected release"
+    );
+    let listed = inventory(session)?;
+    let valid: BTreeSet<_> = listed.lines().collect();
     let mut missing = Vec::new();
     let mut needed = 0u64;
-    for (path, entry) in paths {
+    for (path, entry) in &paths {
         if !valid.contains(path.as_str()) {
             needed = needed
                 .checked_add(entry.nar_size)
@@ -78,10 +81,58 @@ pub(super) fn send(
         "Transferring {} missing Nix paths through {target}…",
         missing.len()
     );
+    let result = upload(target, &remote, &missing).and_then(|checksum| {
+        import(session, bridge, &remote, &incoming, &checksum)?;
+        let reply = inventory(session)?;
+        let registered: BTreeSet<_> = reply.lines().collect();
+        ensure!(
+            paths.keys().all(|path| registered.contains(path.as_str())),
+            "dom0 import left missing closure paths"
+        );
+        Ok(())
+    });
+    let cleanup = Command::new("ssh")
+        .args(["--", target, &format!("rm -f -- {}", quote(&remote))])
+        .status();
+    result?;
+    ensure!(
+        cleanup?.success(),
+        "could not remove transferred closure from usr-assistant"
+    );
+    Ok(())
+}
+
+fn inventory(session: &mut Session) -> Result<String> {
+    session.run(
+        "nix --extra-experimental-features nix-command path-info --all",
+        Duration::from_secs(120),
+    )
+}
+
+fn import(
+    session: &mut Session,
+    bridge: &str,
+    remote: &str,
+    incoming: &str,
+    checksum: &str,
+) -> Result<()> {
+    let fetch = join(&["qrexec-client", "-d", bridge, &format!("user:cat {remote}")]);
+    let script = format!(
+        "umask 077; mkdir -p /var/lib/airlock/machine; \
+         trap 'rm -f -- {incoming}' EXIT; \
+         {fetch} > {incoming}; \
+         printf '%s\\n' '{checksum}  {incoming}' | sha256sum -c -; \
+         gzip -dc {incoming} | nix-store --import > /var/lib/airlock/machine/import.log"
+    );
+    session.run(&script, Duration::from_secs(3600))?;
+    Ok(())
+}
+
+fn upload(target: &str, remote: &str, missing: &[String]) -> Result<String> {
     let mut export = OwnedChild(
         Command::new("nix-store")
             .arg("--export")
-            .args(&missing)
+            .args(missing)
             .stdout(Stdio::piped())
             .spawn()?,
     );
@@ -96,7 +147,7 @@ pub(super) fn send(
     );
     let script = format!(
         "umask 077; mkdir -p /home/user/.cache/airlock-deploy && cat > {}",
-        quote(&remote)
+        quote(remote)
     );
     let mut upload = OwnedChild(
         Command::new("ssh")
@@ -128,21 +179,7 @@ pub(super) fn send(
         statuses.iter().all(|s| s.success()),
         "Nix closure upload failed"
     );
-    let checksum = format!("{:x}", digest.finalize());
-    let fetch = join(&["qrexec-client", "-d", bridge, &format!("user:cat {remote}")]);
-    let script = format!(
-        "umask 077; mkdir -p /var/lib/airlock/machine; {fetch} > {incoming}; printf '%s\\n' '{checksum}  {incoming}' | sha256sum -c -; gzip -dc {incoming} | nix-store --import > /var/lib/airlock/machine/import.log; rm -- {incoming}"
-    );
-    let result = session.run(&script, Duration::from_secs(3600));
-    let cleanup = Command::new("ssh")
-        .args(["--", target, &format!("rm -f -- {}", quote(&remote))])
-        .status();
-    result?;
-    ensure!(
-        cleanup?.success(),
-        "could not remove transferred closure from usr-assistant"
-    );
-    Ok(())
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn space(report: &str) -> Result<u64> {
@@ -166,11 +203,16 @@ pub(super) struct ReceiptDocument(
     Vec<u8>,
 );
 
-pub(super) fn receipt(target: &str, path: &str) -> Result<ReceiptDocument> {
+pub(super) fn validate_receipt_path(path: &str) -> Result<()> {
     ensure!(
         path.starts_with('/') && !path.contains(['\n', '\r', '\0']),
         "receipt must be an absolute path"
     );
+    Ok(())
+}
+
+pub(super) fn receipt(target: &str, path: &str) -> Result<ReceiptDocument> {
+    validate_receipt_path(path)?;
     let bytes =
         support::output(Command::new("ssh").args(["--", target, &join(&["cat", "--", path])]))?;
     ensure!(
@@ -215,7 +257,7 @@ fn upload_document(session: &mut Session, bytes: &[u8]) -> Result<String> {
     }
     session.run(
         &format!(
-            "printf '%s\\n' {} | sha256sum -c - >/dev/null; mv -- {} {}",
+            "printf '%s\\n' {0} | sha256sum -c - >/dev/null; sync -- {1}; mv -T -- {1} {2}; sync -- /var/lib/airlock/machine/receipts",
             quote(&format!("{digest}  {temporary}")),
             quote(&temporary),
             quote(&destination)

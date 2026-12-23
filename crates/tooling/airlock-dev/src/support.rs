@@ -86,6 +86,16 @@ pub(crate) fn json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(airlock_nix_core::state::parse_json(&bytes, path)?)
 }
 
+/// A previous attempt cannot supply evidence for a new run.
+pub(crate) fn invalidate(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => airlock_fs::sync_published_parent(path)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     atomic_with(path, |file| file.write_all(bytes))
 }

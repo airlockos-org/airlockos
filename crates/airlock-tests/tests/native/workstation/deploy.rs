@@ -52,6 +52,16 @@ fn invalid_deployment_requests_fail_before_side_effects() -> Result<()> {
             "requires development-shell",
         ),
         (vec!["guest-plan"], "--receipt is required"),
+        (
+            vec![
+                "guest-apply",
+                "--receipt",
+                "relative",
+                "--update-coordinator",
+            ],
+            "absolute path",
+        ),
+        (vec!["apply", "--receipt", "/guest"], "only valid for guest"),
     ] {
         let mut arguments = vec!["deploy"];
         arguments.extend(args);
@@ -138,5 +148,31 @@ fn development_recovery_and_build_select_exact_source() -> Result<()> {
             &["rev-parse", "HEAD"]
         )?
     );
+    Ok(())
+}
+
+/// The output reference is part of the build evidence. A mismatched link or
+/// a concurrent writer may not replace the record for an owned release.
+#[test]
+fn build_evidence_requires_the_published_release() -> Result<()> {
+    let fixture = Repository::new()?;
+    let release = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-built";
+    fixture.configure(json!({"release":release}))?;
+    let build = || fixture.command(&["deploy", "build"]);
+    let record = report(&mut build())?;
+    let logs = fixture
+        .path("logs/machine-deploy")
+        .join(record["devRevision"].as_str().context("revision")?);
+    let receipt = logs.join("build.json");
+    let owner = fs::File::open(&logs)?;
+    owner.try_lock()?;
+    assert!(!run(&mut build(), None)?.status.success());
+    assert!(receipt.exists());
+    owner.unlock()?;
+    fixture.configure(json!({"release":release,"link_target":format!("{release}-other")}))?;
+    let failed = run(&mut build(), None)?;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("release link differs"));
+    assert!(!receipt.exists());
     Ok(())
 }

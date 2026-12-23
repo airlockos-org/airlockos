@@ -14,7 +14,7 @@ mod evidence;
 
 pub(crate) mod qemu_lab;
 
-use crate::{environment, support};
+use crate::{environment, support, support::invalidate};
 use airlock_nix_core::{runtime::process, store_path::StorePath};
 use anyhow::{Context as AnyhowContext, Result, ensure};
 use clap::Subcommand;
@@ -235,16 +235,6 @@ fn single_output(output: &str) -> Result<&str> {
         .context("image build returned no output path")?;
     ensure!(lines.next().is_none(), "expected a single VM build output");
     Ok(path)
-}
-
-/// A previous attempt cannot supply evidence for a new run.
-fn invalidate(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => airlock_fs::sync_published_parent(path)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
 }
 
 /// Stream large NAR/archive transfers through files rather than bounded text captures.

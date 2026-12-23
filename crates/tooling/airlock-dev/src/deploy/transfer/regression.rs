@@ -93,6 +93,11 @@ fn closure_inventory_and_capacity_guard_transfer() -> Result<()> {
         let fixture = Repository::new()?;
         for (key, value, error) in [
             ("inventory", release, ""),
+            (
+                "release",
+                "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-other",
+                "omits selected release",
+            ),
             ("dom0_space", "262144 4096", "dom0 has insufficient"),
             ("bridge_space", "262144 4096", "private-volume space"),
             ("bridge_space", "-1 4096", "invalid filesystem"),

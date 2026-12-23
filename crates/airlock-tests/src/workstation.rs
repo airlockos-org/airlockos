@@ -448,7 +448,7 @@ pub(crate) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
                     if path.is_symlink() {
                         fs::remove_file(path)?;
                     }
-                    symlink(release, path)?;
+                    symlink(config["link_target"].as_str().unwrap_or(release), path)?;
                 }
                 println!("{}", json!([{"outputs": {"out": release}}]));
             } else if args.iter().any(|arg| arg == "--all") {
