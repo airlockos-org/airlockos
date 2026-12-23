@@ -56,7 +56,7 @@ fn option<'a>(arguments: &'a [String], option: &str) -> Result<&'a str> {
         .with_context(|| format!("missing argument {option}"))
 }
 
-/// Strip argv[0] once. Every peer gets only its command arguments.
+/// Strip `argv[0]` once. Every peer gets only its command arguments.
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let (program, args) = args.split_first().context("peer executable")?;
