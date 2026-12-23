@@ -31,9 +31,29 @@ pub(super) fn image(build: &Build) -> NixValue {
             &build.workspace,
             entries.clone(),
             seed_inputs().select("airlockMachineOfflineInputs"),
+            virtualization_inputs(build),
         )
         .bind(|prepared| host(build, entries, Some(prepared), NixValue::null()))
     })
+}
+
+/// The first lab plan otherwise rebuilds Xen and its QEMU device model inside
+/// sys-ctrl. Reuse the public package outputs required by the release, keeping
+/// host configuration, debug outputs and VM runtime stores out of this addition.
+fn virtualization_inputs(build: &Build) -> Vec<NixValue> {
+    let virtualization = build.output("nixosConfigurations.qemu-lab.config.virtualisation.xen");
+    let xen = virtualization.clone().select("package");
+    let qemu = virtualization.select("qemu.package");
+
+    vec![
+        xen.clone().select("out"),
+        xen.clone().select("boot"),
+        xen.clone().select("dev"),
+        xen.clone().select("doc"),
+        xen.select("man"),
+        qemu.clone().select("out"),
+        qemu.select("doc"),
+    ]
 }
 
 /// Share the authored host and VM graph between ordinary releases and the initial carrier image.

@@ -33,6 +33,7 @@ pub(crate) fn constructors() -> NixValue {
                         &workspace,
                         args.clone().select("entries"),
                         args.select("offlineInputs"),
+                        Vec::new(),
                     ),
                 )
             }),

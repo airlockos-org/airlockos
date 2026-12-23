@@ -15,6 +15,7 @@ pub(crate) fn prepared(
     workspace: &Workspace,
     entries: NixValue,
     offline: NixValue,
+    extra_builder_roots: Vec<NixValue>,
 ) -> NixValue {
     let lib = pkgs.clone().select("lib");
     // Include Hermit's declared source/vendor/compiler/kernel roots before
@@ -106,6 +107,7 @@ pub(crate) fn prepared(
     let roots = lib.clone().select("unique").call(NixValue::concat_lists([
         systems.clone(),
         build_artifacts,
+        NixValue::list(extra_builder_roots),
         NixValue::list([NixValue::builtin("storePath")
             .call(store_root(workspace.root().as_expression().to_text()))]),
         NixValue::if_else(
