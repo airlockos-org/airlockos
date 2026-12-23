@@ -48,7 +48,7 @@ pub(crate) fn digest(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 
-fn regular(path: &Path) -> Result<File> {
+pub(crate) fn regular(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags((rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32)

@@ -8,7 +8,13 @@ use std::{fs, process::Command};
 /// The real orchestration reuses one image, requires a pending generation and refuses verification of a different running system.
 #[test]
 fn staged_boot_flow_reuses_image_and_checks_generation() -> Result<()> {
-    for damage in ["", "missing-source", "not-pending", "wrong-running"] {
+    for damage in [
+        "",
+        "missing-source",
+        "not-pending",
+        "wrong-running",
+        "replaced",
+    ] {
         let temporary = tempfile::tempdir()?;
         let root = temporary.path();
         let scripts = root.join("peers");
@@ -36,6 +42,7 @@ fn staged_boot_flow_reuses_image_and_checks_generation() -> Result<()> {
             "not-pending" => {
                 reports["stage"]["config_status"]["pending_reboot"]["required"] = json!(false)
             }
+            "replaced" => reports["replace_disk"] = json!(true),
             "wrong-running" => {
                 reports["verify"]["run_current_system_resolved_target"] =
                     json!("/nix/store/old-host")
@@ -135,21 +142,10 @@ fn failed_baseline_refresh_blocks_reuse() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let image = root.join("image");
-    let disk = root.join("test.qcow2");
-    let vars = root.join("test-OVMF_VARS.fd");
     let meta = root.join("baseline.json");
     fs::create_dir(&image)?;
-    fs::write(&disk, [])?;
-    fs::write(&vars, [])?;
-    fs::write(
-        &meta,
-        serde_json::to_vec(&json!({
-            "schema":"airlock.vm-baseline.v1","status":"passed","image_attr":"test",
-            "source_image_output":image,"disk":disk,"ovmf_vars":vars,"reused":false,
-            "setup_config":{"schema":"airlock.setup-config.v1","status":"passed"}
-        }))?,
-    )?;
-    for (force, success) in [("0", true), ("1", false), ("0", false)] {
+    let runner = common::peer_link(root, "run-nested-gui-smoke.sh")?;
+    let check = |force: &str, program: &std::path::Path, success: bool| -> Result<()> {
         let output = common::run(
             Command::new(common::binary("AIRLOCK_DEV_BIN", "airlock-dev"))
                 .arg("--repository-root")
@@ -160,7 +156,10 @@ fn failed_baseline_refresh_blocks_reuse() -> Result<()> {
                 .env("AIRLOCK_VM_SHARED_IMAGE_LINK", &image)
                 .env("AIRLOCK_VM_BASELINE_FORCE", force)
                 .env("AIRLOCK_LOG_DIR", root.join("logs"))
-                .env("AIRLOCK_NESTED_SMOKE_COMMAND", "false"),
+                .env("AIRLOCK_TEST_FLOW", root)
+                .env("AIRLOCK_KEEP_VM", "1")
+                .env("AIRLOCK_REUSE_WARM_VM", "1")
+                .env("AIRLOCK_NESTED_SMOKE_COMMAND", program),
             None,
         )?;
         assert_eq!(
@@ -170,6 +169,20 @@ fn failed_baseline_refresh_blocks_reuse() -> Result<()> {
             error = String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(meta.try_exists()?, success);
-    }
-    Ok(())
+        Ok(())
+    };
+    let fail = std::path::Path::new("false");
+    check("0", &runner, true)?;
+    check("0", fail, true)?;
+    // Even a successful exit cannot reuse the previous setup report.
+    check("1", std::path::Path::new("true"), false)?;
+    check("0", fail, false)?;
+    check("0", &runner, true)?;
+
+    let vars = root.join("test-OVMF_VARS.fd");
+    let old = fs::metadata(&vars)?.permissions();
+    fs::rename(&vars, root.join("old"))?;
+    fs::write(&vars, "test-OVMF_VARS.fd")?;
+    fs::set_permissions(vars, old)?;
+    check("0", fail, false)
 }
