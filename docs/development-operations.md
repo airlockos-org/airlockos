@@ -142,8 +142,9 @@ measure --request-id JOB --revision COMMIT`. Specify each expected `--changed VM
 and allow extra dependencies with `--affected VM`. Guest and whole-machine plans
 can list unchanged VMs for configuration reconciliation and autostart.
 `--allow-reconcile` permits the configuration list alone. Include the other
-autostart names as `--affected VM`. Inspect the full plan before applying. Follow the separate apply job
-with `--apply`. A required reboot still needs a normal reboot and verification.
+autostart names as `--affected VM`. Inspect the full plan before applying.
+Follow the separate apply job with `--apply`. A required reboot still needs
+a normal reboot and verification.
 The observer never submits, approves, resumes or rolls back a deployment.
 
 Compare cold and repeated plans for the same commit, then measure a single guest,
@@ -151,8 +152,8 @@ multiple guests and a host update separately. Each observation saves controller
 timings and transfer evidence in `review.json` and the latest dom0 status during
 activation in `activation.json`. When a no-op reverifies the existing transaction,
 the observer also checks the detached unit's `worker.json` receipt against the
-selected release and current verification. Use the monotonic `samples.jsonl` timeline for
-phase changes. `interruptions.jsonl` bounds observed VM power interruptions,
+selected release and current verification. Use the monotonic `samples.jsonl`
+timeline for phase changes. `interruptions.jsonl` bounds VM power interruptions,
 including polling latency. Check application readiness separately. A late start
 can miss an entire restart. Keep recovery exercises on a separate disposable disk
 and verify the selected and running systems after resume or rollback.
@@ -161,6 +162,22 @@ The workstation Rust tool owns image selection, writable overlays, baseline reus
 SSH orchestration and test evidence. Shell entry points pass arguments to that
 command. Warm tool sync is an explicit development override inside the disposable
 guest; it is separate from the reviewed deployment path.
+
+**Deployment observations on 2026-12-23** used disposable QEMU/KVM labs with
+8 vCPUs and 32 GiB of RAM. These are individual runs. Repeat them on the
+target hardware before setting performance budgets.
+
+| Scenario | Observed result |
+| --- | --- |
+| First whole-machine build | 2,415 s on `c662b184` and 155 s on `7bc13a46` with the host pool and builder seed. Repeating the latter plan took 7 s. |
+| First activation on `7bc13a46` | Even the factory revision changed nine guest declarations and required a reboot. A storage snapshot mismatch stopped configuration. Resume succeeded, and the selected host verified after reboot. The snapshot difference remains unexplained. |
+| Unchanged deployed revision | Zero transferred paths. The detached worker reverified the transaction in 9 s without stopping guests. |
+| Single guest package change | Repeated plan 22 s. Apply through verification 181 s, including 129 s configuring VMs. Only `usr-home` restarted, with a 143 s upper bound on the observed power interruption. |
+| Two guest package changes | Repeated plan 12 s. Activation refused a new storage generation for running `sys-ctrl`. Rollback restored the previous host and guest systems in 154 s. |
+
+The native coordinator regression in `b9f3c1e3` checks that two changed guests
+switch generations while an unchanged running guest keeps its verified storage
+and original provenance. The failed QEMU run predates this fix.
 
 The Hermit cutover profiles keep `usr-assistant`, `sys-ctrl` and the development
 UpdatesProxy on Linux `sys-firewall-old`. Native `sys-firewall` is the default
