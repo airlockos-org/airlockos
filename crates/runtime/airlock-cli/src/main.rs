@@ -1,17 +1,13 @@
 //! Thin command entry point. Backend authority stays behind existing qrexec policy.
 mod artifact;
 
-mod boot_units;
+mod checks;
 
 mod builder_store;
 
 mod inspect;
 
 mod machine;
-
-mod qrexec_routes;
-
-mod network_routes;
 
 mod submit;
 
@@ -22,23 +18,23 @@ fn main() -> ExitCode {
     let _program = args.next();
 
     match args.next() {
-        Some(command) if command == "render-settings-policy" => qrexec_routes::render_from(
+        Some(command) if command == "render-settings-policy" => checks::render_settings(
             std::iter::once("airlock render-settings-policy".into()).chain(args),
         ),
-        Some(command) if command == "check-network-routes" => network_routes::main_from(
+        Some(command) if command == "check-network-routes" => checks::network_routes(
             std::iter::once("airlock check-network-routes".into()).chain(args),
         ),
-        Some(command) if command == "check-network-services" => network_routes::guest_from(
+        Some(command) if command == "check-network-services" => checks::network_services(
             std::iter::once("airlock check-network-services".into()).chain(args),
         ),
-        Some(command) if command == "check-input-routes" => qrexec_routes::input_from(
-            std::iter::once("airlock check-input-routes".into()).chain(args),
-        ),
-        Some(command) if command == "check-qrexec-routes" => qrexec_routes::main_from(
-            std::iter::once("airlock check-qrexec-routes".into()).chain(args),
-        ),
+        Some(command) if command == "check-input-routes" => {
+            checks::input_routes(std::iter::once("airlock check-input-routes".into()).chain(args))
+        }
+        Some(command) if command == "check-qrexec-routes" => {
+            checks::qrexec_routes(std::iter::once("airlock check-qrexec-routes".into()).chain(args))
+        }
         Some(command) if command == "check-boot-units" => {
-            boot_units::main_from(std::iter::once("airlock check-boot-units".into()).chain(args))
+            checks::boot_units(std::iter::once("airlock check-boot-units".into()).chain(args))
         }
         Some(command) if command == "builder-store" => {
             builder_store::main_from(std::iter::once("airlock builder-store".into()).chain(args))

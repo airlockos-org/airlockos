@@ -101,7 +101,6 @@ dependencies = [
  "airlock-builder-store",
  "airlock-diagnostics",
  "airlock-machine-core",
- "airlock-machine-planning",
  "airlock-nix-core",
  "anyhow",
  "clap",
@@ -422,6 +421,7 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -110,6 +110,20 @@ fn cli_help_and_invalid_requests_have_no_runtime_side_effects() -> Result<()> {
         assert!(output.stderr.is_empty());
     }
     for arguments in [
+        vec![
+            "check-qrexec-routes",
+            "/etc",
+            "python",
+            "--input-target",
+            "sys-gui",
+        ],
+        vec![
+            "check-qrexec-routes",
+            "/etc",
+            "python",
+            "--input-system",
+            RELEASE,
+        ],
         vec!["machine", "guest-plan", "--target", "dom0"],
         vec!["machine", "review-status", "--request-id", "invalid"],
         vec!["machine", "status", "--before-expiry"],
@@ -315,6 +329,35 @@ fn cli_source_submission_uploads_committed_provenance_and_preserves_decisions() 
     )?;
     assert_eq!(result.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&result.stdout).contains("commit or stash"));
+    assert!(!cli.path("rpc.json").exists());
+    Ok(())
+}
+
+/// NixOS supplies linked records. Reject ambiguous installed data without contacting Qubes.
+#[test]
+fn offline_network_check_reads_the_selected_tree_and_rejects_duplicate_declarations() -> Result<()>
+{
+    let cli = Cli::new()?;
+    fs::write(
+        cli.path("built.json"),
+        r#"{"domains":{"work":{"netvm":null}}}"#,
+    )?;
+    std::os::unix::fs::symlink("built.json", cli.path("topology.json"))?;
+    let check = || {
+        common::run(
+            &mut cli.command(&["check-network-routes", "topology.json", "contract.json"]),
+            None,
+        )
+    };
+    fs::write(cli.path("contract.json"), r#"{"work":{"role":"guest"}}"#)?;
+    check()?.checked()?;
+    fs::write(
+        cli.path("contract.json"),
+        r#"{"work":{"role":"driver"},"work":{"role":"guest"}}"#,
+    )?;
+    let rejected = check()?;
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("contract.json"));
     assert!(!cli.path("rpc.json").exists());
     Ok(())
 }

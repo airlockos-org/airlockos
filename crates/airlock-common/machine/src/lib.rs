@@ -1,5 +1,5 @@
-//! Shared machine records and pure planning used by authoring and dom0.
-//! These operations describe intended effects; they perform no observation or activation.
+//! Shared machine records and planning used by authoring and dom0.
+//! Optional offline checks compare installed artifacts with machine declarations.
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
@@ -15,6 +15,9 @@ pub mod controller_job;
 pub mod qubes_snapshot;
 
 pub mod boot;
+
+#[cfg(feature = "installed-checks")]
+pub mod installed;
 
 pub mod development;
 
