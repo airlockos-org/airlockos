@@ -130,14 +130,7 @@ impl Capture {
 
     /// Decode opener or notification invocations recorded by the inert process peer.
     fn calls(&self) -> Result<Vec<Value>> {
-        let path = self.path("calls.jsonl");
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        fs::read_to_string(path)?
-            .lines()
-            .map(|line| Ok(serde_json::from_str(line)?))
-            .collect()
+        airlock_tests::peers::records(&self.path("calls.jsonl"))
     }
 }
 

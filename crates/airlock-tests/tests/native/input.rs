@@ -70,14 +70,7 @@ impl Forwarder {
         let path = self.temporary.path().join("calls.jsonl");
         let mut rows = Vec::new();
         common::until(|| {
-            rows = match fs::read_to_string(&path) {
-                Ok(text) => text
-                    .lines()
-                    .map(serde_json::from_str)
-                    .collect::<std::result::Result<_, _>>()?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(error) => return Err(error.into()),
-            };
+            rows = airlock_tests::peers::records(&path)?;
             Ok(rows.len() >= count)
         })?;
         Ok(rows)

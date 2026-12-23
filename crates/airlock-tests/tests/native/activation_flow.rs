@@ -90,10 +90,7 @@ fn staged_boot_flow_reuses_image_and_checks_generation() -> Result<()> {
                 "failed"
             }
         );
-        let calls = fs::read_to_string(root.join("calls.jsonl"))?
-            .lines()
-            .map(serde_json::from_str::<Value>)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let calls = airlock_tests::peers::records(&root.join("calls.jsonl"))?;
         let phases: Vec<_> = calls
             .iter()
             .map(|call| call["phase"].as_str().unwrap())

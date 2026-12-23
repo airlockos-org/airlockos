@@ -329,18 +329,9 @@ impl Menus {
 
     /// Read recorded upstream calls, optionally selecting one process operation.
     fn calls(&self, operation: &str) -> Result<Vec<Value>> {
-        let path = self.temporary.path().join("calls.jsonl");
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        fs::read_to_string(path)?
-            .lines()
-            .map(|line| Ok(serde_json::from_str::<Value>(line)?))
-            .filter(|row| match row {
-                Ok(row) => row["operation"] == operation,
-                Err(_) => true,
-            })
-            .collect()
+        let mut calls = airlock_tests::peers::records(&self.temporary.path().join("calls.jsonl"))?;
+        calls.retain(|row| row["operation"] == operation);
+        Ok(calls)
     }
 
     /// Decode a state artifact only after the native operation has published it.

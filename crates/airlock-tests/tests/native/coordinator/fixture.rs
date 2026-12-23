@@ -470,14 +470,7 @@ impl Machine {
 
     /// Read exact helper argument arrays to distinguish activation from read-only validation.
     pub fn calls(&self) -> Result<Vec<Value>> {
-        let path = self.path("calls.jsonl");
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        fs::read_to_string(path)?
-            .lines()
-            .map(|line| Ok(serde_json::from_str(line)?))
-            .collect()
+        airlock_tests::peers::records(&self.path("calls.jsonl"))
     }
 
     /// Construct a bound pool admission receipt from the upstream generation under inspection.

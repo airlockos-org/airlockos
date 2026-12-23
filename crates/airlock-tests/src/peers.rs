@@ -30,14 +30,44 @@ pub fn registration_uuid(data: &Value, name: &str) -> String {
 /// Append one complete invocation before performing effects, even when several peers run at once.
 /// Release the lock before dispatch so observers can see a call while the command is still running.
 pub fn record_call(root: &Path, call: &Value) -> Result<()> {
+    append(&root.join("calls.jsonl"), call)
+}
+
+/// Append a complete JSON line under the same lock used by polling observers.
+pub fn append(path: &Path, call: &Value) -> Result<()> {
     let record = format!("{call}\n");
     let mut log = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(root.join("calls.jsonl"))?;
+        .open(path)
+        .with_context(|| format!("open peer log {path:?}"))?;
     log.lock()?;
     log.write_all(record.as_bytes())?;
     Ok(())
+}
+
+/// Read a consistent log snapshot. Only a missing file means no calls have been recorded.
+pub fn records(path: &Path) -> Result<Vec<Value>> {
+    let log = match fs::File::open(path) {
+        Ok(log) => log,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("open peer log {path:?}")),
+    };
+    log.lock_shared()?;
+    let records =
+        std::io::read_to_string(log).with_context(|| format!("read peer log {path:?}"))?;
+    records
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            serde_json::from_str(line).with_context(|| {
+                format!(
+                    "invalid peer record {path:?} at line {number}",
+                    number = index + 1
+                )
+            })
+        })
+        .collect()
 }
 
 /// One private command namespace, its reply data and recorded process invocations.
@@ -107,18 +137,7 @@ impl Peers {
 
     /// Read all process invocations as structured arguments rather than shell-rendered strings.
     pub fn calls(&self) -> Result<Vec<Value>> {
-        let path = self.path("calls.jsonl");
-        let log = match fs::File::open(&path) {
-            Ok(log) => log,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        log.lock_shared()?;
-        let records = std::io::read_to_string(log)?;
-        records
-            .lines()
-            .map(|line| Ok(serde_json::from_str(line)?))
-            .collect()
+        records(&self.path("calls.jsonl"))
     }
 
     /// Decode a scenario-owned JSON file, preserving its path in diagnostics.
@@ -136,4 +155,20 @@ impl Peers {
     pub fn json(&self, command: &mut Command) -> Result<Value> {
         json(command, None)
     }
+}
+
+#[test]
+fn absent_log_and_corrupt_record_are_distinct() -> Result<()> {
+    let peers = Peers::new()?;
+    let path = peers.path("calls.jsonl");
+    assert!(peers.calls()?.is_empty());
+    append(&path, &json!(["one"]))?;
+    assert_eq!(peers.calls()?, [json!(["one"])]);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(b"{")?;
+    let error = peers.calls().unwrap_err().to_string();
+    assert!(error.contains("calls.jsonl") && error.contains("line 2"));
+    Ok(())
 }

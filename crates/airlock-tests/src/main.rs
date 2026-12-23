@@ -93,15 +93,7 @@ fn main() -> Result<()> {
     }
     if name == "mkfs.erofs" {
         if let Some(path) = std::env::var_os("AIRLOCK_TEST_EROFS_CALLS") {
-            let mut calls = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?;
-            writeln!(
-                calls,
-                "{arguments}",
-                arguments = serde_json::to_string(&args[1..])?
-            )?;
+            airlock_tests::peers::append(Path::new(&path), &json!(args[1..]))?;
         }
 
         return Ok(fs::write(&args[args.len() - 2], b"index fixture")?);
@@ -186,11 +178,10 @@ fn main() -> Result<()> {
             } else {
                 serde_json::from_reader(std::io::stdin())?
             };
-            let mut calls = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(std::env::var_os("AIRLOCK_TEST_IMAGE_CALLS").context("image calls")?)?;
-            writeln!(calls, "{}", json!({"args":args[1..],"request":request}))?;
+            airlock_tests::peers::append(
+                Path::new(&std::env::var_os("AIRLOCK_TEST_IMAGE_CALLS").context("peer log")?),
+                &json!({"args":args[1..],"request":request}),
+            )?;
             let response = if args.iter().any(|arg| arg == "verify-handoff") {
                 json!({"schema":"airlock.boot-handoff.v1", "status":"passed", "generations":{"usr-home":7}})
             } else if args.iter().any(|arg| arg == "inspect-prepared") {
@@ -258,11 +249,10 @@ fn main() -> Result<()> {
             println!("{home}/Media", home = std::env::var("HOME")?);
         }
         "capture-open-peer" => {
-            let mut calls = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(std::env::var_os("AIRLOCK_TEST_CAPTURE_CALLS").context("capture calls")?)?;
-            writeln!(calls, "{}", json!(args[1..]))?;
+            airlock_tests::peers::append(
+                Path::new(&std::env::var_os("AIRLOCK_TEST_CAPTURE_CALLS").context("peer log")?),
+                &json!(args[1..]),
+            )?;
         }
         "capture-systemctl" => println!("DISPLAY=:99"),
         "capture-xdpyinfo" => ensure!(
@@ -337,14 +327,9 @@ fn main() -> Result<()> {
                 .stdin(Stdio::null())
                 .spawn()?;
             let path = std::env::var_os("AIRLOCK_TEST_CALLS").context("calls")?;
-            let mut calls = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?;
-            writeln!(
-                calls,
-                "{}",
-                json!({"args":args[1..],"node":node,"pid":std::process::id(),"child":child.id()})
+            airlock_tests::peers::append(
+                Path::new(&path),
+                &json!({"args":args[1..],"node":node,"pid":std::process::id(),"child":child.id()}),
             )?;
 
             if node.ends_with("event2")

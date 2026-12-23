@@ -191,14 +191,7 @@ publish = false
 
     /// Decode durable peer call observations, returning no calls after an early rejection.
     pub fn calls(&self, name: &str) -> Result<Vec<Value>> {
-        let path = self.path(&format!("{name}.jsonl"));
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        fs::read_to_string(path)?
-            .lines()
-            .map(|line| Ok(serde_json::from_str(line)?))
-            .collect()
+        crate::peers::records(&self.path(&format!("{name}.jsonl")))
     }
 
     /// Advance the machine commit and its parent gitlink without publishing to the fixture upstream.

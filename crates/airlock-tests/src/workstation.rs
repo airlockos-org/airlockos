@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::{Read, Write},
     os::unix::{
         fs::{MetadataExt, PermissionsExt, symlink},
@@ -26,14 +26,7 @@ pub(crate) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
     } else {
         name
     };
-    writeln!(
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(root.join(format!("{name}.jsonl")))?,
-        "{}",
-        json!(args)
-    )?;
+    airlock_tests::peers::append(&root.join(format!("{name}.jsonl")), &json!(args))?;
     let bash = config["bash"].as_str().context("fixture shell")?;
     match name {
         "cargo" => {
