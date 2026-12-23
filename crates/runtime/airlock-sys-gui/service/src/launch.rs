@@ -175,74 +175,71 @@ fn report(request: &Request, log: Vec<u8>, detail: &str) {
     );
 }
 
-/// Readiness alone is retried; the same deadline bounds discovery and the guest RPC.
+/// Readiness alone is retried. Each probe and retry delay shares the original deadline.
 fn ready(request: &Request, log: &mut Vec<u8>) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(request.readiness_timeout);
+    let remaining = || deadline.saturating_duration_since(Instant::now());
     let mut failure = "check=deadline".to_owned();
     let mut guest_check = None;
+    let mut retry = false;
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if retry {
+            append(
+                log,
+                b"Session readiness interrupted; retrying within the launch deadline.\n",
+            );
+            thread::sleep(remaining().min(Duration::from_secs(2)));
+        }
+        retry = true;
+        let budget = remaining();
+        if budget.is_zero() {
             return Err(failure);
         }
-
-        match qubes::readiness(&request.target, remaining.min(Duration::from_secs(15))) {
-            Ok(supported) => {
-                let service = if supported {
-                    "airlock.AppSessionReady"
-                } else {
-                    "qubes.WaitForSession"
-                };
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(failure);
-                }
-
-                match support::run(
-                    Command::new(support::tool("AIRLOCK_QVM_RUN", "qvm-run")).args([
-                        "--auto",
-                        "--gui",
-                        "--pass-io",
-                        "--service",
-                        request.target.as_str(),
-                        service,
-                    ]),
-                    None,
-                    remaining,
-                ) {
-                    Ok(output) => {
-                        record(log, &output);
-                        if output.status.success() {
-                            return Ok(());
-                        }
-                        guest_check = failed_readiness_check(&output.stderr).or(guest_check);
-                        let check = guest_check.unwrap_or("guest-rpc");
-                        failure =
-                            format!("check={check} service={service} exit={}", status(&output));
-                    }
-                    Err(error) => {
-                        let check = guest_check.unwrap_or("qvm-run");
-                        failure = format!("check={check} service={service} rpc=error");
-                        append(log, format!("{error:#}\n").as_bytes());
-                    }
-                }
-            }
+        let service = match qubes::readiness(&request.target, budget.min(Duration::from_secs(15))) {
+            Ok(true) => "airlock.AppSessionReady",
+            Ok(false) => "qubes.WaitForSession",
             Err(error) => {
                 let check = guest_check.unwrap_or("service-discovery");
                 failure = format!("check={check} discovery=error");
                 append(log, format!("{error:#}\n").as_bytes());
+                continue;
+            }
+        };
+
+        let budget = remaining();
+        if budget.is_zero() {
+            return Err(failure);
+        }
+        match support::run(
+            Command::new(support::tool("AIRLOCK_QVM_RUN", "qvm-run")).args([
+                "--auto",
+                "--gui",
+                "--pass-io",
+                "--service",
+                request.target.as_str(),
+                service,
+            ]),
+            None,
+            budget,
+        ) {
+            Ok(output) => {
+                record(log, &output);
+                if output.status.success() {
+                    return Ok(());
+                }
+                guest_check = failed_readiness_check(&output.stderr).or(guest_check);
+                let check = guest_check.unwrap_or("guest-rpc");
+                failure = format!(
+                    "check={check} service={service} exit={code}",
+                    code = status(&output)
+                );
+            }
+            Err(error) => {
+                let check = guest_check.unwrap_or("qvm-run");
+                failure = format!("check={check} service={service} rpc=error");
+                append(log, format!("{error:#}\n").as_bytes());
             }
         }
-
-        append(
-            log,
-            b"Session readiness interrupted; retrying within the launch deadline.\n",
-        );
-        thread::sleep(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(2)),
-        );
     }
 }
 
@@ -267,73 +264,17 @@ fn application(request: &Request, service: &str) -> Result<Output> {
     })
 }
 
-/// Return the original submission status, cancelling a reserved workspace on every submission failure.
-pub(crate) fn execute(request: Request) -> Result<u8> {
-    let activity = Activity::start(&request);
-    let mut log = Vec::new();
-    if let Err(failure) = ready(&request, &mut log) {
-        if let Some(activity) = &activity {
-            activity.send(Stage::Failed(124));
-        }
-        journal_status(&request.target, "readiness", &failure);
-        report(
-            &request,
-            log,
-            &format!(
-                "{target} did not become ready within {seconds} seconds.",
-                target = request.target,
-                seconds = request.readiness_timeout,
-            ),
-        );
-        return Ok(124);
-    }
-    let Some(service) = request
-        .service
-        .as_deref()
-        .filter(|service| !service.is_empty())
-    else {
-        return Ok(0);
-    };
-
-    log.clear();
-    let reservation = if request.workspace {
-        if let Some(activity) = &activity {
-            activity.send(Stage::Workspace);
-        }
-        match workspace::prepare(&request.target) {
-            Ok(reservation) => {
-                if let Some(activity) = &activity {
-                    activity.send(Stage::Window(&reservation));
-                }
-                Some(reservation)
-            }
-            Err(error) => {
-                if let Some(activity) = &activity {
-                    activity.send(Stage::Failed(1));
-                }
-                append(&mut log, format!("{error:#}\n").as_bytes());
-                journal_status(&request.target, "workspace", "check=reservation");
-                report(
-                    &request,
-                    log,
-                    &format!(
-                        "{target} could not prepare its workspace.",
-                        target = request.target
-                    ),
-                );
-                return Ok(1);
-            }
-        }
-    } else {
-        None
-    };
-
+/// Readiness and application lifetime are independent. A submission can never be retried.
+fn submit(request: &Request, service: &str, log: &mut Vec<u8>) -> Result<(), (u8, String)> {
     // Submission is deliberately outside the readiness retry loop. Even a timeout
     // can mean the remote application started, so never resubmit an ambiguous result.
-    let (code, detail) = match application(&request, service) {
+    match application(request, service) {
         Ok(output) => {
-            record(&mut log, &output);
+            record(log, &output);
             let code = status(&output);
+            if code == 0 {
+                return Ok(());
+            }
             let detail: String = String::from_utf8_lossy(&output.stderr)
                 .chars()
                 .filter(|character| !character.is_control())
@@ -344,31 +285,96 @@ pub(crate) fn execute(request: Request) -> Result<u8> {
             } else {
                 detail
             };
-            (code, detail)
+            Err((code, detail))
         }
         Err(error) => {
-            append(&mut log, format!("{error:#}\n").as_bytes());
+            append(log, format!("{error:#}\n").as_bytes());
             let detail = format!(
                 "The launch could not be confirmed: {error:#}. The application may already be open."
             );
-            (1, detail)
+            Err((1, detail))
         }
-    };
-    if code != 0 {
-        if let Some(activity) = &activity {
-            activity.send(Stage::Failed(code));
-        }
-        journal_status(&request.target, "application", &format!("exit={code}"));
-        if let Some(reservation) = reservation
-            && let Err(error) = workspace::cancel(reservation.token)
-        {
-            append(&mut log, format!("{error:#}\n").as_bytes());
-        }
+    }
+}
 
-        report(&request, log, &detail);
+/// Keep progress optional while preserving one sender for the entire request.
+struct Launch<'a> {
+    // The user's original target, service and workspace preference.
+    request: &'a Request,
+    // Present only when this application can publish trusted desktop progress.
+    activity: Option<Activity<'a>>,
+    // Bounded evidence for the stage that failed.
+    log: Vec<u8>,
+    // On failure this launch alone owns cancellation of the reservation.
+    reservation: Option<workspace::Reservation>,
+}
+
+impl Launch<'_> {
+    fn progress(&self, stage: Stage<'_>) {
+        if let Some(activity) = &self.activity {
+            activity.send(stage);
+        }
     }
 
-    Ok(code)
+    fn reserve(&mut self) -> Result<()> {
+        if !self.request.workspace {
+            return Ok(());
+        }
+        self.progress(Stage::Workspace);
+        let reservation = workspace::prepare(&self.request.target)?;
+        self.progress(Stage::Window(&reservation));
+        self.reservation = Some(reservation);
+        Ok(())
+    }
+
+    fn failed(mut self, code: u8, stage: &str, check: &str, detail: &str) -> u8 {
+        self.progress(Stage::Failed(code));
+        journal_status(&self.request.target, stage, check);
+        if let Some(reservation) = self.reservation
+            && let Err(error) = workspace::cancel(reservation.token)
+        {
+            append(&mut self.log, format!("{error:#}\n").as_bytes());
+        }
+        report(self.request, self.log, detail);
+        code
+    }
+}
+
+/// Return the original status and give up a workspace only on failed submission.
+pub(crate) fn execute(request: Request) -> u8 {
+    let mut launch = Launch {
+        request: &request,
+        activity: Activity::start(&request),
+        log: Vec::new(),
+        reservation: None,
+    };
+    let target = &request.target;
+    if let Err(failure) = ready(&request, &mut launch.log) {
+        let detail = format!(
+            "{target} did not become ready within {seconds} seconds.",
+            seconds = request.readiness_timeout
+        );
+        return launch.failed(124, "readiness", &failure, &detail);
+    }
+
+    let Some(service) = request
+        .service
+        .as_deref()
+        .filter(|service| !service.is_empty())
+    else {
+        return 0;
+    };
+    launch.log.clear();
+    if let Err(error) = launch.reserve() {
+        append(&mut launch.log, format!("{error:#}\n").as_bytes());
+        let detail = format!("{target} could not prepare its workspace.");
+        return launch.failed(1, "workspace", "check=reservation", &detail);
+    }
+
+    match submit(&request, service, &mut launch.log) {
+        Ok(()) => 0,
+        Err((code, detail)) => launch.failed(code, "application", &format!("exit={code}"), &detail),
+    }
 }
 
 /// Start through normal readiness, then run menu synchronization with a bounded local identity.
@@ -380,7 +386,7 @@ pub(crate) fn sync_menus(target: airlock_nix_core::identity::GuestName) -> Resul
         workspace: false,
         readiness_timeout: 90,
     };
-    let code = execute(request)?;
+    let code = execute(request);
     if code != 0 {
         return Ok(code);
     }

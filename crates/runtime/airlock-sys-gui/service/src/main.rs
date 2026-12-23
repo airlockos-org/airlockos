@@ -86,7 +86,7 @@ fn run(args: Args) -> Result<ExitCode> {
     match args.command {
         Action::Preferences { action } => preferences::execute(action),
         Action::SyncAppmenus { name } => return launch::sync_menus(name).map(ExitCode::from),
-        Action::Launch(request) => return launch::execute(request).map(ExitCode::from),
+        Action::Launch(request) => return Ok(ExitCode::from(launch::execute(request))),
         Action::Gpu(request) => gpu::execute(request),
         Action::Menus { action } => menus::execute(action),
         Action::Desktop(DesktopCommand::ScreenCapture { config, action }) => {
