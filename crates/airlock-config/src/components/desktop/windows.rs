@@ -9,6 +9,51 @@ use rusix::{
     nix_record, nix_text,
 };
 
+/// Start forwarding when the desktop has published its display environment.
+/// GUI agents in newly started VMs need this event reader before they can show review windows.
+pub(super) fn watcher(inputs: &ModuleContext, session: &str) -> NixValue {
+    // The upstream watcher writes keyboard_layout before entering its event loop.
+    // Machine-owned layouts need neither that write nor a change to dom0 policy.
+    let client = inputs.pkgs.clone().select("python3.pkgs.qubes-core-admin-client")
+        .override_attrs(NixValue::function(|old| nix_record! {
+            "patches": NixValue::concat_lists([
+                old.attr_or("patches", NixValue::list([])),
+                NixValue::list([machine_source::application_source(inputs)
+                    .join_relative("patches/qubes-core-admin-client/0001-optional-keyboard-sync.patch")
+                    .unwrap().snapshot().as_expression()]),
+            ]),
+        }));
+    let watcher = nix_text!(
+        "{client}/bin/qvm-start-daemon --all --watch --no-keyboard-sync",
+        client = client.clone(),
+    );
+
+    nix_record! {
+        "description": "Forward windows from VMs assigned to this GUI session",
+        "wantedBy": NixValue::list([session.into()]),
+        "after": NixValue::list(["graphical-session-pre.target".into()]),
+        "partOf": NixValue::list(["graphical-session.target".into()]),
+        "unitConfig": nix_record! {
+            "StartLimitIntervalSec": 0_i64,
+        },
+        // The upstream event reader runs qrexec-client-vm by name.
+        "path": NixValue::list([
+            inputs.pkgs.clone().select("coreutils"),
+            inputs.pkgs.clone().select("qubes-gui-daemon"),
+            client,
+            inputs
+                .pkgs
+                .clone()
+                .select("python3.pkgs.qubes-core-qrexec.domU"),
+        ]),
+        "serviceConfig": nix_record! {
+            "ExecStart": watcher,
+            "Restart": "always",
+            "RestartSec": "5s",
+        },
+    }
+}
+
 /// Installs the upstream watcher, declarative border restoration and GUI-daemon patch.
 /// The watcher retries when login precedes dom0's Admin API readiness.
 pub(super) fn configuration(inputs: &ModuleContext, service: &super::Deployment) -> NixValue {
@@ -25,21 +70,6 @@ pub(super) fn configuration(inputs: &ModuleContext, service: &super::Deployment)
         .select("writeText")
         .call("airlock-gui-style-boot.json")
         .call(NixValue::builtin("toJSON").call(style));
-    // The upstream watcher writes keyboard_layout before entering its event loop.
-    // Machine-owned layouts need neither that write nor a change to dom0 policy.
-    let client = inputs.pkgs.clone().select("python3.pkgs.qubes-core-admin-client")
-        .override_attrs(NixValue::function(|old| nix_record! {
-            "patches": NixValue::concat_lists([
-                old.attr_or("patches", NixValue::list([])),
-                NixValue::list([machine_source::application_source(inputs)
-                    .join_relative("patches/qubes-core-admin-client/0001-optional-keyboard-sync.patch")
-                    .unwrap().snapshot().as_expression()]),
-            ]),
-        }));
-    let watcher = nix_text!(
-        "{client}/bin/qvm-start-daemon --all --watch --no-keyboard-sync",
-        client = client.clone(),
-    );
 
     nix_record! {
         "systemd": nix_record! {
@@ -66,30 +96,7 @@ pub(super) fn configuration(inputs: &ModuleContext, service: &super::Deployment)
             },
             "user": nix_record! {
                 "services": nix_record! {
-                    "airlock-gui-daemons": nix_record! {
-                        "description": "Forward windows from VMs assigned to this GUI session",
-                        "wantedBy": NixValue::list([GNOME_DESKTOP_TARGET.into()]),
-                        "after": NixValue::list(["graphical-session-pre.target".into()]),
-                        "partOf": NixValue::list(["graphical-session.target".into()]),
-                        "unitConfig": nix_record! {
-                            "StartLimitIntervalSec": 0_i64,
-                        },
-                        // The upstream event reader runs qrexec-client-vm by name.
-                        "path": NixValue::list([
-                            inputs.pkgs.clone().select("coreutils"),
-                            inputs.pkgs.clone().select("qubes-gui-daemon"),
-                            client,
-                            inputs
-                                .pkgs
-                                .clone()
-                                .select("python3.pkgs.qubes-core-qrexec.domU"),
-                        ]),
-                        "serviceConfig": nix_record! {
-                            "ExecStart": watcher,
-                            "Restart": "always",
-                            "RestartSec": "5s",
-                        },
-                    },
+                    "airlock-gui-daemons": watcher(inputs, GNOME_DESKTOP_TARGET),
                 },
             },
         },

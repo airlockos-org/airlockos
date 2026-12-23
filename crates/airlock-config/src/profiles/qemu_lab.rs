@@ -72,6 +72,7 @@ pub(crate) fn with_firewall_settings(
 
     let gui = Vm::gui("sys-gui", &home)?;
     gui.set_memory(Memory::Fixed(MiB(1536)));
+    gui.add_module(crate::components::desktop::relay_windows());
     machine.add(&gui)?;
 
     let controller = Vm::controller("sys-ctrl", &firewall, GiB(16))?;

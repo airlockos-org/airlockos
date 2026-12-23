@@ -14,6 +14,22 @@ mod setup;
 
 mod windows;
 
+/// The Xfce relay uses the standard graphical session target and needs only
+/// the Qubes window watcher, independently of the physical desktop settings.
+pub(crate) fn relay_windows() -> NixosModule {
+    NixosModule::with_arguments([] as [&str; 0], |inputs| {
+        ModuleBody::new(rusix::nix_record! {
+            "systemd": rusix::nix_record! {
+                "user": rusix::nix_record! {
+                    "services": rusix::nix_record! {
+                        "airlock-gui-daemons": windows::watcher(&inputs, "graphical-session.target"),
+                    },
+                },
+            },
+        })
+    })
+}
+
 /// Installs GNOME and records its completion capability for screen-capture connections.
 /// Airlock's session settings, extension packages and startup services are authored here.
 pub fn gnome() -> VmModule {
