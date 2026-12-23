@@ -104,9 +104,16 @@ impl Reconciler<'_> {
         let kind = selection.kind;
         let restart = match &self.policy {
             Policy::Deployment { authority, .. } => {
-                let raw = runner.setup_power()?;
                 let name = definition.name.as_str();
-                let power = runtime::power_row(&raw, name)?;
+                // The checked selector repeats the comparison against the authorized
+                // definition. A skipped read can never authorize a write.
+                let raw = (!kind.satisfied(setting, current.as_deref(), explicit))
+                    .then(|| runner.setup_power())
+                    .transpose()?;
+                let power = raw
+                    .as_deref()
+                    .map(|rows| runtime::power_row(rows, name))
+                    .transpose()?;
                 let Some(request) = authority
                     .setting(
                         selection,
@@ -114,13 +121,15 @@ impl Reconciler<'_> {
                             name,
                             current: current.as_deref(),
                             explicit,
-                            power: airlock_deployment_core::inventory::PowerState::classify(power),
+                            power: power
+                                .map(airlock_deployment_core::inventory::PowerState::classify),
                         },
                     )
                     .with_context(|| {
                         format!(
-                            "reconcile {program} {name} {key} while {power}",
-                            key = setting.name
+                            "reconcile {program} {name} {key} while {state}",
+                            key = setting.name,
+                            state = power.unwrap_or("checking convergence")
                         )
                     })?
                 else {

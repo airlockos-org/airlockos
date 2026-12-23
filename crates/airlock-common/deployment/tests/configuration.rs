@@ -205,7 +205,7 @@ fn request_arguments_are_derived_from_the_retained_definition() {
             name: "usr-home",
             current: None,
             explicit: false,
-            power: PowerState::classify("Halted"),
+            power: Some(PowerState::classify("Halted")),
         };
         let request = p
             .setting(
@@ -246,7 +246,7 @@ fn power_and_explicit_override_semantics_are_preserved() {
             name: "usr-home",
             current: None,
             explicit: true,
-            power: PowerState::classify(power),
+            power: Some(PowerState::classify(power)),
         };
         assert!(matches!(
             p.setting(
@@ -265,7 +265,7 @@ fn power_and_explicit_override_semantics_are_preserved() {
         name: "sys-net",
         current: None,
         explicit: true,
-        power: PowerState::classify("Halted"),
+        power: Some(PowerState::classify("Halted")),
     };
     assert!(matches!(
         p.setting(
@@ -284,7 +284,7 @@ fn power_and_explicit_override_semantics_are_preserved() {
             name: "usr-home",
             current: Some("None"),
             explicit,
-            power: PowerState::classify("Halted"),
+            power: Some(PowerState::classify("Halted")),
         };
         assert_eq!(
             p.setting(
@@ -305,8 +305,24 @@ fn power_and_explicit_override_semantics_are_preserved() {
         name: "usr-home",
         current: Some("1"),
         explicit: false,
-        power: PowerState::classify("Running"),
+        power: None,
     };
+    let drift = SettingObservation {
+        current: None,
+        ..unchanged
+    };
+    assert!(matches!(
+        p.setting(
+            &context(),
+            Selection {
+                domain: 0,
+                kind: Kind::Feature,
+                setting: 0
+            },
+            &drift,
+        ),
+        Err(Denial::Observation)
+    ));
     assert!(
         p.setting(
             &context(),

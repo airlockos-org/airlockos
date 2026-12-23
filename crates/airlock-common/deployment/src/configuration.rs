@@ -400,7 +400,7 @@ impl<'g> QuiescentConfiguration<'g> {
             result.is_ok() ==> selection.domain < self@.definitions.len(),
             result.is_ok() ==> observation.name@ == self@.definitions[selection.domain as int].name@,
             result.is_ok() ==> selection.setting < settings(self@.definitions[selection.domain as int], selection.kind).len(),
-            result.is_ok() && result.unwrap().is_some() ==> observation.power@ is Halted,
+            result.is_ok() && result.unwrap().is_some() ==> observation.power.is_some() && observation.power.unwrap()@ is Halted,
             result.is_ok() && result.unwrap().is_some() ==> result.unwrap().unwrap()@.target == self@.definitions[selection.domain as int].name@,
             result.is_ok() && result.unwrap().is_some() ==> result.unwrap().unwrap()@.kind == selection.kind,
             result.is_ok() && result.unwrap().is_some() ==> result.unwrap().unwrap()@.setting == settings(self@.definitions[selection.domain as int], selection.kind)[selection.setting as int],
@@ -422,7 +422,8 @@ impl<'g> QuiescentConfiguration<'g> {
         if selection.kind.satisfied(setting, observation.current, observation.explicit) {
             return Ok(None);
         }
-        if !observation.power.is_halted() { return Err(Denial::Running); }
+        let Some(power) = observation.power else { return Err(Denial::Observation); };
+        if !power.is_halted() { return Err(Denial::Running); }
         Ok(Some(SettingRequest { target: domain.name.as_str(), setting, kind: selection.kind, _durable: self.durable }))
     }
 }
@@ -442,14 +443,14 @@ pub enum Denial {
 
 /// Qubes evidence stays associated with the exact VM whose setting is requested.
 pub struct SettingObservation<'a> {
-    /// VM name in the observed power row, not an independently asserted target.
+    /// VM whose setting was read and whose power row is checked before writing.
     pub name: &'a str,
     /// Current queried value; an unset feature may have no value.
     pub current: Option<&'a str>,
     /// Whether a matching connection value is an explicit override in Qubes XML.
     pub explicit: bool,
-    /// Verified classification of that VM's decoded raw STATE field.
-    pub power: crate::inventory::PowerState,
+    /// Only convergence can succeed without a fresh power observation for this VM.
+    pub power: Option<crate::inventory::PowerState>,
 }
 
 /// Setting coordinates are selectors, never unchecked command arguments.

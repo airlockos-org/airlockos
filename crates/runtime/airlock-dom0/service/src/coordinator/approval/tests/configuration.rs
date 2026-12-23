@@ -167,7 +167,9 @@ pub(super) fn configuration_requests() -> Result<()> {
             name: "usr-home",
             current: None,
             explicit: true,
-            power: airlock_deployment_core::inventory::PowerState::classify("Halted"),
+            power: Some(airlock_deployment_core::inventory::PowerState::classify(
+                "Halted",
+            )),
         };
         let request = permission.setting(selection, &observation)?.unwrap();
         fixture.coordinator.runner.setting_deployment(request)?;
