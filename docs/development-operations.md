@@ -188,6 +188,30 @@ took 188 s including 9.9 s awaiting approval. Repeating it returned the same
 release and plan in 7.25 s with an 85 ms build and zero paths transferred.
 Neither plan on `ef9b612c` was applied.
 
+**Single-guest activation breakdown.** For the `usr-home` change on
+`7bc13a46` (machine revision `a72777a8`, transaction `1798038044845807842`),
+dom0 stopped one VM and reconciled all 11. Summing command durations within
+the 128.73 s `configuring_vms` span gives the following breakdown.
+
+| Work | Commands | Seconds |
+| --- | ---: | ---: |
+| Individual preference, feature and service reads | 500 | 64.60 |
+| Full VM power listings | 300 | 39.33 |
+| Other Qubes CLI calls, including seven setting writes on `usr-home` | 51 | 6.63 |
+| Storage and setup helpers | 21 | 8.88 |
+| Time outside recorded commands | | 9.28 |
+
+Of the 500 reads, 447 targeted unchanged VMs and took 58.07 s. The deployment
+settings loop requests power before deciding whether a write is needed.
+Backend and device checks can also request power. The totals measure command
+time and do not establish how much a different implementation would save.
+
+On a subsequent boot of this lab after the two-guest rollback, setup was
+terminated during `ensure-store` for `usr-assistant`. The setup unit required
+`qubesd.service`, which stopped during the offline update. The restart marker
+remained and the display manager failed. Check this dependency when testing
+recovery from a storage change. The earlier activation timings predate this boot.
+
 The Hermit cutover profiles keep `usr-assistant`, `sys-ctrl` and the development
 UpdatesProxy on Linux `sys-firewall-old`. Native `sys-firewall` is the default
 for reviewed application clients. Both paths share `sys-net`. After restarting
