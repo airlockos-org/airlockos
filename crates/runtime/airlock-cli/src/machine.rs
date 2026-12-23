@@ -1,32 +1,25 @@
 //! Machine commands submit reviewed source to sys-ctrl or send bounded control
 //! requests to dom0. The CLI never builds locally or opens a dom0 shell.
 
-use crate::submit;
+use crate::client;
 use airlock_nix_core::{
     identity::{GuestName, JobId},
     runtime::{
         Result,
-        process::OwnedChild,
         protocol::{
             Action,
             control::{
-                MAX_PRUNE_EXCEPTIONS, MachineControlAction as Control, MachineControlRequest,
-                record_name, valid_trash_identity,
+                MAX_PRUNE_EXCEPTIONS, MachineControlAction as Control, record_name,
+                valid_trash_identity,
             },
         },
-        report, require,
+        report,
     },
     store_path::StorePath,
 };
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::Serialize;
-use std::{
-    ffi::OsString,
-    io::Write,
-    path::PathBuf,
-    process::{Command, ExitCode, Stdio},
-    str::FromStr,
-};
+use std::{ffi::OsString, path::PathBuf, process::ExitCode, str::FromStr};
 
 #[derive(Parser)]
 #[command(
@@ -153,21 +146,21 @@ fn prune_limit(plan: &Prune) {
 fn run(command: MachineCommand) -> Result<u8> {
     let action = match command {
         MachineCommand::Build(source) => {
-            return submit::source(Action::MachineBuild, None, source.repo);
+            return client::source(Action::MachineBuild, None, source.repo);
         }
         MachineCommand::Plan(source) => {
-            return submit::source(Action::MachinePlan, None, source.repo);
+            return client::source(Action::MachinePlan, None, source.repo);
         }
         MachineCommand::Apply(source) => {
-            return submit::source(Action::MachineApply, None, source.repo);
+            return client::source(Action::MachineApply, None, source.repo);
         }
         MachineCommand::GuestPlan(guest) => {
-            return submit::source(Action::GuestPlan, Some(guest.target), guest.source.repo);
+            return client::source(Action::GuestPlan, Some(guest.target), guest.source.repo);
         }
         MachineCommand::GuestApply(guest) => {
-            return submit::source(Action::GuestApply, Some(guest.target), guest.source.repo);
+            return client::source(Action::GuestApply, Some(guest.target), guest.source.repo);
         }
-        MachineCommand::ReviewStatus { request_id } => return submit::review_status(request_id),
+        MachineCommand::ReviewStatus { request_id } => return client::review_status(request_id),
         MachineCommand::Status => Control::Status {},
         MachineCommand::TrashList => Control::TrashList {},
         MachineCommand::ReleasePrunePlan(plan) => {
@@ -180,41 +173,7 @@ fn run(command: MachineCommand) -> Result<u8> {
         MachineCommand::ReleaseList => Control::ReleaseList {},
     };
 
-    let request = MachineControlRequest::V1(action);
-    let mut bytes = serde_json::to_vec(&request)?;
-    let MachineControlRequest::V1(action) = request;
-    let control = action.guest_control();
-    require(
-        matches!(
-            control,
-            airlock_machine_core::services::qrexec::GuestControl::Observe(_)
-        ),
-        "run this operation locally in dom0 with airlock-dom0-service",
-    )?;
-    let scope = control.argument();
-    let service = airlock_machine_core::services::qrexec::Call::Assistant.service();
-    let route = format!("{service}+{scope}");
-    bytes.push(b'\n');
-    require(
-        bytes.len() <= 65536,
-        "machine control request exceeds 64 KiB",
-    )?;
-
-    // Stream the peer's output directly, including progress and failed-deployment
-    // observations. An `error` field is data, not a transport failure here.
-    let mut child = OwnedChild(
-        Command::new("qrexec-client-vm")
-            .args(["dom0", &route])
-            .stdin(Stdio::piped())
-            .spawn()?,
-    );
-    let sent = child.0.stdin.take().expect("piped stdin").write_all(&bytes);
-    let status = child.0.wait()?;
-    if status.success() {
-        sent?;
-    }
-
-    Ok(status.code().unwrap_or(1) as u8)
+    client::observe(action)
 }
 
 /// Parse the public machine namespace and dispatch directly to its Rust adapters.
