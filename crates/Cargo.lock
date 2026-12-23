@@ -82,20 +82,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "airlock-builder-store"
+version = "0.1.0"
+dependencies = [
+ "airlock-fs",
+ "airlock-nix-core",
+ "anyhow",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "airlock-cli"
 version = "0.1.0"
 dependencies = [
+ "airlock-builder-store",
  "airlock-diagnostics",
- "airlock-fs",
  "airlock-machine-core",
  "airlock-machine-planning",
  "airlock-nix-core",
  "anyhow",
  "clap",
- "rustix 1.1.5",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
 ]
 

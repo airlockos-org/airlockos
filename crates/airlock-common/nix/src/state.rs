@@ -64,7 +64,7 @@ fn read_file_json<T: DeserializeOwned>(file: &File, path: &Path, limit: u64) -> 
 }
 
 /// Preserve the original bytes of a bounded regular file for independent hashing and validation.
-pub(crate) fn read_record(path: &Path, limit: u64) -> Result<Vec<u8>> {
+pub fn read_record(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let file = open_file(path, OFlags::RDONLY, Mode::empty())?;
     read_bytes(&file, path, limit)
 }

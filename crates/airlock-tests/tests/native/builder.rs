@@ -217,6 +217,10 @@ fn namespace_builder_lifecycle() -> Result<()> {
                 "registration",
                 "flake-inputs",
                 "last-mount",
+                "skipped-mount",
+                "writable-db",
+                "skipped-unmount",
+                "short-journal",
                 "foreign",
                 "journal",
                 "stop-retry",
@@ -319,6 +323,32 @@ fn namespace_builder_lifecycle() -> Result<()> {
             );
             assert!(root.join("run space/mounts.json").exists());
         }
+        "short-journal" | "skipped-unmount" => {
+            builder.call("start")?;
+            let journal = root.join("run space/mounts.json");
+            let targets: Vec<PathBuf> = serde_json::from_slice(&fs::read(&journal)?)?;
+            assert_eq!(
+                builder.read("run space/ready.json")?["mounts"],
+                json!(targets)
+            );
+            if case == "short-journal" {
+                fs::write(&journal, serde_json::to_vec(&targets[..3])?)?;
+            } else {
+                fs::write(root.join("skipped-unmount"), "")?;
+            }
+            let failed = common::run(&mut builder.command("stop", "run space", "state"), None)?;
+            assert!(!failed.status.success(), "{case}");
+            assert!(!root.join("run space/ready.json").exists());
+            assert!(journal.is_file());
+            // A partial journal must not detach a live dependency of the missing final layer.
+            fs::metadata(root.join("run space/lower/nix/store/.airlock-builder/registration"))?;
+            if case == "short-journal" {
+                fs::write(&journal, serde_json::to_vec(&targets)?)?;
+            } else {
+                fs::remove_file(root.join("skipped-unmount"))?;
+            }
+            builder.call("stop")?;
+        }
         "stop-retry" | "database" | "other-runtime" | "missing-journal" => {
             builder.call("start")?;
             match case.as_str() {
@@ -386,7 +416,7 @@ fn namespace_builder_lifecycle() -> Result<()> {
                     builder.identity(1, json!({"flake_inputs_sha256": "wrong"}))?;
                     fs::write(root.join("source/.airlock-builder/flake-inputs.json"), "{}")?;
                 }
-                "last-mount" => fs::write(root.join("last-mount"), "")?,
+                "last-mount" | "skipped-mount" | "writable-db" => fs::write(root.join(&case), "")?,
                 "zero-generation" => {
                     builder.identity(0, json!({}))?;
                 }

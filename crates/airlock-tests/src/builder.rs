@@ -10,6 +10,12 @@ pub(crate) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
     let mut command = match name {
         "mount" => {
             let target = Path::new(args.last().context("mount target")?);
+            if root.join("writable-db").exists() && args.iter().any(|a| a == "remount,bind,ro") {
+                return Ok(());
+            }
+            if root.join("skipped-mount").exists() && target.ends_with("merged/nix/store") {
+                return Ok(());
+            }
             ensure!(
                 !(root.join("last-mount").exists() && target.ends_with("merged/nix/store")),
                 "injected final mount failure"
@@ -33,6 +39,9 @@ pub(crate) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
             command
         }
         "umount" => {
+            if root.join("skipped-unmount").exists() {
+                return Ok(());
+            }
             ensure!(
                 !root.join("umount-fail").exists(),
                 "injected unmount failure"
