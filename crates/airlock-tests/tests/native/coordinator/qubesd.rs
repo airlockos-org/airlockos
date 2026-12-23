@@ -38,6 +38,18 @@ fn reply(root: &Path, mut peer: UnixStream) -> Result<()> {
     let (method, argument) = operation.split_once('+').context("Qubes method")?;
     let mut data = read(root.join("data.json"))?;
     let response = match method {
+        "admin.vm.feature.Get" | "admin.vm.property.Get" => {
+            ensure!(
+                caller == "dom0" && kind == "name" && !argument.is_empty() && payload.is_empty(),
+                "invalid VM setting query"
+            );
+            if method == "admin.vm.feature.Get" {
+                airlock_tests::peers::machine_feature(&data, domain, argument)
+            } else {
+                let value = data["prefs"][domain][argument].as_str().unwrap_or_default();
+                format!("default=False type=str {value}")
+            }
+        }
         "admin.vm.List" => {
             ensure!(domain == "dom0", "expected global inventory");
             inventory(&data)

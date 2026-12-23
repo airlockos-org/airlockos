@@ -27,6 +27,28 @@ pub fn registration_uuid(data: &Value, name: &str) -> String {
     )
 }
 
+/// Both Qubes clients observe explicit feature writes before generation defaults.
+pub fn machine_feature(data: &Value, name: &str, key: &str) -> String {
+    if let Some(value) = data["features"][name][key].as_str() {
+        return value.to_owned();
+    }
+    let generation = &data["selected"][name];
+    let info = &data["generations"][format!("{name}:{generation}")];
+    let value = match key {
+        "prohibit-start" => return String::new(),
+        "airlock-store-generation" => generation,
+        "airlock-root-source" => &info["root_source"],
+        "airlock-root-artifact" => &info["root_artifact"]["sha256"],
+        "airlock-store-source" => &info["closure_source"],
+        "airlock-store-mode" => return "shared-closure".into(),
+        _ => &info["system"],
+    };
+    value
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| value.to_string())
+}
+
 /// Append one complete invocation before performing effects, even when several peers run at once.
 /// Release the lock before dispatch so observers can see a call while the command is still running.
 pub fn record_call(root: &Path, call: &Value) -> Result<()> {

@@ -176,27 +176,9 @@ fn features(data: &mut Value, arguments: &[String]) -> Result<()> {
             features.remove(BEGIN);
         }
         data["features"][name][key] = json!(arguments[2]);
-    } else if let Some(value) = data["features"][name][key].as_str() {
-        println!("{value}");
     } else {
-        let generation = &data["selected"][name];
-        let info = &data["generations"][format!("{name}:{generation}")];
-        let value = match key.as_str() {
-            "prohibit-start" => json!(""),
-            "airlock-store-generation" => generation.clone(),
-            "airlock-root-source" => info["root_source"].clone(),
-            "airlock-root-artifact" => info["root_artifact"]["sha256"].clone(),
-            "airlock-store-source" => info["closure_source"].clone(),
-            "airlock-store-mode" => json!("shared-closure"),
-            _ => info["system"].clone(),
-        };
-        println!(
-            "{value}",
-            value = value
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| value.to_string())
-        );
+        let value = airlock_tests::peers::machine_feature(data, name, key);
+        println!("{value}");
     }
 
     Ok(())
