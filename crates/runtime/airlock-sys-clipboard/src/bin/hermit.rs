@@ -3,7 +3,7 @@
 #[cfg(target_os = "hermit")]
 use hermit as _;
 
-/// Start the admitted GUI connection, or park an explicitly disconnected service.
+/// Start the admitted mode and handle toolstack poweroff in either mode.
 #[cfg(target_os = "hermit")]
 fn main() {
     // The immutable builder supplies this identity; it is diagnostic evidence,
@@ -40,22 +40,9 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if let airlock_clipboard_core::boot::Mode::Connected {
-        authority,
-        scratch_bytes,
-    } = mode
-    {
-        if let Err(error) =
-            airlock_sys_clipboard::service::run(authority, &challenge, scratch_bytes)
-        {
-            println!("AIRLOCK_CLIPBOARD_STOP error={error:?} boot={nonce}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    println!("AIRLOCK_CLIPBOARD_EXECUTING authority=disconnected readiness=isolated boot={nonce}");
-    loop {
-        std::thread::park();
+    if let Err(error) = airlock_sys_clipboard::service::run(mode, &challenge) {
+        println!("AIRLOCK_CLIPBOARD_STOP error={error:?} boot={nonce}");
+        std::process::exit(1);
     }
 }
 

@@ -15,13 +15,14 @@
 //! outcomes, kernel scheduling and returning I/O/waits.
 
 use crate::shared::{self, Incoming, Reply, Request};
-use airlock_clipboard_core::boot::{Challenge, Domain};
+use airlock_clipboard_core::boot::{Challenge, Domain, Mode};
 use airlock_clipboard_core::connections::{Connections, InsertError};
 use airlock_clipboard_core::shared::{
     Caller, Clipboard, DEFAULT_CAPACITY, Error, Participant, Provisioner, Time,
 };
 use std::collections::VecDeque;
 use xen_transport::hermit::endpoint::{self, Endpoint, Pending};
+use xen_transport::hermit::poweroff::Poweroff;
 use xen_transport::{Channel, Error as TransportError, Kind, Message, Peer};
 
 use airlock_clipboard_core::shared::storage::{RAM_LIMIT, Spool, Storage};
@@ -355,11 +356,15 @@ impl Service {
         Ok(())
     }
 
-    fn serve(&mut self, nonce: &str) -> Result<(), TransportError> {
+    fn serve(&mut self, nonce: &str, poweroff: &mut Poweroff) -> Result<(), TransportError> {
         let mut ready = false;
         let mut usage = self.clipboard.storage().usage();
         loop {
             let observed = endpoint::generation();
+            if poweroff.requested(poweroff_deadline())? {
+                // Return through shutdown before accepting another control or data request.
+                return Ok(());
+            }
             self.clipboard.tick(Time::observe(endpoint::now_ns()));
             if self.control_turn()? && !ready {
                 println!(
@@ -440,16 +445,37 @@ impl Service {
     }
 }
 
-/// Run the normal clipboard until its trusted authority disconnects.
-/// The service boot is the identity boundary; a lost authority requires a fresh
-/// service boot rather than reusing stale provisioning capabilities.
-pub fn run(
-    authority: Domain,
-    challenge: &Challenge,
-    scratch_bytes: u64,
-) -> Result<(), TransportError> {
+/// Bound each XenStore operation independently of the service's maintenance timer.
+fn poweroff_deadline() -> u64 {
+    endpoint::now_ns().saturating_add(2_000_000_000)
+}
+
+/// Subscribe to the guest's own toolstack shutdown before publishing readiness.
+/// A failed or uncertain acknowledgement must end the service, never restart admission.
+pub fn run(mode: Mode, challenge: &Challenge) -> Result<(), TransportError> {
     let nonce =
         core::str::from_utf8(challenge.as_bytes()).map_err(|_| TransportError::Malformed)?;
+    let mut poweroff = Poweroff::new(poweroff_deadline())?;
+    let Mode::Connected {
+        authority,
+        scratch_bytes,
+    } = mode
+    else {
+        // No storage, clipboard channels or provisioning capabilities in isolated mode.
+        println!(
+            "AIRLOCK_CLIPBOARD_EXECUTING authority=disconnected readiness=isolated boot={nonce}"
+        );
+        loop {
+            let observed = endpoint::generation();
+            if poweroff.requested(poweroff_deadline())? {
+                return Ok(());
+            }
+            match endpoint::wait(observed, endpoint::now_ns().saturating_add(1_000_000_000)) {
+                Ok(()) | Err(TransportError::Timeout) => (),
+                Err(error) => return Err(error),
+            }
+        }
+    };
 
     let mut device = xen_transport::hermit::block::Device::open()?;
     if scratch_bytes < DEFAULT_CAPACITY as u64
@@ -482,7 +508,7 @@ pub fn run(
         clipboard,
         epoch,
     };
-    let outcome = service.serve(nonce);
+    let outcome = service.serve(nonce, &mut poweroff);
     service.shutdown(nonce)?;
     outcome
 }
