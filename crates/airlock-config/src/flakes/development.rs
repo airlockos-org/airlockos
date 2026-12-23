@@ -211,7 +211,7 @@ fn usb(inputs: &NixValue, workspace: &Workspace) -> NixValue {
         });
 
     entries.bind(|entries| {
-        crate::image::prepared_store(&pkgs, workspace, entries.clone(), offline.clone(), Vec::new()).bind(
+        crate::image::prepared_store(&pkgs, workspace, entries.clone(), offline.clone()).bind(
             |prepared| {
                 let stores = NixValue::builtin("mapAttrs")
                     .call(NixValue::function(|name| {
