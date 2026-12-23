@@ -1,5 +1,7 @@
 //! QEMU image/overlay preparation; upstream QEMU and Nix retain their existing roles.
 
+mod qemu;
+
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
@@ -109,6 +111,22 @@ fn publish(pending: tempfile::NamedTempFile, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Writable guest state cannot alias another instance or an immutable baseline.
+fn private_disk(path: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        meta.is_file() && meta.nlink() == 1 && meta.len() > 0 && !meta.permissions().readonly(),
+        "invalid writable guest state: {}",
+        path.display()
+    );
+    Ok(true)
+}
+
 fn prepare_overlay(
     context: &Context,
     directory: &Path,
@@ -135,7 +153,8 @@ fn prepare_overlay(
     if fresh {
         remove(&overlay)?;
     }
-    if overlay.exists() && inspect(&overlay)?.backing.as_deref() != base.to_str() {
+    let present = private_disk(&overlay)?;
+    if present && inspect(&overlay)?.backing.as_deref() != base.to_str() {
         let nonce = crate::transport::nonce()?;
         fs::rename(
             &overlay,
@@ -148,7 +167,7 @@ fn prepare_overlay(
         )?;
         prune(directory, &overlay, keep)?;
     }
-    if !overlay.exists() {
+    if !overlay.try_exists()? {
         let pending = tempfile::NamedTempFile::new_in(directory)?;
         support::output(
             context
@@ -177,7 +196,7 @@ fn prepare_variables(
     if fresh {
         remove(&variables)?;
     }
-    if !variables.exists() {
+    if !private_disk(&variables)? {
         let source = path(
             "AIRLOCK_VM_OVMF_VARS_TEMPLATE",
             environment::physical(Path::new(ovmf.as_str())).join("FV/OVMF_VARS.fd"),
@@ -208,34 +227,17 @@ pub(super) fn execute(context: &Context) -> Result<u8> {
     );
     let fresh = toggle("AIRLOCK_VM_FRESH", false)?;
     let skip = toggle("AIRLOCK_VM_SKIP_BASE_BUILD", false)?;
-    let iommu = toggle("AIRLOCK_VM_IOMMU", true)?;
-    let sysnet = toggle("AIRLOCK_VM_SYSNET_NIC", true)?;
     let keep = number("AIRLOCK_VM_BACKUP_RETENTION", 1)?;
-    let display = setting("AIRLOCK_VM_DISPLAY", "none");
-    let managed = toggle("AIRLOCK_VM_MANAGED", false)?;
-    ensure!(
-        ["none", "gtk", "sdl"].contains(&display.as_str()),
-        "unsupported VM display: {display}"
-    );
-    ensure!(
-        Path::new("/dev/kvm").exists(),
-        "/dev/kvm is missing; nested Xen needs KVM"
-    );
-    ensure!(
-        fs::read_to_string("/proc/cpuinfo")?
-            .lines()
-            .filter(|line| line.starts_with("flags") || line.starts_with("Features"))
-            .any(|line| line
-                .split_whitespace()
-                .any(|flag| ["vmx", "svm"].contains(&flag))),
-        "CPU does not expose vmx or svm"
-    );
+    let hardware = qemu::Hardware::load(&directory, &context.logs)?;
+    check_host()?;
+    let monitor = directory.join(format!("{attribute}.monitor"));
     let _instance =
         crate::vm_lifecycle::Instance::acquire(&airlock_dev_paths::root()?, &directory)?;
     let _baseline = super::baseline::launch_guard(
         &directory,
         std::env::var("AIRLOCK_BASELINE_REFRESH").ok().as_deref(),
     )?;
+    hardware.check_sockets(&monitor)?;
     fs::create_dir_all(&links)?;
     let base = backing(context, &directory, &attribute, skip)?;
     let qemu = context.build("qemu-kvm", Some(&links.join("qemu-kvm-result")))?;
@@ -252,98 +254,10 @@ pub(super) fn execute(context: &Context) -> Result<u8> {
         keep,
     )?;
     let variables = prepare_variables(&directory, &attribute, &ovmf, fresh)?;
-    let machine = if iommu {
-        "q35,accel=kvm,kernel-irqchip=split"
-    } else {
-        "q35,accel=kvm"
-    };
-    let monitor = directory.join(format!("{attribute}.monitor"));
-    if let Ok(metadata) = fs::symlink_metadata(&monitor) {
-        ensure!(!metadata.is_dir(), "monitor path is a directory");
-        fs::remove_file(&monitor)?;
-    }
+
     let mut command =
         context.store(&PathBuf::from(qemu.as_str()).join("bin/qemu-system-x86_64"))?;
-    if managed {
-        let qmp = directory.join("qmp.sock");
-        ensure!(!qmp.exists(), "managed QMP socket already exists");
-        command.args([
-            "-qmp",
-            &format!("unix:{path},server=on,wait=off", path = qmp.display()),
-        ]);
-        command.args(["-name", &setting("AIRLOCK_VM_NAME", "airlock-qemu-lab")]);
-    }
-    command.args([
-        "-machine",
-        machine,
-        "-cpu",
-        "host,migratable=off",
-        "-smp",
-        &setting("AIRLOCK_VM_SMP", "4"),
-        "-m",
-        &setting("AIRLOCK_VM_MEMORY", "12288"),
-        "-drive",
-        &format!("if=pflash,format=raw,readonly=on,file={ovmf}/FV/OVMF_CODE.fd"),
-        "-drive",
-        &format!(
-            "if=pflash,format=raw,file={path}",
-            path = variables.display()
-        ),
-    ]);
-    if iommu {
-        command.args(["-device", "intel-iommu,intremap=on,caching-mode=on"]);
-    }
-    command.args([
-        "-drive",
-        &format!(
-            "if=virtio,format=qcow2,file={path},discard=unmap",
-            path = overlay.display()
-        ),
-        "-vga",
-        &setting("AIRLOCK_VM_VGA", "std"),
-        "-device",
-        "virtio-net-pci,netdev=net0",
-        "-netdev",
-        &format!(
-            "user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:22",
-            port = setting("AIRLOCK_VM_SSH_PORT", "2222")
-        ),
-    ]);
-    if sysnet {
-        command.args([
-            "-device",
-            "virtio-net-pci,disable-legacy=on,iommu_platform=on,vectors=0,netdev=sysnet0",
-            "-netdev",
-            "user,id=sysnet0",
-        ]);
-    }
-    if !managed {
-        command.arg("-no-reboot");
-    }
-    command.args([
-        "-device",
-        "virtio-rng-pci",
-        "-monitor",
-        &format!("unix:{path},server=on,wait=off", path = monitor.display()),
-        "-display",
-        match display.as_str() {
-            "gtk" => "gtk,gl=off",
-            "sdl" => "sdl",
-            _ => "none",
-        },
-        "-serial",
-    ]);
-    if display == "none" && !managed {
-        command.arg("mon:stdio");
-    } else {
-        let serial = if managed {
-            context.logs.join("serial.log")
-        } else {
-            directory.join("serial.log")
-        };
-        File::create(&serial)?;
-        command.arg(format!("file:{serial}", serial = serial.display()));
-    }
+    hardware.configure(&mut command, &ovmf, &variables, &overlay, &monitor)?;
     println!(
         "starting VM\n  image attr: .#{attribute}\n  backing: {base} ({format})\n  disk: {overlay}\n  monitor: {monitor}",
         base = base.display(),
@@ -357,9 +271,42 @@ pub(super) fn execute(context: &Context) -> Result<u8> {
     Ok(command.status()?.code().unwrap_or(1).try_into()?)
 }
 
+fn check_host() -> Result<()> {
+    ensure!(
+        Path::new("/dev/kvm").exists(),
+        "/dev/kvm is missing; nested Xen needs KVM"
+    );
+    ensure!(
+        fs::read_to_string("/proc/cpuinfo")?
+            .lines()
+            .filter(|line| line.starts_with("flags") || line.starts_with("Features"))
+            .any(|line| line
+                .split_whitespace()
+                .any(|flag| ["vmx", "svm"].contains(&flag))),
+        "CPU does not expose vmx or svm"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
+    #[test]
+    fn writable_state_must_be_private() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let disk = dir.path().join("guest");
+        assert!(!private_disk(&disk)?);
+        fs::write(&disk, b"disk")?;
+        assert!(private_disk(&disk)?);
+        fs::hard_link(&disk, dir.path().join("other"))?;
+        assert!(private_disk(&disk).is_err());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&disk, &link)?;
+        assert!(private_disk(&link).is_err());
+        Ok(())
+    }
+
     #[test]
     fn publication_requires_content_and_cannot_overwrite_another_disk() -> Result<()> {
         let root = tempfile::tempdir()?;

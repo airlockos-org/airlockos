@@ -185,6 +185,61 @@ impl Monitor {
 mod tests {
     use super::*;
 
+    /// Exercise the real QMP greeting, name and run state with no guest image or network.
+    #[test]
+    #[ignore = "requires a local qemu-system-x86_64 with software emulation"]
+    fn diskless_monitor_checks_identity_and_shutdown() -> Result<()> {
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let socket = dir.path().join("qmp.sock");
+        let name = "airlock-test-monitor";
+        let child = process::ProcessGroup::spawn(
+            Command::new("qemu-system-x86_64")
+                .args([
+                    "-no-user-config",
+                    "-nodefaults",
+                    "-machine",
+                    "none,accel=tcg",
+                    "-display",
+                    "none",
+                    "-nic",
+                    "none",
+                    "-name",
+                    name,
+                    "-qmp",
+                    &format!("unix:{},server=on,wait=off", socket.display()),
+                ])
+                .stdin(Stdio::null()),
+        )?;
+        let start = Instant::now();
+        while !socket.try_exists()? {
+            ensure!(
+                !child.exited()? && start.elapsed() < Duration::from_secs(10),
+                "QMP did not start"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let wrong = Monitor::connect(&socket, "unrelated")
+            .err()
+            .context("accepted wrong guest name")?;
+        ensure!(
+            wrong.to_string().contains("another instance"),
+            "unexpected QMP error: {wrong}"
+        );
+        let mut monitor = Monitor::connect(&socket, name)?.context("missing QEMU monitor")?;
+        let status: RunStatus = monitor.command("query-status")?;
+        assert!(status.running);
+        monitor.command::<IgnoredAny>("quit")?;
+        while !child.exited()? {
+            ensure!(
+                start.elapsed() < Duration::from_secs(15),
+                "QEMU did not stop"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        ensure!(child.finish()?.success(), "QEMU exited unsuccessfully");
+        Ok(())
+    }
+
     /// Socket replies retain QEMU fields while asynchronous events stay separate.
     #[test]
     fn qmp_command_skips_events_and_preserves_run_state_extensions() -> Result<()> {
