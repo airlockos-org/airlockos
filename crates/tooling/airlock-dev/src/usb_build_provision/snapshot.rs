@@ -18,11 +18,11 @@ pub(super) struct Snapshot {
     /// Machine gitlink selected by that exact parent commit.
     pub(super) machine_revision: GitRevision,
     /// Version-checked executable retained independently of the active tool cache.
-    pub(super) generator: PathBuf,
+    generator: PathBuf,
     /// Prepared offline dependencies copied independently of the active checkout's cache.
-    pub(super) vendor: PathBuf,
+    vendor: PathBuf,
     /// Independent lockfile dependencies captured for the store packer.
-    pub(super) packer_vendor: PathBuf,
+    packer_vendor: PathBuf,
 }
 
 impl Snapshot {
@@ -68,7 +68,12 @@ impl Snapshot {
             ),
         ] {
             let configured = airlock_dev_paths::path(key, format!("cache/{label}-vendor"))?;
-            let vendor=fs::canonicalize(source.join(&configured)).with_context(||format!("prepared {label} dependencies are missing at {}; run make prepare-dependencies before installing a USB image",configured.display()))?;
+            let vendor = fs::canonicalize(source.join(&configured)).with_context(|| {
+                format!(
+                    "prepared {label} dependencies are missing at {path}; run make prepare-dependencies before installing a USB image",
+                    path = configured.display()
+                )
+            })?;
             ensure!(
                 vendor.is_dir() && !fs::canonicalize(workspace)?.starts_with(&vendor),
                 "invalid {label} dependency directory"
@@ -76,6 +81,23 @@ impl Snapshot {
             copy_vendor(&vendor, path)?;
         }
         Ok(captured)
+    }
+
+    /// Run native preparation against only this checkout and its copied dependencies.
+    pub(super) fn build_command(
+        &self,
+        program: impl AsRef<std::ffi::OsStr>,
+        target: &Path,
+    ) -> Command {
+        let mut command = Command::new(program);
+        command
+            .current_dir(&self.root)
+            .env("CARGO_TARGET_DIR", target)
+            .env("AIRLOCK_CARGO_VENDOR", &self.vendor)
+            .env("AIRLOCK_PACKER_CARGO_VENDOR", &self.packer_vendor)
+            .env("AIRLOCK_CRATE2NIX", &self.generator)
+            .env("GIT_TERMINAL_PROMPT", "0");
+        command
     }
 
     /// Reobserve the isolated sources; active-checkout changes cannot affect this evidence.
@@ -147,18 +169,14 @@ mod tests {
         let temporary = tempfile::tempdir()?;
         let captured = Snapshot::capture(&root, &temporary.path().join("source"))?;
 
-        let result = Command::new(airlock_tests::process::binary(
-            "AIRLOCK_DEV_BIN",
-            "airlock-dev",
-        ))
-        .arg("--repository-root")
-        .arg(&captured.root)
-        .args(["source", "prepare"])
-        .env("AIRLOCK_CARGO_VENDOR", &captured.vendor)
-        .env("AIRLOCK_CRATE2NIX", &captured.generator)
-        .env("CARGO_TARGET_DIR", temporary.path().join("target"))
-        .env("AIRLOCK_PREPARED_CACHE", temporary.path().join("prepared"))
-        .output()?;
+        let dev = airlock_tests::process::binary("AIRLOCK_DEV_BIN", "airlock-dev");
+        let result = captured
+            .build_command(dev, &temporary.path().join("target"))
+            .arg("--repository-root")
+            .arg(&captured.root)
+            .args(["source", "prepare"])
+            .env("AIRLOCK_PREPARED_CACHE", temporary.path().join("prepared"))
+            .output()?;
 
         ensure!(
             result.status.success(),

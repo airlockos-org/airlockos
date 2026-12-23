@@ -174,20 +174,15 @@ impl Run {
 
     fn build(&self) -> Result<ExitStatus> {
         self.source.check()?;
-        Ok(Command::new("make")
-            .current_dir(&self.source.root)
+        Ok(self
+            .source
+            .build_command("make", &self.run.path().join("target"))
             .args(["--no-print-directory", "usb-image"])
             .arg(format!(
                 "AIRLOCK_RESULT_LINK_DIR={path}",
                 path = self.run.path().display()
             ))
             .stdin(Stdio::null())
-            // Native tools must not be replaced by Cargo work in the active checkout.
-            .env("CARGO_TARGET_DIR", self.run.path().join("target"))
-            .env("AIRLOCK_CARGO_VENDOR", &self.source.vendor)
-            .env("AIRLOCK_PACKER_CARGO_VENDOR", &self.source.packer_vendor)
-            .env("AIRLOCK_CRATE2NIX", &self.source.generator)
-            .env("GIT_TERMINAL_PROMPT", "0")
             // This Rust recipe is not a Make jobserver participant. Caller settings
             // remain in exported variables, but its closed jobserver FDs must not leak.
             .env_remove("MAKEFLAGS")
