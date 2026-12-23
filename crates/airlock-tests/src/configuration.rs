@@ -38,11 +38,7 @@ fn save(path: impl AsRef<Path>, value: &Value) -> Result<()> {
 /// Return finite supplied outputs and observable fixture effects; the actual shell commands own orchestration.
 pub fn execute(root: &Path, name: &str, arguments: &[String]) -> Result<()> {
     let data: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
-    let mut calls = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(root.join("calls.jsonl"))?;
-    writeln!(calls, "{}", json!({"command": name, "args": arguments}))?;
+    airlock_tests::peers::record_call(root, &json!({"command": name, "args": arguments}))?;
     ensure!(data["fail"] != name, "injected helper failure: {name}");
     let logs = std::env::var_os("AIRLOCK_LOG_DIR")
         .map(PathBuf::from)

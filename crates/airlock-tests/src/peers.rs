@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -24,6 +25,19 @@ pub fn registration_uuid(data: &Value, name: &str) -> String {
         d = &hex[16..20],
         e = &hex[20..32]
     )
+}
+
+/// Append one complete invocation before performing effects, even when several peers run at once.
+/// Release the lock before dispatch so observers can see a call while the command is still running.
+pub fn record_call(root: &Path, call: &Value) -> Result<()> {
+    let record = format!("{call}\n");
+    let mut log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("calls.jsonl"))?;
+    log.lock()?;
+    log.write_all(record.as_bytes())?;
+    Ok(())
 }
 
 /// One private command namespace, its reply data and recorded process invocations.
@@ -94,10 +108,14 @@ impl Peers {
     /// Read all process invocations as structured arguments rather than shell-rendered strings.
     pub fn calls(&self) -> Result<Vec<Value>> {
         let path = self.path("calls.jsonl");
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        fs::read_to_string(path)?
+        let log = match fs::File::open(&path) {
+            Ok(log) => log,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        log.lock_shared()?;
+        let records = std::io::read_to_string(log)?;
+        records
             .lines()
             .map(|line| Ok(serde_json::from_str(line)?))
             .collect()

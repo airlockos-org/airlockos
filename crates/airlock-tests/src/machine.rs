@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Write,
     os::unix::{fs::symlink, process::CommandExt},
     path::Path,
     process::Command,
@@ -46,12 +45,8 @@ pub fn execute(root: &Path, program: &str, original: &[String]) -> Result<()> {
     }
     let mut row = vec![json!(program)];
     row.extend(arguments.iter().map(|value| json!(value)));
-    let mut calls = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(root.join("calls.jsonl"))?;
     let call = Value::Array(row);
-    writeln!(calls, "{call}")?;
+    airlock_tests::peers::record_call(root, &call)?;
     if program == "airlock-setup-config" && arguments == ["--protocol"] {
         println!("airlock.setup.v4");
         return Ok(());

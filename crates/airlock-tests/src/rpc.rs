@@ -38,14 +38,9 @@ pub(super) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
     } else {
         name
     };
-    let mut calls = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(root.join("calls.jsonl"))?;
-    writeln!(
-        calls,
-        "{}",
-        json!({"program":name,"args":args,"request":request})
+    airlock_tests::peers::record_call(
+        root,
+        &json!({"program":name,"args":args,"request":request}),
     )?;
     if config["fail"] == action {
         println!(

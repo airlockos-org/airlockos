@@ -72,11 +72,7 @@ fn matches(root: &Path, rule: &Value, args: &[String]) -> Result<bool> {
 pub(super) fn execute(specification: &Path, name: &str, args: &[String]) -> Result<()> {
     let root = specification.parent().context("peer fixture root")?;
     let specification: Value = serde_json::from_slice(&fs::read(specification)?)?;
-    let mut calls = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(root.join("calls.jsonl"))?;
-    writeln!(calls, "{}", json!({"command":name,"args":args}))?;
+    airlock_tests::peers::record_call(root, &json!({"command":name,"args":args}))?;
 
     if name == "airlock-dom0-service"
         && args.first().is_some_and(|arg| arg == "setup-config")

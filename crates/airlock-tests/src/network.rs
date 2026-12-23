@@ -2,25 +2,12 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    os::unix::process::CommandExt,
-    path::Path,
-    process::Command,
-};
+use std::{fs, os::unix::process::CommandExt, path::Path, process::Command};
 
 /// Report a single selected failure while allowing the real startup shell to check services individually.
 pub(crate) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
     let config: Value = serde_json::from_slice(&fs::read(root.join("network.json"))?)?;
-    writeln!(
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(root.join("calls.jsonl"))?,
-        "{}",
-        json!({"command": name, "args": args})
-    )?;
+    airlock_tests::peers::record_call(root, &json!({"command": name, "args": args}))?;
     let failure = config["failure"].as_str().unwrap_or("");
     match name {
         "ip" => {

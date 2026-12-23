@@ -50,13 +50,8 @@ pub fn execute(configuration: &Path, program: &str, arguments: &[String]) -> Res
         "qubes.GetImageRGBA" => "icon",
         _ => service,
     };
-    let mut calls = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(directory.join("calls.jsonl"))?;
-    // Concurrent menu workers append to the same trace. Serialize before writing.
     let call = json!({"operation": operation, "names": [name], "args": arguments, "input": String::from_utf8_lossy(&input)});
-    calls.write_all(format!("{call}\n").as_bytes())?;
+    airlock_tests::peers::record_call(directory, &call)?;
     ensure!(data["fail"] != operation, "Qubes API unavailable");
     let rows = data["domains"].as_array().context("VM observations")?;
     let row = rows.iter().find(|row| row["name"] == *name);

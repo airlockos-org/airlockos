@@ -60,13 +60,7 @@ pub(crate) fn execute(root: &Path, name: &str) -> Result<()> {
             ] {
                 call[key] = json!(std::env::var(key)?);
             }
-            writeln!(
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(root.join("calls.jsonl"))?,
-                "{call}"
-            )?;
+            airlock_tests::peers::record_call(root, &call)?;
             let reports: Value = serde_json::from_slice(&fs::read(root.join("reports.json"))?)?;
             let dir = std::path::PathBuf::from(std::env::var("AIRLOCK_VM_DIR")?);
             let attr = std::env::var("AIRLOCK_VM_IMAGE_ATTR")?;
