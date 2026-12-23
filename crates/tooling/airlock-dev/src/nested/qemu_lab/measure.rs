@@ -132,17 +132,33 @@ fn check_plan(plan: &Plan, args: &Args) -> Result<()> {
 }
 
 /// Query the same named QEMU monitor before each bounded loopback SSH observation.
-fn observe(instance: &Instance, record: &InstanceRecord, words: &[&str]) -> Result<Vec<u8>> {
+fn observe(
+    instance: &Instance,
+    record: &InstanceRecord,
+    words: &[&str],
+) -> Result<process::Output> {
     ensure!(instance.monitor()?.is_some(), "QEMU lab stopped");
 
     let mut command = instance.context.native(&["nested", "ssh", "--"])?;
     command
         .env("AIRLOCK_VM_SSH_PORT", record.launch.ssh_port.to_string())
         .arg(support::join(words));
-    Ok(
-        process::run(&mut command, None, Some(Duration::from_secs(45)))?
-            .checked("lab observation")?,
-    )
+    process::run(&mut command, None, Some(Duration::from_secs(45)))
+        .context("run bounded lab observation")
+}
+
+/// Offline installation stops qubesd under the machine lock. Preserve the last
+/// known power sample across this gap. SSH, protocol and journal failures still
+/// terminate observation.
+fn inventory(phase: &str, output: process::Output) -> Result<BTreeMap<String, String>> {
+    if phase == "configuring" && !output.status.success() && output.stdout.is_empty()
+        && String::from_utf8_lossy(&output.stderr).lines().any(|line| {
+            line.starts_with("qubesadmin.exc.QubesDaemonCommunicationError: Failed to connect to qubesd service:")
+        })
+    {
+        return Ok(BTreeMap::new());
+    }
+    domains(&output.checked("lab power observation")?)
 }
 
 /// Preserve Xen state and IDs so samples distinguish restart, continued execution and absence.
@@ -290,7 +306,8 @@ pub(super) fn run(instance: &Instance, record: &InstanceRecord, args: Args) -> R
                         "usr-assistant",
                         &command,
                     ],
-                )?;
+                )?
+                .checked("lab controller observation")?;
                 support::atomic(&evidence.join("review.json"), &bytes)?;
                 let reply: JobStatusReply = serde_json::from_slice(&bytes)?;
                 (
@@ -303,7 +320,8 @@ pub(super) fn run(instance: &Instance, record: &InstanceRecord, args: Args) -> R
                     instance,
                     record,
                     &["sudo", "-n", "airlock-dom0-service", "status"],
-                )?;
+                )?
+                .checked("lab activation observation")?;
                 support::atomic(&evidence.join("activation.json"), &bytes)?;
                 let status: Activation = serde_json::from_slice(&bytes)?;
                 let phase = status.phase(&approval, &args.revision)?;
@@ -332,18 +350,21 @@ pub(super) fn run(instance: &Instance, record: &InstanceRecord, args: Args) -> R
 
         let poll_started_seconds = started.elapsed().as_secs_f64();
         let domains = if previous.is_empty() || tracking || matches!(next, Ok(Follow::Dom0(_))) {
-            domains(&observe(
-                instance,
-                record,
-                &[
-                    "sudo",
-                    "-n",
-                    "qvm-ls",
-                    "--raw-data",
-                    "--fields",
-                    "NAME,STATE,XID",
-                ],
-            )?)?
+            inventory(
+                &phase,
+                observe(
+                    instance,
+                    record,
+                    &[
+                        "sudo",
+                        "-n",
+                        "qvm-ls",
+                        "--raw-data",
+                        "--fields",
+                        "NAME,STATE,XID",
+                    ],
+                )?,
+            )?
         } else {
             BTreeMap::new()
         };
@@ -498,6 +519,24 @@ mod tests {
             Some(Phase::RebootRequired)
         );
         Ok(())
+    }
+
+    #[test]
+    fn only_a_qubesd_outage_during_configuration_is_a_missing_power_sample() {
+        use std::os::unix::process::ExitStatusExt;
+        let failure = |detail: &str| process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: detail.as_bytes().to_vec(),
+        };
+        let offline = "qubesadmin.exc.QubesDaemonCommunicationError: Failed to connect to qubesd service: [Errno 2] No such file or directory";
+        assert!(
+            inventory("configuring", failure(offline))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(inventory("complete", failure(offline)).is_err());
+        assert!(inventory("configuring", failure("SSH connection failed")).is_err());
     }
 
     #[test]
