@@ -225,19 +225,50 @@ fn ssh_ready(context: &Context, timeout: Duration) -> bool {
         .is_ok_and(|reply| reply.status.success() && reply.stdout.trim_ascii() == b"ssh-ready")
 }
 
+const SERVICES: [&str; 4] = [
+    "libvirtd",
+    "qubesd",
+    "qubes-db-dom0",
+    "qubes-qrexec-policy-daemon",
+];
+
+/// A multi-unit is-active exits successfully if even one unit is active.
+fn all_active(reply: &[u8]) -> bool {
+    std::str::from_utf8(reply)
+        .is_ok_and(|states| states.lines().eq(SERVICES.iter().map(|_| "active")))
+}
+
 fn ready(context: &Context, vm: Option<&ChildState>) -> Result<()> {
     let started = Instant::now();
     let timeout = Duration::from_secs(number("AIRLOCK_VM_SSH_WAIT_SECONDS", 240)?);
+    let query = format!(
+        "systemctl is-active {units}",
+        units = support::join(&SERVICES)
+    );
+    let log = context.logs.join("vm-gui-services.log");
     loop {
         if let Some(vm) = vm {
             running(vm)?;
         }
         let left = timeout.saturating_sub(started.elapsed());
-        ensure!(!left.is_zero(), "nested SSH did not become ready");
-        if ssh_ready(context, left.min(Duration::from_secs(10))) {
-            break;
+        ensure!(
+            !left.is_zero(),
+            "nested SSH and dom0 services did not become ready"
+        );
+        let mut ssh = context.connection(false)?;
+        if let Ok(reply) = process::run(
+            ssh.arg(&query),
+            None,
+            Some(left.min(Duration::from_secs(10))),
+        ) {
+            if !reply.stdout.is_empty() {
+                support::atomic(&log, &reply.stdout)?;
+            }
+            if reply.status.success() && all_active(&reply.stdout) {
+                break;
+            }
         }
-        thread::sleep(Duration::from_secs(3).min(left));
+        thread::sleep(Duration::from_secs(3).min(timeout.saturating_sub(started.elapsed())));
     }
     if let Some(vm) = vm {
         running(vm)?;
@@ -246,26 +277,20 @@ fn ready(context: &Context, vm: Option<&ChildState>) -> Result<()> {
         &context.logs.join("vm-gui-observe.json"),
         context.remote(&["airlock-observe-dom0"])?.as_bytes(),
     )?;
-    support::atomic(
-        &context.logs.join("vm-gui-services.log"),
-        context
-            .remote(&[
-                "systemctl",
-                "is-active",
-                "libvirtd",
-                "qubesd",
-                "qubes-db-dom0",
-                "qubes-qrexec-policy-daemon",
-            ])?
-            .as_bytes(),
-    )?;
-
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_requires_an_active_result_for_each_service() {
+        assert!(all_active(b"active\nactive\nactive\nactive\n"));
+        assert!(!all_active(b"active\nfailed\nactive\nactive\n"));
+        assert!(!all_active(b"active\nactive\nactive\n"));
+        assert!(!all_active(b"active\nactive\nactive\nactive\nactive\n"));
+    }
 
     #[test]
     fn shutdown_requires_a_successful_exit() -> Result<()> {
