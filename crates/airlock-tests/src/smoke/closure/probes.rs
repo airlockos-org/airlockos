@@ -1,16 +1,9 @@
 //! Observe native boot artifacts, filtered store visibility and guest readiness through upstream tools.
 
-use super::{Session, common, physical};
+use super::{Session, common, physical, readiness::ready};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::{
-    collections::BTreeMap,
-    fs,
-    os::unix::fs::PermissionsExt,
-    process::Command,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, process::Command};
 
 /// One observed native boot identity; source paths remain distinct from runtime VM state.
 pub(super) struct Boot {
@@ -111,30 +104,6 @@ impl Boot {
         );
         Ok(())
     }
-}
-
-/// Wait for a responding agent under the existing configurable finite deadline.
-pub(super) fn ready(session: &mut Session, guest: &str, output: &str) -> Result<()> {
-    let seconds: u64 = common::setting("AIRLOCK_NIX_CLOSURE_WAIT_SECONDS", "240").parse()?;
-    let deadline = Instant::now()
-        .checked_add(Duration::from_secs(seconds))
-        .context("qrexec wait too large")?;
-    while Instant::now() < deadline {
-        let timeout = Duration::from_secs(
-            common::setting("AIRLOCK_NIX_CLOSURE_QREXEC_TIMEOUT_SECONDS", "45").parse()?,
-        )
-        .min(deadline.saturating_duration_since(Instant::now()));
-        if session
-            .remote_for(guest, ("uname", &["-a"]), None, output, timeout)
-            .is_ok_and(|reply| reply.contains("Linux"))
-        {
-            return Ok(());
-        }
-        thread::sleep(
-            Duration::from_secs(3).min(deadline.saturating_duration_since(Instant::now())),
-        );
-    }
-    anyhow::bail!("{guest} qrexec did not become ready within {seconds}s")
 }
 
 /// Verify Xen attaches only filtered external-data devices for both view components.

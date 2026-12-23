@@ -1,14 +1,18 @@
 //! Keep preparation, generation changes, retention and rollback in one explicit scenario order.
 
 use super::generations::{apply, contains, declaration, pool, restore, shutdown};
-use super::probes::{Boot, guest, images, libvirt, ready, sharing, visibility};
-use super::{Session, common, text};
+use super::probes::{Boot, guest, images, libvirt, sharing, visibility};
+use super::{
+    Session, common,
+    readiness::{boot_id, ready, reboot},
+    text,
+};
 use super::{report, settings::Scenario};
 use airlock_nix_core::configuration::DomainMaterializations;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fs, process::Command, thread, time::Duration};
+use std::{fs, process::Command};
 
 /// First-generation observations remain available while the primary changes and the peer keeps running.
 struct InitialGeneration {
@@ -515,16 +519,11 @@ impl Scenario {
         let message = self.message.as_str();
         let role = self.role.as_str();
 
+        let mut current = boot_id(session, domain, "nix-closure-domain-boot-id.log")?;
+        record["boot_id_before_restart_probes"] = json!(current);
         if self.reboot {
-            session.remote(
-                domain,
-                "systemctl",
-                &["reboot"],
-                None,
-                "nix-closure-domain-reboot.log",
-            )?;
-            thread::sleep(Duration::from_secs(8));
-            session.start(domain)?;
+            current = reboot(session, domain, &current)?;
+            record["boot_id_after_reboot"] = json!(current);
             guest(
                 session,
                 domain,
@@ -557,6 +556,16 @@ impl Scenario {
                 "nix-closure-domain-persistence.log"
             )? == message,
             "private marker did not survive restart"
+        );
+        let restarted = boot_id(
+            session,
+            domain,
+            "nix-closure-domain-boot-id-after-restart.log",
+        )?;
+        record["boot_id_after_restart"] = json!(restarted);
+        ensure!(
+            restarted != current,
+            "{domain} retained its boot ID after shutdown and start"
         );
         record["shutdown_start_status"] = json!("passed");
         Ok(())

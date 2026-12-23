@@ -6,6 +6,9 @@ mod generations;
 #[path = "closure/probes.rs"]
 mod probes;
 
+#[path = "closure/readiness.rs"]
+mod readiness;
+
 #[path = "closure/report.rs"]
 mod report;
 
