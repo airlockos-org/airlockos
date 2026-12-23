@@ -1,48 +1,23 @@
 //! Prepare immutable source artifacts without evaluating the machine configuration.
 
-use crate::{
-    repository,
-    support::{self, git},
-};
-use airlock_nix_core::{
-    configuration::{OfflineInputs, OfflineInputsSchema},
-    flake_lock::{ArchivedInput, FlakeArchive, FlakeLock},
-    identity::{FileHash, SourceIdentity},
-    runtime::{
-        protocol::identity,
-        source::{MachineSeedManifest, MachineSeedSchema},
-    },
-    state,
-    store_path::StoreArtifact,
-};
-use anyhow::{Context, Result, ensure};
-use clap::{Args, Subcommand};
-use flate2::{Compression, write::GzEncoder};
-use serde::{Deserialize, Serialize};
+mod offline;
+mod seed;
 
+use offline::offline;
+pub(crate) use offline::offline_archive;
+pub(crate) use seed::seed;
+
+use crate::{repository, support};
+use airlock_nix_core::identity::SourceIdentity;
+use anyhow::{Result, ensure};
+use clap::{Args, Subcommand};
+use serde::Serialize;
 use std::{
-    collections::BTreeMap,
     fs::{self, File},
-    io::{Read, Write},
-    path::{Component, Path, PathBuf},
+    io::Seek,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-
-#[derive(Deserialize, Serialize)]
-enum SeedReceiptSchema {
-    #[serde(rename = "airlock.source-seed-receipt.v1")]
-    V1,
-}
-
-#[derive(Deserialize, Serialize)]
-struct SeedReceipt {
-    /// Recognized version of the local seed reuse record.
-    schema: SeedReceiptSchema,
-    /// Commit and dependency lock bound into the completed seed.
-    source: SourceIdentity,
-    /// Digest of the complete compressed archive, checked before reuse.
-    sha256: FileHash,
-}
 
 #[derive(Args)]
 pub(crate) struct Destination {
@@ -124,7 +99,7 @@ pub(crate) struct SourceArchive {
     #[serde(flatten)]
     source: SourceIdentity,
     /// Archive path selected by the caller.
-    archive: PathBuf,
+    archive: Option<PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -161,244 +136,23 @@ pub(crate) struct OfflineArchive {
 fn report(source: SourceIdentity, output: &Path) -> SourceArchive {
     SourceArchive {
         source,
-        archive: output.to_owned(),
+        archive: Some(output.to_owned()),
     }
 }
 
-pub(crate) fn bundle(repo: &Path, destination: &Path) -> Result<SourceIdentity> {
+fn bundle(repo: &Path, destination: Option<&Path>) -> Result<(SourceIdentity, File)> {
     let temporary = tempfile::tempdir()?;
     let (identity, mut archive) =
         airlock_nix_core::runtime::source::source_archive(repo, temporary.path())?;
 
-    support::atomic_with(destination, |output| {
-        std::io::copy(&mut archive, output)?;
-        Ok(())
-    })?;
-
-    Ok(identity)
-}
-
-/// Create a source-identified shallow checkout for the existing first-boot seeding service.
-pub(crate) fn seed(repo: &Path, destination: &Path, reuse: bool) -> Result<SourceArchive> {
-    let source = identity(repo)?;
-    ensure!(
-        git(repo, &["submodule", "status", "--recursive"])?.is_empty(),
-        "source seeds with submodules are unsupported"
-    );
-    let receipt = destination.with_file_name(format!(
-        "{}.identity.json",
-        destination
-            .file_name()
-            .context("seed filename")?
-            .to_string_lossy()
-    ));
-    if reuse
-        && let Ok(saved) = state::read_json::<SeedReceipt>(&receipt, 32 * 1024 * 1024)
-        && saved.source == source
-        && support::hash(destination).is_ok_and(|hash| saved.sha256.as_str() == hash)
-    {
-        ensure!(
-            identity(repo)? == source,
-            "machine source changed while checking seed reuse"
-        );
-        // Reuse can observe a receipt whose rename outlived a failed directory sync.
-        let parent = destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        File::open(parent)?.sync_all()?;
-        return Ok(report(source, destination));
+    if let Some(destination) = destination {
+        support::atomic_with(destination, |output| {
+            std::io::copy(&mut archive, output)?;
+            Ok(())
+        })?;
+        archive.rewind()?;
     }
-
-    let temporary = tempfile::tempdir()?;
-    let checkout = temporary.path().join("repo");
-    support::output(
-        Command::new("git")
-            .args(["clone", "--depth", "1", "--"])
-            .arg(repository::file_uri(repo)?)
-            .arg(&checkout),
-    )?;
-    ensure!(
-        identity(&checkout)? == source
-            && git(&checkout, &["rev-parse", "--is-shallow-repository"])? == "true",
-        "shallow seed revision differs from source"
-    );
-    let manifest = MachineSeedManifest {
-        schema: MachineSeedSchema::V1,
-        revision: source.revision.clone(),
-        lock_hash: source.lock_hash.clone(),
-    };
-
-    support::atomic_with(destination, |output| {
-        let gzip = GzEncoder::new(output, Compression::fast());
-        let mut archive = tar::Builder::new(gzip);
-        archive.follow_symlinks(false);
-        archive.append_dir_all("repo", &checkout)?;
-        let bytes = serde_json::to_vec(&manifest)?;
-        let mut header = tar::Header::new_gnu();
-        header.set_size(bytes.len() as u64);
-        header.set_mode(0o600);
-        header.set_cksum();
-        archive.append_data(&mut header, "manifest.json", bytes.as_slice())?;
-        archive.into_inner()?.finish()?.flush()?;
-        if identity(repo).map_err(std::io::Error::other)? != source {
-            return Err(std::io::Error::other(
-                "machine source changed while preparing seed",
-            ));
-        }
-        Ok(())
-    })?;
-    support::record(
-        &receipt,
-        &SeedReceipt {
-            schema: SeedReceiptSchema::V1,
-            source: source.clone(),
-            sha256: support::hash(destination)?.parse()?,
-        },
-    )?;
-
-    Ok(report(source, destination))
-}
-
-fn relative(parent: &str, relative: &str) -> Result<String> {
-    ensure!(
-        relative.starts_with("./"),
-        "archived input lacks a store path"
-    );
-    let root = parent.split('/').take(4).collect::<Vec<_>>().join("/");
-    let mut path = PathBuf::from(parent);
-    for component in Path::new(relative).components() {
-        match component {
-            Component::Normal(value) => path.push(value),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                ensure!(
-                    path != Path::new(&root) && path.pop(),
-                    "local input escapes archived source"
-                );
-            }
-            _ => anyhow::bail!("invalid local input path"),
-        }
-    }
-    ensure!(
-        path.starts_with(&root) && path != Path::new(&root),
-        "local input escapes archived source"
-    );
-    Ok(path
-        .to_str()
-        .context("non-UTF-8 archived source")?
-        .to_owned())
-}
-
-fn collect(
-    lock: &FlakeLock,
-    archived: &BTreeMap<String, ArchivedInput>,
-    parent: &str,
-    node_id: &str,
-    prefix: &str,
-    output: &mut BTreeMap<String, StoreArtifact>,
-    depth: usize,
-) -> Result<()> {
-    ensure!(
-        depth <= 64 && output.len() < 10000,
-        "archived input graph exceeds limit"
-    );
-
-    for (name, node) in archived {
-        ensure!(
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
-            "invalid archived input: {name}"
-        );
-        let key = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let (id, target) = lock.direct_input(node_id, name)?;
-        let locked = target.locked.as_ref();
-        let mut path = match &node.path {
-            Some(path) => path.to_string(),
-            None => relative(
-                parent,
-                locked
-                    .and_then(|input| input.path.as_deref())
-                    .context("archived input lacks a store path")?,
-            )?,
-        };
-        let _: StoreArtifact = path.parse()?;
-        if let Some(directory) = locked.and_then(|input| input.dir.as_deref()) {
-            ensure!(
-                directory.is_empty()
-                    || directory
-                        .split('/')
-                        .all(|s| !matches!(s, "" | "." | "..") && !s.chars().any(char::is_control)),
-                "invalid archived flake directory"
-            );
-            if !directory.is_empty() {
-                path.push('/');
-                path.push_str(directory);
-            }
-        }
-        output.insert(key.clone(), path.parse()?);
-        if let Some(children) = &node.inputs {
-            collect(lock, children, &path, id, &key, output, depth + 1)?;
-        }
-    }
-    Ok(())
-}
-
-fn offline(repo: &Path, destination: &Path) -> Result<OfflineArchive> {
-    let mut bytes = Vec::new();
-    std::io::stdin()
-        .take(32 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
-    offline_archive(repo, destination, &bytes)
-}
-
-/// Bind archived flake inputs to a clean machine source using the normal first-boot manifest.
-pub(crate) fn offline_archive(
-    repo: &Path,
-    destination: &Path,
-    bytes: &[u8],
-) -> Result<OfflineArchive> {
-    let source = identity(repo)?;
-    let lock: FlakeLock = state::read_json(&repo.join("flake.lock"), 32 * 1024 * 1024)?;
-    ensure!(
-        bytes.len() <= 32 * 1024 * 1024,
-        "flake archive JSON exceeds limit"
-    );
-    let archive: FlakeArchive = airlock_nix_core::runtime::decode(bytes)?;
-
-    let mut inputs = BTreeMap::new();
-    collect(
-        &lock,
-        &archive.inputs,
-        archive.path.as_str(),
-        &lock.root,
-        "",
-        &mut inputs,
-        0,
-    )?;
-    ensure!(!inputs.is_empty(), "machine flake archive has no inputs");
-    ensure!(
-        identity(repo)? == source,
-        "machine source changed while preparing offline inputs"
-    );
-
-    let manifest = OfflineInputs {
-        schema: OfflineInputsSchema::V1,
-        revision: Some(source.revision),
-        lock_hash: source.lock_hash,
-        inputs,
-    };
-    support::record(destination, &manifest)?;
-    Ok(OfflineArchive {
-        manifest: destination.to_owned(),
-        inputs: manifest.inputs.len(),
-    })
+    Ok((identity, archive))
 }
 
 pub(crate) fn push(
@@ -409,11 +163,7 @@ pub(crate) fn push(
 ) -> Result<SourceArchive> {
     crate::transport::target(target)?;
     let repo = selected(root, repo)?;
-    let temporary = tempfile::tempdir()?;
-    let archive = destination
-        .map(Path::to_owned)
-        .unwrap_or_else(|| temporary.path().join("source.tar.gz"));
-    let source = bundle(&repo, &archive)?;
+    let (source, archive) = bundle(&repo, destination)?;
     let importer = std::env::var("AIRLOCK_DEPLOY_SOURCE_COMMAND")
         .unwrap_or_else(|_| "airlock-usr-assistant-machine-source".into());
     let script = support::join(&[
@@ -429,14 +179,17 @@ pub(crate) fn push(
         .arg("--")
         .arg(target)
         .arg(script)
-        .stdin(Stdio::from(File::open(&archive)?))
+        .stdin(Stdio::from(archive))
         .status()?;
     ensure!(
         result.success(),
         "usr-assistant import failed with exit code {:?}",
         result.code()
     );
-    Ok(report(source, &archive))
+    Ok(SourceArchive {
+        source,
+        archive: destination.map(Path::to_owned),
+    })
 }
 
 pub(crate) fn execute(root: &Path, action: Action) -> Result<()> {
@@ -476,7 +229,7 @@ pub(crate) fn execute(root: &Path, action: Action) -> Result<()> {
         }
         Action::Create(dest) => {
             let repo = selected(root, dest.repository.as_deref())?;
-            let source = bundle(&repo, &dest.output)?;
+            let (source, _) = bundle(&repo, Some(&dest.output))?;
             serde_json::to_value(report(source, &dest.output))?
         }
         Action::Seed {

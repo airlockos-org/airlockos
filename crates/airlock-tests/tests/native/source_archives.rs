@@ -334,6 +334,11 @@ fn machine_seed_reuse_authenticates_bytes_without_extracting_untrusted_inputs() 
     };
     make()?;
     let original = fs::read(&output)?;
+    let owner = File::open(fixture.path("seed.tar.gz.identity.json.lock"))?;
+    owner.try_lock()?;
+    assert!(make().is_err());
+    assert_eq!(fs::read(&output)?, original);
+    owner.unlock()?;
     make()?;
     assert_eq!(fs::read(&output)?, original);
     fs::write(&output, "corrupted archive")?;

@@ -1,7 +1,7 @@
 //! Hold descriptors across boots to distinguish replacement from ordinary guest writes.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 pub(super) fn previous(disk: &Path, variables: &Path) -> Result<[Option<File>; 2]> {
     let open = |path: &Path| -> Result<Option<File>> {

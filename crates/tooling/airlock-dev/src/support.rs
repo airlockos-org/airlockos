@@ -78,12 +78,26 @@ pub(crate) fn hash(path: &Path) -> Result<String> {
 }
 
 pub(crate) fn json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let mut bytes = Vec::new();
-    regular(path)?
-        .take(32 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 32 * 1024 * 1024, "JSON input exceeds limit");
-    Ok(airlock_nix_core::state::parse_json(&bytes, path)?)
+    Ok(airlock_nix_core::state::read_json(path, 32 * 1024 * 1024)?)
+}
+
+/// Open a stable private coordination file. Callers choose the lock mode.
+pub(crate) fn lock_file(path: &Path) -> Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    let lock = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .mode(0o600)
+        .open(path)?;
+    let meta = lock.metadata()?;
+    ensure!(
+        meta.is_file() && meta.nlink() == 1 && meta.uid() == rustix::process::geteuid().as_raw(),
+        "invalid lock at {}",
+        path.display()
+    );
+    Ok(lock)
 }
 
 /// A previous attempt cannot supply evidence for a new run.

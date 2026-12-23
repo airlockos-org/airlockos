@@ -8,26 +8,13 @@ use artifacts::Files;
 use super::*;
 use serde_json::value::RawValue;
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 pub(super) fn boot_flow(context: &Context) -> Result<()> {
     boot::execute(context)
 }
 
 fn baseline_lock(directory: &Path) -> Result<fs::File> {
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .mode(0o600)
-        .open(directory.join("baseline.lock"))?;
-    let meta = lock.metadata()?;
-    ensure!(
-        meta.is_file() && meta.nlink() == 1 && meta.uid() == rustix::process::geteuid().as_raw(),
-        "invalid baseline lock"
-    );
-    Ok(lock)
+    support::lock_file(&directory.join("baseline.lock"))
 }
 
 /// Grant one child launch while the parent keeps the directory reserved.
