@@ -123,6 +123,23 @@ fn settings(
                     "airlock/boot-role": nix_record! { "text": "normal\n" },
                 },
             },
+            // LightDM relaunches qubes-guivm-session when sys-gui stops. That
+            // session can start both GUI and clipboard VMs, racing reconfiguration.
+            // Wait on the coordinator's existing lock, releasing it before login.
+            // A timeout leaves the display manager's regular restart policy in charge.
+            "systemd": nix_record! {
+                "services": nix_record! {
+                    "display-manager": nix_record! {
+                        "serviceConfig": nix_record! {
+                            "ExecStartPre": nix_text!(
+                                "{util}/bin/flock --shared --timeout 60 /var/lib/airlock/machine/lock {core}/bin/true",
+                                util = context.pkgs.clone().select("util-linux"),
+                                core = context.pkgs.clone().select("coreutils"),
+                            ),
+                        },
+                    },
+                },
+            },
             "specialisation": nix_record! {
                 "qemu-recovery": nix_record! {
                     "inheritParentConfig": false,
