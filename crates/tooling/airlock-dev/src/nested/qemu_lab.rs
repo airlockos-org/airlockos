@@ -1,6 +1,7 @@
 //! Persistent QEMU lab desktops reuse the nested image builder and QEMU command.
 //! Only QEMU lifecycle and observation live here; guest behavior stays in Airlock services.
 
+mod measure;
 mod qmp;
 
 use super::*;
@@ -57,6 +58,8 @@ enum Action {
     },
     /// Discard a stopped instance's writable disk and firmware; retain its logs and image.
     Reset,
+    /// Follow an existing reviewed plan or apply and check its effects without submitting changes.
+    Measure(measure::Args),
     /// Connect to this instance's recorded loopback SSH endpoint.
     Ssh {
         /// Guest command or SSH arguments forwarded without local shell interpretation.
@@ -538,6 +541,13 @@ pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
         ),
         Action::Stop { force } => instance.stop(force)?,
         Action::Reset => instance.reset()?,
+        Action::Measure(args) => {
+            let record = instance
+                .record()?
+                .context("instance has no launch record")?;
+            drop(lock);
+            measure::run(&instance, &record, args)?;
+        }
         Action::Ssh { arguments } => {
             ensure!(instance.monitor()?.is_some(), "instance is stopped");
             let record = instance

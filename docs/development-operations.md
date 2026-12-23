@@ -136,6 +136,24 @@ or a new instance, so rebuilding cannot silently replace a development disk.
 Image build output is retained in the instance's log directory. Ordinary updates
 use the `qemu-lab` release profile through the existing reviewed deployment path.
 
+To measure a reviewed update, submit it normally from usr-assistant and follow
+the returned job from the workstation with `airlock-dev qemu-lab --instance NAME
+measure --request-id JOB --revision COMMIT`. Specify each expected `--changed VM`
+and allow extra dependencies with `--affected VM`. Whole-machine plans can list
+unchanged VMs for configuration reconciliation. `--allow-reconcile` permits that
+list alone. Inspect the full plan before applying. Follow the separate apply job
+with `--apply`. A required reboot still needs a normal reboot and verification.
+The observer never submits, approves, resumes or rolls back a deployment.
+
+Compare cold and repeated plans for the same commit, then measure a single guest,
+multiple guests and a host update separately. Each observation saves controller
+timings and transfer evidence in `review.json` and the latest dom0 status during
+activation in `activation.json`. Use the monotonic `samples.jsonl` timeline for
+phase changes. `interruptions.jsonl` bounds observed VM power interruptions,
+including polling latency. Check application readiness separately. A late start
+can miss an entire restart. Keep recovery exercises on a separate disposable disk
+and verify the selected and running systems after resume or rollback.
+
 The workstation Rust tool owns image selection, writable overlays, baseline reuse,
 SSH orchestration and test evidence. Shell entry points pass arguments to that
 command. Warm tool sync is an explicit development override inside the disposable
