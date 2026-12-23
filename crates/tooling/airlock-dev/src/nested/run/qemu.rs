@@ -64,6 +64,15 @@ impl Hardware {
         })
     }
 
+    /// Keep both managed monitor socket names within the lab's qmp.sock path budget.
+    pub(super) fn monitor(&self, directory: &Path, attribute: &str) -> PathBuf {
+        if self.management.is_some() {
+            directory.join("hmp.sock")
+        } else {
+            directory.join(format!("{attribute}.monitor"))
+        }
+    }
+
     pub(super) fn check_sockets(&self, monitor: &Path) -> Result<()> {
         if let Some((path, _)) = &self.management {
             ensure!(
@@ -177,4 +186,23 @@ impl Hardware {
 fn guest_paths_cannot_append_device_options() {
     assert!(option_path(Path::new("/tmp/with spaces")).is_ok());
     assert!(option_path(Path::new("/tmp/a,file=other")).is_err());
+}
+
+#[test]
+fn managed_monitors_fit_the_same_unix_socket_limit() {
+    let directory = PathBuf::from("x".repeat(98));
+    let qmp = directory.join("qmp.sock");
+    let hardware = Hardware {
+        iommu: true,
+        sysnet: true,
+        port: 2222,
+        display: "none",
+        management: Some((qmp.clone(), "lab".into())),
+        serial: None,
+    };
+
+    let monitor = hardware.monitor(&directory, "airlock-qemu-lab-image");
+    assert_ne!(monitor, qmp);
+    assert_eq!(monitor.as_os_str().len(), 107);
+    assert_eq!(monitor.parent(), Some(directory.as_path()));
 }

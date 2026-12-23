@@ -230,7 +230,7 @@ pub(super) fn execute(context: &Context) -> Result<u8> {
     let keep = number("AIRLOCK_VM_BACKUP_RETENTION", 1)?;
     let hardware = qemu::Hardware::load(&directory, &context.logs)?;
     check_host()?;
-    let monitor = directory.join(format!("{attribute}.monitor"));
+    let monitor = hardware.monitor(&directory, &attribute);
     let _instance =
         crate::vm_lifecycle::Instance::acquire(&airlock_dev_paths::root()?, &directory)?;
     let _baseline = super::baseline::launch_guard(
