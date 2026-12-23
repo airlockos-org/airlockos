@@ -10,6 +10,8 @@ fn combined_usb_build_prepares_once_and_provisions_only_its_successful_image() -
         "success_with_key",
         "missing_key",
         "prepare_fail",
+        "noisy_ready",
+        "replace_private",
         "vendor_missing",
         "generator_missing",
         "generator_wrong_version",
@@ -171,11 +173,12 @@ fn combined_usb_build_prepares_once_and_provisions_only_its_successful_image() -
         }
         assert_eq!(
             fixture.calls("make")?.len(),
-            usize::from(outcome != "prepare_fail")
+            usize::from(!matches!(outcome, "prepare_fail" | "noisy_ready"))
         );
         if [
             "build_fail",
             "missing_result",
+            "replace_private",
             "snapshot_change",
             "publish_fail",
         ]
@@ -215,6 +218,7 @@ fn combined_usb_build_prepares_once_and_provisions_only_its_successful_image() -
             "success_with_key",
             "source_change",
             "provision_fail",
+            "replace_private",
         ]
         .contains(&outcome);
         assert_eq!(

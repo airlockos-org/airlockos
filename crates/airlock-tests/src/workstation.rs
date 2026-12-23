@@ -185,6 +185,9 @@ pub(crate) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
                 std::process::exit(19);
             }
             fs::write(root.join("usb-prepared"), b"credentials collected")?;
+            if config["usb_flow"]["noisy_ready"] == true {
+                println!("unexpected helper message");
+            }
             println!("airlock-usb-prepared-v2");
             std::io::stdout().flush()?;
             let mut completion = Vec::new();
@@ -294,8 +297,9 @@ pub(crate) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
             let generator = std::env::var_os("AIRLOCK_CRATE2NIX")
                 .context("prepared generator was not forwarded")?;
             ensure!(
-                Path::new(&generator).is_absolute(),
-                "generator path must be absolute"
+                Path::new(&generator).is_absolute()
+                    && Path::new(&generator).parent() == Some(directory),
+                "generator must be captured in this private workspace"
             );
             let source: Value = serde_json::from_slice(&fs::read(root.join("usb-source.json"))?)?;
             let checkout = Path::new(source["path"].as_str().context("captured source path")?);
@@ -334,6 +338,19 @@ pub(crate) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
             let link = Path::new(&args[index + 1]);
             fs::remove_file(link)?;
             symlink(args.last().context("built image")?, link)?;
+            if config["usb_flow"]["replace_private"] == true {
+                let private = fs::read_dir(link.parent().context("result parent")?)?
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .find(|p| p.is_dir())
+                    .context("private results")?
+                    .join("usb-image");
+                fs::remove_file(&private)?;
+                symlink(
+                    "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-other",
+                    &private,
+                )?;
+            }
         }
         "sudo" => {
             ensure!(

@@ -17,6 +17,8 @@ pub(super) struct Snapshot {
     pub(super) revision: GitRevision,
     /// Machine gitlink selected by that exact parent commit.
     pub(super) machine_revision: GitRevision,
+    /// Version-checked executable retained independently of the active tool cache.
+    pub(super) generator: PathBuf,
     /// Prepared offline dependencies copied independently of the active checkout's cache.
     pub(super) vendor: PathBuf,
     /// Independent lockfile dependencies captured for the store packer.
@@ -40,46 +42,39 @@ impl Snapshot {
             &destination.join("airlock-machine"),
             &machine_revision,
         )?;
+        let workspace = destination
+            .parent()
+            .context("USB snapshot needs a private parent")?;
+        let generator = workspace.join("crate2nix");
+        fs::copy(crate::build_inputs::generator()?, &generator)?;
+        crate::build_inputs::check_generator(&generator)?;
         let captured = Self {
             root: destination.to_owned(),
             revision,
             machine_revision,
-            vendor: destination
-                .parent()
-                .context("USB snapshot needs a private parent")?
-                .join("authoring-vendor"),
-            packer_vendor: destination
-                .parent()
-                .context("USB snapshot needs a private parent")?
-                .join("packer-vendor"),
+            generator,
+            vendor: workspace.join("authoring-vendor"),
+            packer_vendor: workspace.join("packer-vendor"),
         };
         captured.check()?;
         repository::check_image_source(&captured.root)?;
 
-        let vendor = airlock_dev_paths::path("AIRLOCK_CARGO_VENDOR", "cache/authoring-vendor")?;
-        let vendor = if vendor.is_absolute() {
-            vendor
-        } else {
-            source.join(vendor)
-        };
-        let vendor = fs::canonicalize(&vendor).with_context(|| format!(
-            "prepared authoring dependencies are missing at {path}; run make prepare-dependencies before installing a USB image",
-            path = vendor.display(),
-        ))?;
-        ensure!(
-            vendor.is_dir(),
-            "authoring dependencies must be a directory"
-        );
-
-        copy_vendor(&vendor, &captured.vendor)?;
-        let packer = airlock_dev_paths::path("AIRLOCK_PACKER_CARGO_VENDOR", "cache/packer-vendor")?;
-        let packer = fs::canonicalize(&packer).with_context(|| format!(
-            "prepared packer dependencies are missing at {path}; run make prepare-dependencies before installing a USB image",
-            path = packer.display(),
-        ))?;
-        ensure!(packer.is_dir(), "packer dependencies must be a directory");
-        copy_vendor(&packer, &captured.packer_vendor)?;
-
+        for (key, label, path) in [
+            ("AIRLOCK_CARGO_VENDOR", "authoring", &captured.vendor),
+            (
+                "AIRLOCK_PACKER_CARGO_VENDOR",
+                "packer",
+                &captured.packer_vendor,
+            ),
+        ] {
+            let configured = airlock_dev_paths::path(key, format!("cache/{label}-vendor"))?;
+            let vendor=fs::canonicalize(source.join(&configured)).with_context(||format!("prepared {label} dependencies are missing at {}; run make prepare-dependencies before installing a USB image",configured.display()))?;
+            ensure!(
+                vendor.is_dir() && !fs::canonicalize(workspace)?.starts_with(&vendor),
+                "invalid {label} dependency directory"
+            );
+            copy_vendor(&vendor, path)?;
+        }
         Ok(captured)
     }
 
@@ -160,6 +155,7 @@ mod tests {
         .arg(&captured.root)
         .args(["source", "prepare"])
         .env("AIRLOCK_CARGO_VENDOR", &captured.vendor)
+        .env("AIRLOCK_CRATE2NIX", &captured.generator)
         .env("CARGO_TARGET_DIR", temporary.path().join("target"))
         .env("AIRLOCK_PREPARED_CACHE", temporary.path().join("prepared"))
         .output()?;

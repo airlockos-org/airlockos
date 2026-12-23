@@ -13,13 +13,18 @@ use std::{
 pub(crate) fn generator() -> Result<PathBuf> {
     let path = airlock_dev_paths::path("AIRLOCK_CRATE2NIX", "tools/crate2nix/bin/crate2nix")?;
     fs::canonicalize(&path).context("run make prepare-dependencies to prepare crate2nix")?;
-    let version = crate::support::text(Command::new(&path).arg("--version"))?;
+    check_generator(&path)?;
+    Ok(path)
+}
+
+pub(super) fn check_generator(path: &Path) -> Result<()> {
+    let version = crate::support::text(Command::new(path).arg("--version"))?;
     ensure!(
         version == format!("crate2nix {expected}", expected = crate_graph::VERSION),
         "expected crate2nix {expected}, got {version}",
         expected = crate_graph::VERSION,
     );
-    Ok(path)
+    Ok(())
 }
 
 /// Prepare both independent locked workspaces and the pinned upstream generator without using Nix.

@@ -3,7 +3,7 @@
 use crate::{repository, source, support};
 use airlock_dev_paths::path;
 use airlock_nix_core::runtime::{process, progress::phase};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -63,6 +63,11 @@ impl Build {
 
 pub(crate) fn run(root: &Path, args: Args) -> Result<u8> {
     let temporary = path("AIRLOCK_TMPDIR", "tmp")?;
+    std::fs::create_dir_all(&temporary)?;
+    let inputs_owner = support::lock_file(&temporary.join(".airlock-usb-inputs.lock"))?;
+    inputs_owner
+        .try_lock()
+        .context("another USB build owns these input files")?;
     let machine = repository::local(root)?.0;
     let seed = temporary.join("airlock-machine-seed.tar.gz");
     phase("source-seed", || source::seed(&machine, &seed, true))?;
