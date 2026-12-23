@@ -12,8 +12,8 @@ use std::{
 pub struct ProcessGroup {
     // Own the only wait handle so the group ID cannot be reused before cleanup.
     leader: Child,
-    // Never signal an identity released by a successful wait.
-    reaped: bool,
+    // Never signal a reaped leader or an explicitly detached service.
+    released: bool,
 }
 
 impl ProcessGroup {
@@ -22,7 +22,7 @@ impl ProcessGroup {
         let leader = command.process_group(0).spawn()?;
         Ok(Self {
             leader,
-            reaped: false,
+            released: false,
         })
     }
 
@@ -51,18 +51,26 @@ impl ProcessGroup {
         }
     }
 
+    /// Leave a persistent service running when its short-lived launcher exits.
+    /// Use only after startup is confirmed or when explicitly keeping a diagnostic VM.
+    /// This relinquishes the wait handle. A long-lived supervisor must use
+    /// [Self::finish] instead to avoid leaving a zombie.
+    pub fn detach(mut self) {
+        self.released = true;
+    }
+
     /// Stop remaining group members and reap an already exited leader.
     pub fn finish(mut self) -> io::Result<ExitStatus> {
         self.stop()?;
         let status = self.leader.wait()?;
-        self.reaped = true;
+        self.released = true;
         Ok(status)
     }
 }
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
-        if !self.reaped {
+        if !self.released {
             let _ = self.stop();
             let _ = self.leader.kill();
             let _ = self.leader.wait();
@@ -78,6 +86,18 @@ mod tests {
         os::{fd::OwnedFd, unix::net::UnixStream},
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn detached_service_survives_release() -> io::Result<()> {
+        use rustix::process::{WaitOptions, kill_process, waitpid};
+        let service = ProcessGroup::spawn(Command::new("sleep").arg("60"))?;
+        let pid = Pid::from_child(&service.leader);
+        service.detach();
+        kill_process(pid, Signal::KILL)?;
+        let (_, status) = waitpid(Some(pid), WaitOptions::empty())?.expect("child status");
+        assert!(status.signaled());
+        Ok(())
+    }
 
     #[test]
     fn descendants_release_their_stream_on_success_and_cancellation() -> io::Result<()> {

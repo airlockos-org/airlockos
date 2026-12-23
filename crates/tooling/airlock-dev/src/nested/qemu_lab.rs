@@ -13,10 +13,7 @@ use clap::Args as ClapArgs;
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    net::TcpListener,
-    os::unix::{fs::FileTypeExt, process::CommandExt},
-};
+use std::{net::TcpListener, os::unix::fs::FileTypeExt};
 
 /// Workstation operations on one named QEMU lab desktop.
 #[derive(ClapArgs)]
@@ -280,13 +277,109 @@ impl Instance {
             Some(mut monitor) => monitor.command("query-status")?,
             None => qmp::RunStatus::stopped(),
         };
-        Ok(InstanceStatus {
+        Ok(self.observation(record, qemu, operation_active))
+    }
+
+    fn observation(
+        &self,
+        record: Option<InstanceRecord>,
+        qemu: qmp::RunStatus,
+        operation_active: Option<bool>,
+    ) -> InstanceStatus {
+        InstanceStatus {
             schema: record.is_none().then_some(InstanceSchema::V1),
             record,
             directory: self.directory.clone(),
             logs: self.context.logs.clone(),
             qemu,
             operation_active,
+        }
+    }
+
+    fn build_record(&self, launch: Launch) -> Result<InstanceRecord> {
+        let source = airlock_nix_core::runtime::protocol::identity(&self.context.root)?;
+        crate::repository::check_image_source(&self.context.root)?;
+        let (machine, machine_revision) = crate::repository::local(&self.context.root)?;
+        let seed = self.directory.join("machine-source.tar.gz");
+        crate::source::seed(&machine, &seed, true)?;
+        let archive_log = self.context.logs.join("input-archive.log");
+        let archive = self
+            .context
+            .nix(&[
+                "flake",
+                "archive",
+                "--no-update-lock-file",
+                "--json",
+                &format!(
+                    "path:{root}/airlock-machine",
+                    root = self.context.root.display()
+                ),
+            ])?
+            .stderr(File::create(&archive_log)?)
+            .output()?;
+        ensure!(
+            archive.status.success(),
+            "input archiving failed ({status}); see {log}",
+            status = archive.status,
+            log = archive_log.display()
+        );
+        let offline = self.directory.join("offline-inputs.json");
+        crate::source::offline_archive(&machine, &offline, &archive.stdout)?;
+        let candidate_root = self.directory.join("result-links/candidate-image");
+        fs::create_dir_all(candidate_root.parent().context("image root directory")?)?;
+        let mut build = self.context.nix(&[
+            "build",
+            &format!("{root}#{IMAGE}", root = self.context.root.display()),
+            "--impure",
+            "--out-link",
+            candidate_root.to_str().context("image root path")?,
+            "--print-out-paths",
+            "--print-build-logs",
+        ])?;
+        build
+            .env("AIRLOCK_MACHINE_SEED_ARCHIVE", seed)
+            .env("AIRLOCK_MACHINE_OFFLINE_INPUTS", offline);
+        let log = self.context.logs.join("image-build.log");
+        let result = build.stderr(File::create(&log)?).output()?;
+        ensure!(
+            result.status.success(),
+            "image build failed ({status}); see {log}",
+            status = result.status,
+            log = log.display()
+        );
+        airlock_fs::sync_published_parent(&candidate_root)?;
+        ensure!(
+            airlock_nix_core::runtime::protocol::identity(&self.context.root)? == source,
+            "source changed during image build; retry from a stable commit"
+        );
+        let output = String::from_utf8(result.stdout)?;
+        let image_output: StorePath = single_output(&output)?.parse()?;
+        ensure!(
+            fs::read_link(&candidate_root)? == Path::new(image_output.as_str()),
+            "lab build link differs from output"
+        );
+        let logical = Path::new(image_output.as_str());
+        let selected = super::run::disk(&environment::physical(logical))?;
+        let backing = logical.join(selected.file_name().context("image filename")?);
+        let backing_image: StoreFile = backing.to_str().context("backing image path")?.parse()?;
+        let overlay = self.directory.join(format!("{IMAGE}.qcow2"));
+        if overlay.try_exists()? {
+            ensure!(
+                self.record()?
+                    .is_some_and(|old| old.backing_image == backing_image),
+                "image changed; stop and reset this instance, or use --reuse to keep its disk"
+            );
+        }
+        Ok(InstanceRecord {
+            schema: InstanceSchema::V1,
+            image: IMAGE.into(),
+            image_output,
+            backing_image,
+            source_revision: source.revision,
+            source_lock_hash: source.lock_hash,
+            source_dirty: false,
+            machine_revision: machine_revision.parse()?,
+            launch,
         })
     }
 
@@ -307,7 +400,6 @@ impl Instance {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
             .context("SSH port is already in use; choose --ssh-port")?;
         self.clear_monitor()?;
-        let overlay = self.directory.join(format!("{IMAGE}.qcow2"));
         let record = if reuse {
             let mut record = self
                 .record()?
@@ -315,86 +407,7 @@ impl Instance {
             record.launch = launch;
             record
         } else {
-            let source = airlock_nix_core::runtime::protocol::identity(&self.context.root)?;
-            crate::repository::check_image_source(&self.context.root)?;
-            let (machine, machine_revision) = crate::repository::local(&self.context.root)?;
-            let seed = self.directory.join("machine-source.tar.gz");
-            crate::source::seed(&machine, &seed, true)?;
-            let archive_log = self.context.logs.join("input-archive.log");
-            let archive = self
-                .context
-                .nix(&[
-                    "flake",
-                    "archive",
-                    "--no-update-lock-file",
-                    "--json",
-                    &format!(
-                        "path:{root}/airlock-machine",
-                        root = self.context.root.display()
-                    ),
-                ])?
-                .stderr(File::create(&archive_log)?)
-                .output()?;
-            ensure!(
-                archive.status.success(),
-                "input archiving failed ({status}); see {log}",
-                status = archive.status,
-                log = archive_log.display()
-            );
-            let offline = self.directory.join("offline-inputs.json");
-            crate::source::offline_archive(&machine, &offline, &archive.stdout)?;
-            let candidate_root = self.directory.join("result-links/candidate-image");
-            fs::create_dir_all(candidate_root.parent().context("image root directory")?)?;
-            let mut build = self.context.nix(&[
-                "build",
-                &format!("{root}#{IMAGE}", root = self.context.root.display()),
-                "--impure",
-                "--out-link",
-                candidate_root.to_str().context("image root path")?,
-                "--print-out-paths",
-                "--print-build-logs",
-            ])?;
-            build
-                .env("AIRLOCK_MACHINE_SEED_ARCHIVE", seed)
-                .env("AIRLOCK_MACHINE_OFFLINE_INPUTS", offline);
-            let log = self.context.logs.join("image-build.log");
-            let result = build.stderr(File::create(&log)?).output()?;
-            ensure!(
-                result.status.success(),
-                "image build failed ({status}); see {log}",
-                status = result.status,
-                log = log.display()
-            );
-            airlock_fs::sync_published_parent(&candidate_root)?;
-            ensure!(
-                airlock_nix_core::runtime::protocol::identity(&self.context.root)? == source,
-                "source changed during image build; retry from a stable commit"
-            );
-            let output = String::from_utf8(result.stdout)?;
-            let image_output: StorePath = output.lines().last().context("image output")?.parse()?;
-            let logical = Path::new(image_output.as_str());
-            let selected = super::run::disk(&environment::physical(logical))?;
-            let backing = logical.join(selected.file_name().context("image filename")?);
-            let backing_image: StoreFile =
-                backing.to_str().context("backing image path")?.parse()?;
-            if overlay.exists() {
-                ensure!(
-                    self.record()?
-                        .is_some_and(|old| old.backing_image == backing_image),
-                    "image changed; stop and reset this instance, or use --reuse to keep its disk"
-                );
-            }
-            InstanceRecord {
-                schema: InstanceSchema::V1,
-                image: IMAGE.into(),
-                image_output,
-                backing_image,
-                source_revision: source.revision,
-                source_lock_hash: source.lock_hash,
-                source_dirty: false,
-                machine_revision: machine_revision.parse()?,
-                launch,
-            }
+            self.build_record(launch)?
         };
         let image_root = self.directory.join(format!("{IMAGE}-result"));
         support::output(&mut self.context.nix(&[
@@ -404,40 +417,49 @@ impl Instance {
             image_root.to_str().context("image root path")?,
         ])?)?;
         airlock_fs::sync_published_parent(&image_root)?;
+        ensure!(
+            fs::read_link(&image_root)? == Path::new(record.image_output.as_str()),
+            "lab image root does not match launch record"
+        );
         support::record(&self.directory.join("instance.json"), &record)?;
         let log = File::create(self.context.logs.join("qemu.log"))?;
         let mut command = self.runner(&record)?;
         command
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
-            .stderr(log)
-            .process_group(0);
+            .stderr(log);
         drop(listener);
-        let mut child = command.spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(180);
-        loop {
-            if self.monitor()?.is_some() {
-                println!(
-                    "{status}",
-                    status = serde_json::to_string_pretty(&self.status(None)?)?
-                );
-                return Ok(());
-            }
-            if let Some(status) = child.try_wait()? {
-                anyhow::bail!(
-                    "QEMU launcher exited ({status}); see {log}",
-                    log = self.context.logs.join("qemu.log").display()
-                );
-            }
-            if Instant::now() >= deadline {
-                if let Some(pid) = rustix::process::Pid::from_raw(i32::try_from(child.id())?) {
-                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        let child = process::ProcessGroup::spawn(&mut command)?;
+        let status = self.ready(&child, record)?;
+        let report = serde_json::to_string_pretty(&status)?;
+        child.detach();
+        println!("{report}");
+        Ok(())
+    }
+
+    /// Retain launch ownership until the named monitor confirms a running guest.
+    fn ready(
+        &self,
+        child: &process::ProcessGroup,
+        record: InstanceRecord,
+    ) -> Result<InstanceStatus> {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(180) {
+            ensure!(
+                !child.exited()?,
+                "QEMU launcher exited; see {}",
+                self.context.logs.join("qemu.log").display()
+            );
+            if let Some(mut monitor) = self.monitor()? {
+                let qemu: qmp::RunStatus = monitor.command("query-status")?;
+                if qemu.running {
+                    ensure!(!child.exited()?, "QEMU exited during startup");
+                    return Ok(self.observation(Some(record), qemu, None));
                 }
-                let _ = child.wait();
-                anyhow::bail!("QEMU did not expose its monitor within 180 seconds; see qemu.log");
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+        anyhow::bail!("QEMU did not confirm startup within 180 seconds; see qemu.log")
     }
 
     /// Shut down through ACPI, or explicitly quit QEMU when the caller accepts abrupt termination.
@@ -489,12 +511,7 @@ fn valid_name(name: &str) -> bool {
 /// Serialize operations per instance and reuse the existing SSH adapter for guest commands.
 pub(crate) fn execute(root: &Path, args: Args) -> Result<u8> {
     let instance = Instance::new(root, &args.instance)?;
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(instance.directory.join("operation.lock"))?;
+    let lock = support::lock_file(&instance.directory.join("operation.lock"))?;
     if matches!(&args.command, Action::Status) {
         let busy = match flock(&lock, FlockOperation::NonBlockingLockShared) {
             Ok(()) => false,

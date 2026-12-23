@@ -81,7 +81,7 @@ pub(super) struct RunStatus {
     /// Current execution state as spelled by QEMU.
     status: String,
     /// Whether the guest can execute instructions.
-    running: bool,
+    pub(super) running: bool,
     /// Whether the monitor enabled single-step mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     singlestep: Option<bool>,
@@ -145,7 +145,12 @@ impl Monitor {
     pub(super) fn command<T: DeserializeOwned>(&mut self, operation: &str) -> Result<T> {
         serde_json::to_writer(self.input.get_mut(), &CommandRequest { execute: operation })?;
         self.input.get_mut().write_all(b"\n")?;
+        let start = Instant::now();
         loop {
+            ensure!(
+                start.elapsed() < Duration::from_secs(10),
+                "QMP reply timed out"
+            );
             match self.message()? {
                 Message::Error(error) => anyhow::bail!(
                     "QMP {operation}: {class}: {description}",

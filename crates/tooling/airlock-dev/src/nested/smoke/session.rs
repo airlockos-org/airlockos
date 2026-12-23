@@ -3,36 +3,33 @@
 use super::*;
 
 use process::ProcessGroup;
-use std::process::{Child, ExitStatus};
+use std::process::ExitStatus;
 
-/// A kept launcher deliberately outlives the runner. Only an owned group
-/// is terminated on scope exit or cancellation.
-enum Launcher {
-    Owned(ProcessGroup),
-    Kept(Child),
-}
+type ChildState = std::sync::Arc<std::sync::Mutex<Option<ProcessGroup>>>;
 
-type ChildState = std::sync::Arc<std::sync::Mutex<Option<Launcher>>>;
-
-fn release(child: &ChildState) {
-    let mut slot = child.lock().unwrap_or_else(|poison| poison.into_inner());
-    slot.take();
+fn release(child: &ChildState, keep: bool) {
+    let mut slot = child.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(group) = slot.take()
+        && keep
+    {
+        group.detach();
+    }
 }
 
 fn poll(child: &ChildState) -> Result<Option<ExitStatus>> {
     let mut slot = child
         .lock()
         .map_err(|_| anyhow::anyhow!("VM owner lock poisoned"))?;
-    match slot.as_mut().context("VM child no longer owned")? {
-        Launcher::Kept(child) => Ok(child.try_wait()?),
-        Launcher::Owned(group) if group.exited()? => {
-            let Some(Launcher::Owned(group)) = slot.take() else {
-                unreachable!()
-            };
-            Ok(Some(group.finish()?))
-        }
-        Launcher::Owned(_) => Ok(None),
+    if !slot
+        .as_ref()
+        .context("VM child no longer owned")?
+        .exited()?
+    {
+        return Ok(None);
     }
+    Ok(Some(
+        slot.take().context("VM child no longer owned")?.finish()?,
+    ))
 }
 
 fn running(child: &ChildState) -> Result<()> {
@@ -70,7 +67,7 @@ struct Cancellation {
 
 impl Cancellation {
     /// Preserve the shell runner's INT/TERM cleanup even during a blocking SSH or build command.
-    fn new(child: ChildState) -> Result<Self> {
+    fn new(child: ChildState, keep: bool) -> Result<Self> {
         let mut signals = signal_hook::iterator::Signals::new([
             signal_hook::consts::SIGINT,
             signal_hook::consts::SIGTERM,
@@ -78,7 +75,7 @@ impl Cancellation {
         let handle = signals.handle();
         let worker = thread::spawn(move || {
             if let Some(signal) = signals.forever().next() {
-                release(&child);
+                release(&child, keep);
                 std::process::exit(128 + signal);
             }
         });
@@ -114,7 +111,7 @@ pub(super) struct Session {
 impl Session {
     pub(super) fn new(keep: bool) -> Result<Self> {
         let child = ChildState::default();
-        let listener = Cancellation::new(child.clone())?;
+        let listener = Cancellation::new(child.clone(), keep)?;
         Ok(Self {
             reused: false,
             child,
@@ -145,18 +142,13 @@ impl Session {
                 .env("AIRLOCK_VM_DISPLAY", setting("AIRLOCK_VM_DISPLAY", "gtk"))
                 .stdin(Stdio::null())
                 .stdout(output.try_clone()?)
-                .stderr(output)
-                .process_group(0);
+                .stderr(output);
             {
                 let mut state = self
                     .child
                     .lock()
                     .map_err(|_| anyhow::anyhow!("VM owner lock poisoned"))?;
-                *state = Some(if self.keep {
-                    Launcher::Kept(command.spawn()?)
-                } else {
-                    Launcher::Owned(ProcessGroup::spawn(&mut command)?)
-                });
+                *state = Some(ProcessGroup::spawn(&mut command)?);
             }
             wait_for_start(&self.child, &log, start_wait)?;
         }
@@ -190,7 +182,7 @@ impl Session {
 
     /// Release our child before automatic collection while keeping signal handling active.
     pub(super) fn release(&mut self) {
-        release(&self.child);
+        release(&self.child, self.keep);
     }
 }
 
@@ -286,7 +278,7 @@ mod tests {
                 ensure!(start.elapsed() < Duration::from_secs(5), "child stuck");
                 thread::yield_now();
             }
-            *state.lock().unwrap() = Some(Launcher::Owned(child));
+            *state.lock().unwrap() = Some(child);
             assert_eq!(
                 wait_for_shutdown(&state, Duration::ZERO, true).is_ok(),
                 code == 0
@@ -296,25 +288,16 @@ mod tests {
     }
 
     #[test]
-    fn vm_cleanup_respects_owned_and_kept_processes() -> Result<()> {
-        use rustix::process::{self, Pid, Signal, WaitOptions};
+    fn split_launch_marker_and_shutdown_timeout() -> Result<()> {
         let state = ChildState::default();
-        let mut command = Command::new("sleep");
-        command.arg("60").process_group(0);
-        let child = command.spawn()?;
-        let pid = Pid::from_child(&child);
-        *state.lock().unwrap() = Some(Launcher::Kept(child));
-        release(&state);
-        process::kill_process(pid, Signal::KILL)?;
-        process::waitpid(Some(pid), WaitOptions::empty())?;
-        *state.lock().unwrap() = Some(Launcher::Owned(ProcessGroup::spawn(&mut command)?));
+        *state.lock().unwrap() = Some(ProcessGroup::spawn(Command::new("sleep").arg("60"))?);
         let mut log = tempfile::NamedTempFile::new()?;
         use std::io::Write;
         log.write_all(&vec![b'x'; 8188])?;
         log.write_all(b"\nstarting VM\n")?;
         wait_for_start(&state, log.path(), Duration::from_secs(1))?;
         assert!(wait_for_shutdown(&state, Duration::ZERO, true).is_err());
-        release(&state);
+        release(&state, false);
         assert!(state.lock().unwrap().is_none());
         Ok(())
     }

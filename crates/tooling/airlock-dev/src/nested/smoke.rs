@@ -10,7 +10,7 @@ use scenario::{forwarded, scenario};
 
 use super::*;
 use airlock_nix_core::configuration::AttemptStatus;
-use std::{collections::BTreeMap, os::unix::process::CommandExt, thread};
+use std::{collections::BTreeMap, thread};
 
 #[derive(serde::Serialize)]
 struct SkippedObservation<'a> {
