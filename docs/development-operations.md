@@ -232,8 +232,15 @@ running systems matched the selection and `tree` ran from the new profile.
 Measure the first plan separately from the repeated plan. The first plan for
 this update took 321.3 s including approval and 220.6 s publishing build
 inputs. Publication transferred 7,002 objects and spent 170.7 s awaiting
-dom0 admission.
-Reusing those inputs on the repeated plan avoided this cost.
+dom0 admission. Reusing those inputs on the repeated plan avoided this cost.
+
+The dom0 progress log attributed 133.6 s of that wait to `publishing_segment`.
+Replaying the same segment in fresh scratch pools on the lab's ext4 filesystem
+took 56.3 and 67.0 s with serial publication, and 7.5 and 8.3 s with up to 16
+concurrent writers. The second pair reversed run order. Each replay checked
+all 7,002 stored extents and file indexes after timing. These isolated runs
+used unoptimized test binaries and excluded transfer and builder refresh.
+Measure a fresh first plan to establish the end-to-end saving.
 
 The Hermit cutover profiles keep `usr-assistant`, `sys-ctrl` and the development
 UpdatesProxy on Linux `sys-firewall-old`. Native `sys-firewall` is the default

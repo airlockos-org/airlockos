@@ -445,8 +445,13 @@ pub(super) fn publish_received(
     ordered.sort_by_key(|fragment| fragment.offset);
     let size = fs::metadata(incoming)?.len();
     let mut objects = Vec::with_capacity(ordered.len());
+    let mut paths = std::collections::BTreeSet::new();
     for fragment in &ordered {
         let object = entry(fragment.logical)?;
+        ensure!(
+            paths.insert(fragment.logical.to_owned()),
+            "duplicate received object"
+        );
         objects.push(record::Member {
             entry: object.into(),
             offset: fragment.offset,
@@ -475,8 +480,9 @@ pub(super) fn publish_received(
     seal(root, &id, transaction, "received-artifact")?;
     failpoint("artifact-after-segment-publish")?;
 
-    let mut result = std::collections::BTreeSet::new();
-    for fragment in fragments {
+    // Exclusion covers the sealed backing and all writers until they join.
+    // Each validated store path owns a distinct index, fragment and mirror.
+    publish_members(fragments, |fragment| {
         let extent = Extent {
             segment_id: id.clone(),
             segment_blob: backing.clone(),
@@ -493,10 +499,49 @@ pub(super) fn publish_received(
             &fragment.identity.index,
         )?;
         let object = ObjectRecord::new(identity, fragment_record, None);
-        write(&mirror(root, &object.identity.entry)?, &object, 0o644)?;
-        result.insert(fragment.logical.to_owned());
-    }
-    Ok(result)
+        write(&mirror(root, &object.identity.entry)?, &object, 0o644)
+    })?;
+    Ok(paths)
+}
+
+/// Overlap independent file and directory syncs without reordering the three
+/// records of any object. A failed worker stops new work and prevents admission.
+fn publish_members(
+    fragments: &[ReceivedFragment<'_>],
+    publish: impl Fn(&ReceivedFragment<'_>) -> Result<()> + Sync,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    // Bound simultaneous temporary files and index encodings independently
+    // of the incoming inventory. Only the cursor is shared between writers.
+    const MAX_WRITERS: usize = 16;
+    let next = AtomicUsize::new(0);
+    let worker = || -> Result<()> {
+        while let Some(fragment) = fragments.get(next.fetch_add(1, Relaxed)) {
+            if let Err(error) = publish(fragment) {
+                next.store(fragments.len(), Relaxed);
+                return Err(error);
+            }
+        }
+        Ok(())
+    };
+
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for _ in 1..fragments.len().min(MAX_WRITERS) {
+            let thread = std::thread::Builder::new()
+                .spawn_scoped(scope, worker)
+                .inspect_err(|_| next.store(fragments.len(), Relaxed))?;
+            workers.push(thread);
+        }
+        worker()?;
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("object writer panicked"))??;
+        }
+        Ok(())
+    })
 }
 
 /// Bind a durable extent to locally derived file metadata before any generation can reference it.
@@ -858,6 +903,81 @@ pub(super) fn with_verification<T>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// An incoming segment can contain many small derivations. Every published
+    /// object must resolve to its own checked extent and authenticated file index.
+    #[test]
+    fn received_segment_preserves_each_object_and_index() -> Result<()> {
+        const COUNT: usize = 19;
+        // One tar header plus the contents fill one aligned extent.
+        const PAYLOAD: usize = ALIGNMENT as usize - 512;
+
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path();
+        ensure_pool(root)?;
+        let incoming = root.join("tmp/incoming");
+        let mut output = File::create(&incoming)?;
+        let mut members = Vec::new();
+        for number in 0..COUNT {
+            let name = format!("{number:032}-input.drv");
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o444);
+            header.set_size(PAYLOAD as u64);
+            let mut archive = tar::Builder::new(Vec::new());
+            archive.append_data(&mut header, &name, &[number as u8; PAYLOAD][..])?;
+            let bytes = archive.into_inner()?;
+            let offset = output.stream_position()?;
+            let identity = airlock_nix_core::artifact::fragment::inspect(
+                &bytes[..ALIGNMENT as usize],
+                &mut output,
+                ALIGNMENT,
+                &name,
+            )?;
+            members.push((format!("/nix/store/{name}"), offset, identity));
+        }
+        drop(output);
+
+        let mut fragments: Vec<_> = members
+            .iter()
+            .map(|(logical, offset, identity)| ReceivedFragment {
+                logical,
+                offset: *offset,
+                size: ALIGNMENT,
+                identity,
+            })
+            .collect();
+
+        // Two writers must never target the same files, even at distinct offsets.
+        fragments[1].logical = fragments[0].logical;
+        assert!(
+            publish_received(root, &incoming, &fragments, "duplicate", SEGMENT_TARGET).is_err()
+        );
+        assert!(ids(root)?.is_empty());
+        fragments[1].logical = &members[1].0;
+
+        // A failed index publication must not yield a successful segment receipt.
+        let blocked = entry(fragments[1].logical)?;
+        fs::create_dir(file_index(root, blocked)?)?;
+        let retry = root.join("tmp/retry");
+        fs::copy(&incoming, &retry)?;
+        assert!(publish_received(root, &incoming, &fragments, "blocked", SEGMENT_TARGET).is_err());
+        assert!(!mirror(root, blocked)?.exists());
+        fs::remove_dir(file_index(root, blocked)?)?;
+
+        let published = publish_received(root, &retry, &fragments, "received", SEGMENT_TARGET)?;
+        assert_eq!(published.len(), COUNT);
+        for (logical, offset, identity) in members {
+            let name = entry(&logical)?;
+            let object = reusable(root, &logical)?
+                .context("missing received object")?
+                .object;
+            let extent = resolve_extent(root, &object.tar_fragment.history, true)?;
+            assert_eq!(extent.segment_offset, offset);
+            assert_eq!(extent.sha256, identity.sha256);
+            assert_eq!(index(root, name)?[0].path, Path::new(name));
+        }
+        Ok(())
+    }
 
     #[test]
     fn prepared_members_cover_package_records_and_shared_terminator() -> Result<()> {
