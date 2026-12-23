@@ -67,7 +67,16 @@ pub fn run(command: &mut Command, input: Option<Vec<u8>>) -> Result<Output> {
 
 /// Decode a successful process reply, retaining its diagnostics if it fails.
 pub fn json(command: &mut Command, input: Option<Vec<u8>>) -> Result<serde_json::Value> {
-    serde_json::from_slice(&run(command, input)?.checked()?).context("decode native reply")
+    let program = command.get_program().to_owned();
+    let reply = run(command, input)?
+        .checked()
+        .with_context(|| format!("native command {program:?} failed"))?;
+    serde_json::from_slice(&reply).with_context(|| {
+        format!(
+            "decode JSON from {program:?} ({length} bytes)",
+            length = reply.len()
+        )
+    })
 }
 
 /// Wait for observed fixture state. Probe errors are final and a timeout identifies the missing evidence.

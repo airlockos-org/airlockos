@@ -18,7 +18,7 @@ use std::{
 
 /// Read a successful CLI report without obscuring tool diagnostics.
 fn report(command: &mut Command) -> Result<Value> {
-    Ok(serde_json::from_slice(&run(command, None)?.checked()?)?)
+    common::json(command, None)
 }
 
 /// Record the application pin through the same machine input edge as a real lock.

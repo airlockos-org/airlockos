@@ -183,5 +183,7 @@ pub fn contract_argument(contract: &mut serde_json::Value, name: &str, value: &s
 
 /// Decode a completed artifact without depending on the producing service's private types.
 pub fn read_json(path: impl AsRef<Path>) -> Result<serde_json::Value> {
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
+    let path = path.as_ref();
+    let bytes = fs::read(path).with_context(|| format!("read fixture JSON {path:?}"))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("decode fixture JSON {path:?}"))
 }
