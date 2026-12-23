@@ -88,6 +88,7 @@ fn validate(jobs: &BTreeMap<String, systemd::Unit>, policy: &Requirements) -> Re
             .with_context(|| format!("missing boot job {name}"))
     };
     let mut after = Vec::new();
+    let mut wants = Vec::new();
     let mut hard = Vec::new();
     for (dependent, (name, unit)) in jobs.iter().enumerate() {
         for provider in &unit.after {
@@ -106,9 +107,27 @@ fn validate(jobs: &BTreeMap<String, systemd::Unit>, policy: &Requirements) -> Re
                 dependency,
             });
         }
+        for provider in &unit.wants {
+            if let Some(&dependency) = indices.get(provider.as_str()) {
+                wants.push(Edge {
+                    dependent,
+                    dependency,
+                });
+            }
+        }
     }
     for name in policy.units() {
         index(name)?;
+    }
+    for &(unit, prerequisite) in policy.restartable() {
+        let gate = Edge {
+            dependent: index(unit)?,
+            dependency: index(prerequisite)?,
+        };
+        ensure!(
+            boot_units::restartable(&after, &wants, &hard, gate),
+            "{unit} must want and start after {prerequisite} without Requires or BindsTo"
+        );
     }
     let gates = policy
         .gates()

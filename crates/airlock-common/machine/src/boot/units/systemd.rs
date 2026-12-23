@@ -17,6 +17,8 @@ pub(super) struct Unit {
     pub after: Vec<String>,
     // Pull-in dependencies that propagate startup failure when paired with After.
     pub hard: Vec<String>,
+    // Start these jobs without propagating their intentional shutdown.
+    pub wants: Vec<String>,
     // Effective ConditionPathExists arguments, including systemd's trigger and negation prefixes.
     path_conditions: Vec<String>,
     // A trigger of another condition type can satisfy a unit's shared OR group.
@@ -119,13 +121,15 @@ fn records(dump: &[u8]) -> Result<BTreeMap<String, Unit>> {
                 field if field.starts_with("Condition") && value.starts_with('|') => {
                     unit.other_trigger = true;
                 }
-                "After" | "Requires" | "BindsTo" => {
+                "After" | "Wants" | "Requires" | "BindsTo" => {
                     let name = value
                         .split_ascii_whitespace()
                         .next()
                         .context("empty systemd dependency")?;
                     if field == "After" {
                         unit.after.push(name.to_owned());
+                    } else if field == "Wants" {
+                        unit.wants.push(name.to_owned());
                     } else {
                         unit.hard.push(name.to_owned());
                     }
@@ -203,6 +207,38 @@ pub(super) fn transaction(
 mod tests {
     use super::*;
     use crate::boot::units::{Policy, validate};
+
+    #[test]
+    fn setup_survives_qubesd_storage_maintenance() -> Result<()> {
+        let required = Policy::Host {
+            supervised: false,
+            setup: true,
+            deployment: false,
+            desktop: false,
+            input: false,
+            network: false,
+            deferred: false,
+        }
+        .startup();
+        let dump = "\t-> Unit airlock-qubes-store-init.service:
+\t-> Unit qubes-qrexec-policy-daemon.service:
+\t-> Unit qubesd.service:
+\t\tAfter: airlock-qubes-store-init.service
+\t\tRequires: airlock-qubes-store-init.service
+\t-> Unit airlock-setup-config.service:
+\t\tWants: qubesd.service
+\t\tAfter: qubesd.service";
+        validate(&records(dump.as_bytes())?, &required)?;
+        for field in ["Wants", "After"] {
+            let broken = dump.replace(&format!("{field}: qubesd.service"), "");
+            assert!(validate(&records(broken.as_bytes())?, &required).is_err());
+        }
+        for field in ["Requires", "BindsTo"] {
+            let broken = format!("{dump}\n\t\t{field}: qubesd.service");
+            assert!(validate(&records(broken.as_bytes())?, &required).is_err());
+        }
+        Ok(())
+    }
 
     /// A scheduled mount must still point at the independent store and preserve read-only access.
     #[test]

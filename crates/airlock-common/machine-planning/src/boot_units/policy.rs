@@ -122,12 +122,14 @@ const DATA_DEVICE: UnitName = "dev-xvdh.device";
 
 const INPUT_STARTUP: UnitName = "airlock-input-startup.service";
 
-/// Jobs and ordered hard edges required for one selected boot.
+/// Jobs and dependency semantics required for one selected boot.
 pub struct Requirements {
     /// Milestones that must actually receive a start job.
     units: Vec<UnitName>,
     /// Consumer and prerequisite that must be linked by both ordering and failure propagation.
     gates: Vec<(UnitName, UnitName)>,
+    /// Services the consumer must start and wait for, but can stop during setup.
+    restartable: Vec<(UnitName, UnitName)>,
 }
 
 impl Requirements {
@@ -146,6 +148,14 @@ impl Requirements {
     pub fn gates(&self) -> (pairs: &[(UnitName, UnitName)])
         ensures pairs@ == self.edges(),
     { self.gates.as_slice() }
+
+    /// Ordered prerequisites whose shutdown must leave the consumer running.
+    pub fn restartable(&self) -> (pairs: &[(UnitName, UnitName)])
+        ensures pairs@ == self.restartable_edges(),
+    { self.restartable.as_slice() }
+
+    /// Required Wants and After edges without a corresponding hard dependency.
+    pub closed spec fn restartable_edges(&self) -> Seq<(UnitName, UnitName)> { self.restartable@ }
 
     /// The worker starts its store only after private storage and both attached disks are ready.
     closed spec fn starts_store(&self, unit: UnitName) -> bool {
@@ -214,7 +224,8 @@ impl Policy {
                 r.units@.contains("qubesd.service")
                 && r.units@.contains("qubes-qrexec-policy-daemon.service")
                 && r.gates@.contains(("qubesd.service", "airlock-qubes-store-init.service"))
-                && (setup ==> r.gates@.contains((SETUP, "qubesd.service")))
+                && (setup ==> r.restartable@.contains((SETUP, "qubesd.service")))
+                && (deferred ==> r.restartable@.contains((DEFERRED, "qubesd.service")))
                 && (setup && network ==> r.gates@.contains((NETWORK, SETUP)))
                 && (setup && deferred ==> r.gates@.contains((DEFERRED, SETUP)))
                 && (setup ==> r.units@.contains(SETUP))
@@ -241,7 +252,7 @@ impl Policy {
     pub fn startup(&self) -> (r: Requirements)
         ensures self.satisfied(r),
     {
-        let mut required = Requirements { units: Vec::new(), gates: Vec::new() };
+        let mut required = Requirements { units: Vec::new(), gates: Vec::new(), restartable: Vec::new() };
         match *self {
             Self::Initrd { recovery, find_closure } => {
                 let store = if recovery { RECOVERY_STORE } else { POOL };
@@ -276,7 +287,8 @@ impl Policy {
 
                 let gates = &mut required.gates;
                 require(gates, true, ("qubesd.service", "airlock-qubes-store-init.service"));
-                require(gates, setup, (SETUP, "qubesd.service"));
+                require(&mut required.restartable, setup, (SETUP, "qubesd.service"));
+                require(&mut required.restartable, deferred, (DEFERRED, "qubesd.service"));
                 require(gates, setup && network, (NETWORK, SETUP));
                 require(gates, setup && deferred, (DEFERRED, SETUP));
                 require(gates, supervised, ("qubesd.service", PREPARE));
@@ -310,7 +322,7 @@ impl Policy {
             r.is_some() ==> r.unwrap().releases_login(),
     {
         if matches!(self, Self::Guest { desktop: true, input: true, .. }) {
-            Some(Requirements { units: vec!["graphical.target"], gates: vec![(LOGIN, INPUT_STARTUP)] })
+            Some(Requirements { units: vec!["graphical.target"], gates: vec![(LOGIN, INPUT_STARTUP)], restartable: Vec::new() })
         } else { None }
     }
 }

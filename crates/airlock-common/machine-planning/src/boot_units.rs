@@ -30,6 +30,14 @@ fn has_edge(edges: &[Edge], gate: Edge) -> (found: bool)
     false
 }
 
+/// Setup may deliberately stop a daemon during offline storage reconciliation.
+/// Require its initial startup and reject dependencies that would stop setup too.
+pub fn restartable(after: &[Edge], wants: &[Edge], hard: &[Edge], gate: Edge) -> (ok: bool)
+    ensures ok == (contains(after@, gate) && contains(wants@, gate) && !contains(hard@, gate)),
+{
+    has_edge(after, gate) && has_edge(wants, gate) && !has_edge(hard, gate)
+}
+
 /// Explain which property of the effective boot transaction failed.
 #[derive(Debug)]
 pub enum Denial {
