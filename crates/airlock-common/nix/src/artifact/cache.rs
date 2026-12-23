@@ -2,7 +2,7 @@
 //! Index identities describe the concatenated fragments, so changing physical segments cannot invalidate them.
 
 use super::util::*;
-use crate::identity::FileHash;
+use crate::{identity::FileHash, runtime::process::OwnedChild};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,9 +11,9 @@ use std::{
     collections::BTreeMap,
     ffi::OsStr,
     fs::{self, File},
-    io::{Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 pub use airlock_store_packer::{Fragment, fragment, pack};
@@ -101,6 +101,66 @@ pub fn index(directory: &Path) -> Result<Index> {
     Ok(value)
 }
 
+/// Two end-of-archive blocks are part of both the logical identity and the index input.
+const TAR_END: [u8; 1024] = [0; 1024];
+
+/// Verify each immutable store fragment before exposing it to mkfs. Rewind the
+/// same open handle so the second pass cannot follow a replaced path.
+fn send_fragment(path: &Path, size: u64, checksum: &str, output: &mut impl Write) -> Result<()> {
+    let mut input = File::open(path)?;
+    let mut digest = Sha256::new();
+    let count = io::copy(&mut input, &mut digest)?;
+    ensure!(
+        count == size && hex(&digest.finalize()) == checksum,
+        "cached fragment checksum mismatch"
+    );
+
+    input.rewind()?;
+    ensure!(
+        io::copy(&mut input.take(size), output)? == size,
+        "short cached fragment"
+    );
+    Ok(())
+}
+
+/// Feed the verified fragments directly to mkfs instead of materializing
+/// a second full VM closure for every concurrent index builder.
+fn make_index(
+    mkfs: &OsStr,
+    uuid: &str,
+    destination: &Path,
+    objects: &[(PathBuf, Fragment)],
+) -> Result<()> {
+    let mut child = OwnedChild(
+        Command::new(mkfs)
+            .args(["--quiet", "--tar=i", "-T", "1", "-U", uuid])
+            .arg(destination)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .context("start cached EROFS index builder")?,
+    );
+
+    let mut stdin = child
+        .0
+        .stdin
+        .take()
+        .context("missing index builder input")?;
+    for (path, value) in objects {
+        send_fragment(path, value.size, &value.sha256, &mut stdin)
+            .with_context(|| format!("indexing {path}", path = path.display()))?;
+    }
+    stdin.write_all(&TAR_END)?;
+    drop(stdin);
+
+    let status = child.0.wait()?;
+    ensure!(
+        status.success(),
+        "cached EROFS index builder exited with {status}"
+    );
+    Ok(())
+}
+
 /// Build one reproducible EROFS index from an exact, sorted closure and its cached package fragments.
 /// The manifest maps logical store roots to fragment directories.
 /// Physical pool placement and builder registrations never enter this derivation.
@@ -109,31 +169,12 @@ pub fn build_index(manifest: &Path, output: &Path, mkfs: &OsStr) -> Result<Index
     ensure!(!fragments.is_empty(), "cannot index an empty closure");
 
     fs::create_dir(output)?;
-    let mut source = tempfile::NamedTempFile::new()?;
+    let mut objects = Vec::with_capacity(fragments.len());
     let mut extents = Vec::new();
     let mut offset = 0u64;
 
     for (logical, directory) in fragments {
         let value = fragment(&directory, &logical)?;
-        let mut input = File::open(directory.join("object.tar"))?;
-        let mut actual = Sha256::new();
-        let mut count = 0u64;
-        let mut buffer = [0; 1024 * 1024];
-
-        loop {
-            let size = input.read(&mut buffer)?;
-            if size == 0 {
-                break;
-            }
-            source.write_all(&buffer[..size])?;
-            actual.update(&buffer[..size]);
-            count += size as u64;
-        }
-
-        ensure!(
-            count == value.size && hex(&actual.finalize()) == value.sha256,
-            "cached fragment checksum mismatch"
-        );
         extents.push(LogicalExtent {
             object: entry(&logical)?.into(),
             object_sha256: value.sha256.parse()?,
@@ -143,18 +184,19 @@ pub fn build_index(manifest: &Path, output: &Path, mkfs: &OsStr) -> Result<Index
         offset = offset
             .checked_add(value.size)
             .context("cached layout overflow")?;
+        objects.push((directory.join("object.tar"), value));
     }
 
-    source.write_all(&[0; 1024])?;
-    source.flush()?;
     extents.push(LogicalExtent {
         object: ".tar-eof".into(),
-        object_sha256: hex(&Sha256::digest([0; 1024])).parse()?,
+        object_sha256: hex(&Sha256::digest(TAR_END)).parse()?,
         logical_offset: offset,
-        length: 1024,
+        length: TAR_END.len() as u64,
     });
     let key = layout_hash(&LogicalLayout {
-        logical_size: offset.checked_add(1024).context("cached layout overflow")?,
+        logical_size: offset
+            .checked_add(TAR_END.len() as u64)
+            .context("cached layout overflow")?,
         extents,
     })?;
     let uuid = format!(
@@ -166,15 +208,7 @@ pub fn build_index(manifest: &Path, output: &Path, mkfs: &OsStr) -> Result<Index
         e = &key[20..32]
     );
 
-    let result = crate::runtime::process::run(
-        Command::new(mkfs)
-            .args(["--quiet", "--tar=i", "-T", "1", "-U", &uuid])
-            .arg(output.join("store.erofs"))
-            .arg(source.path()),
-        None,
-        None,
-    )?;
-    result.checked("cached EROFS index")?;
+    make_index(mkfs, &uuid, &output.join("store.erofs"), &objects)?;
 
     let value = Index {
         schema: "airlock.store-index.v1".into(),
@@ -183,4 +217,20 @@ pub fn build_index(manifest: &Path, output: &Path, mkfs: &OsStr) -> Result<Index
     };
     fs::write(output.join("metadata.json"), serde_json::to_vec(&value)?)?;
     Ok(value)
+}
+
+#[test]
+fn index_rejects_invalid_fragments_before_forwarding_any_of_their_bytes() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("object.tar");
+    fs::write(&path, b"first")?;
+    let checksum = hash(&path)?;
+    let mut bytes = Vec::new();
+
+    send_fragment(&path, 5, &checksum, &mut bytes)?;
+    assert!(send_fragment(&path, 6, &checksum, &mut bytes).is_err());
+    fs::write(&path, b"other")?;
+    assert!(send_fragment(&path, 5, &checksum, &mut bytes).is_err());
+    assert_eq!(bytes, b"first");
+    Ok(())
 }
