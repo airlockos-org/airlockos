@@ -5,7 +5,13 @@ include development.mk
 AIRLOCK_DEV_NATIVE = $(CARGO_TARGET_DIR)/debug/airlock-dev
 AIRLOCK_DEV_BOOTSTRAP = sh -ec 'env -u MAKEFLAGS -u MFLAGS make --no-print-directory -C "$$1" dev-tools-bootstrap; shift; exec "$$@"' airlock-dev "$(CURDIR)" "$(AIRLOCK_DEV_NATIVE)"
 AIRLOCK_DEV ?= $(if $(AIRLOCK_DEV_BIN),"$(AIRLOCK_DEV_BIN)",$(AIRLOCK_DEV_BOOTSTRAP)) --repository-root "$(CURDIR)" with-environment --
-AIRLOCK_NIX ?= $(AIRLOCK_DEV) nix --
+# A listening QMP socket identifies a running lab across worktrees and data
+# roots. Check at recipe expansion so a stale socket file cannot throttle builds.
+# Only the constant flag reaches a command, never text from the socket table.
+LAB_FLAG = $(shell grep -Eq ' 00010000 0001 01 .*/qemu-lab/[0-9a-f]{12}/[A-Za-z0-9_-]{1,24}/qmp\.sock$$' /proc/net/unix && echo --lab)
+LAB_BUILD = $(if $(LAB_FLAG),$(AIRLOCK_DEV) build-budget --lab --)
+BUILD_CARGO = $(LAB_BUILD) cargo
+AIRLOCK_NIX ?= $(LAB_BUILD) $(AIRLOCK_DEV) nix --
 
 VM_IMAGE_MODE ?= dev
 ifeq ($(VM_IMAGE_MODE),dev)
@@ -101,7 +107,7 @@ test-quick: test-native
 .PHONY: ctrl-build ctrl-preview ctrl-check
 CTRL_BUILD_METHOD ?= cargo
 ctrl-build: dev-tools-build
-	"$(IMAGE_TOOLS_DIR)/airlock-dev" --repository-root "$(CURDIR)" ctrl-artifact build --builder "$(CTRL_BUILD_METHOD)"
+	$(LAB_BUILD) "$(IMAGE_TOOLS_DIR)/airlock-dev" --repository-root "$(CURDIR)" ctrl-artifact build --builder "$(CTRL_BUILD_METHOD)"
 
 # Nix supplies the native GUI libraries on NixOS. Only this app is built/run.
 CTRL_PREVIEW_ARGS ?= --demo
@@ -110,23 +116,23 @@ ctrl-preview:
 
 ctrl-check:
 	rustup run $(RUSTFMT_TOOLCHAIN) cargo fmt --manifest-path crates/Cargo.toml --all -- --check
-	cargo clippy --locked --manifest-path crates/Cargo.toml -p airlock-sys-ctrl-gui -- -D warnings
+	$(BUILD_CARGO) clippy --locked --manifest-path crates/Cargo.toml -p airlock-sys-ctrl-gui -- -D warnings
 
 .PHONY: airlock-nix-build airlock-nix-check
 airlock-nix-build:
-	cargo build --locked --release --manifest-path crates/Cargo.toml -p airlock-nix-core -p airlock-cli -p airlock-sys-ctrl-service
+	$(BUILD_CARGO) build --locked --release --manifest-path crates/Cargo.toml -p airlock-nix-core -p airlock-cli -p airlock-sys-ctrl-service
 
 airlock-nix-check:
 	rustup run $(RUSTFMT_TOOLCHAIN) cargo fmt --manifest-path crates/Cargo.toml -p airlock-nix-core -p airlock-cli -p airlock-sys-ctrl-service -- --check
-	cargo clippy --locked --manifest-path crates/Cargo.toml -p airlock-nix-core -p airlock-cli -p airlock-sys-ctrl-service --all-targets -- -D warnings
+	$(BUILD_CARGO) clippy --locked --manifest-path crates/Cargo.toml -p airlock-nix-core -p airlock-cli -p airlock-sys-ctrl-service --all-targets -- -D warnings
 
 .PHONY: airlock-dom0-build airlock-dom0-check
 airlock-dom0-build:
-	cargo build --locked --release --manifest-path crates/Cargo.toml -p airlock-dom0-service
+	$(BUILD_CARGO) build --locked --release --manifest-path crates/Cargo.toml -p airlock-dom0-service
 
 airlock-dom0-check:
 	rustup run $(RUSTFMT_TOOLCHAIN) cargo fmt --manifest-path crates/Cargo.toml -p airlock-dom0-service -p airlock-dom0-gpu -p airlock-dom0-hermit -p airlock-dom0-input -p airlock-dom0-process -p airlock-dom0-state -p airlock-dom0-storage -- --check
-	cargo clippy --locked --manifest-path crates/Cargo.toml -p airlock-dom0-service -p airlock-dom0-gpu -p airlock-dom0-hermit -p airlock-dom0-input -p airlock-dom0-process -p airlock-dom0-state -p airlock-dom0-storage --all-targets -- -D warnings
+	$(BUILD_CARGO) clippy --locked --manifest-path crates/Cargo.toml -p airlock-dom0-service -p airlock-dom0-gpu -p airlock-dom0-hermit -p airlock-dom0-input -p airlock-dom0-process -p airlock-dom0-state -p airlock-dom0-storage --all-targets -- -D warnings
 
 .PHONY: rust-fmt-prepare rust-fmt rust-fmt-check rust-doc rust-check
 # Independent source-owned authoring crates use explicitly prepared offline dependencies.
@@ -149,22 +155,22 @@ rust-fmt-check:
 	@for crate in $(AUTHORING_CRATES); do rustup run $(RUSTFMT_TOOLCHAIN) cargo fmt --manifest-path "$$crate/Cargo.toml" --all -- --check || exit; done
 
 rust-doc:
-	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked --manifest-path crates/Cargo.toml
-	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked --manifest-path $(STORE_PACKER_MANIFEST)
+	RUSTDOCFLAGS="-D warnings" $(BUILD_CARGO) doc --workspace --all-features --no-deps --locked --manifest-path crates/Cargo.toml
+	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" RUSTDOCFLAGS="-D warnings" $(BUILD_CARGO) doc --no-deps --locked --manifest-path $(STORE_PACKER_MANIFEST)
 
 rust-check: rust-fmt-check rust-doc rust-authoring-check native-integration-build
-	cargo clippy --workspace --all-targets --all-features --locked --manifest-path crates/Cargo.toml -- -D warnings
-	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" cargo clippy --all-targets --locked --manifest-path $(STORE_PACKER_MANIFEST) -- -D warnings
-	cargo test --workspace --all-features --locked --manifest-path crates/Cargo.toml
-	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" cargo test --locked --manifest-path $(STORE_PACKER_MANIFEST)
+	$(BUILD_CARGO) clippy --workspace --all-targets --all-features --locked --manifest-path crates/Cargo.toml -- -D warnings
+	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" $(BUILD_CARGO) clippy --all-targets --locked --manifest-path $(STORE_PACKER_MANIFEST) -- -D warnings
+	$(BUILD_CARGO) test --workspace --all-features --locked --manifest-path crates/Cargo.toml
+	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" $(BUILD_CARGO) test --locked --manifest-path $(STORE_PACKER_MANIFEST)
 
 .PHONY: verify verify-prepare
 # Explicit prover preparation is separate from ordinary Cargo and test-quick.
 verify:
-	cargo run --locked --manifest-path crates/Cargo.toml -p airlock-dev -- verify
+	$(BUILD_CARGO) run --locked --manifest-path crates/Cargo.toml -p airlock-dev -- verify
 
 verify-prepare:
-	cargo run --locked --manifest-path crates/Cargo.toml -p airlock-dev -- verify --prepare
+	$(BUILD_CARGO) run --locked --manifest-path crates/Cargo.toml -p airlock-dev -- verify --prepare
 
 # Preparation archives the complete locked source graph; execution below remains offline.
 NIX_TEST_LOG_DIR := $(AIRLOCK_LOG_DIR)/nix-tests
@@ -235,30 +241,30 @@ dev-tools-path:
 .PHONY: dev-tools-build
 dev-tools-build:
 	@mkdir -p "$(AIRLOCK_LOG_DIR)"
-	cargo build --locked --profile $(NATIVE_BUILD_PROFILE) --manifest-path crates/Cargo.toml -p airlock-dev --message-format=json-render-diagnostics > "$(AIRLOCK_LOG_DIR)/dev-build.jsonl"
+	$(BUILD_CARGO) build --locked --profile $(NATIVE_BUILD_PROFILE) --manifest-path crates/Cargo.toml -p airlock-dev --message-format=json-render-diagnostics > "$(AIRLOCK_LOG_DIR)/dev-build.jsonl"
 
 # Prepare Rust-authored fixtures explicitly; execution never builds its own tools.
 .PHONY: test-fixtures-build
 test-fixtures-build: native-test-fixtures-build runtime-config-build
-	cargo build --locked --manifest-path crates/Cargo.toml -p airlock-config --bin airlock-config --example test_fixtures --example candidate_fixture
+	$(BUILD_CARGO) build --locked --manifest-path crates/Cargo.toml -p airlock-config --bin airlock-config --example test_fixtures --example candidate_fixture
 
 # Use explicitly prepared authoring dependencies for the source-owned candidate compiler.
 AUTHORING_TEST_VENDOR = $(AIRLOCK_CARGO_VENDOR)
 .PHONY: runtime-config-build
 runtime-config-build:
-	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" $(MAKE) -C crates/airlock-config/templates/initial-runtime-config build AIRLOCK_APPS="$(CURDIR)/crates" AIRLOCK_CARGO_VENDOR="$(AUTHORING_TEST_VENDOR)"
+	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" $(LAB_BUILD) $(MAKE) -C crates/airlock-config/templates/initial-runtime-config build AIRLOCK_APPS="$(CURDIR)/crates" AIRLOCK_CARGO_VENDOR="$(AUTHORING_TEST_VENDOR)"
 
 # Cargo owns dependency/feature resolution for process-boundary test drivers too.
 .PHONY: native-test-fixtures-build
 native-test-fixtures-build:
-	cargo build --locked --profile $(NATIVE_BUILD_PROFILE) --manifest-path crates/Cargo.toml -p airlock-dom0-input --example test_input
+	$(BUILD_CARGO) build --locked --profile $(NATIVE_BUILD_PROFILE) --manifest-path crates/Cargo.toml -p airlock-dom0-input --example test_input
 
 .PHONY: image-tools-build
 IMAGE_TOOLS_DIR ?= $(CARGO_TARGET_DIR)/$(if $(filter dev,$(NATIVE_BUILD_PROFILE)),debug,$(NATIVE_BUILD_PROFILE))
 IMAGE_BUILD_ARTIFACTS ?= $(AIRLOCK_LOG_DIR)/image-build.jsonl
 image-tools-build:
 	@mkdir -p "$(dir $(IMAGE_BUILD_ARTIFACTS))"
-	$(if $(filter 1,$(AIRLOCK_USB_INSTALL_LOGGED)),$(AIRLOCK_DEV) build-phase --stage image-tools --,) cargo build --locked --profile $(NATIVE_BUILD_PROFILE) --manifest-path crates/Cargo.toml -p airlock-image --message-format=json-render-diagnostics > "$(IMAGE_BUILD_ARTIFACTS)"
+	$(if $(filter 1,$(AIRLOCK_USB_INSTALL_LOGGED)),$(AIRLOCK_DEV) build-phase --stage image-tools --,) $(BUILD_CARGO) build --locked --profile $(NATIVE_BUILD_PROFILE) --manifest-path crates/Cargo.toml -p airlock-image --message-format=json-render-diagnostics > "$(IMAGE_BUILD_ARTIFACTS)"
 
 USB_PUBLIC_KEY ?=
 USB_PUBLIC_KEY_ARGS = $(if $(strip $(USB_PUBLIC_KEY)),--public-key "$(USB_PUBLIC_KEY)",)
@@ -278,7 +284,7 @@ usb-install: prepare-dependencies image-tools-build
 else
 usb-install:
 	@$(AIRLOCK_DEV) build-phase --stage source-check -- $(AIRLOCK_DEV) check-image-source
-	+@$(AIRLOCK_DEV) build-budget -- $(MAKE) --no-print-directory AIRLOCK_IMAGE_BUILD_LIMITED=1 $@
+	+@$(AIRLOCK_DEV) build-budget $(LAB_FLAG) -- $(MAKE) --no-print-directory AIRLOCK_IMAGE_BUILD_LIMITED=1 $@
 endif
 
 ifeq ($(AIRLOCK_IMAGE_BUILD_LIMITED),1)
@@ -287,7 +293,7 @@ usb-image usb-builder-offline-check: image-tools-build ensure-generated-dirs
 else
 usb-image usb-builder-offline-check:
 	@$(AIRLOCK_DEV) check-image-source
-	@$(AIRLOCK_DEV) build-budget -- $(MAKE) --no-print-directory AIRLOCK_IMAGE_BUILD_LIMITED=1 $@
+	@$(AIRLOCK_DEV) build-budget $(LAB_FLAG) -- $(MAKE) --no-print-directory AIRLOCK_IMAGE_BUILD_LIMITED=1 $@
 endif
 
 vm-gui-minimal-image: ensure-generated-dirs
@@ -473,18 +479,18 @@ clean-cache:
 rust-authoring-check:
 	@formatter="$$(rustup which --toolchain $(RUSTFMT_TOOLCHAIN) rustfmt)" || exit; \
 	for crate in $(AUTHORING_CRATES); do \
-	  RUSTFMT="$$formatter" $(MAKE) -C "$$crate" rust-check AIRLOCK_APPS="$(CURDIR)/crates" AIRLOCK_CARGO_VENDOR="$(AIRLOCK_CARGO_VENDOR)" || exit; \
+	  RUSTFMT="$$formatter" $(LAB_BUILD) $(MAKE) -C "$$crate" rust-check AIRLOCK_APPS="$(CURDIR)/crates" AIRLOCK_CARGO_VENDOR="$(AIRLOCK_CARGO_VENDOR)" || exit; \
 	done
 
 # Emit a complete Rust-authored Nix source tree in the disposable data root before evaluation.
 .PHONY: prepare
 prepare:
-	$(MAKE) --no-print-directory -C crates/airlock-config prepare
+	$(LAB_BUILD) $(MAKE) --no-print-directory -C crates/airlock-config prepare
 
 # Explicit build preparation runs before source generation or USB credentials.
 .PHONY: prepare-dependencies
 prepare-dependencies:
-	$(AIRLOCK_DEV) build-phase --stage build-inputs -- $(AIRLOCK_DEV) prepare-build-inputs
+	$(AIRLOCK_DEV) build-phase --stage build-inputs -- $(LAB_BUILD) $(AIRLOCK_DEV) prepare-build-inputs
 
 # Prepared source is independent of image disks and the guarded Nix store.
 PREPARED_KEEP ?= 3
@@ -501,17 +507,17 @@ NATIVE_TEST_RECEIPT ?= $(AIRLOCK_LOG_DIR)/native-integration-build.jsonl
 NATIVE_TEST_RUNNER := $(CARGO_TARGET_DIR)/debug/airlock-test-runner
 .PHONY: test-reports-build
 test-reports-build:
-	cargo build --locked --manifest-path crates/Cargo.toml -p airlock-tests --bin airlock-test-report
+	$(BUILD_CARGO) build --locked --manifest-path crates/Cargo.toml -p airlock-tests --bin airlock-test-report
 
 .PHONY: native-integration-build test-native test-native-mounts test-native-desktop test-native-javascript
 native-integration-build:
 	@mkdir -p "$(dir $(NATIVE_TEST_RECEIPT))"
-	cargo build --locked --manifest-path crates/Cargo.toml -p airlock-store-segment -p airlock-nix-core -p airlock-dom0-service -p airlock-cli -p airlock-config -p airlock-image -p airlock-tests -p airlock-qubes-python -p airlock-vm-service -p airlock-sys-gui-service -p airlock-sys-gui-setup -p airlock-sys-ctrl-gui -p airlock-sys-ctrl-service -p airlock-dev -p airlock-diagnostics --features airlock-diagnostics/runtime
+	$(BUILD_CARGO) build --locked --manifest-path crates/Cargo.toml -p airlock-store-segment -p airlock-nix-core -p airlock-dom0-service -p airlock-cli -p airlock-config -p airlock-image -p airlock-tests -p airlock-qubes-python -p airlock-vm-service -p airlock-sys-gui-service -p airlock-sys-gui-setup -p airlock-sys-ctrl-gui -p airlock-sys-ctrl-service -p airlock-dev -p airlock-diagnostics --features airlock-diagnostics/runtime
 	"$(dir $(NATIVE_TEST_RUNNER))airlock-dev" --repository-root "$(CURDIR)" ctrl-artifact record --binary "$(dir $(NATIVE_TEST_RUNNER))airlock-sys-ctrl-gui"
-	cargo build --locked --manifest-path crates/Cargo.toml -p airlock-dom0-input --example test_input -p airlock-config --example test_fixtures --example candidate_fixture -p airlock-tests --example qubes_objects
+	$(BUILD_CARGO) build --locked --manifest-path crates/Cargo.toml -p airlock-dom0-input --example test_input -p airlock-config --example test_fixtures --example candidate_fixture -p airlock-tests --example qubes_objects
 	"$(dir $(NATIVE_TEST_RUNNER))airlock-test-peer" prepare-memory "$(CURDIR)/crates/patches/qubes-linux-utils/memory-accounting.h" "$(dir $(NATIVE_TEST_RUNNER))memory-accounting.so"
 	"$(dir $(NATIVE_TEST_RUNNER))airlock-test-peer" prepare-gui-tests "$(CURDIR)/crates/patches" "$(dir $(NATIVE_TEST_RUNNER))gui-c-fixtures"
-	cargo test --workspace --all-features --locked --manifest-path crates/Cargo.toml --no-run --message-format=json > "$(NATIVE_TEST_RECEIPT)"
+	$(BUILD_CARGO) test --workspace --all-features --locked --manifest-path crates/Cargo.toml --no-run --message-format=json > "$(NATIVE_TEST_RECEIPT)"
 
 test-native:
 	"$(NATIVE_TEST_RUNNER)" "$(NATIVE_TEST_RECEIPT)" --all --test-threads=$(TEST_JOBS) $(NATIVE_TEST_ARGS)

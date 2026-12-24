@@ -1,4 +1,4 @@
-//! Reserve a physical CPU core for the workstation while image builders and their children run.
+//! Limit build processes and their children without changing QEMU or other running tasks.
 
 use crate::support;
 use anyhow::{Context, Result, ensure};
@@ -17,9 +17,9 @@ type Cpus = BTreeSet<usize>;
 struct Budget {
     /// CPUs permitted by the caller, including any inherited taskset or cgroup restriction.
     inherited_cpus: Cpus,
-    /// CPUs available to this build after excluding a whole physical core.
+    /// CPUs available to this build after excluding whole physical cores.
     build_cpus: Cpus,
-    /// Online SMT siblings of the physical core excluded from the build.
+    /// All online SMT siblings of the physical cores excluded from the build.
     reserved_core_cpus: Cpus,
     /// Number of independent Nix derivations allowed to build concurrently.
     nix_jobs: usize,
@@ -58,8 +58,9 @@ fn topology(root: &Path) -> Result<Vec<Cpus>> {
     Ok(cores.into_iter().collect())
 }
 
-/// Prefer an already excluded core; otherwise reserve the last core without widening caller affinity.
-fn select(inherited_cpus: Cpus, cores: &[Cpus]) -> Result<Budget> {
+/// Count whole cores already excluded by the caller first. Nested invocations
+/// therefore keep the same reservation and never widen an inherited CPU mask.
+fn select(inherited_cpus: Cpus, cores: &[Cpus], lab: bool) -> Result<Budget> {
     let mut online = Cpus::new();
     for core in cores {
         ensure!(
@@ -73,13 +74,25 @@ fn select(inherited_cpus: Cpus, cores: &[Cpus]) -> Result<Budget> {
         "caller CPU affinity differs from online CPU topology"
     );
 
-    let reserved_core_cpus = cores
-        .iter()
-        .rev()
-        .find(|core| core.is_disjoint(&inherited_cpus))
-        .or_else(|| cores.last())
-        .context("no physical CPU cores are available")?
-        .clone();
+    // A single free core still allowed long XenStore stalls under compiler
+    // load. On smaller workstations leave at least one core for compilation.
+    let reserve = if lab {
+        4.min(cores.len().saturating_sub(1))
+    } else {
+        1
+    };
+    ensure!(
+        reserve > 0,
+        "cannot reserve a physical core for the QEMU lab"
+    );
+    let mut candidates: Vec<_> = cores.iter().rev().collect();
+    candidates.sort_by_key(|core| !core.is_disjoint(&inherited_cpus));
+    let reserved_core_cpus: Cpus = candidates
+        .into_iter()
+        .take(reserve)
+        .flatten()
+        .copied()
+        .collect();
     let build_cpus: Cpus = inherited_cpus
         .difference(&reserved_core_cpus)
         .copied()
@@ -123,7 +136,7 @@ fn cargo_jobs(cpus: usize, requested: Option<&str>) -> Result<usize> {
 }
 
 /// Apply inherited affinity before exec so compilers, linkers, compression and build VMs share the limit.
-pub(crate) fn run(arguments: &[OsString]) -> Result<u8> {
+pub(crate) fn run(arguments: &[OsString], lab: bool) -> Result<u8> {
     let (program, arguments) = arguments
         .split_first()
         .context("build command is missing")?;
@@ -131,7 +144,7 @@ pub(crate) fn run(arguments: &[OsString]) -> Result<u8> {
     let cpus = (0..CpuSet::MAX_CPU)
         .filter(|cpu| inherited.is_set(*cpu))
         .collect();
-    let budget = select(cpus, &topology(Path::new("/sys/devices/system/cpu"))?)?;
+    let budget = select(cpus, &topology(Path::new("/sys/devices/system/cpu"))?, lab)?;
     let mut affinity = CpuSet::new();
     for cpu in &budget.build_cpus {
         affinity.set(*cpu);
@@ -161,14 +174,18 @@ cores = {cores}
         &budget,
     )?;
     eprintln!(
-        "Image build: reserving physical-core CPUs {reserved:?}; using CPUs {build:?} with {jobs} Cargo jobs and {nix_jobs} concurrent Nix jobs ({nix_cores} cores each).",
+        "Reserving CPUs {reserved:?} and building on {build:?} with {jobs} Cargo jobs and {nix_jobs} concurrent Nix jobs ({nix_cores} cores each).",
         reserved = budget.reserved_core_cpus,
         build = budget.build_cpus,
         nix_jobs = budget.nix_jobs,
         nix_cores = budget.nix_cores,
     );
 
-    let error = Command::new(program)
+    let mut command = Command::new(program);
+    if !lab {
+        command.env("AIRLOCK_IMAGE_BUILD_LIMITED", "1");
+    }
+    let error = command
         .args(arguments)
         .env(
             "CARGO_TARGET_DIR",
@@ -176,7 +193,6 @@ cores = {cores}
         )
         .env("CARGO_BUILD_JOBS", jobs.to_string())
         .env("NIX_CONFIG", config)
-        .env("AIRLOCK_IMAGE_BUILD_LIMITED", "1")
         .exec();
     Err(error).context("cannot execute CPU-limited build")
 }
@@ -185,30 +201,58 @@ cores = {cores}
 mod tests {
     use super::*;
 
+    /// Lab builds share one exclusion across nested wrappers, including
+    /// sparse inherited masks and workstations with fewer than five cores.
+    #[test]
+    fn lab_reserves_whole_cores_without_compounding_restrictions() -> Result<()> {
+        let cores: Vec<Cpus> = (0..8).map(|i| Cpus::from([i, i + 8])).collect();
+        let budget = select(cpu_list("0-15")?, &cores, true)?;
+        assert_eq!(budget.build_cpus, cpu_list("0-3,8-11")?);
+        assert_eq!(budget.reserved_core_cpus, cpu_list("4-7,12-15")?);
+        assert_eq!((budget.nix_jobs, budget.nix_cores), (4, 2));
+
+        let partial = select(cpu_list("1-7,10-15")?, &cores, true)?;
+        assert_eq!(partial.build_cpus, cpu_list("1-4,10-12")?);
+        let nested = select(partial.build_cpus.clone(), &cores, true)?;
+        assert_eq!(nested.build_cpus, partial.build_cpus);
+
+        let small = select(cpu_list("0-2,8-10")?, &cores[..3], true)?;
+        assert_eq!(small.build_cpus, cpu_list("0,8")?);
+        assert!(select(cpu_list("0,8")?, &cores[..1], true).is_err());
+        Ok(())
+    }
+
     /// Sparse SMT identities and inherited restrictions must never become dense CPU counts.
     #[test]
     fn physical_core_reservation_preserves_existing_cpu_restrictions() -> Result<()> {
         let cores = [cpu_list("2,10")?, cpu_list("4,12")?, cpu_list("7,15")?];
-        let budget = select(cpu_list("2,4,7,10,12,15")?, &cores)?;
+        let budget = select(cpu_list("2,4,7,10,12,15")?, &cores, false)?;
         assert_eq!(budget.build_cpus, cpu_list("2,4,10,12")?);
         assert_eq!(budget.reserved_core_cpus, cpu_list("7,15")?);
         assert_eq!((budget.nix_jobs, budget.nix_cores), (2, 2));
 
-        let nested = select(budget.build_cpus.clone(), &cores)?;
+        let nested = select(budget.build_cpus.clone(), &cores, false)?;
         assert_eq!(nested.build_cpus, budget.build_cpus);
         assert_eq!(nested.reserved_core_cpus, budget.reserved_core_cpus);
         assert_eq!((nested.nix_jobs, nested.nix_cores), (2, 2));
 
-        let partial = select(cpu_list("2,4,7")?, &cores)?;
+        let partial = select(cpu_list("2,4,7")?, &cores, false)?;
         assert_eq!(partial.build_cpus, cpu_list("2,4")?);
         assert_eq!((partial.nix_jobs, partial.nix_cores), (2, 1));
 
-        let one = select(cpu_list("2,10")?, &cores)?;
+        let one = select(cpu_list("2,10")?, &cores, false)?;
         assert_eq!((one.nix_jobs, one.nix_cores), (1, 2));
 
-        assert!(select(cpu_list("2,10")?, &[cpu_list("2,10")?]).is_err());
-        assert!(select(cpu_list("2,10")?, &[cpu_list("2,10")?, cpu_list("10,12")?]).is_err());
-        assert!(select(cpu_list("1")?, &cores).is_err());
+        assert!(select(cpu_list("2,10")?, &[cpu_list("2,10")?], false).is_err());
+        assert!(
+            select(
+                cpu_list("2,10")?,
+                &[cpu_list("2,10")?, cpu_list("10,12")?],
+                false
+            )
+            .is_err()
+        );
+        assert!(select(cpu_list("1")?, &cores, false).is_err());
         Ok(())
     }
 

@@ -136,6 +136,15 @@ or a new instance, so rebuilding cannot silently replace a development disk.
 Image build output is retained in the instance's log directory. Ordinary updates
 use the `qemu-lab` release profile through the existing reviewed deployment path.
 
+Start the lab before launching concurrent builds. While an Airlock lab monitor
+is listening, the root Makefile runs Cargo and Nix builds with up to four
+physical cores left free, including their SMT siblings. At least one core
+remains available to the build. Existing affinity limits are respected.
+The selection is recorded in `$AIRLOCK_LOG_DIR/build-cpu-budget.json`.
+For a direct build use `airlock-dev build-budget --lab -- cargo build …`.
+Already running builds and unrelated programs keep their original affinity.
+For deployment benchmarks, keep the workstation idle if possible.
+
 To measure a reviewed update, submit it normally from usr-assistant and follow
 the returned job from the workstation with `airlock-dev qemu-lab --instance NAME
 measure --request-id JOB --revision COMMIT`. Specify each expected `--changed VM`
@@ -244,9 +253,16 @@ Measure a fresh first plan to establish the end-to-end saving.
 
 During the second serial replay, native `sys-firewall` stopped when client
 discovery timed out. The XenStore `backend/vif` directory lookup took 816 ms
-against a 500 ms deadline. The cause of the delay is unresolved. Starting
+against a 500 ms deadline. Starting
 `sys-firewall` through Qubes restored readiness and the existing deployment
 passed verification. Check firewall liveness alongside timings on future runs.
+
+On the eight-core workstation an unrestricted host build also reproduced
+the stop without storage replay. Reserving one core still left a 1.35 s gap
+in dom0 sampling during compilation. With four cores free the largest sampling
+gaps during the two builds were 82 ms and 150 ms. These observations support
+limiting competing builds in the nested lab. They do not establish a bound on
+XenStore latency or predict behavior on physical hardware.
 
 The Hermit cutover profiles keep `usr-assistant`, `sys-ctrl` and the development
 UpdatesProxy on Linux `sys-firewall-old`. Native `sys-firewall` is the default

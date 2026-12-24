@@ -85,6 +85,7 @@ prerequisite:
                     "--dry-run",
                     goal,
                     "AIRLOCK_IMAGE_BUILD_LIMITED=0",
+                    "LAB_FLAG=",
                 ])
                 .arg(format!(
                     "AIRLOCK_DEV={dev} --repository-root {root}",
@@ -112,6 +113,52 @@ prerequisite:
         None,
     )?;
     assert_eq!(output.status.code(), Some(23));
+    Ok(())
+}
+
+/// Exercise the real Make entry points without starting QEMU or compiling a
+/// second workspace. The Cargo peer reports its inherited kernel CPU mask.
+#[test]
+fn lab_builds_limit_the_compiler_and_restore_ordinary_builds() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let tools = fixture.path().join("tools");
+    fs::create_dir(&tools)?;
+    airlock_tests::process::peer_link(&tools, "cargo")?;
+    let mut paths = vec![tools];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").context("PATH")?,
+    ));
+    let logs = fixture.path().join("logs");
+    let record = fixture.path().join("cargo.json");
+    let dev = binary("AIRLOCK_DEV_BIN", "airlock-dev");
+    let invoke = |target: &str, flag: &str| -> Result<Value> {
+        let result = run(
+            Command::new("make")
+                .current_dir(common::root())
+                .args(["--no-print-directory", target, flag])
+                .env("AIRLOCK_DEV_BIN", &dev)
+                .env("AIRLOCK_LOG_DIR", &logs)
+                .env("PATH", std::env::join_paths(&paths)?)
+                .env("AIRLOCK_TEST_CPU_BOOTSTRAP_RECORD", &record),
+            None,
+        )?;
+        assert!(!result.status.success());
+        let observed = serde_json::from_slice::<Value>(&fs::read(&record)?)?;
+        fs::remove_file(&record)?;
+        Ok(observed["cpus"].clone())
+    };
+
+    let limited = invoke("ctrl-build", "LAB_FLAG=--lab")?;
+    let budget: Value = serde_json::from_slice(&fs::read(logs.join("build-cpu-budget.json"))?)?;
+    assert_eq!(limited, budget["build_cpus"]);
+    assert_eq!(
+        invoke("native-integration-build", "LAB_FLAG=--lab")?,
+        limited
+    );
+    assert_eq!(
+        invoke("dev-tools-build", "LAB_FLAG=")?,
+        budget["inherited_cpus"]
+    );
     Ok(())
 }
 
