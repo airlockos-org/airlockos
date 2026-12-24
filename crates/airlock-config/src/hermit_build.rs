@@ -11,7 +11,7 @@ use rusix::{
 };
 
 /// Reviewed integration including native networking, secure entropy and Linux checksum support.
-pub(crate) const INTEGRATION_REVISION: &str = "3e7fa593380e8044c73e2a3cadc8a9f58775e91e";
+pub(crate) const INTEGRATION_REVISION: &str = "792feca8e47c920b89fff91f41b8cea1eb29b83e";
 
 /// Portable integration identity; local overrides must preserve its exact Git revision.
 pub(crate) fn input() -> NixValue {

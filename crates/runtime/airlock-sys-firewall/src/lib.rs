@@ -15,5 +15,8 @@ static HEAP: airlock_bounded_heap::FixedHeap<
 #[cfg(target_os = "hermit")]
 mod console;
 
+#[cfg(any(target_os = "hermit", test))]
+mod discovery;
+
 #[cfg(target_os = "hermit")]
 pub mod service;

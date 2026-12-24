@@ -30,7 +30,7 @@ pub const SOURCES: &[GitSource] = &[
     GitSource {
         alias: "xen-transport",
         repository: "https://github.com/airlockos-org/hermit-xen",
-        revision: "3e7fa593380e8044c73e2a3cadc8a9f58775e91e",
-        hash: "sha256-hl+CC4ZdgsD0VrysjQ9GGkVTm5+cP6Bd+iVtU8x9HXc=",
+        revision: "792feca8e47c920b89fff91f41b8cea1eb29b83e",
+        hash: "sha256-uZvWEFYroYzg7qIDBzdbxzXawNGVtTgRt3ei8myc3G4=",
     },
 ];

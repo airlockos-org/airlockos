@@ -253,7 +253,7 @@ Measure a fresh first plan to establish the end-to-end saving.
 
 During the second serial replay, native `sys-firewall` stopped when client
 discovery timed out. The XenStore `backend/vif` directory lookup took 816 ms
-against a 500 ms deadline. Starting
+against the original 500 ms deadline. Starting
 `sys-firewall` through Qubes restored readiness and the existing deployment
 passed verification. Check firewall liveness alongside timings on future runs.
 
@@ -264,19 +264,18 @@ gaps during the two builds were 82 ms and 150 ms. These observations support
 limiting competing builds in the nested lab. They do not establish a bound on
 XenStore latency or predict behavior on physical hardware.
 
-When diagnosing a discovery timeout, check both the firewall deadline and
-Hermit's independent 500 ms XenStore read cap. A transport timeout leaves the
-connection unusable for the rest of that boot. Never retry on that stream or
-treat a timeout as an empty client list. If `sys-net` has stayed up, a stopped
-firewall needs a fresh Qubes start. Check that existing clients regain access
-and that revoked traffic remains blocked before declaring recovery.
+Client discovery now allows two seconds for one `backend/vif` directory
+request. Check both the firewall deadline and Hermit's directory cap when
+diagnosing a timeout. Value reads and watch polling retain their 500 ms
+limits. Forwarding pauses during the lookup. A reply that returns too late
+stops the firewall, even if the last byte arrived in time. An incomplete
+QubesDB record has its own two-second limit that includes time already spent
+waiting before discovery began.
 
-For a longer discovery deadline experiment, inject delays both while waiting
-for the reply and after the last byte arrives. A successful read can return
-late if the guest was descheduled after the final deadline check. Check elapsed
-time again on return and exercise a policy change during the stall. QubesDB
-enforces its own two-second deadline on an incomplete record, including time
-already spent waiting before discovery began.
+A XenStore transport timeout leaves the connection unusable for that boot.
+Never retry on that stream or treat a timeout as an empty client list. If
+`sys-net` has stayed up, a stopped firewall needs a fresh Qubes start. Check
+that existing clients regain access and revoked traffic remains blocked.
 
 The Hermit cutover profiles keep `usr-assistant`, `sys-ctrl` and the development
 UpdatesProxy on Linux `sys-firewall-old`. Native `sys-firewall` is the default

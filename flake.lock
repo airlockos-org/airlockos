@@ -193,15 +193,15 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1793838700,
-        "narHash": "sha256-hl+CC4ZdgsD0VrysjQ9GGkVTm5+cP6Bd+iVtU8x9HXc=",
-        "rev": "3e7fa593380e8044c73e2a3cadc8a9f58775e91e",
+        "lastModified": 1798097698,
+        "narHash": "sha256-uZvWEFYroYzg7qIDBzdbxzXawNGVtTgRt3ei8myc3G4=",
+        "rev": "792feca8e47c920b89fff91f41b8cea1eb29b83e",
         "submodules": true,
         "type": "git",
         "url": "https://github.com/airlockos-org/hermit-xen"
       },
       "original": {
-        "rev": "3e7fa593380e8044c73e2a3cadc8a9f58775e91e",
+        "rev": "792feca8e47c920b89fff91f41b8cea1eb29b83e",
         "submodules": true,
         "type": "git",
         "url": "https://github.com/airlockos-org/hermit-xen"

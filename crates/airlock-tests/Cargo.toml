@@ -42,7 +42,7 @@ airlock-deployment-core = { path = "../airlock-common/deployment" }
 airlock-clipboard-core = { path = "../airlock-common/clipboard" }
 airlock-sys-clipboard = { path = "../runtime/airlock-sys-clipboard" }
 airlock-machine-core = { path = "../airlock-common/machine" }
-xen-transport = { git = "https://github.com/airlockos-org/hermit-xen", rev = "3e7fa593380e8044c73e2a3cadc8a9f58775e91e", features = ["linux"] }
+xen-transport = { git = "https://github.com/airlockos-org/hermit-xen", rev = "792feca8e47c920b89fff91f41b8cea1eb29b83e", features = ["linux"] }
 
 [dev-dependencies]
 airlock-boot-core = { path = "../airlock-common/boot", features = ["linux"] }

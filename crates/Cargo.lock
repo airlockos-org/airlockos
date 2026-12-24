@@ -5194,7 +5194,7 @@ checksum = "213b7324336b53d2414b2db8537e56544d981803139155afa84f76eeebb7a546"
 [[package]]
 name = "xen-transport"
 version = "0.1.0"
-source = "git+https://github.com/airlockos-org/hermit-xen?rev=3e7fa593380e8044c73e2a3cadc8a9f58775e91e#3e7fa593380e8044c73e2a3cadc8a9f58775e91e"
+source = "git+https://github.com/airlockos-org/hermit-xen?rev=792feca8e47c920b89fff91f41b8cea1eb29b83e#792feca8e47c920b89fff91f41b8cea1eb29b83e"
 dependencies = [
  "libc",
  "log",

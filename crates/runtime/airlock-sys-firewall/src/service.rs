@@ -186,10 +186,22 @@ pub fn run(challenge: Challenge, seed: [u8; 32]) -> Result<(), Error> {
                 source,
             })?;
         if hint || now >= discovery_at {
-            discover(&mut clients, &mut engine, &mut scratch, now)?;
-            discovery_at = now.saturating_add(1_000_000_000);
+            discover(&mut clients, &mut engine, &mut scratch)?;
+            let completed = endpoint::now_ns();
+            discovery_at = completed.saturating_add(1_000_000_000);
+            // After a stall, service shutdown and pending policy updates before
+            // packet work. Per-packet permits still require a live, drained view.
+            if completed.saturating_sub(now) >= CONTROL_TIMEOUT_NS {
+                continue;
+            }
         }
-        service_clients(&mut clients, &mut control, &mut engine, &mut scratch, now)?;
+        service_clients(
+            &mut clients,
+            &mut control,
+            &mut engine,
+            &mut scratch,
+            endpoint::now_ns(),
+        )?;
         service_upstream(
             &mut upstream,
             &mut control,
@@ -659,19 +671,19 @@ fn discover(
     clients: &mut Vec<Client>,
     engine: &mut Engine,
     scratch: &mut [u8; 4096],
-    now: u64,
 ) -> Result<(), Error> {
-    let deadline = endpoint::now_ns().saturating_add(CONTROL_TIMEOUT_NS);
-    let length = match store::directory("backend/vif", scratch, deadline) {
-        Ok(length) => length,
-        Err(xen_transport::Error::Platform(-2)) => 0,
-        Err(source) => {
-            return Err(Error::Transport {
-                operation: "discover_clients",
-                source,
-            });
-        }
-    };
+    let (length, now) = crate::discovery::read(
+        endpoint::now_ns,
+        |deadline| match store::directory("backend/vif", scratch, deadline) {
+            Err(xen_transport::Error::Platform(-2)) => Ok(0),
+            result => result,
+        },
+        xen_transport::Error::Timeout,
+    )
+    .map_err(|source| Error::Transport {
+        operation: "discover_clients",
+        source,
+    })?;
     let peers =
         airlock_qubes_network::backend::peers(&scratch[..length]).ok_or(Error::Discovery)?;
     let mut index = 0;

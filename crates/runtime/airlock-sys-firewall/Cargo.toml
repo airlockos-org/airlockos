@@ -22,7 +22,7 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "hermit")'.dependencies]
 hermit = { git = "https://github.com/hermit-os/hermit-rs", rev = "e9dc6784ad1a2dc6d18c6819ee51198cab9fb78a", default-features = false, features = ["pvh", "fsgsbase", "kernel-stack"] }
-xen-transport = { git = "https://github.com/airlockos-org/hermit-xen", rev = "3e7fa593380e8044c73e2a3cadc8a9f58775e91e", features = ["hermit"] }
+xen-transport = { git = "https://github.com/airlockos-org/hermit-xen", rev = "792feca8e47c920b89fff91f41b8cea1eb29b83e", features = ["hermit"] }
 
 [[bin]]
 name = "sys-firewall"
