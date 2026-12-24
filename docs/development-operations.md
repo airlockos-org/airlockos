@@ -205,6 +205,71 @@ activate and verify the guest system, and retain storage until dom0 confirms
 detachment. A busy mount requires deferring removal or restarting the VM.
 Restoring the old profile alone cannot revoke access to attached bytes.
 
+**Nested Xen profile rehearsal.** Two Cargo examples exercise one live
+change per boot on a disposable copy of a verified `qemu-lab` machine.
+The installed coordinator still uses its normal restart path. The examples
+add no privileged service, approval route or persistent guest selection.
+
+Build from the prepared desktop shell. Use a guest with a system change
+between the completed machine release and its recorded predecessor.
+
+```sh
+cargo build --locked --manifest-path crates/Cargo.toml -p airlock-dom0-storage \
+  --features live-store-lab --example live_store_index
+cargo build --locked --manifest-path crates/Cargo.toml -p airlock-vm-init \
+  --target x86_64-unknown-linux-musl --example live_store_switch
+```
+
+1. Save dom0 verification, both machine fingerprints, the live Xen disk list,
+   domain ID, guest boot ID and a long-lived process identity. In nested
+   dom0 run `live_store_index usr-home OUTPUT` with a fresh directory under
+   root-only scratch space. It checks the journal and releases, replays only
+   the guest system and store edits, compares retained admissions and indexes
+   new objects at their original offsets. A changed root, kernel, account,
+   Qubes declaration or conflicting shared object stops the rehearsal.
+2. Keep the lab idle between preparation and cleanup. Check the reported
+   target generation against the previous release. Use the normal storage
+   pool `attach-blob-view` for that guest's runtime namespace and generation.
+   Keep the boot disks untouched. With both extra slots vacant, attach
+   `index.erofs` via a read-only loop as `xvdg` and the returned filtered
+   mapper as `xvdh`, both live-only, read-only Xen disks. Never export a pool
+   segment. The index covers additions only. The raw data disk exposes the
+   complete target guest closure. Pool bytes are shared across VMs while
+   each VM gets its own mapping.
+3. Put the static guest example and the matching `before`, `added`, `boot`
+   and `target` files in a private root-owned directory under guest `/run`.
+   Run there with no arguments first. Check the dry activation plan and
+   restoration of the original mount. Run `live_store_switch --test hello`
+   as a transient system service in the same directory after the initiating
+   qrexec login ends. Choose a binary whose profile membership changes.
+   A temporary root login without a user bus caused NixOS user activation
+   to fail with exit 4 even though the system profile moved.
+4. Require two successful test activations, both expected system paths,
+   changed and restored package membership, unchanged VM and process
+   identities, and a healthy guest. On failure or a busy store, retain
+   both disks until normal guest shutdown. Check that Xen has released
+   them before removing the loop and calling `detach-blob-view` for the
+   target. Verify the removal receipt, restart the guest on its boot
+   disks and compare dom0 verification with the saved baseline.
+
+On 2026-12-24 the lab ran machine revision `ea18747b`. Dom0 prepared
+the two indexes in sequence, then both guests activated concurrently.
+Each index contained 15 objects and occupied about 1.9 MiB. The added
+paths differed between guests. These individual phase timings exclude
+builds, approval, admission, device attachment and final cleanup.
+
+| Guest and profile change | Prepare index | Publish view | Activate predecessor | Restore selected profile |
+| --- | ---: | ---: | ---: | ---: |
+| usr-home, remove then restore hello | 1.07 s | 5.3 ms | 1.33 s | 0.73 s |
+| usr-work, remove then restore tree | 1.06 s | 7.7 ms | 1.30 s | 0.73 s |
+
+Both VMs kept their boot IDs, qrexec agents and a pre-existing sleep process.
+NixOS re-executed systemd and reloaded D-Bus. Both mounts stayed busy
+after profile restoration. Normal shutdown released the disks and the
+restarted guests verified against the original machine selection. Production
+integration still needs ownership of these pins across crashes and repeated
+updates, plus a restart whenever access to old bytes must end immediately.
+
 **Deployment observations on 2026-12-23** used disposable QEMU/KVM labs with
 8 vCPUs and 32 GiB of RAM. These are individual runs. Repeat them on the
 target hardware before setting performance budgets.
