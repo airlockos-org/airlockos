@@ -264,6 +264,20 @@ gaps during the two builds were 82 ms and 150 ms. These observations support
 limiting competing builds in the nested lab. They do not establish a bound on
 XenStore latency or predict behavior on physical hardware.
 
+When diagnosing a discovery timeout, check both the firewall deadline and
+Hermit's independent 500 ms XenStore read cap. A transport timeout leaves the
+connection unusable for the rest of that boot. Never retry on that stream or
+treat a timeout as an empty client list. If `sys-net` has stayed up, a stopped
+firewall needs a fresh Qubes start. Check that existing clients regain access
+and that revoked traffic remains blocked before declaring recovery.
+
+For a longer discovery deadline experiment, inject delays both while waiting
+for the reply and after the last byte arrives. A successful read can return
+late if the guest was descheduled after the final deadline check. Check elapsed
+time again on return and exercise a policy change during the stall. QubesDB
+enforces its own two-second deadline on an incomplete record, including time
+already spent waiting before discovery began.
+
 The Hermit cutover profiles keep `usr-assistant`, `sys-ctrl` and the development
 UpdatesProxy on Linux `sys-firewall-old`. Native `sys-firewall` is the default
 for reviewed application clients. Both paths share `sys-net`. After restarting
