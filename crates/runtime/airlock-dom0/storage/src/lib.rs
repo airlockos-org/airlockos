@@ -132,6 +132,9 @@ mod records;
 
 mod views;
 
+#[cfg(feature = "live-store-lab")]
+pub use views::increment;
+
 pub use airlock_deployment_core::attachment::runtime_namespace;
 
 pub use cli::{Command, DaemonAction, DaemonCommand, execute};

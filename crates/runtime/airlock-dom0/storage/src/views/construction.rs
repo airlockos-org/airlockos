@@ -2,9 +2,9 @@
 
 use super::*;
 
-fn build_live_index(
+pub(super) fn build_live_index<'a>(
     root: &Path,
-    placements: &BlobMap,
+    objects: impl IntoIterator<Item = &'a MapExtent>,
     count: usize,
     temporary_metadata: &Path,
 ) -> Result<usize> {
@@ -18,7 +18,7 @@ fn build_live_index(
         let mut archive = tar::Builder::new(std::io::BufWriter::new(source.as_file_mut()));
         let mut indexing =
             airlock_nix_core::runtime::progress::Span::start("assembling_file_index");
-        for (completed, item) in placements.extents.iter().enumerate() {
+        for (completed, item) in objects.into_iter().enumerate() {
             let mut metrics = airlock_nix_core::runtime::progress::Metrics::default();
             metrics.objects_completed = Some(completed as u64);
             metrics.objects_total = Some(count as u64);
@@ -267,7 +267,12 @@ fn index(request: &ViewRequest<'_>, files: &ViewFiles, placements: &BlobMap) -> 
     } else {
         (
             None,
-            build_live_index(request.root, placements, paths.len(), &temporary_metadata)?,
+            build_live_index(
+                request.root,
+                &placements.extents,
+                paths.len(),
+                &temporary_metadata,
+            )?,
         )
     };
 

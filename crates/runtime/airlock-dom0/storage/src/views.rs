@@ -626,7 +626,10 @@ pub(super) fn verify(root: &Path, binding: &ViewBinding) -> Result<Vec<MapExtent
     Ok(extents)
 }
 
-fn verify_fragments(root: &Path, extents: &[MapExtent]) -> Result<()> {
+fn verify_fragments<'a>(
+    root: &Path,
+    extents: impl IntoIterator<Item = &'a MapExtent>,
+) -> Result<()> {
     for item in extents {
         let fragment: segments::FragmentRecord =
             read(&segments::object_metadata(root, &item.object)?)?;
@@ -786,6 +789,9 @@ impl ViewFiles {
 }
 
 mod construction;
+
+#[cfg(feature = "live-store-lab")]
+pub mod increment;
 
 fn references(order: &[String]) -> String {
     let mut bytes = order.join("\n");

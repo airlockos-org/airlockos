@@ -9,6 +9,7 @@ description = "Airlock dom0 storage engine, image handoff and Qubes volume callb
 
 [features]
 default = []
+live-store-lab = []
 qubes = ["dep:airlock-qubes"]
 
 [dependencies]
@@ -32,3 +33,7 @@ sha2 = "0.10"
 tar = "0.4"
 tempfile = "3.0"
 time = { version = "0.3", default-features = false, features = ["formatting"] }
+
+[[example]]
+name = "live_store_index"
+required-features = ["live-store-lab"]

@@ -60,20 +60,7 @@ fn eligible(
             provenance.source_revision.as_str() == probe.source_revision.as_ref()
                 && provenance.lock_hash == probe.lock_hash
         })
-        && details.approval.as_ref().is_some_and(|approval| {
-            approval.approved_by == approved_by
-                && approval.source == probe.closure_source
-                && matches!(approval.transport, Some(AdmissionTransport::Qrexec))
-                && approval.diagnostics.is_empty()
-        })
-        && details
-            .verification
-            .as_ref()
-            .is_some_and(|result| result.status == CheckOutcome::Passed)
-        && manifest
-            .retention
-            .as_ref()
-            .is_some_and(|retention| retention.retain)
+        && manifest.retained_transfer(approved_by)
 }
 
 pub(super) fn reuse(

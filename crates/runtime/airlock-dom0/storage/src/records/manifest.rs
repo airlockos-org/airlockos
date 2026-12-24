@@ -6,6 +6,7 @@ pub(crate) use airlock_machine_core::model::StoreView;
 use airlock_deployment_core::retention::{Candidate, Generation, Pin};
 use airlock_machine_core::model::{GenerationApproval, GenerationProvenance, VerificationReport};
 use airlock_nix_core::{
+    admission::AdmissionTransport,
     artifact::RootDescriptor,
     build_cache::{BuilderDescriptor, BuilderSeed},
     configuration::CheckOutcome,
@@ -189,6 +190,25 @@ pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 impl GenerationManifest {
+    /// Check the common retained-transfer evidence before matching a particular
+    /// offer or machine release. Local image admission does not satisfy this.
+    pub(crate) fn retained_transfer(&self, approved_by: &str) -> bool {
+        let details = &self.details;
+        details.approval.as_ref().is_some_and(|approval| {
+            approval.approved_by == approved_by
+                && Some(&approval.source) == self.store.source.as_ref()
+                && matches!(approval.transport, Some(AdmissionTransport::Qrexec))
+                && approval.diagnostics.is_empty()
+        }) && details
+            .verification
+            .as_ref()
+            .is_some_and(|result| result.status == CheckOutcome::Passed)
+            && self
+                .retention
+                .as_ref()
+                .is_some_and(|retention| retention.retain)
+    }
+
     /// Project the same observed generation and pin into advisory and locked retention decisions.
     pub(crate) fn retention_candidate(&self) -> Result<(Candidate, Pin)> {
         let retention = self.retention.as_ref().context("invalid retention pin")?;

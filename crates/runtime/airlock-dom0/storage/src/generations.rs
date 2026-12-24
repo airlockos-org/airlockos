@@ -114,7 +114,9 @@ mod local;
 pub(super) use local::{admit, admit_paths};
 
 /// Fresh admissions and subsequent observations use the same committed coordinates.
-fn storage_identity(manifest: &GenerationManifest) -> Result<crate::model::StorageIdentity> {
+pub(super) fn storage_identity(
+    manifest: &GenerationManifest,
+) -> Result<crate::model::StorageIdentity> {
     let view = &manifest.store;
     let details = &manifest.details;
     Ok(crate::model::StorageIdentity {
