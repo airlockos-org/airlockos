@@ -75,6 +75,8 @@ enum Action {
     },
     /// Operate a persistent Airlock desktop in the QEMU lab.
     QemuLab(nested::qemu_lab::Args),
+    /// Exercise shared read-only store updates in two disposable Linux guests.
+    LiveStoreLab(nested::qemu_lab::live_store::Options),
     /// Regenerate native application locks with Cargo, retaining pinned source versions.
     HermitLocks {
         /// Clean committed integration checkout supplying the kernel and stdlib lock.
@@ -173,6 +175,7 @@ fn execute(args: Args) -> Result<u8> {
         Action::UsbInstallLog { arguments } => install_log::run(&root, &arguments),
         Action::BuildPhase { stage, arguments } => install_log::phase(&stage, &arguments),
         Action::QemuLab(args) => nested::qemu_lab::execute(&root, args),
+        Action::LiveStoreLab(args) => nested::qemu_lab::live_store::run(args),
         Action::HermitLocks { integration } => hermit_locks::run(&root, &integration),
         Action::BuildBudget { lab, arguments } => build_budget::run(&arguments, lab),
         Action::Nested { command } => nested::execute(&root, command),

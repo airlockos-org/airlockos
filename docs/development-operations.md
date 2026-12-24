@@ -172,6 +172,39 @@ SSH orchestration and test evidence. Shell entry points pass arguments to that
 command. Warm tool sync is an explicit development override inside the disposable
 guest; it is separate from the reviewed deployment path.
 
+**Shared store experiment.** To isolate live store changes from the Xen and
+NixOS deployment paths, run `airlock-dev live-store-lab` on x86-64 NixOS.
+It boots two disposable Linux guests using the workstation's booted kernel,
+with no network or writable disks. Use a recent kernel with EROFS, OverlayFS
+and virtio PCI hotplug. The test uses the local Nix store for trusted package
+inputs. It needs QEMU, GNU tar, cpio, modprobe, module decompressors and
+`mkfs.erofs` with `--tar=i` support. Set `BUSYBOX` to a static BusyBox with
+`insmod` and install the `x86_64-unknown-linux-musl` Rust target. From the
+prepared development shell with `CARGO_TARGET_DIR` exported, run
+
+```sh
+cargo build --locked --manifest-path crates/Cargo.toml -p airlock-vm-init \
+  --target x86_64-unknown-linux-musl --example live_store_guest
+cargo build --locked --manifest-path crates/Cargo.toml -p airlock-dev --bin airlock-dev
+"$CARGO_TARGET_DIR/debug/airlock-dev" live-store-lab \
+  --guest "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/examples/live_store_guest" \
+  --busybox "$BUSYBOX" --package "$(command -v firefox)" --home-only "$(command -v rg)" --render
+```
+
+Both guests must report `AIRLOCK_LIVE_ACTIVE` before either rolls back.
+On 2026-12-24 they shared one 313-object increment, rendered a local page
+with Firefox 154.0.1 as UID 1000 and retained their private boot views.
+Only `home` received the extra ripgrep disk pair. Holding an executable open
+blocked unmount. After release both guests recovered their boot mounts and
+confirmed removal of the added disks.
+
+This tests one additive transition in a single mount namespace per guest.
+The lab trusts its own images and checks object names. Real deployment must
+bind the contents and each attachment to the approved machine generation,
+activate and verify the guest system, and retain storage until dom0 confirms
+detachment. A busy mount requires deferring removal or restarting the VM.
+Restoring the old profile alone cannot revoke access to attached bytes.
+
 **Deployment observations on 2026-12-23** used disposable QEMU/KVM labs with
 8 vCPUs and 32 GiB of RAM. These are individual runs. Repeat them on the
 target hardware before setting performance budgets.

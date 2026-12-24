@@ -14,11 +14,14 @@ pub(super) struct Monitor {
     input: BufReader<UnixStream>,
 }
 
-/// One command for the argument-free QMP operations used by the lab.
+/// Lifecycle commands omit arguments. Disk hotplug uses preconfigured lab drives.
 #[derive(Serialize)]
 struct CommandRequest<'a> {
     /// Exact QMP command name to execute.
     execute: &'a str,
+    // Only explicit device operations supply a payload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arguments: Option<serde_json::Value>,
 }
 
 /// Error classification and explanation returned by the QEMU monitor.
@@ -143,7 +146,38 @@ impl Monitor {
 
     /// Execute one argument-free lifecycle command, ignoring asynchronous event notifications.
     pub(super) fn command<T: DeserializeOwned>(&mut self, operation: &str) -> Result<T> {
-        serde_json::to_writer(self.input.get_mut(), &CommandRequest { execute: operation })?;
+        self.request(operation, None)
+    }
+
+    /// Connect a read-only drive already configured on the disposable QEMU command line.
+    pub(super) fn attach_drive(&mut self, id: &str) -> Result<()> {
+        self.request::<IgnoredAny>(
+            "device_add",
+            Some(serde_json::json!({
+                "driver": "virtio-blk-pci", "drive": id, "serial": id, "id": id
+            })),
+        )?;
+        Ok(())
+    }
+
+    /// Request unplug. Completion must be verified independently inside the guest.
+    pub(super) fn detach_drive(&mut self, id: &str) -> Result<()> {
+        self.request::<IgnoredAny>("device_del", Some(serde_json::json!({"id": id})))?;
+        Ok(())
+    }
+
+    fn request<T: DeserializeOwned>(
+        &mut self,
+        operation: &str,
+        arguments: Option<serde_json::Value>,
+    ) -> Result<T> {
+        serde_json::to_writer(
+            self.input.get_mut(),
+            &CommandRequest {
+                execute: operation,
+                arguments,
+            },
+        )?;
         self.input.get_mut().write_all(b"\n")?;
         let start = Instant::now();
         loop {

@@ -1,6 +1,7 @@
 //! Persistent QEMU lab desktops reuse the nested image builder and QEMU command.
 //! Only QEMU lifecycle and observation live here; guest behavior stays in Airlock services.
 
+pub(crate) mod live_store;
 mod measure;
 mod qmp;
 
