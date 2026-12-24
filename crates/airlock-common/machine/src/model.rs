@@ -402,14 +402,36 @@ pub struct Domain {
 impl Domain {
     /// Select an admitted Linux guest source while keeping the existing storage layout.
     pub fn update_linux_sources(&mut self, info: &GenerationInfo) -> Result<()> {
+        self.replace_linux_sources(&info.system, &info.closure_source, Some(&info.root_source))
+    }
+
+    /// Check the guest declaration by replaying only a system and store change.
+    /// This also accounts for the system token embedded in the kernel command
+    /// line. It does not authorize activation or compare machine-wide policy.
+    pub fn linux_system_change_only(&self, next: &Self) -> Result<bool> {
+        let system = &next.backend.system.source;
+        let store = &next.backend.nixos()?.store.source;
+        let mut projected = self.clone();
+        projected.replace_linux_sources(system, store, None)?;
+        Ok(system != &self.backend.system.source && projected == *next)
+    }
+
+    fn replace_linux_sources(
+        &mut self,
+        system: &StorePath,
+        store: &StoreArtifact,
+        root: Option<&StoreFile>,
+    ) -> Result<()> {
         let GuestBackend::Nixos(linux) = &mut self.backend.guest else {
             bail!("Hermit does not support Linux guest storage");
         };
         self.prefs
-            .rewrite_kernel_system(self.backend.system.source.as_str(), info.system.as_str())?;
-        self.backend.system.source = info.system.clone();
-        linux.root.source = info.root_source.clone();
-        linux.store.source = info.closure_source.clone();
+            .rewrite_kernel_system(self.backend.system.source.as_str(), system.as_str())?;
+        self.backend.system.source.clone_from(system);
+        linux.store.source.clone_from(store);
+        if let Some(root) = root {
+            linux.root.source.clone_from(root);
+        }
         Ok(())
     }
 

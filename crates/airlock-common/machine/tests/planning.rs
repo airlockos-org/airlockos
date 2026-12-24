@@ -628,3 +628,42 @@ fn policy_endpoints_protect_retirement_and_recovery_together() {
         }
     }
 }
+
+/// Only the NixOS system, closure and matching boot token may change together.
+#[test]
+fn guest_system_change_preserves_qubes_settings() {
+    use airlock_machine_core::model::Domain;
+
+    let mut prior =
+        serde_json::to_value(topology(&["usr-home"])).unwrap()["domains"]["usr-home"].take();
+    let system = prior["backend"]["system"]["source"].as_str().unwrap();
+    prior["prefs"] = json!({"kernelopts": format!("quiet airlock.system={system}")});
+    let base: Domain = serde_json::from_value(prior.clone()).unwrap();
+    assert!(!base.linux_system_change_only(&base).unwrap());
+
+    let system = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-next";
+    let mut next = prior;
+    next["backend"]["system"]["source"] = json!(system);
+    next["backend"]["store"]["source"] = json!(format!("{system}-store"));
+    let allowed = |raw| {
+        base.linux_system_change_only(&serde_json::from_value(raw).unwrap())
+            .unwrap()
+    };
+    assert!(!allowed(next.clone()));
+    next["prefs"]["kernelopts"] = json!(format!("quiet airlock.system={system}"));
+    assert!(allowed(next.clone()));
+    for (pointer, value) in [
+        ("/netvm", json!("sys-net")),
+        ("/backend/root/source", json!(format!("{system}/root.img"))),
+        ("/backend/kernel/name", json!("other")),
+        ("/backend/store/device", json!("/dev/xvdg")),
+        (
+            "/prefs/kernelopts",
+            json!(format!("debug airlock.system={system}")),
+        ),
+    ] {
+        let mut changed = next.clone();
+        *changed.pointer_mut(pointer).unwrap() = value;
+        assert!(!allowed(changed), "{pointer}");
+    }
+}
