@@ -249,7 +249,6 @@ took 56.3 and 67.0 s with serial publication, and 7.5 and 8.3 s with up to 16
 concurrent writers. The second pair reversed run order. Each replay checked
 all 7,002 stored extents and file indexes after timing. These isolated runs
 used unoptimized test binaries and excluded transfer and builder refresh.
-Measure a fresh first plan to establish the end-to-end saving.
 
 During the second serial replay, native `sys-firewall` stopped when client
 discovery timed out. The XenStore `backend/vif` directory lookup took 816 ms
@@ -298,6 +297,42 @@ renaming an existing Linux domain does not convert it to Hermit. Retain the
 previous image and its offline artifacts for deliberate rollback. Tailnet
 enrollment and physical-network acceptance remain separate from local QEMU
 validation.
+
+**Deployment retest on 2026-12-24.** One fresh 8-vCPU, 32 GiB QEMU/KVM lab
+ran `314baca0` with factory machine `7a8a7745`. Workstation image preparation
+took about 26½ minutes before boot. Plan times below come from the controller
+and include approval (9, 8 and 26 s respectively). Sign in to the graphical
+session before requesting approval. An earlier request before sign-in failed
+before building. Replanning before apply returned the same candidate and plan
+in all three cases. Apply times come from the lab observer and exclude reboot.
+
+| Scenario | First plan | Repeat plan | Apply outcome |
+| --- | ---: | ---: | --- |
+| Factory revision | 185 s | 10 s | Stopped after 90 s with `Qubes storage changed before installation`. Resume took 120 s and reboot took 188 s. |
+| Single-guest update to `usr-home` | 220 s | 22 s | Verified in 99 s. Only `usr-home` restarted, with a 57 s upper bound on its power interruption. |
+| Machine update to `usr-home` and `usr-work` | 172 s | 13 s | Reached reboot-required in 77 s. Before reboot the two power interruptions were bounded by 42 s and 54 s respectively. Reboot took another 209 s. |
+
+For the single-guest update, publishing the same 7,002 objects took 128 s
+including 43 s in `publishing_segment`, down from 221 s and 134 s on
+`5b39e593`. VM configuration rose from 21 s to 43 s. In both runs 588
+operations accounted for about 17–18 s of recorded execution time. The
+additional time between operations remains unexplained.
+
+The two-guest update kept `sys-ctrl` running until reboot. After both reboots
+dom0 verified the selected host and all 11 guest declarations. Both updated
+guests ran their new packages after reboot. Reboot timing ends when systemd
+reports running with `sys-ctrl` and `usr-assistant` up. In both shutdown logs
+`libvirt-guests` waited 60 s for a guest and reported a libxenlight shutdown
+failure, first for `usr-assistant` and then for `usr-work`. Native `sys-firewall`
+reported ready after the updates. Its gateway was unreachable in the lab.
+
+Repeat the unchanged machine plan **after reboot**. Both attempts here failed
+before apply with `published registration differs from request`. The saved
+registration and full Nix database dump were byte-identical (8,421 paths).
+Reconstructing `publication_registration` from the live roots, selected system
+and empty upper layer yielded only 1,390 paths. All retained entries matched.
+Check the publication inputs across boot before attributing this error to
+corruption. The running deployment still verified after both failed plans.
 
 ```sh
 make test-warm
