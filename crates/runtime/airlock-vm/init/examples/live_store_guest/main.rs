@@ -4,9 +4,9 @@
 #![forbid(unsafe_code)]
 
 mod render;
-mod view;
 
 use airlock_vm_init::StoreMount;
+use airlock_vm_init::live::{self, Inventory, Prepared, STORE, Switch};
 use rustix::{
     fs::CWD,
     mount::{MountFlags, MoveMountFlags, mount, move_mount},
@@ -18,7 +18,6 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
-use view::{Inventory, STORE, Switch};
 
 /// Make block device identities and the guest console available before loading drivers.
 fn setup() -> io::Result<()> {
@@ -140,7 +139,7 @@ fn run() -> io::Result<()> {
         STORE,
         MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
     )?;
-    let boot = view::current()?;
+    let boot = live::current()?;
     assert!(!Path::new(&app).try_exists()?);
     assert_eq!(private.is_empty(), extra.is_empty());
     assert_eq!(disk_count()?, 2);
@@ -153,8 +152,8 @@ fn run() -> io::Result<()> {
 
     let mut wrong = added.clone();
     wrong.pop_first();
-    assert!(Switch::publish(&base, &before, &[(&extension, &wrong)]).is_err());
-    assert_eq!(view::current()?, boot);
+    assert!(Prepared::new(base.metadata(), &before, &[(&extension, &wrong)]).is_err());
+    assert_eq!(live::current()?, boot);
     assert!(!Path::new(&app).try_exists()?);
 
     let private_mount = if extra.is_empty() {
@@ -167,9 +166,13 @@ fn run() -> io::Result<()> {
         additions.push((layer, &extra));
     }
     assert_eq!(disk_count()?, 2 + 2 * additions.len());
-    let switch = Switch::publish(&base, &before, &additions)?;
-    assert_ne!(view::current()?, boot);
-    assert!(Switch::publish(&base, &before, &additions).is_err());
+    let staged = Prepared::new(base.metadata(), &before, &additions)?;
+    let stale = Prepared::new(base.metadata(), &before, &additions)?;
+    assert_eq!(live::current()?, boot);
+    let switch = staged.publish()?;
+    assert!(stale.publish().is_err());
+    assert_ne!(live::current()?, boot);
+    assert!(Prepared::new(base.metadata(), &before, &additions).is_err());
     let names = fs::read_dir(STORE)?
         .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
         .collect::<io::Result<Inventory>>()?;
