@@ -8,18 +8,9 @@ use airlock_boot_core::store::{AcceptedStore, MountFacts, MountIo};
 use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
 use rustix::{
     fs::{CWD, StatVfsMountFlags, statvfs},
-    mount::{
-        FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags, fsconfig_create_exclusive,
-        fsconfig_set_flag, fsconfig_set_string, fsmount, fsopen, move_mount,
-    },
+    mount::{MoveMountFlags, move_mount},
 };
-use std::{
-    fs, io,
-    os::unix::fs::{FileTypeExt, MetadataExt},
-    path::Path,
-    process::Command,
-    time::Duration,
-};
+use std::{fs, io, os::unix::fs::MetadataExt, path::Path, process::Command, time::Duration};
 
 const STORE: &str = "/nix/store";
 
@@ -140,18 +131,6 @@ impl VerifiedBootStore<'_> {
     }
 }
 
-/// Ensure EROFS cannot interpret a regular file as one of the selected block devices.
-fn block_device(path: &str) -> io::Result<u64> {
-    let path = fs::canonicalize(path)?;
-    let device = fs::metadata(&path)?;
-    if !path.starts_with("/dev") || !device.file_type().is_block_device() {
-        return Err(io::Error::other(format!(
-            "expected a block device under /dev: {path:?}"
-        )));
-    }
-    Ok(device.rdev())
-}
-
 /// Follow Nix store symlinks, including links into other packages on the same store.
 fn executable_device(system: &str, program: &str) -> io::Result<u64> {
     let path = fs::canonicalize(Path::new(system).join(program))?;
@@ -177,26 +156,9 @@ impl MountIo for LinuxMount {
     type Error = io::Error;
 
     fn mount(&mut self, metadata: &str, data: &str, system: &str) -> io::Result<MountFacts> {
-        let source = block_device(metadata)?;
-        let blob = block_device(data)?;
-        if source == blob {
-            return Err(io::Error::other(
-                "store metadata and data resolve to the same device",
-            ));
-        }
-
-        let context = fsopen("erofs", FsOpenFlags::FSOPEN_CLOEXEC)?;
-        fsconfig_set_string(&context, "source", metadata)?;
-        fsconfig_set_string(&context, "device", data)?;
-        fsconfig_set_flag(&context, "ro")?;
-        fsconfig_create_exclusive(&context)?;
-        let tree = fsmount(
-            &context,
-            FsMountFlags::FSMOUNT_CLOEXEC,
-            MountAttrFlags::MOUNT_ATTR_RDONLY | MountAttrFlags::MOUNT_ATTR_NODEV,
-        )?;
+        let store = airlock_vm_init::StoreMount::open(metadata, data)?;
         move_mount(
-            &tree,
+            store.tree(),
             "",
             CWD,
             STORE,
@@ -205,8 +167,8 @@ impl MountIo for LinuxMount {
         self.attached = true;
 
         Ok(MountFacts {
-            metadata: source,
-            data: blob,
+            metadata: store.metadata(),
+            data: store.data(),
             mounted: fs::metadata(STORE)?.dev(),
             activate: executable_device(system, "activate")?,
             init: executable_device(system, "init")?,
