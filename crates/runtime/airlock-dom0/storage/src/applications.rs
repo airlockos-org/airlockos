@@ -175,6 +175,25 @@ impl Session {
     }
 }
 
+/// An interruption can leave the declaration pin just before creating or
+/// just after removing a session. Inspect only this personal VM's namespace.
+fn declarations(root: &Path, domain: &str) -> Result<Vec<GenerationId>> {
+    if !personal(domain) {
+        return Ok(Vec::new());
+    }
+    let directory = root.join("running").join(domain);
+    fs::pool_path(root, &directory)?;
+    let mut ids = Vec::new();
+    for generation in fs::children(&directory)? {
+        let path = generation.join(format!("{DECLARATION}.json"));
+        fs::pool_path(root, &path)?;
+        if path.try_exists()? {
+            ids.push(records::running::RunningRef::read(root, &path)?.generation);
+        }
+    }
+    Ok(ids)
+}
+
 /// Even a rollback to the original XML requires halted reconciliation if
 /// a live override is still present. Recheck under both locks during install.
 pub(crate) fn needs_reconciliation(root: &Path, domain: &str) -> Result<bool> {
@@ -182,7 +201,7 @@ pub(crate) fn needs_reconciliation(root: &Path, domain: &str) -> Result<bool> {
         return Ok(false);
     }
     let _guard = fs::PoolLock::acquire(&root.join("admission.lock"))?;
-    Ok(Session::read(root, domain)?.is_some())
+    Ok(Session::read(root, domain)?.is_some() || !declarations(root, domain)?.is_empty())
 }
 
 /// Bind configuration evidence to both the logical selection and Qubes' still
@@ -300,7 +319,9 @@ pub(crate) fn offline(root: &Path, domain: &str) -> Result<()> {
             path.parent()
                 .context("missing application state directory")?,
         )?;
-        records::running(root, domain, session.configured.get(), DECLARATION, false)?;
+    }
+    for id in declarations(root, domain)? {
+        records::running(root, domain, id.get(), DECLARATION, false)?;
     }
     Ok(())
 }
@@ -312,6 +333,35 @@ mod tests {
     /// Compact fixture generation numbers stay positive.
     fn generation(id: u64) -> GenerationId {
         id.try_into().unwrap()
+    }
+
+    /// A crash outside the session lifetime cannot strand a declaration or
+    /// let halted reconciliation release another volume or VM.
+    #[test]
+    fn offline_replays_declaration_retirement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let home = "usr-home-runtime-store";
+        let work = "usr-work-runtime-store";
+        for (domain, volume) in [(home, DECLARATION), (work, DECLARATION), (home, "store")] {
+            let path = records::running_path(root, domain, 7, volume)?;
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(
+                &path,
+                &serde_json::json!({
+                    "schema":"airlock.closure-store.running-ref.v1", "status":"running",
+                    "domain":domain, "generation":7, "volume":volume
+                }),
+                0o600,
+            )?;
+        }
+        assert!(needs_reconciliation(root, home)?);
+        offline(root, home)?;
+        offline(root, home)?;
+        assert!(!needs_reconciliation(root, home)?);
+        assert!(needs_reconciliation(root, work)?);
+        assert!(records::running_path(root, home, 7, "store")?.try_exists()?);
+        Ok(())
     }
 
     /// Keeping the original pair and earlier layers permits a rollback even at capacity.
