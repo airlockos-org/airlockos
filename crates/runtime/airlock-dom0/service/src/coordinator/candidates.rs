@@ -142,13 +142,20 @@ impl Coordinator {
     /// Admission is revision-specific. An unchanged guest can therefore acquire a
     /// new receipt even though planning correctly leaves its running VM alone.
     /// Preserve the selected storage and its actual provenance as a pair.
-    fn retain_unchanged_guests(
+    fn retain_unchanged_storage(
         &self,
         prepared: &mut Release,
         bindings: &mut BTreeMap<GuestName, GenerationBinding>,
     ) -> Result<()> {
         let baseline = self.baseline()?;
         baseline.trust()?;
+        // Only a trusted selection can supply the retained receipt. Live Nix
+        // roots after boot need not include every original builder seed.
+        prepared.manifest.host_pool = if baseline.manifest.host == prepared.manifest.host {
+            baseline.manifest.host_pool.clone()
+        } else {
+            None
+        };
         for (name, generation) in &mut prepared.manifest.staged_generations {
             let Some(&selected) = baseline.manifest.staged_generations.get(name) else {
                 continue;
@@ -262,7 +269,7 @@ impl Coordinator {
         for (name, generation) in &prepared.manifest.staged_generations {
             self.validate_generation(&prepared, name, *generation, false)?;
         }
-        self.retain_unchanged_guests(&mut prepared, &mut checked_receipts)?;
+        self.retain_unchanged_storage(&mut prepared, &mut checked_receipts)?;
         let mut manifest = prepared.manifest;
         r.recheck()?;
 
@@ -270,9 +277,14 @@ impl Coordinator {
             "preparation-{revision}",
             revision = r.manifest.revision
         ));
-        let mut host = airlock_nix_core::runtime::progress::phase("publishing_host_store", || {
-            self.store().publish_host(&r.manifest.host)
-        })?;
+        let mut host =
+            airlock_nix_core::runtime::progress::phase(
+                "publishing_host_store",
+                || match &manifest.host_pool {
+                    Some(expected) => self.store().validate_host(&manifest.host, expected),
+                    None => self.store().publish_host(&manifest.host),
+                },
+            )?;
         host.observation()?;
         ensure!(
             host.system == r.manifest.host,

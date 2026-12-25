@@ -2,7 +2,6 @@
 //! recovery must authorize a freshly observed plan before publishing an attempt.
 
 use super::*;
-use crate::store::HostReceiptExt;
 use airlock_deployment_core::{
     recovery::{Action, Mode, RecoveryDecision},
     storage::staging::persistence::PinnedGenerations,
@@ -60,11 +59,7 @@ impl Coordinator {
         }
 
         if let Some(expected) = &r.manifest.host_pool {
-            let actual = self.store().validate_host(&r.manifest.host)?;
-            ensure!(
-                expected.binding()? == actual.binding()?,
-                "prepared host view differs from release"
-            );
+            self.store().validate_host(&r.manifest.host, expected)?;
         }
         Ok(())
     }

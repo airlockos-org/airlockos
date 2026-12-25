@@ -3,10 +3,10 @@
 use crate::{
     model::{Backend, GenerationId, StorePath},
     process::Runner,
-    store::{CollectionReport, GenerationMatch, HostReceipt, runtime_namespace},
+    store::{CollectionReport, GenerationMatch, HostReceipt, HostReceiptExt, runtime_namespace},
 };
 use airlock_nix_core::identity::GuestName;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::de::DeserializeOwned;
 use std::{
     ffi::OsString,
@@ -242,12 +242,21 @@ impl<'a> Store<'a> {
     }
 
     /// Verify the already published host view and return its recorded identity.
-    pub(crate) fn validate_host(&self, system: &StorePath) -> Result<HostReceipt> {
-        self.json(
+    pub(crate) fn validate_host(
+        &self,
+        system: &StorePath,
+        expected: &HostReceipt,
+    ) -> Result<HostReceipt> {
+        let actual: HostReceipt = self.json(
             "host",
             &["validate", system.as_str()],
             Duration::from_secs(60),
-        )
+        )?;
+        ensure!(
+            &actual.system == system && expected.binding()? == actual.binding()?,
+            "prepared host view differs from release"
+        );
+        Ok(actual)
     }
 
     /// Install boot artifacts in the existing isolated host installation path.
