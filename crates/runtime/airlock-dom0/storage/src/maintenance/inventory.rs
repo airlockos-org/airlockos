@@ -137,6 +137,7 @@ impl Inventory {
     /// Check committed generation identities and preserve unfinished admissions separately.
     fn pool_sources(&mut self, root: &Path, keep: usize) -> Result<PoolSources> {
         let mut committed = Vec::new();
+        let mut running = Vec::new();
         let mut by_domain: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         for path in records::manifests(root)? {
             let manifest = inventory_manifest(root, &path)?;
@@ -147,11 +148,15 @@ impl Inventory {
                     .entry(domain.clone())
                     .or_default()
                     .push(generation);
+                let identity = || Generation {
+                    domain: domain.clone(),
+                    number: generation,
+                };
+                if crate::views::has_receipt(root, &manifest)? {
+                    running.push(identity());
+                }
                 committed.push(StoredGeneration {
-                    generation: Generation {
-                        domain: domain.clone(),
-                        number: generation,
-                    },
+                    generation: identity(),
                     retained: manifest
                         .retention
                         .as_ref()
@@ -212,7 +217,6 @@ impl Inventory {
             }
         }
 
-        let mut running = Vec::new();
         for (path, value) in records::running_refs(root)? {
             let g = Generation {
                 domain: value.domain,

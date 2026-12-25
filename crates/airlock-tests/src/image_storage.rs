@@ -31,11 +31,17 @@ pub(super) fn erofs(args: &[String]) -> Result<()> {
 }
 
 pub(super) fn mapper(fixture: &Path, args: &[String]) -> Result<()> {
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(fixture)?)?;
+    if let Some(name) = report["defer"].as_str()
+        && args == ["remove", "--deferred", name]
+    {
+        // Acknowledgement leaves the fixture's mapper in the next inventory.
+        return Ok(());
+    }
     ensure!(
         args.first().is_some_and(|arg| arg == "info"),
         "unexpected mapper mutation: {args:?}"
     );
-    let report: serde_json::Value = serde_json::from_slice(&fs::read(fixture)?)?;
     std::io::stdout().write_all(report["stdout"].as_str().unwrap_or("").as_bytes())?;
     std::io::stderr().write_all(report["stderr"].as_str().unwrap_or("").as_bytes())?;
     if report["signal"].as_bool() == Some(true) {

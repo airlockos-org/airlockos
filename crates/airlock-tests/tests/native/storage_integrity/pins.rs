@@ -4,6 +4,17 @@ use super::*;
 #[test]
 fn runtime_pins_survive_uncertain_observations_and_release_only_after_confirmed_absence()
 -> Result<()> {
+    check_runtime_pin(false)
+}
+
+/// An unselected guest view needs its manifest to derive the exact mapper during detach.
+#[test]
+fn guest_mapper_keeps_its_detach_inputs_until_reconciliation() -> Result<()> {
+    check_runtime_pin(true)
+}
+
+/// Exercise physical-only pins and named guest mappings against the same failure matrix.
+fn check_runtime_pin(guest: bool) -> Result<()> {
     let store = Store::new()?;
     // Seal every fragment so the runtime pin is the only remaining deletion barrier.
     let admitted = common::json(
@@ -16,7 +27,16 @@ fn runtime_pins_survive_uncertain_observations_and_release_only_after_confirmed_
     let pins: Vec<_> = map["extents"].as_array().unwrap().iter().map(|extent| json!({
         "segment_id": extent["segment_id"], "offset": extent["segment_offset"], "length": extent["length"],
     })).collect();
-    let name = "airlock-runtime-test";
+    let manifest = Path::new(admitted["manifest"].as_str().unwrap());
+    let record = read(manifest)?;
+    let name = if guest {
+        let hash = record["store"]["closure_hash"]
+            .as_str()
+            .context("missing closure")?;
+        format!("airlock-usr-home-runtime-store-1-{}", &hash[..16])
+    } else {
+        "airlock-runtime-test".to_owned()
+    };
     let reference = store.pool.join("runtime").join(format!("{name}.json"));
     fs::write(
         &reference,
@@ -66,7 +86,7 @@ fn runtime_pins_survive_uncertain_observations_and_release_only_after_confirmed_
                     .unwrap()
                     .is_empty()
             );
-            assert!(!Path::new(admitted["manifest"].as_str().unwrap()).exists());
+            assert_eq!(manifest.try_exists()?, guest);
             assert_eq!(fs::read(&reference)?, original_record);
             assert_eq!(snapshot(&store.pool.join("objects/segments"))?, physical);
         }
@@ -93,6 +113,54 @@ fn runtime_pins_survive_uncertain_observations_and_release_only_after_confirmed_
         &report,
         br#"{"stdout":"airlock-runtime-test-other|253|0\n"}"#,
     )?;
+    let detach = || -> Result<Value> {
+        let mut command = store.command(&[
+            "pool",
+            "detach-blob-view",
+            "--pool-root",
+            store.pool_text(),
+            "--domain",
+            "usr-home-runtime-store",
+            "--generation",
+            "1",
+        ]);
+        common::json(
+            command
+                .env("AIRLOCK_DMSETUP", &peer)
+                .env("AIRLOCK_TEST_MAPPER_REPORT", &report),
+            None,
+        )
+    };
+    if guest {
+        // This physical-only fixture lacks a verified guest owner. Absence
+        // alone must not authorize targeted detach to remove its receipt.
+        assert!(detach().is_err());
+        assert_eq!(fs::read(&reference)?, original_record);
+
+        // Reproduce a kernel that accepts deferred removal while one open
+        // handle keeps the mapper alive. Acknowledgement cannot release pins.
+        let mut owned = read(&reference)?;
+        owned["domain"] = record["domain"].clone();
+        owned["generation"] = record["generation"].clone();
+        owned["device"] = json!(format!("/dev/mapper/{name}"));
+        owned["blob_map"] = admitted["canonical_blob_map"].clone();
+        owned["updated_at"] = json!("fixture");
+        fs::write(&reference, serde_json::to_vec(&owned)?)?;
+        fs::write(
+            &report,
+            serde_json::to_vec(&json!({
+                "stdout": format!("{name}|253|0\n"), "defer":name,
+            }))?,
+        )?;
+        let pending = detach()?;
+        assert_eq!(pending["removed"], true);
+        assert_eq!(pending["released"], false);
+        assert_eq!(pending["runtime_ref_removed"], false);
+        assert_eq!(read(&reference)?["status"], "retiring");
+        invoke("gc")?;
+        assert!(manifest.try_exists()?);
+        fs::write(&report, br#"{"stdout":"No devices found\n"}"#)?;
+    }
     assert_eq!(
         invoke("recover")?["removed_runtime_refs"]
             .as_array()
@@ -101,6 +169,13 @@ fn runtime_pins_survive_uncertain_observations_and_release_only_after_confirmed_
         1
     );
     assert!(!reference.exists());
+    assert_eq!(manifest.try_exists()?, guest);
+    if guest {
+        let replay = detach()?;
+        assert_eq!(replay["released"], true);
+        assert_eq!(replay["removed"], false);
+        assert_eq!(replay["runtime_ref_removed"], false);
+    }
     assert!(
         invoke("recover")?["removed_runtime_refs"]
             .as_array()
@@ -119,6 +194,7 @@ fn runtime_pins_survive_uncertain_observations_and_release_only_after_confirmed_
             .unwrap()
             .is_empty()
     );
+    assert!(!manifest.try_exists()?);
     Ok(())
 }
 

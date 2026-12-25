@@ -40,7 +40,7 @@ impl Linux {
             self.mounted.pop();
         }
         while let Some(receipt) = self.attached.last() {
-            self.run(&[
+            let detach = self.run(&[
                 "pool",
                 "detach-blob-view",
                 "--pool-root",
@@ -50,6 +50,7 @@ impl Linux {
                 "--generation",
                 &receipt["generation"].to_string(),
             ])?;
+            ensure!(detach["released"] == true, "mapper removal deferred");
             self.attached.pop();
         }
         if let Ok(entries) = fs::read_dir(self.store.pool.join("objects/segments")) {
@@ -269,7 +270,7 @@ fn privileged_linux_storage() -> Result<()> {
     common::run(Command::new("umount").arg(&linux.mounted[0]), None)?.checked()?;
     linux.mounted.remove(0);
     let first = linux.attached[0].clone();
-    linux.run(&[
+    let detach = linux.run(&[
         "pool",
         "detach-blob-view",
         "--pool-root",
@@ -279,6 +280,7 @@ fn privileged_linux_storage() -> Result<()> {
         "--generation",
         &first["generation"].to_string(),
     ])?;
+    ensure!(detach["released"] == true, "first mapping still held");
     linux.attached.remove(0);
     assert_eq!(
         fs::read_to_string(

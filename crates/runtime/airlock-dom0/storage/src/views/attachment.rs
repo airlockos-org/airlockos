@@ -31,6 +31,33 @@ fn dm_name(domain: &str, generation: u64, closure: &str) -> String {
     )
 }
 
+/// A runtime mapping can outlive selection and the original running reference.
+/// Keep its manifest addressable until detach or recovery releases the receipt.
+/// The mapper name comes from committed inputs, never from parsing a device name.
+pub(crate) fn has_receipt(
+    root: &Path,
+    manifest: &records::manifest::GenerationManifest,
+) -> Result<bool> {
+    let Some(closure) = &manifest.store.closure_hash else {
+        // Only generations with a closure identity can be attached.
+        return Ok(false);
+    };
+    let name = dm_name(
+        &manifest.domain,
+        manifest.generation.get(),
+        closure.as_str(),
+    );
+    let path = root.join("runtime").join(format!("{name}.json"));
+    match std::fs::symlink_metadata(&path) {
+        Ok(item) => {
+            ensure!(item.is_file(), "invalid mapper receipt");
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn detach(name: &str, intent: Removal, before: impl FnOnce(Phase) -> Result<()>) -> Result<bool> {
     let observed = runtime::observe(name);
     ensure!(
@@ -206,6 +233,8 @@ pub(crate) struct Detachment<'a> {
     // Generation and mapper requested for removal.
     #[serde(flatten)]
     mapper: MapperReceipt<'a>,
+    // Verified final absence and completed runtime pin release, even on replay.
+    released: bool,
     // The kernel accepted removal, which can still be deferred.
     removed: bool,
     // Complete inventory confirmed absence and the existing pin was removed.
@@ -287,13 +316,20 @@ pub(crate) fn detach_generation<'a>(
         Phase::Retiring,
         ReleaseContext::Reconciliation,
     );
-    let runtime_ref_removed = request.is_some() && reference.try_exists()?;
+    let released = request.is_some();
+    let runtime_ref_removed = released && reference.try_exists()?;
     if let Some(request) = request {
+        // An absent mapper skips the removal callback. Still check ownership
+        // before relinquishing a receipt left by an interrupted detach.
+        if !removed && runtime_ref_removed {
+            WrittenReference::owned(root, name, domain, generation)?;
+        }
         runtime::release(request)?;
     }
     Ok(Detachment {
         schema: "airlock.closure-store.detach.v1",
         mapper,
+        released,
         removed,
         runtime_ref_removed,
     })

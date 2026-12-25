@@ -14,7 +14,7 @@ use airlock_nix_core::{
 };
 use anyhow::{Context, Result, ensure};
 use attachment::{IndexMapping, MapLabels};
-pub(super) use attachment::{attach, detach_generation};
+pub(super) use attachment::{attach, detach_generation, has_receipt};
 use mapping::{AttachedMap, Resolved};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
