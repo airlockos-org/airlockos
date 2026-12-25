@@ -2,11 +2,69 @@
 //! preparation, review, journal, staged generation and completion gates remain.
 
 use super::*;
-use crate::store::{applications, handoff};
+use crate::store::{HostReceiptExt, applications, handoff};
 use airlock_deployment_core::{
     boot::SelectedGeneration,
     storage::staging::{StagedGenerations, applications::Update},
 };
+
+/// Exhaustively classify the manifest independently of the topology check.
+/// New typed fields need an explicit decision. Opaque metadata must stay equal.
+fn compatible_manifest(before: &Manifest, after: &Manifest, stage: &[GuestName]) -> Result<bool> {
+    let Manifest {
+        schema,
+        profile,
+        host,
+        setup,
+        coordinator,
+        host_pool,
+        guest_transport,
+        guest_root_artifacts,
+        staged_generations,
+        trash_retention_days,
+        extra,
+        private_volume_copies,
+        retire_domains,
+        host_repair,
+        // The reviewed source and admission records can change. Their binding
+        // to these exact guests and artifacts is checked separately at admission.
+        revision: _,
+        lock_hash: _,
+        timestamp: _,
+        guest_provenance: _,
+        base_release: _,
+        source_release: _,
+        guest_admission: _,
+    } = after;
+
+    Ok(schema == &before.schema
+        && profile == &before.profile
+        && host == &before.host
+        && setup == &before.setup
+        && coordinator == &before.coordinator
+        && host_pool
+            .as_ref()
+            .map(HostReceiptExt::binding)
+            .transpose()?
+            == before
+                .host_pool
+                .as_ref()
+                .map(HostReceiptExt::binding)
+                .transpose()?
+        && guest_transport == &before.guest_transport
+        && guest_root_artifacts == &before.guest_root_artifacts
+        && trash_retention_days == &before.trash_retention_days
+        && extra == &before.extra
+        && private_volume_copies.is_empty()
+        && retire_domains.is_empty()
+        && host_repair.is_none()
+        && staged_generations
+            .keys()
+            .eq(before.staged_generations.keys())
+        && staged_generations.iter().all(|(name, id)| {
+            stage.contains(name) || before.staged_generations.get(name) == Some(id)
+        }))
+}
 
 impl Coordinator {
     /// Any mixed change or exhausted disk reservation retains the original restart plan.
@@ -21,18 +79,7 @@ impl Coordinator {
         };
         let a = &before.manifest;
         let b = &after.manifest;
-        if a.host != b.host
-            || b.host != state::host()?
-            || a.coordinator != b.coordinator
-            || a.guest_root_artifacts != b.guest_root_artifacts
-            || !b.private_volume_copies.is_empty()
-            || !b.retire_domains.is_empty()
-            || b.host_repair.is_some()
-            || a.staged_generations.keys().ne(b.staged_generations.keys())
-            || a.staged_generations.iter().any(|(name, id)| {
-                !plan.stage.contains(name) && b.staged_generations.get(name) != Some(id)
-            })
-        {
+        if !compatible_manifest(a, b, &plan.stage)? || b.host != state::host()? {
             return Ok(None);
         }
         for name in &plan.stage {
@@ -113,6 +160,49 @@ impl Coordinator {
             {
                 self.runner.application_feature(setting)?;
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A profile update may change provenance and its generation, while every
+    /// privileged program and the other VM's storage remain fixed in both directions.
+    #[test]
+    fn live_updates_preserve_privileged_programs_and_unrelated_resources() -> Result<()> {
+        let host = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-host";
+        let before: Manifest = serde_json::from_value(json!({
+            "schema":"airlock.machine-release.v1", "profile":"test", "host":host,
+            "setup":format!("{host}/bin/airlock-setup-config"),
+            "coordinator":format!("{host}/bin/airlock-dom0-service"),
+            "revision":"a".repeat(40), "lockHash":"b".repeat(64),
+            "stagedGenerations":{"usr-home":1,"usr-work":2}, "trashRetentionDays":30
+        }))?;
+        let stage = ["usr-home".parse::<GuestName>()?];
+        let mut after = before.clone();
+        after.revision = "c".repeat(40).parse()?;
+        after
+            .staged_generations
+            .insert(stage[0].clone(), 3_u64.try_into()?);
+        assert!(compatible_manifest(&before, &after, &stage)?);
+        assert!(compatible_manifest(&after, &before, &stage)?);
+        for (field, value) in [
+            ("setup", json!(format!("{host}/bin/other-setup"))),
+            ("coordinator", Value::Null),
+            ("stagedGenerations", json!({"usr-home":3,"usr-work":4})),
+            ("trashRetentionDays", json!(7)),
+            ("futureEffect", json!(true)),
+        ] {
+            let mut changed = serde_json::to_value(&after)?;
+            changed[field] = value;
+            let candidate = serde_json::from_value(changed)?;
+            assert!(
+                !compatible_manifest(&before, &candidate, &stage)?,
+                "{field}"
+            );
         }
         Ok(())
     }
