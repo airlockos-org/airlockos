@@ -108,14 +108,19 @@ pub(super) fn clean(repo: &Path) -> Result<()> {
 }
 
 /// Bind archive metadata and bundle contents before touching the existing checkout.
-fn import(request: &Request, revision: &GitRevision, lock: &LockHash) -> Result<SourceCheckout> {
+fn import(
+    request: &Request,
+    revision: &GitRevision,
+    lock: &LockHash,
+    input: impl Read,
+) -> Result<SourceCheckout> {
     private(&request.cache)?;
     private(&request.state)?;
     fs::create_dir_all(request.repo.parent().context("checkout parent")?)?;
     let temporary = tempfile::Builder::new()
         .prefix("import.")
         .tempdir_in(&request.cache)?;
-    let manifest = unpack(temporary.path())?;
+    let manifest = unpack(temporary.path(), input)?;
     ensure!(
         &manifest.revision == revision && &manifest.lock_hash == lock,
         "archive identity differs from requested source"
@@ -124,10 +129,21 @@ fn import(request: &Request, revision: &GitRevision, lock: &LockHash) -> Result<
     install(request, &staged, revision.as_str(), lock.as_str())
 }
 
-fn unpack(directory: &Path) -> Result<SourceBundleManifest> {
+/// Keep the lab transport's bounded archive on the same import path as a normal submission.
+#[cfg(feature = "worker-trial")]
+pub(super) fn import_job(request: &Request, source: &SourceIdentity, bytes: &[u8]) -> Result<()> {
+    let checkout = import(request, &source.revision, &source.lock_hash, bytes)?;
+    ensure!(
+        checkout.identity == *source && checkout.dirty_paths == 0,
+        "worker checkout mismatch"
+    );
+    Ok(())
+}
+
+fn unpack(directory: &Path, input: impl Read) -> Result<SourceBundleManifest> {
     let archive_path = directory.join("source.tar.gz");
     let copied = std::io::copy(
-        &mut std::io::stdin().lock().take(8 * 1024 * 1024 * 1024 + 1),
+        &mut input.take(8 * 1024 * 1024 * 1024 + 1),
         &mut File::create(&archive_path)?,
     )?;
     ensure!(
@@ -302,7 +318,15 @@ pub(super) fn execute(request: &Request, action: &Source) -> Result<()> {
         Source::Import {
             revision,
             lock_hash,
-        } => SourceStatus::new(&request.repo, Some(import(request, revision, lock_hash)?)),
+        } => SourceStatus::new(
+            &request.repo,
+            Some(import(
+                request,
+                revision,
+                lock_hash,
+                std::io::stdin().lock(),
+            )?),
+        ),
     };
     println!("{record}", record = serde_json::to_value(record)?);
     Ok(())

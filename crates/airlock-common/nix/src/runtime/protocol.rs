@@ -4,6 +4,8 @@ pub mod deployment;
 
 pub mod control;
 
+pub mod worker;
+
 use super::{Result, process, require};
 use crate::{
     identity::{GuestName, ReviewId, SourceIdentity},

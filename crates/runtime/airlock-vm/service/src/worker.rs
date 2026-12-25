@@ -24,6 +24,9 @@ mod build;
 
 mod source;
 
+#[cfg(feature = "worker-trial")]
+mod trial;
+
 /// Installed worker paths, supplied by machine configuration rather than remote payloads.
 #[derive(Args)]
 pub(crate) struct Request {
@@ -61,6 +64,12 @@ pub(crate) struct Request {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Serve a single temporary lab RPC with a dom0-selected registration.
+    #[cfg(feature = "worker-trial")]
+    Trial {
+        /// UUID supplied by the local launcher independently of the request.
+        instance: airlock_nix_core::identity::BootId,
+    },
     /// Read or import the committed machine checkout.
     Source {
         /// Read-only status or explicit archive import.
@@ -261,6 +270,8 @@ pub(crate) fn execute(mut request: Request) -> Result<()> {
         }
     }
     match &request.action {
+        #[cfg(feature = "worker-trial")]
+        Action::Trial { instance } => trial::run(&request, instance)?,
         Action::Source { action } => source::execute(&request, action)?,
         Action::Seed {
             archive,
