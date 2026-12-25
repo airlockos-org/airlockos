@@ -39,6 +39,12 @@ impl Coordinator {
             operation.authority == authorization.grant.authority(),
             "intent authority differs"
         );
+        if matches!(operation.authority, OperationAuthority::ReviewNotRequired) {
+            ensure!(
+                !review_required()?,
+                "deployment review exemption was revoked"
+            );
+        }
         ensure!(
             record.progress.phase == Phase::Preflight,
             "intent must precede activation"

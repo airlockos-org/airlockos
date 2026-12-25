@@ -2,6 +2,26 @@
 
 use super::*;
 
+pub(super) const REVIEW_POLICY: &str = "/etc/airlock/deployment-review.json";
+
+/// Only a deliberate opt-out from the installed, immutable NixOS configuration
+/// exempts a deployment. Missing configuration keeps review enabled, while an
+/// unreadable, mutable or unsupported policy cannot grant either mode.
+pub(crate) fn review_required() -> Result<bool> {
+    let path = Path::new(REVIEW_POLICY);
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    state::trusted(Path::new("/etc/airlock"))?;
+    match state::immutable_configuration::<String>(path)?.as_str() {
+        "required-v1" => Ok(true),
+        "exempt-v1" => Ok(false),
+        _ => bail!("unsupported deployment review policy"),
+    }
+}
+
 /// Constructed at the machine entry point, before any administrative preparation.
 pub(in crate::coordinator) struct Access(
     // True only after checking local root and the development-mode marker.
@@ -229,7 +249,7 @@ impl Coordinator {
         let binding = PlanBinding::new(plan_binding);
         let decision = if access.administrative() {
             Decision::Administrative
-        } else if !Path::new("/etc/airlock/review-required").try_exists()? {
+        } else if !review_required()? {
             Decision::ReviewNotRequired
         } else {
             return self.reviewed_authorization(release, baseline, plan, previous, binding);

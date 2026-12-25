@@ -96,8 +96,14 @@ fn metadata(context: &ModuleContext, cfg: &NixValue, engine: &NixValue) -> NixVa
         "environment": nix_record! {
             "systemPackages": NixValue::list([engine.clone()]),
             "etc": nix_record! {
-                "airlock/split-startup": when(guarded, marker.clone()),
-                "airlock/review-required": when(cfg.clone().select("userReview"), marker),
+                "airlock/split-startup": when(guarded, marker),
+                "airlock/deployment-review.json": nix_record! {
+                    "text": NixValue::builtin("toJSON").call(NixValue::if_else(
+                        cfg.clone().select("userReview"),
+                        "required-v1",
+                        "exempt-v1",
+                    )),
+                },
                 "airlock/machine-source.json": when(
                     source.clone().equals(NixValue::null()).equals(false),
                     nix_record! {

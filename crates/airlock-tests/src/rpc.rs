@@ -70,8 +70,8 @@ pub(super) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
                 config["fail"] = json!("review-control");
                 fs::write(root.join("config.json"), serde_json::to_vec(&config)?)?;
             }
-            if config["drop_review_marker"] == true {
-                fs::remove_file(root.join("etc/review-required"))?;
+            if config["drop_review_policy"] == true {
+                fs::remove_file(root.join("etc/deployment-review.json"))?;
             }
             let imported = config.get("imported_paths").cloned().unwrap_or_else(|| {
                 json!([format!(

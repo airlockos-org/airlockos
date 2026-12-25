@@ -54,6 +54,7 @@ pub(super) use dispatch::Dispatch;
 pub(crate) use execution::Configuring;
 pub(super) use policy::Access;
 use policy::Grant;
+pub(crate) use policy::review_required;
 use resources::EffectPlans;
 
 pub(super) struct CheckedAuthorization {

@@ -24,7 +24,7 @@ pub(super) fn configuration_requests() -> Result<()> {
     fs::write("/etc/airlock/dev-mode", "enabled")?;
     for administrative in [true, false] {
         if !administrative {
-            fs::remove_file("/etc/airlock/review-required")?;
+            exempt()?;
         }
         assert!(
             fixture
@@ -59,7 +59,7 @@ pub(super) fn configuration_requests() -> Result<()> {
         assert!(checked.grant.into_approval().is_none());
     }
     fs::remove_file("/etc/airlock/dev-mode")?;
-    fs::write("/etc/airlock/review-required", "")?;
+    fs::remove_file(policy::REVIEW_POLICY)?;
 
     let (record, checked) = fixture.intent_plan(None, "310", plan)?;
     let mut lock = MachineLock::acquire(

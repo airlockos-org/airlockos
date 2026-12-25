@@ -208,7 +208,6 @@ fn durable_handoff() -> Result<()> {
     }
     if std::env::var_os("AIRLOCK_DURABLE_TEST_NAMESPACE").is_some() {
         fs::create_dir_all("/etc/airlock")?;
-        fs::write("/etc/airlock/review-required", b"v1")?;
         return scenarios();
     }
     let temporary = tempfile::tempdir()?;
@@ -228,6 +227,12 @@ fn durable_handoff() -> Result<()> {
         "run make native-test-fixtures-build NATIVE_BUILD_PROFILE=dev before durable_handoff"
     );
     let store_view = tempfile::tempdir()?;
+    let exemption = store_view.path().join("fixture-review-exemption");
+    fs::write(&exemption, br#""exempt-v1""#)?;
+    fs::set_permissions(
+        &exemption,
+        std::os::unix::fs::PermissionsExt::from_mode(0o444),
+    )?;
     let host = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-durable-test-host";
     fs::create_dir(
         store_view
@@ -381,6 +386,12 @@ fn crash_worker(path: &Path) -> Result<()> {
         &json!({"selected": record.intent.release}),
     )?;
     std::process::exit(86);
+}
+
+/// Model an explicit exemption shipped in a root-owned read-only store object.
+fn exempt() -> Result<()> {
+    std::os::unix::fs::symlink("/nix/store/fixture-review-exemption", policy::REVIEW_POLICY)?;
+    Ok(())
 }
 
 /// Cover each distinct handoff boundary, ambiguity, repeated recovery and invalid authority.

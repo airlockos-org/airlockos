@@ -449,6 +449,8 @@ impl Coordinator {
         let live = self.runner.live_paths()?;
         #[derive(serde::Serialize)]
         struct PreparationState<'a> {
+            // An approval exemption must not cross a policy change.
+            review_required: bool,
             // Exact plan, source, target and baseline used for this attempt.
             plan_binding: String,
             // Currently selected release and transaction.
@@ -472,6 +474,7 @@ impl Coordinator {
             state::optional(&journal.intent_path())?,
         );
         Ok(state::digest_record(&PreparationState {
+            review_required: approval::review_required()?,
             plan_binding,
             selection: journal.selection()?,
             latest,

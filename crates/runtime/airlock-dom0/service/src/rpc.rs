@@ -86,6 +86,7 @@ mod transfer;
 mod build_cache;
 
 use crate::{
+    coordinator::approval::review_required,
     model::{
         ApprovalRecord, ApprovalStatus, MachineFailureKind, ReleasePath, ReviewControl,
         ReviewTarget,
@@ -398,15 +399,17 @@ fn message<T: DeserializeOwned>(input: &mut impl BufRead, limit: u64) -> Result<
     )?)
 }
 
-fn review_required() -> Result<bool> {
-    match fs::symlink_metadata("/etc/airlock/review-required") {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
-
 impl Receiver {
+    /// A request may span an import or policy switch. Never carry an exemption
+    /// across a change or downgrade a request that entered under review.
+    fn check_policy(&self) -> Result<()> {
+        ensure!(
+            review_required()? == self.review_required,
+            "deployment review policy changed"
+        );
+        Ok(())
+    }
+
     fn transfer_lock(&self, approval: Option<&ReviewId>) -> Result<OperationLock> {
         let root = self.state.join("rpc");
         crate::state::directory(&root)?;
@@ -439,6 +442,7 @@ impl Receiver {
         revision: &GitRevision,
         lock_hash: &LockHash,
     ) -> Result<Option<ApprovalRecord>> {
+        self.check_policy()?;
         if !self.review_required {
             return Ok(None);
         }
@@ -517,6 +521,7 @@ impl Receiver {
     }
 
     fn bind(&self, approval: Option<&ReviewId>, candidate: &ReleasePath) -> Result<()> {
+        self.check_policy()?;
         if self.review_required {
             let id = approval.context("source approval is required")?;
             let _: serde::de::IgnoredAny = self.engine_json(
@@ -534,6 +539,7 @@ impl Receiver {
         candidate: &ReleasePath,
         expected: &BaselineFingerprint,
     ) -> Result<DeploymentUnit> {
+        self.check_policy()?;
         Activation {
             program: engine,
             state: &self.state,

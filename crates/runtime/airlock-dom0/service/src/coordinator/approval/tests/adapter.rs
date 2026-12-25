@@ -126,7 +126,13 @@ pub(super) fn verified_adapter() -> Result<()> {
         Access::request(true)?,
     )?;
     fs::remove_file("/etc/airlock/dev-mode")?;
-    fs::remove_file("/etc/airlock/review-required")?;
+    assert!(policy::review_required()?);
+    fs::write(policy::REVIEW_POLICY, br#""exempt-v1""#)?;
+    assert!(policy::review_required().is_err());
+    fs::remove_file(policy::REVIEW_POLICY)?;
+    super::exempt()?;
+    let other = Fixture::new()?;
+    let (unpublished, grant) = other.intent(None, "201")?;
     fixture.coordinator.authorize(
         &fixture.release,
         &fixture.baseline,
@@ -134,7 +140,14 @@ pub(super) fn verified_adapter() -> Result<()> {
         None,
         Access::request(false)?,
     )?;
-    fs::write("/etc/airlock/review-required", "")?;
+    fs::remove_file(policy::REVIEW_POLICY)?;
+    assert!(
+        other
+            .coordinator
+            .publish_intent(&unpublished, grant)
+            .is_err_and(|error| error.to_string().contains("exemption was revoked"))
+    );
+    assert!(other.coordinator.journal().current()?.is_none());
 
     // The approved record cannot be exchanged under an already published token.
     let mut changed = record.clone();

@@ -44,6 +44,15 @@ impl Rpc {
         for name in ["machine/candidates/abc", "etc", "release", "view"] {
             fs::create_dir_all(peers.path(name))?;
         }
+        for mode in ["exempt-v1", "required-v1", "unknown"] {
+            let path = peers.path("view").join(mode);
+            fs::write(&path, serde_json::to_vec(mode)?)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o444))?;
+        }
+        symlink(
+            "/nix/store/exempt-v1",
+            peers.path("etc/deployment-review.json"),
+        )?;
         // Model the durable transport root published by machine-bind.
         fs::create_dir_all(peers.path("machine/roots"))?;
         symlink(&release, peers.path("machine/roots/pending-abc"))?;
@@ -90,9 +99,11 @@ impl Rpc {
         })
     }
 
-    /// Require source approval using the same protected marker as the installed receiver.
+    /// Select the immutable review policy through a NixOS-style generation link.
     fn protected(&mut self) -> Result<()> {
-        fs::write(self.peers.path("etc/review-required"), "")?;
+        let path = self.peers.path("etc/deployment-review.json");
+        fs::remove_file(&path)?;
+        symlink("/nix/store/required-v1", path)?;
         self.header["review_authorization"] = json!("e".repeat(64));
         Ok(())
     }
@@ -466,7 +477,43 @@ fn namespace_prepared_machine_apply_revalidates_every_binding() -> Result<()> {
     Ok(())
 }
 
-/// Revocation during transfer cannot be bypassed by changing review family or dropping the marker.
+/// Absence requires review. Invalid or mutable policy never authorizes import.
+#[test]
+#[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]
+fn namespace_review_exemption_requires_immutable_explicit_policy() -> Result<()> {
+    let rpc = Rpc::new()?;
+    let path = rpc.peers.path("etc/deployment-review.json");
+    fs::remove_file(&path)?;
+    let denied = rpc.transfer("prepare", false)?;
+    assert!(
+        denied.last().unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("source approval")
+    );
+    for target in ["unknown", "missing", "writable"] {
+        if target == "writable" {
+            fs::write(rpc.peers.path("view/writable"), br#""exempt-v1""#)?;
+        }
+        symlink(format!("/nix/store/{target}"), &path)?;
+        rpc.transfer("prepare", false)?;
+        fs::remove_file(&path)?;
+    }
+    assert!(rpc.peers.calls()?.is_empty());
+    let mut interrupted = Rpc::new()?;
+    interrupted.config["drop_review_policy"] = json!(true);
+    interrupted.transfer("prepare", false)?;
+    assert!(
+        !interrupted
+            .peers
+            .calls()?
+            .iter()
+            .any(|call| call["args"][0] == "admission-prepare")
+    );
+    Ok(())
+}
+
+/// Revocation during transfer cannot be bypassed by changing review family or dropping the policy.
 #[test]
 #[ignore = "requires explicitly prepared bubblewrap and unprivileged user namespaces"]
 fn namespace_transfer_rechecks_approval_before_admission() -> Result<()> {
@@ -475,7 +522,7 @@ fn namespace_transfer_rechecks_approval_before_admission() -> Result<()> {
         rpc.protected()?;
         rpc.config["revoke_after_import"] = json!(true);
         if action == "prepare" {
-            rpc.config["drop_review_marker"] = json!(true);
+            rpc.config["drop_review_policy"] = json!(true);
         }
         rpc.transfer(action, false)?;
         let calls = rpc.peers.calls()?;
