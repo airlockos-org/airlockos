@@ -276,13 +276,11 @@ pub fn files(mut command: Command, timeout: Duration, files: Files<'_>) -> Resul
     Ok(status)
 }
 
-/// Inherit all three streams for a duplex protocol owned by the child.
+/// Inherit stdin and stdout for a duplex protocol owned by the child.
+/// Stderr is inherited by default. The caller can redirect it for untrusted peers.
 /// The caller interprets its exit status without writing a second protocol response.
 pub fn stream(mut command: Command, timeout: Duration) -> Result<ExitStatus> {
-    command
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+    command.stdin(Stdio::inherit()).stdout(Stdio::inherit());
     supervise(|| {
         let child = OwnedChild::spawn(&mut command)?;
         wait(

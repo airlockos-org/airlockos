@@ -13,7 +13,11 @@ use std::{
 };
 
 /// Mirror the upstream Qubes block script for a dom0-owned immutable disk.
-pub(super) fn attachment(slot: &str, path: &Path) -> Result<String> {
+pub fn attachment(slot: &str, path: &Path) -> Result<String> {
+    ensure!(
+        slot.len() == 4 && slot.starts_with("xvd") && slot.as_bytes()[3].is_ascii_lowercase(),
+        "invalid Xen frontend"
+    );
     let source = quick_xml::escape::escape(path.to_str().context("invalid block path")?);
     Ok(format!(
         r#"<disk type="block" device="disk">
@@ -40,7 +44,7 @@ struct Disk {
 }
 
 /// One complete libvirt snapshot, indexed by unique Xen frontend.
-pub(super) struct Inventory(BTreeMap<String, Disk>);
+pub struct Inventory(BTreeMap<String, Disk>);
 
 /// Extract a single attribute, unescaping XML entities before comparison.
 fn attribute(tag: &BytesStart<'_>, name: &[u8]) -> Result<Option<String>> {
@@ -55,7 +59,7 @@ fn attribute(tag: &BytesStart<'_>, name: &[u8]) -> Result<Option<String>> {
 
 impl Inventory {
     /// Check the Xen ID against Qubes and reject duplicate destinations.
-    pub(super) fn read(xml: &str, guest: &str, expected: NonZeroU32) -> Result<Self> {
+    pub fn read(xml: &str, guest: &str, expected: NonZeroU32) -> Result<Self> {
         let mut reader = Reader::from_str(xml);
         reader.config_mut().expand_empty_elements = true;
         let mut stack = Vec::<Vec<u8>>::new();
@@ -116,12 +120,12 @@ impl Inventory {
     }
 
     /// The whole pair must be free. Unknown disk kinds still occupy their slots.
-    pub(super) fn vacant(&self, (index, data): (&str, &str)) -> bool {
+    pub fn vacant(&self, (index, data): (&str, &str)) -> bool {
         !self.0.contains_key(index) && !self.0.contains_key(data)
     }
 
     /// Return only dom0-backed, read-only sources. An incompatible disk is never vacant.
-    pub(super) fn readonly_source(&self, slot: &str) -> Result<Option<&Path>> {
+    pub fn readonly_source(&self, slot: &str) -> Result<Option<&Path>> {
         let Some(actual) = self.0.get(slot) else {
             return Ok(None);
         };
@@ -138,7 +142,7 @@ impl Inventory {
     }
 
     /// False means vacant. A conflict always aborts the operation.
-    pub(super) fn attached(&self, slot: &str, path: &Path) -> Result<bool> {
+    pub fn attached(&self, slot: &str, path: &Path) -> Result<bool> {
         let Some(actual) = self.readonly_source(slot)? else {
             return Ok(false);
         };

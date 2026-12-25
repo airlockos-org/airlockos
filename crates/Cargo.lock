@@ -280,6 +280,7 @@ dependencies = [
  "airlock-dom0-process",
  "airlock-dom0-state",
  "airlock-dom0-storage",
+ "airlock-dom0-workers",
  "airlock-firewall-parameters",
  "airlock-fs",
  "airlock-machine-core",
@@ -330,6 +331,7 @@ dependencies = [
  "anyhow",
  "clap",
  "flate2",
+ "quick-xml",
  "rusqlite",
  "rustix 1.1.5",
  "serde",
@@ -339,6 +341,18 @@ dependencies = [
  "tar",
  "tempfile",
  "time",
+]
+
+[[package]]
+name = "airlock-dom0-workers"
+version = "0.1.0"
+dependencies = [
+ "airlock-dom0-process",
+ "airlock-dom0-storage",
+ "airlock-nix-core",
+ "anyhow",
+ "rustix 1.1.5",
+ "tempfile",
 ]
 
 [[package]]

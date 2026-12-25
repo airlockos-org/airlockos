@@ -1,11 +1,9 @@
 //! Bound live deployment commands to the checked VM, Xen instance, immutable
 //! disks and staged application roots. There is no guest-to-dom0 RPC.
 
-mod xml;
-
 use super::{GuestProbe, Runner};
 use airlock_deployment_core::storage::{BootRequest, staging::applications::Update};
-use airlock_dom0_storage::applications;
+use airlock_dom0_storage::{applications, xen as xml};
 use airlock_machine_core::model::{APPLICATION_DISKS, InstalledStorageReceipt};
 use airlock_nix_core::{
     identity::{BootId, GuestName},
