@@ -1,5 +1,5 @@
 //! Run bounded Nix operations and validate the identities of the resulting store objects.
-use super::{Recipe, Root, link};
+use super::{Recipe, Root, Scope, link};
 use airlock_machine_planning::component_build::completed;
 use airlock_nix_core::{identity::LockHash, runtime::process, store_path::StorePath};
 use anyhow::{Context, Result, ensure};
@@ -36,6 +36,8 @@ pub(super) struct Nix<'a> {
     pub(super) store: &'a Path,
     /// Digest of the effective evaluator configuration; raw settings can contain secrets.
     pub(super) configuration: LockHash,
+    /// Reviewed input names and immutable references from disposable preflight.
+    pinned: Vec<(String, String)>,
 }
 
 /// Use the same executable and feature set for preparation and evaluation.
@@ -74,12 +76,20 @@ impl<'a> Nix<'a> {
             config.status.success(),
             "cannot identify effective Nix configuration"
         );
-        let configuration =
-            format!("{digest:x}", digest = Sha256::digest(config.stdout)).parse()?;
+        let pinned: Vec<(String, String)> = match std::env::var("AIRLOCK_COMPONENT_PINNED_INPUTS") {
+            Ok(value) => serde_json::from_str(&value)?,
+            Err(std::env::VarError::NotPresent) => Vec::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let mut digest = Sha256::new();
+        digest.update(config.stdout);
+        digest.update(serde_json::to_vec(&pinned)?);
+        let configuration = format!("{:x}", digest.finalize()).parse()?;
         Ok(Self {
             program,
             store,
             configuration,
+            pinned,
         })
     }
 
@@ -114,9 +124,17 @@ impl<'a> Nix<'a> {
             "path:{path}#{attribute}",
             path = self.physical(&root.source).display()
         );
+        let mut eval = command(self.program);
+        eval.arg("eval");
+        // Projected native roots have a separate reduced lock. Only the full
+        // machine snapshot uses the original preflight's complete input set.
+        if matches!(root.scope, Scope::FullSnapshot) {
+            for (name, reference) in &self.pinned {
+                eval.args(["--override-input", name, reference]);
+            }
+        }
         let result = reply(&run(
-            command(self.program).args([
-                "eval",
+            eval.args([
                 "--json",
                 "--no-update-lock-file",
                 "--no-write-lock-file",
@@ -317,6 +335,7 @@ mod tests {
             program: Path::new("/unused"),
             store: store.path(),
             configuration: "a".repeat(64).parse()?,
+            pinned: Vec::new(),
         };
         let recipe = Recipe {
             derivation: "/nix/store/00000000000000000000000000000000-guest.drv".parse()?,

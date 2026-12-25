@@ -23,7 +23,7 @@ pub(super) struct Prepared {
     /// True only when the installed compiler matched and emitted this capture.
     installed_compiler: bool,
     /// Optional offline override argv validated against the checkout lock hash.
-    overrides: Vec<String>,
+    overrides: Vec<(String, String)>,
     /// Reviewed checkout identity carried through build and admission.
     pub(super) identity: SourceIdentity,
     /// Free bytes in the selected writable worker filesystem.
@@ -49,7 +49,9 @@ fn nix(action: &str, prepared: &Prepared, offline: bool) -> Command {
     if offline {
         command.arg("--offline");
     }
-    command.args(&prepared.overrides);
+    for (name, reference) in &prepared.overrides {
+        command.args(["--override-input", name, reference]);
+    }
     command
 }
 
@@ -187,6 +189,10 @@ pub(super) fn build_machine(
     };
     if let Some(url) = cache {
         use_cache(&mut command, url);
+        command.env(
+            "AIRLOCK_COMPONENT_PINNED_INPUTS",
+            serde_json::to_string(&prepared.overrides)?,
+        );
     }
     let release: StorePath = text(command.current_dir(&request.repo))?.parse()?;
     clean(&request.repo)?;
@@ -310,7 +316,7 @@ fn offline_reference(lock: &FlakeLock, name: &str, path: &StoreArtifact) -> Resu
     Ok(reference)
 }
 
-fn offline_inputs(request: &Request, identity: &SourceIdentity) -> Result<Vec<String>> {
+fn offline_inputs(request: &Request, identity: &SourceIdentity) -> Result<Vec<(String, String)>> {
     let mut overrides = Vec::new();
 
     let manifest: OfflineInputs = read(&request.offline_inputs)?;
@@ -328,7 +334,7 @@ fn offline_inputs(request: &Request, identity: &SourceIdentity) -> Result<Vec<St
             "missing or invalid pinned offline source: {name}"
         );
         let reference = offline_reference(&lock, &name, &path)?;
-        overrides.extend(["--override-input".into(), name, reference]);
+        overrides.push((name, reference));
     }
     ensure!(!overrides.is_empty(), "offline input manifest is empty");
     Ok(overrides)
