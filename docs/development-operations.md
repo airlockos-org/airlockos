@@ -191,10 +191,11 @@ operation. Recovery cannot silently broaden an approved live plan.
 
 For a disposable trial, verify the baseline after startup. Use a normal
 whole-machine deployment first to establish a controller-admitted baseline.
-Run full verification before planning and after apply. Between them, check
-read-only status and source identity. Full verification can refresh the
-transaction timestamps and invalidate an existing prepared plan. If it
-becomes stale, review the baseline and replan.
+Run full verification before planning and after apply. Check read-only status
+and source identity before applying. Repeating verification between plan and
+apply preserves the prepared plan when both journal copies agree on the
+completed generation and only the verification time changes. If the baseline
+changes, review it and replan.
 
 Submit the personal change for review. Follow each plan and apply with the
 observer above, adding `--live-applications --allow-reconcile` and one
@@ -268,11 +269,24 @@ failure before isolation and passed afterward with a padded inventory and
 the Firefox upgrade trial below. A mixed profile and NixOS change on the
 earlier `70a1ff1b` build restarted only home, with a 231 s plan and 81 s apply.
 
-**First installation caveat.** During the transition from the factory image,
-the exact Qubes snapshot check stopped installation on `sys-ctrl` after
-backing references changed across daemon shutdown. The approved transaction
-resumed to reboot-required and verified after reboot. Preserve that check.
-The live timings above start from the verified controller deployment.
+**Recovery retest on 2026-12-25.** The original factory install stopped at
+the exact storage check for `sys-ctrl`. Shutting down qubesd had first saved
+the volatile volume reference for `sys-clipboard`. On image `1effd1e4` with
+machine `27adf83`, Hermit saved the changed metadata before guest startup.
+The first apply reached reboot-required without a retry. All 11 domains
+verified after reboot.
+
+The next plan installed tree in both personal VMs and hello only at home.
+Full verification before apply preserved the prepared plan. The lab killed
+the deployment worker after home selected generation 3 and before work had
+an application session. Only home could launch the new programs. Rollback
+restored generation 2 in both VMs in 28 s. The reviewed retry applied in
+43 s. Both operations preserved Xen IDs, guest boot IDs and qrexec processes.
+
+Rerunning the application startup command retained the selected profile.
+After an ordinary restart, home booted generation 3 with no temporary layers.
+Work kept its original boot and live layer. The expected programs launched
+in both VMs and all 11 domains verified against the selected release.
 
 ### Isolated store tests
 
