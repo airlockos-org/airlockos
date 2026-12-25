@@ -577,11 +577,13 @@ dependencies = [
  "airlock-fs",
  "airlock-machine-core",
  "airlock-nix-core",
+ "anyhow",
  "clap",
  "flate2",
  "rustix 1.1.5",
  "serde",
  "serde_json",
+ "sha2",
  "tar",
  "tempfile",
 ]
