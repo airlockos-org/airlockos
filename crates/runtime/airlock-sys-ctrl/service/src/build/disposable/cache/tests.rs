@@ -26,17 +26,19 @@ fn fixture() -> Result<(Candidate, Inventory)> {
 #[test]
 fn require_exact_reachable_closure_and_unique_cache_keys() -> Result<()> {
     let (candidate, mut paths) = fixture()?;
-    validate(&candidate, &paths)?;
+    reachable(&candidate, &paths)?;
     let result = &candidate.result;
     let dependency: StorePath = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-system".parse()?;
     paths.insert(dependency.clone(), paths[result].clone());
-    assert!(validate(&candidate, &paths).is_err());
+    let connected = reachable(&candidate, &paths)?;
+    check_missing(&connected, std::slice::from_ref(result))?;
+    assert!(check_missing(&connected, std::slice::from_ref(&dependency)).is_err());
     paths
         .get_mut(result)
         .unwrap()
         .references
         .insert(dependency.clone());
-    validate(&candidate, &paths)?;
+    reachable(&candidate, &paths)?;
     let alias = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-other".parse::<StorePath>()?;
     paths.insert(alias.clone(), paths[result].clone());
     paths
@@ -44,9 +46,9 @@ fn require_exact_reachable_closure_and_unique_cache_keys() -> Result<()> {
         .unwrap()
         .references
         .insert(alias.clone());
-    assert!(validate(&candidate, &paths).is_err());
+    assert!(reachable(&candidate, &paths).is_err());
     paths.remove(&alias);
-    assert!(validate(&candidate, &paths).is_err());
+    assert!(reachable(&candidate, &paths).is_err());
     Ok(())
 }
 

@@ -83,7 +83,10 @@ fn basename(path: &StorePath) -> &str {
         .expect("typed store path")
 }
 
-fn validate(candidate: &Candidate, inventory: &Inventory) -> Result<()> {
+fn reachable<'a>(
+    candidate: &Candidate,
+    inventory: &'a Inventory,
+) -> Result<BTreeSet<&'a StorePath>> {
     ensure!(
         !inventory.is_empty() && inventory.len() <= MAX_PATHS,
         "worker object count exceeds budget"
@@ -123,15 +126,26 @@ fn validate(candidate: &Candidate, inventory: &Inventory) -> Result<()> {
     }
     let mut seen = BTreeSet::new();
     while let Some(path) = stack.pop() {
-        if seen.insert(path) {
-            let object = inventory.get(path).context("missing closure member")?;
+        let (key, object) = inventory
+            .get_key_value(path)
+            .context("missing closure member")?;
+        if seen.insert(key) {
             stack.extend(&object.references);
             if let Some(paths) = outputs.get(path) {
                 stack.extend(paths);
             }
         }
     }
-    ensure!(seen.len() == inventory.len(), "unrelated worker objects");
+    Ok(seen)
+}
+
+/// Image registrations can omit a derivation link. Those objects are already
+/// local and rechecked after import. Never request unrelated bytes.
+fn check_missing(reachable: &BTreeSet<&StorePath>, missing: &[StorePath]) -> Result<()> {
+    ensure!(
+        missing.iter().all(|path| reachable.contains(path)),
+        "unrelated new worker objects"
+    );
     Ok(())
 }
 
@@ -158,8 +172,9 @@ fn absent(inventory: &Inventory) -> Result<Vec<StorePath>> {
 
 impl Pending {
     pub(super) fn new(candidate: Candidate, inventory: Inventory) -> Result<Self> {
-        validate(&candidate, &inventory)?;
+        let reachable = reachable(&candidate, &inventory)?;
         let missing = absent(&inventory)?;
+        check_missing(&reachable, &missing)?;
         let bytes: u64 = missing.iter().map(|p| inventory[p].nar_size).sum();
         let stat = rustix::fs::statvfs(records::root()?)?;
         let free = stat.f_bavail.saturating_mul(stat.f_frsize);
