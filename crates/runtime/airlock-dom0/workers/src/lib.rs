@@ -81,7 +81,7 @@ fn start(name: &str, uuid: &BootId, paths: &[PathBuf]) -> Result<()> {
     let file = directory.join(format!("{name}.xml"));
     publish(&file, &template)?;
     let started = tool("qvm-start", &[name]);
-    fs::remove_file(file)?;
+    journal::unlink(&file)?;
     started?;
 
     let xid: NonZeroU32 = tool("qvm-prefs", &[name, "xid"])?.parse()?;

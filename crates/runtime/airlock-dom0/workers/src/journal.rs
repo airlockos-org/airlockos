@@ -68,7 +68,7 @@ impl Registration {
     }
 }
 
-fn unlink(path: &Path) -> Result<()> {
+pub(super) fn unlink(path: &Path) -> Result<()> {
     fs::remove_file(path)?;
     airlock_fs::sync_published_parent(path)?;
     Ok(())
@@ -80,8 +80,9 @@ fn remove_owned(path: &Path, expected: &str) -> Result<()> {
             fs::read_to_string(path)? == expected,
             "worker policy changed"
         );
-        unlink(path)?;
+        fs::remove_file(path)?;
     }
+    airlock_fs::sync_published_parent(path)?;
     Ok(())
 }
 

@@ -1,5 +1,5 @@
 //! Only the installed, immutable system selects the worker boot artifacts.
-use airlock_nix_core::store_path::StorePath;
+use airlock_nix_core::store_path::{StoreFile, StorePath};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
@@ -19,12 +19,23 @@ pub(super) struct Profile {
     pub blob: PathBuf,
 }
 
+// The loader and runtime are separate immutable outputs. Follow the package's
+// symlinks once, before handing the canonical backing files to Qubes.
+fn artifact(dir: &Path, name: &str) -> Result<PathBuf> {
+    let path = fs::canonicalize(dir.join(name))?;
+    let _: StoreFile = path.to_str().context("invalid worker path")?.parse()?;
+    ensure!(path.is_file(), "worker artifact must be a regular file");
+    Ok(path)
+}
+
 impl Profile {
     pub(super) fn installed() -> Result<Self> {
         let root = Path::new("/etc/airlock/worker");
         let dir = fs::canonicalize(root)?;
         let _: StorePath = dir.to_str().context("invalid worker image")?.parse()?;
-        let kernel = fs::read_to_string(dir.join("kernel"))?.trim().to_owned();
+        let kernel = fs::read_to_string(artifact(&dir, "kernel")?)?
+            .trim()
+            .to_owned();
         ensure!(
             !kernel.is_empty()
                 && kernel
@@ -33,11 +44,11 @@ impl Profile {
             "invalid kernel"
         );
         Ok(Self {
-            image: dir.join("root.img"),
+            image: artifact(&dir, "root.img")?,
             kernel,
-            options: options(&fs::read_to_string(dir.join("kernelopts"))?)?,
-            runtime: fs::canonicalize(dir.join("runtime.erofs"))?,
-            blob: fs::canonicalize(dir.join("runtime.blob"))?,
+            options: options(&fs::read_to_string(artifact(&dir, "kernelopts")?)?)?,
+            runtime: artifact(&dir, "runtime.erofs")?,
+            blob: artifact(&dir, "runtime.blob")?,
         })
     }
 }
