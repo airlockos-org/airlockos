@@ -172,6 +172,110 @@ SSH orchestration and test evidence. Shell entry points pass arguments to that
 command. Warm tool sync is an explicit development override inside the disposable
 guest; it is separate from the reviewed deployment path.
 
+### Reviewed personal applications
+
+Only `usr-home` and `usr-work` opt in. Add, replace or remove packages in
+`airlock.applications` in the corresponding machine repository module. Keep
+system integration in NixOS. The application profile contributes executables,
+desktop entries and icons. The profile belongs to the guest store admitted
+for the reviewed machine generation. The live switch leaves system services,
+privileged helpers, drivers, network policy and writable `/etc` unchanged.
+
+A live plan requires unchanged dom0 and guest boot systems, identical machine
+configuration outside the personal store sources, retained admission evidence,
+running VMs and available Xen disks. The plan records `live_applications` and
+lists the affected stores under `stage`. Review the actual plan. An initial
+image transition, mixed configuration changes and exhausted slots can require
+normal offline configuration. A conflict discovered after approval stops the
+operation. Recovery cannot silently broaden an approved live plan.
+
+For a disposable trial, verify the baseline after startup. Use a normal
+whole-machine deployment first to establish a controller-admitted baseline.
+Run full verification before planning and after apply. Between them, check
+read-only status and source identity. Full verification can refresh the
+transaction timestamps and invalidate an existing prepared plan. If it
+becomes stale, review the baseline and replan.
+
+Submit the personal change for review. Follow each plan and apply with the
+observer above, adding `--live-applications --allow-reconcile` and one
+`--changed` argument per changed guest. Start observation before approval.
+Check the guest boot ID, `/run/current-system`, unchanged long-lived processes,
+the selected `/run/airlock-applications` path and the result of a new launch.
+Verify the selected release in dom0. Repeat with two guests, removal,
+replacement and a reviewed revert. Check the first ordinary VM restart and
+repeat after host reboot. Include a mixed change that must fall back.
+
+Each personal VM can keep four additional immutable disk pairs during one
+boot. The disks reuse filtered, deduplicated pool storage. Dom0 checks shared
+object identities and keeps old readers pinned through shutdown. A repeated
+inventory can reuse its disk. Qubes stop callbacks retire temporary views and
+the next boot mounts the selected generation directly. Ordinary release
+retention and pool reclamation remain separate.
+
+Existing processes can retain old executables and data, including through a
+private mount namespace. Fully close and reopen single-instance applications.
+Removal does not revoke access to old code during the current boot. Use a VM
+shutdown for revocation. A reviewed revert selects earlier software while
+preserving current private data. An older browser may reject a newer profile.
+
+For an interrupted update, inspect dom0 status and choose resume or rollback
+for that transaction. Retain the selected and prior generations until the
+worker outcome and guest selections verify. Partial guest mount setup without
+matching receipts fails closed. Keep disks attached until a controlled shutdown
+if the mounts cannot be reconciled. Never manually drop pool pins to recover.
+
+
+**Disposable validation on 2026-12-25.** The QEMU/KVM image built with
+`f8819bb4` and machine `1b59aad` ran Xen with 8 vCPUs and 32 GiB of RAM.
+The operator changed both personal profiles through normal whole-machine
+review. The observer measured these jobs in seconds, excluding image build,
+manual review and subsequent maintenance.
+
+| Change in both VMs | Plan | Apply |
+| --- | ---: | ---: |
+| Install Lua 5.3.6 and tree, plus hello only at home | 96 | 46 |
+| Upgrade Lua to 5.4.7 | 86 | 48 |
+| Revert both profiles to the original source tree | 73 | 42 |
+
+The first install plan was invalidated by running verification before apply.
+The controller rejected it. A 13 s replan produced the same release and plan.
+The table uses the initial planning time and successful apply time. These
+are individual lab observations. They do not predict physical performance.
+
+All three changes preserved Xen IDs, guest boot IDs, system paths and qrexec
+process identities. Both guests saw the same store paths for the shared tools
+on read-only disks. Only home found hello. An existing Lua 5.3 process stayed
+alive and launched 5.4.7 after upgrade. Revert removed all three commands
+from the profiles and reused the original boot inventory in both guests.
+Stopping home cleared its two extra pairs. Home restarted directly on the
+selected EROFS while work kept its original session and both pairs. All
+11 domains verified after each apply and after the deliberate restart.
+
+On the image pinned to `b9b5268f`, the normal controller path installed two
+small tools in `usr-home` alone. The observer measured 176 s for planning
+and 127 s for apply. On the next reviewed removal we killed the detached
+dom0 worker with SIGKILL after the profile switched, at the start of VM
+configuration. New launches saw the removal and the retained tool still
+worked. Dom0 reported an unfinished transaction. Rollback restored both
+tools in 40 s with the original Xen IDs, boot ID and qrexec process. After
+a host reboot all 11 domains verified against the restored release. The guest
+mounted its selected EROFS directly and the temporary session was gone.
+
+Earlier trials exposed a missing virsh wrapper dependency and propagation
+of a guest mount over its saved boot alias. The latter forced a controlled
+guest restart during recovery. The two-guest Linux lab reproduced the mount
+failure before isolation and passed afterward with a padded inventory and
+the Firefox upgrade trial below. A mixed profile and NixOS change on the
+earlier `70a1ff1b` build restarted only home, with a 231 s plan and 81 s apply.
+
+**First installation caveat.** During the transition from the factory image,
+the exact Qubes snapshot check stopped installation on `sys-ctrl` after
+backing references changed across daemon shutdown. The approved transaction
+resumed to reboot-required and verified after reboot. Preserve that check.
+The live timings above start from the verified controller deployment.
+
+### Isolated store tests
+
 **Shared store experiment.** To isolate live store changes from the Xen and
 NixOS deployment paths, run `airlock-dev live-store-lab` on x86-64 NixOS.
 It boots two disposable Linux guests using the workstation's booted kernel,
