@@ -85,6 +85,17 @@ fn nonblocking(pipe: &impl AsFd) -> io::Result<()> {
     Ok(())
 }
 
+/// Only trusted helpers may report progress on the caller's behalf.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    /// Bound every byte without interpreting diagnostics or progress frames.
+    Opaque,
+    /// Interpret progress and retain other diagnostics.
+    Progress,
+    /// Also mirror all diagnostic bytes to the caller.
+    Forward,
+}
+
 struct Capture<T> {
     /// Reader retained until EOF; inherited descriptors cannot block this reader.
     pipe: Option<T>,
@@ -104,7 +115,7 @@ impl<T: Read + AsFd> Capture<T> {
         })
     }
 
-    fn read_ready(&mut self, stderr: bool, forward_stderr: bool) -> Result<bool> {
+    fn read_ready(&mut self, mode: Stream) -> Result<bool> {
         let Some(pipe) = &mut self.pipe else {
             return Ok(false);
         };
@@ -122,9 +133,9 @@ impl<T: Read + AsFd> Capture<T> {
                 Ok(true)
             }
             Ok(size) => {
-                let captured = if stderr {
+                let captured = if mode != Stream::Opaque {
                     super::progress::diagnostic(&buffer[..size]);
-                    self.frames.push(&buffer[..size], forward_stderr)
+                    self.frames.push(&buffer[..size], mode == Stream::Forward)
                 } else {
                     buffer[..size].to_vec()
                 };
@@ -132,7 +143,7 @@ impl<T: Read + AsFd> Capture<T> {
                     captured.len() <= LIMIT - self.bytes.len(),
                     "child output exceeded the capture limit",
                 )?;
-                if forward_stderr {
+                if mode == Stream::Forward {
                     let _ = io::stderr().write_all(&buffer[..size]);
                 }
                 self.bytes.extend_from_slice(&captured);
@@ -156,7 +167,17 @@ pub fn run(
     input: Option<Vec<u8>>,
     timeout: Option<Duration>,
 ) -> Result<Output> {
-    run_capture(command, input, timeout, false)
+    run_capture(command, input, timeout, Stream::Progress)
+}
+
+/// Capture both streams as untrusted bytes, even when stderr contains valid
+/// progress events. Suitable for a peer outside the caller's trust boundary.
+pub fn run_opaque(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<Output> {
+    run_capture(command, input, Some(timeout), Stream::Opaque)
 }
 
 /// Run a helper with the normal bounded capture while forwarding live stderr diagnostics.
@@ -165,14 +186,14 @@ pub fn run_forwarded(
     input: Option<Vec<u8>>,
     timeout: Option<Duration>,
 ) -> Result<Output> {
-    run_capture(command, input, timeout, true)
+    run_capture(command, input, timeout, Stream::Forward)
 }
 
 fn run_capture(
     command: &mut Command,
     input: Option<Vec<u8>>,
     timeout: Option<Duration>,
-    forward_stderr: bool,
+    diagnostics: Stream,
 ) -> Result<Output> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     if input.is_some() {
@@ -216,8 +237,8 @@ fn run_capture(
             }
         }
 
-        let mut progressed = stdout.read_ready(false, false)?;
-        progressed |= stderr.read_ready(true, forward_stderr)?;
+        let mut progressed = stdout.read_ready(Stream::Opaque)?;
+        progressed |= stderr.read_ready(diagnostics)?;
         if sent == input.len() {
             stdin = None;
         }
@@ -292,7 +313,7 @@ fn run_capture(
 
 /// Run a helper, forward stderr, and require successful exit before returning stdout.
 pub fn output(program: &str, args: &[&str]) -> Result<Vec<u8>> {
-    run_capture(Command::new(program).args(args), None, None, true)?.checked(program)
+    run_forwarded(Command::new(program).args(args), None, None)?.checked(program)
 }
 
 /// Return trimmed UTF-8 output from a successful helper invocation.
@@ -404,6 +425,22 @@ fn decode_rpc_output<T: serde::de::DeserializeOwned>(operation: &str, output: Ou
 mod rpc_tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+
+    /// A worker cannot impersonate an emitting controller with a valid progress line.
+    #[test]
+    fn opaque_capture_preserves_even_well_formed_progress() -> Result<()> {
+        let frame = br#"@airlock-progress {"schema":"airlock.progress.v1","id":"1","source":"sys-ctrl","stage":"building_system","state":"completed","timestamp":1,"elapsed_seconds":1,"metrics":{},"error":null}
+"#;
+        let (read, mut write) = std::os::unix::net::UnixStream::pair()?;
+        write.write_all(frame)?;
+        drop(write);
+        let mut capture = Capture::new(read)?;
+        while capture.pipe.is_some() {
+            assert!(capture.read_ready(Stream::Opaque)?);
+        }
+        assert_eq!(capture.bytes, frame);
+        Ok(())
+    }
 
     #[derive(serde::Deserialize)]
     struct Acknowledgement {
