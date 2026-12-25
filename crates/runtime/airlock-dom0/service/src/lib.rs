@@ -91,6 +91,8 @@ enum Action {
     BootSupervisor(boot::Request),
     /// Handle restricted dom0 requests received over existing Qubes RPC channels.
     Rpc(rpc::Request),
+    /// Reconcile interrupted Qubes build leases without starting a VM.
+    WorkerRecover,
     /// Access storage operations used by Qubes, image preparation and boot tools.
     Storage {
         // Storage subsystem entry point; its protocol owns stdin/stdout.
@@ -332,6 +334,10 @@ fn run(args: Args) -> Result<Option<Vec<u8>>> {
             Ok(None)
         }
         Action::BootSupervisor(request) => reply(boot::execute(request, &c)?),
+        Action::WorkerRecover => {
+            airlock_dom0_workers::recover()?;
+            Ok(None)
+        }
         Action::Rpc(request) => {
             rpc::execute(&c.state, request)?;
             Ok(None)

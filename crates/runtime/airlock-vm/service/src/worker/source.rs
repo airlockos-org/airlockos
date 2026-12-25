@@ -129,9 +129,13 @@ fn import(
     install(request, &staged, revision.as_str(), lock.as_str())
 }
 
-/// Keep the lab transport's bounded archive on the same import path as a normal submission.
-#[cfg(feature = "worker-trial")]
-pub(super) fn import_job(request: &Request, source: &SourceIdentity, bytes: &[u8]) -> Result<()> {
+/// Keep the disposable's bounded archive on the same import path as a normal submission.
+#[cfg(feature = "disposable")]
+pub(super) fn import_job(
+    request: &Request,
+    source: &SourceIdentity,
+    bytes: impl Read,
+) -> Result<()> {
     let checkout = import(request, &source.revision, &source.lock_hash, bytes)?;
     ensure!(
         checkout.identity == *source && checkout.dirty_paths == 0,

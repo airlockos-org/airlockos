@@ -132,12 +132,13 @@ pub(super) fn build_machine(
     request: &Request,
     profile: &str,
     expected: &SourceIdentity,
-) -> Result<()> {
+    cache: Option<&str>,
+) -> Result<StorePath> {
     ensure!(
         matches!(profile, "usb-lab" | "qemu-lab"),
         "unsupported machine build profile"
     );
-    let prepared = preflight(request, false, Some(expected))?;
+    let prepared = preflight(request, cache.is_some(), Some(expected))?;
     let source = Path::new(
         prepared
             .source
@@ -184,6 +185,9 @@ pub(super) fn build_machine(
             );
         command
     };
+    if let Some(url) = cache {
+        use_cache(&mut command, url);
+    }
     let release: StorePath = text(command.current_dir(&request.repo))?.parse()?;
     clean(&request.repo)?;
     let observed = airlock_nix_core::runtime::protocol::identity(&request.repo)?;
@@ -191,8 +195,7 @@ pub(super) fn build_machine(
         &observed == expected,
         "machine source changed during component assembly"
     );
-    println!("{release}");
-    Ok(())
+    Ok(release)
 }
 
 /// Build prerequisites observed by the worker before starting a build.
@@ -348,10 +351,31 @@ pub(super) fn report(request: &Request, offline: bool) -> Result<()> {
     Ok(())
 }
 
+// Only the guest's loopback listener can serve additional signed substitutes.
+// Keep the immutable image's overrides even when substitution is enabled.
+fn use_cache(command: &mut Command, url: &str) {
+    let settings = std::env::var("NIX_CONFIG").unwrap_or_default();
+    command.env(
+        "NIX_CONFIG",
+        format!("{settings}\nsubstitute = true\nsubstituters = {url}\nrequire-sigs = true\n"),
+    );
+}
+
 impl Prepared {
+    #[cfg(feature = "disposable")]
+    pub(super) fn realize_cached(&self, suffix: &str, url: &str) -> Result<StorePath> {
+        let mut command = nix("build", self, false);
+        use_cache(&mut command, url);
+        self.build(command, suffix)
+    }
+
     pub(super) fn realize(&self, suffix: &str, offline: bool) -> Result<StorePath> {
+        self.build(nix("build", self, offline), suffix)
+    }
+
+    fn build(&self, mut command: Command, suffix: &str) -> Result<StorePath> {
         let results = text(
-            nix("build", self, offline)
+            command
                 .arg(format!("{source}{suffix}", source = self.source))
                 .args(["--no-link", "--json"]),
         )?;

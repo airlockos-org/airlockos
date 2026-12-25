@@ -349,9 +349,12 @@ version = "0.1.0"
 dependencies = [
  "airlock-dom0-process",
  "airlock-dom0-storage",
+ "airlock-fs",
  "airlock-nix-core",
  "anyhow",
  "rustix 1.1.5",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 
@@ -578,6 +581,7 @@ dependencies = [
  "airlock-machine-core",
  "airlock-nix-core",
  "anyhow",
+ "base64",
  "clap",
  "flate2",
  "rustix 1.1.5",

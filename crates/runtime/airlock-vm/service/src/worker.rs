@@ -24,8 +24,8 @@ mod build;
 
 mod source;
 
-#[cfg(feature = "worker-trial")]
-mod trial;
+#[cfg(feature = "disposable")]
+mod disposable;
 
 /// Installed worker paths, supplied by machine configuration rather than remote payloads.
 #[derive(Args)]
@@ -64,9 +64,9 @@ pub(crate) struct Request {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Serve a single temporary lab RPC with a dom0-selected registration.
-    #[cfg(feature = "worker-trial")]
-    Trial,
+    /// Serve a single reviewed build with a dom0-selected registration.
+    #[cfg(feature = "disposable")]
+    Serve,
     /// Read or import the committed machine checkout.
     Source {
         /// Read-only status or explicit archive import.
@@ -128,6 +128,17 @@ enum BuildAction {
         /// Reviewed commit which must still be checked out before preparing anything.
         revision: GitRevision,
         /// Exact dependency lock bound into the same source grant.
+        lock_hash: LockHash,
+    },
+    /// Admit guest artifacts already imported from a retired disposable.
+    AdmitResult {
+        /// Approved guest name.
+        target: GuestName,
+        /// Imported, immutable guest descriptor.
+        output: StorePath,
+        /// Expected source revision.
+        revision: GitRevision,
+        /// Expected source lock.
         lock_hash: LockHash,
     },
     /// Check clean source, disk capacity and locked input availability.
@@ -208,9 +219,28 @@ fn build(request: &Request, action: &BuildAction) -> Result<()> {
             revision,
             lock_hash,
         } => {
-            return build::build_machine(
+            let release = build::build_machine(
                 request,
                 profile,
+                &SourceIdentity {
+                    revision: revision.clone(),
+                    lock_hash: lock_hash.clone(),
+                },
+                None,
+            )?;
+            println!("{release}");
+            return Ok(());
+        }
+        BuildAction::AdmitResult {
+            target,
+            output,
+            revision,
+            lock_hash,
+        } => {
+            return admission::admit(
+                request,
+                output,
+                target,
                 &SourceIdentity {
                     revision: revision.clone(),
                     lock_hash: lock_hash.clone(),
@@ -267,8 +297,8 @@ pub(crate) fn execute(mut request: Request) -> Result<()> {
         }
     }
     match &request.action {
-        #[cfg(feature = "worker-trial")]
-        Action::Trial => trial::run(&request)?,
+        #[cfg(feature = "disposable")]
+        Action::Serve => disposable::run(&request)?,
         Action::Source { action } => source::execute(&request, action)?,
         Action::Seed {
             archive,

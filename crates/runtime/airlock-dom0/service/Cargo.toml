@@ -23,21 +23,22 @@ default = ["qubes"]
 qubes = ["dep:airlock-qubes", "airlock-dom0-gpu/qubes", "airlock-dom0-storage/qubes"]
 
 [dependencies]
+airlock-boot-core = { path = "../../../airlock-common/boot", features = ["linux"] }
+airlock-deployment-core = { path = "../../../airlock-common/deployment" }
 airlock-dom0-gpu = { path = "../gpu", default-features = false }
 airlock-dom0-hermit = { path = "../hermit" }
 airlock-dom0-input = { path = "../input" }
 airlock-dom0-process = { path = "../process" }
 airlock-dom0-state = { path = "../state" }
 airlock-dom0-storage = { path = "../storage", default-features = false }
-airlock-fs = { path = "../../../airlock-common/fs" }
-airlock-boot-core = { path = "../../../airlock-common/boot", features = ["linux"] }
+airlock-dom0-workers = { path = "../workers" }
 airlock-firewall-parameters = { path = "../../../airlock-common/firewall-parameters" }
-airlock-qubes-network = { path = "../../../airlock-common/qubes-network" }
-airlock-qubes = { path = "../../../airlock-common/qubes", optional = true }
-airlock-deployment-core = { path = "../../../airlock-common/deployment" }
-airlock-machine-planning = { path = "../../../airlock-common/machine-planning", features = ["wire"] }
+airlock-fs = { path = "../../../airlock-common/fs" }
 airlock-machine-core = { path = "../../../airlock-common/machine" }
+airlock-machine-planning = { path = "../../../airlock-common/machine-planning", features = ["wire"] }
 airlock-nix-core = { path = "../../../airlock-common/nix", features = ["artifacts"] }
+airlock-qubes = { path = "../../../airlock-common/qubes", optional = true }
+airlock-qubes-network = { path = "../../../airlock-common/qubes-network" }
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive", "env"] }
 flate2 = "1"
@@ -49,6 +50,3 @@ sha2 = "0.10"
 tar = "0.4"
 tempfile = "3.0"
 time = { version = "0.3", default-features = false, features = ["formatting"] }
-
-[dev-dependencies]
-airlock-dom0-workers = { path = "../workers" }

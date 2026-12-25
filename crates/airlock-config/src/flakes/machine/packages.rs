@@ -147,7 +147,7 @@ pub(super) fn outputs(build: &Build, system: NixValue) -> NixValue {
             }
             let builders = build.shared.clone().select("builders").call(system);
             packages.push((
-                "airlock-qemu-worker-image".into(),
+                "airlock-worker-image".into(),
                 worker_image(&pkgs, &builders),
             ));
             packages.push((
@@ -178,9 +178,9 @@ pub(super) fn outputs(build: &Build, system: NixValue) -> NixValue {
     })
 }
 
-/// Build an independent, read-only boot store for the lab. Qubes supplies
+/// Build an independent, read-only boot store for disposable builds. Qubes supplies
 /// the same generic early-init disk used by every Linux guest. Keep the
-/// profile outside the persistent machine topology and release graph.
+/// profile outside the persistent VM topology.
 fn worker_image(pkgs: &NixValue, builders: &NixValue) -> NixValue {
     let entry = builders
         .clone()
@@ -199,12 +199,20 @@ fn worker_image(pkgs: &NixValue, builders: &NixValue) -> NixValue {
         });
         pkgs.clone()
             .select("runCommand")
-            .call("airlock-qemu-worker-image")
+            .call("airlock-worker-image")
             .call(nix_record! {
+                // Keep the shared early-init disk separate. nix-store --import
+                // can buffer a full object in dom0. Only the embedded guest
+                // runtime is self-contained and has no host references.
+                "__structuredAttrs": true,
+                "outputs": NixValue::list(["out".into(), "payload".into()]),
+                "unsafeDiscardReferences": nix_record! { "payload": true },
                 "nativeBuildInputs":NixValue::list([pkgs.clone().select("erofs-utils")]),
                 "closure":closure,
                 "guest":system,
-                "options":entry.select("kernelopts"),
+                "options": entry.clone().select("kernelopts"),
+                "kernel": entry.clone().select("domain.prefs.kernel"),
+                "root": entry.select("rootImage"),
             })
             .call(
                 r#"
@@ -214,13 +222,18 @@ fn worker_image(pkgs: &NixValue, builders: &NixValue) -> NixValue {
             test -x "$guest/etc/airlock/authoring/compiler/airlock-machine-config"
             test -f "$guest/etc/airlock/authoring/applications.json"
             test ! -e "$guest/etc/airlock/controller-review-required"
-            mkdir "$out" runtime
+            mkdir "$out" "$payload" runtime
+            ln -s "$root/root.img" "$out/root.img"
+            printf '%s\n' "$kernel" > "$out/kernel"
             while read -r path; do
               cp -a --reflink=auto "$path" runtime/
             done < "$closure/store-paths"
             mkfs.erofs -T0 --all-root -U00000000-0000-0000-0000-000000000001 \
-              --chunksize=65536 --blobdev="$out/runtime.blob" "$out/runtime.erofs" runtime
-            printf '%s\n' "$options" > "$out/kernelopts"
+              --chunksize=65536 --blobdev="$payload/runtime.blob" "$payload/runtime.erofs" runtime
+            printf '%s\n' "$options" > "$payload/kernelopts"
+            for file in runtime.blob runtime.erofs kernelopts; do
+              ln -s "$payload/$file" "$out/$file"
+            done
         "#,
             )
     })

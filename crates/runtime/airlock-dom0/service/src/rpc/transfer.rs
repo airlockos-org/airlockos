@@ -295,3 +295,10 @@ fn feed(
         compressed_bytes,
     })
 }
+
+/// The initial request still has the short header deadline. A worker lease
+/// begins its own bounded release wait only once the destination is ready.
+pub(super) fn worker_release(input: &mut Input) {
+    input.get_mut().deadline = Instant::now()
+        + Duration::from_secs(airlock_nix_core::runtime::protocol::worker::LEASE_SECONDS);
+}

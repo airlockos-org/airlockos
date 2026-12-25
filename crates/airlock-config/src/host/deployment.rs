@@ -155,6 +155,7 @@ fn rpcs(context: &ModuleContext, engine: &NixValue) -> NixValue {
     for (name, operation, handler) in [
         ("airlock.Ctrl.ReviewControl", "review-control", Controller),
         ("airlock.Ctrl.BuildPrepare", "rpc build-prepare", Controller),
+        ("airlock.Ctrl.Worker", "rpc worker", Controller),
         ("airlock.Pool.AdmitBuild", "build-receive", Admission),
         (
             airlock_machine_core::services::qrexec::Call::Controller.service(),

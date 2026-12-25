@@ -253,6 +253,7 @@ pub(super) fn module(role: WorkerRole) -> NixValue {
                         tools.clone().select("store"),
                         Application::Cli.build(pkgs, &workspace).as_expression(),
                         package("coreutils"),
+                        package("curl"),
                         package("gnutar"),
                         package("gzip"),
                         package("gawk"),
@@ -332,6 +333,14 @@ fn controller(pkgs: &NixValue, command: NixValue, user: NixValue) -> NixValue {
     };
 
     nix_record! {
+        // The user manager owns detached reviews. Closing the submitting
+        // qrexec session must not terminate an approved build.
+        "users": nix_record! {
+            "users": NixValue::builtin("listToAttrs").call(NixValue::list([nix_record! {
+                "name": user.clone(),
+                "value": nix_record! { "linger": true },
+            }])),
+        },
         "systemd": nix_record! {
             "services": nix_record! {
                 "airlock-controller-observe": nix_record! {
@@ -419,7 +428,7 @@ pub(super) fn disposable() -> NixValue {
         let dump = airlock_build::native::writer(pkgs, true).call("airlock-config-nix-store")
             .call(store_command(native.clone(), pkgs.clone().select("nix"), cfg.clone().select("configNixStoreRoot")));
         let endpoint = airlock_build::native::writer(pkgs, false).call("airlock-worker-build")
-            .call(worker_command(native, &cfg, ["trial".into()])
+            .call(worker_command(native, &cfg, ["serve".into()])
                 .only_from("sys-ctrl").set("PATH","/run/current-system/sw/bin:/run/wrappers/bin:/bin".into()).contract());
         let store = "airlock-sys-ctrl-build-store.service";
         ModuleBody::new(nix_record! {

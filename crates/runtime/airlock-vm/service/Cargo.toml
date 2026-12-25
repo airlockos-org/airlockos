@@ -12,7 +12,7 @@ name = "airlock-vm-service"
 path = "src/main.rs"
 
 [features]
-worker-trial = []
+disposable = []
 default = ["desktop-preferences"]
 desktop-preferences = ["dep:gio", "dep:pango"]
 

@@ -1,13 +1,17 @@
-//! Run a bounded operation in one offline Qubes DispVM. This lab API requires
-//! a disposable QEMU host because it has no persistent recovery journal.
+//! Supervise one offline Qubes disposable. The durable lease owns its Qubes
+//! namespace, policy and independent immutable storage until verified retirement.
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
+mod journal;
+mod profile;
 mod template;
 
 use airlock_dom0_storage::xen as xml;
 use airlock_nix_core::identity::BootId;
 use anyhow::{Context, Result, ensure};
+use journal::{Lease, Registration};
+use profile::Profile;
 use std::{
     fs,
     io::Write,
@@ -16,42 +20,8 @@ use std::{
     process::Command,
     time::{Duration, Instant},
 };
-use template::{POOL, detached};
 
-const TEMPLATE: &str = "worker-trial-base";
-/// Guest frontends reserved for profile disks, in attachment order.
-pub const SLOTS: [&str; 4] = ["xvde", "xvdf", "xvdg", "xvdh"];
-
-/// Local resource policy. Construct only from trusted dom0 configuration.
-/// No part of this type is decoded from the controller's request.
-pub struct Profile {
-    /// Clean image copied to the template root.
-    pub image: PathBuf,
-    /// Qubes kernel package selected for the image.
-    pub kernel: String,
-    /// Fixed boot options for that kernel.
-    pub options: String,
-    /// Read-only dom0 block sources in frontend order starting at xvde.
-    pub disks: Vec<PathBuf>,
-    /// Fixed RAM allocation in MiB.
-    pub memory: u32,
-    /// Virtual processors for the disposable.
-    pub cpus: u8,
-    /// Private scratch capacity in GiB.
-    pub scratch: u8,
-}
-
-/// Require the disposable development host before making privileged changes.
-pub fn check_lab() -> Result<()> {
-    ensure!(
-        rustix::process::geteuid().is_root()
-            && Path::new("/etc/airlock/dev-mode").is_file()
-            && fs::read_to_string("/etc/airlock/machine-profile")?.trim() == "qemu-lab"
-            && fs::read_to_string("/sys/class/dmi/id/sys_vendor")?.trim() == "QEMU",
-        "only available in disposable QEMU lab dom0"
-    );
-    Ok(())
-}
+const SLOTS: [&str; 4] = ["xvde", "xvdf", "xvdg", "xvdh"];
 
 /// Supervise each Qubes tool independently of the caller's standard streams.
 fn tool(program: &str, args: &[&str]) -> Result<String> {
@@ -79,21 +49,17 @@ fn disposable(reply: &str) -> Result<&str> {
     let name = reply
         .strip_prefix("0\0")
         .context("failed to create disposable")?;
-    let digits = name
-        .strip_prefix("disp")
-        .context("expected disposable name")?;
-    ensure!(
-        (1..=10).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()),
-        "invalid disposable ID"
-    );
+    airlock_nix_core::runtime::protocol::worker::Destination::check_name(name)?;
     Ok(name)
 }
 
-/// Publish complete lab configuration without replacing any installed file.
+/// Publish complete configuration without replacing any installed file.
 fn publish(path: &Path, text: &str) -> Result<()> {
     let mut staging = tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
     staging.write_all(text.as_bytes())?;
+    staging.as_file().sync_all()?;
     staging.persist_noclobber(path)?;
+    airlock_fs::sync_published_parent(path)?;
     Ok(())
 }
 
@@ -129,7 +95,7 @@ fn start(name: &str, uuid: &BootId, paths: &[PathBuf]) -> Result<()> {
 }
 
 /// Stop even a failed job. Qubes removes an auto-cleanup DispVM on shutdown.
-fn retire(name: &str, uuid: &BootId) -> Result<()> {
+fn retire(name: &str, uuid: &BootId, pool: &Path) -> Result<()> {
     if !absent(name)? {
         ensure!(registration(name)? == *uuid, "worker registration changed");
         if tool("qvm-prefs", &[name, "xid"])? == "-1" {
@@ -141,8 +107,8 @@ fn retire(name: &str, uuid: &BootId) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !absent(name)?
         || Path::new("/var/lib/qubes/appvms").join(name).try_exists()?
-        || Path::new(POOL).join("appvms").join(name).try_exists()?
-        || !detached()?
+        || pool.join("appvms").join(name).try_exists()?
+        || !template::detached(pool)?
     {
         ensure!(Instant::now() < deadline, "worker retirement incomplete");
         std::thread::sleep(Duration::from_millis(200));
@@ -155,14 +121,36 @@ fn registration(name: &str) -> Result<BootId> {
     Ok(tool("qvm-prefs", &[name, "uuid"])?.parse()?)
 }
 
-/// Run a local adapter once in a fresh disposable. All VM traffic is denied
-/// unless the trusted adapter grants a narrower route during the operation.
-/// Return success only after the VM, template and scratch pool have gone.
-pub fn run(profile: Profile, operation: impl FnOnce(&str, &BootId) -> Result<()>) -> Result<()> {
-    check_lab()?;
-    ensure!(profile.disks.len() <= SLOTS.len(), "too many worker disks");
-    // These paths become literals in a Jinja template before libvirt parses XML.
-    for disk in &profile.disks {
+/// Recover on boot, periodically, and before starting another operation.
+/// A live supervisor owns the lock throughout startup, use and teardown.
+pub fn recover() -> Result<()> {
+    let Some(_lock) = journal::lock()? else {
+        return Ok(());
+    };
+    journal::recover()
+}
+
+/// Start one instance from the installed worker image. A successful return
+/// proves that release, registration removal and physical cleanup all succeeded.
+pub fn run(operation: impl FnOnce(&str, &BootId) -> Result<()>) -> Result<()> {
+    let _lock = journal::lock()?.context("another disposable is active")?;
+    journal::recover()?;
+    let mut lease = Lease::new()?;
+    let result = provision(&mut lease, operation);
+    // Read back the journal even after a failed publication. A rename may
+    // have succeeded before directory fsync reported an error.
+    journal::recover()?;
+    result
+}
+
+fn provision(lease: &mut Lease, operation: impl FnOnce(&str, &BootId) -> Result<()>) -> Result<()> {
+    let profile = Profile::installed()?;
+    let [index, blob] = airlock_dom0_storage::worker::attach(|generation| {
+        lease.generation = Some(generation);
+        lease.save()
+    })?;
+    let disks = [profile.runtime.clone(), profile.blob.clone(), index, blob];
+    for disk in &disks {
         let path = disk.to_str().context("invalid worker disk")?;
         ensure!(
             disk.is_absolute()
@@ -173,56 +161,47 @@ pub fn run(profile: Profile, operation: impl FnOnce(&str, &BootId) -> Result<()>
             "invalid worker disk"
         );
     }
-    let lock = fs::File::create("/run/airlock-worker-trial.lock")?;
-    lock.try_lock()?;
-    profile.with_template(|| {
-        let reply = tool(
-            "qubesd-query",
-            &[
-                "--fail",
-                "--empty",
-                "dom0",
-                "admin.vm.CreateDisposable",
-                TEMPLATE,
-            ],
-        )?;
-        let name = disposable(&reply)?;
-        let uuid = registration(name)?;
-        let path =
-            Path::new("/var/lib/airlock/qubes-policy.d").join(format!("01-worker-{name}.policy"));
-        let mut installed = false;
-        let result = (|| {
-            ensure!(
-                tool("qvm-prefs", &[name, "template"])? == TEMPLATE
-                    && tool("qvm-prefs", &[name, "auto_cleanup"])? == "True"
-                    && tool("qvm-prefs", &[name, "netvm"])?.is_empty(),
-                "unexpected disposable profile"
-            );
-            publish(
-                &path,
-                &format!(
-                    "* * {name} * deny
-* * @anyvm {name} deny
-"
-                ),
-            )?;
-            installed = true;
-            let options = format!("{base} airlock.worker={uuid}", base = profile.options);
-            tool("qvm-prefs", &[name, "kernelopts", &options])?;
-            ensure!(
-                tool("qvm-prefs", &[name, "kernelopts"])? == options,
-                "worker boot options changed"
-            );
-            start(name, &uuid, &profile.disks)?;
-            ensure!(registration(name)? == uuid, "worker registration changed");
-            operation(name, &uuid)
-        })();
-        retire(name, &uuid)?;
-        if installed {
-            fs::remove_file(path)?;
-        }
-        result
-    })
+    let base = lease.base();
+    profile.prepare(&base, &lease.pool())?;
+    lease.template = Some(registration(&base)?);
+    lease.save()?;
+    let reply = tool(
+        "qubesd-query",
+        &[
+            "--fail",
+            "--empty",
+            "dom0",
+            "admin.vm.CreateDisposable",
+            &base,
+        ],
+    )?;
+    let name = disposable(&reply)?;
+    let uuid = registration(name)?;
+    ensure!(
+        tool("qvm-prefs", &[name, "template"])? == base
+            && tool("qvm-prefs", &[name, "auto_cleanup"])? == "True"
+            && tool("qvm-prefs", &[name, "netvm"])?.is_empty()
+            && tool("qvm-prefs", &[name, "guivm"])?.is_empty()
+            && tool("qvm-prefs", &[name, "audiovm"])?.is_empty(),
+        "unexpected disposable profile"
+    );
+    let vm = Registration {
+        name: name.to_owned(),
+        uuid: uuid.clone(),
+    };
+    lease.vm = Some(vm.clone());
+    lease.save()?;
+    publish(&vm.deny(), &vm.denials())?;
+    let options = format!("{base} airlock.worker={uuid}", base = profile.options);
+    tool("qvm-prefs", &[name, "kernelopts", &options])?;
+    ensure!(
+        tool("qvm-prefs", &[name, "kernelopts"])? == options,
+        "worker boot options changed"
+    );
+    start(name, &uuid, &disks)?;
+    ensure!(registration(name)? == uuid, "worker registration changed");
+    publish(&vm.grant(), &vm.route())?;
+    operation(name, &uuid)
 }
 
 #[cfg(test)]

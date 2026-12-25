@@ -50,7 +50,7 @@ struct RecordedAdmission<'a> {
     receipt_path: &'a Path,
 }
 
-fn expected(
+pub(super) fn expected(
     request: &Request,
     output: &StorePath,
     target: &GuestName,

@@ -3,6 +3,7 @@
 //! and detach activation into systemd so restarting the caller cannot cancel it.
 
 mod control;
+mod worker;
 
 /// Synchronous coordinator operations have no activation or arbitrary argv variant.
 enum EngineAction<'a> {
@@ -123,6 +124,8 @@ pub(crate) struct Request {
 
 #[derive(Subcommand)]
 enum Operation {
+    /// Open one review-bound offline disposable.
+    Worker,
     /// Import recipe metadata and prepare a source-bound build publication.
     BuildPrepare,
     /// Receive a transport release and prepare, plan or start machine activation.
@@ -275,6 +278,7 @@ enum Response {
 /// Own the response stream, preserving structured failures without a second reply.
 pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
     let schema = match request.operation {
+        Operation::Worker => "airlock.worker-lease-error.v1",
         Operation::BuildPrepare => airlock_nix_core::build_cache::SCHEMA,
         Operation::MachineReceive { .. } => machine::SCHEMA,
         Operation::GuestReceive { .. } => "airlock.guest-deploy-error.v1",
@@ -306,6 +310,10 @@ pub(crate) fn execute(state: &Path, request: Request) -> Result<()> {
         };
         let mut input = transfer::input()?;
         match request.operation {
+            Operation::Worker => {
+                worker::serve(&receiver, &mut input)?;
+                Ok(Response::Control(Value::String("retired".into())))
+            }
             Operation::BuildPrepare => {
                 Ok(Response::Build(Box::new(receiver.build_cache(&mut input)?)))
             }

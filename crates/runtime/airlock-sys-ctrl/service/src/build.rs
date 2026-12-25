@@ -1,4 +1,4 @@
-//! Gate local builds on protected approval. Validate and retain the results
+//! Gate disposable builds on protected approval. Validate and retain the results
 //! independently of planning, cache publication and deployment.
 use crate::{
     Error, Result, process,
@@ -21,7 +21,7 @@ use std::{
     time::Instant,
 };
 
-mod local;
+mod disposable;
 
 const MACHINE_SCHEMA: &str = MachineDeploymentSchema::V2.as_str();
 
@@ -115,7 +115,15 @@ pub(crate) fn machine(
     grant.check(lock)?;
 
     let start = Instant::now();
-    let build_name = name(grant, "build");
+    // A plan or apply retains the runtime release only. Build-only also
+    // requires the derivation graph for publishing reusable inputs.
+    let build_name = name(
+        grant,
+        match grant.header().action {
+            airlock_nix_core::runtime::protocol::Action::MachineBuild => "publishable-build",
+            _ => "build",
+        },
+    );
     let path = records::record_path(&build_name)?;
     if path.try_exists()? {
         let mut saved: MachineBuildRecord = records::read_owned(&build_name)?;
@@ -123,7 +131,7 @@ pub(crate) fn machine(
         let link = records::root()?.join(format!("{build_name}-release"));
         if saved.schema == MACHINE_SCHEMA
             && saved.source == grant.header().source()
-            && saved.builder == "components-v1"
+            && saved.builder == "disposable-v1"
             && physical(release.as_str()).join("release.json").is_file()
             && fs::read_link(&link).ok().as_deref() == Some(Path::new(release.as_str()))
         {
@@ -142,7 +150,7 @@ pub(crate) fn machine(
         }
     }
 
-    let release = local::machine(profile, &grant.header().source())?;
+    let release = disposable::build(grant, lock, profile)?;
     manifest(&release, grant, profile)?;
     grant.check(lock)?;
 
@@ -151,6 +159,7 @@ pub(crate) fn machine(
         "airlock-config-nix",
         &[
             "build",
+            "--offline",
             release.as_str(),
             "--out-link",
             link.to_str()
@@ -169,7 +178,7 @@ pub(crate) fn machine(
         &build_name,
         &MachineBuildRecord {
             schema: MACHINE_SCHEMA.into(),
-            builder: "components-v1".into(),
+            builder: "disposable-v1".into(),
             release: release.clone(),
             source: grant.header().source(),
             build_seconds: seconds,
@@ -191,7 +200,18 @@ pub(crate) fn guest(
     target: &GuestName,
 ) -> Result<AdmissionReceipt> {
     grant.check(lock)?;
-    let receipt = local::guest(profile, target)?;
+    let output = disposable::build(grant, lock, profile)?;
+    grant.check(lock)?;
+    let receipt: AdmissionReceipt = crate::decode(&process::output(
+        "airlock-usr-assistant-machine-build",
+        &[
+            "admit-result",
+            target.as_str(),
+            output.as_str(),
+            grant.header().revision.as_str(),
+            grant.header().lock_hash.as_str(),
+        ],
+    )?)?;
     receipt.check_transfer(target, &grant.header().source())?;
     Ok(receipt)
 }

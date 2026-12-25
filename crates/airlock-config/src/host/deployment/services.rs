@@ -91,6 +91,10 @@ pub(super) fn configuration(
     nix_record! {
         "systemd": nix_record! {
             "timers": nix_record! {
+                "airlock-worker-recovery": nix_record! {
+                    "wantedBy": strings(&["timers.target"]),
+                    "timerConfig": nix_record! { "OnBootSec": "30s", "OnUnitInactiveSec": "1min" },
+                },
                 "airlock-generation-maintenance": when(cfg.clone().select("generationRetention.enable"), nix_record! {
                     "wantedBy": strings(&["timers.target"]),
                     "timerConfig": nix_record! {
@@ -113,6 +117,17 @@ pub(super) fn configuration(
                 ),
             },
             "services": context.lib.clone().select("mkMerge").call(NixValue::list([
+                nix_record! {
+                    "airlock-worker-recovery": nix_record! {
+                        "description": "Recover interrupted disposable builds",
+                        "after": strings(&["qubesd.service"]),
+                        "wantedBy": strings(&["multi-user.target"]),
+                        "serviceConfig": nix_record! {
+                            "Type": "oneshot", "ExecStart": command("worker-recover"),
+                            "TimeoutStartSec": "10min",
+                        },
+                    },
+                },
                 when(
                     cfg.clone().select("generationRetention.enable"),
                     nix_record! {

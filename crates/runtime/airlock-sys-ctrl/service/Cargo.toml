@@ -12,18 +12,17 @@ name = "airlock-sys-ctrl-service"
 path = "src/main.rs"
 
 [dependencies]
-airlock-fs = { path = "../../../airlock-common/fs" }
 airlock-firewall-parameters = { path = "../../../airlock-common/firewall-parameters" }
+airlock-fs = { path = "../../../airlock-common/fs" }
 airlock-machine-core = { path = "../../../airlock-common/machine", features = ["controller-job"] }
 airlock-nix-core = { path = "../../../airlock-common/nix", features = ["runtime", "job-writer", "artifacts"] }
+anyhow = "1.0"
+base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 flate2 = "1.1"
 rustix = { version = "1.1", features = ["fs", "event", "process"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 tar = "0.4"
 tempfile = "3.0"
-
-[dev-dependencies]
-anyhow = "1.0"
-sha2 = "0.10"

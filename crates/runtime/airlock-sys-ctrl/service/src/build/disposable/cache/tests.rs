@@ -1,0 +1,89 @@
+//! Admission checks run before starting the private Nix importer.
+use super::*;
+use serde_json::json;
+
+fn fixture() -> Result<(Candidate, Inventory)> {
+    let candidate: Candidate = serde_json::from_value(json!({
+        "instance":"11111111-1111-1111-1111-111111111111",
+        "job":{
+            "profile":"qemu-lab",
+            "nonce":"22222222-2222-2222-2222-222222222222",
+            "header":{"schema":"airlock.sys-ctrl-guest-request.v1","action":"machine-plan",
+            "revision":"a".repeat(40),"lock_hash":"b".repeat(64),"archive_bytes":42}
+        },
+        "result":"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-release"
+    }))?;
+    let object = Object {
+        nar_hash: format!("sha256-{}", STANDARD.encode(Sha256::digest(b"nar"))),
+        nar_size: 3,
+        references: BTreeSet::new(),
+        deriver: None,
+    };
+    let inventory = BTreeMap::from([(candidate.result.clone(), object)]);
+    Ok((candidate, inventory))
+}
+
+#[test]
+fn require_exact_reachable_closure_and_unique_cache_keys() -> Result<()> {
+    let (candidate, mut paths) = fixture()?;
+    validate(&candidate, &paths)?;
+    let result = &candidate.result;
+    let dependency: StorePath = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-system".parse()?;
+    paths.insert(dependency.clone(), paths[result].clone());
+    assert!(validate(&candidate, &paths).is_err());
+    paths
+        .get_mut(result)
+        .unwrap()
+        .references
+        .insert(dependency.clone());
+    validate(&candidate, &paths)?;
+    let alias = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-other".parse::<StorePath>()?;
+    paths.insert(alias.clone(), paths[result].clone());
+    paths
+        .get_mut(result)
+        .unwrap()
+        .references
+        .insert(alias.clone());
+    assert!(validate(&candidate, &paths).is_err());
+    paths.remove(&alias);
+    assert!(validate(&candidate, &paths).is_err());
+    Ok(())
+}
+
+#[test]
+fn altered_or_truncated_bytes_never_publish_cache_metadata() -> Result<()> {
+    let (candidate, paths) = fixture()?;
+    let path = &candidate.result;
+    for (mut payload, valid) in [(b"na".as_slice(), false), (b"bad", false), (b"nar", true)] {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(
+            stage(dir.path(), path, &paths[path], &mut payload).is_ok(),
+            valid
+        );
+        assert_eq!(
+            dir.path()
+                .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.narinfo")
+                .exists(),
+            valid
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_transfer_cleanup_stays_inside_the_operation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let abandoned = tempfile::Builder::new()
+        .prefix(STAGING)
+        .rand_bytes(16)
+        .tempdir_in(root.path())?
+        .keep();
+    let other = root.path().join("worker-cache-other");
+    fs::create_dir(&other)?;
+    std::os::unix::fs::symlink(&other, abandoned.join("link"))?;
+    reclaim(root.path())?;
+    reclaim(root.path())?;
+    assert!(other.is_dir());
+    assert!(!abandoned.exists());
+    Ok(())
+}

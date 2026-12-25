@@ -202,6 +202,11 @@ impl Build {
     fn dom0(&self) -> NixValue {
         ContextualModule::new(|context| {
             ModuleBody::new(nix_record! {
+                "environment": nix_record! { "etc": nix_record! {
+                    "airlock/worker": nix_record! {
+                        "source": self.output("packages.x86_64-linux.airlock-worker-image"),
+                    },
+                }},
                 "nixpkgs": nix_record! {
                     "overlays": context.lib.select("mkAfter").call(NixValue::list([
                         self.output("overlays.airlockApps"),
