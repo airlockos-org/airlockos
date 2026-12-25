@@ -76,6 +76,15 @@ struct Build {
 }
 
 impl Build {
+    /// Deployed boot entries label the pinned AirlockOS code. The reviewed
+    /// machine revision belongs to the release, independently of host boots.
+    fn boot_label(&self) -> NixValue {
+        nix_record! {
+            "revision": self.inputs.clone().select("airlock-apps.rev"),
+            "timestamp": self.inputs.clone().select("airlock-apps.lastModified"),
+        }
+    }
+
     /// Return the machine flake's recursive output reference.
     fn output(&self, path: &str) -> NixValue {
         self.inputs.clone().select("self").select(path)
@@ -376,18 +385,7 @@ pub(super) fn outputs() -> NixValue {
                                             .select("identity")
                                             .select("revision"),
                                         "timestamp": constructors.clone().select("identity").select("timestamp"),
-                                        "machineSource": NixValue::if_else(
-                                            constructors.clone().select("identity").select("dirty").equals(false),
-                                            nix_record! {
-                                                "revision": constructors.clone()
-                                                    .select("identity")
-                                                    .select("revision"),
-                                                "lockHash": NixValue::builtin("hashFile")
-                                                    .call("sha256")
-                                                    .call(build.file("flake.lock")),
-                                            },
-                                            NixValue::null(),
-                                        ),
+                                        "bootLabel": build.boot_label(),
                                     }),
                                 );
 

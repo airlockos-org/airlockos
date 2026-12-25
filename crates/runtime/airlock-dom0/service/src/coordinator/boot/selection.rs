@@ -152,6 +152,10 @@ impl Coordinator {
             let (setup, inputs) = release.into_boot()?;
             (setup, inputs, generations)
         } else {
+            ensure!(
+                !Path::new("/etc/airlock/release-required").try_exists()?,
+                "deployed host requires a verified machine selection"
+            );
             let inputs = BootInputs::new(state::configuration(topology)?)?;
             let generations = self.image_generations(inputs.topology())?;
             (setup, inputs, generations)

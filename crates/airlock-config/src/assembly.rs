@@ -23,7 +23,7 @@ pub(crate) struct PhysicalBuild {
     pub standalone_gui: NixValue,
     /// Whether the caller requests the alternative graphics boot profile.
     pub alternatives: NixValue,
-    /// Admitted machine source, including its lock hash, or null for uncommitted inputs.
+    /// Factory image provenance only. Deployed systems use the committed release.
     pub machine_source: NixValue,
     /// Boot menu revision and timestamp, which may describe the enclosing image project.
     pub boot_source: NixValue,
@@ -63,7 +63,7 @@ pub(crate) fn entry_points(machine: &MachineSnapshot) -> Result<PackageFunction,
             "standaloneGui",
             "revision",
             "timestamp",
-            "machineSource",
+            "bootLabel",
         ],
         |inputs| {
             let entries = NixValue::function(|system| {
@@ -229,6 +229,10 @@ fn configuration(machine: &MachineSnapshot, inputs: &NixValue, factories: NixVal
                     materialize(entries.clone().select_segments([name]), &stores, name)
                 };
                 let extra = request.clone().select("extraSpecialArgs");
+                let machine_identity = nix_record! {
+                    "revision": inputs.clone().select("revision"),
+                    "timestamp": inputs.clone().select("timestamp"),
+                };
                 let build = PhysicalBuild {
                     source: source.clone(),
                     workspace: airlock_build::Workspace::new(NixPath::from_expression(
@@ -242,15 +246,15 @@ fn configuration(machine: &MachineSnapshot, inputs: &NixValue, factories: NixVal
                     alternatives: alternatives.clone(),
                     machine_source: extra.clone().attr_or(
                         "airlockMachineSource",
-                        inputs.clone().select("machineSource"),
+                        NixValue::null(),
                     ),
                     boot_source: nix_record! {
                         "revision": extra
                             .clone()
-                            .attr_or("airlockSourceRevision", inputs.clone().select("revision")),
+                            .attr_or("airlockSourceRevision", inputs.clone().select("bootLabel.revision")),
                         "timestamp": extra
                             .clone()
-                            .attr_or("airlockSourceTimestamp", inputs.clone().select("timestamp")),
+                            .attr_or("airlockSourceTimestamp", inputs.clone().select("bootLabel.timestamp")),
                     },
                 };
                 let host = crate::host::physical::module(machine.host().unwrap(), machine, &build)
@@ -259,7 +263,7 @@ fn configuration(machine: &MachineSnapshot, inputs: &NixValue, factories: NixVal
                     source: source.clone(),
                     workspace: build.workspace.clone(),
                     entries: entries.clone(),
-                    metadata: build.boot_source.clone().merge_attrs(nix_record! {
+                    metadata: machine_identity.merge_attrs(nix_record! {
                         "components": request.clone().select("componentEvidence"),
                         "lockHash": extra.clone().attr_or(
                             "airlockSourceLockHash",

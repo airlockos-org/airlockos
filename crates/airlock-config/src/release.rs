@@ -157,6 +157,34 @@ fn manifest(context: &ModuleContext, build: &Build) -> NixValue {
     }
 }
 
+/// Routing checks and host retirement need the structural guest graph. Only a
+/// selected machine release can supply the personal stores on a deployed host.
+/// Keep those coordinates out of the host derivation without changing any
+/// system, account, network, kernel, route or other configuration input.
+fn host_graph(context: &ModuleContext, topology: &NixValue) -> NixValue {
+    let selection = context
+        .pkgs
+        .clone()
+        .select("writeText")
+        .call("airlock-store-from-selected-release")
+        .call("Requires the selected machine release and staged generation.\n");
+    let domains = context.lib.clone().select("mapAttrs").call(NixValue::function(|name| {
+        NixValue::function(|domain| {
+            let backend = domain.clone().select("backend");
+            let store = backend.clone().select("store");
+            let personal = name.clone().equals("usr-home").or(name.clone().equals("usr-work"));
+            NixValue::if_else(personal.and(is_closure(&domain)), domain.clone().merge_attrs(nix_record! {
+                "backend": backend.merge_attrs(nix_record! {
+                    "store": store.merge_attrs(nix_record! { "source": selection.clone().to_text() }),
+                }),
+            }), domain)
+        })
+    })).call(topology.clone().select("domains"));
+    topology
+        .clone()
+        .merge_attrs(nix_record! { "domains": domains })
+}
+
 /// Retain only root descriptors in the transport, while the full release retains VM closures.
 fn artifacts(context: &ModuleContext, build: &Build, topology: NixValue) -> NixValue {
     let pkgs = &context.pkgs;
@@ -285,8 +313,8 @@ fn artifacts(context: &ModuleContext, build: &Build, topology: NixValue) -> NixV
         );
         let deployment_topology = topology.clone();
         let topology = json("airlock-machine-topology.json", topology);
-        let detached = run(
-            "airlock-machine-pool-topology.json",
+        let detach = |name: &'static str, topology: NixValue| run(
+            name,
             nix_record! {
                 "__structuredAttrs": true,
                 "unsafeDiscardReferences": nix_record! {
@@ -297,11 +325,16 @@ fn artifacts(context: &ModuleContext, build: &Build, topology: NixValue) -> NixV
                 r#"
         cp {topology} "$out"
     "#,
-                topology = topology.clone(),
+                topology = topology,
             )
             .into(),
         );
 
+        let detached = detach("airlock-machine-pool-topology.json", topology.clone());
+        let host = detach("airlock-host-graph.json",
+            json("airlock-host-graph-source.json", host_graph(context, &deployment_topology)));
+        let deployed = context.config.clone().select("system.build").has_attr("usbPreparedGuestStore").equals(false)
+            .and(context.config.clone().select("airlock.machineDeployment.initialSource").equals(NixValue::null()));
         detached.bind(|detached| {
             root_artifacts.bind(|root_artifacts| {
                 let release = run(
@@ -376,8 +409,11 @@ fn artifacts(context: &ModuleContext, build: &Build, topology: NixValue) -> NixV
                         "etc": nix_record! {
                             "airlock/qubes-topology.json": nix_record! {
                                 "text": context.lib.clone().select("mkForce").call(NixValue::null()),
-                                "source": context.lib.clone().select("mkDefault").call(detached),
+                                "source": context.lib.clone().select("mkDefault").call(NixValue::if_else(deployed.clone(), host, detached)),
                             },
+                            "airlock/release-required": context.lib.clone().select("mkIf").call(deployed).call(nix_record! {
+                                "text": "v1\n",
+                            }),
                         },
                     },
                 }

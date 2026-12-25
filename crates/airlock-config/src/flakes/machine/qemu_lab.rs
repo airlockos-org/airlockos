@@ -3,7 +3,7 @@
 
 use super::Build;
 use rusix::{
-    interop::{NixExpression, NixPath, raw::NixValue},
+    interop::{NixExpression, raw::NixValue},
     nix_record, nix_text,
     nixos::{ContextualModule, ModuleBody},
 };
@@ -80,7 +80,7 @@ fn host(
         });
         let mut modules = vec![
             build.output("nixosModules.dom0"), build.shared.clone().select("profiles.development"),
-            settings(&identity, &build.source, &build.workspace), release,
+            settings(&identity, build, prepared.is_some()), release,
             crate::host::store::module(&build.workspace),
             nix_record! { "system": nix_record! { "extraDependencies": NixValue::list([kernel.clone().select("package")]) } },
         ];
@@ -100,20 +100,16 @@ fn host(
 }
 
 /// Select the lab's source identity and the second virtual NIC already provided by the runner.
-fn settings(
-    identity: &NixValue,
-    source: &NixPath,
-    workspace: &airlock_build::Workspace,
-) -> NixValue {
+fn settings(identity: &NixValue, build: &Build, image: bool) -> NixValue {
     ContextualModule::new(|context| {
         let force = |value: NixValue| context.lib.clone().select("mkForce").call(value);
-        let boot_source = nix_record! {
+        let boot_source = if image { nix_record! {
             "revision": identity.clone().select("revision"),
             "timestamp": identity.clone().select("timestamp"),
-        };
+        } } else { build.boot_label() };
         let recovery = crate::host::recovery::module(
             &context,
-            workspace,
+            &build.workspace,
             boot_source.clone(),
             crate::host::recovery::Carrier::Qemu,
         );
@@ -158,15 +154,15 @@ fn settings(
                 },
                 "machineDeployment": nix_record! {
                     "profile": force("qemu-lab".into()),
-                    "initialSource": NixValue::if_else(
+                    "initialSource": if image { NixValue::if_else(
                         identity.clone().select("dirty"),
                         NixValue::null(),
                         nix_record! {
                             "revision": identity.clone().select("revision"),
                             "lockHash": NixValue::builtin("hashFile").call("sha256")
-                                .call(source.join_relative("flake.lock").unwrap()),
+                                .call(build.file("flake.lock")),
                         },
-                    ),
+                    ) } else { NixValue::null() },
                 },
                 "qubes": nix_record! {
                     "domains": nix_record! {
