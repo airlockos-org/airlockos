@@ -2,6 +2,8 @@
 //! The host supplies trusted, immutable disks and exact inventories. Names alone
 //! do not authenticate bytes. No guest-controlled filesystem is accepted here.
 
+pub mod objects;
+
 use crate::StoreMount;
 use rustix::{
     fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
@@ -63,8 +65,11 @@ fn union(base: &Inventory, delta: &Inventory) -> io::Result<Inventory> {
 
 /// Identify the visible mount even when both roots are backed by the same filesystem.
 fn mount_id(root: BorrowedFd<'_>) -> io::Result<u64> {
-    let info = statx(root, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)?;
-    if info.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
+    // Linux UAPI STATX_MNT_ID_UNIQUE. An ordinary mount ID can be reused
+    // immediately after detach, even with the same block devices and paths.
+    const UNIQUE: StatxFlags = StatxFlags::from_bits_retain(0x4000);
+    let info = statx(root, "", AtFlags::EMPTY_PATH, UNIQUE)?;
+    if info.stx_mask & UNIQUE.bits() == 0 {
         return Err(io::Error::other("missing mount identity"));
     }
     Ok(info.stx_mnt_id)
