@@ -119,6 +119,31 @@ fn namespace_unapproved_or_stale_candidates_cannot_disrupt_vms() -> Result<()> {
     }));
     machine.approve(None)?;
     let prepared = machine.run(&["prepared-check", &machine.candidate], None, true)?;
+    // Even identical effects and unchanged runtime state cannot authorize another
+    // release at the same path between the receiver check and worker startup.
+    let path = machine.physical(&machine.candidate).join("release.json");
+    let original = read(&path)?;
+    let mut changed = original.clone();
+    changed["trashRetentionDays"] = json!(31);
+    save(&path, &changed)?;
+    let current = machine.run(&["prepared-check", &machine.candidate], None, true)?;
+    assert_eq!(current["plan"], prepared["plan"]);
+    assert_ne!(current["state"], prepared["state"]);
+    error(
+        &machine.run(
+            &[
+                "apply",
+                &machine.candidate,
+                "--expected-state",
+                prepared["state"].as_str().unwrap(),
+            ],
+            None,
+            false,
+        )?,
+        "stale",
+    );
+    assert!(!machine.path("machine/deployment-intent.json").exists());
+    save(&path, &original)?;
     machine.data["running"] = json!([]);
     machine.persist()?;
     error(

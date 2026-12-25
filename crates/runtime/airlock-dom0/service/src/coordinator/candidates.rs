@@ -444,10 +444,13 @@ impl Coordinator {
         check_update_account(name, before, &account)
     }
 
-    pub(super) fn preparation_state(&self) -> Result<BaselineFingerprint> {
+    /// Include the same release pair and complete effects bound by durable authorization.
+    pub(super) fn preparation_state(&self, plan_binding: String) -> Result<BaselineFingerprint> {
         let live = self.runner.live_paths()?;
         #[derive(serde::Serialize)]
         struct PreparationState<'a> {
+            // Exact plan, source, target and baseline used for this attempt.
+            plan_binding: String,
             // Currently selected release and transaction.
             selection: Option<Selection>,
             // Complete transaction wire document, including unknown fields.
@@ -469,6 +472,7 @@ impl Coordinator {
             state::optional(&journal.intent_path())?,
         );
         Ok(state::digest_record(&PreparationState {
+            plan_binding,
             selection: journal.selection()?,
             latest,
             deployment_intent,
@@ -489,12 +493,26 @@ impl Coordinator {
         )?;
         let r = Release::load(path)?;
         r.trust()?;
-        let plan = self.plan(&r)?;
-        self.supported_apply(&r)?;
-        self.check_restores(&r, &plan)?;
+        self.prepared_locked(&r)
+    }
+
+    /// The no-op verification path also checks the request under the machine lock.
+    pub(super) fn prepared_locked(&self, r: &Release) -> Result<PreparedCheck> {
+        let baseline = self.baseline()?;
+        let plan = self.plan_from(&baseline, r)?;
+        self.supported_apply(r)?;
+        self.check_restores(r, &plan)?;
+        let binding = approval::plan_binding(
+            &r.path,
+            &baseline.path,
+            r.fingerprint(),
+            baseline.fingerprint(),
+            &r.manifest.revision,
+            &plan,
+        )?;
         Ok(PreparedCheck {
             plan,
-            state: self.preparation_state()?,
+            state: self.preparation_state(binding)?,
         })
     }
 }

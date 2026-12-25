@@ -79,12 +79,6 @@ impl Coordinator {
             "Activate approved machine configuration",
             MachineOperation::Apply,
         )?;
-        if let Some(expected) = expected {
-            ensure!(
-                self.preparation_state()?.as_str() == expected,
-                "prepared candidate is stale; run machine-plan again"
-            );
-        }
         let access = approval::Access::request(administrative)?;
         let path = if access.administrative() && path.starts_with("/nix/store") {
             self.local_candidate(path)?
@@ -105,6 +99,12 @@ impl Coordinator {
                     .is_some_and(|s| record.intent.id == s.transaction),
                 "older deployment is unfinished; resume or roll back the interrupted update"
             );
+            if let Some(expected) = expected {
+                ensure!(
+                    self.prepared_locked(&r)?.state.as_str() == expected,
+                    "prepared candidate is stale; run machine-plan again"
+                );
+            }
             return self.verify_locked(&mut lock);
         }
         if let Some(record) = &latest {
@@ -135,6 +135,14 @@ impl Coordinator {
         }
         self.verify_topology(&baseline, &self.deployment_running()?)?;
         let prepared = self.prepare_attempt(r, baseline, access, None)?;
+        // Compare the actual executable intent, never a second, independent replan.
+        if let Some(expected) = expected {
+            let binding = approval::record_plan_binding(prepared.deployment.intent())?;
+            ensure!(
+                self.preparation_state(binding)?.as_str() == expected,
+                "prepared candidate is stale; run machine-plan again"
+            );
+        }
         self.run_attempt(prepared, &mut lock)
     }
 

@@ -173,7 +173,7 @@ pub(super) fn effect_context(
 }
 
 /// Bind the plan to both release snapshots before any journal or status publication.
-fn plan_binding(
+pub(super) fn plan_binding(
     release: &Path,
     baseline: &Path,
     fingerprint: &ReleaseFingerprint,

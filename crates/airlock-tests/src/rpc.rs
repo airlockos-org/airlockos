@@ -105,7 +105,10 @@ pub(super) fn execute(root: &Path, name: &str, args: &[String]) -> Result<()> {
                 "guest-plan" | "machine-bind" => {
                     json!({"candidate":candidate,"plan":config["plan"]})
                 }
-                "prepared-check" => json!({"plan":config["plan"],"state":config["state"]}),
+                "prepared-check" => json!({
+                    "plan":config.get("prepared_plan").unwrap_or(&config["plan"]),
+                    "state":config["state"]
+                }),
                 "admission-prepare" => json!({
                     "schema":"airlock.machine-admission.v1", "admission":"a".repeat(64),
                     "domains":[], "release":args[1], "plan":config["plan"], "activated":false

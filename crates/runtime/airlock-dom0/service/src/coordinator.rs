@@ -334,15 +334,20 @@ impl Coordinator {
 
     /// Compare this release against the selected baseline and observed running guests.
     pub fn plan(&self, release: &Release) -> Result<Plan> {
-        self.ensure_available(release)?;
         let baseline = self.baseline()?;
+        self.plan_from(&baseline, release)
+    }
+
+    /// Keep the baseline used to compute effects available for the dispatch binding.
+    fn plan_from(&self, baseline: &Release, release: &Release) -> Result<Plan> {
+        self.ensure_available(release)?;
         ensure!(
             baseline.manifest.profile == release.manifest.profile
                 && release.manifest.profile == state::profile()?,
             "deployment profile differs from booted profile"
         );
 
-        self.make_plan(&baseline, release, &self.deployment_running()?, false)
+        self.make_plan(baseline, release, &self.deployment_running()?, false)
     }
 
     /// Inspect a candidate under exclusion, including initial image-baseline creation when necessary.

@@ -290,19 +290,21 @@ fn namespace_machine_receiver_negotiates_import_and_dispatches_in_order() -> Res
             assert_eq!(
                 calls
                     .iter()
-                    .filter(|call| call["args"][0] == "plan")
+                    .filter(|call| call["args"][0] == "prepared-check")
                     .count(),
-                usize::from(action == "apply")
-            );
-            assert_eq!(
-                calls.iter().any(|call| call["args"][0] == "prepared-check"),
-                action == "plan"
+                1
             );
             assert_eq!(
                 calls.iter().any(|call| call["program"] == "systemd-run"),
                 action == "apply"
             );
             if action == "apply" {
+                assert!(
+                    calls.last().unwrap()["args"]
+                        .as_array()
+                        .unwrap()
+                        .ends_with(&[json!("--expected-state"), rpc.config["state"].clone()])
+                );
                 assert!(
                     calls.last().unwrap()["args"]
                         .as_array()
@@ -566,13 +568,14 @@ fn namespace_guest_receiver_binds_approval_before_activation() -> Result<()> {
         );
         assert_eq!(calls[1]["request"], receipt);
         if action == "apply" {
-            assert_eq!(calls[3]["program"], "systemd-run");
-            assert!(
-                calls[3]["args"]
-                    .as_array()
-                    .unwrap()
-                    .ends_with(&[json!("apply"), reply["candidate"].clone()])
-            );
+            assert_eq!(calls[3]["args"][0], "prepared-check");
+            assert_eq!(calls[4]["program"], "systemd-run");
+            assert!(calls[4]["args"].as_array().unwrap().ends_with(&[
+                json!("apply"),
+                reply["candidate"].clone(),
+                json!("--expected-state"),
+                rpc.config["state"].clone()
+            ]));
             assert!(
                 reply["unit"]
                     .as_str()
@@ -584,6 +587,31 @@ fn namespace_guest_receiver_binds_approval_before_activation() -> Result<()> {
             assert!(reply.get("unit").is_none());
         }
     }
+    // The same VM is in scope, but a newly required restart changes the plan.
+    let mut drift = Rpc::new()?;
+    drift.protected()?;
+    drift.config["plan"] = json!({"live_applications":true,"stage":["usr-home"],
+        "configure":["usr-home"],"changed":[],"stop":[],"start":[]});
+    drift.config["prepared_plan"] = json!({"changed":["usr-home"],"stop":["usr-home"],
+        "start":["usr-home"],"configure":["usr-home"]});
+    let mut request = receipt.clone();
+    request["review_authorization"] = json!("e".repeat(64));
+    let reply = drift.request("guest-receive", Some("apply"), request, false)?;
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap()
+            .contains("guest plan changed"),
+        "{reply}"
+    );
+    assert!(
+        !drift
+            .peers
+            .calls()?
+            .iter()
+            .any(|call| call["program"] == "systemd-run")
+    );
+
     let mut rpc = Rpc::new()?;
     rpc.config["fail"] = json!("guest-plan");
     rpc.config["failure"] = json!({

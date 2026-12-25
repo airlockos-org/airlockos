@@ -105,7 +105,7 @@ impl Receiver {
         Ok(())
     }
 
-    fn checked(
+    pub(super) fn checked(
         &self,
         engine: &Path,
         candidate: &ReleasePath,
@@ -185,7 +185,7 @@ impl Receiver {
             },
         )
         .for_release(saved.release, Some(token.clone()));
-        let unit = self.detach(engine, &saved.candidate, Some(&saved.state))?;
+        let unit = self.detach(engine, &saved.candidate, &saved.state)?;
         Ok(DeploymentReply::Started(Box::new(StartedDeployment {
             planned,
             unit,
@@ -319,10 +319,11 @@ impl Receiver {
                 .for_release(header.release, Some(token));
             return Ok(DeploymentReply::Planned(Box::new(planned)));
         }
-        let plan = self.engine_json(&engine, EngineAction::Plan(&candidate), None::<&()>)?;
         self.bind(header.review_authorization.as_ref(), &candidate)?;
-        let planned = PlannedDeployment::new(plan, report).for_release(header.release, None);
-        let unit = self.detach(&engine, &candidate, None)?;
+        let checked = self.checked(&engine, &candidate)?;
+        let planned =
+            PlannedDeployment::new(checked.plan, report).for_release(header.release, None);
+        let unit = self.detach(&engine, &candidate, &checked.state)?;
         Ok(DeploymentReply::Started(Box::new(StartedDeployment {
             planned,
             unit,
@@ -352,7 +353,7 @@ impl Receiver {
             },
         );
         if action == MachineAction::Apply {
-            let unit = self.detach(&self.engine, &candidate, Some(&checked.state))?;
+            let unit = self.detach(&self.engine, &candidate, &checked.state)?;
             return Ok(DeploymentReply::Started(Box::new(StartedDeployment {
                 planned,
                 unit,

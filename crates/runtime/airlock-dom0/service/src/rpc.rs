@@ -12,7 +12,6 @@ enum EngineAction<'a> {
     PrepareBuild,
     PrepareAdmission(&'a crate::model::StorePath),
     Bind(&'a crate::model::StorePath),
-    Plan(&'a ReleasePath),
     PreparedCheck(&'a ReleasePath),
     Observe(control::Observed),
 }
@@ -33,7 +32,6 @@ impl EngineAction<'_> {
                 "sys-ctrl".into(),
             ],
             Self::Bind(release) => vec!["machine-bind".into(), release.to_string(), "-".into()],
-            Self::Plan(candidate) => vec!["plan".into(), candidate.to_string()],
             Self::PreparedCheck(candidate) => vec!["prepared-check".into(), candidate.to_string()],
             Self::Observe(observation) => observation.arguments(),
         }
@@ -65,16 +63,18 @@ pub(crate) struct Activation<'a> {
     state: &'a Path,
     // Candidate from the acknowledged plan.
     candidate: &'a ReleasePath,
-    // Required starting state for a prepared plan.
-    expected: Option<&'a BaselineFingerprint>,
+    // Required starting state and exact plan for every detached apply.
+    expected: &'a BaselineFingerprint,
 }
 
 impl Activation<'_> {
     pub(crate) fn command(&self) -> (&Path, &Path, Vec<&str>) {
-        let mut args = vec!["apply", self.candidate.as_str()];
-        if let Some(expected) = self.expected {
-            args.extend(["--expected-state", expected.as_str()]);
-        }
+        let args = vec![
+            "apply",
+            self.candidate.as_str(),
+            "--expected-state",
+            self.expected.as_str(),
+        ];
         (self.program, self.state, args)
     }
 }
@@ -532,7 +532,7 @@ impl Receiver {
         &self,
         engine: &Path,
         candidate: &ReleasePath,
-        expected: Option<&BaselineFingerprint>,
+        expected: &BaselineFingerprint,
     ) -> Result<DeploymentUnit> {
         Activation {
             program: engine,
@@ -564,7 +564,12 @@ impl Receiver {
 
         self.bind(approval, &candidate)?;
         if action == GuestAction::Apply {
-            let unit = self.detach(&self.engine, &candidate, None)?;
+            let checked = self.checked(&self.engine, &candidate)?;
+            ensure!(
+                planned.plan() == &checked.plan,
+                "guest plan changed before dispatch"
+            );
+            let unit = self.detach(&self.engine, &candidate, &checked.state)?;
             return Ok(DeploymentReply::Started(Box::new(StartedDeployment {
                 planned,
                 unit,
