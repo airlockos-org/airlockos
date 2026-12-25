@@ -548,7 +548,9 @@ fn dom0(pkgs: &NixValue, workspace: &Workspace, start_ready: Package) -> Package
             ])
         }));
     let native = Application::Dom0Qubes.build(pkgs, workspace);
-    let mut dependencies = ["nix", "systemd", "procps", "xen"]
+    // Reviewed RPCs run without the interactive system profile. Use the
+    // same Xen-capable virsh as dom0's Qubes libvirtd.
+    let mut dependencies = ["nix", "systemd", "procps", "xen", "qubes-core-libvirt"]
         .map(|path| pkgs.clone().select(path))
         .to_vec();
     dependencies.push(start_ready.as_expression());
