@@ -711,22 +711,32 @@ impl<'a> StoreOutcome<'a> {
         Some(self.receipt_setting(field))
     }
 
-    /// A running application update may publish only the new software source
-    /// and the exact receipt fields for its approved, staged generation.
-    pub fn application_setting<'b>(&'b self, update: &'b staging::applications::Update<'_>, field: Option<ReceiptField>) -> (out: Option<BootRequest<'b>>)
+    /// A replay always converges on the same receipt. Publish the source last,
+    /// after the data fields and generation, so it cannot acknowledge a prefix.
+    pub fn application_settings<'b>(&'b self, update: &'b staging::applications::Update<'_>)
+        -> (out: Option<[BootRequest<'b>; 6]>)
         ensures out.is_some() ==> self@.0.name@ == update@.1.domain@ && self@.1.generation == update@.1.generation
                 && self@.1.source@ == update@.1.source@,
-            out.is_some() ==> match field {
-                Some(f) => out.unwrap()@ == (update@.1.domain@, receipt_key(f), receipt_value(self@.1, f), false),
-                None => out.unwrap()@ == (update@.1.domain@, "airlock-store-source"@, update@.1.source@, false),
+            out.is_some() ==> {
+                let fields = seq![ReceiptField::ClosureHash, ReceiptField::ViewImage,
+                    ReceiptField::BlobMap, ReceiptField::BlobVolume, ReceiptField::Generation];
+                &&& forall|i: int| 0 <= i < 5 ==> #[trigger] out.unwrap()@[i]@ ==
+                    (update@.1.domain@, receipt_key(fields[i]), receipt_value(self@.1, fields[i]), false)
+                &&& out.unwrap()@[5]@ == (update@.1.domain@, "airlock-store-source"@, update@.1.source@, false)
             },
     {
         let target = update.pair().1;
         if target.domain.as_str() != self.definition.name.as_str() || self.evidence.generation != target.generation
             || target.source.as_str() != self.evidence.source.as_str() { return None; }
-        if let Some(f) = field { return Some(self.receipt_setting(f)); }
-        Some(BootRequest { name: self.definition.name.as_str(), key: "airlock-store-source",
-            value: self.evidence.source.as_str(), property: false, _durable: self._durable })
+        Some([
+            self.receipt_setting(ReceiptField::ClosureHash),
+            self.receipt_setting(ReceiptField::ViewImage),
+            self.receipt_setting(ReceiptField::BlobMap),
+            self.receipt_setting(ReceiptField::BlobVolume),
+            self.receipt_setting(ReceiptField::Generation),
+            BootRequest { name: self.definition.name.as_str(), key: "airlock-store-source",
+                value: self.evidence.source.as_str(), property: false, _durable: self._durable },
+        ])
     }
 
     /// Share the field mapping after either authority check has succeeded.

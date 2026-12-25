@@ -5,10 +5,7 @@ use super::*;
 use crate::store::{applications, handoff};
 use airlock_deployment_core::{
     boot::SelectedGeneration,
-    storage::{
-        ReceiptField,
-        staging::{StagedGenerations, applications::Update},
-    },
+    storage::staging::{StagedGenerations, applications::Update},
 };
 
 impl Coordinator {
@@ -110,17 +107,10 @@ impl Coordinator {
                 .context("wrong live selection receipt")?;
             // Publish the source last. Normal setup independently checks features,
             // the selected generation and the unchanged physical Qubes declaration.
-            for field in [
-                Some(ReceiptField::ClosureHash),
-                Some(ReceiptField::ViewImage),
-                Some(ReceiptField::BlobMap),
-                Some(ReceiptField::BlobVolume),
-                Some(ReceiptField::Generation),
-                None,
-            ] {
-                let setting = outcome
-                    .application_setting(&update, field)
-                    .context("live setting rejected")?;
+            for setting in outcome
+                .application_settings(&update)
+                .context("live settings rejected")?
+            {
                 self.runner.application_feature(setting)?;
             }
         }
