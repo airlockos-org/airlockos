@@ -10,6 +10,7 @@ import json
 import pathlib
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 import qubes
 import qubes.config
@@ -67,6 +68,17 @@ with tempfile.TemporaryDirectory() as directory, asyncio.Runner() as runner:
             vm._airlock_hermit_scratch = json.dumps(disk, separators=(",", ":"))
             if disk is not None:
                 vm.features["airlock-hermit-scratch"] = json.dumps(disk)
+                if request.get("fail_save"):
+                    save = app.save
+                    def fail_save():
+                        raise OSError("injected save failure")
+                    app.save = fail_save
+                    try:
+                        vm._prepare_scratch()
+                    except OSError:
+                        reply["save_failed"] = True
+                    finally:
+                        app.save = save
                 vm._prepare_scratch()
                 vm._airlock_hermit_scratch = json.dumps(disk, separators=(",", ":"))
                 volume = vm.volumes["volatile"]
@@ -103,6 +115,13 @@ with tempfile.TemporaryDirectory() as directory, asyncio.Runner() as runner:
                 if disk is not None:
                     volume = vm.volumes["volatile"]
                     runner.run(volume.start())
+            if "scratch" in request["domain"]["backend"]:
+                saved = ET.parse(root / "qubes.xml")
+                reply["saved_sizes"] = [
+                    int(volume.get("size")) for volume in saved.findall(
+                        ".//domain[@class='HermitVM']/volume-config/volume[@name='volatile']"
+                    )
+                ]
             if "scratch_before_xml" in request:
                 vm.features["airlock-hermit-scratch"] = json.dumps(request["scratch_before_xml"])
             reply["xml"] = vm.create_config_file()

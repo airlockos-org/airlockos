@@ -76,6 +76,7 @@ fn invoke(
         }
         "__init__" => {
             vm.setattr("volume_config", PyDict::new(py))?;
+            vm.setattr("_airlock_scratch_dirty", false)?;
             py.import("qubes.vm.qubesvm")?
                 .getattr("QubesVM")?
                 .getattr("__init__")?

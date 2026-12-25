@@ -124,6 +124,12 @@ fn hermit_uses_upstream_qubes_objects() -> Result<()> {
     assert!(scratch["error"].is_null(), "{scratch}");
     assert_eq!(scratch["volumes"], json!(["volatile"]));
     assert_eq!(scratch["scratch"]["size"], 16 * 1024 * 1024);
+    assert_eq!(scratch["saved_sizes"], json!([16 * 1024 * 1024]));
+    request["fail_save"] = json!(true);
+    let retry = observe(&request)?;
+    assert_eq!(retry["save_failed"], true);
+    assert_eq!(retry["saved_sizes"], scratch["saved_sizes"]);
+    request.as_object_mut().unwrap().remove("fail_save");
     assert_eq!(scratch["scratch"]["ephemeral"], true);
     assert_eq!(scratch["scratch"]["save_on_stop"], false);
     assert_eq!(scratch["scratch"]["snap_on_start"], false);
@@ -160,10 +166,12 @@ fn hermit_uses_upstream_qubes_objects() -> Result<()> {
     let resized = observe(&request)?;
     assert!(resized["error"].is_null(), "{resized}");
     assert_eq!(resized["scratch"]["size"], 32 * 1024 * 1024);
+    assert_eq!(resized["saved_sizes"], json!([32 * 1024 * 1024]));
     request["scratch_after_stop"] = Value::Null;
     let diskless = observe(&request)?;
     assert!(diskless["error"].is_null(), "{diskless}");
     assert_eq!(diskless["volumes"], json!([]));
+    assert_eq!(diskless["saved_sizes"], json!([]));
     assert!(!diskless["xml"].as_str().unwrap().contains("<disk"));
     request["keep_active"] = json!(true);
     assert!(observe(&request)?["error"].is_string());

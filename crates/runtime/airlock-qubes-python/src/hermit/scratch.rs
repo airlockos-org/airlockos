@@ -57,6 +57,7 @@ fn prepare_scratch(vm: &Bound<'_, PyAny>, disk: Option<ScratchDisk>, phase: Phas
             }
             // FilePool's public list exposes its metadata cache. Retire the
             // same object without invoking remove(), which performs disk I/O.
+            vm.setattr("_airlock_scratch_dirty", true)?;
             volume
                 .getattr("pool")?
                 .call_method0("list_volumes")?
@@ -87,6 +88,7 @@ fn prepare_scratch(vm: &Bound<'_, PyAny>, disk: Option<ScratchDisk>, phase: Phas
         }
         config.set_item("size", disk.bytes)?;
         config.set_item("revisions_to_keep", 0)?;
+        vm.setattr("_airlock_scratch_dirty", true)?;
         vm.getattr("storage")?
             .call_method1("init_volume", ("volatile", &config))?;
         vm.getattr("volume_config")?.set_item("volatile", config)?;
@@ -145,6 +147,12 @@ fn encode(vm: &Bound<'_, PyAny>, disk: Option<ScratchDisk>) -> PyResult<String> 
 pub(super) fn initialize(vm: &Bound<'_, PyAny>) -> PyResult<Option<ScratchDisk>> {
     let disk = scratch(vm)?;
     prepare_scratch(vm, disk, Phase::Initialize)?;
+    // Offline Qubes readers must see the same backing references as qubesd.
+    // Keep the flag set across a failed save, even when retrying removal.
+    if vm.getattr("_airlock_scratch_dirty")?.is_truthy()? {
+        vm.getattr("app")?.call_method0("save")?;
+        vm.setattr("_airlock_scratch_dirty", false)?;
+    }
     Ok(disk)
 }
 
