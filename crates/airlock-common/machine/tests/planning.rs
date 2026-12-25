@@ -53,6 +53,51 @@ fn topology(names: &[&str]) -> Topology {
         .unwrap()
 }
 
+/// Application-only effects remain reviewed on both upgrade and rollback. Changing
+/// any other machine setting forces the ordinary lifecycle, even for another VM.
+#[test]
+fn live_profiles_require_exact_running_personal_stores() {
+    let old = topology(&["usr-home", "usr-work", "sys-ctrl"]);
+    let running = names(&["usr-home", "usr-work", "sys-ctrl"]);
+    let mut raw = serde_json::to_value(&old).unwrap();
+    for name in ["usr-home", "usr-work"] {
+        raw["domains"][name]["backend"]["store"]["source"] =
+            json!("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-next");
+    }
+    let after: Topology = serde_json::from_value(raw.clone()).unwrap();
+    for (from, to) in [(&old, &after), (&after, &old)] {
+        let mut plan = planning::applications(from, to, &running).unwrap();
+        assert!(plan.live_applications && plan.effects().required_stopped().is_empty());
+        assert_eq!(
+            plan.stage.iter().map(GuestName::as_str).collect::<Vec<_>>(),
+            ["usr-home", "usr-work"]
+        );
+        assert!(plan.effects().project().unwrap().contains(&"usr-home"));
+        plan.stop.push("usr-home".parse().unwrap());
+        assert!(plan.effects().project().is_none());
+    }
+    assert!(planning::applications(&old, &old, &running).is_none());
+    assert!(planning::applications(&old, &after, &names(&["usr-work"])).is_none());
+    for (key, value) in [
+        ("/domains/usr-home/netvm", json!("sys-ctrl")),
+        ("/domains/usr-work/backend/kernel/name", json!("changed")),
+        (
+            "/domains/sys-ctrl/backend/store/source",
+            json!("/nix/store/cccccccccccccccccccccccccccccccc-other"),
+        ),
+    ] {
+        let mut next = raw.clone();
+        *next.pointer_mut(key).unwrap() = value;
+        assert!(
+            planning::applications(&old, &serde_json::from_value(next).unwrap(), &running)
+                .is_none()
+        );
+    }
+    let mut policy = after;
+    policy.extra.insert("futurePolicy".into(), json!(true));
+    assert!(planning::applications(&old, &policy, &running).is_none());
+}
+
 /// Prepared descriptors keep the same identity through topology, generation and approval records.
 #[test]
 fn prepared_descriptor_children_decode_across_runtime_records() {

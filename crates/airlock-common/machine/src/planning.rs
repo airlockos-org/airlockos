@@ -88,6 +88,41 @@ pub fn plan(
     Ok(result)
 }
 
+/// Recognize a whole-machine change consisting exclusively of personal application
+/// stores. Reconstruct the entire candidate so new fields are protected by default.
+/// The coordinator must separately check admission, pins and available disk slots.
+pub fn applications(old: &Topology, new: &Topology, running: &BTreeSet<GuestName>) -> Option<Plan> {
+    let mut projected = old.clone();
+    let mut stage = Vec::new();
+    for (name, prior) in &mut projected.domains {
+        let next = new.domains.get(name)?;
+        if prior == next {
+            continue;
+        }
+        if !matches!(name.as_str(), "usr-home" | "usr-work") || !running.contains(name) {
+            return None;
+        }
+        let GuestBackend::Nixos(linux) = &mut prior.backend.guest else {
+            return None;
+        };
+        let source = &next.backend.nixos().ok()?.store.source;
+        if linux.store.source == *source {
+            return None;
+        }
+        linux.store.source.clone_from(source);
+        stage.push(name.clone());
+    }
+    if stage.is_empty() || projected != *new {
+        return None;
+    }
+    Some(Plan {
+        configure: new.domains.keys().cloned().collect(),
+        stage,
+        live_applications: true,
+        ..Plan::default()
+    })
+}
+
 /// Identify the first surviving use so retirement and recovery protect the same references.
 enum Reference<'a> {
     /// Domain that still needs the retiring provider.

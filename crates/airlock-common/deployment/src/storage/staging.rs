@@ -3,6 +3,8 @@
 
 pub mod persistence;
 
+pub mod applications;
+
 use super::{Backend, Definition, StoragePlan, StoreRequest, layout};
 use crate::{
     boot::{SelectedGeneration, Selection},

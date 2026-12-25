@@ -43,6 +43,10 @@ pub struct DeploymentPlan<C> {
     /// VMs whose new system generations must be prepared before activation.
     #[serde(default)]
     pub stage: Vec<GuestName>,
+    /// Apply the exact staged set as live personal application updates. No
+    /// additional VM names or authority are introduced by this mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live_applications: bool,
     /// Additional VM impact explicitly reported by the plan producer.
     #[serde(default)]
     pub affected: Vec<GuestName>,
@@ -77,6 +81,7 @@ impl<C> Default for DeploymentPlan<C> {
             retire: Vec::new(),
             restore: Vec::new(),
             stage: Vec::new(),
+            live_applications: false,
             affected: Vec::new(),
             private_copies: Vec::new(),
             gui_reconnect: BTreeMap::new(),
@@ -378,6 +383,7 @@ impl<C> DeploymentPlan<C> {
             retire,
             restore,
             stage,
+            live_applications,
             affected,
             private_copies,
             gui_reconnect,
@@ -392,6 +398,22 @@ impl<C> DeploymentPlan<C> {
         }
 
         let mut unknown = Vec::new();
+        if *live_applications
+            && (stage.is_empty()
+                || !changed.is_empty()
+                || !affected.is_empty()
+                || !start.is_empty()
+                || !stop.is_empty()
+                || !retire.is_empty()
+                || !restore.is_empty()
+                || !private_copies.is_empty()
+                || !gui_reconnect.is_empty()
+                || pci_handoff.is_some()
+                || !firewall_parameters.is_empty()
+                || stage.iter().any(|name| !configure.contains(name)))
+        {
+            unknown.push("mixed live application effects");
+        }
         for PrivateCopy {
             source,
             target_name: _,
