@@ -708,12 +708,37 @@ impl<'a> StoreOutcome<'a> {
             out.is_some() ==> out.unwrap()@ == (self@.0.name@, receipt_key(field), receipt_value(self@.1, field), false),
     {
         if observed.name.as_str() != self.definition.name.as_str() || !observed.state.is_halted() { return None; }
+        Some(self.receipt_setting(field))
+    }
+
+    /// A running application update may publish only the new software source
+    /// and the exact receipt fields for its approved, staged generation.
+    pub fn application_setting<'b>(&'b self, update: &'b staging::applications::Update<'_>, field: Option<ReceiptField>) -> (out: Option<BootRequest<'b>>)
+        ensures out.is_some() ==> self@.0.name@ == update@.1.domain@ && self@.1.generation == update@.1.generation
+                && self@.1.source@ == update@.1.source@,
+            out.is_some() ==> match field {
+                Some(f) => out.unwrap()@ == (update@.1.domain@, receipt_key(f), receipt_value(self@.1, f), false),
+                None => out.unwrap()@ == (update@.1.domain@, "airlock-store-source"@, update@.1.source@, false),
+            },
+    {
+        let target = update.pair().1;
+        if target.domain.as_str() != self.definition.name.as_str() || self.evidence.generation != target.generation
+            || target.source.as_str() != self.evidence.source.as_str() { return None; }
+        if let Some(f) = field { return Some(self.receipt_setting(f)); }
+        Some(BootRequest { name: self.definition.name.as_str(), key: "airlock-store-source",
+            value: self.evidence.source.as_str(), property: false, _durable: self._durable })
+    }
+
+    /// Share the field mapping after either authority check has succeeded.
+    fn receipt_setting<'b>(&'b self, field: ReceiptField) -> (out: BootRequest<'b>)
+        ensures out@ == (self@.0.name@, receipt_key(field), receipt_value(self@.1, field), false),
+    {
         let key = match field { ReceiptField::Generation => "airlock-store-generation", ReceiptField::ClosureHash => "airlock-store-closure-hash",
             ReceiptField::ViewImage => "airlock-store-view-image", ReceiptField::BlobMap => "airlock-store-blob-map", ReceiptField::BlobVolume => "airlock-store-blob-volume" };
         let e = self.evidence;
         let value = match field { ReceiptField::Generation => e.generation_text.as_str(), ReceiptField::ClosureHash => e.closure_hash.as_str(),
             ReceiptField::ViewImage => e.view_image.as_str(), ReceiptField::BlobMap => e.blob_map.as_str(), ReceiptField::BlobVolume => e.blob_volume.as_str() };
-        Some(BootRequest { name: self.definition.name.as_str(), key, value, property: false, _durable: self._durable })
+        BootRequest { name: self.definition.name.as_str(), key, value, property: false, _durable: self._durable }
     }
 
     /// Only an accepted storage outcome needing restoration permits this fixed daemon request.

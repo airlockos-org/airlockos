@@ -276,7 +276,7 @@ pub(super) struct Request {
 }
 
 /// Check the mapper namespace and resolved backing aliases with one filesystem resolver.
-fn filtered_device(
+pub(crate) fn filtered_device(
     device: &Path,
     backing_paths: &[PathBuf],
     resolve: impl Fn(&Path) -> std::io::Result<PathBuf>,
@@ -343,16 +343,28 @@ pub(crate) fn execute_typed(mut request: LifecycleRequest) -> Result<Option<Path
     if let Some(identity) = &request.identity {
         component(&identity.domain)?;
     }
-    let guard = if admission_lock(
+    let runtime = matches!(
         request.action,
-        request.definition.view_kind,
-        request.identity.is_some(),
-    ) {
+        Action::Start | Action::Stop | Action::Verify | Action::BlockDevice
+    ) && request
+        .identity
+        .as_ref()
+        .is_some_and(|id| crate::applications::personal(&id.domain))
+        && matches!(request.name.as_str(), "store" | "store-data");
+    let guard = if runtime
+        || admission_lock(
+            request.action,
+            request.definition.view_kind,
+            request.identity.is_some(),
+        ) {
         ensure_pool(&request.root)?;
         Some(PoolLock::acquire(&request.root.join("admission.lock"))?)
     } else {
         None
     };
+    if runtime {
+        crate::applications::resolve(&mut request)?;
+    }
     // The cached device path is only a previous result. Reconcile the live
     // mapping under this lock before returning any blob device.
     let plan = LifecyclePlan::select(
@@ -408,6 +420,12 @@ pub(crate) fn execute_typed(mut request: LifecycleRequest) -> Result<Option<Path
                 )?;
             }
         }
+    }
+    if runtime
+        && matches!(request.action, Action::Stop)
+        && let Some(identity) = &request.identity
+    {
+        crate::applications::stopped(&request.root, &identity.domain)?;
     }
     Ok(request.definition.view_path)
 }

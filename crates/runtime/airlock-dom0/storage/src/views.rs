@@ -3,6 +3,8 @@
 
 mod attachment;
 
+pub(crate) mod source;
+
 mod mapping;
 
 use super::{fs::*, records::manifest::StoreView, segments};

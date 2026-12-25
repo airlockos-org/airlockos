@@ -375,7 +375,23 @@ pub(super) fn ensure(args: &Ensure, daemon: DaemonCommand) -> Result<InstalledSt
             })
     });
     let unchanged = if let Some(admission) = reusable {
-        vm.matches(&shared_configs(target, admission, None)?)
+        let configured = if vm.running {
+            crate::applications::configured(
+                &target.pool_root,
+                &runtime_namespace(target.domain.as_str()),
+                admission.identity.generation,
+            )?
+        } else {
+            None
+        };
+        let actual;
+        let declared = if let Some(id) = configured {
+            actual = load(target, id.get())?;
+            &actual
+        } else {
+            admission
+        };
+        vm.matches(&shared_configs(target, declared, None)?)
     } else {
         false
     };
@@ -620,6 +636,10 @@ fn install_shared(
         );
         let persisted = install(target, &before, &configs)?;
         persisted.frontends([], &frontends)?;
+        crate::applications::offline(
+            &target.pool_root,
+            &runtime_namespace(target.domain.as_str()),
+        )?;
 
         generations::switch(
             &target.pool_root,
@@ -697,6 +717,47 @@ fn receipt(
         measurements: admission.measurements.clone(),
         evidence: admission.evidence.clone(),
     }
+}
+
+/// Recheck the installed Qubes pair and the selected software separately. The
+/// caller holds the admission lock and has authenticated both generation IDs.
+pub(crate) fn application_receipt(
+    root: &Path,
+    guest: GuestName,
+    configured: GenerationId,
+    selected: GenerationId,
+) -> Result<InstalledStorageReceipt> {
+    let target = Target {
+        domain: guest,
+        pool_name: "airlock-closure".into(),
+        pool_root: root.into(),
+        device: guest_store_layout::DEVICE.into(),
+        blob_device: guest_store_layout::BLOB_DEVICE.into(),
+        mountpoint: guest_store_layout::MOUNTPOINT.into(),
+    };
+    let namespace = runtime_namespace(target.domain.as_str());
+    let vm = snapshot(&target.domain)?;
+    vm.verify_isolation()?;
+    vm.verify_pool(&target)?;
+    vm.frontends(
+        [],
+        &[
+            ("store", &target.device),
+            ("store-data", &target.blob_device),
+        ],
+    )?;
+    let declaration = generations::load(root, root, &namespace, configured.get())?;
+    ensure!(
+        vm.running && vm.matches(&shared_configs(&target, &declaration, None)?),
+        "running Qubes boot declaration changed"
+    );
+    let active = generations::load(root, root, &namespace, selected.get())?;
+    Ok(receipt(
+        &target,
+        &active,
+        &active.identity.source,
+        Attachment::default(),
+    ))
 }
 
 fn builder_configs(

@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 
 pub mod storage_plugin;
 
+pub mod applications;
+
 mod hermit;
 
 pub use hermit::verify as verify_hermit;

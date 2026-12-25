@@ -1,15 +1,7 @@
-//! Lab-only index for a single retained guest transition. The caller owns the
-//! normal target-generation attachment and must keep it pinned until unplug.
-//! This does not approve a deployment or mutate any generation selection.
+//! Isolated lab index builder. Does not authorize a deployment or change selection.
 
-use super::{MapExtent, VerifiedMap, construction, verified_attachment};
-use crate::{
-    account,
-    fs::{PoolLock, entry},
-    generations, handoff,
-    records::{self, manifest::GenerationManifest},
-    runtime_namespace,
-};
+use super::{MapExtent, construction, source::Source};
+use crate::{account, fs::PoolLock, generations, handoff, records, runtime_namespace};
 use airlock_deployment_core::boot::SelectedGeneration;
 use airlock_dom0_state::{self as state, Journal, Release, lock::MachineLock};
 use airlock_machine_core::model::{MachineOperation, Phase};
@@ -36,14 +28,6 @@ pub struct Increment {
     pub target: String,
 }
 
-/// One admitted, pinned runtime view. Neither the namespace nor the paths are guest input.
-struct Source {
-    // Authenticated coordinates for the filtered mapper.
-    map: VerifiedMap,
-    // Committed system and guest boot requirements.
-    manifest: GenerationManifest,
-}
-
 impl Source {
     fn load(root: &Path, guest: &GuestName, release: &Release) -> Result<Self> {
         let namespace = runtime_namespace(guest.as_str());
@@ -68,34 +52,7 @@ impl Source {
             manifest.retained_transfer("sys-ctrl"),
             "expected a retained, verified controller admission"
         );
-        let map = verified_attachment(root, &manifest.store.binding)?;
-        let source = Self { map, manifest };
-        let paths = source
-            .manifest
-            .store
-            .paths
-            .as_ref()
-            .context("missing inventory")?;
-        let expected = paths
-            .iter()
-            .map(|path| entry(path.as_str()))
-            .collect::<Result<BTreeSet<_>>>()?;
-        ensure!(
-            paths.contains(&source.manifest.system)
-                && paths.len() == expected.len()
-                && expected == source.objects().map(|row| row.object.as_str()).collect(),
-            "manifest and mapper inventories differ"
-        );
-        Ok(source)
-    }
-
-    fn objects(&self) -> impl Iterator<Item = &MapExtent> {
-        self.map
-            .geometry
-            .rows
-            .extents
-            .iter()
-            .filter(|row| row.object != ".tar-eof")
+        Self::checked(root, manifest)
     }
 }
 
