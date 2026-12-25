@@ -50,6 +50,8 @@ pub enum Application {
     ControllerGui,
     /// Per-VM desktop integration and screen-capture receiver.
     VmService,
+    /// Single-job RPC server for the isolated offline QEMU worker.
+    OfflineWorker,
     /// Static bootstrap init that makes the VM's read-only store available before NixOS starts.
     VmInit,
     /// First-login setup window.
@@ -232,6 +234,7 @@ impl Application {
                     Self::ControllerService,
                     Self::ControllerGui,
                     Self::VmService,
+                    Self::OfflineWorker,
                     Self::VmInit,
                     Self::GuiSetup,
                     Self::Image,
@@ -385,6 +388,13 @@ impl Application {
                 description: "Airlock desktop integration inside individual VMs",
                 binaries: &[Target::VmService],
                 features: &["default"],
+            },
+            Self::OfflineWorker => Recipe {
+                member: "airlock-vm-service",
+                name: "airlock-offline-worker",
+                description: "Disposable offline build worker",
+                binaries: &[Target::Plain("airlock-vm-service")],
+                features: &["worker-trial"],
             },
             Self::VmInit => Recipe {
                 member: "airlock-vm-init",

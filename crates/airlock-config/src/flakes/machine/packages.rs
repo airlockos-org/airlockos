@@ -147,6 +147,10 @@ pub(super) fn outputs(build: &Build, system: NixValue) -> NixValue {
             }
             let builders = build.shared.clone().select("builders").call(system);
             packages.push((
+                "airlock-qemu-worker-image".into(),
+                worker_image(&pkgs, &builders),
+            ));
+            packages.push((
                 "airlock-nix-closure-root-image-test".into(),
                 builders
                     .clone()
@@ -171,5 +175,53 @@ pub(super) fn outputs(build: &Build, system: NixValue) -> NixValue {
 
             NixValue::record(packages)
         })
+    })
+}
+
+/// Build an independent, read-only boot store for the lab. Qubes supplies
+/// the same generic early-init disk used by every Linux guest. Keep the
+/// profile outside the persistent machine topology and release graph.
+fn worker_image(pkgs: &NixValue, builders: &NixValue) -> NixValue {
+    let entry = builders
+        .clone()
+        .select("mkNixNativeDomain")
+        .call(nix_record! {
+            "name": "offline-worker",
+            "guestRole": "offline-worker",
+            "modules": crate::vm::disposable_modules(),
+        });
+    entry.bind(|entry| {
+        let system = entry
+            .clone()
+            .select("configuration.config.system.build.toplevel");
+        let closure = pkgs.clone().select("closureInfo").call(nix_record! {
+            "rootPaths":NixValue::list([system.clone()]),
+        });
+        pkgs.clone()
+            .select("runCommand")
+            .call("airlock-qemu-worker-image")
+            .call(nix_record! {
+                "nativeBuildInputs":NixValue::list([pkgs.clone().select("erofs-utils")]),
+                "closure":closure,
+                "guest":system,
+                "options":entry.select("kernelopts"),
+            })
+            .call(
+                r#"
+            set -eu
+            test -x "$guest/etc/qubes-rpc/airlock.Worker.Build"
+            test "$(ls -A "$guest/etc/qubes-rpc")" = airlock.Worker.Build
+            test -x "$guest/etc/airlock/authoring/compiler/airlock-machine-config"
+            test -f "$guest/etc/airlock/authoring/applications.json"
+            test ! -e "$guest/etc/airlock/controller-review-required"
+            mkdir "$out" runtime
+            while read -r path; do
+              cp -a --reflink=auto "$path" runtime/
+            done < "$closure/store-paths"
+            mkfs.erofs -T0 --all-root -U00000000-0000-0000-0000-000000000001 \
+              --chunksize=65536 --blobdev="$out/runtime.blob" "$out/runtime.erofs" runtime
+            printf '%s\n' "$options" > "$out/kernelopts"
+        "#,
+            )
     })
 }

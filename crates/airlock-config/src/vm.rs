@@ -32,8 +32,29 @@ mod gui;
 pub(crate) use airlock_machine_planning::boot_units::policy::WorkerRole;
 use rusix::{
     Config,
-    interop::{NixPath, raw::NixValue},
+    interop::{
+        NixPath,
+        raw::{NixRepresentation, NixValue},
+    },
 };
+
+/// Use the same feature set in boot services, private Nix wrappers and RPCs.
+fn guest_service(
+    pkgs: &NixValue,
+    workspace: &airlock_build::Workspace,
+    role: NixValue,
+) -> NixValue {
+    use airlock_build::Application;
+    NixValue::if_else(
+        role.equals("offline-worker"),
+        Application::OfflineWorker
+            .build(pkgs, workspace)
+            .as_expression(),
+        Application::VmService
+            .build(pkgs, workspace)
+            .as_expression(),
+    )
+}
 
 /// Linux guest roles responsible for the firewall and downstream forwarding.
 pub(crate) fn network_provider(role: NixValue) -> NixValue {
@@ -98,6 +119,11 @@ pub(crate) fn application_gui() -> NixValue {
 /// Compose a worker's build services using its declared capability rather than a VM-name lookup.
 pub(crate) fn worker_modules(role: WorkerRole) -> Vec<NixValue> {
     vec![worker::seed(), worker::store(role), worker::module(role)]
+}
+
+/// The isolated worker shares only the controller's immutable builder base.
+pub(crate) fn disposable_modules() -> NixValue {
+    NixValue::list([worker::store(WorkerRole::Controller), worker::disposable()])
 }
 
 /// Select a small system closure while preserving the role's explicit Nix command capability.

@@ -9,7 +9,7 @@ mod services;
 
 use super::{configuration, gui, network, private_store};
 use crate::nixos::{SystemModule, optional, strings};
-use airlock_build::{Application, Workspace};
+use airlock_build::Workspace;
 use rusix::{
     interop::{
         NixExpression, NixPath,
@@ -60,9 +60,7 @@ impl SystemModule for System<'_> {
 impl System<'_> {
     /// Build the local native guest adapter with the captured application workspace.
     fn native(&self) -> NixValue {
-        Application::VmService
-            .build(&self.context.pkgs, self.workspace)
-            .as_expression()
+        super::guest_service(&self.context.pkgs, self.workspace, self.setting("role"))
     }
 
     /// Identify an enabled role without comparing a machine's VM name.
@@ -201,7 +199,10 @@ impl System<'_> {
                     .call(NixValue::list([
                         self.base(),
                         services::configuration(self, &nix, &programs),
-                        rpc::configuration(self, &programs),
+                        self.when(
+                            self.role("offline-worker").equals(false),
+                            rpc::configuration(self, &programs),
+                        ),
                         self.environment(&nix, &programs),
                     ]))
             })
@@ -402,6 +403,7 @@ impl System<'_> {
             ("sys-net", self.network_packages()),
             ("sys-firewall", self.network_packages()),
             ("usr-assistant", NixValue::list([private_nix.clone()])),
+            ("offline-worker", NixValue::list([private_nix.clone()])),
             (
                 "sys-ctrl",
                 NixValue::list([
@@ -510,6 +512,7 @@ impl System<'_> {
                         "cmd",
                         "usr-assistant",
                         "sys-ctrl",
+                        "offline-worker",
                     ]),
                     nix_record! {
                         "allowed-users": NixValue::list([self.setting("user")]),

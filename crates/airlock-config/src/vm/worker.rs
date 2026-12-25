@@ -228,21 +228,7 @@ pub(super) fn module(role: WorkerRole) -> NixValue {
         let build_tool = binary("airlock-usr-assistant-machine-build", worker("build"));
         let nix_store = binary(
             "airlock-config-nix-store",
-            Launch::vm(
-                native,
-                [
-                    "nix".into(),
-                    "--executable".into(),
-                    crate::commands::path(package("nix"), "/bin/nix-store"),
-                    "--root".into(),
-                    store.to_text(),
-                    "--pinned".into(),
-                    "--store-command".into(),
-                    "--".into(),
-                ],
-            )
-            .forward_args()
-            .contract(),
+            store_command(native, package("nix"), store),
         );
 
         let tools = nix_record! {
@@ -401,4 +387,57 @@ fn controller(pkgs: &NixValue, command: NixValue, user: NixValue) -> NixValue {
             },
         },
     }
+}
+
+/// Only the pinned overlay can supply archive bytes.
+fn store_command(native: NixValue, nix: NixValue, store: NixValue) -> NixValue {
+    Launch::vm(
+        native,
+        [
+            "nix".into(),
+            "--executable".into(),
+            crate::commands::path(nix, "/bin/nix-store"),
+            "--root".into(),
+            store.to_text(),
+            "--pinned".into(),
+            "--store-command".into(),
+            "--".into(),
+        ],
+    )
+    .forward_args()
+    .contract()
+}
+
+/// A single RPC, running as the ordinary guest account. No interactive shell,
+/// controller endpoints or seed checkout are required by the disposable.
+pub(super) fn disposable() -> NixValue {
+    ContextualModule::new(|context| {
+        let pkgs = &context.pkgs;
+        let cfg = context.config.clone().select("airlock.qubeGuest");
+        let workspace = airlock_build::native::workspace(pkgs);
+        let native = Application::OfflineWorker.build(pkgs, &workspace).as_expression();
+        let dump = airlock_build::native::writer(pkgs, true).call("airlock-config-nix-store")
+            .call(store_command(native.clone(), pkgs.clone().select("nix"), cfg.clone().select("configNixStoreRoot")));
+        let endpoint = airlock_build::native::writer(pkgs, false).call("airlock-worker-build")
+            .call(worker_command(native, &cfg, ["trial".into()])
+                .only_from("sys-ctrl").set("PATH","/run/current-system/sw/bin:/run/wrappers/bin:/bin".into()).contract());
+        let store = "airlock-sys-ctrl-build-store.service";
+        ModuleBody::new(nix_record! {
+            "networking": nix_record! {"hostName": "offline-worker"},
+            "nixpkgs": nix_record! { "flake": nix_record! { "setFlakeRegistry": false, "setNixPath": false } },
+            "systemd": nix_record! {"services": nix_record! {
+                "qubes-qrexec-agent": nix_record! {
+                    "requires": NixValue::list([store.into()]),
+                    "after": NixValue::list([store.into()]),
+                },
+            }},
+            "environment": nix_record! {
+                "systemPackages": NixValue::list([dump,pkgs.clone().select("gitMinimal"), pkgs.clone().select("nix")]),
+                "etc": nix_record! {
+                    "qubes-rpc/airlock.Worker.Build": nix_record! {"source": endpoint, "mode":"symlink"},
+                    "qubes/rpc-config/airlock.Worker.Build": nix_record! {"text": nix_text!("force-user='{user}'\n", user=cfg.select("user"))},
+                },
+            },
+        }).key("airlock.vm.offline-worker")
+    }).into_expression()
 }

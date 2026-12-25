@@ -45,14 +45,18 @@ pub(super) fn module(packages: &Packages) -> NixValue {
         let settings = context.config.clone().select("airlock.qubeGuest");
         let role = settings.clone().select("role");
         let driver = role.clone().equals("sys-net");
-        let provider = super::network_provider(role);
+        let provider = super::network_provider(role.clone());
         let config = configuration(&context, packages, driver, provider);
 
         ModuleBody::new(
             context
                 .lib
                 .select("mkIf")
-                .call(settings.select("enable"))
+                .call(
+                    settings
+                        .select("enable")
+                        .and(role.equals("offline-worker").equals(false)),
+                )
                 .call(config),
         )
         .key("airlock.vm.network")

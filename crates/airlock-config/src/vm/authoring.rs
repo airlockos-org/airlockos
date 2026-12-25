@@ -20,6 +20,7 @@ pub(super) fn module(machine: &NixPath, workspace: &Workspace) -> NixValue {
             .call(lock.select("nodes"))
             .select("locked");
         let role = context.config.clone().select("airlock.qubeGuest.role");
+        let disposable = role.clone().equals("offline-worker");
         let enabled = NixValue::builtin("elem").call(role.clone()).call(NixValue::list([
             "sys-ctrl".into(),
             "usr-assistant".into(),
@@ -33,6 +34,19 @@ pub(super) fn module(machine: &NixPath, workspace: &Workspace) -> NixValue {
                 .call(NixValue::builtin("readFile").call(manifest))
                 .select("package.name").equals("airlock-machine-config"),
         );
+        let bindings = context.lib.clone().select("optionalAttrs").call(machine_compiler.clone()).call(nix_record! {
+            "airlock/authoring/applications.json": nix_record! {
+                "text": NixValue::builtin("toJSON").call(nix_record! {
+                    "schema": ApplicationBindingSchema::V1.as_str(),
+                    "locked": locked_applications,
+                    "applications": workspace.root(),
+                }),
+            },
+        }).merge_attrs(context.lib.clone().select("optionalAttrs").call(role.equals("sys-ctrl").or(disposable.clone()).and(machine_compiler)).call(nix_record! {
+            "airlock/authoring/compiler": nix_record! {
+                "source": compiler(&context.pkgs, workspace, machine),
+            },
+        }));
         let settings = nix_record! {
             "environment": nix_record! {
                 "systemPackages": NixValue::concat_lists([NixValue::list(
@@ -55,23 +69,13 @@ pub(super) fn module(machine: &NixPath, workspace: &Workspace) -> NixValue {
                     "airlock/config-inputs/airlock-apps": nix_record! {
                         "source": workspace.root(),
                     },
-                }).merge_attrs(context.lib.clone().select("optionalAttrs").call(machine_compiler.clone()).call(nix_record! {
-                    "airlock/authoring/applications.json": nix_record! {
-                        "text": NixValue::builtin("toJSON").call(nix_record! {
-                            "schema": ApplicationBindingSchema::V1.as_str(),
-                            "locked": locked_applications,
-                            "applications": workspace.root(),
-                        }),
-                    },
-                })).merge_attrs(context.lib.clone().select("optionalAttrs").call(role.equals("sys-ctrl").and(machine_compiler)).call(nix_record! {
-                    "airlock/authoring/compiler": nix_record! {
-                        "source": compiler(&context.pkgs, workspace, machine),
-                    },
-                })),
+                }).merge_attrs(bindings.clone()),
             },
         };
-
-        ModuleBody::new(context.lib.select("mkIf").call(enabled).call(settings))
+        // The application trial accepts only the image compiler's pinned inputs.
+        // Do not expose the development toolchain or vendor directories.
+        let trial = nix_record! { "environment": nix_record! { "etc": bindings } };
+        ModuleBody::new(context.lib.clone().select("mkMerge").call(NixValue::list([context.lib.clone().select("mkIf").call(enabled).call(settings), context.lib.select("mkIf").call(disposable).call(trial)])))
             .key("airlock.vm.authoring")
     })
     .into_expression()

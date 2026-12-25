@@ -28,6 +28,7 @@ pub(super) fn module() -> NixValue {
                     lib.clone().select("types.enum").call(NixValue::list(
                         [
                             "base",
+                            "offline-worker",
                             "sys-config-vault",
                             "sys-config-staging",
                             "sys-config-validator",

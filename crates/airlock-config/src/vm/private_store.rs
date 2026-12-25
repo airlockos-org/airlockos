@@ -2,12 +2,8 @@
 
 use super::WorkerRole;
 use crate::commands::Launch;
-use airlock_build::{Application, Workspace};
 use rusix::{
-    interop::{
-        NixPath, PackageFunction,
-        raw::{NixRepresentation, NixValue},
-    },
+    interop::{PackageFunction, raw::NixValue},
     nix_record, nix_text,
 };
 
@@ -33,16 +29,9 @@ pub(super) fn package(lib: &NixValue, pkgs: &NixValue, settings: &NixValue) -> N
         .call(NixValue::list([
             WorkerRole::Development.identity().into(),
             WorkerRole::Controller.identity().into(),
+            "offline-worker".into(),
         ]));
-    let native_workspace = Workspace::new(NixPath::from_source_text(
-        pkgs.clone()
-            .select("airlockAppsSource")
-            .to_text()
-            .into_expr::<String>(),
-    ));
-    let native = Application::VmService
-        .build(pkgs, &native_workspace)
-        .as_expression();
+    let native = super::guest_service(pkgs, &airlock_build::native::workspace(pkgs), role);
     let runtime_path = lib
         .clone()
         .select("makeBinPath")
