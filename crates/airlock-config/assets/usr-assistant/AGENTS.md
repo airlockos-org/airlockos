@@ -145,6 +145,12 @@ VMs, stop/start list, retirement actions, and reboot requirement before apply.
 does not establish deployment success: wait for the worker outcome and verify
 the selected/running generations for the host and every VM.
 
+For ordinary unprivileged user applications in usr-home or usr-work, use
+`airlock.applications` in that VM's module. Keep system integrations in NixOS.
+Report whether the plan selects `live_applications` or restarts. An existing
+application may need a full close and relaunch to run a new version. Removal
+does not revoke access to old objects during this boot.
+
 For a guest-package/module change with no topology or host-policy change:
 
 ```sh

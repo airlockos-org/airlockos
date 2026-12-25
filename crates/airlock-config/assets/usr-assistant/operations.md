@@ -49,6 +49,24 @@ For changes limited to an existing VM, use `airlock machine guest-plan --target 
 and `airlock machine guest-apply --target VM`. Topology, new VMs, routing,
 preferences, and dom0 policy use the whole-machine route.
 
+## Personal applications
+
+In `vms/usr-home.nix` and `vms/usr-work.nix`, put ordinary user applications
+in `airlock.applications = with pkgs; [ firefox ];` inside the module.
+Edit that list to install, upgrade or remove software. Commit and review the
+change like any other machine configuration. Use a whole-machine plan when
+changing both guests together. Keep drivers, services, privileged helpers and
+system integration in their normal NixOS options.
+
+Check the approved plan for `live_applications`. A live update changes which
+programs new launches see. Close all existing instances and reopen the program
+to use an upgrade. Removal leaves running instances and their files accessible
+until VM shutdown. Shut the VM down if revocation matters. Rollback leaves
+private data intact and older software may be unable to read newer profiles.
+
+Mixed changes, an unprepared baseline or exhaustion of the four additional
+disk pairs can require a restart. Review the actual stop and start lists.
+
 ## Recovery
 
 Activation runs in a detached dom0 worker. A usr-assistant restart closes its
