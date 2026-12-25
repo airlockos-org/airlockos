@@ -31,6 +31,11 @@ fn namespace_review_apply_and_verify_share_one_durable_approval() -> Result<()> 
         "deployment_started"
     );
     assert_eq!(machine.run(&["verify"], None, true)?["phase"], "complete");
+    let recheck = || machine.run(&["prepared-check", &machine.candidate], None, true);
+    let state = recheck()?["state"].clone();
+    assert!(state.is_string());
+    assert_eq!(machine.run(&["verify"], None, true)?["phase"], "complete");
+    assert_eq!(recheck()?["state"], state);
     let shutdowns = |calls: Vec<Value>| {
         calls
             .iter()

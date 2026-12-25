@@ -12,6 +12,27 @@ use airlock_nix_core::{
 };
 use receipt::{CheckedAdmission, GenerationBinding};
 
+/// Reverification refreshes verified_at in both journal copies. Only normalize
+/// that clock when both copies agree on a fully verified generation. Preserve
+/// missing evidence, recovery state, observations and every extension field.
+fn preparation_journals(
+    mut latest: Option<Value>,
+    mut intent: Option<Value>,
+) -> (Option<Value>, Option<Value>) {
+    if let (Some(a), Some(b)) = (&mut latest, &mut intent)
+        && a == b
+        && a["phase"] == "complete"
+        && a["verified_at"].as_f64().is_some_and(|t| t > 0.0)
+        && a["generation_verified_at"]
+            .as_f64()
+            .is_some_and(|t| t > 0.0)
+    {
+        a["verified_at"] = a["generation_verified_at"].clone();
+        b["verified_at"] = a["verified_at"].clone();
+    }
+    (latest, intent)
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 /// Checked deployment effects and the state fingerprint required for prepared apply.
@@ -443,10 +464,14 @@ impl Coordinator {
         }
 
         let journal = self.journal();
+        let (latest, deployment_intent) = preparation_journals(
+            state::optional(&journal.latest_path())?,
+            state::optional(&journal.intent_path())?,
+        );
         Ok(state::digest_record(&PreparationState {
             selection: journal.selection()?,
-            latest: state::optional(&journal.latest_path())?,
-            deployment_intent: state::optional(&journal.intent_path())?,
+            latest,
+            deployment_intent,
             running: self.running()?,
             host_live_paths: live.lines().collect(),
             booted_host: state::host()?,
@@ -471,5 +496,38 @@ impl Coordinator {
             plan,
             state: self.preparation_state()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preparation_journals;
+    use serde_json::{Value, json};
+
+    /// The timestamp exception cannot turn a partial write or a real change
+    /// into the same preparation inputs.
+    #[test]
+    fn only_matching_completion_clocks_can_refresh() {
+        let initial = json!({"phase":"complete","verified_at":10.5,"generation_verified_at":9,
+            "observed":{"usr-home":"running"},"extension":true});
+        let pair = |v: &Value| preparation_journals(Some(v.clone()), Some(v.clone()));
+        let mut fresh = initial.clone();
+        fresh["verified_at"] = json!(11.0);
+        assert_eq!(pair(&initial), pair(&fresh));
+        assert_ne!(
+            pair(&initial),
+            preparation_journals(Some(initial.clone()), Some(fresh.clone()))
+        );
+        for (key, change) in [
+            ("phase", json!("failed")),
+            ("verified_at", Value::Null),
+            ("generation_verified_at", json!(10)),
+            ("extension", json!(false)),
+            ("observed", json!({})),
+        ] {
+            let mut changed = fresh.clone();
+            changed[key] = change;
+            assert_ne!(pair(&initial), pair(&changed));
+        }
     }
 }
