@@ -1,7 +1,7 @@
 //! EROFS indexes describe a logical tar stream backed by immutable pool extents.
 //! Device-mapper exposes that stream without copying package bytes into each VM.
 
-mod attachment;
+pub(super) mod attachment;
 
 pub(crate) mod source;
 

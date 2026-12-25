@@ -1,0 +1,51 @@
+//! Independent immutable builder views for one serialized disposable at a time.
+//! Write the selected generation to the worker journal under the admission lock,
+//! before publishing either pin. Cleanup can then replay from any interruption.
+use crate::{
+    builder,
+    fs::LockedPool,
+    host, records,
+    views::attachment::{self, Owner},
+};
+use airlock_nix_core::identity::GenerationId;
+use anyhow::{Context, Result, ensure};
+use std::path::PathBuf;
+
+const DOMAIN: &str = "sys-ctrl-build-store";
+const VOLUME: &str = "disposable-worker";
+
+/// Select the currently admitted base independently of any running controller.
+pub fn attach(record: impl FnOnce(GenerationId) -> Result<()>) -> Result<[PathBuf; 2]> {
+    let pool = LockedPool::open(host::POOL.into())?;
+    let root = pool.root();
+    let (_, descriptor) = builder::volume_configs(root, root, "airlock-closure", "sys-ctrl")?
+        .context("builder base missing")?;
+    let generation = descriptor.identity.generation;
+    ensure!(
+        descriptor.identity.domain.as_str() == DOMAIN,
+        "wrong builder namespace"
+    );
+    let pin = records::running_path(root, DOMAIN, generation.get(), VOLUME)?;
+    ensure!(!pin.try_exists()?, "worker storage already pinned");
+    record(generation)?;
+    records::running(root, DOMAIN, generation.get(), VOLUME, true)?;
+    let mapping = attachment::attach_for(root, DOMAIN, generation.get(), Owner::Worker)?;
+    Ok([descriptor.metadata_image, mapping.device().to_owned()])
+}
+
+/// Retain the logical pin through deferred detach. A missing pin also covers
+/// an interrupted acquisition before the first storage effect.
+pub fn release(generation: GenerationId) -> Result<()> {
+    let pool = LockedPool::open(host::POOL.into())?;
+    let root = pool.root();
+    let pin = records::running_path(root, DOMAIN, generation.get(), VOLUME)?;
+    if pin.try_exists()? {
+        records::running::RunningRef::read(root, &pin)?;
+        let detached =
+            attachment::detach_generation_for(root, DOMAIN, generation.get(), Owner::Worker)?;
+        ensure!(detached.released, "worker mapper retirement pending");
+        std::fs::remove_file(&pin)?;
+        airlock_fs::sync_published_parent(&pin)?;
+    }
+    Ok(())
+}

@@ -47,15 +47,18 @@ pub(crate) fn has_receipt(
         manifest.generation.get(),
         closure.as_str(),
     );
-    let path = root.join("runtime").join(format!("{name}.json"));
-    match std::fs::symlink_metadata(&path) {
-        Ok(item) => {
-            ensure!(item.is_file(), "invalid mapper receipt");
-            Ok(true)
+    for owner in [Owner::Guest, Owner::Worker] {
+        let path = owner.receipt(root, &name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(item) => {
+                ensure!(item.is_file(), "invalid mapper receipt");
+                return Ok(true);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
     }
+    Ok(false)
 }
 
 fn detach(name: &str, intent: Removal, before: impl FnOnce(Phase) -> Result<()>) -> Result<bool> {
@@ -182,9 +185,49 @@ struct MapperReceipt<'a> {
     device: PathBuf,
 }
 
+/// A disposable must never reuse or retire the controller's own mapper.
+#[derive(Clone, Copy)]
+pub(crate) enum Owner {
+    Guest,
+    Worker,
+}
+
+impl Owner {
+    fn name(self, base: &str) -> String {
+        match self {
+            Self::Guest => base.to_owned(),
+            Self::Worker => format!("{base}-worker"),
+        }
+    }
+
+    fn receipt(self, root: &Path, base: &str) -> std::path::PathBuf {
+        root.join("runtime")
+            .join(format!("{}.json", self.name(base)))
+    }
+}
+
+#[test]
+fn controller_and_worker_never_share_mapper_receipts() {
+    let root = Path::new("/pool");
+    let base = dm_name("sys-ctrl-build-store", 42, &"a".repeat(64));
+    assert_eq!(Owner::Guest.name(&base), base);
+    assert_ne!(
+        Owner::Guest.receipt(root, &base),
+        Owner::Worker.receipt(root, &base)
+    );
+    assert_eq!(Owner::Worker.name(&base), format!("{base}-worker"));
+}
+
 impl<'a> MapperReceipt<'a> {
-    fn new(root: &'a Path, domain: &'a str, generation: u64, closure: &ClosureHash) -> Self {
-        let dm_name = dm_name(domain, generation, closure.as_str());
+    fn new(
+        root: &'a Path,
+        domain: &'a str,
+        generation: u64,
+        closure: &ClosureHash,
+        owner: Owner,
+    ) -> Self {
+        let base = dm_name(domain, generation, closure.as_str());
+        let dm_name = owner.name(&base);
         Self {
             status: "passed",
             pool_root: root,
@@ -234,7 +277,7 @@ pub(crate) struct Detachment<'a> {
     #[serde(flatten)]
     mapper: MapperReceipt<'a>,
     // Verified final absence and completed runtime pin release, even on replay.
-    released: bool,
+    pub(crate) released: bool,
     // The kernel accepted removal, which can still be deferred.
     removed: bool,
     // Complete inventory confirmed absence and the existing pin was removed.
@@ -246,11 +289,20 @@ pub(crate) fn attach<'a>(
     domain: &'a str,
     generation: u64,
 ) -> Result<Attachment<'a>> {
+    attach_for(root, domain, generation, Owner::Guest)
+}
+
+pub(crate) fn attach_for<'a>(
+    root: &'a Path,
+    domain: &'a str,
+    generation: u64,
+    owner: Owner,
+) -> Result<Attachment<'a>> {
     let store = records::load_generation(root, domain, generation)?.store;
     let closure = store
         .closure_hash
         .context("missing view closure identity")?;
-    let mut mapper = MapperReceipt::new(root, domain, generation, &closure);
+    let mut mapper = MapperReceipt::new(root, domain, generation, &closure, owner);
     let map = verified_attachment(root, &store.binding)?;
     let path = store.binding.canonical_blob_map;
 
@@ -295,11 +347,20 @@ pub(crate) fn detach_generation<'a>(
     domain: &'a str,
     generation: u64,
 ) -> Result<Detachment<'a>> {
+    detach_generation_for(root, domain, generation, Owner::Guest)
+}
+
+pub(crate) fn detach_generation_for<'a>(
+    root: &'a Path,
+    domain: &'a str,
+    generation: u64,
+    owner: Owner,
+) -> Result<Detachment<'a>> {
     let store = records::load_generation(root, domain, generation)?.store;
     let closure = store
         .closure_hash
         .context("missing view closure identity")?;
-    let mapper = MapperReceipt::new(root, domain, generation, &closure);
+    let mapper = MapperReceipt::new(root, domain, generation, &closure, owner);
     let name = &mapper.dm_name;
     let reference = root.join("runtime").join(format!("{name}.json"));
 

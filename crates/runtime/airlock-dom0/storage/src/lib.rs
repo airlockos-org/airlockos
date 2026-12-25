@@ -20,6 +20,7 @@ pub mod storage_plugin;
 
 pub mod applications;
 
+pub mod worker;
 pub mod xen;
 
 mod hermit;
