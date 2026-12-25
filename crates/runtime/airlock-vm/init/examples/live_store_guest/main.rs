@@ -19,7 +19,7 @@ use airlock_vm_init::StoreMount;
 use airlock_vm_init::live::{self, Inventory, Prepared, STORE, objects::Store};
 use rustix::{
     fs::CWD,
-    mount::{MountFlags, MoveMountFlags, mount, move_mount},
+    mount::{MountFlags, MountPropagationFlags, MoveMountFlags, mount, mount_change, move_mount},
 };
 use std::{
     fs::{self, File},
@@ -188,6 +188,9 @@ fn run() -> io::Result<()> {
         STORE,
         MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
     )?;
+    // The installed systemd guest makes the EROFS mount shared before
+    // qrexec starts. Publishing the overlay must not cover its boot alias.
+    mount_change(STORE, MountPropagationFlags::SHARED)?;
     assert!(!Path::new(&app).try_exists()?);
     assert_eq!(private.is_empty(), extra.is_empty());
     if Path::new("/old").try_exists()? {

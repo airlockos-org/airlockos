@@ -117,7 +117,11 @@ impl Store {
             fs::create_dir(Path::new(ROOT).join(name))?;
         }
         mount_bind(STORE, BOOT)?;
+        // A bind inherits the EROFS mount's peer group even below a private
+        // parent. Isolate the alias before publishing over the shared store.
+        mount_change(BOOT, MountPropagationFlags::PRIVATE)?;
         restrict(Path::new(BOOT))?;
+        let original = mount_id(File::open(BOOT)?.as_fd())?;
         let options = CString::new(format!(
             "lowerdir={STORE},upperdir={ROOT}/upper,workdir={ROOT}/work"
         ))?;
@@ -129,6 +133,9 @@ impl Store {
             return Err(io::Error::other("stale boot mount"));
         }
         mount_move(VIEW, STORE)?;
+        if mount_id(File::open(BOOT)?.as_fd())? != original {
+            return Err(io::Error::other("boot alias changed during publication"));
+        }
         let store = Self {
             id: current()?,
             base,
