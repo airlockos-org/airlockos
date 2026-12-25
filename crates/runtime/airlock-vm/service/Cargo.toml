@@ -16,6 +16,7 @@ default = ["desktop-preferences"]
 desktop-preferences = ["dep:gio", "dep:pango"]
 
 [dependencies]
+airlock-vm-init = { path = "../init" }
 airlock-fs = { path = "../../../airlock-common/fs" }
 airlock-desktop-preferences = { path = "../../../airlock-common/desktop-preferences" }
 airlock-machine-core = { path = "../../../airlock-common/machine" }

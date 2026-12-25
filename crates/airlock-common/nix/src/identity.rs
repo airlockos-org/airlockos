@@ -182,6 +182,28 @@ hex_identity!(
 );
 
 hex_identity!(
+    /// Ordered set of top-level object names, independent of the content digests.
+    InventoryHash,
+    64,
+    "store inventory",
+    "64 lowercase hexadecimal characters (SHA-256)"
+);
+
+impl InventoryHash {
+    /// Bind directory observations to admitted names. Content identity and
+    /// authority still come from dom0's verified generation.
+    pub fn of(names: &std::collections::BTreeSet<String>) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for name in names {
+            digest.update(name.as_bytes());
+            digest.update([0]);
+        }
+        Self(format!("{:x}", digest.finalize()))
+    }
+}
+
+hex_identity!(
     /// SHA-256 identifying the admitted software closure, distinct from its dependency lock.
     ClosureHash,
     64,

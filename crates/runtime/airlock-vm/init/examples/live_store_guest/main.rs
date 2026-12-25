@@ -241,6 +241,27 @@ fn run() -> io::Result<()> {
     );
     let names = visible_names()?;
     assert_eq!(names, &(&before | &added) | &extra);
+    // Production recovery replays every disk in its original slot. Earlier
+    // inventories must still validate with later layers already published.
+    let meta = disk("base-index")?;
+    Store::verify_boot(&meta)?;
+    let mut resumed = Store::open(base.metadata(), Store::boot_inventory(&meta)?)?;
+    for (slot, expected) in [("delta", &added), ("extra", &extra)] {
+        if !expected.is_empty() {
+            let index = disk(&format!("{slot}-index"))?;
+            let data = disk(&format!("{slot}-data"))?;
+            assert!(
+                resumed
+                    .extend(&index, &data, |_| Err(io::Error::other("stale selection")))
+                    .is_err()
+            );
+            resumed.extend(&index, &data, |observed| {
+                assert_eq!(observed, expected);
+                Ok(())
+            })?;
+        }
+    }
+    resumed.verify_union()?;
     assert_eq!(
         File::create("/nix/store/write-probe")
             .unwrap_err()

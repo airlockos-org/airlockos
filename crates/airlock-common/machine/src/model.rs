@@ -8,6 +8,14 @@ use airlock_nix_core::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Read-only Xen pairs retained until the personal VM stops, including on rollback.
+pub const APPLICATION_DISKS: [(&str, &str); 4] = [
+    ("xvdg", "xvdh"),
+    ("xvdi", "xvdj"),
+    ("xvdk", "xvdl"),
+    ("xvdm", "xvdn"),
+];
 use std::{
     collections::BTreeMap,
     path::{Component, Path},

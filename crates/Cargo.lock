@@ -678,6 +678,7 @@ dependencies = [
  "airlock-machine-planning",
  "airlock-nix-core",
  "airlock-sys-clipboard",
+ "airlock-vm-init",
  "anyhow",
  "clap",
  "flate2",

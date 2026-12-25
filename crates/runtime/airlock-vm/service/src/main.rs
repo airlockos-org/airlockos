@@ -42,6 +42,8 @@ struct Args {
 enum Action {
     /// Select the personal VM's immutable application profile before starting Qubes services.
     ApplicationsBoot,
+    /// Publish already attached immutable disks and select an application root as guest root.
+    ApplicationsActivate(applications::Activation),
     /// Follow the assigned GUI domain's read-only desktop preferences.
     #[cfg(feature = "desktop-preferences")]
     Preferences(airlock_vm_service::preferences::Request),
@@ -130,6 +132,7 @@ fn run(args: Args) -> Result<()> {
         Action::Preferences(request) => airlock_vm_service::preferences::execute(request)?,
         Action::Clipboard(args) => clipboard::run(args)?,
         Action::ApplicationsBoot => applications::boot()?,
+        Action::ApplicationsActivate(request) => request.run()?,
         Action::BootHealth(request) => boot_health::execute(request)?,
         Action::Diagnostics(request) => diagnostics::execute(request),
         Action::Desktop(request) => desktop::execute(request)?,

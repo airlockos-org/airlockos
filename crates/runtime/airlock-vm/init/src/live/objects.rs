@@ -24,6 +24,7 @@ use std::{
 };
 
 const ROOT: &str = "/run/airlock-store";
+const BOOT: &str = "/run/airlock-store/base";
 const EDIT: &str = "/run/airlock-store/edit";
 const VIEW: &str = "/run/airlock-store/view";
 
@@ -45,6 +46,37 @@ pub struct Store {
 }
 
 impl Store {
+    /// Read only the original boot disk even after new objects were published.
+    pub fn boot_inventory(metadata: &str) -> io::Result<Inventory> {
+        let path = if Path::new(ROOT).try_exists()? {
+            BOOT
+        } else {
+            STORE
+        };
+        let boot = File::open(path)?;
+        if boot.metadata()?.dev() != crate::block_device(metadata)? {
+            return Err(io::Error::other("boot device changed"));
+        }
+        super::inventory(boot.as_fd())
+    }
+
+    /// Verify an existing managed view without installing or changing any mounts.
+    pub fn verify_boot(metadata: &str) -> io::Result<()> {
+        let store = Self {
+            id: current()?,
+            base: Self::boot_inventory(metadata)?,
+        };
+        store.require_receipt(crate::block_device(metadata)?)
+    }
+
+    /// Bind the visible store to its private editor.
+    fn require_receipt(&self, device: u64) -> io::Result<()> {
+        if fs::read_to_string(Path::new(ROOT).join("boot"))? != self.receipt(device)? {
+            return Err(io::Error::other("store session changed"));
+        }
+        Ok(())
+    }
+
     /// Reopen only the exact public and private mounts created during this boot.
     /// Torn setup fails closed. The caller must authenticate the base separately.
     pub fn open(device: u64, base: Inventory) -> io::Result<Self> {
@@ -55,9 +87,7 @@ impl Store {
             id: current()?,
             base,
         };
-        if fs::read_to_string(Path::new(ROOT).join("boot"))? != store.receipt(device)? {
-            return Err(io::Error::other("store session changed"));
-        }
+        store.require_receipt(device)?;
         Ok(store)
     }
 
@@ -83,9 +113,11 @@ impl Store {
             c"mode=0700,size=16m",
         )?;
         mount_change(ROOT, MountPropagationFlags::PRIVATE)?;
-        for name in ["upper", "work", "edit", "view"] {
+        for name in ["upper", "work", "edit", "view", "base"] {
             fs::create_dir(Path::new(ROOT).join(name))?;
         }
+        mount_bind(STORE, BOOT)?;
+        restrict(Path::new(BOOT))?;
         let options = CString::new(format!(
             "lowerdir={STORE},upperdir={ROOT}/upper,workdir={ROOT}/work"
         ))?;
@@ -109,6 +141,17 @@ impl Store {
     /// Reconstruct only a matching, already staged layer. An absent or
     /// partial receipt never authorizes mounting or deleting anything.
     pub fn recover(&self, metadata: &str, data: &str, names: Inventory) -> io::Result<Recovery> {
+        self.recover_projection(metadata, data, names, None)
+    }
+
+    /// Reopen a published subset only when the original complete disk is still staged.
+    fn recover_projection(
+        &self,
+        metadata: &str,
+        data: &str,
+        names: Inventory,
+        complete: Option<Inventory>,
+    ) -> io::Result<Recovery> {
         self.require_visible()?;
         union(&self.base, &names)?;
         let device = crate::block_device(metadata)?;
@@ -126,6 +169,7 @@ impl Store {
             data: crate::block_device(data)?,
             path,
             names,
+            complete,
         };
         if receipt != layer.receipt() {
             return Err(io::Error::other("layer identity changed"));
@@ -141,9 +185,58 @@ impl Store {
     /// Check the complete detached inventory and reject collisions before
     /// creating any public names. Staging consumes the detached mount.
     pub fn stage(&self, source: StoreMount, names: Inventory) -> io::Result<Layer> {
+        self.stage_projection(source, names, None)
+    }
+
+    /// Publish just the new objects from one complete authenticated generation. Replay
+    /// disks in attachment order, starting with a fresh handle from Store::open.
+    /// The sender must compare shared object digests before supplying the devices.
+    pub fn extend(
+        &mut self,
+        metadata: &str,
+        data: &str,
+        authenticate: impl FnOnce(&Inventory) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.require_visible()?;
+        let path = Path::new(ROOT).join(crate::block_device(metadata)?.to_string());
+        let (all, source) = if path.with_extension("session").try_exists()? {
+            (super::inventory(File::open(&path)?.as_fd())?, None)
+        } else {
+            let disk = StoreMount::open(metadata, data)?;
+            (super::inventory(disk.tree())?, Some(disk))
+        };
+        authenticate(&all)?;
+        let names = all.difference(&self.base).cloned().collect();
+        let next = union(&self.base, &names)?;
+        let layer = match source {
+            Some(disk) => self.stage_projection(disk, names, Some(all))?,
+            None => match self.recover_projection(metadata, data, names, Some(all))? {
+                Recovery::Staged(layer) => layer,
+                Recovery::Withdrawn(_) => return Err(io::Error::other("generation withdrawn")),
+            },
+        };
+        layer.publish()?;
+        self.base = next;
+        Ok(())
+    }
+
+    /// Check the complete union after replaying all layers. Later additions
+    /// may already be visible when recovering an interrupted invocation.
+    pub fn verify_union(&self) -> io::Result<()> {
+        self.require_visible()?;
+        check(File::open(STORE)?.as_fd(), &self.base)
+    }
+
+    /// Keep duplicate objects on the earlier pinned generation, never shadow them.
+    fn stage_projection(
+        &self,
+        source: StoreMount,
+        names: Inventory,
+        complete: Option<Inventory>,
+    ) -> io::Result<Layer> {
         self.require_visible()?;
         union(&self.base, &names)?;
-        check(source.tree(), &names)?;
+        check(source.tree(), complete.as_ref().unwrap_or(&names))?;
         for name in &names {
             let object = statat(source.tree(), name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
             if !matches!(
@@ -176,6 +269,7 @@ impl Store {
             data: source.data(),
             path,
             names,
+            complete,
         };
         File::create_new(layer.record())?.write_all(layer.receipt().as_bytes())?;
         Ok(layer)
@@ -212,6 +306,8 @@ pub struct Layer {
     path: PathBuf,
     // Exact disjoint top-level inventory.
     names: Inventory,
+    // Full source inventory when this layer only exposes the new subset.
+    complete: Option<Inventory>,
 }
 
 impl Layer {
@@ -235,7 +331,7 @@ impl Layer {
         {
             return Err(io::Error::other("store or stage changed"));
         }
-        check(stage.as_fd(), &self.names)
+        check(stage.as_fd(), self.complete.as_ref().unwrap_or(&self.names))
     }
 
     /// Reconcile all names, including already completed or interrupted steps.

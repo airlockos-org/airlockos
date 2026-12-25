@@ -165,10 +165,16 @@ fn store_check() -> Result<()> {
     );
     let source = text(Command::new("findmnt").args(["-rn", "-T", "/nix/store", "-o", "SOURCE"]))?;
     let options = text(Command::new("findmnt").args(["-rn", "-T", "/nix/store", "-o", "OPTIONS"]))?;
-    ensure!(
-        source == device,
-        "store mount source differs from declared device"
-    );
+    if source != device {
+        ensure!(
+            source == "overlay"
+                && device == "/dev/xvde"
+                && format == "erofs"
+                && blob == "/dev/xvdf",
+            "store mount source differs from declared device"
+        );
+        airlock_vm_init::live::objects::Store::verify_boot(device)?;
+    }
     if format == "erofs" && !blob.is_empty() {
         ensure!(
             fs::metadata(blob)?.file_type().is_block_device(),

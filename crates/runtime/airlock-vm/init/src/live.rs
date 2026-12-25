@@ -25,7 +25,7 @@ pub const STORE: &str = "/nix/store";
 pub type Inventory = BTreeSet<String>;
 
 /// Compare the entire root directory through a pinned mount before exposing it.
-fn check(root: BorrowedFd<'_>, expected: &Inventory) -> io::Result<()> {
+fn inventory(root: BorrowedFd<'_>) -> io::Result<Inventory> {
     let dir = openat(
         root,
         ".",
@@ -43,6 +43,12 @@ fn check(root: BorrowedFd<'_>, expected: &Inventory) -> io::Result<()> {
             actual.insert(name.to_owned());
         }
     }
+    Ok(actual)
+}
+
+/// Reject both missing objects and unexpected names, even on a read-only mount.
+fn check(root: BorrowedFd<'_>, expected: &Inventory) -> io::Result<()> {
+    let actual = inventory(root)?;
     if actual != *expected {
         return Err(io::Error::other(format!(
             "store mismatch: missing {missing:?}, unexpected {extra:?}",

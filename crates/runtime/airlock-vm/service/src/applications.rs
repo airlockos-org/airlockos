@@ -1,10 +1,102 @@
 //! Select user applications independently of NixOS activation and the writable /etc overlay.
 
-use airlock_nix_core::store_path::StorePath;
+use airlock_machine_core::model::APPLICATION_DISKS;
+use airlock_nix_core::{
+    identity::{BootId, InventoryHash},
+    store_path::StorePath,
+};
+use airlock_vm_init::live::objects::Store;
 use anyhow::{Context, Result, ensure};
-use std::{fs, os::unix::fs::symlink, path::Path};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, symlink},
+    path::Path,
+};
 
 const ACTIVE: &str = "/run/airlock-applications";
+
+/// Typed positional arguments to a fixed dom0-initiated root invocation.
+#[derive(clap::Args)]
+pub(super) struct Activation {
+    // Guest boot observed before the disk attachment.
+    boot: BootId,
+    // Exact unchanged NixOS system.
+    system: StorePath,
+    // Expected selection or the result of this same interrupted switch.
+    previous: StorePath,
+    // Authorized application root in the assembled store.
+    next: StorePath,
+    // Names on the original boot pair.
+    base: InventoryHash,
+    // Complete disk inventories in attachment order, never guest-supplied paths.
+    layers: Vec<InventoryHash>,
+}
+
+/// Only compare-and-swap the known selection, including an idempotent retry.
+fn select(link: &Path, previous: &Path, next: &Path) -> Result<()> {
+    let actual = fs::read_link(link)?;
+    ensure!(
+        actual == previous || actual == next,
+        "unexpected active profile"
+    );
+    if actual != next {
+        airlock_fs::replace_symlink(link, next, airlock_fs::ParentSymlinks::Reject)?;
+    }
+    ensure!(fs::read_link(link)? == next, "profile publication failed");
+    Ok(())
+}
+
+impl Activation {
+    /// Keep the old selection until all mounts, shared names and the marker are checked.
+    pub(super) fn run(self) -> Result<()> {
+        let lock = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open("/run/airlock-applications.lock")?;
+        lock.lock()?;
+        ensure!(
+            self.layers.len() <= APPLICATION_DISKS.len()
+                && self.previous.is_applications()
+                && self.next.is_applications()
+                && fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim()
+                    == self.boot.as_str()
+                && fs::canonicalize("/run/current-system")? == Path::new(self.system.as_str())
+                && fs::read_link("/proc/self/ns/mnt")? == fs::read_link("/proc/1/ns/mnt")?,
+            "wrong application activation context"
+        );
+        let link = Path::new(ACTIVE);
+        let previous = Path::new(self.previous.as_str());
+        let next = Path::new(self.next.as_str());
+        let observed = fs::read_link(link)?;
+        ensure!(
+            observed == previous || observed == next,
+            "stale application request"
+        );
+
+        let base = Store::boot_inventory("/dev/xvde")?;
+        ensure!(
+            InventoryHash::of(&base) == self.base,
+            "boot inventory changed"
+        );
+        if !self.layers.is_empty() {
+            let mut store = Store::open(fs::metadata("/dev/xvde")?.rdev(), base)?;
+            for ((meta, data), expected) in APPLICATION_DISKS.into_iter().zip(self.layers) {
+                store.extend(&format!("/dev/{meta}"), &format!("/dev/{data}"), |actual| {
+                    if InventoryHash::of(actual) != expected {
+                        return Err(std::io::Error::other("disk inventory mismatch"));
+                    }
+                    Ok(())
+                })?;
+            }
+            store.verify_union()?;
+        }
+        check(&self.next)?;
+        select(link, previous, next)?;
+        println!("{}", self.next);
+        Ok(())
+    }
+}
 
 /// Boot is the only point where the store must contain exactly one application root.
 fn unique(
@@ -60,6 +152,21 @@ pub(super) fn boot() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::unique;
+
+    /// Relaunch, rollback and stale retries preserve the observed active selection.
+    #[test]
+    fn selecting_profiles_is_atomic_and_replayable() {
+        let root = tempfile::tempdir().unwrap();
+        let link = root.path().join("active");
+        let before = root.path().join("before");
+        let after = root.path().join("after");
+        std::os::unix::fs::symlink(&before, &link).unwrap();
+        super::select(&link, &before, &after).unwrap();
+        super::select(&link, &before, &after).unwrap();
+        assert!(super::select(&link, &root.path().join("wrong"), &before).is_err());
+        assert_eq!(std::fs::read_link(&link).unwrap(), after);
+        super::select(&link, &after, &before).unwrap();
+    }
 
     /// Neither directory order nor another package with a similar suffix can select a profile.
     #[test]
