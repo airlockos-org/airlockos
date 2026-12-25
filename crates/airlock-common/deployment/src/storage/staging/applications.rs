@@ -1,6 +1,8 @@
 //! Allow only a new closure on an otherwise identical checked Linux boot pair.
 //! Machine topology equality and disk authentication are adapter obligations.
 
+pub mod lifecycle;
+
 #[cfg(verus_keep_ghost)]
 use super::Resolution;
 

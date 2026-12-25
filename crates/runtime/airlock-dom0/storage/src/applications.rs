@@ -7,6 +7,7 @@ use crate::{
     storage_plugin::{Action, LifecycleRequest, ViewKind},
     views,
 };
+use airlock_deployment_core::storage::staging::applications::lifecycle::{self, Boot, Committed};
 use airlock_machine_core::model::APPLICATION_DISKS;
 use airlock_nix_core::identity::{BootId, GenerationId};
 use anyhow::{Context, Result, ensure};
@@ -24,6 +25,16 @@ mod transition;
 
 pub use transition::{Disk, Pending, Slots, available, prepare, selected_profile};
 
+/// A logical generation and the attached pair that covers its authenticated objects.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    // Logical software selection for the next boot.
+    selected: GenerationId,
+    // Physical generation serving the same inventory this boot.
+    covering: GenerationId,
+}
+
 /// One guest's durable disk ownership. The two Qubes callbacks can arrive in either order.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,10 +47,12 @@ struct Session {
     configured: GenerationId,
     // Actual pair used by start, verify and stop during this VM boot.
     boot: GenerationId,
-    // Logical software selection. Becomes the boot pair after both volumes stop.
-    selected: GenerationId,
-    // Physical generation with the same authenticated objects as selected.
-    covering: GenerationId,
+    // The pointer selects one whole binding, never a mixture of the two.
+    active: Binding,
+    // Persisted before switching current and cleared after publication.
+    pending: Option<Binding>,
+    // A stop callback began. No new boot may reuse a partially retired pair.
+    stopping: bool,
     // Assignment order is the Xen slot order, including interrupted attachments.
     layers: Vec<GenerationId>,
 }
@@ -58,6 +71,23 @@ pub(crate) fn personal(domain: &str) -> bool {
 }
 
 impl Session {
+    /// A first update and an untouched rollback both start from the observed pair.
+    fn initial(domain: String, generation: GenerationId) -> Result<Self> {
+        Ok(Self {
+            host: host_boot()?,
+            domain,
+            configured: generation,
+            boot: generation,
+            active: Binding {
+                selected: generation,
+                covering: generation,
+            },
+            pending: None,
+            stopping: false,
+            layers: vec![],
+        })
+    }
+
     /// Resolve the record only in the protected pool namespace.
     fn path(root: &Path, domain: &str) -> Result<PathBuf> {
         let path = root
@@ -77,8 +107,20 @@ impl Session {
         if !path.try_exists()? {
             return Ok(None);
         }
-        let record: Self = fs::read(&path)?;
+        let mut record: Self = fs::read(&path)?;
         record.validate(domain)?;
+        if let Some(pending) = record.pending.take() {
+            match lifecycle::committed(
+                record.active.selected.get(),
+                Some(pending.selected.get()),
+                records::current(root, domain)?,
+            )
+            .context("application publication has an unrelated current pointer")?
+            {
+                Committed::Original => {}
+                Committed::Pending => record.active = pending,
+            }
+        }
         Ok(Some(record))
     }
 
@@ -91,9 +133,17 @@ impl Session {
                 && self.layers.len() <= APPLICATION_DISKS.len()
                 && self.layers.len() == distinct.len()
                 && !distinct.contains(&self.boot)
-                && (self.covering == self.boot || distinct.contains(&self.covering))
-                && (self.selected == self.covering
-                    || (self.selected != self.boot && !distinct.contains(&self.selected))),
+                && self
+                    .pending
+                    .is_none_or(|next| !self.stopping && next.selected != self.active.selected)
+                && std::iter::once(self.active)
+                    .chain(self.pending)
+                    .all(|binding| {
+                        (binding.covering == self.boot || distinct.contains(&binding.covering))
+                            && (binding.selected == binding.covering
+                                || (binding.selected != self.boot
+                                    && !distinct.contains(&binding.selected)))
+                    }),
             "invalid application disk ownership for {domain}"
         );
         Ok(())
@@ -119,13 +169,34 @@ impl Session {
     /// A running guest must still own both physical boot volumes.
     fn running(&self, root: &Path) -> Result<()> {
         ensure!(
-            self.host == host_boot()?
+            !self.stopping
+                && self.host == host_boot()?
                 && self.pinned(root, self.boot, "store")?
                 && self.pinned(root, self.boot, "store-data")?,
             "missing boot volume pins for {}",
             self.domain
         );
         Ok(())
+    }
+
+    /// Choose from the two reviewed endpoints and authenticate the actual boot
+    /// pins even if this VM was never visited in an interrupted rollout.
+    fn for_update(root: &Path, domain: String, from: u64, to: u64) -> Result<Option<Self>> {
+        let saved = Self::read(root, &domain)?;
+        let Some(current) = lifecycle::endpoint(
+            from,
+            to,
+            records::current(root, &domain)?,
+            saved.as_ref().map(|s| s.active.selected.get()),
+        ) else {
+            return Ok(None);
+        };
+        let session = match saved {
+            Some(session) => session,
+            None => Self::initial(domain, current.try_into()?)?,
+        };
+        session.running(root)?;
+        Ok(Some(session))
     }
 
     /// Reuse an existing slot on rollback or reserve the next pair. Never evict
@@ -169,9 +240,42 @@ impl Session {
             records::running(root, &self.domain, layer.get(), LAYER, false)?;
         }
         self.layers.clear();
-        self.boot = self.selected;
-        self.covering = self.selected;
+        self.boot = self.active.selected;
+        self.active.covering = self.boot;
+        self.stopping = false;
         self.save(root)
+    }
+
+    /// Recheck both pins after a stop. A crash after the last unpin can leave
+    /// the old boot number in the session even though both disks are gone.
+    fn boot_action(&self, root: &Path, host: &BootId) -> Result<Option<Boot>> {
+        let pinned = |volume| {
+            if self.stopping {
+                self.pinned(root, self.boot, volume)
+            } else {
+                Ok(false)
+            }
+        };
+        Ok(lifecycle::resolve_boot(
+            &self.host == host,
+            self.stopping,
+            pinned("store")?,
+            pinned("store-data")?,
+        ))
+    }
+
+    /// Stop can be retried on the old pair. Other callbacks must see only
+    /// the next pair once both boot pins have been removed.
+    fn reconcile_boot(&mut self, root: &Path, action: Action) -> Result<()> {
+        let host = host_boot()?;
+        match self.boot_action(root, &host)? {
+            Some(Boot::Release) => self.release_boot(root, host)?,
+            _ if matches!(action, Action::Stop) => {}
+            Some(Boot::Collapse) => self.collapse(root)?,
+            Some(Boot::Continue) => {}
+            None => anyhow::bail!("application boot pair is stopping"),
+        }
+        Ok(())
     }
 }
 
@@ -220,7 +324,7 @@ pub(crate) fn configured(
     };
     session.running(root)?;
     ensure!(
-        session.selected == selected
+        session.active.selected == selected
             && records::current(root, domain)? == Some(selected.get())
             && session.pinned(root, session.configured, DECLARATION)?,
         "unexpected live store selection"
@@ -248,14 +352,11 @@ pub(crate) fn resolve(request: &mut LifecycleRequest) -> Result<()> {
     );
     if !matches!(request.action, Action::Stop) {
         ensure!(
-            records::current(root, &identity.domain)? == Some(session.selected.get()),
+            records::current(root, &identity.domain)? == Some(session.active.selected.get()),
             "incomplete application selection"
         );
     }
-    let host = host_boot()?;
-    if session.host != host {
-        session.release_boot(root, host)?;
-    }
+    session.reconcile_boot(root, request.action)?;
     let declared = generations::load(root, root, &identity.domain, session.configured.get())?;
     let receipt = generations::load(root, root, &identity.domain, session.boot.get())?;
     identity.generation = NonZeroU64::new(session.boot.get()).context("invalid boot identity")?;
@@ -294,14 +395,17 @@ pub(crate) fn resolve(request: &mut LifecycleRequest) -> Result<()> {
         }
         _ => anyhow::bail!("wrong application volume slot"),
     }
+    if matches!(request.action, Action::Stop) && !session.stopping {
+        session.stopping = true;
+        session.save(root)?;
+    }
     Ok(())
 }
 
 /// Called under the same lock after a successful stop callback has unpinned its volume.
 pub(crate) fn stopped(root: &Path, domain: &str) -> Result<()> {
     if let Some(mut session) = Session::read(root, domain)?
-        && !session.pinned(root, session.boot, "store")?
-        && !session.pinned(root, session.boot, "store-data")?
+        && session.boot_action(root, &host_boot()?)? == Some(Boot::Collapse)
     {
         session.collapse(root)?;
     }
@@ -327,81 +431,4 @@ pub(crate) fn offline(root: &Path, domain: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Compact fixture generation numbers stay positive.
-    fn generation(id: u64) -> GenerationId {
-        id.try_into().unwrap()
-    }
-
-    /// A crash outside the session lifetime cannot strand a declaration or
-    /// let halted reconciliation release another volume or VM.
-    #[test]
-    fn offline_replays_declaration_retirement() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path();
-        let home = "usr-home-runtime-store";
-        let work = "usr-work-runtime-store";
-        for (domain, volume) in [(home, DECLARATION), (work, DECLARATION), (home, "store")] {
-            let path = records::running_path(root, domain, 7, volume)?;
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(
-                &path,
-                &serde_json::json!({
-                    "schema":"airlock.closure-store.running-ref.v1", "status":"running",
-                    "domain":domain, "generation":7, "volume":volume
-                }),
-                0o600,
-            )?;
-        }
-        assert!(needs_reconciliation(root, home)?);
-        offline(root, home)?;
-        offline(root, home)?;
-        assert!(!needs_reconciliation(root, home)?);
-        assert!(needs_reconciliation(root, work)?);
-        assert!(records::running_path(root, home, 7, "store")?.try_exists()?);
-        Ok(())
-    }
-
-    /// Keeping the original pair and earlier layers permits a rollback even at capacity.
-    #[test]
-    fn repeated_upgrades_are_bounded_and_preserve_old_readers() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let domain = "usr-home-runtime-store";
-        let mut s = Session {
-            host: host_boot()?,
-            domain: domain.into(),
-            configured: generation(1),
-            boot: generation(1),
-            selected: generation(1),
-            covering: generation(1),
-            layers: vec![],
-        };
-        std::fs::create_dir_all(root.path().join("domains").join(domain))?;
-        for i in 0..APPLICATION_DISKS.len() {
-            let next = generation(i as u64 + 2);
-            assert!(s.reserve(next));
-            s.selected = next;
-            s.covering = next;
-            s.save(root.path())?;
-            assert_eq!(Session::read(root.path(), domain)?, Some(s.clone()));
-        }
-        let full = s.clone();
-        assert!(!s.reserve(generation(99)));
-        assert!(s.reserve(s.boot) && s.reserve(generation(2)));
-        assert_eq!(s, full);
-        assert!(s.validate("usr-work-runtime-store").is_err());
-        assert!(s.running(root.path()).is_err());
-        s.selected = generation(99);
-        s.covering = s.boot;
-        s.validate(domain)?;
-        s.covering = generation(100);
-        assert!(s.validate(domain).is_err());
-        s.selected = s.boot;
-        s.covering = s.boot;
-        s.layers[0] = s.boot;
-        assert!(s.validate(domain).is_err());
-        Ok(())
-    }
-}
+mod tests;

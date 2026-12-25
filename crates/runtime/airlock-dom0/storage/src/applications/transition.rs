@@ -152,24 +152,10 @@ fn proposal(root: &Path, a: &Selection, b: &Selection) -> Result<Option<Proposal
     if previous == next {
         return Ok(None);
     }
-    let old = GenerationId::try_from(a.generation)?;
     let target = GenerationId::try_from(b.generation)?;
-    let mut session = Session::read(root, &domain)?.unwrap_or(Session {
-        host: host_boot()?,
-        domain,
-        configured: old,
-        boot: old,
-        selected: old,
-        covering: old,
-        layers: Vec::new(),
-    });
-    if ![old, target].contains(&session.selected)
-        || ![Some(a.generation), Some(b.generation)]
-            .contains(&records::current(root, &session.domain)?)
-    {
+    let Some(mut session) = Session::for_update(root, domain, a.generation, b.generation)? else {
         return Ok(None);
-    }
-    session.running(root)?;
+    };
     let count = session.layers.len();
     let Some(covering) = reserve(root, &mut session, target)? else {
         return Ok(None);
@@ -295,7 +281,7 @@ pub fn prepare<'a>(update: &'a Update<'a>) -> Result<Pending<'a>> {
         root,
         a.domain.parse()?,
         session.configured,
-        session.selected,
+        session.active.selected,
     )?;
     records::running(
         root,
@@ -345,25 +331,32 @@ impl Pending<'_> {
         );
         let root = Path::new(POOL);
         let _guard = fs::PoolLock::acquire(&root.join("admission.lock"))?;
-        let (prior, next) = self.update.pair();
+        let (_, next) = self.update.pair();
         let domain = &self.session.domain;
         ensure!(
             Session::read(root, domain)?.as_ref() == Some(&self.session)
-                && [Some(prior.generation), Some(next.generation)]
-                    .contains(&records::current(root, domain)?),
+                && records::current(root, domain)? == Some(self.session.active.selected.get()),
             "application session changed during activation"
         );
         self.session.running(root)?;
-        self.session.selected = GenerationId::try_from(next.generation)?;
-        self.session.covering = self.covering;
+        let binding = Binding {
+            selected: GenerationId::try_from(next.generation)?,
+            covering: self.covering,
+        };
         let receipt = crate::domain::application_receipt(
             root,
             next.domain.parse()?,
             self.session.configured,
-            self.session.selected,
+            binding.selected,
         )?;
-        self.session.save(root)?;
-        generations::switch(root, domain, next.generation, false)?;
+        if binding != self.session.active {
+            self.session.pending = Some(binding);
+            self.session.save(root)?;
+            generations::switch(root, domain, next.generation, false)?;
+            self.session.active = binding;
+            self.session.pending = None;
+            self.session.save(root)?;
+        }
         Ok(receipt)
     }
 }
