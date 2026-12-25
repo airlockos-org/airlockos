@@ -331,8 +331,14 @@ fn artifacts(context: &ModuleContext, build: &Build, topology: NixValue) -> NixV
         );
 
         let detached = detach("airlock-machine-pool-topology.json", topology.clone());
-        let host = detach("airlock-host-graph.json",
-            json("airlock-host-graph-source.json", host_graph(context, &deployment_topology)));
+        // Component assembly attaches the *entire* guest bundle recipe to
+        // each system and root string. Even identical graph bytes would then
+        // rebuild dom0 on a profile change. Only this detached routing copy
+        // is data-only. The complete topology and release above retain the
+        // recipes and the exact personal store identities.
+        let graph = NixValue::builtin("toJSON").call(host_graph(context, &deployment_topology));
+        let host = pkgs.clone().select("writeText").call("airlock-host-graph.json")
+            .call(NixValue::builtin("unsafeDiscardStringContext").call(graph));
         let deployed = context.config.clone().select("system.build").has_attr("usbPreparedGuestStore").equals(false)
             .and(context.config.clone().select("airlock.machineDeployment.initialSource").equals(NixValue::null()));
         detached.bind(|detached| {
