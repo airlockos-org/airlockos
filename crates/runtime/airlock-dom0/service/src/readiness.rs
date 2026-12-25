@@ -100,7 +100,8 @@ pub(crate) struct Desktop {
 }
 
 /// Qrexec resolves DEFAULT to the account configured for this VM when its daemon starts.
-pub(crate) const LINUX_GENERATION: &str = "DEFAULT:readlink -f /run/current-system";
+pub(crate) const LINUX_GENERATION: &str =
+    "DEFAULT:/run/current-system/sw/bin/readlink -f /run/current-system";
 
 /// Build-store health command for a worker identity admitted by the typed readiness requirement.
 pub(crate) fn worker_command(domain: &str) -> String {

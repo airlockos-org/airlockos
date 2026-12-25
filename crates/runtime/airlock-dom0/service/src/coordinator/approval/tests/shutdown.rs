@@ -267,9 +267,9 @@ pub(super) fn shutdown_requests() -> Result<()> {
         "qvm-ls": [{"args": ["--raw-data", "--fields", "NAME,XID", "sys-gui"],
             "stdout": "sys-gui|007\n"}],
         "qrexec-client": [
-            {"args": ["-d", "usr-home", "user:cat /proc/sys/kernel/random/boot_id"],
+            {"args": ["-d", "usr-home", "user:/run/current-system/sw/bin/cat /proc/sys/kernel/random/boot_id"],
              "stdout": boot.as_str()},
-            {"args": ["-d", "usr-home", "user:cat /run/qubes/gui-reconnect-status"],
+            {"args": ["-d", "usr-home", "user:/run/current-system/sw/bin/cat /run/qubes/gui-reconnect-status"],
              "stdout": "connected 007"},
         ],
     }});

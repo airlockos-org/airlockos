@@ -73,15 +73,21 @@ fn devices(count: usize) -> Result<()> {
     Ok(())
 }
 
+/// Serialize boot and re-entry with a live publication in this same namespace.
+fn exclusive() -> Result<fs::File> {
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open("/run/airlock-applications.lock")?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 impl Activation {
     /// Keep the old selection until all mounts, shared names and the marker are checked.
     pub(super) fn run(self) -> Result<()> {
-        let lock = fs::File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open("/run/airlock-applications.lock")?;
-        lock.lock()?;
+        let _lock = exclusive()?;
         ensure!(
             self.layers.len() <= APPLICATION_DISKS.len()
                 && self.previous.is_applications()
@@ -126,9 +132,11 @@ impl Activation {
     }
 }
 
-/// Boot is the only point where the store must contain exactly one application root.
-fn unique(
+/// Cold boot requires one root. A managed store may retain multiple roots,
+/// but only its existing selection may survive a service restart.
+fn boot_profile(
     inventory: impl IntoIterator<Item = std::io::Result<std::path::PathBuf>>,
+    active: Option<&Path>,
 ) -> Result<StorePath> {
     let mut selected = None;
     for entry in inventory {
@@ -139,7 +147,7 @@ fn unique(
         else {
             continue;
         };
-        if object.is_applications() {
+        if object.is_applications() && active.is_none_or(|current| current == path) {
             ensure!(selected.is_none(), "ambiguous boot application profiles");
             selected = Some(object);
         }
@@ -161,25 +169,29 @@ fn check(profile: &StorePath) -> Result<()> {
 
 /// Never overwrite a selection made later in this boot on service restart.
 pub(super) fn boot() -> Result<()> {
+    let _lock = exclusive()?;
+    let managed = Store::managed("/dev/xvde")?;
+    let current = match fs::read_link(ACTIVE) {
+        Ok(target) => Some(target),
+        Err(error) if !managed && error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     let inventory = fs::read_dir("/nix/store")?.map(|entry| entry.map(|e| e.path()));
-    let profile = unique(inventory)?;
+    let profile = boot_profile(inventory, current.as_deref().filter(|_| managed))?;
     check(&profile)?;
-    match fs::read_link(ACTIVE) {
-        Ok(current) => ensure!(
+    match current {
+        Some(current) => ensure!(
             current == Path::new(profile.as_str()),
             "profile changed since boot"
         ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            symlink(profile.as_str(), ACTIVE)?
-        }
-        Err(error) => return Err(error.into()),
+        None => symlink(profile.as_str(), ACTIVE)?,
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::unique;
+    use super::{Path, boot_profile};
 
     /// Relaunch, rollback and stale retries preserve the observed active selection.
     #[test]
@@ -202,10 +214,26 @@ mod tests {
         let first = "/nix/store/00000000000000000000000000000000-airlock-applications-v1";
         let second = "/nix/store/11111111111111111111111111111111-airlock-applications-v1";
         let other = "/nix/store/22222222222222222222222222222222-other-airlock-applications-v1";
-        let select = |paths: &[&str]| unique(paths.iter().map(|p| Ok((*p).into())));
+        let select = |paths: &[&str]| boot_profile(paths.iter().map(|p| Ok((*p).into())), None);
         assert!(select(&[other]).is_err());
         assert_eq!(select(&[other, first]).unwrap().as_str(), first);
         assert!(select(&[first, second]).is_err());
-        assert!(unique([Ok(first.into()), Err(std::io::Error::other("unreadable"))]).is_err());
+        let restart = |active: &str| {
+            boot_profile(
+                [Ok(other.into()), Ok(first.into()), Ok(second.into())],
+                Some(Path::new(active)),
+            )
+        };
+        assert_eq!(restart(second).unwrap().as_str(), second);
+        assert_eq!(restart(first).unwrap().as_str(), first);
+        assert!(restart(other).is_err());
+        assert!(restart("/nix/store/missing").is_err());
+        assert!(
+            boot_profile(
+                [Ok(first.into()), Err(std::io::Error::other("unreadable"))],
+                Some(Path::new(first))
+            )
+            .is_err()
+        );
     }
 }

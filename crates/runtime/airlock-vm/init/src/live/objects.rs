@@ -46,6 +46,16 @@ pub struct Store {
 }
 
 impl Store {
+    /// An existing editor must authenticate even when the boot service restarts.
+    /// Never treat a torn application mount as a cold store.
+    pub fn managed(metadata: &str) -> io::Result<bool> {
+        if !Path::new(ROOT).try_exists()? {
+            return Ok(false);
+        }
+        Self::verify_boot(metadata)?;
+        Ok(true)
+    }
+
     /// Read only the original boot disk even after new objects were published.
     pub fn boot_inventory(metadata: &str) -> io::Result<Inventory> {
         let path = if Path::new(ROOT).try_exists()? {

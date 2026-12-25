@@ -29,9 +29,15 @@ impl GuestProbe {
     pub(crate) fn payload(self, name: &GuestName) -> Cow<'static, str> {
         match self {
             Self::Generation => Cow::Borrowed(crate::readiness::LINUX_GENERATION),
-            Self::Applications => Cow::Borrowed("DEFAULT:readlink /run/airlock-applications"),
-            Self::BootId => Cow::Borrowed("user:cat /proc/sys/kernel/random/boot_id"),
-            Self::Reconnect => Cow::Borrowed("user:cat /run/qubes/gui-reconnect-status"),
+            Self::Applications => Cow::Borrowed(
+                "DEFAULT:/run/current-system/sw/bin/readlink /run/airlock-applications",
+            ),
+            Self::BootId => {
+                Cow::Borrowed("user:/run/current-system/sw/bin/cat /proc/sys/kernel/random/boot_id")
+            }
+            Self::Reconnect => {
+                Cow::Borrowed("user:/run/current-system/sw/bin/cat /run/qubes/gui-reconnect-status")
+            }
             Self::Network => Cow::Borrowed(crate::readiness::PROVIDER_HEALTH),
             Self::Worker => Cow::Owned(crate::readiness::worker_command(name.as_str())),
             Self::Desktop => Cow::Borrowed(
