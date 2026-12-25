@@ -631,10 +631,7 @@ fn install_shared(
             "generation changed before attachment"
         );
         let before = snapshot(&target.domain)?;
-        ensure!(
-            &before == inspected,
-            "Qubes storage changed before installation"
-        );
+        before.require_unchanged(inspected)?;
         ensure!(
             !before.running,
             "domain started before storage installation"
@@ -917,10 +914,7 @@ fn ensure_builder(target: &Target, daemon: DaemonCommand) -> Result<Attachment> 
             "builder descriptor changed before attachment"
         );
         let before = snapshot(&target.domain)?;
-        ensure!(
-            before == vm,
-            "Qubes storage changed before builder installation"
-        );
+        before.require_unchanged(&vm)?;
         ensure!(
             !before.running,
             "builder started before completing its handoff"

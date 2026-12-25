@@ -28,6 +28,32 @@ impl std::ops::Deref for Snapshot {
 }
 
 impl Snapshot {
+    /// Require exact freshness across qubesd shutdown. Report only the class
+    /// of evidence that changed, never private backing paths or feature values.
+    pub(super) fn require_unchanged(&self, inspected: &Self) -> Result<()> {
+        if self == inspected {
+            return Ok(());
+        }
+        let field =
+            if self.running != inspected.running || self.power_state != inspected.power_state {
+                "power state"
+            } else if self.features != inspected.features {
+                "features"
+            } else if self.volumes != inspected.volumes {
+                "volume declarations"
+            } else if self.references != inspected.references {
+                "backing references"
+            } else if self.pools != inspected.pools {
+                "pool configuration"
+            } else {
+                "domain identity"
+            };
+        anyhow::bail!(
+            "{}: Qubes storage changed before installation ({field})",
+            inspected.domain
+        )
+    }
+
     pub(super) fn validate(&self, domain: &GuestName) -> Result<()> {
         ensure!(self.domain == *domain, "Qubes snapshot domain mismatch");
         ensure!(
