@@ -1,5 +1,11 @@
 //! Only the controller sees both channels. Dom0 issues a single concrete
 //! destination, and the guest receives only reviewed source and build parameters.
+//!
+//! The worker has normal outbound access. Treat everything sent here or
+//! mounted in its read-only store as visible to the network. Keep credentials
+//! and approval records on the controller. We trust the builder for the
+//! contents of its output. Measuring archives against its own inventory
+//! checks transfer integrity and cannot prove how the output was built.
 mod cache;
 
 use super::{Grant, OperationLock, ReleaseProfile, StorePath, records};
