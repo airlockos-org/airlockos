@@ -83,7 +83,8 @@ fn setup(peers: &mut Peers, failure: &str, machine: &std::path::Path) -> Result<
         fs::write(
             machine.join("flake.lock"),
             serde_json::to_vec(&json!({"root":"root","nodes":{
-                "root":{"inputs":{"airlock-apps":"applications"}}, "applications":{"locked":locked}
+                "root":{"inputs":{"airlock-apps":"applications","nixpkgs":"packages"}},
+                "packages":{"locked":{"type":"github"}}, "applications":{"locked":locked}
             }}))?,
         )?;
         git(machine, &["add", "application-revision", "flake.lock"])?;
@@ -200,7 +201,14 @@ fn assistant_offline_build_binds_input_lock() -> Result<()> {
         "{hash:x}",
         hash = Sha256::digest(fs::read(machine.join("flake.lock"))?)
     );
-    let mut manifest = json!({"schema": "airlock.sys-agent-offline-inputs.v1", "lock_hash": hash, "inputs": {"nixpkgs": input}});
+    fs::create_dir(
+        peers
+            .path("store")
+            .join(input.trim_start_matches('/'))
+            .join("crates"),
+    )?;
+    let mut manifest = json!({"schema": "airlock.sys-agent-offline-inputs.v1", "lock_hash": hash,
+        "inputs": {"nixpkgs": input, "airlock-apps":format!("{input}/crates")}});
     fs::write(peers.path("inputs.json"), serde_json::to_vec(&manifest)?)?;
     let execute = || -> Result<airlock_vm_service::support::Output> {
         let mut command = command(&peers)?;
@@ -235,9 +243,19 @@ fn assistant_offline_build_binds_input_lock() -> Result<()> {
         "--override-input",
         "nixpkgs",
         &format!("path:{input}"),
+        &format!(
+            "path:{input}?rev={revision}&narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D&dir=crates",
+            revision = "b".repeat(40)
+        ),
     ] {
         assert!(args.contains(&json!(option)));
     }
+    manifest["inputs"]["airlock-apps"] = json!(input);
+    fs::write(peers.path("inputs.json"), serde_json::to_vec(&manifest)?)?;
+    let mismatch = execute()?;
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("directory mismatch"));
+
     manifest["lock_hash"] = json!("b".repeat(64));
     fs::write(peers.path("inputs.json"), serde_json::to_vec(&manifest)?)?;
     let count = calls

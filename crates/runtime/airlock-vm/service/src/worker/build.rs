@@ -2,9 +2,10 @@
 use super::{Request, applications, private, read, source::clean, text};
 use airlock_nix_core::{
     build_cache::OfflineInputs,
+    flake_lock::FlakeLock,
     identity::{GitRevision, SourceIdentity},
     runtime::{nix_build_output, progress},
-    store_path::StorePath,
+    store_path::{StoreArtifact, StorePath},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -249,6 +250,60 @@ fn prepare_source(
     Ok((source, installed_compiler))
 }
 
+/// A plain path override loses the Git revision consumed by the machine's
+/// integration checks. Keep the hash on the whole checkout, even when the
+/// selected flake is a subdirectory. Never put unchecked lock text in a URL.
+fn offline_reference(lock: &FlakeLock, name: &str, path: &StoreArtifact) -> Result<String> {
+    ensure!(
+        !path.as_str().contains(['?', '#', '%']),
+        "invalid offline path"
+    );
+    let mut node = lock.root.as_str();
+    for component in name.split('/') {
+        node = lock.direct_input(node, component)?.0;
+    }
+    let input = lock
+        .nodes
+        .get(node)
+        .and_then(|node| node.locked.as_ref())
+        .context("unlocked offline input")?;
+    if input.kind.as_deref() != Some("git") {
+        return Ok(format!("path:{path}"));
+    }
+
+    let root = path.object();
+    let revision = input.git_revision()?;
+    let hash = input
+        .nar_hash
+        .as_deref()
+        .context("missing Git input hash")?;
+    ensure!(
+        hash.starts_with("sha256-")
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-+/=".contains(&b)),
+        "invalid Git input hash"
+    );
+    let hash = hash.replace('+', "%2B").replace('=', "%3D");
+    let mut reference = format!("path:{root}?rev={revision}&narHash={hash}");
+    if let Some(dir) = input.dir.as_ref().filter(|dir| !dir.is_empty()) {
+        ensure!(
+            path.as_str() == format!("{root}/{dir}")
+                && dir
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b)),
+            "offline Git input directory mismatch"
+        );
+        reference.push_str(&format!("&dir={dir}"));
+    } else {
+        ensure!(
+            root.as_str() == path.as_str(),
+            "expected a whole Git checkout"
+        );
+    }
+    Ok(reference)
+}
+
 fn offline_inputs(request: &Request, identity: &SourceIdentity) -> Result<Vec<String>> {
     let mut overrides = Vec::new();
 
@@ -257,6 +312,7 @@ fn offline_inputs(request: &Request, identity: &SourceIdentity) -> Result<Vec<St
         manifest.lock_hash == identity.lock_hash,
         "checkout flake.lock differs from the image offline inputs"
     );
+    let lock: FlakeLock = read(&request.repo.join("flake.lock"))?;
     for (name, path) in manifest.inputs {
         ensure!(
             request
@@ -265,7 +321,8 @@ fn offline_inputs(request: &Request, identity: &SourceIdentity) -> Result<Vec<St
                 .is_dir(),
             "missing or invalid pinned offline source: {name}"
         );
-        overrides.extend(["--override-input".into(), name, format!("path:{path}")]);
+        let reference = offline_reference(&lock, &name, &path)?;
+        overrides.extend(["--override-input".into(), name, reference]);
     }
     ensure!(!overrides.is_empty(), "offline input manifest is empty");
     Ok(overrides)
