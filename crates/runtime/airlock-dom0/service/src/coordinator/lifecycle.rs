@@ -11,12 +11,36 @@ impl Coordinator {
         deployment: &Deployment,
         baseline: &Release,
     ) -> Result<()> {
-        for name in &deployment.intent().plan.stop {
+        let stop = &deployment.intent().plan.stop;
+        let shutdown = |name: &GuestName| {
             let observation = self.shutdown_observation(&baseline.topology, name)?;
             progress::phase("stopping_vm", || {
                 self.runner
                     .shutdown_deployment(durable.shutdown(deployment, name, &observation)?)
-            })?;
+            })
+        };
+        for name in stop {
+            shutdown(name)?;
+        }
+
+        // The GUI authority can restart its clipboard between the two stops.
+        // Once that authority is down, allow one freshly authorized stop of
+        // just its planned clipboard. Still require full quiescence below.
+        for name in stop {
+            let Some(gui) = baseline
+                .topology
+                .domains
+                .get(name)
+                .and_then(|vm| vm.features.clipboard_authority())
+            else {
+                continue;
+            };
+            if let Some(authority) = stop.iter().find(|vm| vm.as_str() == gui) {
+                let active = self.deployment_running()?;
+                if active.contains(name) && !active.contains(authority) {
+                    shutdown(name)?;
+                }
+            }
         }
 
         durable.require_stopped_for_retirement(self)
