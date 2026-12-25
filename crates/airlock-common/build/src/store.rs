@@ -55,7 +55,7 @@ pub(crate) fn packer(pkgs: &NixValue, workspace: &Workspace) -> Package {
 }
 
 /// Restore a known realized store root's dependency context without copying or renaming its contents.
-fn store_path(path: NixValue) -> NixValue {
+pub fn store_path(path: NixValue) -> NixValue {
     NixValue::builtin("appendContext").call(path.clone()).call(
         NixValue::builtin("listToAttrs").call(NixValue::list([nix_record! {
             "name": path,

@@ -94,8 +94,8 @@ pub(super) fn guest(build: &Build, assembly: &NixValue) -> NixValue {
 }
 
 /// Reconstruct the small artifact portion of the existing entry interface.
-/// Every path carries the bundle recipe context, so host/release builders keep
-/// dependencies on the real VM recipes even after the descriptor crosses JSON.
+/// Keep the full bundle recipe in the release. Host checks consume the
+/// already realized Linux system independently of its application store.
 fn entry(reference: NixValue) -> NixValue {
     output(&reference).bind(|bundle| {
         let context = NixValue::builtin("getContext").call(bundle.clone());
@@ -109,12 +109,15 @@ fn entry(reference: NixValue) -> NixValue {
             let payload = checked_descriptor(payload);
             let domain = payload.clone().select("domain");
             let backend = domain.clone().select("backend");
-            let system = retain(backend.clone().select("system.source"));
+            let system = backend.clone().select("system.source");
             let linux = nix_record! {
                 "completed": true,
                 "domain": domain.clone(),
                 "configuration": nix_record! { "config": nix_record! { "system": nix_record! { "build": nix_record! {
-                    "toplevel": system.clone(),
+                    // Network, qrexec and startup checks must read this exact
+                    // system. Retaining the bundle here would also key dom0's
+                    // passedChecks on every application-only change.
+                    "toplevel": airlock_build::store::store_path(system.clone()),
                 } } } },
                 "rootImage": nix_record! {
                     "outPath": retain(NixValue::builtin("dirOf").call(backend.clone().select("root.source"))),
@@ -128,7 +131,7 @@ fn entry(reference: NixValue) -> NixValue {
                 "backendType": "hermit",
                 "domain": domain.merge_attrs(nix_record! {
                     "backend": backend.clone().merge_attrs(nix_record! {
-                        "system": backend.clone().select("system").merge_attrs(nix_record! { "source": system }),
+                        "system": backend.clone().select("system").merge_attrs(nix_record! { "source": retain(system) }),
                         "artifact": backend.clone().select("artifact").merge_attrs(nix_record! {
                             "executable": retain(backend.clone().select("artifact.executable")),
                         }),
