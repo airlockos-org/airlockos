@@ -160,7 +160,7 @@ pub(super) fn reconcile(
 }
 
 /// Project storage's typed boot identity for comparison in verified executable Rust.
-fn evidence(value: &InstalledStorageReceipt) -> verified::StoreEvidence {
+pub(crate) fn evidence(value: &InstalledStorageReceipt) -> verified::StoreEvidence {
     verified::StoreEvidence {
         name: value.domain.to_string(),
         system: value.identity.system.clone(),

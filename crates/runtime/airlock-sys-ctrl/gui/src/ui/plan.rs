@@ -71,6 +71,9 @@ impl Controller {
             ui.separator();
             ui.add_space(4.0);
             ui.label(RichText::new("Configuration changes").strong().size(16.0));
+            if plan.live_applications {
+                ui.label("Applications will change without restarting these VMs. Close and reopen running apps to use an upgrade. Removed apps may keep running until you close them.");
+            }
             for (title, names) in [("Changed", Some(plan.changed.as_slice())), ("Retired", plan.retire.as_deref()), ("Restored", plan.restore.as_deref())] {
                 plan_row(ui, title, |ui| {
                     if let Some(names) = names {

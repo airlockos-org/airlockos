@@ -160,6 +160,12 @@ impl Execution<'_> {
         dispatch.perform(Evidence::Configured, |authority| {
             let configuration =
                 authority.enter_configuration(self.coordinator, self.deployment, self.lock)?;
+            self.coordinator.activate_applications(
+                &configuration,
+                self.baseline,
+                self.release,
+                &guests,
+            )?;
             self.coordinator
                 .configure(&configuration, self.release, self.copies, &guests)
         })?;
@@ -184,14 +190,15 @@ impl Execution<'_> {
         })?;
         let verified = dispatch.perform(Evidence::Verified, |_| {
             self.phase(Phase::Verifying)?;
-            let required = self
-                .deployment
-                .intent()
-                .plan
-                .start
-                .iter()
-                .cloned()
-                .collect();
+            let plan = &self.deployment.intent().plan;
+            let required = if plan.live_applications {
+                &plan.stage
+            } else {
+                &plan.start
+            }
+            .iter()
+            .cloned()
+            .collect();
             progress::phase("verifying_deployment", || {
                 self.coordinator
                     .verify_deployment(self.release, self.deployment, &required)

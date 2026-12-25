@@ -28,7 +28,7 @@ pub struct DeploymentPlan<C> {
     /// SHA-256 of flake.lock, binding the source to its dependency versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_hash: Option<LockHash>,
-    /// VMs whose declared configuration differs from the baseline.
+    /// Configuration changes requiring ordinary offline reconciliation.
     pub changed: Vec<GuestName>,
     /// VMs to stop before applying the configuration.
     pub stop: Vec<GuestName>,
@@ -331,7 +331,11 @@ impl<C> DeploymentPlan<C> {
 
     /// Return VMs whose declared configuration changed.
     pub fn changed(&self) -> &[GuestName] {
-        &self.changed
+        if self.live_applications {
+            &self.stage
+        } else {
+            &self.changed
+        }
     }
 
     /// Return VMs the plan intends to stop before configuration.

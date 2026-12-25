@@ -424,7 +424,21 @@ impl Coordinator {
             let info = self.checked_generation(r, name, generation, true)?;
 
             let actual = if required.contains(name) {
-                Some(self.wait_guest(name, d)?)
+                let running = self.wait_guest(name, d)?;
+                if let Some(profile) =
+                    crate::store::applications::selected_profile(name, generation)?
+                {
+                    let active = self.runner.guest_probe(
+                        name,
+                        crate::process::GuestProbe::Applications,
+                        Duration::from_secs(30),
+                    )?;
+                    ensure!(
+                        active == profile.as_str(),
+                        "{name}: active application profile differs from selection"
+                    );
+                }
+                Some(running)
             } else {
                 None
             };

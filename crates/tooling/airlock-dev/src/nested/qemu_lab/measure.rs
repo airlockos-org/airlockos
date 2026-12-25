@@ -109,9 +109,9 @@ fn check_plan(plan: &Plan, args: &Args) -> Result<()> {
         "plan is for a different or unknown revision"
     );
     let expected = args.changed.iter().collect::<BTreeSet<_>>();
-    let actual = plan.changed.iter().collect::<BTreeSet<_>>();
+    let actual = plan.changed().iter().collect::<BTreeSet<_>>();
     ensure!(
-        actual == expected && plan.changed.len() == expected.len(),
+        actual == expected && plan.changed().len() == expected.len(),
         "unexpected changes: {actual:?}, expected {expected:?}"
     );
     ensure!(

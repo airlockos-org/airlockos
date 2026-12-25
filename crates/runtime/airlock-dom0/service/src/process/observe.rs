@@ -11,6 +11,8 @@ const NORMAL: Duration = Duration::from_secs(60);
 pub(crate) enum GuestProbe {
     /// Selected Linux system generation.
     Generation,
+    /// Active immutable user profile, never accepted as a host-side store path.
+    Applications,
     /// Instance continuity across GUI replacement.
     BootId,
     /// Guest-reported GUI daemon attachment.
@@ -27,6 +29,7 @@ impl GuestProbe {
     pub(crate) fn payload(self, name: &GuestName) -> Cow<'static, str> {
         match self {
             Self::Generation => Cow::Borrowed(crate::readiness::LINUX_GENERATION),
+            Self::Applications => Cow::Borrowed("DEFAULT:readlink /run/airlock-applications"),
             Self::BootId => Cow::Borrowed("user:cat /proc/sys/kernel/random/boot_id"),
             Self::Reconnect => Cow::Borrowed("user:cat /run/qubes/gui-reconnect-status"),
             Self::Network => Cow::Borrowed(crate::readiness::PROVIDER_HEALTH),

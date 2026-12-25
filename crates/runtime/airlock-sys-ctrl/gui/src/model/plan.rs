@@ -24,6 +24,8 @@ pub struct PlanDocument {
 /// Display fields derived from the shared deployment plan.
 #[derive(Clone)]
 pub struct PlanPreview {
+    /// Existing application processes can continue to use the prior profile.
+    pub live_applications: bool,
     /// Guests whose configured state differs from the baseline.
     pub changed: Vec<String>,
     /// Guests stopped in the supplied order.
@@ -117,7 +119,8 @@ impl PlanDocument {
             names.into_iter().map(|name| name.to_string()).collect()
         };
         let preview = PlanPreview {
-            changed: names(plan.changed),
+            live_applications: plan.live_applications,
+            changed: names(plan.changed().to_vec()),
             stop: names(plan.stop),
             start: names(plan.start),
             retire: presence.retire.map(|_| names(plan.retire)),

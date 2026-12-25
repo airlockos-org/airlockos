@@ -40,6 +40,8 @@ mod preflight;
 
 mod activation;
 
+mod applications;
+
 mod lifecycle;
 
 mod deployment;
@@ -407,12 +409,18 @@ impl Coordinator {
             &release.manifest.retire_domains,
             rollback,
         )?;
+        if let Some(live) = self.application_plan(baseline, release, running)? {
+            p = live;
+        }
         // Recheck prepared candidates before any disruption. A failed attempt
         // can already have selected a new release without switching its disks,
         // so recovery to the previous release uses its pinned observations.
         if !rollback {
             for (name, generation) in &release.manifest.staged_generations {
-                if running.contains(name) && !p.stop.contains(name) {
+                if running.contains(name)
+                    && !p.stop.contains(name)
+                    && !(p.live_applications && p.stage.contains(name))
+                {
                     ensure!(
                         baseline
                             .manifest

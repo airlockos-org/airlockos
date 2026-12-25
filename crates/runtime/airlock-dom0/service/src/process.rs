@@ -3,6 +3,8 @@
 
 mod boot;
 
+mod applications;
+
 mod config;
 
 mod deployment;

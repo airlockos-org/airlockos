@@ -16,6 +16,8 @@ mod root;
 
 mod store;
 
+pub(crate) use store::evidence;
+
 use super::runtime::{Session, path};
 use super::wire::{SetupBackend, TopologyDomains};
 use airlock_deployment_core::storage as verified;
