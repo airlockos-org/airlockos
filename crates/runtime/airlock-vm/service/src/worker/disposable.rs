@@ -1,7 +1,5 @@
 //! Receive exactly one committed source archive and return the immutable
 //! closure requested by sys-ctrl. This VM never invokes an admission RPC.
-mod substituter;
-
 use super::{Request, build, source};
 use airlock_nix_core::{
     artifact::{read_message, write_message},
@@ -53,9 +51,6 @@ pub(super) fn run(request: &Request) -> Result<()> {
             && std::env::var("QREXEC_SERVICE_ARGUMENT").as_deref() == Ok(instance.as_str()),
         "unauthorized disposable job"
     );
-    for entry in fs::read_dir("/sys/class/net")? {
-        ensure!(entry?.file_name() == "lo", "worker has a network interface");
-    }
     fs::create_dir_all(
         request
             .state
@@ -72,29 +67,26 @@ pub(super) fn run(request: &Request) -> Result<()> {
     let mut archive = input.by_ref().take(job.header.archive_bytes);
     source::import_job(request, &source, &mut archive)?;
     ensure!(archive.limit() == 0, "truncated worker source");
-    let (result, publish) = substituter::with_cache(&mut input, &mut output, |cache| {
-        let built = if let Some(target) = &job.header.target {
-            let config = if job.profile.as_str() == "qemu-lab" {
-                format!("airlock-qemu-lab-domain-{target}")
-            } else if target.as_str() == "sys-gui" {
-                "airlock-domain-sys-gui-usb-lab".into()
-            } else {
-                format!("airlock-domain-{target}")
-            };
-            let prepared = build::preflight(request, true, Some(&source))?;
-            let path = prepared.realize_cached(
-                &format!("#nixosConfigurations.{config}.config.system.build.airlockGuestArtifacts"),
-                cache,
-            )?;
-            let expected = super::admission::expected(request, &path, target, &source)?;
-            (path, Some(expected.system))
+    let (result, publish) = if let Some(target) = &job.header.target {
+        let config = if job.profile.as_str() == "qemu-lab" {
+            format!("airlock-qemu-lab-domain-{target}")
+        } else if target.as_str() == "sys-gui" {
+            "airlock-domain-sys-gui-usb-lab".into()
         } else {
-            let result = build::build_machine(request, job.profile.as_str(), &source, Some(cache))?;
-            let publish = (job.header.action == Action::MachineBuild).then(|| result.clone());
-            (result, publish)
+            format!("airlock-domain-{target}")
         };
-        Ok(built)
-    })?;
+        let prepared = build::preflight(request, false, Some(&source))?;
+        let path = prepared.realize(
+            &format!("#nixosConfigurations.{config}.config.system.build.airlockGuestArtifacts"),
+            false,
+        )?;
+        let expected = super::admission::expected(request, &path, target, &source)?;
+        (path, Some(expected.system))
+    } else {
+        let result = build::build_machine(request, job.profile.as_str(), &source)?;
+        let publish = (job.header.action == Action::MachineBuild).then(|| result.clone());
+        (result, publish)
+    };
     let paths = process::run(
         Command::new(TOOLS.nix_store).args(["--query", "--requisites", result.as_str()]),
         None,

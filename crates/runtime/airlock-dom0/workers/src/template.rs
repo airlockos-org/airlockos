@@ -31,6 +31,24 @@ impl Profile {
                 "revisions_to_keep=0",
             ],
         )?;
+        // Materialize only in the journaled pool. Xen opens this file
+        // read-only. A partial write never reaches the guest and is reclaimed
+        // by the same recovery path as an interrupted Qubes registration.
+        let runtime = pool.join("runtime.blob");
+        tool(
+            "prlimit",
+            &[
+                "--fsize=4294967296",
+                "--",
+                "/run/current-system/sw/bin/zstd",
+                "-q",
+                "-d",
+                "--memory=64MB",
+                self.blob.to_str().context("invalid runtime")?,
+                "-o",
+                runtime.to_str().context("invalid scratch path")?,
+            ],
+        )?;
         let kernel = &self.kernel;
         let options = &self.options;
         let ram = 8192;

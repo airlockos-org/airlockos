@@ -200,7 +200,7 @@ impl System<'_> {
                         self.base(),
                         services::configuration(self, &nix, &programs),
                         self.when(
-                            self.role("offline-worker").equals(false),
+                            self.role("disposable-worker").equals(false),
                             rpc::configuration(self, &programs),
                         ),
                         self.environment(&nix, &programs),
@@ -403,7 +403,7 @@ impl System<'_> {
             ("sys-net", self.network_packages()),
             ("sys-firewall", self.network_packages()),
             ("usr-assistant", NixValue::list([private_nix.clone()])),
-            ("offline-worker", NixValue::list([private_nix.clone()])),
+            ("disposable-worker", NixValue::list([private_nix.clone()])),
             (
                 "sys-ctrl",
                 NixValue::list([
@@ -512,7 +512,7 @@ impl System<'_> {
                         "cmd",
                         "usr-assistant",
                         "sys-ctrl",
-                        "offline-worker",
+                        "disposable-worker",
                     ]),
                     nix_record! {
                         "allowed-users": NixValue::list([self.setting("user")]),

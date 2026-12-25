@@ -46,8 +46,8 @@ fn guest_service(
 ) -> NixValue {
     use airlock_build::Application;
     NixValue::if_else(
-        role.equals("offline-worker"),
-        Application::OfflineWorker
+        role.equals("disposable-worker"),
+        Application::DisposableWorker
             .build(pkgs, workspace)
             .as_expression(),
         Application::VmService

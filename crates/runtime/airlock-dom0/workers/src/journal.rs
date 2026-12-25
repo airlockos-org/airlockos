@@ -254,6 +254,14 @@ impl Lease {
         if pool_exists(&base)? {
             let info = tool("qvm-pool", &["info", &base])?;
             ensure!(owned_pool(&info, &base, &pool), "worker pool replaced");
+            let blob = pool.join("runtime.blob");
+            if blob.try_exists()? {
+                ensure!(
+                    blob.symlink_metadata()?.is_file(),
+                    "unexpected runtime backing"
+                );
+                unlink(&blob)?;
+            }
             tool("qvm-pool", &["remove", &base])?;
             ensure!(!pool_exists(&base)?, "worker pool remains");
         }

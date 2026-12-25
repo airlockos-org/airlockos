@@ -202,7 +202,9 @@ impl Build {
     fn dom0(&self) -> NixValue {
         ContextualModule::new(|context| {
             ModuleBody::new(nix_record! {
-                "environment": nix_record! { "etc": nix_record! {
+                "environment": nix_record! {
+                    "systemPackages": NixValue::list([context.pkgs.clone().select("zstd"),context.pkgs.clone().select("util-linux")]),
+                    "etc": nix_record! {
                     "airlock/worker": nix_record! {
                         "source": self.output("packages.x86_64-linux.airlock-worker-image"),
                     },

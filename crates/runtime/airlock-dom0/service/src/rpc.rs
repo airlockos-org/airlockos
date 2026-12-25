@@ -124,7 +124,7 @@ pub(crate) struct Request {
 
 #[derive(Subcommand)]
 enum Operation {
-    /// Open one review-bound offline disposable.
+    /// Open one review-bound disposable.
     Worker,
     /// Import recipe metadata and prepare a source-bound build publication.
     BuildPrepare,

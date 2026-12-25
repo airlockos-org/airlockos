@@ -99,8 +99,10 @@ pub(super) fn preflight(
         applications,
         source,
         installed_compiler,
-        overrides: if offline {
-            offline_inputs(request, &original)?
+        // Reuse the immutable input set for reviewed builds when it matches.
+        // A changed lock still goes through normal Nix input resolution.
+        overrides: if offline || (expected.is_some() && request.offline_inputs.is_file()) {
+            offline_inputs(request, &original, offline)?
         } else {
             Vec::new()
         },
@@ -134,13 +136,12 @@ pub(super) fn build_machine(
     request: &Request,
     profile: &str,
     expected: &SourceIdentity,
-    cache: Option<&str>,
 ) -> Result<StorePath> {
     ensure!(
         matches!(profile, "usb-lab" | "qemu-lab"),
         "unsupported machine build profile"
     );
-    let prepared = preflight(request, cache.is_some(), Some(expected))?;
+    let prepared = preflight(request, false, Some(expected))?;
     let source = Path::new(
         prepared
             .source
@@ -187,8 +188,7 @@ pub(super) fn build_machine(
             );
         command
     };
-    if let Some(url) = cache {
-        use_cache(&mut command, url);
+    if !prepared.overrides.is_empty() {
         command.env(
             "AIRLOCK_COMPONENT_PINNED_INPUTS",
             serde_json::to_string(&prepared.overrides)?,
@@ -316,10 +316,17 @@ fn offline_reference(lock: &FlakeLock, name: &str, path: &StoreArtifact) -> Resu
     Ok(reference)
 }
 
-fn offline_inputs(request: &Request, identity: &SourceIdentity) -> Result<Vec<(String, String)>> {
+fn offline_inputs(
+    request: &Request,
+    identity: &SourceIdentity,
+    required: bool,
+) -> Result<Vec<(String, String)>> {
     let mut overrides = Vec::new();
 
     let manifest: OfflineInputs = read(&request.offline_inputs)?;
+    if !required && manifest.lock_hash != identity.lock_hash {
+        return Ok(Vec::new());
+    }
     ensure!(
         manifest.lock_hash == identity.lock_hash,
         "checkout flake.lock differs from the image offline inputs"
@@ -357,31 +364,10 @@ pub(super) fn report(request: &Request, offline: bool) -> Result<()> {
     Ok(())
 }
 
-// Only the guest's loopback listener can serve additional signed substitutes.
-// Keep the immutable image's overrides even when substitution is enabled.
-fn use_cache(command: &mut Command, url: &str) {
-    let settings = std::env::var("NIX_CONFIG").unwrap_or_default();
-    command.env(
-        "NIX_CONFIG",
-        format!("{settings}\nsubstitute = true\nsubstituters = {url}\nrequire-sigs = true\n"),
-    );
-}
-
 impl Prepared {
-    #[cfg(feature = "disposable")]
-    pub(super) fn realize_cached(&self, suffix: &str, url: &str) -> Result<StorePath> {
-        let mut command = nix("build", self, false);
-        use_cache(&mut command, url);
-        self.build(command, suffix)
-    }
-
     pub(super) fn realize(&self, suffix: &str, offline: bool) -> Result<StorePath> {
-        self.build(nix("build", self, offline), suffix)
-    }
-
-    fn build(&self, mut command: Command, suffix: &str) -> Result<StorePath> {
         let results = text(
-            command
+            nix("build", self, offline)
                 .arg(format!("{source}{suffix}", source = self.source))
                 .args(["--no-link", "--json"]),
         )?;

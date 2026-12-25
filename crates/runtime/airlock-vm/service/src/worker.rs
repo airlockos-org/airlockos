@@ -226,7 +226,6 @@ fn build(request: &Request, action: &BuildAction) -> Result<()> {
                     revision: revision.clone(),
                     lock_hash: lock_hash.clone(),
                 },
-                None,
             )?;
             println!("{release}");
             return Ok(());

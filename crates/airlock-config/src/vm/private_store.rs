@@ -29,7 +29,7 @@ pub(super) fn package(lib: &NixValue, pkgs: &NixValue, settings: &NixValue) -> N
         .call(NixValue::list([
             WorkerRole::Development.identity().into(),
             WorkerRole::Controller.identity().into(),
-            "offline-worker".into(),
+            "disposable-worker".into(),
         ]));
     let native = super::guest_service(pkgs, &airlock_build::native::workspace(pkgs), role);
     let runtime_path = lib

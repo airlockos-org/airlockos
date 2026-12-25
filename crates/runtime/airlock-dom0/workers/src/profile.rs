@@ -15,7 +15,7 @@ pub(super) struct Profile {
     pub options: String,
     // Immutable worker runtime index.
     pub runtime: PathBuf,
-    // Runtime bytes, independent of the writable builder store.
+    // Compressed EROFS data, independent of the writable builder store.
     pub blob: PathBuf,
 }
 
@@ -48,7 +48,7 @@ impl Profile {
             kernel,
             options: options(&fs::read_to_string(artifact(&dir, "kernelopts")?)?)?,
             runtime: artifact(&dir, "runtime.erofs")?,
-            blob: artifact(&dir, "runtime.blob")?,
+            blob: artifact(&dir, "runtime.blob.zst")?,
         })
     }
 }
@@ -69,7 +69,7 @@ fn options(options: &str) -> Result<String> {
         system
             .as_str()
             .split_once('-')
-            .is_some_and(|(_, name)| name.starts_with("nixos-system-offline-worker-"))
+            .is_some_and(|(_, name)| name.starts_with("nixos-system-disposable-worker-"))
             && params.ends_with(' ')
             && params.split_whitespace().all(|param| {
                 param.split_once('=').is_some_and(|(name, value)| {
@@ -94,12 +94,12 @@ mod tests {
     fn only_boot_the_dedicated_worker_layout() {
         let valid = concat!(
             "console=hvc0 loglevel=4 lsm=landlock,yama,bpf init=/sbin/init ",
-            "airlock.system=/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-offline-worker-26.11 ",
+            "airlock.system=/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-disposable-worker-26.11 ",
             "airlock.storedev=/dev/xvde airlock.storefmt=erofs airlock.storeblobdev=/dev/xvdf"
         );
         assert_eq!(options(valid).unwrap(), valid);
         for invalid in [
-            valid.replace("offline-worker", "sys-ctrl"),
+            valid.replace("disposable-worker", "sys-ctrl"),
             valid.replace("xvdf", "xvdh"),
             format!("airlock.worker=other {valid}"),
             format!("init=/bin/sh {valid}"),

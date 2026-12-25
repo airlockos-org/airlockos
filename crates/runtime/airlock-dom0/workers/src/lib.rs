@@ -1,4 +1,4 @@
-//! Supervise one offline Qubes disposable. The durable lease owns its Qubes
+//! Supervise one Qubes disposable. The durable lease owns its Qubes
 //! namespace, policy and independent immutable storage until verified retirement.
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
@@ -149,7 +149,12 @@ fn provision(lease: &mut Lease, operation: impl FnOnce(&str, &BootId) -> Result<
         lease.generation = Some(generation);
         lease.save()
     })?;
-    let disks = [profile.runtime.clone(), profile.blob.clone(), index, blob];
+    let disks = [
+        profile.runtime.clone(),
+        lease.pool().join("runtime.blob"),
+        index,
+        blob,
+    ];
     for disk in &disks {
         let path = disk.to_str().context("invalid worker disk")?;
         ensure!(
@@ -161,6 +166,13 @@ fn provision(lease: &mut Lease, operation: impl FnOnce(&str, &BootId) -> Result<
             "invalid worker disk"
         );
     }
+    // Inherit only the controller's installed firewall route. A request
+    // cannot select a provider or attach the worker directly to sys-net.
+    let firewall = tool("qvm-prefs", &["sys-ctrl", "netvm"])?;
+    ensure!(
+        matches!(firewall.as_str(), "sys-firewall" | "sys-firewall-old"),
+        "no approved build firewall"
+    );
     let base = lease.base();
     profile.prepare(&base, &lease.pool())?;
     lease.template = Some(registration(&base)?);
@@ -177,10 +189,11 @@ fn provision(lease: &mut Lease, operation: impl FnOnce(&str, &BootId) -> Result<
     )?;
     let name = disposable(&reply)?;
     let uuid = registration(name)?;
+    tool("qvm-prefs", &[name, "netvm", &firewall])?;
     ensure!(
         tool("qvm-prefs", &[name, "template"])? == base
             && tool("qvm-prefs", &[name, "auto_cleanup"])? == "True"
-            && tool("qvm-prefs", &[name, "netvm"])?.is_empty()
+            && tool("qvm-prefs", &[name, "netvm"])? == firewall
             && tool("qvm-prefs", &[name, "guivm"])?.is_empty()
             && tool("qvm-prefs", &[name, "audiovm"])?.is_empty(),
         "unexpected disposable profile"

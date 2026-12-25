@@ -1,7 +1,6 @@
 //! Only the controller sees both channels. Dom0 issues a single concrete
 //! destination, and the guest receives only reviewed source and build parameters.
 mod cache;
-mod substitutes;
 
 use super::{Grant, OperationLock, ReleaseProfile, StorePath, records};
 use airlock_nix_core::{
@@ -46,7 +45,6 @@ fn receive(destination: &Destination, job: Job, source: File) -> Result<cache::V
     let copied = io::copy(&mut source.take(job.header.archive_bytes + 1), &mut send)?;
     ensure!(copied == job.header.archive_bytes, "source length changed");
     send.flush()?;
-    substitutes::relay(&mut recv, &mut send)?;
     let offer: Candidate =
         read_message(&mut recv).context("worker failed before returning build metadata")?;
     ensure!(

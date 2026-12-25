@@ -20,7 +20,7 @@ pub(super) fn module(machine: &NixPath, workspace: &Workspace) -> NixValue {
             .call(lock.select("nodes"))
             .select("locked");
         let role = context.config.clone().select("airlock.qubeGuest.role");
-        let disposable = role.clone().equals("offline-worker");
+        let disposable = role.clone().equals("disposable-worker");
         let enabled = NixValue::builtin("elem").call(role.clone()).call(NixValue::list([
             "sys-ctrl".into(),
             "usr-assistant".into(),
@@ -72,10 +72,10 @@ pub(super) fn module(machine: &NixPath, workspace: &Workspace) -> NixValue {
                 }).merge_attrs(bindings.clone()),
             },
         };
-        // The application trial accepts only the image compiler's pinned inputs.
+        // Keep the dedicated builder on the installed machine compiler.
         // Do not expose the development toolchain or vendor directories.
-        let trial = nix_record! { "environment": nix_record! { "etc": bindings } };
-        ModuleBody::new(context.lib.clone().select("mkMerge").call(NixValue::list([context.lib.clone().select("mkIf").call(enabled).call(settings), context.lib.select("mkIf").call(disposable).call(trial)])))
+        let runtime = nix_record! { "environment": nix_record! { "etc": bindings } };
+        ModuleBody::new(context.lib.clone().select("mkMerge").call(NixValue::list([context.lib.clone().select("mkIf").call(enabled).call(settings), context.lib.select("mkIf").call(disposable).call(runtime)])))
             .key("airlock.vm.authoring")
     })
     .into_expression()

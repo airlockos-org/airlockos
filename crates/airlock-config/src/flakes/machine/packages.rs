@@ -186,8 +186,8 @@ fn worker_image(pkgs: &NixValue, builders: &NixValue) -> NixValue {
         .clone()
         .select("mkNixNativeDomain")
         .call(nix_record! {
-            "name": "offline-worker",
-            "guestRole": "offline-worker",
+            "name": "disposable-worker",
+            "guestRole": "disposable-worker",
             "modules": crate::vm::disposable_modules(),
         });
     entry.bind(|entry| {
@@ -207,7 +207,7 @@ fn worker_image(pkgs: &NixValue, builders: &NixValue) -> NixValue {
                 "__structuredAttrs": true,
                 "outputs": NixValue::list(["out".into(), "payload".into()]),
                 "unsafeDiscardReferences": nix_record! { "payload": true },
-                "nativeBuildInputs":NixValue::list([pkgs.clone().select("erofs-utils")]),
+                "nativeBuildInputs":NixValue::list([pkgs.clone().select("erofs-utils"),pkgs.clone().select("zstd")]),
                 "closure":closure,
                 "guest":system,
                 "options": entry.clone().select("kernelopts"),
@@ -229,9 +229,13 @@ fn worker_image(pkgs: &NixValue, builders: &NixValue) -> NixValue {
               cp -a --reflink=auto "$path" runtime/
             done < "$closure/store-paths"
             mkfs.erofs -T0 --all-root -U00000000-0000-0000-0000-000000000001 \
-              --chunksize=65536 --blobdev="$payload/runtime.blob" "$payload/runtime.erofs" runtime
+              --chunksize=65536 --blobdev=runtime.blob "$payload/runtime.erofs" runtime
+            # Bound both the import object in dom0 and the private scratch file.
+            test "$(stat -c %s runtime.blob)" -le 4294967296
+            zstd -q -6 --check runtime.blob -o "$payload/runtime.blob.zst"
+            test "$(du -sb "$payload" | cut -f1)" -le 1073741824
             printf '%s\n' "$options" > "$payload/kernelopts"
-            for file in runtime.blob runtime.erofs kernelopts; do
+            for file in runtime.blob.zst runtime.erofs kernelopts; do
               ln -s "$payload/$file" "$out/$file"
             done
         "#,

@@ -253,7 +253,6 @@ pub(super) fn module(role: WorkerRole) -> NixValue {
                         tools.clone().select("store"),
                         Application::Cli.build(pkgs, &workspace).as_expression(),
                         package("coreutils"),
-                        package("curl"),
                         package("gnutar"),
                         package("gzip"),
                         package("gawk"),
@@ -424,7 +423,7 @@ pub(super) fn disposable() -> NixValue {
         let pkgs = &context.pkgs;
         let cfg = context.config.clone().select("airlock.qubeGuest");
         let workspace = airlock_build::native::workspace(pkgs);
-        let native = Application::OfflineWorker.build(pkgs, &workspace).as_expression();
+        let native = Application::DisposableWorker.build(pkgs, &workspace).as_expression();
         let dump = airlock_build::native::writer(pkgs, true).call("airlock-config-nix-store")
             .call(store_command(native.clone(), pkgs.clone().select("nix"), cfg.clone().select("configNixStoreRoot")));
         let endpoint = airlock_build::native::writer(pkgs, false).call("airlock-worker-build")
@@ -432,12 +431,12 @@ pub(super) fn disposable() -> NixValue {
                 .only_from("sys-ctrl").set("PATH","/run/current-system/sw/bin:/run/wrappers/bin:/bin".into()).contract());
         let store = "airlock-sys-ctrl-build-store.service";
         ModuleBody::new(nix_record! {
-            "networking": nix_record! {"hostName": "offline-worker"},
+            "networking": nix_record! {"hostName": "disposable-worker"},
             "nixpkgs": nix_record! { "flake": nix_record! { "setFlakeRegistry": false, "setNixPath": false } },
             "systemd": nix_record! {"services": nix_record! {
                 "qubes-qrexec-agent": nix_record! {
-                    "requires": NixValue::list([store.into()]),
-                    "after": NixValue::list([store.into()]),
+                    "requires": crate::nixos::strings(&[store,"qubes-network-uplink.service"]),
+                    "after": crate::nixos::strings(&[store,"qubes-network-uplink.service"]),
                 },
             }},
             "environment": nix_record! {
@@ -447,6 +446,6 @@ pub(super) fn disposable() -> NixValue {
                     "qubes/rpc-config/airlock.Worker.Build": nix_record! {"text": nix_text!("force-user='{user}'\n", user=cfg.select("user"))},
                 },
             },
-        }).key("airlock.vm.offline-worker")
+        }).key("airlock.vm.disposable-worker")
     }).into_expression()
 }
