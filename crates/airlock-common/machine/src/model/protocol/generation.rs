@@ -17,6 +17,9 @@ pub struct GenerationStore {
     pub _mode: StoreMode,
     /// Content identity shared by the inspected generation's immutable volumes.
     pub closure_hash: ClosureHash,
+    /// Unique user profile in the same committed inventory, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_profile: Option<StorePath>,
     /// Guest mount location exposing the shared Nix closure.
     pub mountpoint: String,
     /// Block-device identifier providing the guest closure view.

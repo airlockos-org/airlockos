@@ -425,9 +425,13 @@ impl Coordinator {
 
             let actual = if required.contains(name) {
                 let running = self.wait_guest(name, d)?;
-                if let Some(profile) =
-                    crate::store::applications::selected_profile(name, generation)?
-                {
+                if crate::store::applications::personal(info.domain.as_str()) {
+                    let profile = info
+                        .store
+                        .application_profile
+                        .as_ref()
+                        .filter(|path| path.is_applications())
+                        .context("missing or invalid committed application profile")?;
                     let active = self.runner.guest_probe(
                         name,
                         crate::process::GuestProbe::Applications,

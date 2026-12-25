@@ -201,6 +201,15 @@ pub(super) fn describe<'a>(
     records::verified_root_image(root, manifest.details.root.as_ref())?;
     let selected = records::current(root, domain)?;
     let view = manifest.store;
+    let application_profile = if crate::applications::personal(domain) {
+        crate::applications::profile(
+            view.paths
+                .as_deref()
+                .context("missing application inventory")?,
+        )?
+    } else {
+        None
+    };
     let details = manifest.details;
     let (root_source, root_artifact) = details
         .root
@@ -220,6 +229,7 @@ pub(super) fn describe<'a>(
         kernel_name: details.kernel.map(|kernel| kernel.name),
         closure_source: view.source,
         store: GenerationStore {
+            application_profile,
             _mode: view.mode.context("missing storage mode")?,
             closure_hash: view.closure_hash.context("missing closure hash")?,
             mountpoint: view.mountpoint.context("missing storage mountpoint")?,

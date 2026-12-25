@@ -279,6 +279,14 @@ fn probe(root: &Path, data: &mut Value, arguments: &[String]) -> Result<()> {
         return Ok(());
     }
     let generation = &data["selected"][name];
+    if command == "DEFAULT:/run/current-system/sw/bin/readlink /run/airlock-applications" {
+        let profile =
+            data["generations"][format!("{name}:{generation}")]["store"]["application_profile"]
+                .as_str()
+                .context("fixture application profile")?;
+        println!("{profile}");
+        return Ok(());
+    }
     let system = data["reported_systems"][name]
         .as_str()
         .or_else(|| data["generations"][format!("{name}:{generation}")]["system"].as_str())

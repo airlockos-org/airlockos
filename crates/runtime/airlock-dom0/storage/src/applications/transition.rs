@@ -43,7 +43,7 @@ pub struct Pending<'a> {
 }
 
 /// The reserved basename must identify one distinct application root.
-fn profile(paths: &[StorePath]) -> Result<Option<StorePath>> {
+pub(crate) fn profile(paths: &[StorePath]) -> Result<Option<StorePath>> {
     let mut profiles = paths.iter().filter(|p| p.is_applications());
     let first = profiles.next().cloned();
     ensure!(
@@ -51,24 +51,6 @@ fn profile(paths: &[StorePath]) -> Result<Option<StorePath>> {
         "ambiguous application generation"
     );
     Ok(first)
-}
-
-/// Read the expected guest selection from committed storage, never guest output.
-pub fn selected_profile(name: &GuestName, generation: GenerationId) -> Result<Option<StorePath>> {
-    let namespace = runtime_namespace(name.as_str());
-    if !personal(&namespace) {
-        return Ok(None);
-    }
-    let root = Path::new(POOL);
-    let _guard = fs::PoolLock::acquire(&root.join("admission.lock"))?;
-    let record = records::load_generation(root, &namespace, generation.get())?;
-    profile(
-        record
-            .store
-            .paths
-            .as_deref()
-            .context("missing application inventory")?,
-    )
 }
 
 /// Check admission and exact storage selection for each end of the transition.

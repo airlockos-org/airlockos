@@ -23,7 +23,8 @@ const LAYER: &str = "applications-layer";
 
 mod transition;
 
-pub use transition::{Disk, Pending, Slots, available, prepare, selected_profile};
+pub(crate) use transition::profile;
+pub use transition::{Disk, Pending, Slots, available, prepare};
 
 /// A logical generation and the attached pair that covers its authenticated objects.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -66,7 +67,7 @@ fn host_boot() -> Result<BootId> {
 
 /// Restrict resolution to runtime pairs in personal VMs. Other Qubes pools
 /// and builder or scratch volumes cannot redirect through this record.
-pub(crate) fn personal(domain: &str) -> bool {
+pub fn personal(domain: &str) -> bool {
     matches!(domain, "usr-home-runtime-store" | "usr-work-runtime-store")
 }
 

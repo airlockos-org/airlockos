@@ -190,6 +190,7 @@ impl Machine {
                 "system": backend["system"]["source"], "root_source": backend["root"]["source"],
                 "closure_source": backend["store"]["source"], "kernel_name": "qubes-kernel", "root_artifact": artifact(),
                 "store": {"mode": "shared-closure", "device": "/dev/xvde", "blob_device": "/dev/xvdf",
+                    "application_profile":store(airlock_nix_core::store_path::APPLICATIONS, version),
                     "mountpoint": "/nix/store", "view_backend": "erofs-objectmap", "closure_hash": "d".repeat(64)},
                 "approval": {"transport": "qrexec", "approved_by": "sys-ctrl", "source": backend["store"]["source"]},
                 "provenance": {"source_revision": if version == 1 { revision() } else { "e".repeat(40) }, "lock_hash": lock_hash()},
