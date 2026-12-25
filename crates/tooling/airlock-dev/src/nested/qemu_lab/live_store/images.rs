@@ -7,10 +7,25 @@ use std::{io::Write, os::unix::fs::symlink, process::Stdio};
 pub(super) fn base(root: &Path, mkfs: &Path, name: &str, paths: &Paths) -> Result<Paths> {
     let marker = format!("00000000000000000000000000000000-private-{name}");
     fs::write(root.join(&marker), name)?;
-    index(root, mkfs, name, paths, Some(&marker))?;
+    index(root, mkfs, name, paths, &Paths::from([marker.clone()]))?;
     let mut inventory = paths.clone();
     inventory.insert(marker);
     Ok(inventory)
+}
+
+/// Include regular files as well as directories in mount-count stress tests.
+pub(super) fn padding(root: &Path, count: u16) -> Result<Paths> {
+    let mut result = Paths::new();
+    for i in 0..count {
+        let name = format!("00000000000000000000000000000000-live-lab-{i}");
+        if i % 2 == 0 {
+            fs::create_dir(root.join(&name))?;
+        } else {
+            fs::write(root.join(&name), [])?;
+        }
+        result.insert(name);
+    }
+    Ok(result)
 }
 
 /// Keep the tar bytes as a separate read-only disk, like the pool's logical stream.
@@ -19,7 +34,7 @@ pub(super) fn index(
     mkfs: &Path,
     name: &str,
     paths: &Paths,
-    marker: Option<&str>,
+    markers: &Paths,
 ) -> Result<()> {
     let data = root.join(format!("{name}.tar"));
     let metadata = root.join(format!("{name}.erofs"));
@@ -29,8 +44,8 @@ pub(super) fn index(
         .arg(&data)
         .args(["-C", "/nix/store"])
         .args(paths);
-    if let Some(extra) = marker {
-        tar.arg("-C").arg(root).arg(extra);
+    if !markers.is_empty() {
+        tar.arg("-C").arg(root).args(markers);
     }
     query(&mut tar)?;
     query(
@@ -41,7 +56,7 @@ pub(super) fn index(
     )?;
     println!(
         "{name}: {count} package paths, {bytes} data bytes",
-        count = paths.len(),
+        count = paths.len() + markers.len(),
         bytes = fs::metadata(data)?.len()
     );
     Ok(())

@@ -7,11 +7,10 @@
 
 use airlock_vm_init::{
     StoreMount,
-    live::{Inventory, Prepared},
-};
-use rustix::{
-    fs::CWD,
-    mount::{MoveMountFlags, UnmountFlags, move_mount, unmount},
+    live::{
+        Inventory,
+        objects::{Recovery, Store},
+    },
 };
 use std::{fs, io, os::unix::fs::MetadataExt, path::Path, process::Command, time::Instant};
 
@@ -86,24 +85,23 @@ fn rehearse(boot: &str, target: &str, binary: &str) -> io::Result<()> {
     attempt
 }
 
-/// Linux 6.12 can clone overlay lower layers only from its own namespace.
-/// Stage under the root-only fixture directory, then release the staging
-/// mount before publishing anything at /nix/store.
-fn prepare(before: &Inventory, added: &Inventory) -> io::Result<Prepared> {
-    let device = fs::metadata("/dev/xvde")?.rdev();
-    let delta = StoreMount::open("/dev/xvdg", "/dev/xvdh")?;
-    let stage = tempfile::tempdir_in(".")?;
-    move_mount(
-        delta.tree(),
-        "",
-        CWD,
-        stage.path(),
-        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
-    )?;
-    let result = Prepared::new(device, before, &[(&delta, added)]);
-    drop(delta);
-    unmount(stage.path(), UnmountFlags::NOFOLLOW)?;
-    result
+const INDEX: &str = "/dev/xvdg";
+const DATA: &str = "/dev/xvdh";
+const DRY_RUN: &str = "dry-run";
+
+/// A second overlay must never share the upper and work directories of a
+/// live /etc. The lab still permits a dry activation in this configuration.
+fn require_safe_etc() -> io::Result<()> {
+    for line in fs::read_to_string("/proc/self/mountinfo")?.lines() {
+        if line.split_ascii_whitespace().nth(4) == Some("/etc")
+            && (line.contains("upperdir=") || line.contains("workdir="))
+        {
+            return Err(io::Error::other(
+                "writable /etc overlay requires guest restart",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Require the actual guest namespace and read-only Xen frontends.
@@ -111,10 +109,16 @@ fn main() -> io::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let test = match args.as_slice() {
         [] => None,
+        [arg] if arg == "--recover" || arg == "--pause" => None,
         [arg, name] if arg == "--test" && Path::new(name).file_name() == Some(name.as_ref()) => {
+            require_safe_etc()?;
             Some(name)
         }
-        _ => return Err(io::Error::other("expected no arguments or --test BINARY")),
+        _ => {
+            return Err(io::Error::other(
+                "expected no arguments or --test BINARY, --pause, --recover",
+            ));
+        }
     };
     if fs::read_link("/proc/self/ns/mnt")? != fs::read_link("/proc/1/ns/mnt")? {
         return Err(io::Error::other("wrong mount namespace"));
@@ -124,35 +128,60 @@ fn main() -> io::Result<()> {
             return Err(io::Error::other("writable device"));
         }
     }
+    let fixture = fs::File::open(".")?;
+    fixture.try_lock()?;
     let before = inventory("before")?;
     let added = inventory("added")?;
     let boot = system("boot", &before)?;
     let target = system("target", &added)?;
     selected(&boot)?;
     let start = Instant::now();
-    let prepared = prepare(&before, &added)?;
+    let device = fs::metadata("/dev/xvde")?.rdev();
+    let store = Store::open(device, before)?;
+    if args.first().is_some_and(|arg| arg == "--recover") {
+        // Only the dry-run interruption is recoverable here. Never guess which
+        // services are using a partially activated system.
+        if fs::read_to_string(DRY_RUN)? != target {
+            return Err(io::Error::other("no matching dry activation"));
+        }
+        let retired = match store.recover(INDEX, DATA, added)? {
+            Recovery::Staged(layer) => layer.detach()?,
+            Recovery::Withdrawn(retired) => retired,
+        };
+        retired.reclaim(INDEX, DATA)?;
+        fs::remove_file(DRY_RUN)?;
+        println!("recovered and reclaimed");
+        return selected(&boot);
+    }
+    if Path::new(DRY_RUN).try_exists()? {
+        return Err(io::Error::other("dry activation needs recovery"));
+    }
+    let count = added.len();
+    let layer = store.stage(StoreMount::open(INDEX, DATA)?, added)?;
+    if test.is_none() {
+        fs::write(DRY_RUN, &target)?;
+    }
     selected(&boot)?;
-    let switch = prepared.publish()?;
-    println!(
-        "published {} new paths in {:?}",
-        added.len(),
-        start.elapsed()
-    );
+    layer.publish()?;
+    println!("published {count} new paths in {:?}", start.elapsed());
     if let Some(binary) = test {
         rehearse(&boot, &target, binary)?;
-    } else {
-        let result = activate(&target, "dry-activate");
-        selected(&boot)?;
-        switch.rollback()?;
-        println!("restored boot mount");
-        return result;
+        // Ordinary guest processes have no private snapshot. A restored
+        // profile cannot rule out a future open by a surviving service.
+        println!("profile restored, retain both disks until guest shutdown");
+        return Ok(());
     }
-    match switch.rollback() {
-        Ok(()) => println!("restored boot mount"),
-        Err(error) if error.raw_os_error() == Some(rustix::io::Errno::BUSY.raw_os_error()) => {
-            println!("profile restored, store busy: retain both disks until guest shutdown");
+    let result = activate(&target, "dry-activate");
+    selected(&boot)?;
+    if args.first().is_some_and(|arg| arg == "--pause") {
+        result?;
+        println!("waiting for interruption");
+        loop {
+            std::thread::park();
         }
-        Err(error) => return Err(error),
     }
-    Ok(())
+    layer.detach()?.reclaim(INDEX, DATA)?;
+    fs::remove_file(DRY_RUN)?;
+    println!("reclaimed added objects");
+    result
 }

@@ -175,11 +175,11 @@ guest; it is separate from the reviewed deployment path.
 **Shared store experiment.** To isolate live store changes from the Xen and
 NixOS deployment paths, run `airlock-dev live-store-lab` on x86-64 NixOS.
 It boots two disposable Linux guests using the workstation's booted kernel,
-with no network or writable disks. Use a recent kernel with EROFS, OverlayFS
-and virtio PCI hotplug. The test uses the local Nix store for trusted package
-inputs. It needs QEMU, GNU tar, cpio, modprobe, module decompressors and
+with no network or writable disks. Use Linux 6.8 or newer with unique mount IDs,
+EROFS, OverlayFS and virtio PCI hotplug. The test uses the local Nix store
+for trusted package inputs. It needs QEMU, GNU tar, cpio, modprobe, module decompressors and
 `mkfs.erofs` with `--tar=i` support. Set `BUSYBOX` to a static BusyBox with
-`insmod` and install the `x86_64-unknown-linux-musl` Rust target. From the
+`insmod` and `unshare`, and install the `x86_64-unknown-linux-musl` Rust target. From the
 prepared development shell with `CARGO_TARGET_DIR` exported, run
 
 ```sh
@@ -198,15 +198,38 @@ Only `home` received the extra ripgrep disk pair. Holding an executable open
 blocked unmount. After release both guests recovered their boot mounts and
 confirmed removal of the added disks.
 
-This tests one additive transition in a single mount namespace per guest.
-The lab trusts its own images and checks object names. Real deployment must
-bind the contents and each attachment to the approved machine generation,
-activate and verify the guest system, and retain storage until dom0 confirms
-detachment. A busy mount requires deferring removal or restarting the VM.
-Restoring the old profile alone cannot revoke access to attached bytes.
+The lab now checks the original whole-store overlay before exercising a
+stable mount with one read-only bind per new object. The management alias,
+empty mountpoints and receipts live on a guest-private tmpfs. Each worker
+reopens the session using the expected boot device, both increment devices,
+the exact inventories and unique mount IDs. An ordinary mount ID was
+immediately recycled during reattachment testing. Never treat these
+boot-local receipts as proof of approval or content integrity.
 
-**Nested Xen profile rehearsal.** Two Cargo examples exercise one live
-change per boot on a disposable copy of a verified `qemu-lab` machine.
+Both guests kill workers halfway through publication and withdrawal,
+reconcile the actual mounts, then repeat the update using the same disks.
+A stale handle must fail even after reattachment. No profile may be selected
+during partial publication. Preserve both devices and restart normally if
+setup fails before the receipt is complete.
+
+A helper creates a private mount namespace and drops to UID 1000. It opens
+and closes the Firefox executable, waits for public withdrawal, then opens
+and runs it again. Both disks remain pinned. Even deleting the empty mountpoints early
+can invalidate those private mounts. Reclamation checks exclusive access
+to both block devices before removing anything. The kernel can protect an
+isolated reader, but an ordinary application can close all files and still
+need a dependency later. Leave the full increment available to unmanaged
+consumers until guest shutdown. A namespace can also pin unrelated layers.
+
+Use `--padding 2048` or `--padding 8192` to exercise extra files and
+directories. These add mount pressure without simulating package payloads.
+`AIRLOCK_LIVE_MOUNT` and `AIRLOCK_LIVE_WITHDRAW` time the second cycle.
+They exclude builds, approval, device hotplug, application launch, waiting
+for readers and final reclamation. The memory reading is a guest-wide
+change in MemAvailable since the first cycle, including caches.
+
+**Nested Xen profile rehearsal.** Two Cargo examples exercise one approved
+guest change on a disposable copy of a verified `qemu-lab` machine.
 The installed coordinator still uses its normal restart path. The examples
 add no privileged service, approval route or persistent guest selection.
 
@@ -239,18 +262,24 @@ cargo build --locked --manifest-path crates/Cargo.toml -p airlock-vm-init \
 3. Put the static guest example and the matching `before`, `added`, `boot`
    and `target` files in a private root-owned directory under guest `/run`.
    Run there with no arguments first. Check the dry activation plan and
-   restoration of the original mount. Run `live_store_switch --test hello`
-   as a transient system service in the same directory after the initiating
-   qrexec login ends. Choose a binary whose profile membership changes.
-   A temporary root login without a user bus caused NixOS user activation
-   to fail with exit 4 even though the system profile moved.
-4. Require two successful test activations, both expected system paths,
-   changed and restored package membership, unchanged VM and process
-   identities, and a healthy guest. On failure or a busy store, retain
-   both disks until normal guest shutdown. Check that Xen has released
-   them before removing the loop and calling `detach-blob-view` for the
-   target. Verify the removal receipt, restart the guest on its boot
-   disks and compare dom0 verification with the saved baseline.
+   reclamation of the added objects. The stable read-only root stays mounted.
+   To exercise interruption, start `live_store_switch --pause` in a transient
+   system service with this working directory. Wait for the interruption
+   marker, kill only that worker with SIGKILL and check the exit signal.
+   Run `live_store_switch --recover` in the same directory. It requires the
+   original profile, a matching dry-run marker and the matching store session.
+4. On a guest with a writable /etc overlay, stop at dry activation.
+   `live_store_switch --test BINARY` refuses that configuration. Elsewhere
+   use a transient system service after the initiating qrexec login ends.
+   Check both activations, package membership, guest health and process
+   identities. A temporary root login without a user bus previously caused
+   activation to exit 4 even though the profile moved. After a real activation
+   or an uncertain outcome, keep both devices attached until normal shutdown.
+5. After dry-run reclamation check the guest filesystem is gone and both Xen
+   frontends are unused. Detach only those extra devices. Verify both
+   backends disappeared and the mapper has zero users before releasing
+   the loop and calling `detach-blob-view`. Compare dom0 verification with
+   the original selection, observed guests and machine fingerprints.
 
 On 2026-12-24 the lab ran machine revision `ea18747b`. Dom0 prepared
 the two indexes in sequence, then both guests activated concurrently.
@@ -272,7 +301,7 @@ updates, plus a restart whenever access to old bytes must end immediately.
 
 **Live retirement investigation on 2026-12-25.** A disposable probe on
 the same machine revision tested where the storage lifetime belongs.
-The checked-in rehearsal above still uses the whole-store overlay.
+That investigation preceded the stable mount implementation above.
 
 Restoring a profile while that overlay was visible left PID 1 and the
 loop device for the restored `/etc` metadata using it. Changing the store
@@ -304,7 +333,7 @@ normal unmount until closed. Unchanged services kept using the stable root.
   [Closed](https://github.com/torvalds/linux/blob/v6.12/include/xen/interface/io/xenbus.h)
   before their Xenstore entries disappeared. NixOS also produced
   [OverlayFS upper and work directory reuse warnings](https://docs.kernel.org/filesystems/overlayfs.html)
-  during activation. Investigate those before enabling this path.
+  during activation. The current lab blocks that activation path.
 
 The experiment covered a return to the boot profile. It did not cover
 arbitrary overlapping updates, large closures or crash recovery. For a
@@ -312,6 +341,47 @@ production design, keep the entire outgoing increment pinned while any
 consumer needs it. A successful unmount alone cannot prove that an old
 application will never open another dependency by absolute path. Keep
 restart as the fallback for uncertain lifetimes and mandatory revocation.
+
+**Retirement and replay on 2026-12-25.** Four consecutive runs with
+Firefox 154.0.1 completed in two workstation QEMU guests. Only home
+received eight additional ripgrep paths. These samples ran alongside other tests and a nested Xen boot. The large fixture stresses object count.
+
+| Shared paths | Synthetic paths | Publication | Withdrawal |
+| ---: | ---: | ---: | ---: |
+| 313 | 0 | 6–9 ms | 2–3 ms |
+| 2,361 | 2,048 | 43–49 ms | 24–31 ms |
+| 8,505 | 8,192 | 164–175 ms | 74–88 ms |
+
+On a disposable copy of the nested Xen machine at `ea18747b`, both
+`usr-work` and `usr-home` recovered after SIGKILL following dry activation.
+Each guest repeated a dry activation with the same devices. Guest boot IDs,
+witness processes, qrexec agents and selected systems stayed unchanged.
+On a fresh copy, a second worker was denied while the first held the lock.
+Recovery succeeded after the lock holder was killed. The Xenbus warning
+recurred even though both sides reached Closed on all six disk removals.
+Check the state transition and actual release on every run.
+
+The nested machine ran its existing dom0 service. Holding one descriptor
+on the detached data mapper left the mapper open and the receipt retiring
+despite `removed=true`. Closing the descriptor let the kernel remove the
+mapper. A subsequent detach then released the runtime pin. Both lab copies
+matched the original machine verification afterwards.
+
+The updated storage service distinguishes `released` from `removed`.
+Require `released=true` for completion, including retries. A removal request
+alone can be deferred. Pool collection now preserves the committed manifest
+needed to derive the exact mapper name until detach or recovery clears its
+receipt. The native tests reproduce the deferred removal and absence cases.
+
+**Deployment boundary.** The verified deployment and rollback plans still
+restart changed guests. The writable NixOS /etc overlay can reuse live upper
+and work directories during activation. Guests also write account and DNS
+files there. Before live activation, establish safe ownership of those writes
+and of all readers, including services started outside the application
+launcher. A live plan must also bind the incremental devices and guest
+completion evidence to the approved machine transaction. The dry-run marker
+cannot recover an interrupted real activation. Keep restart for uncertain
+consumers, changes in authority and mandatory revocation.
 
 **Deployment observations on 2026-12-23** used disposable QEMU/KVM labs with
 8 vCPUs and 32 GiB of RAM. These are individual runs. Repeat them on the

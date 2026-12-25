@@ -31,6 +31,9 @@ pub(crate) struct Options {
     /// Additional --version probe whose package must be absent from work.
     #[arg(long)]
     home_only: PathBuf,
+    /// Add empty synthetic objects to measure per-mount overhead separately from package size.
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=8192))]
+    padding: u16,
     /// EROFS index builder with external tar data support.
     #[arg(long, default_value = "mkfs.erofs")]
     mkfs: PathBuf,
@@ -92,7 +95,7 @@ pub(crate) fn run(mut options: Options) -> Result<u8> {
         .find(|p| p.join("bin/bash").is_file())
         .context("choose a package with bash in its closure")?;
     let base = closure(&shell)?;
-    let added = &all - &base;
+    let mut added = &all - &base;
     ensure!(
         added.iter().any(|name| package.ends_with(name)),
         "probe must be in the increment"
@@ -104,8 +107,10 @@ pub(crate) fn run(mut options: Options) -> Result<u8> {
         .prefix("live-store-")
         .tempdir_in(scratch)?;
     let root = directory.path();
-    images::index(root, &options.mkfs, "delta", &added, None)?;
-    images::index(root, &options.mkfs, "extra", &private, None)?;
+    let padding = images::padding(root, options.padding)?;
+    images::index(root, &options.mkfs, "delta", &added, &padding)?;
+    added.extend(padding);
+    images::index(root, &options.mkfs, "extra", &private, &Paths::new())?;
     let init = images::initramfs(root, &options, &shell.join("bin/bash"), &added)?;
     let mut guests = Vec::new();
     let empty = Paths::new();
@@ -139,7 +144,8 @@ pub(crate) fn run(mut options: Options) -> Result<u8> {
         guest.wait_for("AIRLOCK_LIVE_PASS")?;
     }
     println!(
-        "Verified both guests with a shared read-only increment ({count} objects)",
+        "Verified both guests with a shared read-only increment ({count} objects, {padding} synthetic)",
+        padding = options.padding,
         count = added.len()
     );
     Ok(0)
