@@ -5,6 +5,9 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
+/// Reserved buildEnv name for the single independent application root in a personal VM.
+pub const APPLICATIONS: &str = "airlock-applications-v1";
+
 /// A top-level Nix store object, such as a built system or closure.
 ///
 /// The path contains a 32-character Nix base32 hash and a nonempty store name.
@@ -20,6 +23,13 @@ pub struct StorePath(
 );
 
 impl StorePath {
+    /// Identify the reserved profile name within an already authenticated inventory.
+    pub fn is_applications(&self) -> bool {
+        self.as_str()
+            .split_once('-')
+            .is_some_and(|(_, name)| name == APPLICATIONS)
+    }
+
     /// Borrow the validated object-root spelling without resolving or reading it.
     pub fn as_str(&self) -> &str {
         &self.0

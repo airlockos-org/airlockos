@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 mod catalog;
 
+mod applications;
+
 mod desktop;
 
 mod clipboard;
@@ -38,6 +40,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Select the personal VM's immutable application profile before starting Qubes services.
+    ApplicationsBoot,
     /// Follow the assigned GUI domain's read-only desktop preferences.
     #[cfg(feature = "desktop-preferences")]
     Preferences(airlock_vm_service::preferences::Request),
@@ -125,6 +129,7 @@ fn run(args: Args) -> Result<()> {
         #[cfg(feature = "desktop-preferences")]
         Action::Preferences(request) => airlock_vm_service::preferences::execute(request)?,
         Action::Clipboard(args) => clipboard::run(args)?,
+        Action::ApplicationsBoot => applications::boot()?,
         Action::BootHealth(request) => boot_health::execute(request)?,
         Action::Diagnostics(request) => diagnostics::execute(request),
         Action::Desktop(request) => desktop::execute(request)?,

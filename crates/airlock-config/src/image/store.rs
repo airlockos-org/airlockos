@@ -98,10 +98,15 @@ pub(crate) fn prepared(
             }))
             .call(sources),
     );
-    let systems = NixValue::builtin("map")
-        .call(NixValue::function(|entry| {
-            entry.select("configuration.config.system.build.toplevel")
-        }))
+    let runtime_roots = NixValue::function(|entry| {
+        let build = entry.select("configuration.config.system.build");
+        NixValue::concat_lists([
+            NixValue::list([build.clone().select("toplevel")]),
+            build.attr_or("airlockApplicationRoots", NixValue::list([])),
+        ])
+    });
+    let systems = NixValue::builtin("concatMap")
+        .call(runtime_roots.clone())
         .call(NixValue::builtin("attrValues").call(entries.clone()));
     let roots = lib.clone().select("unique").call(NixValue::concat_lists([
         systems.clone(),
@@ -152,7 +157,7 @@ pub(crate) fn prepared(
     let guest_closures = NixValue::builtin("map")
         .call(NixValue::function(|entry| {
             pkgs.clone().select("closureInfo").call(nix_record! {
-                "rootPaths": NixValue::list([entry.select("configuration.config.system.build.toplevel")]),
+                "rootPaths": runtime_roots.clone().call(entry),
             })
         }))
         .call(NixValue::builtin("attrValues").call(entries.clone()));

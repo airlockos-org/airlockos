@@ -109,6 +109,7 @@ pub(super) fn fixture(build: &Build) -> NixValue {
         .boot_manifest(
             "input-test".into(),
             NixValue::list([root.clone()]),
+            NixValue::list([]),
             "/nix/store".into(),
             "/nix/store".into(),
         );

@@ -127,7 +127,7 @@ impl Images<'_> {
         device: NixValue,
         mountpoint: NixValue,
     ) -> Package {
-        self.closure_manifest(name, roots, device, mountpoint, false)
+        self.closure_manifest(name, roots, device, mountpoint, None)
     }
 
     /// Verify installed boot commands against the exact VM closure before publishing its manifest.
@@ -135,10 +135,11 @@ impl Images<'_> {
         &self,
         name: NixValue,
         roots: NixValue,
+        applications: NixValue,
         device: NixValue,
         mountpoint: NixValue,
     ) -> Package {
-        self.closure_manifest(name, roots, device, mountpoint, true)
+        self.closure_manifest(name, roots, device, mountpoint, Some(applications))
     }
 
     /// Generic payload closures contain data roots; only boot closures contain NixOS systems to inspect.
@@ -148,7 +149,7 @@ impl Images<'_> {
         roots: NixValue,
         device: NixValue,
         mountpoint: NixValue,
-        boot: bool,
+        applications: Option<NixValue>,
     ) -> Package {
         let native = Application::PrepareBoot.build(self.pkgs, self.workspace);
         let launcher = Application::Launcher.build(self.pkgs, self.workspace);
@@ -156,11 +157,18 @@ impl Images<'_> {
             self.pkgs,
             NixValue::list([native.as_expression(), launcher.as_expression()]),
         );
+        // Only NixOS systems have an init to preflight. Independent profiles still
+        // participate in the same exact closure, transfer and generation digest.
+        let boot = applications.is_some();
+        let inventory = match applications {
+            Some(extra) => NixValue::concat_lists([roots.clone(), extra]),
+            None => roots.clone(),
+        };
         let closure = self
             .pkgs
             .clone()
             .select("closureInfo")
-            .call(nix_record! { "rootPaths": roots.clone() });
+            .call(nix_record! { "rootPaths": inventory });
         let root_paths = NixValue::builtin("map")
             .call(NixValue::builtin("toString"))
             .call(roots);

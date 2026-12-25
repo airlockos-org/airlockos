@@ -464,7 +464,7 @@ fn domain_outputs(
             sources,
             pkgs,
             request,
-            configuration.clone().select("config.system.build.toplevel"),
+            configuration.clone().select("config.system.build"),
         );
         let artifacts = airlock_build::crate_graph::artifacts(
             pkgs,
@@ -501,7 +501,7 @@ fn boot_images(
     sources: &Sources,
     pkgs: &NixValue,
     request: &NixValue,
-    system: NixValue,
+    build: NixValue,
 ) -> BootImages {
     let images = Images {
         pkgs,
@@ -511,7 +511,8 @@ fn boot_images(
     let manifest = images
         .boot_manifest(
             request.clone().select("storeArtifactName"),
-            NixValue::list([system]),
+            NixValue::list([build.clone().select("toplevel")]),
+            build.attr_or("airlockApplicationRoots", NixValue::list([])),
             request.clone().select("storeDevice"),
             "/nix/store".into(),
         )
@@ -523,8 +524,9 @@ fn boot_images(
 /// Keeping this outside the runtime closure avoids a dependency cycle through the system itself.
 fn guest_artifacts(sources: &Sources, pkgs: &NixValue, request: &NixValue) -> NixValue {
     ContextualModule::new(|context| {
-        let system = context.config.select("system.build.toplevel");
-        let BootImages {root, manifest:closure} = boot_images(sources,pkgs,request,system.clone());
+        let build = context.config.select("system.build");
+        let system = build.clone().select("toplevel");
+        let BootImages {root, manifest:closure} = boot_images(sources,pkgs,request,build);
         let manifest = pkgs.clone().select("writeText").call("airlock-guest-artifacts.json")
             .call(NixValue::builtin("toJSON").call(nix_record! {
                 "domain": request.clone().select("name"),
