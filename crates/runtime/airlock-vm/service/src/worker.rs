@@ -104,6 +104,17 @@ enum Source {
 
 #[derive(Subcommand)]
 enum BuildAction {
+    /// Build a personal application profile offline without admitting any artifacts.
+    Applications {
+        /// Machine family selecting the guest configuration.
+        profile: String,
+        /// Personal VM whose application profile is requested.
+        target: GuestName,
+        /// Expected source commit before any candidate evaluation.
+        revision: GitRevision,
+        /// Expected dependency lock digest for the same checkout.
+        lock_hash: LockHash,
+    },
     /// Evaluate and assemble the selected machine family without activating it.
     Machine {
         /// Installed release family selected by the checked controller.
@@ -171,6 +182,21 @@ fn private(path: &Path) -> Result<()> {
 
 fn build(request: &Request, action: &BuildAction) -> Result<()> {
     let (offline, installable, target) = match action {
+        BuildAction::Applications {
+            profile,
+            target,
+            revision,
+            lock_hash,
+        } => {
+            let source = SourceIdentity {
+                revision: revision.clone(),
+                lock_hash: lock_hash.clone(),
+            };
+            let output =
+                build::application_profile(request, profile.clone().try_into()?, target, &source)?;
+            println!("{output}");
+            return Ok(());
+        }
         BuildAction::Machine {
             profile,
             revision,

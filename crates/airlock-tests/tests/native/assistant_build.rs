@@ -279,6 +279,65 @@ fn assistant_offline_build_binds_input_lock() -> Result<()> {
     Ok(())
 }
 
+/// The offline application operation only realizes the selected personal profile.
+/// Neither a source mismatch nor a non-personal target may reach evaluation.
+#[test]
+fn offline_application_job_returns_one_profile_without_admission() -> Result<()> {
+    let source = Repository::new()?;
+    let machine = source.root.join("airlock-machine");
+    let mut peers = Peers::new()?;
+    setup(&mut peers, "", &machine)?;
+    let revision = git(&machine, &["rev-parse", "HEAD"])?;
+    let hash = format!(
+        "{hash:x}",
+        hash = Sha256::digest(fs::read(machine.join("flake.lock"))?)
+    );
+    let input = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-source";
+    fs::create_dir_all(peers.path("store").join(input.trim_start_matches('/')))?;
+    fs::write(
+        peers.path("inputs.json"),
+        serde_json::to_vec(&json!({
+            "schema": "airlock.sys-agent-offline-inputs.v1", "lock_hash": hash,
+            "inputs": {"nixpkgs": input}
+        }))?,
+    )?;
+    let drv = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-applications.drv";
+    let output = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-airlock-applications-v1";
+    peers.rules("airlock-config-nix", json!([
+        {"contains":"metadata"},
+        {"contains":"path:/prepared-machine#nixosConfigurations.airlock-qemu-lab-domain-usr-home.config.system.build.airlockApplicationRoots","stdout":drv},
+        {"contains":format!("{drv}^out"),"stdout":json!([{"outputs":{"out":output}}]).to_string()}
+    ]))?;
+    let run = |target: &str, commit: &str| {
+        let mut command = command(&peers)?;
+        command
+            .args(["build", "applications", "qemu-lab", target, commit, &hash])
+            .env("AIRLOCK_MACHINE_REPO", &machine);
+        common::run(&mut command, None)
+    };
+    assert!(!run("sys-ctrl", &revision)?.status.success());
+    assert!(!run("usr-home", &"a".repeat(40))?.status.success());
+    assert!(peers.calls()?.is_empty());
+    assert_eq!(
+        String::from_utf8(run("usr-home", &revision)?.checked()?)?.trim(),
+        output
+    );
+    for call in peers
+        .calls()?
+        .iter()
+        .filter(|c| c["command"] == "airlock-config-nix")
+    {
+        assert!(
+            call["args"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("--offline"))
+        );
+    }
+    assert!(!peers.path("unexpected-send").exists());
+    Ok(())
+}
+
 /// The native store adapter preserves explicit overrides but refuses implicit fallback from a worker's pinned store.
 #[test]
 fn native_worker_store_selection_preserves_pinned_boundary() -> Result<()> {

@@ -3,8 +3,11 @@ use super::{Request, applications, private, read, source::clean, text};
 use airlock_nix_core::{
     build_cache::OfflineInputs,
     flake_lock::FlakeLock,
-    identity::{GitRevision, SourceIdentity},
-    runtime::{nix_build_output, progress},
+    identity::{GitRevision, GuestName, SourceIdentity},
+    runtime::{
+        nix_build_output, nix_single_build_output, progress,
+        protocol::{deployment::ReleaseProfile, identity},
+    },
     store_path::{StoreArtifact, StorePath},
 };
 use anyhow::{Context, Result, ensure};
@@ -354,4 +357,56 @@ impl Prepared {
         )?;
         nix_build_output(results.as_bytes()).context("worker system build output")
     }
+}
+
+/// Evaluate exactly one application derivation, without reconstructing boot
+/// disks. Nix exposes the roots as a list, not as a flake attribute set.
+pub(super) fn application_profile(
+    request: &Request,
+    profile: ReleaseProfile,
+    target: &GuestName,
+    source: &SourceIdentity,
+) -> Result<StorePath> {
+    ensure!(
+        matches!(target.as_str(), "usr-home" | "usr-work"),
+        "expected a personal VM"
+    );
+    let prefix = match profile {
+        ReleaseProfile::QemuLab => "airlock-qemu-lab-domain",
+        ReleaseProfile::UsbLab => "airlock-domain",
+    };
+    let prepared = preflight(request, true, Some(source))?;
+    let roots = format!(
+        "{flake}#nixosConfigurations.{prefix}-{target}.config.system.build.airlockApplicationRoots",
+        flake = prepared.source
+    );
+    let drv: StorePath = text(nix("eval", &prepared, true).arg(roots).args([
+        "--raw",
+        "--apply",
+        "roots: assert builtins.length roots == 1; (builtins.head roots).drvPath",
+    ]))?
+    .parse()?;
+    ensure!(
+        drv.as_str().ends_with(".drv"),
+        "expected an application derivation"
+    );
+    let results = text(
+        Command::new("airlock-config-nix")
+            .args([
+                "--extra-experimental-features",
+                "nix-command",
+                "build",
+                "--offline",
+                "--no-link",
+                "--json",
+            ])
+            .arg(format!("{drv}^out")),
+    )?;
+    let profile = nix_single_build_output(results.as_bytes())?;
+    ensure!(profile.is_applications(), "unexpected application profile");
+    ensure!(
+        &identity(&request.repo)? == source,
+        "worker checkout changed during build"
+    );
+    Ok(profile)
 }
