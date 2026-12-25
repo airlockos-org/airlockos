@@ -55,6 +55,12 @@ pub(super) fn guest_sources(
 
     let mut updated = before.clone();
     updated.update_linux_sources(info)?;
+    // An application-only update retains the NixOS system and root but
+    // selects a new store. A different receipt alone is never a change.
+    anyhow::ensure!(
+        updated.backend != before.backend,
+        "admitted guest software is already selected"
+    );
     let backend = updated.backend.nixos()?;
     let edit = GuestEdit {
         backend: LinuxSources {
@@ -221,7 +227,7 @@ mod tests {
                 "blobDevice":"/dev/xvdf","viewBackend":"erofs-objectmap"}
             }
         },"untouched":{"vendor":null}}});
-        let info: GenerationInfo = serde_json::from_value(json!({
+        let mut info: GenerationInfo = serde_json::from_value(json!({
             "schema":"airlock.closure-store.generation-info.v1", "status":"passed",
             "domain":"usr-home-runtime-store", "generation":1, "manifest":"/pool/generation.json",
             "system":new_system,"root_source":new_root,"closure_source":new_store,"kernel_name":"linux",
@@ -240,6 +246,14 @@ mod tests {
             guest_sources(&original, &"usr-home".parse()?, &before, &info)?,
             expected
         );
+        let name = "usr-home".parse()?;
+        info.system = before.backend.system.source.clone();
+        info.root_source = before.backend.nixos()?.root.source.clone();
+        let mut only_store = original.clone();
+        only_store["domains"]["usr-home"]["backend"]["store"]["source"] = json!(new_store);
+        assert_eq!(guest_sources(&original, &name, &before, &info)?, only_store);
+        info.closure_source = before.backend.nixos()?.store.source.clone();
+        assert!(guest_sources(&original, &name, &before, &info).is_err());
         Ok(())
     }
 }

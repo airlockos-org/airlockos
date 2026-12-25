@@ -321,19 +321,13 @@ impl Coordinator {
             .domains
             .get(name)
             .context("receipt target is not declared")?;
-        ensure!(
-            before.backend.system.source != info.system
-                || before.backend.nixos()?.root.source != info.root_source,
-            "admitted guest system is already selected"
-        );
+        let topology =
+            super::topology_edit::guest_sources(baseline.topology_document(), name, before, info)?;
         let account = self
             .store()
             .guest_account(name, generation, &info.system)
             .with_context(|| format!("reading {name}'s admitted primary account"))?;
         check_update_account(name, before, &account)?;
-        let topology =
-            super::topology_edit::guest_sources(baseline.topology_document(), name, before, info)?;
-
         let mut manifest = baseline.manifest.clone();
         manifest.host_repair = None;
         if let Ok(program) = std::env::var("AIRLOCK_DOM0_SERVICE") {
