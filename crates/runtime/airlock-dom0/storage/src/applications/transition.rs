@@ -30,6 +30,8 @@ pub struct Pending<'a> {
     update: &'a Update<'a>,
     // Exact reservation checked again when committing the new selection.
     session: Session,
+    // Existing or newly reserved physical generation backing the target.
+    covering: GenerationId,
     // Existing and new immutable pairs in slot order.
     disks: Vec<Disk>,
     // Frozen boot and generation inventories, in the same order.
@@ -95,12 +97,45 @@ fn admitted(root: &Path, guest: &GuestName, selection: &Selection) -> Result<Opt
 
 /// A proposed update has no effect on the pool until checked execution requests it.
 struct Proposal {
+    // New reservations require an unoccupied pair of Xen frontends.
+    slots: Slots,
     // Either the pre-existing pins or a new reservation based on the running pair.
     session: Session,
+    // A new deployment may re-admit an identical application inventory.
+    covering: GenerationId,
     // Only known profile roots are eligible.
     previous: StorePath,
     // The target cannot be supplied by the guest.
     next: StorePath,
+}
+
+/// A generation number identifies an admission, not necessarily new objects.
+/// This cheap comparison only proposes a slot. Execution verifies every byte
+/// identity against the authenticated mapper before reusing the disk.
+fn reserve(
+    root: &Path,
+    session: &mut Session,
+    target: GenerationId,
+) -> Result<Option<GenerationId>> {
+    if session.boot == target || session.layers.contains(&target) {
+        return Ok(Some(target));
+    }
+    let paths = |id: GenerationId| {
+        let manifest = records::load_generation(root, &session.domain, id.get())?;
+        let mut names = manifest
+            .store
+            .paths
+            .context("missing application inventory")?;
+        names.sort_unstable();
+        Ok::<_, anyhow::Error>(names)
+    };
+    let expected = paths(target)?;
+    for id in std::iter::once(session.boot).chain(session.layers.iter().copied()) {
+        if paths(id)? == expected {
+            return Ok(Some(id));
+        }
+    }
+    Ok(session.reserve(target).then_some(target))
 }
 
 /// Preflight and execution share conservative fallback decisions.
@@ -120,40 +155,70 @@ fn proposal(root: &Path, a: &Selection, b: &Selection) -> Result<Option<Proposal
     let old = GenerationId::try_from(a.generation)?;
     let target = GenerationId::try_from(b.generation)?;
     let mut session = Session::read(root, &domain)?.unwrap_or(Session {
+        host: host_boot()?,
         domain,
         configured: old,
         boot: old,
         selected: old,
+        covering: old,
         layers: Vec::new(),
     });
     if ![old, target].contains(&session.selected)
         || ![Some(a.generation), Some(b.generation)]
             .contains(&records::current(root, &session.domain)?)
-        || !session.reserve(target)
     {
         return Ok(None);
     }
     session.running(root)?;
+    let count = session.layers.len();
+    let Some(covering) = reserve(root, &mut session, target)? else {
+        return Ok(None);
+    };
     Ok(Some(Proposal {
+        slots: if count == session.layers.len() {
+            Slots::Reserved
+        } else {
+            Slots::New(APPLICATION_DISKS[count])
+        },
         session,
+        covering,
         previous,
         next,
     }))
 }
 
+/// Xen preflight for an otherwise eligible application update.
+pub enum Slots {
+    /// Existing bindings will be checked individually during activation.
+    Reserved,
+    /// Both newly proposed frontends must be free before approving a live plan.
+    New((&'static str, &'static str)),
+}
+
 /// Only an observed running pair with enough spare slots may skip shutdown.
-pub fn available(a: &Selection, b: &Selection) -> Result<bool> {
+pub fn available(a: &Selection, b: &Selection) -> Result<Option<Slots>> {
     let root = Path::new(POOL);
     let _guard = fs::PoolLock::acquire(&root.join("admission.lock"))?;
-    Ok(proposal(root, a, b)?.is_some())
+    Ok(proposal(root, a, b)?.map(|p| p.slots))
 }
 
 /// Bind every overlapping object by byte digest and length, regardless of its
 /// physical location after compaction. Each layer must add its own objects.
-fn inventories(root: &Path, session: &Session, system: &str) -> Result<Vec<InventoryHash>> {
+fn inventories(
+    root: &Path,
+    session: &Session,
+    system: &str,
+    target: GenerationId,
+    covering: GenerationId,
+) -> Result<Vec<InventoryHash>> {
     let mut common = BTreeMap::new();
     let mut hashes = Vec::new();
-    for id in std::iter::once(&session.boot).chain(&session.layers) {
+    let mut covered = None;
+    let alias = (target != covering).then_some(&target);
+    for id in std::iter::once(&session.boot)
+        .chain(&session.layers)
+        .chain(alias)
+    {
         let manifest = records::load_generation(root, &session.domain, id.get())?;
         ensure!(
             manifest.system.as_str() == system,
@@ -174,8 +239,19 @@ fn inventories(root: &Path, session: &Session, system: &str) -> Result<Vec<Inven
             );
             names.insert(object.object.clone());
         }
-        ensure!(count < common.len(), "redundant application layer");
-        hashes.push(InventoryHash::of(&names));
+        let inventory = InventoryHash::of(&names);
+        if Some(id) == alias {
+            ensure!(
+                count == common.len() && covered == Some(inventory),
+                "application alias differs"
+            );
+        } else {
+            ensure!(count < common.len(), "redundant application layer");
+            if *id == covering {
+                covered = Some(inventory.clone());
+            }
+            hashes.push(inventory);
+        }
     }
     Ok(hashes)
 }
@@ -202,11 +278,19 @@ pub fn prepare<'a>(update: &'a Update<'a>) -> Result<Pending<'a>> {
     let _guard = fs::PoolLock::acquire(&root.join("admission.lock"))?;
     let (a, b) = update.pair();
     let Proposal {
+        slots: _,
         session,
+        covering,
         previous,
         next,
     } = proposal(root, a, b)?.context("application selection no longer eligible")?;
-    let inventories = inventories(root, &session, &a.system)?;
+    let inventories = inventories(
+        root,
+        &session,
+        &a.system,
+        b.generation.try_into()?,
+        covering,
+    )?;
     crate::domain::application_receipt(
         root,
         a.domain.parse()?,
@@ -229,6 +313,7 @@ pub fn prepare<'a>(update: &'a Update<'a>) -> Result<Pending<'a>> {
     Ok(Pending {
         update,
         session,
+        covering,
         disks,
         inventories,
         previous,
@@ -270,6 +355,7 @@ impl Pending<'_> {
         );
         self.session.running(root)?;
         self.session.selected = GenerationId::try_from(next.generation)?;
+        self.session.covering = self.covering;
         let receipt = crate::domain::application_receipt(
             root,
             next.domain.parse()?,

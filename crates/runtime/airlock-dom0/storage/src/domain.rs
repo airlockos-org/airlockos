@@ -392,6 +392,11 @@ pub(super) fn ensure(args: &Ensure, daemon: DaemonCommand) -> Result<InstalledSt
             admission
         };
         vm.matches(&shared_configs(target, declared, None)?)
+            && (vm.running
+                || !crate::applications::needs_reconciliation(
+                    &target.pool_root,
+                    &runtime_namespace(target.domain.as_str()),
+                )?)
     } else {
         false
     };

@@ -115,6 +115,11 @@ impl Inventory {
         Ok(Self(disks))
     }
 
+    /// The whole pair must be free. Unknown disk kinds still occupy their slots.
+    pub(super) fn vacant(&self, (index, data): (&str, &str)) -> bool {
+        !self.0.contains_key(index) && !self.0.contains_key(data)
+    }
+
     /// False means vacant. A conflict always aborts the operation.
     pub(super) fn attached(&self, slot: &str, path: &Path) -> Result<bool> {
         let Some(actual) = self.0.get(slot) else {
@@ -140,6 +145,9 @@ mod tests {
         let xml = format!("<domain id='8'><name>usr-home</name><devices>{disk}</devices></domain>");
         let read = |s: &str| Inventory::read(s, "usr-home", NonZeroU32::new(8).unwrap());
         assert!(read(&xml)?.attached("xvdg", path)?);
+        assert!(!read(&xml)?.vacant(("xvdg", "xvdh")));
+        assert!(!read(&xml)?.vacant(("xvdi", "xvdg")));
+        assert!(read(&xml)?.vacant(("xvdi", "xvdj")));
         assert!(!read(&xml)?.attached("xvdh", path)?);
         assert!(read(&xml.replace("id='8'", "id='9'")).is_err());
         assert!(

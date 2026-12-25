@@ -8,7 +8,7 @@ use crate::{
     views,
 };
 use airlock_machine_core::model::APPLICATION_DISKS;
-use airlock_nix_core::identity::GenerationId;
+use airlock_nix_core::identity::{BootId, GenerationId};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,12 +22,14 @@ const LAYER: &str = "applications-layer";
 
 mod transition;
 
-pub use transition::{Disk, Pending, available, prepare, selected_profile};
+pub use transition::{Disk, Pending, Slots, available, prepare, selected_profile};
 
 /// One guest's durable disk ownership. The two Qubes callbacks can arrive in either order.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Session {
+    // A host restart destroys all guest instances, even without Stop callbacks.
+    host: BootId,
     // Runtime namespace, also bound to the record's physical location.
     domain: String,
     // Pair named in the immutable Qubes volume declarations.
@@ -36,8 +38,17 @@ struct Session {
     boot: GenerationId,
     // Logical software selection. Becomes the boot pair after both volumes stop.
     selected: GenerationId,
+    // Physical generation with the same authenticated objects as selected.
+    covering: GenerationId,
     // Assignment order is the Xen slot order, including interrupted attachments.
     layers: Vec<GenerationId>,
+}
+
+/// Dom0's own boot identity is independent of the guest and Qubes volume state.
+fn host_boot() -> Result<BootId> {
+    Ok(std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+        .trim()
+        .parse()?)
 }
 
 /// Restrict resolution to runtime pairs in personal VMs. Other Qubes pools
@@ -80,7 +91,9 @@ impl Session {
                 && self.layers.len() <= APPLICATION_DISKS.len()
                 && self.layers.len() == distinct.len()
                 && !distinct.contains(&self.boot)
-                && (self.selected == self.boot || distinct.contains(&self.selected)),
+                && (self.covering == self.boot || distinct.contains(&self.covering))
+                && (self.selected == self.covering
+                    || (self.selected != self.boot && !distinct.contains(&self.selected))),
             "invalid application disk ownership for {domain}"
         );
         Ok(())
@@ -106,7 +119,9 @@ impl Session {
     /// A running guest must still own both physical boot volumes.
     fn running(&self, root: &Path) -> Result<()> {
         ensure!(
-            self.pinned(root, self.boot, "store")? && self.pinned(root, self.boot, "store-data")?,
+            self.host == host_boot()?
+                && self.pinned(root, self.boot, "store")?
+                && self.pinned(root, self.boot, "store-data")?,
             "missing boot volume pins for {}",
             self.domain
         );
@@ -126,20 +141,48 @@ impl Session {
         true
     }
 
+    /// A new dom0 boot or an independently confirmed halt permits replaying
+    /// missed Stop callbacks. No guest-supplied identity can trigger retirement.
+    fn release_boot(&mut self, root: &Path, host: BootId) -> Result<()> {
+        self.detach(root, self.boot)?;
+        for name in ["store", "store-data"] {
+            records::running(root, &self.domain, self.boot.get(), name, false)?;
+        }
+        self.host = host;
+        self.collapse(root)
+    }
+
+    /// Mapper removal also checks physical references held beyond the session.
+    fn detach(&self, root: &Path, generation: GenerationId) -> Result<()> {
+        let manifest = records::load_generation(root, &self.domain, generation.get())?;
+        if views::has_receipt(root, &manifest)? {
+            views::detach_generation(root, &self.domain, generation.get())?;
+        }
+        Ok(())
+    }
+
     /// Keep the old application disks and delayed readers pinned until both boot
     /// volumes are gone. Deferred mapper removal retains independent physical pins.
     fn collapse(&mut self, root: &Path) -> Result<()> {
         for layer in &self.layers {
-            let manifest = records::load_generation(root, &self.domain, layer.get())?;
-            if views::has_receipt(root, &manifest)? {
-                views::detach_generation(root, &self.domain, layer.get())?;
-            }
+            self.detach(root, *layer)?;
             records::running(root, &self.domain, layer.get(), LAYER, false)?;
         }
         self.layers.clear();
         self.boot = self.selected;
+        self.covering = self.selected;
         self.save(root)
     }
+}
+
+/// Even a rollback to the original XML requires halted reconciliation if
+/// a live override is still present. Recheck under both locks during install.
+pub(crate) fn needs_reconciliation(root: &Path, domain: &str) -> Result<bool> {
+    if !personal(domain) {
+        return Ok(false);
+    }
+    let _guard = fs::PoolLock::acquire(&root.join("admission.lock"))?;
+    Ok(Session::read(root, domain)?.is_some())
 }
 
 /// Bind configuration evidence to both the logical selection and Qubes' still
@@ -176,7 +219,7 @@ pub(crate) fn resolve(request: &mut LifecycleRequest) -> Result<()> {
         return Ok(());
     }
     let root = &request.root;
-    let Some(session) = Session::read(root, &identity.domain)? else {
+    let Some(mut session) = Session::read(root, &identity.domain)? else {
         return Ok(());
     };
     ensure!(
@@ -190,13 +233,43 @@ pub(crate) fn resolve(request: &mut LifecycleRequest) -> Result<()> {
             "incomplete application selection"
         );
     }
+    let host = host_boot()?;
+    if session.host != host {
+        session.release_boot(root, host)?;
+    }
+    let declared = generations::load(root, root, &identity.domain, session.configured.get())?;
     let receipt = generations::load(root, root, &identity.domain, session.boot.get())?;
     identity.generation = NonZeroU64::new(session.boot.get()).context("invalid boot identity")?;
     let definition = &mut request.definition;
+    ensure!(
+        definition.manifest_path.as_ref() == Some(&declared.manifest),
+        "unexpected application volume manifest"
+    );
     definition.manifest_path = Some(receipt.manifest);
     match (request.name.as_str(), definition.view_kind) {
-        ("store", ViewKind::MetadataImage) => definition.view_path = Some(receipt.metadata_image),
+        ("store", ViewKind::MetadataImage) => {
+            // Qubes retains the last resolved path in memory until stop. Its
+            // persisted XML and the manifest must still name the declaration.
+            ensure!(
+                definition.blob_map_path.is_none()
+                    && definition.blob_logical_size.is_none()
+                    && matches!(definition.view_path.as_ref(), Some(path)
+                        if path == &declared.metadata_image || path == &receipt.metadata_image),
+                "unexpected application metadata volume"
+            );
+            definition.view_path = Some(if matches!(request.action, Action::Stop) {
+                declared.metadata_image
+            } else {
+                receipt.metadata_image
+            });
+        }
         ("store-data", ViewKind::ErofsBlobMap) => {
+            ensure!(
+                definition.blob_map_path.as_ref() == Some(&declared.blob_map)
+                    && definition.blob_logical_size.map(NonZeroU64::get)
+                        == Some(declared.blob_logical_size),
+                "unexpected application data volume"
+            );
             definition.blob_map_path = Some(receipt.blob_map);
             definition.blob_logical_size = NonZeroU64::new(receipt.blob_logical_size);
         }
@@ -220,7 +293,7 @@ pub(crate) fn stopped(root: &Path, domain: &str) -> Result<()> {
 /// Caller has rechecked that the VM is halted under the database and pool locks.
 pub(crate) fn offline(root: &Path, domain: &str) -> Result<()> {
     if let Some(mut session) = Session::read(root, domain)? {
-        session.collapse(root)?;
+        session.release_boot(root, host_boot()?)?;
         let path = Session::path(root, domain)?;
         std::fs::remove_file(&path)?;
         fs::sync_dir(
@@ -247,10 +320,12 @@ mod tests {
         let root = tempfile::tempdir()?;
         let domain = "usr-home-runtime-store";
         let mut s = Session {
+            host: host_boot()?,
             domain: domain.into(),
             configured: generation(1),
             boot: generation(1),
             selected: generation(1),
+            covering: generation(1),
             layers: vec![],
         };
         std::fs::create_dir_all(root.path().join("domains").join(domain))?;
@@ -258,6 +333,7 @@ mod tests {
             let next = generation(i as u64 + 2);
             assert!(s.reserve(next));
             s.selected = next;
+            s.covering = next;
             s.save(root.path())?;
             assert_eq!(Session::read(root.path(), domain)?, Some(s.clone()));
         }
@@ -268,8 +344,12 @@ mod tests {
         assert!(s.validate("usr-work-runtime-store").is_err());
         assert!(s.running(root.path()).is_err());
         s.selected = generation(99);
+        s.covering = s.boot;
+        s.validate(domain)?;
+        s.covering = generation(100);
         assert!(s.validate(domain).is_err());
         s.selected = s.boot;
+        s.covering = s.boot;
         s.layers[0] = s.boot;
         assert!(s.validate(domain).is_err());
         Ok(())

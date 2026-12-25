@@ -77,6 +77,20 @@ impl Instance<'_> {
 }
 
 impl Runner {
+    /// An unrelated attachment needs the ordinary reviewed restart path.
+    pub(crate) fn application_slots_free(
+        &self,
+        guest: &GuestName,
+        slots: (&str, &str),
+    ) -> Result<bool> {
+        let instance = Instance {
+            runner: self,
+            guest: guest.clone(),
+            xid: self.application_xid(guest)?,
+        };
+        Ok(instance.inventory()?.vacant(slots))
+    }
+
     /// Reject an ambiguous, transient or stopped Qubes state.
     fn application_xid(&self, guest: &GuestName) -> Result<NonZeroU32> {
         let row = self.guest_state(guest, true, TIMEOUT)?;

@@ -9,8 +9,9 @@ use airlock_vm_init::live::objects::Store;
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
-    os::unix::fs::{MetadataExt, symlink},
+    os::unix::fs::{FileTypeExt, MetadataExt, symlink},
     path::Path,
+    time::{Duration, Instant},
 };
 
 const ACTIVE: &str = "/run/airlock-applications";
@@ -43,6 +44,32 @@ fn select(link: &Path, previous: &Path, next: &Path) -> Result<()> {
         airlock_fs::replace_symlink(link, next, airlock_fs::ParentSymlinks::Reject)?;
     }
     ensure!(fs::read_link(link)? == next, "profile publication failed");
+    Ok(())
+}
+
+/// Libvirt can report attachment before Xen's frontend driver publishes a
+/// device. Wait for the complete set under one deadline, never mount writable
+/// media and never choose an alternative device on timeout.
+fn devices(count: usize) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    for (index, data) in APPLICATION_DISKS.into_iter().take(count) {
+        for slot in [index, data] {
+            let device = format!("/dev/{slot}");
+            let flag = format!("/sys/class/block/{slot}/ro");
+            while !Path::new(&device).try_exists()? || !Path::new(&flag).try_exists()? {
+                ensure!(
+                    Instant::now() < deadline,
+                    "missing Xen application disk {slot}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            ensure!(
+                fs::symlink_metadata(&device)?.file_type().is_block_device()
+                    && fs::read_to_string(flag)?.trim() == "1",
+                "invalid or writable Xen application disk {slot}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -80,6 +107,7 @@ impl Activation {
             "boot inventory changed"
         );
         if !self.layers.is_empty() {
+            devices(self.layers.len())?;
             let mut store = Store::open(fs::metadata("/dev/xvde")?.rdev(), base)?;
             for ((meta, data), expected) in APPLICATION_DISKS.into_iter().zip(self.layers) {
                 store.extend(&format!("/dev/{meta}"), &format!("/dev/{data}"), |actual| {

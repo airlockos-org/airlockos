@@ -47,8 +47,14 @@ impl Coordinator {
             };
             let previous = handoff::expected(name, &before.topology.domains[name].backend, *old)?;
             let target = handoff::expected(name, &after.topology.domains[name].backend, *new)?;
-            if !applications::available(&previous, &target)? {
-                return Ok(None);
+            match applications::available(&previous, &target)? {
+                None => return Ok(None),
+                Some(applications::Slots::New(slots))
+                    if !self.runner.application_slots_free(name, slots)? =>
+                {
+                    return Ok(None);
+                }
+                Some(_) => {}
             }
         }
         Ok(Some(plan))
