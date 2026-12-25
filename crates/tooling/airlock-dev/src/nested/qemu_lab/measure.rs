@@ -34,6 +34,9 @@ pub(super) struct Args {
     /// Allow declared VM configuration reconciliation, without allowing extra restarts.
     #[arg(long)]
     allow_reconcile: bool,
+    /// Require application-only activation and uninterrupted Xen instances for all changed guests.
+    #[arg(long, requires = "changed", conflicts_with_all = ["reboot", "affected"])]
+    live_applications: bool,
     /// Exact set of changed VMs. Omit for a no-op or host-only update.
     #[arg(long)]
     changed: Vec<GuestName>,
@@ -104,6 +107,18 @@ impl Activation {
 }
 
 fn check_plan(plan: &Plan, args: &Args) -> Result<()> {
+    if args.live_applications {
+        ensure!(
+            plan.live_applications
+                && !plan.stage.is_empty()
+                && plan.stage.iter().all(|name| plan.configure.contains(name))
+                && plan.stop.is_empty()
+                && plan.start.is_empty()
+                && plan.affected.is_empty()
+                && plan.changed.is_empty(),
+            "expected a live application plan without restarts"
+        );
+    }
     ensure!(
         plan.revision.as_ref() == Some(&args.revision),
         "plan is for a different or unknown revision"
@@ -297,6 +312,7 @@ pub(super) fn run(instance: &Instance, record: &InstanceRecord, args: Args) -> R
     let mut samples = File::create(evidence.join("samples.jsonl"))?;
     let mut interruptions = File::create(evidence.join("interruptions.jsonl"))?;
     let mut history = power::History::default();
+    let mut continuous = BTreeMap::new();
     let started = Instant::now();
     let mut follow = Follow::Controller;
     let mut previous = String::new();
@@ -375,7 +391,10 @@ pub(super) fn run(instance: &Instance, record: &InstanceRecord, args: Args) -> R
         };
 
         let poll_started_seconds = started.elapsed().as_secs_f64();
-        let domains = if previous.is_empty() || tracking || matches!(next, Ok(Follow::Dom0 { .. }))
+        let domains = if args.live_applications
+            || previous.is_empty()
+            || tracking
+            || matches!(next, Ok(Follow::Dom0 { .. }))
         {
             inventory(
                 &phase,
@@ -405,6 +424,9 @@ pub(super) fn run(instance: &Instance, record: &InstanceRecord, args: Args) -> R
         serde_json::to_writer(&mut samples, &sample)?;
         samples.write_all(b"\n")?;
         history.record(&sample, &mut interruptions)?;
+        if args.live_applications {
+            power::continuity(&mut continuous, &args.changed, &sample.domains)?;
+        }
         if previous != sample.phase {
             support::print(&sample)?;
             previous = sample.phase;
@@ -431,11 +453,41 @@ mod tests {
             revision: "2".repeat(40).parse()?,
             apply: false,
             allow_reconcile: false,
+            live_applications: false,
             changed: Vec::new(),
             affected: Vec::new(),
             reboot: false,
             timeout: 30,
         })
+    }
+
+    /// An ordinary restart of exactly the expected VMs is still a failed live trial.
+    #[test]
+    fn live_requires_a_stable_guest_and_an_explicit_plan() -> Result<()> {
+        let mut expected = args()?;
+        expected.live_applications = true;
+        expected.changed.push("usr-home".parse()?);
+        let mut plan = Plan {
+            revision: Some(expected.revision.clone()),
+            configure: expected.changed.clone(),
+            stage: expected.changed.clone(),
+            live_applications: true,
+            ..Plan::default()
+        };
+        check_plan(&plan, &expected)?;
+        plan.stop = expected.changed.clone();
+        assert!(check_plan(&plan, &expected).is_err());
+        plan.live_applications = false;
+        plan.changed = expected.changed.clone();
+        assert!(check_plan(&plan, &expected).is_err());
+        let mut initial = BTreeMap::new();
+        let mut check = |rows| power::continuity(&mut initial, &expected.changed, &domains(rows)?);
+        check(b"usr-home|Running|7")?;
+        check(b"usr-home|Running|7")?;
+        assert!(check(b"usr-home|Running|8").is_err());
+        assert!(check(b"usr-home|Halted|-1").is_err());
+        assert!(check(b"usr-work|Running|7").is_err());
+        Ok(())
     }
 
     #[test]

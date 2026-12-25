@@ -38,6 +38,28 @@ pub(super) struct History {
     running: BTreeMap<String, Running>,
 }
 
+/// Missing observations cannot count as evidence of uninterrupted execution.
+pub(super) fn continuity(
+    initial: &mut BTreeMap<String, String>,
+    guests: &[super::GuestName],
+    sample: &BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    for guest in guests {
+        let Some(state) = sample.get(guest.as_str()) else {
+            anyhow::bail!("missing live application VM {guest}");
+        };
+        anyhow::ensure!(
+            state.starts_with("Running|")
+                && initial
+                    .entry(guest.to_string())
+                    .or_insert_with(|| state.clone())
+                    == state,
+            "live application VM {guest} stopped or restarted"
+        );
+    }
+    Ok(())
+}
+
 impl History {
     /// Emit each closed interruption once. Open gaps remain visible in the raw samples.
     pub(super) fn record(&mut self, sample: &Sample, output: &mut impl Write) -> Result<()> {
