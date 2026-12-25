@@ -15,9 +15,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::Read,
+    io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
-    process::Command,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -47,23 +47,35 @@ struct Observation {
     nar_bytes: usize,
     /// Controller digest of returned bytes for repeatability only.
     nar_sha256: String,
+    /// Time to provision the guest and install the policy.
+    startup_ms: u128,
+    /// Direct RPC including the application build.
+    job_ms: u128,
+    /// Revocation, VM destruction and storage cleanup.
+    teardown_ms: u128,
     /// Complete wall time, including template creation and retirement.
     elapsed_ms: u128,
 }
 
-/// Verify the whole job binding before comparing any profile bytes.
-fn response<'a>(job: &Job, bytes: &'a [u8]) -> Result<(Candidate, &'a [u8])> {
-    // Only the registration prefix comes from dom0. The rest is opaque to it.
-    let (prefix, message) = bytes
-        .split_at_checked(37)
-        .context("missing worker instance")?;
-    let uuid: BootId = std::str::from_utf8(prefix)?
+/// Accept a single concrete disposable, never a Qubes selector or another VM.
+fn destination(line: &str) -> Result<(&str, BootId)> {
+    let (name, uuid) = line
         .strip_suffix('\n')
-        .context("invalid worker prefix")?
-        .parse()?;
+        .and_then(|s| s.split_once(' '))
+        .context("invalid worker registration")?;
+    let digits = name.strip_prefix("disp").context("expected disposable")?;
+    ensure!(
+        (1..=10).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()),
+        "invalid disposable ID"
+    );
+    Ok((name, uuid.parse()?))
+}
+
+/// Verify the whole job binding before comparing any profile bytes.
+fn response<'a>(job: &Job, instance: &BootId, message: &'a [u8]) -> Result<(Candidate, &'a [u8])> {
     let (candidate, nar) = worker::split::<Candidate>(message)?;
     ensure!(
-        candidate.instance == uuid
+        candidate.instance == *instance
             && candidate.job == *job
             && candidate.applications.is_applications(),
         "unexpected worker response"
@@ -86,22 +98,59 @@ fn build(source: &SourceIdentity, target: &GuestName, bundle: &[u8]) -> Result<O
         source: source.clone(),
         target: target.clone(),
     };
-    let result = process::run(
-        Command::new("qrexec-client-vm").args(["dom0", "airlock.WorkerTrial+offline"]),
-        Some(worker::encode(&job, bundle)?),
-        Some(Duration::from_secs(540)),
-    )?;
+    let request = worker::encode(&job, bundle)?;
+    let mut lease = process::OwnedChild(
+        Command::new("timeout")
+            .args([
+                "540",
+                "qrexec-client-vm",
+                "dom0",
+                "airlock.WorkerTrial+offline",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let mut control = BufReader::new(lease.0.stdout.take().context("missing lease stream")?);
+    let mut line = String::new();
+    control.by_ref().take(80).read_line(&mut line)?;
+    let (name, instance) = destination(&line)?;
+    let ready = Instant::now();
+    // Release even when the direct RPC fails. No candidate can escape a failed teardown.
+    let result = process::run_opaque(
+        Command::new("qrexec-client-vm").args([name, &format!("airlock.Worker.Build+{instance}")]),
+        Some(request),
+        Duration::from_secs(300),
+    );
+    let finished = Instant::now();
+    lease
+        .0
+        .stdin
+        .take()
+        .context("missing lease input")?
+        .write_all(&[1])?;
+    let mut ack = Vec::new();
+    control.take(16).read_to_end(&mut ack)?;
+    ensure!(
+        ack == b"retired\n" && lease.0.wait()?.success(),
+        "worker retirement failed"
+    );
+    let retired = Instant::now();
+    let result = result?;
     ensure!(
         result.status.success(),
-        "disposable job or retirement failed ({status})",
-        status = result.status
+        "worker job failed ({})",
+        result.status
     );
-    let (candidate, nar) = response(&job, &result.stdout)?;
+    let (candidate, nar) = response(&job, &instance, &result.stdout)?;
     Ok(Observation {
         candidate,
         nar_bytes: nar.len(),
         nar_sha256: format!("{digest:x}", digest = Sha256::digest(nar)),
-        elapsed_ms: start.elapsed().as_millis(),
+        startup_ms: (ready - start).as_millis(),
+        job_ms: (finished - ready).as_millis(),
+        teardown_ms: (retired - finished).as_millis(),
+        elapsed_ms: (retired - start).as_millis(),
     })
 }
 
@@ -162,22 +211,37 @@ mod tests {
             applications: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-airlock-applications-v1"
                 .parse()?,
         };
-        let mut bytes = format!("{instance}\n").into_bytes();
-        bytes.extend(worker::encode(
-            &candidate,
-            b"\x0d\0\0\0\0\0\0\0nix-archive-1",
-        )?);
-        response(&candidate.job, &bytes)?;
+        let bytes = worker::encode(&candidate, b"\x0d\0\0\0\0\0\0\0nix-archive-1")?;
+        response(&candidate.job, &instance, &bytes)?;
+        assert!(response(&candidate.job, &candidate.boot, &bytes).is_err());
         let mut stale = Job {
-            nonce: instance,
+            nonce: instance.clone(),
             ..candidate.job.clone()
         };
-        assert!(response(&stale, &bytes).is_err());
+        assert!(response(&stale, &instance, &bytes).is_err());
         stale = candidate.job.clone();
         stale.target = "usr-work".parse()?;
-        assert!(response(&stale, &bytes).is_err());
-        bytes[0] = b'1';
-        assert!(response(&candidate.job, &bytes).is_err());
+        assert!(response(&stale, &instance, &bytes).is_err());
         Ok(())
+    }
+
+    /// Fail closed on truncated, additional or non-disposable destinations.
+    #[test]
+    fn require_concrete_destination() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        assert!(destination(&format!("disp32 {id}\n")).is_ok());
+        for name in [
+            "@dispvm",
+            "dom0",
+            "sys-ctrl",
+            "disp",
+            "disp1 2",
+            "disp-1",
+            "disp00000000000",
+        ] {
+            assert!(destination(&format!("{name} {id}\n")).is_err());
+        }
+        assert!(destination(&format!("disp32 {id}")).is_err());
+        assert!(destination(&format!("disp32 {id} more\n")).is_err());
     }
 }

@@ -1,5 +1,5 @@
 //! Isolated QEMU lab only. Stage this example as /run/worker-trial/probe
-//! and airlock-vm-service (worker-trial feature) as /run/worker-trial/guest.
+//! and airlock-qemu-worker-image as a root-owned /var/lib/worker-image.
 //! Run the probe as root with stdin open while sys-ctrl runs disposable_build.
 //! Keep sys-ctrl running and deployments idle. Discard the overlay on interruption.
 #![forbid(unsafe_code)]
@@ -8,63 +8,44 @@
 mod profile;
 
 use airlock_dom0_workers as workers;
-use airlock_nix_core::{identity::BootId, runtime::process};
+use airlock_nix_core::identity::BootId;
 use anyhow::{Context, Result, ensure};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     fs,
     io::{Read, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
-    process::Command,
-    time::Duration,
 };
 
-/// Launch only the image's ordinary user. The controller cannot select a
-/// command, destination or executable. qvm-run streams the opaque request
-/// and response. Only a successful exit after cleanup counts as completion.
-fn relay(name: &str, uuid: &BootId) -> Result<()> {
-    let mut bytes = Vec::new();
-    fs::File::open("/run/worker-trial/guest")?
-        .take(process::LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        !bytes.is_empty() && bytes.len() <= process::LIMIT,
-        "invalid guest service size"
-    );
-    let guest = |operation: &str| {
-        let mut command = Command::new("/run/current-system/sw/bin/qvm-run");
-        command.args(["--pass-io", "--no-gui", "--no-autostart", name, operation]);
-        command
-    };
-    // qubes.VMShell consumes one command line followed by raw stdin.
-    let prepare = concat!(
-        r#"test "$(ls /sys/class/net)" = lo && "#,
-        r#"(qrexec-client-vm dom0 airlock.Ctrl.MachineControl+status </dev/null >/dev/null; test "$?" = 126) && "#,
-        r#"mkdir "$HOME/.worker-trial" && "#,
-        r#"cat > "$HOME/.worker-trial/service" && chmod 700 "$HOME/.worker-trial/service""#
-    );
-    process::run(
-        &mut guest(prepare),
-        Some(bytes),
-        Some(Duration::from_secs(30)),
-    )?
-    .checked("prepare worker")?;
-    let dispatch = format!(
-        concat!(
-            r#"exec "$HOME/.worker-trial/service" worker "#,
-            r#"--repo "$HOME/dev/airlockos-machine" --state "$HOME/.worker-trial/state" "#,
-            r#"--cache "$HOME/.worker-trial/cache" --store /rw/airlock-builder/merged "#,
-            "trial {uuid}"
-        ),
-        uuid = uuid
-    );
-    writeln!(std::io::stdout(), "{uuid}")?;
+/// Grant one direct route after startup and revoke it before retirement.
+/// Never receive a job, archive or guest diagnostic on the control stream.
+fn lease(name: &str, uuid: &BootId) -> Result<()> {
+    let path = format!("/var/lib/airlock/qubes-policy.d/00-worker-{name}.policy");
+    let grant = publish(
+        Path::new(&path),
+        &format!("airlock.Worker.Build +{uuid} sys-ctrl {name} allow user=user autostart=no\n"),
+        0o644,
+    )?;
+    let result = wait_for_release(name, uuid);
+    grant.close()?;
+    result
+}
+
+/// A stalled client, EOF or invalid release must also retire the disposable.
+fn wait_for_release(name: &str, uuid: &BootId) -> Result<()> {
+    writeln!(std::io::stdout(), "{name} {uuid}")?;
     std::io::stdout().flush()?;
-    // Never copy guest diagnostics (including archive contents) into dom0 logs.
-    let mut stream = guest(&dispatch);
-    stream.stderr(std::process::Stdio::null());
-    let status = airlock_dom0_process::stream(stream, Duration::from_secs(360))?;
-    ensure!(status.success(), "worker job failed");
+    let mut input = std::io::stdin();
+    let mut fds = [PollFd::new(&input, PollFlags::IN)];
+    let limit = Timespec {
+        tv_sec: 360,
+        tv_nsec: 0,
+    };
+    ensure!(poll(&mut fds, Some(&limit))? == 1, "worker lease expired");
+    let mut release = [0];
+    input.read_exact(&mut release)?;
+    ensure!(release == [1], "invalid worker release");
     Ok(())
 }
 
@@ -94,6 +75,7 @@ exec /run/wrappers/bin/sudo -n /run/worker-trial/probe serve
         Path::new("/var/lib/airlock/qubes-policy.d/01-worker-trial.policy"),
         "airlock.WorkerTrial +offline sys-ctrl dom0 allow
 airlock.WorkerTrial * @anyvm * deny
+airlock.Worker.Build * @anyvm * deny
 ",
         0o644,
     )?;
@@ -110,7 +92,11 @@ fn main() -> Result<()> {
     workers::check_lab()?;
     match std::env::args().nth(1).as_deref() {
         None => listen(),
-        Some("serve") => workers::run(profile::offline()?, relay),
+        Some("serve") => {
+            workers::run(profile::offline()?, lease)?;
+            writeln!(std::io::stdout(), "retired")?;
+            Ok(())
+        }
         _ => anyhow::bail!("unexpected operation"),
     }
 }

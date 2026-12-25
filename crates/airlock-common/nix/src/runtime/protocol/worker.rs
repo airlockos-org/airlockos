@@ -45,8 +45,8 @@ struct Header<T> {
 
 const HEADER_LIMIT: usize = 4096;
 
-/// Leave room for the JSON record, newline and dom0's registration prefix.
-pub const BODY_LIMIT: usize = LIMIT - HEADER_LIMIT - 1 - 37;
+/// Leave room for the JSON record and newline.
+pub const BODY_LIMIT: usize = LIMIT - HEADER_LIMIT - 1;
 
 /// Frame a single nonempty payload within the bounded qrexec transport.
 pub fn encode(record: &impl Serialize, body: &[u8]) -> Result<Vec<u8>> {

@@ -155,8 +155,8 @@ fn registration(name: &str) -> Result<BootId> {
     Ok(tool("qvm-prefs", &[name, "uuid"])?.parse()?)
 }
 
-/// Run a local adapter once in a fresh disposable. All guest-initiated and
-/// inter-VM RPCs are denied. Only dom0 can launch the fixed operation.
+/// Run a local adapter once in a fresh disposable. All VM traffic is denied
+/// unless the trusted adapter grants a narrower route during the operation.
 /// Return success only after the VM, template and scratch pool have gone.
 pub fn run(profile: Profile, operation: impl FnOnce(&str, &BootId) -> Result<()>) -> Result<()> {
     check_lab()?;
@@ -207,6 +207,12 @@ pub fn run(profile: Profile, operation: impl FnOnce(&str, &BootId) -> Result<()>
                 ),
             )?;
             installed = true;
+            let options = format!("{base} airlock.worker={uuid}", base = profile.options);
+            tool("qvm-prefs", &[name, "kernelopts", &options])?;
+            ensure!(
+                tool("qvm-prefs", &[name, "kernelopts"])? == options,
+                "worker boot options changed"
+            );
             start(name, &uuid, &profile.disks)?;
             ensure!(registration(name)? == uuid, "worker registration changed");
             operation(name, &uuid)
