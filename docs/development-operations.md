@@ -270,6 +270,49 @@ restarted guests verified against the original machine selection. Production
 integration still needs ownership of these pins across crashes and repeated
 updates, plus a restart whenever access to old bytes must end immediately.
 
+**Live retirement investigation on 2026-12-25.** A disposable probe on
+the same machine revision tested where the storage lifetime belongs.
+The checked-in rehearsal above still uses the whole-store overlay.
+
+Restoring a profile while that overlay was visible left PID 1 and the
+loop device for the restored `/etc` metadata using it. Changing the store
+mount to private let us move it aside but left existing service namespaces
+on their old view. Repeating activation released the systemd executable
+while NixOS skipped remounting unchanged `/etc`. Moving the overlay away
+before restoration broke `/run/current-system` and NixOS exited 100.
+Neither ordering is a safe solution.
+
+A second experiment kept one shared, read-only store root for the life of
+the guest. A root-only writable alias of the same OverlayFS mount created
+empty mountpoints in a volatile upper directory over the boot store.
+Each new top-level store object had its own read-only, nodev, nosuid bind
+mount from the guest's private EROFS increment. After profile restoration
+we unmounted only the added objects and removed their empty mountpoints.
+No package payload was copied. An open file in the outgoing system blocked
+normal unmount until closed. Unchanged services kept using the stable root.
+
+* On `usr-home` and `usr-work`, all 15 additions appeared and disappeared
+  in all seven and six observed store namespaces respectively. Guest cleanup
+  took about 2–3 ms after file release, excluding activation and Xen unplug.
+  The VM boot IDs, Xen domain IDs, qrexec agents and witness processes survived.
+* After checking that the increment filesystem was gone, we detached both
+  live Xen disks, verified zero mapper users and released the loop, mapper
+  and runtime reference. A second attachment to the same slots on `usr-work`
+  also worked. Dom0 verification matched the saved machine selection.
+* The guest logged a [Qubes Xenbus cleanup warning](https://github.com/QubesOS/qubes-linux-kernel/blob/v6.12.64-1/0001-xen-xenbus-better-handle-backend-crash.patch).
+  On the traced repeat both frontend and backend reached
+  [Closed](https://github.com/torvalds/linux/blob/v6.12/include/xen/interface/io/xenbus.h)
+  before their Xenstore entries disappeared. NixOS also produced
+  [OverlayFS upper and work directory reuse warnings](https://docs.kernel.org/filesystems/overlayfs.html)
+  during activation. Investigate those before enabling this path.
+
+The experiment covered a return to the boot profile. It did not cover
+arbitrary overlapping updates, large closures or crash recovery. For a
+production design, keep the entire outgoing increment pinned while any
+consumer needs it. A successful unmount alone cannot prove that an old
+application will never open another dependency by absolute path. Keep
+restart as the fallback for uncertain lifetimes and mandatory revocation.
+
 **Deployment observations on 2026-12-23** used disposable QEMU/KVM labs with
 8 vCPUs and 32 GiB of RAM. These are individual runs. Repeat them on the
 target hardware before setting performance budgets.
