@@ -1,13 +1,19 @@
 //! PID 1 for the disposable live-store lab. No production command accepts these inputs.
-//! The initramfs fixes the expected inventories and the VM has no network or writable disks.
+//! The initramfs fixes the expected inventories and the VM has no external network or writable disks.
 
 #![forbid(unsafe_code)]
+
+mod desktop;
+
+mod pages;
 
 mod reader;
 
 mod recovery;
 
 mod render;
+
+mod upgrade;
 
 use airlock_vm_init::StoreMount;
 use airlock_vm_init::live::{self, Inventory, Prepared, STORE, objects::Store};
@@ -184,6 +190,17 @@ fn run() -> io::Result<()> {
     )?;
     assert!(!Path::new(&app).try_exists()?);
     assert_eq!(private.is_empty(), extra.is_empty());
+    if Path::new("/old").try_exists()? {
+        let previous = inventory("/previous")?;
+        let restored = &before | &previous;
+        upgrade::run(
+            Store::install(base.metadata(), before)?,
+            previous,
+            added,
+            &app,
+        )?;
+        return finish(restored, &["base", "previous"], &shell);
+    }
     assert_eq!(disk_count()?, 2);
     let mut process = Command::new(&shell)
         .args(["-c", "read -r line && test -x \"$line\""])
@@ -222,9 +239,7 @@ fn run() -> io::Result<()> {
         start.elapsed(),
         initial - available()?
     );
-    let names = fs::read_dir(STORE)?
-        .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
-        .collect::<io::Result<Inventory>>()?;
+    let names = visible_names()?;
     assert_eq!(names, &(&before | &added) | &extra);
     assert_eq!(
         File::create("/nix/store/write-probe")
@@ -243,10 +258,7 @@ fn run() -> io::Result<()> {
     }
 
     let child = reader::snapshot()?;
-    println!("AIRLOCK_LIVE_ACTIVE");
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
-    assert_eq!(line.trim_end(), "rollback");
+    rollback()?;
     let start = Instant::now();
     let other = other.map(|l| l.detach()).transpose()?;
     if other.is_some() {
@@ -260,16 +272,52 @@ fn run() -> io::Result<()> {
     if let Some(private) = other {
         private.reclaim(&disk("extra-index")?, &disk("extra-data")?)?;
     }
-    assert_eq!(fs::read_dir(STORE)?.count(), before.len());
+    finish(before, &["base"], &shell)
+}
+
+/// Keep both VMs active until the host has observed both upgrades.
+fn rollback() -> io::Result<()> {
+    println!("AIRLOCK_LIVE_ACTIVE");
+    wait_rollback()
+}
+
+/// Accept only the single rollback command from the host console.
+fn wait_rollback() -> io::Result<()> {
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    assert_eq!(line.trim_end(), "rollback");
+    Ok(())
+}
+
+/// Check the complete set of top-level paths independently of the selected launcher.
+fn visible_names() -> io::Result<Inventory> {
+    fs::read_dir(STORE)?
+        .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+        .collect()
+}
+
+/// Confirm both inventory restoration and actual removal of the increment disks.
+fn finish(expected: Inventory, pairs: &[&str], shell: &str) -> io::Result<()> {
+    assert_eq!(visible_names()?, expected);
     println!("AIRLOCK_LIVE_RESTORED");
+    wait_disks(pairs)?;
+    assert!(Command::new(shell).args(["-c", "true"]).status()?.success());
+    Ok(())
+}
+
+/// Require observable removal before reusing any disk slots.
+fn wait_disks(pairs: &[&str]) -> io::Result<()> {
     let start = Instant::now();
-    while disk_count()? != 2 {
+    while disk_count()? != 2 * pairs.len() {
         if start.elapsed() > Duration::from_secs(15) {
             return Err(io::Error::other("store disks still attached"));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(Command::new(shell).args(["-c", "true"]).status()?.success());
+    for pair in pairs {
+        disk(&format!("{pair}-index"))?;
+        disk(&format!("{pair}-data"))?;
+    }
     Ok(())
 }
 
@@ -278,6 +326,7 @@ fn main() {
     assert!(Path::new("/airlock-live-lab").exists());
     if let Some(mode) = std::env::args().nth(1) {
         match mode.as_str() {
+            "browser" => upgrade::browser(),
             "publish" | "withdraw" => recovery::worker(&mode),
             _ => reader::worker(&mode),
         }

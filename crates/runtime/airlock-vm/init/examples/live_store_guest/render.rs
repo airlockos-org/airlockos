@@ -9,8 +9,8 @@ use std::{
     process::Command,
 };
 
-/// Render a local page with no display, external network or pre-existing user profile.
-pub(super) fn firefox(app: &str) -> io::Result<()> {
+/// Create a fresh unprivileged desktop account inside the disposable initramfs.
+pub(super) fn account() -> io::Result<()> {
     fs::write("/etc/passwd", "user:x:1000:1000:Lab:/home/user:/bin/sh\n")?;
     fs::write("/etc/group", "users:x:1000:\n")?;
     for path in ["/dev/shm", "/tmp"] {
@@ -22,17 +22,30 @@ pub(super) fn firefox(app: &str) -> io::Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         chown(path, Some(1000), Some(1000))?;
     }
-    fs::write(
-        "/page.html",
-        "<!doctype html><body style='background:teal'>Airlock</body>",
-    )?;
-    let status = Command::new(app)
+    Ok(())
+}
+
+/// Give each desktop executable the same unprivileged account and runtime directory.
+pub(super) fn user(app: &str) -> Command {
+    let mut command = Command::new(app);
+    command
         .uid(1000)
         .gid(1000)
         .env("HOME", "/home/user")
         .env("USER", "user")
         .env("XDG_RUNTIME_DIR", "/run/user/1000")
-        .env("PATH", "/bin")
+        .env("PATH", "/bin");
+    command
+}
+
+/// Render a local page with no display, external network or pre-existing user profile.
+pub(super) fn firefox(app: &str) -> io::Result<()> {
+    account()?;
+    fs::write(
+        "/page.html",
+        "<!doctype html><body style='background:teal'>Airlock</body>",
+    )?;
+    let status = user(app)
         .args([
             "--headless",
             "--no-remote",

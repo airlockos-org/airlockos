@@ -1,5 +1,5 @@
 //! Stage read-only drives before boot but connect the increment only after both
-//! guests have demonstrated the package is absent and launched their old shells.
+//! guests have launched their boot applications without the new package.
 
 use super::super::qmp::Monitor;
 use super::*;
@@ -20,6 +20,8 @@ pub(super) struct Guest {
     root: PathBuf,
     // Fixed guest label, also selects the private boot image.
     name: &'static str,
+    // Desktop launches require more time than the command-line probe.
+    timeout: Duration,
     // Only this guest's preconfigured disks can be connected.
     drives: Vec<String>,
 }
@@ -33,9 +35,15 @@ impl Drop for Guest {
 
 impl Guest {
     /// No host devices, network cards or writable drives are passed through.
-    pub(super) fn boot(root: &Path, name: &'static str, extra: bool) -> Result<Self> {
+    pub(super) fn boot(
+        root: &Path,
+        name: &'static str,
+        extra: bool,
+        desktop: bool,
+    ) -> Result<Self> {
         let (host, guest) = UnixStream::pair()?;
-        host.set_read_timeout(Some(Duration::from_secs(35)))?;
+        let timeout = Duration::from_secs(if desktop { 110 } else { 35 });
+        host.set_read_timeout(Some(timeout))?;
         host.set_write_timeout(Some(Duration::from_secs(5)))?;
         let mut cmd = Command::new("qemu-system-x86_64");
         cmd.stdin(Stdio::from(OwnedFd::from(guest.try_clone()?)))
@@ -52,7 +60,7 @@ impl Guest {
             "-nic",
             "none",
             "-m",
-            "1024",
+            if desktop { "3072" } else { "1024" },
             "-kernel",
             "/run/booted-system/kernel",
             "-append",
@@ -66,12 +74,23 @@ impl Guest {
         ]);
         let mut drives = Vec::new();
         let mut images = vec![("base", name), ("delta", "delta")];
+        if desktop {
+            images.push(("previous", "previous"));
+        }
         if extra {
             images.push(("extra", "extra"));
         }
         for (label, file) in images {
             for (part, extension) in [("index", "erofs"), ("data", "tar")] {
                 let id = format!("{label}-{part}");
+                if label == "previous" {
+                    // Keep an explicit read-only block node across unplug and
+                    // reattach so rollback does not rebuild the image.
+                    cmd.arg("-blockdev").arg(format!(
+                        "driver=raw,node-name={id},file.driver=file,file.filename={file}.{extension},read-only=on"
+                    )).arg("-device").arg(format!("virtio-blk-pci,id={id},drive={id},serial={id}"));
+                    continue;
+                }
                 cmd.arg("-drive").arg(format!(
                     "if=none,id={id},file={file}.{extension},format=raw,readonly=on"
                 ));
@@ -84,6 +103,7 @@ impl Guest {
             }
         }
         Ok(Self {
+            timeout,
             drives,
             console: BufReader::new(host),
             child: cmd.spawn()?,
@@ -97,7 +117,7 @@ impl Guest {
         let name = self.name;
         let start = Instant::now();
         let mut log = String::new();
-        while log.len() < 65536 && start.elapsed() < Duration::from_secs(35) {
+        while log.len() < 65536 && start.elapsed() < self.timeout {
             let offset = log.len();
             let remaining = (65536 - offset) as u64;
             let count = self
@@ -118,6 +138,22 @@ impl Guest {
             }
         }
         anyhow::bail!("{name} did not reach {marker}: {log}")
+    }
+
+    /// Work closed the old browser. Home continues using the same backing images.
+    pub(super) fn cycle_previous(&mut self) -> Result<()> {
+        if self.name != "work" {
+            return Ok(());
+        }
+        let mut qmp = self.monitor()?;
+        for id in ["previous-index", "previous-data"] {
+            qmp.detach_drive(id)?;
+        }
+        self.wait_for("AIRLOCK_LIVE_PREVIOUS_GONE")?;
+        for id in ["previous-index", "previous-data"] {
+            qmp.attach_drive(id)?;
+        }
+        Ok(())
     }
 
     /// Only release the rollback barrier after both guests have executed their packages.

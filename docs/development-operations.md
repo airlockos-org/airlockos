@@ -228,6 +228,45 @@ They exclude builds, approval, device hotplug, application launch, waiting
 for readers and final reclamation. The memory reading is a guest-wide
 change in MemAvailable since the first cycle, including caches.
 
+**Firefox upgrade and rollback.** Use the same builds as above. Set
+`OLD_FIREFOX` and `NEW_FIREFOX` to trusted Nix Firefox wrappers from two
+different major versions. Keep the Nix packages for `Xvfb` and
+`dbus-daemon` on PATH. The guest needs BusyBox with `ip` and `unshare`.
+Allow 3 GiB RAM per guest and space for temporary uncompressed tar images.
+
+```sh
+"$CARGO_TARGET_DIR/debug/airlock-dev" live-store-lab \
+  --guest "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/examples/live_store_guest" \
+  --busybox "$BUSYBOX" --upgrade-from "$OLD_FIREFOX" --package "$NEW_FIREFOX"
+```
+
+On 2026-12-25 two disposable QEMU guests switched from Firefox 148.0
+to 154.0.1 and back. The lab switched a launcher symlink after publishing
+the required store paths. Each guest used a real X display, a session bus,
+and fresh user profiles. A loopback page answered fresh JavaScript
+challenges. The test also checked the running executable, access to its
+engine library, the profile write lock and the profile version.
+
+* On home, launching 154 normally while 148 was open sent the page to
+  148. A separate disposable profile allowed 154 to run concurrently.
+  The original 148 process and tab survived the entire cycle.
+* On work, closing the 148 window let 154 take the same profile. The guest
+  released its old mounts and unplugged both 148 disks while home kept
+  using them. After reattachment and rollback, an ordinary launch still
+  went to the open 154 process. Closing it let 148 reopen the same profile.
+* A localStorage marker survived both normal window closes. An earlier
+  SIGTERM trial lost the marker. The test requests a window close and
+  requires a successful exit. Both tested Nix wrappers set
+  `MOZ_LEGACY_PROFILES` and `MOZ_ALLOW_DOWNGRADE`. One preserved setting
+  gives no guarantee that arbitrary profile data can be downgraded.
+
+The new disks stayed busy until 154 closed. The host retained both
+read-only images for rollback. Only the old version's exclusive paths
+were detachable because they had their own increment. An application
+in the immutable boot image remains part of that image. This tests
+application selection and device lifetime in the lab. Production still
+uses the normal whole-machine deployment and rollback plan.
+
 **Nested Xen profile rehearsal.** Two Cargo examples exercise one approved
 guest change on a disposable copy of a verified `qemu-lab` machine.
 The installed coordinator still uses its normal restart path. The examples

@@ -664,6 +664,7 @@ dependencies = [
  "airlock-boot-core",
  "rustix 1.1.5",
  "tempfile",
+ "x11rb",
 ]
 
 [[package]]

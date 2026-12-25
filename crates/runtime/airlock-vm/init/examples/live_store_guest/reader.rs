@@ -66,6 +66,14 @@ pub(super) fn finish(mut child: Child, retired: Detached) -> io::Result<()> {
     child.stdin.take().unwrap().write_all(b"go")?;
     assert!(child.wait()?.success());
     println!("AIRLOCK_LIVE_LATE_OPEN");
+    reclaim(retired, "delta")
+}
+
+/// Wait for kernel teardown only after the known private reader exits.
+pub(super) fn reclaim(retired: Detached, label: &str) -> io::Result<()> {
+    let index = disk(&format!("{label}-index"))?;
+    let data = disk(&format!("{label}-data"))?;
+    let busy = Some(rustix::io::Errno::BUSY.raw_os_error());
     let wait = Instant::now();
     loop {
         match retired.reclaim(&index, &data) {

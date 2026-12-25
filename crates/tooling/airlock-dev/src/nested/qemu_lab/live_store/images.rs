@@ -101,7 +101,7 @@ fn decompress(tool: &str, path: &str) -> Result<Vec<u8>> {
 }
 
 /// Record expected names separately from the unmounted disks.
-fn inventory(dir: &Path, name: &str, paths: &Paths) -> Result<()> {
+pub(super) fn inventory(dir: &Path, name: &str, paths: &Paths) -> Result<()> {
     let mut out = fs::File::create(dir.join(name))?;
     for path in paths {
         writeln!(out, "{path}")?;
@@ -110,12 +110,7 @@ fn inventory(dir: &Path, name: &str, paths: &Paths) -> Result<()> {
 }
 
 /// PID 1, loader and predeclared probes are independent of the tested store.
-pub(super) fn initramfs(
-    root: &Path,
-    options: &Options,
-    shell: &Path,
-    added: &Paths,
-) -> Result<PathBuf> {
+pub(super) fn initramfs(root: &Path, options: &Options, shell: &Path) -> Result<PathBuf> {
     let dir = root.join("initrd");
     for path in ["dev", "bin", "nix/store", "tmp", "root", "etc", "run"] {
         fs::create_dir_all(dir.join(path))?;
@@ -132,9 +127,29 @@ pub(super) fn initramfs(
         options.package.as_os_str().as_encoded_bytes(),
     )?;
     fs::write(dir.join("shell"), shell.as_os_str().as_encoded_bytes())?;
-    inventory(&dir, "added", added)?;
     drivers(&dir)?;
     Ok(dir)
+}
+
+/// Keep display and session services independent of both Firefox generations.
+pub(super) fn desktop(init: &Path, base: &mut Paths) -> Result<()> {
+    let search = std::env::var_os("PATH").context("missing PATH")?;
+    for name in ["Xvfb", "dbus-daemon"] {
+        let tool = std::env::split_paths(&search)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+            .with_context(|| format!("missing {name}"))?
+            .canonicalize()?;
+        let package = package_root(&tool)?;
+        base.extend(closure(package)?);
+        if name == "dbus-daemon" {
+            let config = package.join("share/dbus-1/session.conf");
+            ensure!(config.is_file(), "missing D-Bus session configuration");
+            symlink(config, init.join("etc/session.conf"))?;
+        }
+        symlink(tool, init.join("bin").join(name))?;
+    }
+    Ok(())
 }
 
 /// Freeze the guest-specific inventory before starting each VM.
@@ -146,6 +161,7 @@ pub(super) fn archive(
     extra: &Paths,
     probe: &Path,
 ) -> Result<()> {
+    fs::write(dir.join("guest"), name)?;
     fs::write(dir.join("private"), probe.as_os_str().as_encoded_bytes())?;
     inventory(dir, "before", before)?;
     inventory(dir, "extra", extra)?;
