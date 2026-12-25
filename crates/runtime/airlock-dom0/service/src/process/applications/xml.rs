@@ -120,15 +120,29 @@ impl Inventory {
         !self.0.contains_key(index) && !self.0.contains_key(data)
     }
 
-    /// False means vacant. A conflict always aborts the operation.
-    pub(super) fn attached(&self, slot: &str, path: &Path) -> Result<bool> {
+    /// Return only dom0-backed, read-only sources. An incompatible disk is never vacant.
+    pub(super) fn readonly_source(&self, slot: &str) -> Result<Option<&Path>> {
         let Some(actual) = self.0.get(slot) else {
-            return Ok(false);
+            return Ok(None);
         };
         ensure!(
-            actual.source.as_deref() == Some(path) && actual.readonly && !actual.foreign,
+            actual.readonly && !actual.foreign,
             "Xen device conflict at {slot}"
         );
+        Ok(Some(
+            actual
+                .source
+                .as_deref()
+                .with_context(|| format!("missing source at {slot}"))?,
+        ))
+    }
+
+    /// False means vacant. A conflict always aborts the operation.
+    pub(super) fn attached(&self, slot: &str, path: &Path) -> Result<bool> {
+        let Some(actual) = self.readonly_source(slot)? else {
+            return Ok(false);
+        };
+        ensure!(actual == path, "Xen device conflict at {slot}");
         Ok(true)
     }
 }
