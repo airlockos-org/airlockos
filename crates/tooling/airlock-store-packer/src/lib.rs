@@ -16,6 +16,7 @@ pub use tree::tree_hash;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsStr,
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -57,6 +58,22 @@ pub fn validate_store_path(path: &str) -> Result<&str> {
 
 /// Build a deterministic POSIX tar fragment without its two terminating zero blocks.
 pub fn create_tar_fragment(source: &Path, target: &Path) -> Result<()> {
+    let parent = source.parent().context("object source has no parent")?;
+    let name = source.file_name().context("object source has no name")?;
+    create_tar_fragments(parent, &[name], target)
+}
+
+/// Pack sibling objects in argument order with no terminal zero blocks.
+/// Hard links are dereferenced even across siblings so each fragment stands alone.
+/// The caller must validate individual boundaries before using a multi-object result.
+pub fn create_tar_fragments(parent: &Path, names: &[&OsStr], target: &Path) -> Result<()> {
+    ensure!(
+        !names.is_empty()
+            && names
+                .iter()
+                .all(|name| Path::new(name).file_name() == Some(*name)),
+        "expected sibling object basenames"
+    );
     let output = Command::new("tar")
         .args([
             "--format=posix",
@@ -72,9 +89,9 @@ pub fn create_tar_fragment(source: &Path, target: &Path) -> Result<()> {
         ])
         .arg(target)
         .arg("-C")
-        .arg(source.parent().context("object source has no parent")?)
+        .arg(parent)
         .arg("--")
-        .arg(source.file_name().context("object source has no name")?)
+        .args(names)
         .stdin(Stdio::null())
         .output()?;
     ensure!(

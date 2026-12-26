@@ -1,6 +1,7 @@
 //! Transfer a frozen Nix closure to dom0 without giving the sender pool authority.
 //! Peers negotiate missing objects, then exchange checksummed tar fragments and a bound manifest.
 
+mod packing;
 mod root;
 
 pub mod configuration;
@@ -397,58 +398,38 @@ impl Source {
             append(&mut archive, "root.sparse", &path)?;
             fs::remove_file(path)?;
         }
-        for object in &mut inventory.objects {
+        let fragment = temporary.path().join("objects.tar");
+        let mut remaining = inventory.objects.as_mut_slice();
+        while let Some(object) = remaining.first_mut() {
             let path = &object.identity.path;
             if !missing.contains(path) {
-                // Registration must describe the canonical bytes, even when an
-                // input-addressed derivation produced different output on retry.
-                // Reuse the existing tree identity; no reused payload is sent.
+                // Input-addressed rebuilds can differ even at the same store path.
                 if verify_reused {
+                    let mut check = progress::Span::start("checking_reused_build_object");
+                    check.object(path.as_str());
                     ensure!(
-                        progress::phase("checking_reused_build_object", || tree_hash(
-                            &self.physical(path.as_str())?
-                        ))? == reused[path].as_str(),
+                        tree_hash(&self.physical(path.as_str())?)? == reused[path].as_str(),
                         "pool object differs from the frozen build: {path}"
                     );
+                    check.complete();
                 }
                 object.tree_hash = Some(reused[path].clone());
+                remaining = &mut remaining[1..];
                 continue;
             }
-            let physical = self.physical(path.as_str())?;
-            let fragment = temporary
-                .path()
-                .join(format!("{name}.tar", name = object.identity.entry));
-            progress::phase("packing_object", || {
-                create_tar_fragment(&physical, &fragment)
+
+            let (mut file, lengths) = progress::phase("packing_objects", || {
+                packing::pack(&self.physical_store_root, remaining, &missing, &fragment)
             })?;
-            // Emit the outer header first, then validate and forward the inner
-            // fragment in one pass. Fragment sizes are always block aligned, so
-            // no padding is required after the directly written payload.
-            let mut header = tar::Header::new_gnu();
-            let length = fs::metadata(&fragment)?.len();
-            object.fragment_size = Some(length);
-            header.set_size(length);
-            header.set_mode(0o400);
-            header.set_mtime(1);
-            header.set_uid(0);
-            header.set_gid(0);
-            header.set_cksum();
-            archive.append_data(&mut header, &object.identity.fragment, std::io::empty())?;
-            let mut sending = progress::Span::start("sending_object");
-            sending.object(path.as_str());
-            let identity = fragment::inspect(
-                File::open(&fragment)?,
-                progress::CountingWriter::new(archive.get_mut(), &mut sending, length),
-                length,
-                &object.identity.entry,
-            )?;
-            sending.complete();
-            object.tree_hash = Some(identity.tree_hash.try_into()?);
-            object.fragment_sha256 = Some(identity.sha256);
-            fs::remove_file(fragment)?;
-            objects_completed += 1;
-            metrics.objects_completed = Some(objects_completed);
-            payload_progress.update(metrics.clone());
+            let (batch, rest) = remaining.split_at_mut(lengths.len());
+            for (object, length) in batch.iter_mut().zip(lengths) {
+                packing::send(&mut archive, object, &mut file, length)?;
+                objects_completed += 1;
+                metrics.objects_completed = Some(objects_completed);
+                payload_progress.update(metrics.clone());
+            }
+            fs::remove_file(&fragment)?;
+            remaining = rest;
         }
         let bytes = serde_json::to_vec(&inventory)?;
         ensure!(bytes.len() <= MAX_MESSAGE, "artifact manifest too large");
