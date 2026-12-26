@@ -1,6 +1,7 @@
 //! Observe the initial USB image without inventing a completed deployment transaction.
 
 use super::*;
+use crate::store::{HostReceipt, HostReceiptExt};
 use airlock_nix_core::identity::{GitRevision, LockHash};
 use serde::Serialize;
 
@@ -83,6 +84,16 @@ impl ImageBaseline {
 }
 
 impl Coordinator {
+    /// Boot already selected a retained host, including any recovery specialisations.
+    /// Republishing from today's live roots can produce a different registration for
+    /// that same system. Bind the boot observation to the validated pool record instead.
+    pub(super) fn image_host(&self, host: &StorePath) -> Result<HostReceipt> {
+        let running = state::read(Path::new(
+            "/var/lib/airlock/closure-store/host/running.json",
+        ))?;
+        self.store().validate_host(host, &running)
+    }
+
     /// Read provenance and any saved image snapshot without initializing or pinning state.
     pub(super) fn image_baseline(&self) -> Result<ImageBaseline> {
         let host = state::host()?;
@@ -124,6 +135,15 @@ impl Coordinator {
         ensure!(
             release.manifest.host == image.host && release.manifest.profile == image.profile,
             "image baseline differs from the running host or profile"
+        );
+        let expected = release
+            .manifest
+            .host_pool
+            .as_ref()
+            .context("image baseline lacks its host receipt")?;
+        ensure!(
+            expected.binding()? == self.image_host(&image.host)?.binding()?,
+            "image baseline differs from the retained host"
         );
         ensure!(
             release.manifest.revision == image.source.revision

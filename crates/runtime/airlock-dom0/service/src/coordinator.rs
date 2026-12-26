@@ -193,6 +193,7 @@ impl Coordinator {
         let topology: Topology = serde_json::from_value(raw.clone())?;
         topology.validate()?;
         let host = state::host()?;
+        let host_pool = self.image_host(&host)?;
         let setup = fs::canonicalize("/run/current-system/sw/bin/airlock-setup-config")?;
         let coordinator = fs::canonicalize("/run/current-system/sw/bin/airlock-dom0-service")?;
         let store_file = |path: PathBuf| -> Result<StoreFile> {
@@ -220,7 +221,7 @@ impl Coordinator {
             source_release: None,
             base_release: None,
             guest_admission: None,
-            host_pool: None,
+            host_pool: Some(host_pool),
             host_repair: None,
             timestamp: None,
             extra: BTreeMap::new(),

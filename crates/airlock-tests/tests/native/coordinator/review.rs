@@ -259,13 +259,26 @@ fn namespace_fresh_image_review_uses_installed_source() -> Result<()> {
     error(&machine.run(&["verify"], None, false)?, "finish startup");
     assert!(!machine.physical(&machine.baseline).exists());
 
+    let running = machine.path("closure-store/host/running.json");
+    let mut other = machine.data["host_pool"].clone();
+    other["registration_sha256"] = json!("e".repeat(64));
+    save(&running, &other)?;
+    error(
+        &machine.run(
+            &["review-control"],
+            Some(json!({"op":"context", "revision":"e".repeat(40),
+                "lock_hash":lock_hash(), "family":"machine", "target":null})),
+            false,
+        )?,
+        "prepared host view differs",
+    );
+    assert!(!machine.physical(&machine.baseline).exists());
+    save(&running, &machine.data["host_pool"])?;
     let result = machine.context("machine", None)?;
     assert_eq!(result["baseline"], revision());
-    assert_eq!(
-        read(machine.physical(&machine.baseline).join("release.json"))?["lockHash"],
-        lock_hash()
-    );
     let manifest = machine.physical(&machine.baseline).join("release.json");
+    assert_eq!(read(&manifest)?["lockHash"], lock_hash());
+    assert_eq!(read(&manifest)?["hostPool"], machine.data["host_pool"]);
     let before = fs::read(&manifest)?;
     let verified = machine.run(&["verify"], None, true)?;
     assert_eq!(verified["status"], "passed");
@@ -283,6 +296,13 @@ fn namespace_fresh_image_review_uses_installed_source() -> Result<()> {
     assert_eq!(status["baseline"]["source_matches_image"], true);
 
     let original_manifest = read(&manifest)?;
+    let mut stale = original_manifest.clone();
+    stale["hostPool"] = other;
+    save(&manifest, &stale)?;
+    error(
+        &machine.run(&["verify"], None, false)?,
+        "image baseline differs from the retained host",
+    );
     let mut changed_manifest = original_manifest.clone();
     changed_manifest["host"] = json!(store("wrong-host", 1));
     save(&manifest, &changed_manifest)?;
