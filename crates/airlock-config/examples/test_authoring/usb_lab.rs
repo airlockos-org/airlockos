@@ -746,6 +746,15 @@ fn usb_lab_network_and_development_access_body(captures: Bindings) -> NixValue {
                 ]),
             ),
             (
+                "workerFirewall",
+                host.clone().select_segments([
+                    "environment",
+                    "etc",
+                    "airlock/worker-firewall",
+                    "text",
+                ]),
+            ),
+            (
                 "ctrlNetvm",
                 host.clone()
                     .select_segments(["airlock", "qubes", "domains", "sys-ctrl", "netvm"]),

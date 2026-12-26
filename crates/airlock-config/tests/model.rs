@@ -11,7 +11,7 @@ struct Fixture {
     machine: Machine,
     /// Network driver at the root of the uplink graph.
     network: VmHandle<model::NetworkDriver>,
-    /// Firewall shared by personal and controller VMs.
+    /// Firewall shared by personal VMs and disposable builds.
     firewall: VmHandle<model::Firewall>,
     /// Personal VM used by the GUI launch target.
     home: VmHandle<model::Personal>,
@@ -57,6 +57,28 @@ fn fixture() -> Fixture {
     let mut fixture = declarations();
     fixture.register();
     fixture
+}
+
+/// The machine default must never connect the controller to its worker's firewall.
+#[test]
+fn only_the_worker_gets_the_build_route() {
+    let f = fixture();
+    let machine = f.machine.finish().unwrap();
+    let controller = machine
+        .vms()
+        .find(|vm| &vm.name == f.controller.name())
+        .unwrap();
+    assert!(controller.role.uplink().is_none());
+    assert!(
+        matches!(&controller.role, model::Role::Controller { worker_firewall, .. } if worker_firewall == f.firewall.name())
+    );
+    assert_eq!(
+        machine.relationships().domains[&controller.name].netvm,
+        ReferenceSetting::Disabled
+    );
+    let mut other = declarations();
+    let foreign = Vm::controller("sys-ctrl", &f.firewall, GiB(8)).unwrap();
+    assert!(other.machine.add(&foreign).is_err());
 }
 
 /// GUI association supplies both the read authority and the publisher's revocation lifetime.

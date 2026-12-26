@@ -168,20 +168,17 @@ impl Vm {
         )
     }
 
-    /// Declares a build controller with persistent state and the supplied uplink.
-    /// Autostarts in the background, after the default assistant when present.
-    /// Uses fixed memory and a larger boot filesystem.
-    /// Rejects invalid names; registration checks the uplink's machine membership.
-    pub fn controller<R: ProvidesNetwork, B>(
+    /// Declares a network-isolated review controller with persistent state.
+    /// Its disposable builds use a separately registered Linux firewall.
+    pub fn controller(
         name: &str,
-        uplink: &VmHandle<R, B>,
+        worker_firewall: &VmHandle<Firewall>,
         private_volume: GiB,
     ) -> Result<VmHandle<Controller>, AuthoringError> {
-        let uplink = uplink.reference.clone();
         Self::declare(
             name,
             Role::Controller {
-                uplink,
+                worker_firewall: worker_firewall.reference.clone(),
                 private_volume,
             },
             VmSettings {

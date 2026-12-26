@@ -761,7 +761,8 @@ fn package_usb_lab_keeps_network_dependencies_and_development_authority_explicit
     for key in ["default_netvm", "homeNetvm"] {
         assert_eq!(report[key], "sys-firewall");
     }
-    for key in ["devNetvm", "ctrlNetvm"] {
+    assert_eq!(report["ctrlNetvm"], Value::Null);
+    for key in ["devNetvm", "workerFirewall"] {
         assert_eq!(report[key], "sys-firewall-old");
     }
     assert_eq!(report["firewallNetvm"], "sys-net");

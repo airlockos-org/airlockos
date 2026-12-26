@@ -106,6 +106,20 @@ pub(crate) fn module(
             "$checker/bin/airlock" check-network-routes "$hostEtc/etc/airlock/qubes-topology.json" "$contract"
             touch "$out"
         "#);
-        ModuleBody::new(nix_record! { "system": nix_record! { "checks": NixValue::list([check]) } })
+        // Pin the build route in dom0's generation. It must never be inferred
+        // from the controller's NetVM or the machine-wide default.
+        let mut etc = nix_record! {};
+        if let Some(host) = machine.host()
+            && let Some(vm) = machine.vms().find(|vm| vm.name == host.controller)
+            && let Role::Controller { worker_firewall, .. } = &vm.role
+        {
+            etc = nix_record! {
+                "airlock/worker-firewall": nix_record! { "text": worker_firewall.as_str() },
+            };
+        }
+        ModuleBody::new(nix_record! {
+            "environment": nix_record! { "etc": etc },
+            "system": nix_record! { "checks": NixValue::list([check]) },
+        })
     }).into_expression()
 }

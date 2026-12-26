@@ -1,6 +1,27 @@
 use super::*;
 use serde_json::json;
 
+/// Omitting the controller's NetVM inherits a connected machine default.
+#[test]
+fn controller_needs_explicit_disconnection() -> Result<()> {
+    let mut topology: Topology = serde_json::from_value(json!({
+        "prefs":{"default_netvm":"sys-firewall"},
+        "domains":{"sys-ctrl":{}, "sys-firewall":{"netvm":null}}
+    }))?;
+    let required = serde_json::from_value(json!({"sys-ctrl":{"netvm":null,"role":"guest"}}))?;
+    let failure = check(&topology, &required).unwrap_err().to_string();
+    assert!(
+        failure.contains("sys-ctrl should be disconnected"),
+        "{failure}"
+    );
+    topology
+        .domains
+        .get_mut(&"sys-ctrl".parse()?)
+        .unwrap()
+        .netvm = VmReference::Disabled;
+    check(&topology, &required)
+}
+
 /// A client still points through its firewall after forwarding is turned off.
 #[test]
 fn disabled_forwarding_names_the_broken_hop() -> Result<()> {
@@ -8,7 +29,7 @@ fn disabled_forwarding_names_the_broken_hop() -> Result<()> {
     let topology = serde_json::from_value(json!({
         "prefs":{"default_netvm":"sys-firewall-old"},
         "domains":{
-            "sys-ctrl":{},
+            "usr-assistant":{},
             "sys-firewall-old":{"netvm":"sys-net","class":"StandaloneVM","prefs":{"provides_network":true, "kernelopts":format!("airlock.system={system}")},
                 "services":{"qubes-network":false,"qubes-firewall":true},
                 "backend":{"type":"nix-closure","system":{"source":system}}},
@@ -16,26 +37,26 @@ fn disabled_forwarding_names_the_broken_hop() -> Result<()> {
         }
     }))?;
     let required = serde_json::from_value(json!({
-        "sys-ctrl":{"netvm":"sys-firewall-old","role":"guest"},
+        "usr-assistant":{"netvm":"sys-firewall-old","role":"guest"},
         "sys-firewall-old":{"netvm":"sys-net","role":"linux-firewall","system":system},
         "sys-net":{"role":"driver"}
     }))?;
     let failure = check(&topology, &required).unwrap_err().to_string();
     assert!(
-        failure.contains("sys-ctrl requires network provider sys-firewall-old: qubes-network"),
+        failure.contains("usr-assistant requires network provider sys-firewall-old: qubes-network"),
         "{failure}"
     );
     let mut topology = topology;
     topology
         .domains
-        .get_mut(&"sys-ctrl".parse()?)
+        .get_mut(&"usr-assistant".parse()?)
         .unwrap()
         .netvm = VmReference::Disabled;
     assert!(
         check(&topology, &required)
             .unwrap_err()
             .to_string()
-            .contains("sys-ctrl requires netvm sys-firewall-old, installed netvm is none")
+            .contains("usr-assistant requires netvm sys-firewall-old, installed netvm is none")
     );
     Ok(())
 }

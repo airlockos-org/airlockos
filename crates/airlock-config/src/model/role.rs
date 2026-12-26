@@ -119,10 +119,10 @@ pub enum Role<R> {
         /// Determines virtualization, display services and physical hardware configuration.
         display: GuiDisplay,
     },
-    /// Builds machine candidates using its persistent build store and history.
+    /// Reviews deployments offline and retains validated build results.
     Controller {
-        /// Provider used to fetch sources and dependencies for machine builds.
-        uplink: R,
+        /// Only the disposable build VM connects to this firewall.
+        worker_firewall: R,
         /// Candidate history and the writable build store.
         private_volume: GiB,
     },
@@ -171,10 +171,10 @@ impl<R> Role<R> {
                 display: *display,
             },
             Self::Controller {
-                uplink,
+                worker_firewall,
                 private_volume,
             } => Role::Controller {
-                uplink: map(uplink),
+                worker_firewall: map(worker_firewall),
                 private_volume: *private_volume,
             },
             Self::Assistant {
@@ -195,16 +195,16 @@ impl<R> Role<R> {
     }
 
     /// Returns the declared provider for roles that consume another VM's network.
-    /// The PCI-owning driver and the isolated GUI have no upstream VM.
+    /// The worker route never becomes a network dependency of its controller.
     pub fn uplink(&self) -> Option<&R> {
         match self {
             Self::Service
             | Self::Isolated { .. }
             | Self::NetworkDriver { .. }
+            | Self::Controller { .. }
             | Self::Gui { .. } => None,
             Self::Firewall { uplink }
             | Self::Personal { uplink, .. }
-            | Self::Controller { uplink, .. }
             | Self::Assistant { uplink, .. }
             | Self::Command { uplink, .. } => Some(uplink),
         }

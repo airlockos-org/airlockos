@@ -17,6 +17,14 @@
 //! Vm::firewall("bad-firewall", &home);
 //! ```
 
+//! A disposable build cannot attach directly to the network driver.
+//!
+//! ```compile_fail,E0308
+//! # use airlock_config::model::{GiB, Vm};
+//! let network = Vm::network("sys-net", GiB(2)).unwrap();
+//! Vm::controller("sys-ctrl", &network, GiB(32));
+//! ```
+
 //! The GUI launch target must be a personal VM.
 //!
 //! ```compile_fail,E0308

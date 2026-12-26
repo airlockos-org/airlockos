@@ -14,10 +14,11 @@ asking for permission; apply a deployment when the user's request authorizes it.
 - `sys-gui` owns GNOME and forwards application windows. `usr-home` owns the
   user's applications and files. Read each VM's actual `netvm`; the global
   default does not override explicit assignments. In the Hermit cutover profile,
-  `usr-home` uses native `sys-firewall`, while `usr-assistant` and `sys-ctrl`
-  retain Linux `sys-firewall-old` for recovery. Both paths share `sys-net`,
-  which owns the network device.
-- `sys-ctrl` builds committed sources and submits validated artifacts. Dom0
+  `usr-home` uses native `sys-firewall`. The assistant and disposable build
+  workers use Linux `sys-firewall-old`. Both paths share `sys-net`, which owns
+  the network device.
+- `sys-ctrl` has no NetVM. It reviews committed sources, sends approved builds
+  to a disposable worker over qrexec and submits validated artifacts. Dom0
   owns Xen, Qubes policy, VM configuration, and journalled deployment.
 - The editable machine checkout is `~/airlockos-machine`. Start
   with `git status`, `AGENTS.md`, and `README.md` there.

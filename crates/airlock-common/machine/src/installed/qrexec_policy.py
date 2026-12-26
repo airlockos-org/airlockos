@@ -199,6 +199,11 @@ if protected == "deployment":
                 "airlock.Ctrl.MachinePlan", "airlock.Ctrl.MachineApply", "airlock.Ctrl.MachinePrepare",
                 "airlock.Ctrl.BuildPrepare", "airlock.Pool.AdmitCandidate", "airlock.Pool.AdmitBuild"}
     if "sys-ctrl" in classes:
+        # A disconnected NetVM must not leave a usable qrexec network proxy.
+        for method in ("qubes.UpdatesProxy", "qubes.ConnectTCP", "qubes.ConnectUDP"):
+            for target in [*classes, "@default", "@dispvm"]:
+                for arg in policy_arguments(method):
+                    check_route("sys-ctrl", target, method, arg, False)
         for method in reviewed:
             check_route("sys-ctrl", "dom0", method, "+", True)
     local.update(reviewed)

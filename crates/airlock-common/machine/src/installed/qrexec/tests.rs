@@ -153,6 +153,9 @@ airlock.Pool.AdmitBuild * sys-ctrl dom0 allow
     // field, source, bulk read, event stream or VM outside the selected inventory.
     let override_path = policy.join("06-read-override.policy");
     for rule in [
+        "qubes.UpdatesProxy * sys-ctrl @default allow target=usr-assistant",
+        "qubes.ConnectTCP +443 sys-ctrl usr-assistant ask",
+        "qubes.ConnectUDP +53 sys-ctrl usr-assistant allow",
         "admin.vm.property.Get +xid usr-assistant sys-ctrl deny",
         "admin.vm.property.Get +netvm usr-assistant sys-ctrl ask",
         "admin.vm.property.Get * usr-assistant sys-ctrl allow target=dom0",

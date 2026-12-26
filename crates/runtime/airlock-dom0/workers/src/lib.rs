@@ -8,7 +8,7 @@ mod profile;
 mod template;
 
 use airlock_dom0_storage::xen as xml;
-use airlock_nix_core::identity::BootId;
+use airlock_nix_core::identity::{BootId, GuestName};
 use anyhow::{Context, Result, ensure};
 use journal::{Lease, Registration};
 use profile::Profile;
@@ -145,6 +145,21 @@ pub fn run(operation: impl FnOnce(&str, &BootId) -> Result<()>) -> Result<()> {
 
 fn provision(lease: &mut Lease, operation: impl FnOnce(&str, &BootId) -> Result<()>) -> Result<()> {
     let profile = Profile::installed()?;
+    // An inherited default is a real connection. Refuse to start a build if
+    // live Qubes settings drifted from the reviewed isolation boundary.
+    ensure!(
+        tool("qvm-prefs", &["sys-ctrl", "netvm"])?.is_empty(),
+        "sys-ctrl must have no NetVM"
+    );
+    let provider: GuestName = fs::read_to_string("/etc/airlock/worker-firewall")?
+        .trim()
+        .parse()?;
+    let firewall = provider.as_str();
+    ensure!(
+        tool("qvm-prefs", &[firewall, "provides_network"])? == "True"
+            && !tool("qvm-prefs", &[firewall, "netvm"])?.is_empty(),
+        "worker requires an installed firewall with an upstream network"
+    );
     let [index, blob] = airlock_dom0_storage::worker::attach(|generation| {
         lease.generation = Some(generation);
         lease.save()
@@ -166,13 +181,6 @@ fn provision(lease: &mut Lease, operation: impl FnOnce(&str, &BootId) -> Result<
             "invalid worker disk"
         );
     }
-    // Inherit only the controller's installed firewall route. A request
-    // cannot select a provider or attach the worker directly to sys-net.
-    let firewall = tool("qvm-prefs", &["sys-ctrl", "netvm"])?;
-    ensure!(
-        matches!(firewall.as_str(), "sys-firewall" | "sys-firewall-old"),
-        "no approved build firewall"
-    );
     let base = lease.base();
     profile.prepare(&base, &lease.pool())?;
     lease.template = Some(registration(&base)?);
@@ -189,7 +197,7 @@ fn provision(lease: &mut Lease, operation: impl FnOnce(&str, &BootId) -> Result<
     )?;
     let name = disposable(&reply)?;
     let uuid = registration(name)?;
-    tool("qvm-prefs", &[name, "netvm", &firewall])?;
+    tool("qvm-prefs", &[name, "netvm", firewall])?;
     ensure!(
         tool("qvm-prefs", &[name, "template"])? == base
             && tool("qvm-prefs", &[name, "auto_cleanup"])? == "True"

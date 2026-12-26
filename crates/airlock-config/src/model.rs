@@ -617,6 +617,15 @@ impl Machine {
                 "launch target",
                 &default_application.definition,
             )?;
+        } else if let Role::Controller {
+            worker_firewall, ..
+        } = &definition.role
+        {
+            self.check_reference(
+                vm.reference.name(),
+                "worker firewall",
+                &worker_firewall.definition,
+            )?;
         } else if let Some(uplink) = definition.role.uplink() {
             self.check_reference(vm.reference.name(), "network", &uplink.definition)?;
         }

@@ -1,3 +1,7 @@
+# Keep the offline controller off network relays, including default targets.
+qubes.UpdatesProxy * sys-ctrl * deny
+qubes.ConnectTCP * sys-ctrl * deny
+qubes.ConnectUDP * sys-ctrl * deny
 # Machine configuration is published by the dom0 deployment coordinator.
 qubes.VMShell * @anyvm dom0 deny
 qubes.VMExec * @anyvm dom0 deny
