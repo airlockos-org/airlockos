@@ -16,7 +16,13 @@ use airlock_nix_core::{
         protocol::worker::{Candidate, Destination, Inventory, Job, LEASE_SECONDS, Lease},
     },
 };
+use airlock_nix_core::{
+    identity::{GuestName, SourceIdentity},
+    runtime::{progress, protocol::Header},
+    state::StateStore,
+};
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io::{self, BufReader, Read, Write},
@@ -70,7 +76,11 @@ fn receive(destination: &Destination, job: Job, source: File) -> Result<cache::V
 }
 
 /// Close even a failed operation. Never admit any result until retirement is acknowledged.
-fn transaction(grant: &Grant, lock: &OperationLock, profile: ReleaseProfile) -> Result<StorePath> {
+fn transaction(
+    grant: &Grant,
+    lock: &OperationLock,
+    profile: ReleaseProfile,
+) -> Result<cache::Imported> {
     grant.check(lock)?;
     let header = grant.header().clone();
     header.candidate()?;
@@ -114,9 +124,72 @@ fn transaction(grant: &Grant, lock: &OperationLock, profile: ReleaseProfile) -> 
     );
     let verified = result?;
     grant.check(lock)?;
-    let path = verified.import()?;
+    let path = progress::phase("importing_worker_objects", || verified.import())?;
     grant.check(lock)?;
     Ok(path)
+}
+
+/// One replaceable entry per guest. Store no decisions, lease credentials or
+/// admission receipts. Planning and applying the same source share build work.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestResult {
+    // The original reviewed Git and lock identities.
+    source: SourceIdentity,
+    // Distinguishes hardware from the nested lab.
+    profile: ReleaseProfile,
+    // Guest selected by the approved submission.
+    target: GuestName,
+    // Local registration evidence collected after confirmed worker retirement.
+    imported: cache::Imported,
+}
+
+impl GuestResult {
+    fn matches(&self, header: &Header, profile: ReleaseProfile) -> bool {
+        !header.action.is_machine()
+            && header.target.as_ref() == Some(&self.target)
+            && header.source() == self.source
+            && profile == self.profile
+    }
+}
+
+pub(super) fn guest(
+    store: &StateStore,
+    grant: &Grant,
+    lock: &OperationLock,
+    profile: ReleaseProfile,
+    target: &GuestName,
+) -> crate::Result<StorePath> {
+    grant.check(lock)?;
+    let header = grant.header();
+    header.candidate()?;
+    crate::require(
+        header.target.as_ref() == Some(target),
+        "guest build target changed",
+    )?;
+    let key = format!("verified-guest-v1-{target}");
+    if records::record_path(&key)?.try_exists()? {
+        let saved: GuestResult = records::read_owned(&key)?;
+        if saved.matches(header, profile)
+            && progress::phase("checking_guest_result", || saved.imported.available())
+                .map_err(failure)?
+        {
+            grant.check(lock)?;
+            return Ok(saved.imported.result);
+        }
+    }
+    let saved = GuestResult {
+        source: header.source(),
+        target: target.clone(),
+        profile,
+        imported: transaction(grant, lock, profile).map_err(failure)?,
+    };
+    records::save(store, &key, &saved)?;
+    Ok(saved.imported.result)
+}
+
+fn failure(error: anyhow::Error) -> crate::Error {
+    crate::Error::Message(format!("disposable build failed: {error:#}"))
 }
 
 pub(super) fn build(
@@ -125,5 +198,6 @@ pub(super) fn build(
     profile: ReleaseProfile,
 ) -> crate::Result<StorePath> {
     transaction(grant, lock, profile)
-        .map_err(|e| crate::Error::Message(format!("disposable build failed: {e:#}")))
+        .map(|imported| imported.result)
+        .map_err(failure)
 }

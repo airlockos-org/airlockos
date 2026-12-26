@@ -81,7 +81,7 @@ pub(super) fn execute(
         .target
         .as_ref()
         .ok_or_else(|| Error::Message("guest request has no target".into()))?;
-    let receipt = build::guest(grant, lock, profile, target)?;
+    let receipt = build::guest(store, grant, lock, profile, target)?;
     let publication = cache::publish(store, grant, lock, &receipt.system)?;
     let request = GuestDeploymentRequest::reviewed(receipt, grant.id().clone())?;
 

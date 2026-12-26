@@ -14,6 +14,7 @@ use airlock_nix_core::{
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -149,20 +150,19 @@ fn check_missing(reachable: &BTreeSet<&StorePath>, missing: &[StorePath]) -> Res
     Ok(())
 }
 
-fn absent(inventory: &Inventory) -> Result<Vec<StorePath>> {
+fn absent(paths: &[StorePath]) -> Result<Vec<StorePath>> {
     let mut missing = BTreeSet::new();
-    let paths = inventory.keys().collect::<Vec<_>>();
     for chunk in paths.chunks(256) {
         let mut command = Command::new("airlock-config-nix-store");
         command
             .args(["--check-validity", "--print-invalid"])
-            .args(chunk.iter().map(|p| p.as_str()));
+            .args(chunk.iter().map(StorePath::as_str));
         let output = process::run(&mut command, None, Some(Duration::from_secs(120)))?
             .checked("query controller store")?;
         for line in std::str::from_utf8(&output)?.lines() {
             let path: StorePath = line.parse()?;
             ensure!(
-                inventory.contains_key(&path) && missing.insert(path),
+                chunk.binary_search(&path).is_ok() && missing.insert(path),
                 "invalid missing-object observation"
             );
         }
@@ -173,7 +173,7 @@ fn absent(inventory: &Inventory) -> Result<Vec<StorePath>> {
 impl Pending {
     pub(super) fn new(candidate: Candidate, inventory: Inventory) -> Result<Self> {
         let reachable = reachable(&candidate, &inventory)?;
-        let missing = absent(&inventory)?;
+        let missing = absent(&inventory.keys().cloned().collect::<Vec<_>>())?;
         check_missing(&reachable, &missing)?;
         let bytes: u64 = missing.iter().map(|p| inventory[p].nar_size).sum();
         let stat = rustix::fs::statvfs(records::root()?)?;
@@ -252,8 +252,44 @@ References: {references}"
     Ok(())
 }
 
+/// Recheck the entire local graph, including the recipes needed for publication.
+/// A lost private store or a different immutable base is a miss, never permission
+/// to substitute missing objects over the network.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Imported {
+    // Root descriptor for the verified job.
+    pub result: StorePath,
+    // Canonical order of the objects checked after transfer.
+    paths: Vec<StorePath>,
+    // Bind the descriptor to the local Nix registrations, including derivation links.
+    fingerprint: [u8; 32],
+}
+
+impl Imported {
+    fn fingerprint(result: &StorePath, observed: &Inventory) -> Result<[u8; 32]> {
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, &(result, observed))?;
+        Ok(digest.finalize().into())
+    }
+
+    pub(super) fn available(&self) -> Result<bool> {
+        ensure!(
+            self.paths.len() <= MAX_PATHS
+                && self.paths.windows(2).all(|pair| pair[0] < pair[1])
+                && self.paths.binary_search(&self.result).is_ok(),
+            "invalid retained guest inventory"
+        );
+        if !absent(&self.paths)?.is_empty() {
+            return Ok(false);
+        }
+        let observed = worker::inventory(&self.paths)?;
+        Ok(self.fingerprint == Self::fingerprint(&self.result, &observed)?)
+    }
+}
+
 impl Verified {
-    pub(super) fn import(self) -> Result<StorePath> {
+    pub(super) fn import(self) -> Result<Imported> {
         if !self.pending.missing.is_empty() {
             let cache = format!("file://{}", self.cache.path().display());
             // Only the generated local cache is a source. The private overlay
@@ -285,7 +321,12 @@ impl Verified {
                 "registered closure differs from worker offer"
             );
         }
-        Ok(self.pending.result)
+        let result = self.pending.result;
+        Ok(Imported {
+            fingerprint: Imported::fingerprint(&result, &observed)?,
+            result,
+            paths,
+        })
     }
 }
 

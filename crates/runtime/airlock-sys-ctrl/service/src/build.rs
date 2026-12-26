@@ -194,13 +194,14 @@ pub(crate) fn machine(
 }
 
 pub(crate) fn guest(
+    store: &StateStore,
     grant: &Grant,
     lock: &OperationLock,
     profile: ReleaseProfile,
     target: &GuestName,
 ) -> Result<AdmissionReceipt> {
     grant.check(lock)?;
-    let output = disposable::build(grant, lock, profile)?;
+    let output = disposable::guest(store, grant, lock, profile, target)?;
     grant.check(lock)?;
     let receipt: AdmissionReceipt = crate::decode(&process::output(
         "airlock-usr-assistant-machine-build",

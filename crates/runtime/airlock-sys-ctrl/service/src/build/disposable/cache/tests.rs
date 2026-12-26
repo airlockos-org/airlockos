@@ -89,3 +89,43 @@ fn interrupted_transfer_cleanup_stays_inside_the_operation() -> Result<()> {
     assert!(!abandoned.exists());
     Ok(())
 }
+
+#[test]
+fn guest_reuse_requires_the_same_source_target_profile_and_local_graph() -> Result<()> {
+    use super::super::{GuestResult, ReleaseProfile};
+    let (candidate, inventory) = fixture()?;
+    let mut header = candidate.job.header;
+    header.action = Action::GuestPlan;
+    header.target = Some("usr-home".parse()?);
+    let result = candidate.result;
+    let saved = GuestResult {
+        profile: ReleaseProfile::QemuLab,
+        target: "usr-home".parse()?,
+        source: header.source(),
+        imported: Imported {
+            fingerprint: Imported::fingerprint(&result, &inventory)?,
+            paths: vec![result.clone()],
+            result: result.clone(),
+        },
+    };
+    assert!(saved.matches(&header, ReleaseProfile::QemuLab));
+    header.action = Action::GuestApply;
+    assert!(saved.matches(&header, ReleaseProfile::QemuLab));
+    assert!(!saved.matches(&header, ReleaseProfile::UsbLab));
+    let mut changed = header.clone();
+    changed.target = Some("usr-assistant".parse()?);
+    assert!(!saved.matches(&changed, ReleaseProfile::QemuLab));
+    changed = header.clone();
+    changed.lock_hash = "c".repeat(64).parse()?;
+    assert!(!saved.matches(&changed, ReleaseProfile::QemuLab));
+    changed = header;
+    changed.revision = "d".repeat(40).parse()?;
+    assert!(!saved.matches(&changed, ReleaseProfile::QemuLab));
+    let mut modified = inventory.clone();
+    modified.get_mut(&result).unwrap().nar_size += 1;
+    assert_ne!(
+        saved.imported.fingerprint,
+        Imported::fingerprint(&result, &modified)?
+    );
+    Ok(())
+}
