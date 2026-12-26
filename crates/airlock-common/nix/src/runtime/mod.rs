@@ -55,6 +55,9 @@ pub enum Error {
         #[from]
         serde_json::Error,
     ),
+    /// A child exceeded the fixed byte budget for one captured stream.
+    #[error("child output exceeded the capture limit")]
+    CaptureLimit,
     /// A transport precondition failed with a contextual diagnostic.
     #[error("{0}")]
     Message(

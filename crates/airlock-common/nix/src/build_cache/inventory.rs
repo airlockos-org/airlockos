@@ -10,6 +10,35 @@ use std::{
     time::Duration,
 };
 
+// Derivation JSON includes full build environments. Keep its batches smaller
+// than path, registration and size queries, even for the same inventory.
+const RECIPE_BATCH: usize = 256;
+const PATH_BATCH: usize = 512;
+
+/// Split only oversized read-only queries. A batch must finish capture before
+/// consuming any results, so retrying its halves preserves registration order.
+fn batches<T>(items: &[T], size: usize, mut query: impl FnMut(&[T]) -> Result<()>) -> Result<()> {
+    fn visit<T>(chunk: &[T], query: &mut impl FnMut(&[T]) -> Result<()>) -> Result<()> {
+        match query(chunk) {
+            Err(error)
+                if chunk.len() > 1
+                    && matches!(
+                        error.downcast_ref::<crate::runtime::Error>(),
+                        Some(crate::runtime::Error::CaptureLimit)
+                    ) =>
+            {
+                let (left, right) = chunk.split_at(chunk.len() / 2);
+                visit(left, query)?;
+                visit(right, query)
+            }
+            result => result,
+        }
+    }
+    items
+        .chunks(size)
+        .try_for_each(|chunk| visit(chunk, &mut query))
+}
+
 /// Installed Nix adapters; callers choose the existing worker overlay or host store.
 pub struct Tools<'a> {
     /// Nix command for reading derivations and path metadata.
@@ -63,7 +92,7 @@ impl Tools<'_> {
 
     fn query(&self, roots: &[StorePath], options: &[&str]) -> Result<BTreeSet<StorePath>> {
         let mut result = BTreeSet::new();
-        for chunk in roots.chunks(128) {
+        batches(roots, PATH_BATCH, |chunk| {
             let mut args = vec!["--query"];
             args.extend_from_slice(options);
             args.extend(chunk.iter().map(|path| path.as_str()));
@@ -74,7 +103,8 @@ impl Tools<'_> {
                     "build closure exceeds object limit"
                 );
             }
-        }
+            Ok(())
+        })?;
         Ok(result)
     }
 
@@ -91,7 +121,7 @@ impl Tools<'_> {
             .filter(|p| p.as_str().ends_with(".drv"))
             .collect();
         let mut selected = Vec::new();
-        for chunk in derivations.chunks(32) {
+        batches(&derivations, RECIPE_BATCH, |chunk| {
             let mut args = vec![
                 "--extra-experimental-features",
                 "nix-command",
@@ -101,7 +131,8 @@ impl Tools<'_> {
             ];
             args.extend(chunk.iter().map(|path| path.as_str()));
             selected.extend(recipes::selected(chunk, &self.run(self.nix, &args)?)?);
-        }
+            Ok(())
+        })?;
         ensure!(
             !selected.is_empty(),
             "build has no reusable Airlock application recipes"
@@ -118,7 +149,7 @@ impl Tools<'_> {
     /// substitutions, omissions and extras without collecting another set of keys.
     fn measure(&self, ordered: &[&StorePath]) -> Result<BTreeMap<StorePath, u64>> {
         let mut result = BTreeMap::new();
-        for chunk in ordered.chunks(128) {
+        batches(ordered, PATH_BATCH, |chunk| {
             let mut args = vec![
                 "--extra-experimental-features",
                 "nix-command",
@@ -138,7 +169,8 @@ impl Tools<'_> {
                     .into_iter()
                     .map(|(path, value)| (path, value.nar_size)),
             );
-        }
+            Ok(())
+        })?;
         Ok(result)
     }
 
@@ -225,7 +257,7 @@ impl Tools<'_> {
     pub fn registration(&self, paths: &BTreeMap<StorePath, u64>) -> Result<String> {
         let ordered: Vec<_> = paths.keys().collect();
         let mut registration = String::new();
-        for chunk in ordered.chunks(128) {
+        batches(&ordered, PATH_BATCH, |chunk| {
             let mut args = vec!["--dump-db"];
             args.extend(chunk.iter().map(|path| path.as_str()));
             registration.push_str(std::str::from_utf8(&self.run(self.nix_store, &args)?)?);
@@ -233,7 +265,8 @@ impl Tools<'_> {
                 registration.len() <= 64 * 1024 * 1024,
                 "build registration exceeds limit"
             );
-        }
+            Ok(())
+        })?;
         Ok(registration)
     }
 }
@@ -250,6 +283,34 @@ struct Recipes {
 mod tests {
     use super::*;
     use crate::job::submission::{Action, RequestSchema};
+
+    #[test]
+    fn oversized_batches_preserve_order_and_other_errors_stop_immediately() -> Result<()> {
+        let paths = [1, 2, 3, 4, 5, 6, 7];
+        let mut captured = Vec::new();
+        batches(&paths, 5, |chunk| {
+            if chunk.len() > 2 {
+                return Err(crate::runtime::Error::CaptureLimit.into());
+            }
+            captured.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        assert_eq!(captured, paths);
+        let mut calls = 0;
+        let failed = batches(&paths, 5, |_| {
+            calls += 1;
+            anyhow::bail!("query failed")
+        });
+        assert!(failed.is_err());
+        assert_eq!(calls, 1);
+        assert!(
+            batches(&paths[..1], 5, |_| Err(
+                crate::runtime::Error::CaptureLimit.into()
+            ))
+            .is_err()
+        );
+        Ok(())
+    }
 
     /// Exercise the sender and independent receiver against an existing completed application.
     #[test]

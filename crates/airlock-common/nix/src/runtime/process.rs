@@ -124,10 +124,9 @@ impl<T: Read + AsFd> Capture<T> {
         match pipe.read(&mut buffer) {
             Ok(0) => {
                 let pending = self.frames.finish();
-                require(
-                    pending.len() <= LIMIT - self.bytes.len(),
-                    "child output exceeded the capture limit",
-                )?;
+                if pending.len() > LIMIT - self.bytes.len() {
+                    return Err(Error::CaptureLimit);
+                }
                 self.bytes.extend_from_slice(&pending);
                 self.pipe = None;
                 Ok(true)
@@ -139,10 +138,9 @@ impl<T: Read + AsFd> Capture<T> {
                 } else {
                     buffer[..size].to_vec()
                 };
-                require(
-                    captured.len() <= LIMIT - self.bytes.len(),
-                    "child output exceeded the capture limit",
-                )?;
+                if captured.len() > LIMIT - self.bytes.len() {
+                    return Err(Error::CaptureLimit);
+                }
                 if mode == Stream::Forward {
                     let _ = io::stderr().write_all(&buffer[..size]);
                 }
