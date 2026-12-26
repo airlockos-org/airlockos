@@ -20,7 +20,9 @@ pub(crate) use store::evidence;
 
 use super::runtime::{Session, path};
 use super::wire::{SetupBackend, TopologyDomains};
+use crate::model::GenerationId;
 use airlock_deployment_core::storage as verified;
+use airlock_machine_core::boot::PreparedIdentity;
 use airlock_nix_core::identity::GuestName;
 use anyhow::{Context, Result, ensure};
 use configuration::{BackendDomain, NativeConfig};
@@ -56,6 +58,32 @@ fn physical(source: &str) -> PathBuf {
         return root.join(source.trim_start_matches('/'));
     }
     source.into()
+}
+
+/// Unchanged image guests need their prepared root even when the original Nix file
+/// is still visible. The descriptor only identifies which committed generation to
+/// inspect. A staged selection always takes precedence.
+pub(crate) fn root_generation(
+    name: &GuestName,
+    artifact: &Path,
+    staged: Option<GenerationId>,
+) -> Result<Option<GenerationId>> {
+    let prepared = artifact.join("prepared.json");
+    if staged.is_some() {
+        return Ok(staged);
+    }
+    if let Err(error) = prepared.symlink_metadata() {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(error.into());
+    }
+    let hint: PreparedIdentity = crate::state::configuration(&prepared)?;
+    ensure!(
+        hint.domain == crate::store::runtime_namespace(name.as_str()),
+        "prepared staging namespace differs"
+    );
+    Ok(Some(hint.generation))
 }
 
 /// Read one observed feature only in apply mode, keeping plan mode independent of mutable metadata.
@@ -176,13 +204,20 @@ fn reconcile_with(
     }
 
     let requests = Requests { deployment, boot };
-    let generation_text = generation.map(|generation| generation.to_string());
+    let root_generation = root_generation(&name, &artifact, generation)?;
+    let generation_text = root_generation.map(|generation| generation.to_string());
     if session.apply {
         session.runner.hold_writer(root::writer(&name)?)?;
     }
     let root_state = root::reconcile(session, &config, generation_text.as_deref(), &requests)?;
     root::private(session, domain, config.private_size, authority)?;
     let store_state = store::reconcile(session, &config, &artifact, &requests)?;
+    if let (Some(expected), Some(receipt)) = (root_generation, &store_state.receipt) {
+        ensure!(
+            receipt.identity.generation == expected,
+            "installed store differs from resolved root generation for {domain}"
+        );
+    }
 
     boot::publish(
         session,
@@ -373,4 +408,40 @@ fn checked_task(
     session.finish(&result)?;
     result?;
     Ok(session.result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An unchanged image guest in a partial deployment still has a prepared root.
+    #[test]
+    fn prepared_root_is_bound_to_its_guest_unless_explicitly_staged() -> Result<()> {
+        let artifact = tempfile::tempdir()?;
+        let name = "sys-net".parse()?;
+        let other = "usr-home".parse()?;
+        let initial = "1".parse()?;
+        let staged = "2".parse()?;
+        let descriptor = artifact.path().join("prepared.json");
+        assert_eq!(root_generation(&name, artifact.path(), None)?, None);
+        std::fs::write(
+            &descriptor,
+            serde_json::to_vec(&PreparedIdentity::new(
+                "sys-net-runtime-store".into(),
+                initial,
+            ))?,
+        )?;
+        assert_eq!(
+            root_generation(&name, artifact.path(), None)?,
+            Some(initial)
+        );
+        assert!(root_generation(&other, artifact.path(), None).is_err());
+        std::fs::write(&descriptor, b"{}")?;
+        assert!(root_generation(&name, artifact.path(), None).is_err());
+        assert_eq!(
+            root_generation(&name, artifact.path(), Some(staged))?,
+            Some(staged)
+        );
+        Ok(())
+    }
 }

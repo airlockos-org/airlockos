@@ -3,6 +3,7 @@
 //! The numeric map is a compatibility projection; native setup never reconstructs authority from it.
 
 use super::*;
+use crate::setup_config::backend::root_generation;
 use crate::store::{GenerationMatchOutcome, GenerationMatchSchema};
 use airlock_deployment_core::{
     boot::SelectedGeneration,
@@ -14,7 +15,6 @@ use airlock_deployment_core::{
         },
     },
 };
-use airlock_machine_core::boot::PreparedIdentity;
 
 impl Coordinator {
     /// Resolve and authenticate complete selections before publishing the authoritative intent.
@@ -70,33 +70,24 @@ impl Coordinator {
                             RecordedResolution::Retained(s) => s.generation.try_into()?,
                             _ => bail!("retained staging classification differs"),
                         }
-                    } else if let Some(pin) = pin {
-                        pin.try_into()?
+                    } else if let Some(generation) = root_generation(
+                        &name,
+                        Path::new(&native.artifact),
+                        pin.map(TryInto::try_into).transpose()?,
+                    )? {
+                        generation
                     } else {
-                        let prepared = Path::new(&native.artifact).join("prepared.json");
-                        if prepared.try_exists()? {
-                            // Prepared descriptors are immutable configuration and may use store symlinks.
-                            let hint: PreparedIdentity = state::configuration(&prepared)?;
-                            ensure!(
-                                hint.domain.as_str()
-                                    == crate::store::runtime_namespace(name.as_str()),
-                                "prepared staging namespace differs"
-                            );
-                            hint.generation
-                        } else {
-                            let reply = self.store().find(&name, backend, "usr-assistant")?;
-                            let GenerationMatchSchema::V1 = reply.schema;
-                            ensure!(
-                                reply.domain.as_str()
-                                    == crate::store::runtime_namespace(name.as_str()),
-                                "retained lookup namespace differs"
-                            );
-                            match reply.outcome {
-                                GenerationMatchOutcome::Found { generation, .. } => generation,
-                                GenerationMatchOutcome::Missing => bail!(
-                                    "retained image generation unavailable; refusing implicit admission"
-                                ),
-                            }
+                        let reply = self.store().find(&name, backend, "usr-assistant")?;
+                        let GenerationMatchSchema::V1 = reply.schema;
+                        ensure!(
+                            reply.domain.as_str() == crate::store::runtime_namespace(name.as_str()),
+                            "retained lookup namespace differs"
+                        );
+                        match reply.outcome {
+                            GenerationMatchOutcome::Found { generation, .. } => generation,
+                            GenerationMatchOutcome::Missing => bail!(
+                                "retained image generation unavailable; refusing implicit admission"
+                            ),
                         }
                     };
                     let wanted = match original {
