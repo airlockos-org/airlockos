@@ -241,14 +241,14 @@ impl Coordinator {
             bail!("publication attempt lost its authorization");
         };
         match received {
-            Ok((admission, views)) => {
+            Ok((admission, base)) => {
                 gate.advance(Event::Verified);
                 let receipt = BuildPublicationReceipt {
                     admission,
                     build_publication: PublishedBuild::new(
                         token.clone(),
                         record.request.result.clone(),
-                        views,
+                        base,
                     ),
                 };
                 record.stage = Stage::Committed {

@@ -162,10 +162,8 @@ fn required_files(
         files.insert(format!(
             "domains/{domain}/generations/{generation}/registration"
         ));
-        let role = domain
-            .strip_suffix("-build-store")
-            .context("invalid builder domain")?;
-        files.insert(format!("builders/{role}.json"));
+        builder.identity.check()?;
+        files.insert("builders/shared.json".into());
         if path
             .parent()
             .context("missing builder directory")?
@@ -176,9 +174,12 @@ fn required_files(
                 "domains/{domain}/generations/{generation}/build-seed.json"
             ));
         }
-        files.insert(format!(
-            "running/{domain}/{generation}/builder-persistent.json"
-        ));
+        for role in &builder.consumers {
+            files.insert(format!(
+                "running/{domain}/{generation}/{pin}.json",
+                pin = role.pin()
+            ));
+        }
     }
     let map = root.join(store.binding.canonical_blob_map.strip_prefix(runtime)?);
     pool_path(root, &map)?;

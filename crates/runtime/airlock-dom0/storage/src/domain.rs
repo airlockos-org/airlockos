@@ -825,8 +825,8 @@ fn check_builder(
         .find(|old| old.generation == generation && old.closure_hash == coordinates.closure_hash)
         .context("unapproved persistent builder base transition")?;
     let _lock = PoolLock::acquire(&target.pool_root.join("admission.lock"))?;
-    let domain = format!("{domain}-build-store", domain = target.domain);
-    let manifest = records::load_generation(&target.pool_root, &domain, generation.get())?;
+    let domain = airlock_nix_core::builder_store::DOMAIN;
+    let manifest = records::load_generation(&target.pool_root, domain, generation.get())?;
     let base = manifest
         .details
         .builder
@@ -841,7 +841,8 @@ fn check_builder(
         &target.pool_root,
         &target.pool_root,
         &target.pool_name,
-        &domain,
+        airlock_nix_core::builder_store::Role::parse(target.domain.as_str())
+            .context("invalid builder consumer")?,
         &manifest,
     )?;
     ensure!(

@@ -8,6 +8,30 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Stable volume IDs stay distinct even when the consumers pin the same generation.
+#[test]
+fn builder_namespace_is_bound_to_the_consuming_guest() {
+    let config = json!({"name":"builder-data","generation":3,"view_kind":"erofs-blob-map"});
+    for owner in airlock_nix_core::builder_store::Role::ALL {
+        let domain = owner.name().parse().unwrap();
+        let options = config.as_object().unwrap().clone();
+        let result = normalize(Some(&domain), options.clone(), false).unwrap();
+        assert_eq!(
+            result.fields.domain_name.as_deref(),
+            Some(owner.attachment())
+        );
+        let mut persisted = options;
+        persisted.insert("vid".into(), json!("existing"));
+        persisted.insert("domain_name".into(), json!(owner.attachment()));
+        for guest in ["usr-assistant", "sys-ctrl", "usr-home"] {
+            assert_eq!(
+                normalize(Some(&guest.parse().unwrap()), persisted.clone(), false).is_ok(),
+                guest == owner.name()
+            );
+        }
+    }
+}
+
 /// Mapper paths belong to an attachment, never the persisted Qubes configuration.
 #[test]
 fn normalization_preserves_immutable_metadata_without_transient_devices() {

@@ -36,12 +36,9 @@ pub(super) struct Progress {
     /// Admission receipt from the pool.
     #[serde(skip_serializing_if = "Option::is_none")]
     admission: Option<AdmissionReceipt>,
-    /// Controller's new verified builder descriptor.
-    #[serde(rename = "sys-ctrl", skip_serializing_if = "Option::is_none")]
-    controller: Option<BuilderDescriptor>,
-    /// Assistant's new verified builder descriptor.
-    #[serde(rename = "usr-assistant", skip_serializing_if = "Option::is_none")]
-    assistant: Option<BuilderDescriptor>,
+    /// Fully pinned shared generation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base: Option<BuilderDescriptor>,
 }
 
 impl Progress {
@@ -51,8 +48,7 @@ impl Progress {
             BuildPublicationObservation::Admission(receipt) => {
                 self.admission = Some(receipt.clone())
             }
-            BuildPublicationObservation::Controller(view) => self.controller = Some(view.clone()),
-            BuildPublicationObservation::Assistant(view) => self.assistant = Some(view.clone()),
+            BuildPublicationObservation::Base(base) => self.base = Some(base.clone()),
         }
     }
 }

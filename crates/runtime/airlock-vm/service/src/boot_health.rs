@@ -154,8 +154,9 @@ pub(crate) fn execute(request: Request) -> Result<()> {
             )?;
             let ready: airlock_nix_core::builder_store::Ready =
                 airlock_nix_core::state::read_json(&runtime.join("ready.json"), 1024 * 1024)?;
+            ready.identity.validate()?;
             ensure!(
-                ready.identity.matches_role(role),
+                ready.role.name() == role,
                 "worker build store belongs to another role"
             );
             Ok(())

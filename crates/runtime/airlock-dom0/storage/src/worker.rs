@@ -1,4 +1,4 @@
-//! Independent immutable builder views for one serialized disposable at a time.
+//! One serialized disposable pins the shared immutable base independently of both guests.
 //! Write the selected generation to the worker journal under the admission lock,
 //! before publishing either pin. Cleanup can then replay from any interruption.
 use crate::{
@@ -7,11 +7,10 @@ use crate::{
     host, records,
     views::attachment::{self, Owner},
 };
-use airlock_nix_core::identity::GenerationId;
+use airlock_nix_core::{builder_store::DOMAIN, identity::GenerationId};
 use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
 
-const DOMAIN: &str = "sys-ctrl-build-store";
 const VOLUME: &str = "disposable-worker";
 
 /// Select the currently admitted base independently of any running controller.

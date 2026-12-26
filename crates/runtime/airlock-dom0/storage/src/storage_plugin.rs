@@ -49,7 +49,7 @@ pub struct Metadata {
 
 /// Constructor inputs; arbitrary upstream kwargs stay in Python and never enter this request.
 pub struct NormalizationInput {
-    /// Consuming guest used only when synthesizing a missing driver identity.
+    /// Consuming guest for builder authorization and synthesized volume identifiers.
     pub domain: Option<GuestName>,
     /// Upstream volume key, defaulting to store only for identity synthesis.
     pub name: String,

@@ -8,7 +8,7 @@ use crate::{fs::*, records, runtime};
 use airlock_deployment_core::retention::mapping::{self, Removal};
 use airlock_deployment_core::retention::runtime::{Context as ReleaseContext, Phase, Presence};
 use airlock_machine_core::model::{MapSegment, guest_store_layout};
-use airlock_nix_core::identity::ClosureHash;
+use airlock_nix_core::{builder_store::Role, identity::ClosureHash};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -47,7 +47,12 @@ pub(crate) fn has_receipt(
         manifest.generation.get(),
         closure.as_str(),
     );
-    for owner in [Owner::Guest, Owner::Worker] {
+    for owner in [
+        Owner::Guest,
+        Owner::Worker,
+        Owner::Builder(Role::SysCtrl),
+        Owner::Builder(Role::UsrAssistant),
+    ] {
         let path = owner.receipt(root, &name);
         match std::fs::symlink_metadata(&path) {
             Ok(item) => {
@@ -185,10 +190,11 @@ struct MapperReceipt<'a> {
     device: PathBuf,
 }
 
-/// A disposable must never reuse or retire the controller's own mapper.
+/// Each consumer owns a separate mapper even when it attaches the same immutable generation.
 #[derive(Clone, Copy)]
 pub(crate) enum Owner {
     Guest,
+    Builder(Role),
     Worker,
 }
 
@@ -196,6 +202,7 @@ impl Owner {
     fn name(self, base: &str) -> String {
         match self {
             Self::Guest => base.to_owned(),
+            Self::Builder(role) => format!("{base}-{consumer}", consumer = role.name()),
             Self::Worker => format!("{base}-worker"),
         }
     }
@@ -207,13 +214,22 @@ impl Owner {
 }
 
 #[test]
-fn controller_and_worker_never_share_mapper_receipts() {
+fn shared_consumers_never_retire_another_mapper() {
     let root = Path::new("/pool");
-    let base = dm_name("sys-ctrl-build-store", 42, &"a".repeat(64));
-    assert_eq!(Owner::Guest.name(&base), base);
-    assert_ne!(
-        Owner::Guest.receipt(root, &base),
-        Owner::Worker.receipt(root, &base)
+    let base = dm_name(airlock_nix_core::builder_store::DOMAIN, 42, &"a".repeat(64));
+    let owners = [
+        Owner::Builder(Role::SysCtrl),
+        Owner::Builder(Role::UsrAssistant),
+        Owner::Worker,
+        Owner::Guest,
+    ];
+    let paths = owners.map(|owner| owner.receipt(root, &base));
+    assert_eq!(
+        paths
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        owners.len()
     );
     assert_eq!(Owner::Worker.name(&base), format!("{base}-worker"));
 }

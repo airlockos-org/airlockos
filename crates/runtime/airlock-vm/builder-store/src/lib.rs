@@ -21,23 +21,7 @@ use std::{
     fs, io::Write, os::unix::fs::PermissionsExt, path::Path, process::Command, time::Duration,
 };
 
-/// Worker whose immutable base and private output are being attached.
-#[derive(Clone, Copy)]
-pub enum Role {
-    /// User development worker.
-    UsrAssistant,
-    /// Controller build worker.
-    SysCtrl,
-}
-
-impl Role {
-    fn name(self) -> &'static str {
-        match self {
-            Self::UsrAssistant => "usr-assistant",
-            Self::SysCtrl => "sys-ctrl",
-        }
-    }
-}
+pub use airlock_nix_core::builder_store::Role;
 
 /// Only startup can select the worker account, devices and Nix importer.
 pub enum Operation<'a> {
@@ -62,7 +46,7 @@ pub struct Store<'a> {
     pub state: &'a Path,
     /// Mounts, journal and readiness for this boot.
     pub runtime: &'a Path,
-    /// Role required by the pinned metadata.
+    /// Owner of the private writable overlay.
     pub role: Role,
 }
 

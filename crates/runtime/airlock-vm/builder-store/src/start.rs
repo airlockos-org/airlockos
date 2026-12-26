@@ -35,14 +35,15 @@ pub(super) fn start(
                 store_device,
             ],
         )?;
-        let (identity, registration) = base::identity(&layout.pool.join(".airlock-builder"), role)?;
-        base::record_base(layout.state, &identity)?;
+        let (identity, registration) = base::identity(&layout.pool.join(".airlock-builder"))?;
+        let identity = base::record_base(layout.state, role, identity)?;
         import_lower(layout, &mut journal, nix_store, registration)?;
         paths::prepare_upper(layout.state, uid, gid)?;
         let uri = attach_upper(layout, &mut journal)?;
         atomic(
             &layout.ready(),
             &Ready {
+                role,
                 identity,
                 uri,
                 mounts: journal.completed()?,

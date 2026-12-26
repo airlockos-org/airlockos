@@ -148,10 +148,8 @@ pub use cli::{Command, DaemonAction, DaemonCommand, execute};
 pub enum BuildPublicationObservation<'a> {
     /// Reviewed build artifact was admitted to the pool.
     Admission(&'a AdmissionReceipt),
-    /// Controller builder successor was published.
-    Controller(&'a airlock_nix_core::build_cache::BuilderDescriptor),
-    /// Assistant builder successor was published.
-    Assistant(&'a airlock_nix_core::build_cache::BuilderDescriptor),
+    /// Shared builder base and its independent pins are durable.
+    Base(&'a airlock_nix_core::build_cache::BuilderDescriptor),
 }
 
 /// Receive only missing canonical pool objects, then reuse the existing additive builder publisher.
@@ -166,7 +164,7 @@ pub fn receive_build_cache<R: std::io::BufRead>(
     mut saved: impl FnMut(BuildPublicationObservation<'_>) -> anyhow::Result<()>,
 ) -> anyhow::Result<(
     AdmissionReceipt,
-    airlock_nix_core::build_cache::BuilderViews,
+    airlock_nix_core::build_cache::BuilderDescriptor,
 )> {
     let root = std::path::Path::new(host::POOL);
     ensure!(
@@ -192,8 +190,8 @@ pub fn receive_build_cache<R: std::io::BufRead>(
             .join("registration"),
     )?;
     request.check_registration(&registration)?;
-    let views = publish_build_cache(&registration, gate, attempt, binding, saved)?;
-    Ok((admission, views))
+    let base = publish_build_cache(&registration, gate, attempt, binding, saved)?;
+    Ok((admission, base))
 }
 
 /// Emit the same bounded duplex error used by ordinary artifact admission.
@@ -201,7 +199,7 @@ pub fn report_build_error(error: &anyhow::Error) {
     artifacts::report_error(&mut std::io::stdout().lock(), error);
 }
 
-/// Publish independently complete builder successors; existing attachments retain their old pins.
+/// Publish the common successor once. Existing attachments retain their own pins.
 /// The caller holds machine exclusion and an acknowledged, source-bound execution gate.
 fn publish_build_cache(
     registration: &str,
@@ -209,7 +207,7 @@ fn publish_build_cache(
     attempt: &str,
     binding: &str,
     mut saved: impl FnMut(BuildPublicationObservation<'_>) -> anyhow::Result<()>,
-) -> anyhow::Result<airlock_nix_core::build_cache::BuilderViews> {
+) -> anyhow::Result<airlock_nix_core::build_cache::BuilderDescriptor> {
     let root = std::path::Path::new(host::POOL);
     fs::ensure_pool(root)?;
     let _lock = fs::PoolLock::acquire(&root.join("admission.lock"))?;
@@ -217,24 +215,9 @@ fn publish_build_cache(
         gate.executing(attempt, binding),
         "build publication lacks its durable execution gate"
     );
-    let publish = |role, seed| {
-        ensure!(
-            gate.executing(attempt, binding),
-            "build publication binding changed"
-        );
-        let view = builder::refresh(root, role, registration, true, seed, None)?;
-        // Each descriptor points only to an already committed, pinned, reference-complete
-        // generation. A second-role failure leaves the first valid and retryable.
-        anyhow::Ok(view)
-    };
-    let controller = publish("sys-ctrl", None)?;
-    saved(BuildPublicationObservation::Controller(&controller))?;
-    let assistant = publish("usr-assistant", Some("sys-ctrl"))?;
-    saved(BuildPublicationObservation::Assistant(&assistant))?;
-    Ok(airlock_nix_core::build_cache::BuilderViews {
-        controller,
-        assistant,
-    })
+    let base = builder::refresh(root, registration, true, None)?;
+    saved(BuildPublicationObservation::Base(&base))?;
+    Ok(base)
 }
 
 /// Read optional retained metadata for deciding whether to release a generation.

@@ -83,9 +83,7 @@ impl Seed {
                     .map(|path| format!("{path}\n{hash}\n42\n\n0\n", hash = "0".repeat(64)))
                     .collect::<String>(),
             )?;
-            for (index, role) in ["sys-ctrl", "usr-assistant"].into_iter().enumerate() {
-                specs.push(json!({"name":role,"domain":format!("{role}-build-store"),"system":specs[index]["system"],"root_source":"","kernel_name":"","closure_source":closure,"physical_store_root":store.physical,"builder":true}));
-            }
+            specs.push(json!({"name":"shared","domain":"shared-build-store","system":specs[0]["system"],"root_source":"","kernel_name":"","closure_source":closure,"physical_store_root":store.physical,"builder":true,"consumers":["sys-ctrl","usr-assistant"]}));
         }
 
         let seed = Self {

@@ -21,6 +21,9 @@ pub(crate) struct PreparedSpec {
     physical_store_root: Option<PathBuf>,
     /// Whether to seed the persisted builder as well as its immutable closure view.
     builder: Option<bool>,
+    /// Persistent overlays to pin independently before publication.
+    #[serde(default)]
+    consumers: BTreeSet<airlock_nix_core::builder_store::Role>,
 }
 
 /// Successful preparation of the guest pool and its descriptors.
@@ -125,6 +128,7 @@ fn assemble(root: &Path, descriptors: &Path, specs: &[PreparedSpec]) -> Result<V
                 &result.manifest,
                 &source.join("registration"),
                 Some(&source.join("flake-inputs.json")),
+                &spec.consumers,
                 None,
             )?;
         }

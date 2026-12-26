@@ -13,7 +13,7 @@ fn hash(bytes: &[u8]) -> String {
     format!("{digest:x}", digest = Sha256::digest(bytes))
 }
 
-pub(super) fn identity(metadata: &Path, role: Role) -> Result<(Identity, Vec<u8>)> {
+pub(super) fn identity(metadata: &Path) -> Result<(Identity, Vec<u8>)> {
     ensure!(
         fs::symlink_metadata(metadata)?.is_dir(),
         "invalid builder metadata directory"
@@ -22,7 +22,7 @@ pub(super) fn identity(metadata: &Path, role: Role) -> Result<(Identity, Vec<u8>
     identity.validate()?;
     let registration = read_record(&metadata.join("registration"), 64 * 1024 * 1024)?;
     ensure!(
-        identity.matches_role(role.name()) && identity.registration_hash() == hash(&registration),
+        identity.registration_hash() == hash(&registration),
         "invalid pinned builder metadata"
     );
     if let Some(expected) = identity.inputs_hash() {
@@ -38,22 +38,32 @@ pub(super) fn identity(metadata: &Path, role: Role) -> Result<(Identity, Vec<u8>
     Ok((identity, registration))
 }
 
-pub(super) fn record_base(state: &Path, identity: &Identity) -> Result<()> {
+/// The mounted image is common. A clone must never inherit a different role's upper.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateBase {
+    // Local role selected by the installed service.
+    role: Role,
+    // Shared generation admitted before reusing this writable layer.
+    identity: Identity,
+}
+
+pub(super) fn record_base(state: &Path, role: Role, identity: Identity) -> Result<Identity> {
+    let current = PrivateBase { role, identity };
     let path = state.join("base.json");
     if path.try_exists()? {
-        let previous: Identity = read(&path)?;
-        previous.validate()?;
-        if previous.domain() != identity.domain() {
-            archive_foreign_base(state, previous.domain())?;
-            return atomic(&path, identity);
+        let previous: PrivateBase = read(&path)?;
+        previous.identity.validate()?;
+        if previous.role != role {
+            archive_foreign_base(state, previous.role.name())?;
+        } else if previous.identity == current.identity {
+            return Ok(current.identity);
+        } else {
+            ensure!(
+                current.identity.accepts(&previous.identity),
+                "builder base changed; preserve the old base and upper, do not rebase automatically"
+            );
         }
-        if previous == *identity {
-            return Ok(());
-        }
-        ensure!(
-            identity.accepts(&previous),
-            "builder base changed; preserve the old base and upper, do not rebase automatically"
-        );
     } else {
         for name in ["upper", "merged", "work"] {
             let directory = state.join(name);
@@ -66,7 +76,8 @@ pub(super) fn record_base(state: &Path, identity: &Identity) -> Result<()> {
             }
         }
     }
-    atomic(&path, identity)
+    atomic(&path, &current)?;
+    Ok(current.identity)
 }
 
 fn archive_foreign_base(state: &Path, domain: &str) -> Result<()> {

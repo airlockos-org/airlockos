@@ -73,7 +73,7 @@ fn storage_bridge_persists_volume_identity_across_generation_switches() -> Resul
                 .map(|path| format!("{path}\n{hash}\n42\n\n0\n", hash = "0".repeat(64)))
                 .collect::<String>(),
         )?;
-        builder_specs.push(json!({"name":format!("builder-{index}"), "domain":"usr-assistant-build-store", "system":systems[index], "closure_source":source, "physical_store_root":store.physical, "root_source":"", "kernel_name":"", "builder":true}));
+        builder_specs.push(json!({"name":format!("builder-{index}"), "domain":"shared-build-store", "system":systems[index], "closure_source":source, "physical_store_root":store.physical, "root_source":"", "kernel_name":"", "builder":true,"consumers":["sys-ctrl","usr-assistant"]}));
     }
     let specs = peers.path("builder-specs.json");
     fs::write(&specs, serde_json::to_vec(&builder_specs)?)?;
@@ -92,10 +92,10 @@ fn storage_bridge_persists_volume_identity_across_generation_switches() -> Resul
         stdout = String::from_utf8_lossy(&preparation.stdout),
         stderr = String::from_utf8_lossy(&preparation.stderr)
     );
-    let descriptor = store.pool.join("builders/usr-assistant.json");
+    let descriptor = store.pool.join("builders/shared.json");
     let manifest = |generation| {
         store.pool.join(format!(
-            "domains/usr-assistant-build-store/generations/{generation}/manifest.json"
+            "domains/shared-build-store/generations/{generation}/manifest.json"
         ))
     };
     let read =
@@ -253,7 +253,7 @@ fn storage_bridge_persists_volume_identity_across_generation_switches() -> Resul
     fs::rename(&withheld, &descriptor)?;
     let pin = store
         .pool
-        .join("running/usr-assistant-build-store/1/builder-persistent.json");
+        .join("running/shared-build-store/1/builder-persistent-usr-assistant.json");
     let pinned = fs::read(&pin)?;
     let attached = ensure(0)?;
     assert_eq!(attached["metadata_changed"], true);
@@ -286,6 +286,25 @@ fn storage_bridge_persists_volume_identity_across_generation_switches() -> Resul
     );
     assert_eq!(read(&manifest(1))?["retention"]["retain"], false);
     assert!(!pin.exists());
+    let controller_pin = pin.with_file_name("builder-persistent-sys-ctrl.json");
+    assert!(controller_pin.is_file());
+    // The controller can finish its own handoff after the assistant has retired its pin.
+    common::run(
+        store
+            .command(&["builder", "release-predecessors", "--pool-root"])
+            .arg(&store.pool)
+            .args(["--domain", "sys-ctrl", "--descriptor"])
+            .arg(&descriptor),
+        None,
+    )?
+    .checked()?;
+    assert!(!controller_pin.exists());
+    assert!(
+        store
+            .pool
+            .join("running/shared-build-store/2/builder-persistent-sys-ctrl.json")
+            .is_file()
+    );
     let successor = ensure(1)?;
     assert_eq!(successor["generation"], 2);
     assert_eq!(successor["objects_admitted"], 0);

@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 impl crate::rpc::Engine<'_> {
     pub(crate) fn launch(self, bytes: Option<Vec<u8>>) -> Result<process::Output> {
         let (program, state, args, binding) = self.command();
-        // Binding can publish a cold host closure and both builder views.
+        // Binding can publish a cold host closure and the shared builder base.
         let timeout = Duration::from_secs(if binding { 1800 } else { 600 });
         Ok(process::run(
             helper(program.as_os_str(), &[], &[])

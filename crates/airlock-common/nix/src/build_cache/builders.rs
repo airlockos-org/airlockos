@@ -1,7 +1,6 @@
-//! Persistent builder views carry the exact generation and predecessor chain used at handoff.
-//! Publication retains descriptor extensions. The guest's mounted base uses a closed schema
-//! in [crate::builder_store] and independently checks its predecessor history.
+//! A single additive base retains the predecessor chain used by independent consumers.
 
+use crate::builder_store::{DOMAIN, Role};
 use crate::{
     identity::{ClosureHash, FileHash, GenerationId, StoreNamespace},
     wire::string_enum,
@@ -9,26 +8,16 @@ use crate::{
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 string_enum! {
-    /// Exact protocol marker for each builder role.
+    /// Shared immutable builder metadata format.
     pub enum BuilderSchema("builder schema") {
-        /// Frozen software view used by the build controller.
-        Controller => "airlock.sys-ctrl-build-store.v1",
-        /// Frozen software view used by the assistant.
-        Assistant => "airlock.usr-assistant-build-store.v1",
-    }
-}
-
-impl BuilderSchema {
-    /// Select only a role that owns a persistent builder base.
-    pub fn for_role(role: &str) -> Result<Self> {
-        match role {
-            "sys-ctrl" => Ok(Self::Controller),
-            "usr-assistant" => Ok(Self::Assistant),
-            _ => anyhow::bail!("invalid builder role"),
-        }
+        /// Common read-only image mounted below private writable layers.
+        Shared => "airlock.shared-build-store.v1",
     }
 }
 
@@ -49,9 +38,9 @@ pub struct BuilderPredecessor {
 /// Identity embedded in the builder image before the image's own digest is known.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct BuilderIdentity {
-    /// Format bound to the intended builder role.
+    /// Format of the common read-only image.
     pub schema: BuilderSchema,
-    /// Pool namespace owned by that role.
+    /// Pool namespace shared by all consumers.
     pub domain: StoreNamespace,
     /// Committed view that supplies the builder's packages.
     pub generation: GenerationId,
@@ -82,12 +71,11 @@ fn predecessor_history<'de, D: serde::Deserializer<'de>>(
 }
 
 impl BuilderIdentity {
-    /// Bind the role's protocol and namespace before using its descriptor.
-    pub fn check_role(&self, role: &str) -> Result<()> {
+    /// Reject descriptors from unrelated storage namespaces.
+    pub fn check(&self) -> Result<()> {
         ensure!(
-            self.schema == BuilderSchema::for_role(role)?
-                && self.domain.as_str() == format!("{role}-build-store"),
-            "invalid builder descriptor"
+            self.domain.as_str() == DOMAIN,
+            "invalid shared builder descriptor"
         );
         Ok(())
     }
@@ -104,20 +92,10 @@ pub struct BuilderDescriptor {
     /// Identity also available to the builder from inside the image.
     #[serde(flatten)]
     pub identity: BuilderIdentity,
+    /// Persistent consumers that must each complete a stopped handoff.
+    pub consumers: BTreeSet<Role>,
     /// Canonical path of the augmented metadata image.
     pub metadata_image: PathBuf,
-    /// Older descriptors omit the checksum and cannot certify a cache hit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata_image_sha256: Option<FileHash>,
-}
-
-/// Published views for both existing build consumers, retained for exact descriptor comparison.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct BuilderViews {
-    /// Complete descriptor of the controller's builder view.
-    #[serde(rename = "sys-ctrl")]
-    pub controller: BuilderDescriptor,
-    /// Complete descriptor of the assistant's builder view.
-    #[serde(rename = "usr-assistant")]
-    pub assistant: BuilderDescriptor,
+    /// Digest of the completed metadata image, including the registration.
+    pub metadata_image_sha256: FileHash,
 }

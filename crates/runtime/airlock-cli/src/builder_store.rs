@@ -32,7 +32,7 @@ struct Request {
     // Unprivileged account which owns private Nix state and build outputs.
     #[arg(long, global = true, default_value = "user")]
     user: String,
-    // Builder role authenticated by the immutable metadata identity.
+    // Local owner of the private writable layer.
     #[arg(long, global = true, value_enum, default_value = "usr-assistant")]
     domain: Domain,
     // Immutable metadata frontend installed by dom0.

@@ -39,7 +39,7 @@ fn protection_arguments(
     args
 }
 
-/// Cold host publication can materialize both the host closure and retained builder views.
+/// Cold host publication can materialize both the host closure and the shared builder base.
 pub(crate) const HOST_PUBLICATION_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// Storage operations using the coordinator's existing bounded process runner.

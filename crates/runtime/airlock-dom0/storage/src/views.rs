@@ -1059,7 +1059,7 @@ mod image_index_tests {
         Ok(path)
     }
 
-    /// Cached publication requires committed admission, current builder descriptors
+    /// Cached publication requires committed admission, the current builder descriptor
     /// and intact immutable images. Collection is a miss; corruption fails closed.
     #[test]
     fn completed_publication_rechecks_storage_before_reuse() -> Result<()> {
@@ -1093,39 +1093,40 @@ mod image_index_tests {
             "source_revision":request.revision,"lock_hash":request.lock_hash,
             "build_publication":{"schema":SCHEMA,"request_hash":request.fingerprint()?,
                 "result":request.result,"build":"complete","admission":"complete","publication":"complete",
-                "adoption":"next-stopped-start","activated":false,"views":{}}});
-        for role in ["sys-ctrl", "usr-assistant"] {
-            let domain = format!("{role}-build-store");
-            let image = root.join(format!("{role}.erofs"));
-            fs::write(&image, "builder index")?;
-            fs::set_permissions(&image, fs::Permissions::from_mode(0o444))?;
-            let builder = json!({"schema":format!("airlock.{role}-build-store.v1"),"domain":domain,
+                "adoption":"next-stopped-start","activated":false}});
+        let domain = "shared-build-store";
+        let image = root.join("shared.erofs");
+        fs::write(&image, "builder index")?;
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o444))?;
+        let builder = json!({"schema":"airlock.shared-build-store.v1","domain":domain,"consumers":["sys-ctrl","usr-assistant"],
                 "generation":1,"closure_hash":store["closure_hash"],"metadata_image":image,
                 "metadata_image_sha256":hash(&image)?,"registration_sha256":hash(path.parent().unwrap().join("registration").as_path())?});
-            let builder_path = committed_generation(root, &domain, &store, &builder, &derivation)?;
-            fs::write(
-                builder_path.parent().unwrap().join("registration"),
-                registration,
-            )?;
-            records::running(root, &domain, 1, "builder-persistent", true)?;
-            write(
-                &root.join("builders").join(format!("{role}.json")),
-                &builder,
-                0o644,
-            )?;
-            receipt["build_publication"]["views"][role] = builder;
+        let builder_path = committed_generation(root, domain, &store, &builder, &derivation)?;
+        fs::write(
+            builder_path.parent().unwrap().join("registration"),
+            registration,
+        )?;
+        for role in airlock_nix_core::builder_store::Role::ALL {
+            records::running(root, domain, 1, role.pin(), true)?;
         }
+        write(&root.join("builders/shared.json"), &builder, 0o644)?;
+        receipt["build_publication"]["base"] = builder;
         let receipt = serde_json::from_value(receipt)?;
         let check = || super::super::build_cache::completed_at(root, &request, &receipt);
         assert!(check()?);
-        let descriptor = root.join("builders/sys-ctrl.json");
+        for role in airlock_nix_core::builder_store::Role::ALL {
+            records::running(root, domain, 1, role.pin(), false)?;
+            assert!(check().is_err());
+            records::running(root, domain, 1, role.pin(), true)?;
+        }
+        let descriptor = root.join("builders/shared.json");
         let original: Value = read(&descriptor)?;
         let mut changed = original.clone();
         changed["generation"] = json!(2);
         write(&descriptor, &changed, 0o644)?;
         assert!(!check()?);
         write(&descriptor, &original, 0o644)?;
-        let image = root.join("sys-ctrl.erofs");
+        let image = root.join("shared.erofs");
         fs::set_permissions(&image, fs::Permissions::from_mode(0o644))?;
         fs::write(&image, "damaged index")?;
         assert!(check().is_err());

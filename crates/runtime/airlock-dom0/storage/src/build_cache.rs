@@ -123,14 +123,16 @@ impl From<BuilderSeed> for SeedSummary {
 }
 
 #[derive(Serialize)]
-struct RoleSummary {
-    /// Generation of the role's published base in the shared pool.
+pub(super) struct BaseSummary {
+    /// Persistent consumers with independent handoff pins.
+    consumers: std::collections::BTreeSet<airlock_nix_core::builder_store::Role>,
+    /// Committed shared generation.
     generation: GenerationId,
     /// Number of objects in the builder registration.
     object_count: usize,
-    /// Logical NAR bytes for this role, including objects shared with other roles.
+    /// Logical NAR bytes across the entire shared base.
     nar_bytes: u64,
-    /// Digest of the role's current checked registration.
+    /// Digest of the current checked registration.
     registration_sha256: FileHash,
     /// Original seed accounting, if available.
     image_seed: Option<SeedSummary>,
@@ -138,92 +140,53 @@ struct RoleSummary {
     retention: &'static str,
 }
 
-/// Builder closure accounting shared by pool status and prepared seed receipts.
-#[derive(Serialize)]
-pub(super) struct CacheSummary {
-    /// Published base observations keyed by builder role.
-    roles: BTreeMap<&'static str, RoleSummary>,
-    /// Object count after deduplicating the builder registrations.
-    unique_objects: usize,
-    /// NAR size after deduplicating the builder registrations.
-    unique_nar_bytes: u64,
-    /// Duplicate registrations of the same object across builders.
-    shared_object_references: u64,
-    /// Explanation of the relationship to physical pool usage.
-    physical_accounting: &'static str,
-}
+/// Images without a builder omit the shared base.
+pub(super) type CacheSummary = Option<BaseSummary>;
 
-/// Report logical NAR footprint separately from the pool's physical segment accounting.
-/// These observations never authorize collection or change an attached builder base.
+/// Report the shared registration once, independently of the overlay count.
 pub(super) fn summary(root: &Path) -> Result<CacheSummary> {
-    let mut roles = BTreeMap::new();
-    let mut unique = BTreeMap::new();
-    let mut logical_objects = 0u64;
-    for role in ["sys-ctrl", "usr-assistant"] {
-        let path = builder::descriptor_path(root, role);
-        if !path.try_exists()? {
-            continue;
-        }
-        pool_path(root, &path)?;
-        let descriptor: BuilderDescriptor = read(&path)?;
-        descriptor.identity.check_role(role)?;
-        let domain = descriptor.identity.domain.as_str();
-        let generation = descriptor.identity.generation.get();
-        let manifest = records::load_generation(root, domain, generation)?;
-        ensure!(
-            manifest.details.builder.as_ref() == Some(&descriptor),
-            "builder status descriptor differs"
-        );
-        let directory = records::manifest_path(root, domain, generation)?;
-        let registration = directory
-            .parent()
-            .context("missing builder directory")?
-            .join("registration");
-        pool_path(root, &registration)?;
-        ensure!(
-            descriptor.identity.registration_sha256.as_str() == hash(&registration)?,
-            "builder registration changed"
-        );
-        let entries = builder::registration(&fs::read_to_string(&registration)?)?;
-        let nar_bytes = entries.values().try_fold(0u64, |sum, entry| {
-            sum.checked_add(entry.nar_size())
-                .context("builder NAR accounting overflow")
-        })?;
-        logical_objects = logical_objects
-            .checked_add(entries.len() as u64)
-            .context("builder object accounting overflow")?;
-        for (path, entry) in &entries {
-            if let Some(previous) = unique.insert(path.clone(), entry.nar_size()) {
-                ensure!(
-                    previous == entry.nar_size(),
-                    "conflicting shared builder metadata"
-                );
-            }
-        }
-        roles.insert(role, RoleSummary {
-            generation: descriptor.identity.generation,
-            object_count: entries.len(),
-            nar_bytes,
-            registration_sha256: descriptor.identity.registration_sha256,
-            image_seed: manifest.details.build_seed.map(SeedSummary::from),
-            retention: "current base and persistent private-overlay dependencies; predecessor views until stopped handoff",
-        });
+    let path = builder::descriptor_path(root);
+    if !path.try_exists()? {
+        return Ok(None);
     }
-    let bytes = unique.values().try_fold(0u64, |sum, size| {
-        sum.checked_add(*size)
-            .context("shared builder NAR accounting overflow")
+    pool_path(root, &path)?;
+    let descriptor: BuilderDescriptor = read(&path)?;
+    descriptor.identity.check()?;
+    let domain = descriptor.identity.domain.as_str();
+    let generation = descriptor.identity.generation.get();
+    let manifest = records::load_generation(root, domain, generation)?;
+    ensure!(
+        manifest.details.builder.as_ref() == Some(&descriptor),
+        "builder status descriptor differs"
+    );
+    let directory = records::manifest_path(root, domain, generation)?;
+    let registration = directory
+        .parent()
+        .context("missing builder directory")?
+        .join("registration");
+    pool_path(root, &registration)?;
+    ensure!(
+        descriptor.identity.registration_sha256.as_str() == hash(&registration)?,
+        "builder registration changed"
+    );
+    let entries = builder::registration(&fs::read_to_string(&registration)?)?;
+    let nar_bytes = entries.values().try_fold(0u64, |sum, entry| {
+        sum.checked_add(entry.nar_size())
+            .context("builder NAR accounting overflow")
     })?;
-    Ok(CacheSummary {
-        roles,
-        unique_objects: unique.len(),
-        unique_nar_bytes: bytes,
-        shared_object_references: logical_objects.saturating_sub(unique.len() as u64),
-        physical_accounting: "shared pool segment and allocated-byte totals; NAR bytes are logical",
-    })
+    Ok(Some(BaseSummary {
+        consumers: descriptor.consumers,
+        generation: descriptor.identity.generation,
+        object_count: entries.len(),
+        nar_bytes,
+        registration_sha256: descriptor.identity.registration_sha256,
+        image_seed: manifest.details.build_seed.map(SeedSummary::from),
+        retention: "current base and persistent private-overlay dependencies; predecessor views until stopped handoff",
+    }))
 }
 
 /// Reuse only a committed publication whose exact admission and current builder
-/// descriptors still exist. Machine exclusion precedes this pool lock. Missing
+/// descriptor still exist. Machine exclusion precedes this pool lock. Missing
 /// or superseded evidence is a cache miss; corrupt retained evidence is an error.
 /// Filesystem reads and checksum validation remain trusted storage adapters;
 /// fresh source authorization is required by the coordinator before this call.
@@ -276,45 +239,29 @@ pub(super) fn completed_at(
             .join("registration"),
     )?)?;
     super::views::verified_attachment(root, &manifest.store.binding)?;
-    for (role, published) in [
-        ("sys-ctrl", &receipt.build_publication.views.controller),
-        ("usr-assistant", &receipt.build_publication.views.assistant),
-    ] {
-        let descriptor = builder::descriptor_path(root, role);
-        if !descriptor.try_exists()? {
-            return Ok(false);
-        }
-        pool_path(root, &descriptor)?;
-        let current: BuilderDescriptor = read(&descriptor)?;
-        current.identity.check_role(role)?;
-        if &current != published {
-            return Ok(false);
-        }
-        // Older descriptors have no immutable image digest; retain their normal
-        // publication path rather than claiming a freshly checked cache hit.
-        let Some(digest) = &current.metadata_image_sha256 else {
-            return Ok(false);
-        };
-        let image = &current.metadata_image;
-        pool_path(root, image)?;
-        ensure!(
-            hash(image)? == digest.as_str(),
-            "builder metadata checksum differs"
-        );
-        let domain = current.identity.domain.as_str();
-        let generation = current.identity.generation.get();
-        let builder = records::load_generation(root, domain, generation)?;
-        let registration = records::manifest_path(root, domain, generation)?
-            .parent()
-            .context("missing builder directory")?
-            .join("registration");
-        ensure!(
-            hash(&registration)? == current.identity.registration_sha256.as_str(),
-            "builder registration checksum differs"
-        );
-        super::views::verified_attachment(root, &builder.store.binding)?;
-        super::builder::volume_configs(root, root, "airlock", role)?;
+    let published = &receipt.build_publication.base;
+    let descriptor = builder::descriptor_path(root);
+    if !descriptor.try_exists()? {
+        return Ok(false);
     }
+    pool_path(root, &descriptor)?;
+    let current: BuilderDescriptor = read(&descriptor)?;
+    current.identity.check()?;
+    if &current != published {
+        return Ok(false);
+    }
+    let domain = current.identity.domain.as_str();
+    let generation = current.identity.generation.get();
+    let builder = records::load_generation(root, domain, generation)?;
+    let registration = records::manifest_path(root, domain, generation)?
+        .parent()
+        .context("missing builder directory")?
+        .join("registration");
+    ensure!(
+        hash(&registration)? == current.identity.registration_sha256.as_str(),
+        "builder registration checksum differs"
+    );
+    builder::verify_base(root, &builder, &current)?;
     Ok(true)
 }
 

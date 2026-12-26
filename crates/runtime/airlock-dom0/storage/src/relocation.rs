@@ -297,10 +297,11 @@ fn refresh_entry(request: RefreshRequest) -> Result<(PathBuf, views::MapExtent)>
 pub(super) fn refresh_maps(root: &Path) -> Result<Vec<PathBuf>> {
     let mut pinned = BTreeSet::new();
     for (_, reference) in records::running_refs(root)? {
-        if matches!(
-            reference.volume.as_str(),
-            "host-retained" | "builder-persistent"
-        ) {
+        if reference.volume == "host-retained"
+            || airlock_nix_core::builder_store::Role::ALL
+                .iter()
+                .any(|role| reference.volume == role.pin())
+        {
             let path = reference
                 .blob_map
                 .context("retained reference lacks its blob map")?;

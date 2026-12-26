@@ -24,9 +24,7 @@ mod recipes;
 
 mod builders;
 
-pub use builders::{
-    BuilderDescriptor, BuilderIdentity, BuilderPredecessor, BuilderSchema, BuilderViews,
-};
+pub use builders::{BuilderDescriptor, BuilderIdentity, BuilderPredecessor, BuilderSchema};
 
 pub use crate::builder_seed::{
     BuilderSeed, BuilderSeedInputs, BuilderSeedProvenance, BuilderSeedSchema,
@@ -140,7 +138,7 @@ string_enum! {
 }
 
 string_enum! {
-    /// When builder VMs change to their newly published views.
+    /// When each builder may adopt the shared generation.
     enum Adoption ("builder adoption") {
         /// The existing builder remains attached until the next stopped start.
         NextStoppedStart => "next-stopped-start",
@@ -204,9 +202,9 @@ impl PreparedBuild {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum BuildPreparation {
-    /// Both builder views are already committed.
+    /// The shared base has been committed.
     Published(Box<PublishedBuild>),
-    /// Transfer is still needed before either view can be reported as published.
+    /// Transfer is still needed before the shared base can be published.
     Pending(PreparedBuild),
 }
 
@@ -245,10 +243,10 @@ pub struct PublishedBuild {
     build: Complete,
     /// Inputs were admitted into the pool.
     admission: Complete,
-    /// Both successor views are durable.
+    /// The shared successor is durable.
     publication: Complete,
-    /// Descriptors that each successor must still match when reusing the receipt.
-    pub views: BuilderViews,
+    /// Exact shared descriptor checked before reusing the receipt.
+    pub base: BuilderDescriptor,
     /// Timing of adoption by the builder VM lifecycle.
     adoption: Adoption,
     /// Build publication never activates a guest.
@@ -259,8 +257,8 @@ pub struct PublishedBuild {
 }
 
 impl PublishedBuild {
-    /// Report completion after dom0 has admitted inputs and published both views.
-    pub fn new(request_hash: LockHash, result: StorePath, views: BuilderViews) -> Self {
+    /// Report completion after dom0 has admitted inputs and published the shared base.
+    pub fn new(request_hash: LockHash, result: StorePath, base: BuilderDescriptor) -> Self {
         Self {
             schema: PublicationSchema::V1,
             request_hash,
@@ -268,7 +266,7 @@ impl PublishedBuild {
             build: Complete::Complete,
             admission: Complete::Complete,
             publication: Complete::Complete,
-            views,
+            base,
             adoption: Adoption::NextStoppedStart,
             activated: false,
             reused: None,
@@ -281,7 +279,7 @@ impl PublishedBuild {
     }
 }
 
-/// Receipt from the build admission channel after both builder views are published.
+/// Receipt from the build admission channel after the shared base is published.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct BuildPublicationReceipt {
     /// Pool claim to check against the retained admission manifest.

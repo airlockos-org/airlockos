@@ -253,31 +253,17 @@ fn prepared_image_outputs_are_independently_reusable() -> Result<()> {
     };
     // Two distinct guest closures and one shared builder layout require three indexes, not four.
     assert_eq!(builds()?, 3);
-    let builder = |role| -> Result<Value> {
-        let path = seed.store.pool.join(format!(
-            "domains/{role}-build-store/generations/1/manifest.json"
+    let builder: Value =
+        serde_json::from_slice(&fs::read(seed.store.pool.join("builders/shared.json"))?)?;
+    assert_eq!(builder["domain"], "shared-build-store");
+    assert_eq!(builder["consumers"], json!(["sys-ctrl", "usr-assistant"]));
+    for role in ["sys-ctrl", "usr-assistant"] {
+        let pin = seed.store.pool.join(format!(
+            "running/shared-build-store/1/builder-persistent-{role}.json"
         ));
-        Ok(serde_json::from_slice(&fs::read(path)?)?)
-    };
-    let control = builder("sys-ctrl")?;
-    let assistant = builder("usr-assistant")?;
-    assert_ne!(control["builder"]["domain"], assistant["builder"]["domain"]);
-    assert_ne!(
-        control["builder"]["metadata_image"],
-        assistant["builder"]["metadata_image"]
-    );
-    assert_ne!(
-        control["store"]["closure_hash"],
-        assistant["store"]["closure_hash"]
-    );
-    assert_eq!(
-        control["store"]["integrity"]["layout_sha256"],
-        assistant["store"]["integrity"]["layout_sha256"]
-    );
-    assert_eq!(
-        control["store"]["integrity"]["metadata_sha256"],
-        assistant["store"]["integrity"]["metadata_sha256"]
-    );
+        let record: Value = serde_json::from_slice(&fs::read(pin)?)?;
+        assert_eq!(record["closure_hash"], builder["closure_hash"]);
+    }
     let old_pool = seed.store.temporary.path().join("cached-pool");
     let old_descriptors = seed.store.temporary.path().join("cached-descriptors");
     fs::rename(&seed.store.pool, &old_pool)?;
@@ -320,10 +306,10 @@ fn prepared_image_outputs_are_independently_reusable() -> Result<()> {
     Ok(())
 }
 
-/// Real shared indexes serve the complete packages while each builder retains its own injected identity.
+/// The shared metadata image carries both consumers’ complete package set.
 #[test]
 #[ignore = "requires explicitly prepared AIRLOCK_EROFS_MKFS and fsck.erofs"]
-fn packaged_image_indexes_preserve_both_builder_identities() -> Result<()> {
+fn packaged_image_index_serves_both_builder_consumers() -> Result<()> {
     let seed = Seed::create(true)?;
     let root = seed.store.temporary.path();
     let pool = root.join("real-pool");
@@ -343,26 +329,25 @@ fn packaged_image_indexes_preserve_both_builder_identities() -> Result<()> {
     output.checked()?;
     fs::rename(&pool, &seed.installed)?;
 
-    for role in ["sys-ctrl", "usr-assistant"] {
-        let manifest: Value = serde_json::from_slice(&fs::read(seed.installed.join(format!(
-            "domains/{role}-build-store/generations/1/manifest.json"
-        )))?)?;
-        let receipt = json!({"canonical_metadata_image":manifest["builder"]["metadata_image"],"canonical_blob_map":manifest["store"]["canonical_blob_map"]});
-        let extracted = crate::storage_integrity::extract(&seed.store, &receipt)?;
-        let identity: Value =
-            serde_json::from_slice(&fs::read(extracted.join(".airlock-builder/identity.json"))?)?;
-        assert_eq!(identity["domain"], format!("{role}-build-store"));
-        for spec in seed.specs.as_array().unwrap().iter().take(2) {
-            let name = Path::new(spec["system"].as_str().unwrap())
-                .file_name()
-                .unwrap();
-            assert_eq!(
-                fs::read(extracted.join(name).join("payload"))?,
-                fs::read(seed.store.physical.join(name).join("payload"))?
-            );
-        }
-        fs::remove_dir_all(extracted)?;
+    let manifest: Value = serde_json::from_slice(&fs::read(
+        seed.installed
+            .join("domains/shared-build-store/generations/1/manifest.json"),
+    )?)?;
+    let receipt = json!({"canonical_metadata_image":manifest["builder"]["metadata_image"],"canonical_blob_map":manifest["store"]["canonical_blob_map"]});
+    let extracted = crate::storage_integrity::extract(&seed.store, &receipt)?;
+    let identity: Value =
+        serde_json::from_slice(&fs::read(extracted.join(".airlock-builder/identity.json"))?)?;
+    assert_eq!(identity["domain"], "shared-build-store");
+    for spec in seed.specs.as_array().unwrap().iter().take(2) {
+        let name = Path::new(spec["system"].as_str().unwrap())
+            .file_name()
+            .unwrap();
+        assert_eq!(
+            fs::read(extracted.join(name).join("payload"))?,
+            fs::read(seed.store.physical.join(name).join("payload"))?
+        );
     }
+    fs::remove_dir_all(extracted)?;
     Ok(())
 }
 

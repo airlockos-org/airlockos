@@ -129,26 +129,26 @@ pub(crate) fn prepared(
     let builders = NixValue::builtin("filter")
         .call(NixValue::function(|role| entries.clone().has_attr(role)))
         .call(NixValue::list(["usr-assistant".into(), "sys-ctrl".into()]));
-    let builder_specs = NixValue::builtin("map")
-        .call(NixValue::function(|role| {
-            let name: NixValue = nix_text!("{role}-build-store", role = role.clone()).into();
-            let entry = NixValue::builtin("getAttr")
-                .call(role)
-                .call(entries.clone());
-
-            nix_record! {
-                "name": name.clone(),
-                "domain": name,
-                "system": entry
-                    .select("configuration.config.system.build.toplevel")
-                    .to_text(),
-                "root_source": "",
-                "kernel_name": "",
-                "closure_source": closure.clone().to_text(),
-                "builder": true,
-            }
-        }))
-        .call(builders.clone());
+    // One seed registration covers all installed consumers. Pick a stable system
+    // already present in that closure as the generation's required root.
+    let builder_specs = NixValue::if_else(
+        builders.clone().equals(NixValue::list([])),
+        NixValue::list([]),
+        NixValue::list([nix_record! {
+            "name": "shared-build-store",
+            "domain": "shared-build-store",
+            "system": NixValue::builtin("getAttr")
+                .call(NixValue::builtin("head").call(builders.clone()))
+                .call(entries.clone())
+                .select("configuration.config.system.build.toplevel")
+                .to_text(),
+            "root_source": "",
+            "kernel_name": "",
+            "closure_source": closure.clone().to_text(),
+            "builder": true,
+            "consumers": builders.clone(),
+        }]),
+    );
     let specs = json(
         pkgs,
         "prepared-guest-specs.json",

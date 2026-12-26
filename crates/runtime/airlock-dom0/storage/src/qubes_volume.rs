@@ -1,10 +1,11 @@
 //! Airlock's immutable-volume rules behind Qubes' pool and volume callbacks.
 //! Device attachment and running references share the storage engine's admission lock.
 
+use super::views::attachment::{self, Owner};
 use super::{
     fs::{PoolLock, component, ensure_pool},
     qubes_inspect::{Definition, absolute, verify},
-    records, views,
+    records,
 };
 use crate::storage_plugin::{
     GenerationIdentity, LifecycleRequest, Metadata, NormalizationInput, Normalized,
@@ -12,7 +13,10 @@ use crate::storage_plugin::{
 use airlock_deployment_core::volume_lifecycle::{
     Action, Effect, ImmutableOptions, LifecyclePlan, admission_lock,
 };
-use airlock_nix_core::identity::GuestName;
+use airlock_nix_core::{
+    builder_store::{DOMAIN, Role},
+    identity::GuestName,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -202,6 +206,18 @@ pub(crate) fn normalize_typed(mut input: NormalizationInput) -> Result<Normalize
     if let Some(domain) = &input.metadata.domain_name {
         component(domain)?;
     }
+    if matches!(input.name.as_str(), "builder-store" | "builder-data") {
+        let guest = input
+            .domain
+            .as_ref()
+            .context("builder volume requires its consuming VM")?;
+        let role = Role::parse(guest.as_str()).context("invalid builder consumer")?;
+        let namespace = input
+            .metadata
+            .domain_name
+            .get_or_insert_with(|| role.attachment().into());
+        ensure!(namespace == role.attachment(), "foreign builder volume");
+    }
     let generated_vid = if !input.vid_supplied {
         let domain = input
             .domain
@@ -211,12 +227,10 @@ pub(crate) fn normalize_typed(mut input: NormalizationInput) -> Result<Normalize
             .generation
             .context("airlock-closure volume requires generation")?;
         component(&input.name)?;
-        let fallback = if matches!(input.name.as_str(), "builder-store" | "builder-data") {
-            format!("{domain}-build-store")
-        } else {
-            super::runtime_namespace(domain.as_str())
-        };
-        let namespace = input.metadata.domain_name.get_or_insert(fallback);
+        let namespace = input
+            .metadata
+            .domain_name
+            .get_or_insert_with(|| super::runtime_namespace(domain.as_str()));
         Some(format!(
             "domains/{namespace}/generations/{generation}/{name}",
             name = input.name
@@ -333,6 +347,55 @@ pub(super) fn execute(request: Request) -> Result<LifecycleReply> {
     })
 }
 
+/// Qubes names each volume after its consumer. Resolve the backing generation
+/// separately and qualify the running pin so stopping one guest never unpins another.
+fn resolve_builder(request: &mut LifecycleRequest) -> Result<Owner> {
+    let slot = request.name.as_str();
+    if !matches!(slot, "builder-store" | "builder-data") {
+        ensure!(
+            !request
+                .identity
+                .as_ref()
+                .is_some_and(|id| id.domain == DOMAIN || id.domain.ends_with("-build-store")),
+            "invalid builder volume slot"
+        );
+        return Ok(Owner::Guest);
+    }
+    let identity = request
+        .identity
+        .as_mut()
+        .context("missing builder identity")?;
+    let role = Role::ALL
+        .into_iter()
+        .find(|role| role.attachment() == identity.domain)
+        .context("invalid builder attachment namespace")?;
+    let generation = identity.generation.get();
+    let manifest = records::load_generation(&request.root, DOMAIN, generation)?;
+    let descriptor = super::builder::bound_base(&manifest)?;
+    ensure!(
+        descriptor.consumers.contains(&role)
+            && request.definition.manifest_path.as_ref()
+                == Some(&records::manifest_path(&request.root, DOMAIN, generation)?),
+        "builder volume is not bound to its generation"
+    );
+    let valid = match (slot, request.definition.view_kind) {
+        ("builder-store", super::storage_plugin::ViewKind::MetadataImage) => {
+            request.definition.view_path.as_ref() == Some(&descriptor.metadata_image)
+        }
+        ("builder-data", super::storage_plugin::ViewKind::ErofsBlobMap) => {
+            request.definition.blob_map_path.as_ref()
+                == Some(&manifest.store.binding.canonical_blob_map)
+                && request.definition.blob_logical_size.map(NonZeroU64::get)
+                    == manifest.store.blob_logical_size
+        }
+        _ => false,
+    };
+    ensure!(valid, "mismatched immutable builder volume");
+    identity.domain = DOMAIN.into();
+    request.name = format!("{consumer}-{slot}", consumer = role.name());
+    Ok(Owner::Builder(role))
+}
+
 /// Execute only the verified callback effects while holding their required admission lock.
 pub(crate) fn execute_typed(mut request: LifecycleRequest) -> Result<Option<PathBuf>> {
     if matches!(request.action, Action::Immutable) {
@@ -365,6 +428,7 @@ pub(crate) fn execute_typed(mut request: LifecycleRequest) -> Result<Option<Path
     if runtime {
         crate::applications::resolve(&mut request)?;
     }
+    let owner = resolve_builder(&mut request)?;
     // The cached device path is only a previous result. Reconcile the live
     // mapping under this lock before returning any blob device.
     let plan = LifecyclePlan::select(
@@ -386,8 +450,12 @@ pub(crate) fn execute_typed(mut request: LifecycleRequest) -> Result<Option<Path
                     .identity
                     .as_ref()
                     .context("missing retained mapper identity")?;
-                let attached =
-                    views::attach(&request.root, &identity.domain, identity.generation.get())?;
+                let attached = attachment::attach_for(
+                    &request.root,
+                    &identity.domain,
+                    identity.generation.get(),
+                    owner,
+                )?;
                 request.definition.view_path = Some(filtered_device(
                     attached.device(),
                     &attached.backing_paths,
@@ -399,10 +467,11 @@ pub(crate) fn execute_typed(mut request: LifecycleRequest) -> Result<Option<Path
                     .identity
                     .as_ref()
                     .context("missing retained mapper identity")?;
-                views::detach_generation(
+                attachment::detach_generation_for(
                     &request.root,
                     &identity.domain,
                     identity.generation.get(),
+                    owner,
                 )?;
                 request.definition.view_path = None;
             }

@@ -19,11 +19,58 @@ struct Binding {
     registration_sha256: FileHash,
 }
 
+/// One immutable generation supplies all authorized builder attachments.
+pub const DOMAIN: &str = "shared-build-store";
+
+/// Persistent guests own independent writable layers over the same immutable data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Role {
+    /// Controller importing the results of disposable workers.
+    SysCtrl,
+    /// Development environment with private build output.
+    UsrAssistant,
+}
+
+impl Role {
+    /// The two installed consumers. A disposable uses a separate ephemeral pin.
+    pub const ALL: [Self; 2] = [Self::SysCtrl, Self::UsrAssistant];
+
+    /// Name used by Qubes and the local overlay owner record.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SysCtrl => "sys-ctrl",
+            Self::UsrAssistant => "usr-assistant",
+        }
+    }
+
+    /// Reject unrelated guests before issuing an attachment.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|role| role.name() == name)
+    }
+
+    /// A stopped consumer retains its predecessor until its own configuration is updated.
+    pub fn pin(self) -> &'static str {
+        match self {
+            Self::SysCtrl => "builder-persistent-sys-ctrl",
+            Self::UsrAssistant => "builder-persistent-usr-assistant",
+        }
+    }
+
+    /// Distinct attachment namespaces keep Qubes volume identifiers independent.
+    pub fn attachment(self) -> &'static str {
+        match self {
+            Self::SysCtrl => "sys-ctrl-build-store",
+            Self::UsrAssistant => "usr-assistant-build-store",
+        }
+    }
+}
+
 /// Authenticated on-disk builder metadata, independent of its mount locations.
 #[derive(PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
-    // Versioned format also identifying the builder role.
+    // Versioned format of the shared immutable image.
     schema: String,
     // Builder namespace; kept distinct from the VM consuming it.
     domain: GuestName,
@@ -42,13 +89,12 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// Reject incompatible role schemas and ambiguous predecessor histories.
+    /// Reject incompatible image schemas and ambiguous predecessor histories.
     pub fn validate(&self) -> Result<()> {
-        let role = self.domain.as_str().strip_suffix("-build-store");
-        if !role.is_some_and(|role| !role.is_empty() && self.matches_role(role)) {
+        if self.domain.as_str() != DOMAIN || self.schema != "airlock.shared-build-store.v1" {
             return Err(Error::InvalidField {
                 field: "pinned builder identity",
-                expected: "schema and namespace for the same builder role",
+                expected: "shared builder schema and namespace",
             });
         }
         let mut generations = BTreeSet::new();
@@ -61,17 +107,6 @@ impl Identity {
             });
         }
         Ok(())
-    }
-
-    /// Verify the schema and namespace expected by the worker role.
-    pub fn matches_role(&self, role: &str) -> bool {
-        self.domain.as_str() == format!("{role}-build-store")
-            && self.schema == format!("airlock.{role}-build-store.v1")
-    }
-
-    /// Return the builder namespace authenticated by this base.
-    pub fn domain(&self) -> &str {
-        self.domain.as_str()
     }
 
     /// Return the digest required before importing the base Nix database.
@@ -98,6 +133,8 @@ impl Identity {
 /// Readiness receipt emitted after the pinned builder store has been mounted.
 #[derive(Deserialize, Serialize)]
 pub struct Ready {
+    /// Consumer that mounted this private overlay.
+    pub role: Role,
     /// Authenticated base accepted before mounting writable state.
     pub identity: Identity,
     /// Nix local-overlay URI consumed by unprivileged build processes.

@@ -102,23 +102,19 @@ fn assemble(
         host::publish(root, system, &registration_text, systems, false)
     })?;
 
-    for role in ["sys-ctrl", "usr-assistant"] {
-        if builder::descriptor_path(root, role).try_exists()? {
-            progress::phase(&format!("Preparing {role}-build-store"), || {
-                builder::refresh(
-                    root,
-                    role,
-                    builder_registration
-                        .as_deref()
-                        .unwrap_or(&registration_text),
-                    false,
-                    None,
-                    builder_closure
-                        .map(|path| path.join("build-seed.json"))
-                        .as_deref(),
-                )
-            })?;
-        }
+    if builder::descriptor_path(root).try_exists()? {
+        progress::phase("Preparing shared builder base", || {
+            builder::refresh(
+                root,
+                builder_registration
+                    .as_deref()
+                    .unwrap_or(&registration_text),
+                false,
+                builder_closure
+                    .map(|path| path.join("build-seed.json"))
+                    .as_deref(),
+            )
+        })?;
     }
 
     Ok(checked)

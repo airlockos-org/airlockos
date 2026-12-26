@@ -301,15 +301,7 @@ pub(super) fn publish_live(system: &str) -> Result<ValidatedHost> {
             &directory.join("seed-metadata.sqlite"),
         )?;
     }
-    builder::refresh(root, "sys-ctrl", &registration, true, None, None)?;
-    builder::refresh(
-        root,
-        "usr-assistant",
-        &registration,
-        true,
-        Some("sys-ctrl"),
-        None,
-    )?;
+    builder::refresh(root, &registration, true, None)?;
     Ok(record)
 }
 

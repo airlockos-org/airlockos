@@ -33,10 +33,12 @@ fn boot_health_requires_the_workers_active_store_and_both_mounts() -> Result<()>
             };
             fs::write(
                 runtime.join("ready.json"),
-                serde_json::to_vec(&json!({"uri":"local-overlay://?root=fixture", "identity":{
-                    "schema":format!("airlock.{role}-build-store.v1"), "domain":format!("{role}-build-store"),
+                serde_json::to_vec(
+                    &json!({"uri":"local-overlay://?root=fixture", "role":role, "identity":{
+                    "schema":"airlock.shared-build-store.v1", "domain":"shared-build-store",
                     "generation":1, "closure_hash":"a".repeat(64), "registration_sha256":"b".repeat(64)
-                }, "mounts":[] }))?,
+                }, "mounts":[] }),
+                )?,
             )?;
         }
         peers.rules("systemctl", json!([{"args":["is-active","--quiet","airlock-sys-ctrl-build-store.service"], "exit":if state == "inactive" {1} else {0}}]))?;
@@ -81,7 +83,7 @@ struct Builder {
 impl Builder {
     /// Write a selected base identity into the immutable source view consumed by the real builder command.
     fn identity(&self, generation: u64, fields: Value) -> Result<Value> {
-        let mut identity = json!({"schema": "airlock.usr-assistant-build-store.v1", "domain": "usr-assistant-build-store",
+        let mut identity = json!({"schema": "airlock.shared-build-store.v1", "domain": "shared-build-store",
             "generation": generation, "closure_hash": format!("{generation:064x}"),
             "registration_sha256": format!("{hash:x}", hash = Sha256::digest(b"registration"))});
         identity
@@ -266,7 +268,7 @@ fn namespace_builder_lifecycle() -> Result<()> {
                 let predecessor = json!({"generation": original["generation"], "closure_hash": original["closure_hash"], "registration_sha256": original["registration_sha256"]});
                 let successor = builder.identity(2, json!({"predecessors": [predecessor]}))?;
                 builder.call("start")?;
-                assert_eq!(builder.read("state/base.json")?, successor);
+                assert_eq!(builder.read("state/base.json")?["identity"], successor);
                 builder.call("stop")?;
                 fs::remove_file(root.join("state/base.json"))?;
             } else {
@@ -288,16 +290,12 @@ fn namespace_builder_lifecycle() -> Result<()> {
                 "keep"
             );
             if case == "restart" {
-                assert_eq!(builder.read("state/base.json")?, original);
+                assert_eq!(builder.read("state/base.json")?["identity"], original);
             }
         }
         "foreign" => {
             fs::create_dir(root.join("state"))?;
-            let previous = builder.identity(
-                1,
-                json!({"domain": "sys-ctrl-build-store", "schema": "airlock.sys-ctrl-build-store.v1"}),
-            )?;
-            builder.identity(1, json!({}))?;
+            let previous = json!({"role":"sys-ctrl","identity":original});
             fs::write(root.join("state/base.json"), serde_json::to_vec(&previous)?)?;
             fs::create_dir(root.join("state/upper"))?;
             fs::write(root.join("state/upper/saved-output"), "keep")?;
@@ -309,7 +307,7 @@ fn namespace_builder_lifecycle() -> Result<()> {
             assert!(!failure.status.success());
             assert!(String::from_utf8_lossy(&failure.stderr).contains("archive already exists"));
             assert_eq!(
-                fs::read_to_string(root.join("state-sys-ctrl-build-store/upper/saved-output"))?,
+                fs::read_to_string(root.join("state-sys-ctrl/upper/saved-output"))?,
                 "keep"
             );
         }
