@@ -515,7 +515,7 @@ fn files(
         "name": "airlock-xen-driver-domain-etc",
         "stripPrefix": "/etc/xen",
         "paths": NixValue::list([
-            package("qubes-vmm-xen"),
+            package("airlockXenDriverDomain"),
             agent.clone(),
             package("qubes-linux-utils"),
         ]),

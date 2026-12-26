@@ -143,7 +143,7 @@ impl System<'_> {
             "networkmanager",
             "nftables",
             "procps",
-            "qubes-vmm-xen",
+            "airlockXenDriverDomain",
             "tinyproxy",
         ])
     }

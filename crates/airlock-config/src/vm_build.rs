@@ -119,6 +119,24 @@ impl Sources {
                 }
             })
         });
+        // Only network providers need the patched xl devd. Leave the host toolstack
+        // and libraries used by other guests on the upstream package.
+        let driver_domain = NixValue::function(|_| {
+            NixValue::function(|previous| {
+                nix_record! {
+                    "airlockXenDriverDomain": previous.select("qubes-vmm-xen").override_attrs(
+                        NixValue::function(|old| nix_record! {
+                            "patches": NixValue::concat_lists([
+                                old.attr_or("patches", NixValue::list([])),
+                                NixValue::list([self.apps.file(
+                                    "patches/qubes-vmm-xen/0001-use-local-vif-path-in-driver-domain.patch",
+                                ).snapshot().as_expression()]),
+                            ]),
+                        }),
+                    ),
+                }
+            })
+        });
         let by_name = nix_text!(
             "{nixpkgs}/pkgs/top-level/by-name-overlay.nix",
             nixpkgs = self.nixpkgs.clone(),
@@ -142,6 +160,7 @@ impl Sources {
             overlays::codex(),
             overlays::memory_accounting(&self.apps),
             overlays::template_tools(),
+            driver_domain,
             xwayland,
         ])
     }

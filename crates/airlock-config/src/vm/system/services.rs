@@ -143,7 +143,7 @@ pub(super) fn configuration(system: &System<'_>, nix: &NixValue, programs: &NixV
                 ]),
                 optional(
                     system.network_provider(),
-                    system.packages(&["qubes-vmm-xen"]),
+                    system.packages(&["airlockXenDriverDomain"]),
                 ),
             ]),
             "services": services,

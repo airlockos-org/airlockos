@@ -1,0 +1,23 @@
+Qubes patch 0606 locates a live backend via the toolstack's private
+/libxl tree. The driver-domain daemon already parsed its own backend
+watch path and cannot read that tree. Reconstruct only its own VIF
+path, keeping the live lookup for dom0 and all other devices.
+
+--- a/tools/libs/light/libxl_device.c
++++ b/tools/libs/light/libxl_device.c
+@@ -80,7 +80,14 @@ const char *libxl__live_device_backend_path(libxl__gc *gc, libxl__device *device)
+     const char *libxl_dom_path = libxl__device_libxl_path(gc, device);
+     const char *be_path;
+     int rc;
+-
++    uint32_t self;
++
++    if (device->backend_kind == LIBXL__DEVICE_KIND_VIF &&
++        device->backend_domid != LIBXL_TOOLSTACK_DOMID &&
++        !libxl__get_domid(gc, &self) &&
++        self == device->backend_domid)
++        return libxl__device_backend_path(gc, device);
++
+     rc = libxl__xs_read_checked(gc, XBT_NULL,
+                                 GCSPRINTF("%s/backend", libxl_dom_path),
+                                 &be_path);
