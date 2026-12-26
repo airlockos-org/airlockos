@@ -1,12 +1,14 @@
 //! Receive exactly one committed source archive and return the immutable
 //! closure requested by sys-ctrl. This VM never invokes an admission RPC.
+mod nar;
+
 use super::{Request, build, source};
 use airlock_nix_core::{
     artifact::{read_message, write_message},
     build_cache::{MAX_PATHS, Tools},
     identity::BootId,
     runtime::{
-        process::{self, OwnedChild},
+        process,
         protocol::{
             Action,
             worker::{self, Candidate, Job},
@@ -19,7 +21,7 @@ use std::{
     collections::BTreeSet,
     fs,
     io::{self, BufReader, Read, Write},
-    process::{Command, Stdio},
+    process::Command,
     time::Duration,
 };
 
@@ -125,23 +127,14 @@ pub(super) fn run(request: &Request) -> Result<()> {
             && missing.iter().all(|p| inventory.contains_key(p)),
         "unexpected worker object selection"
     );
+    // Keep one bounded buffer for the whole ordered batch. No per-path Nix
+    // processes, temporary cache copies or changes to the wire format.
+    let mut output = io::BufWriter::with_capacity(128 * 1024, output);
     for path in missing {
-        let mut dump = OwnedChild(
-            Command::new(TOOLS.nix_store)
-                .arg("--dump")
-                .arg(request.store.join(path.as_str().trim_start_matches('/')))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .spawn()?,
-        );
-        let copied = io::copy(
-            &mut dump.0.stdout.take().expect("archive pipe"),
+        nar::dump(
             &mut output,
+            &request.store.join(path.as_str().trim_start_matches('/')),
         )?;
-        ensure!(
-            dump.0.wait()?.success() && copied == inventory[&path].nar_size,
-            "worker archive failed"
-        );
     }
     output.flush()?;
     Ok(())
