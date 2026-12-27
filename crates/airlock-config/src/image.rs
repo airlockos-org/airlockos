@@ -13,7 +13,7 @@ mod repair;
 use airlock_build::Workspace;
 use rusix::{
     interop::{
-        NixPath,
+        NixExpression, NixPath,
         raw::{NixRepresentation, NixValue},
     },
     nix_record,
@@ -61,3 +61,50 @@ pub(crate) use repair::constructor as repair_constructor;
 
 /// Assemble a QEMU disk using the same prepared VM pool and Qubes runtime as physical images.
 pub(crate) use local::module as local_module;
+
+/// Record how the reviewed component assembler names this exact configuration
+/// without the factory checkout and prepared disks. The host keeps only the
+/// reference document. Each descriptor keeps its recipe until assembly so the
+/// computed host is identical to the one built by a disposable worker.
+pub(crate) fn deployment_reference(
+    machine: NixValue,
+    entries: NixValue,
+    profile: &str,
+) -> NixValue {
+    let guest = machine.clone().select("airlock.buildGuestComponent");
+    let guests = NixValue::builtin("mapAttrs")
+        .call(NixValue::function(|name| {
+            NixValue::function(|_| {
+                let recipe = guest.clone().call(nix_record! {
+                    "name": name.clone(), "profile": profile, "native": NixValue::null(),
+                });
+                let plain = |key| {
+                    NixValue::builtin("unsafeDiscardStringContext").call(recipe.clone().select(key))
+                };
+                nix_record! { "derivation": plain("drvPath"), "output": plain("outPath") }
+            })
+        }))
+        .call(entries);
+    let release = machine
+        .select("airlock.assembleComponentRelease")
+        .call(nix_record! {
+            "guests": guests, "profile": profile, "evidence": NixValue::null(),
+        });
+    let reference = release.bind(|release| {
+        nix_record! {
+            "host": release.clone().select("manifest.host"),
+            "profile": release.clone().select("manifest.profile"),
+            "topology": release.select("topology"),
+        }
+    });
+    nix_record! {
+        "environment": nix_record! {
+            "etc": nix_record! {
+                "airlock/deployment-reference.json": nix_record! {
+                    "text": NixValue::builtin("unsafeDiscardStringContext")
+                        .call(NixValue::builtin("toJSON").call(reference)),
+                },
+            },
+        },
+    }
+}

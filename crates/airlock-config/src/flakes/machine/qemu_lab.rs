@@ -25,7 +25,7 @@ pub(super) fn completed(build: &Build, entries: NixValue, evidence: NixValue) ->
 
 /// Prepare the initial VM pool and state only when assembling a fresh disk image.
 pub(super) fn image(build: &Build) -> NixValue {
-    entries(build, "x86_64-linux".into()).bind(|entries| {
+    entries_with(build, "x86_64-linux".into(), seed_inputs()).bind(|entries| {
         crate::image::prepared_store(
             &build.pkgs("x86_64-linux".into()),
             &build.workspace,
@@ -86,6 +86,11 @@ fn host(
         ];
         if let Some(prepared) = prepared {
             modules.push(crate::image::local_module(&build.workspace, prepared));
+            modules.push(crate::image::deployment_reference(
+                build.inputs.clone().select("self"),
+                entries.clone(),
+                "qemu-lab",
+            ));
         }
         build.lib.clone().select("nixosSystem").call(nix_record! {
             "system": "x86_64-linux",
@@ -206,7 +211,7 @@ pub(super) fn entries_with(build: &Build, system: NixValue, extra: NixValue) -> 
         "airlockSupport": build.source.clone(),
         "modulesDirectory": directory,
         "userModulesDirectory": build.source.join_relative("vms").unwrap(),
-        "extraVmSpecialArgs": seed_inputs().merge_attrs(extra),
+        "extraVmSpecialArgs": extra,
     });
     NixValue::builtin("mapAttrs")
         .call(NixValue::function(|name| {

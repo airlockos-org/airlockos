@@ -246,7 +246,7 @@ fn usb(inputs: &NixValue, workspace: &Workspace) -> NixValue {
                     NixValue::null(),
                 );
 
-                machine
+                machine.clone()
                     .select("lib.mkMachineConfiguration")
                     .call(nix_record! {
                         "system": "x86_64-linux",
@@ -259,10 +259,13 @@ fn usb(inputs: &NixValue, workspace: &Workspace) -> NixValue {
                             "airlockMachineSource": machine_source,
                             "airlockSourceRevision": super::source_identity(&source).select("revision"),
                             "airlockSourceTimestamp": super::source_identity(&source).select("timestamp"),
-                            "airlockUsbGuestEntries": entries,
+                            "airlockUsbGuestEntries": entries.clone(),
                             "airlockMachineSeedArchive": seed,
                         },
-                        "extraModules": NixValue::list([crate::image::usb_module(workspace)]),
+                        "extraModules": NixValue::list([
+                            crate::image::usb_module(workspace),
+                            crate::image::deployment_reference(machine, entries, "usb-lab"),
+                        ]),
                     })
             },
         )
