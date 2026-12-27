@@ -189,7 +189,7 @@ fn build_candidate(
         .as_deref()
         .context("missing build registration")?;
     expected.check_registration(registration)?;
-    builder::verify_registration(registration, objects)?;
+    crate::registration::verify_inventory(registration, objects)?;
     Ok(())
 }
 

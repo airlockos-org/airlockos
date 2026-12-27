@@ -213,7 +213,8 @@ fn validate_view(
         );
     }
 
-    let registered = builder::registration(&fs::read_to_string(physical(&receipt.registration)?)?)?;
+    let registered =
+        crate::registration::parse(&fs::read_to_string(physical(&receipt.registration)?)?)?;
     ensure!(
         registered.keys().cloned().collect::<BTreeSet<_>>() == paths,
         "host registration differs from view"
@@ -260,7 +261,7 @@ fn publication_registration(system: &str) -> Result<String> {
         airlock_machine_core::host_store::URI
     };
     let live = super::exec::host::live_paths(store)?;
-    let records = builder::registration(&super::exec::host::dump_database(store)?)?;
+    let records = crate::registration::parse(&super::exec::host::dump_database(store)?)?;
     let mut roots: BTreeSet<String> = live.lines().map(str::to_owned).collect();
     roots.insert(system.to_owned());
     for path in children(&Path::new(HOST).join("active/upper"))? {
@@ -274,7 +275,7 @@ fn publication_registration(system: &str) -> Result<String> {
             roots.insert(logical);
         }
     }
-    let needed = builder::reference_closure(&records, &roots)?;
+    let needed = crate::registration::reference_closure(&records, &roots)?;
     Ok(needed
         .iter()
         .map(|path| records[path].text.as_str())

@@ -2,7 +2,7 @@
 //! Negotiation pins reused extents until the validated manifest and its transaction commit.
 
 use super::records::manifest::GenerationManifest;
-use super::{builder, fs::*, pool_cli, records, root, segments, views};
+use super::{fs::*, pool_cli, records, root, segments, views};
 use airlock_machine_core::model::{
     GenerationApproval, GenerationProvenance, VerificationEvidence, VerificationReport,
     guest_store_layout,

@@ -1,7 +1,7 @@
 //! Physical placement for the initial guest pool. Only exact ordered fragment inputs determine
 //! reuse in Nix. Package names and references are hints for keeping unrelated edits local.
 
-use super::super::{builder, fs::*};
+use super::super::fs::*;
 use airlock_nix_core::artifact::cache;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -36,7 +36,7 @@ pub(in super::super) fn plan(
     let directories: BTreeMap<String, PathBuf> = read(fragments)?;
     let mut closures: Vec<BTreeSet<String>> = read(closures)?;
     let union = closures.pop().context("missing builder closure")?;
-    let records = builder::registration(&fs::read_to_string(registration)?)?;
+    let records = crate::registration::parse(&fs::read_to_string(registration)?)?;
     ensure!(
         directories.keys().eq(records.keys()) && union.iter().eq(records.keys()),
         "segment inputs differ from builder registration"

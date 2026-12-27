@@ -31,7 +31,7 @@ pub(crate) fn admit_registered(
 }
 
 fn registered_paths(system: &str, registration: &str) -> Result<Vec<String>> {
-    let paths = builder::registration(registration)?;
+    let paths = crate::registration::parse(registration)?;
     ensure!(
         paths.contains_key(system),
         "system missing from host/builder registration"

@@ -1,7 +1,7 @@
 //! Offline Nix database replacement preserves validity metadata and realization references.
 //! The previous complete database remains recoverable until the replacement rename is durable.
 
-use super::{builder, fs::*};
+use super::fs::*;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, params, params_from_iter, types::Value};
 use std::{
@@ -201,7 +201,7 @@ pub(super) fn replace(
     state_root: &Path,
     metadata_source: &Path,
 ) -> Result<()> {
-    builder::registration(registration)?;
+    crate::registration::parse(registration)?;
     let state = state_root.join("nix/var/nix");
     mkdir_all(&state)?;
     let staging = state.join("airlock-db-pending");

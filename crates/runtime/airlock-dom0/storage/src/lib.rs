@@ -60,6 +60,8 @@ mod artifact_cli;
 
 mod pool_cli;
 
+mod registration;
+
 mod builder;
 
 mod build_cache;

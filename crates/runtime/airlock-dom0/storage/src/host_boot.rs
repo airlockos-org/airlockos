@@ -1,7 +1,7 @@
 //! Assemble only the host generation named by the boot entry, before stage two starts.
 //! Its writable upper and Nix metadata stay independent of every other retained generation.
 
-use super::{builder, database, fs::*, host, host_machine, records, segments};
+use super::{database, fs::*, host, host_machine, records, segments};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
@@ -204,13 +204,13 @@ impl<'a> Assembly<'a> {
         let upper = generation_root.join("upper");
         let record = selected.checked.receipt();
         let registration = fs::read_to_string(physical(self.sysroot, &record.registration)?)?;
-        let registered = builder::registration(&registration)?;
+        let registered = crate::registration::parse(&registration)?;
         database::recover(generation_root)?;
         let old = if generation_root
             .join("nix/var/nix/db/db.sqlite")
             .try_exists()?
         {
-            builder::registration(&database::dump(generation_root)?)?
+            crate::registration::parse(&database::dump(generation_root)?)?
         } else {
             Default::default()
         };
@@ -241,7 +241,7 @@ impl<'a> Assembly<'a> {
                 duplicates.push(path);
             }
         }
-        let needed = builder::reference_closure(&old, &saved)?;
+        let needed = crate::registration::reference_closure(&old, &saved)?;
         ensure!(
             needed
                 .iter()
@@ -253,7 +253,7 @@ impl<'a> Assembly<'a> {
         let merged_registration = if needed.is_empty() {
             registration.clone()
         } else {
-            builder::merge(&[&registration, &upper_registration])?
+            crate::registration::merge(&[&registration, &upper_registration])?
         };
 
         Ok(Prepared {

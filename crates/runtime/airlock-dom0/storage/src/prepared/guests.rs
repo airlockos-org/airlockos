@@ -114,7 +114,7 @@ fn assemble(root: &Path, descriptors: &Path, specs: &[PreparedSpec]) -> Result<V
             let text = fs::read_to_string(source.join("registration"))?;
             let paths = store_paths(&target, args.system)?;
             ensure!(
-                builder::registration(&text)?.keys().eq(paths.iter()),
+                crate::registration::parse(&text)?.keys().eq(paths.iter()),
                 "builder registration differs from frozen view"
             );
             generations::admit_paths(&args, paths, Some(&text), None)?

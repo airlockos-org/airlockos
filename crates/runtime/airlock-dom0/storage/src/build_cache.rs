@@ -169,7 +169,7 @@ pub(super) fn summary(root: &Path) -> Result<CacheSummary> {
         descriptor.identity.registration_sha256.as_str() == hash(&registration)?,
         "builder registration changed"
     );
-    let entries = builder::registration(&fs::read_to_string(&registration)?)?;
+    let entries = crate::registration::parse(&fs::read_to_string(&registration)?)?;
     let nar_bytes = entries.values().try_fold(0u64, |sum, entry| {
         sum.checked_add(entry.nar_size())
             .context("builder NAR accounting overflow")
