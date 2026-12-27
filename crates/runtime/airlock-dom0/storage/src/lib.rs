@@ -217,7 +217,7 @@ fn publish_build_cache(
         gate.executing(attempt, binding),
         "build publication lacks its durable execution gate"
     );
-    let base = builder::refresh(root, registration, true, None)?;
+    let base = builder::extend(root, registration)?;
     saved(BuildPublicationObservation::Base(&base))?;
     Ok(base)
 }

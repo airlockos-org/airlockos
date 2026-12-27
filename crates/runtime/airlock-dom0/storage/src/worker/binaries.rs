@@ -251,7 +251,7 @@ fn prepare(root: &Path) -> Result<Option<String>> {
 pub(super) fn warm(root: &Path) -> Result<()> {
     match prepare(root) {
         Ok(Some(registration)) => {
-            builder::refresh(root, &registration, true, None)?;
+            builder::extend(root, &registration)?;
         }
         Ok(None) => {}
         Err(error) => eprintln!("Skipping optional application cache: {error:#}"),

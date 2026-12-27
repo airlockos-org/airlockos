@@ -123,14 +123,7 @@ fn assemble(root: &Path, descriptors: &Path, specs: &[PreparedSpec]) -> Result<V
         };
 
         if spec.builder == Some(true) {
-            builder::prepare(
-                root,
-                &result.manifest,
-                &source.join("registration"),
-                Some(&source.join("flake-inputs.json")),
-                &spec.consumers,
-                None,
-            )?;
+            builder::prepare(root, &result.manifest, source, &spec.consumers)?;
         }
         prepared.push(Variant {
             target,

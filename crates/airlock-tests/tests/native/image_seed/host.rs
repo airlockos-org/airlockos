@@ -403,6 +403,10 @@ fn host_assembly_binds_the_evaluation_seed_to_the_final_input_set() -> Result<()
     };
     assert_eq!(serde_json::from_slice::<Value>(&fs::read(path)?)?, offline);
 
+    let mut missing = offline.clone();
+    missing.as_object_mut().unwrap().remove("evaluation_seed");
+    assert!(!assemble("missing-seed", &missing)?.status.success());
+
     offline["evaluation_seed"] = seed.specs[1]["system"].clone();
     let denied = assemble("wrong-seed", &offline)?;
     assert!(!denied.status.success());
