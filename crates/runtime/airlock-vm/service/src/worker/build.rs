@@ -285,19 +285,26 @@ fn offline_reference(lock: &FlakeLock, name: &str, path: &StoreArtifact) -> Resu
 
     let root = path.object();
     let revision = input.git_revision()?;
-    let hash = input
-        .nar_hash
-        .as_deref()
-        .context("missing Git input hash")?;
-    ensure!(
-        hash.starts_with("sha256-")
-            && hash
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-+/=".contains(&b)),
-        "invalid Git input hash"
-    );
-    let hash = hash.replace('+', "%2B").replace('=', "%3D");
-    let mut reference = format!("path:{root}?rev={revision}&narHash={hash}");
+    let mut reference = format!("path:{root}?rev={revision}");
+    // Some upstream GitHub pins omit narHash. Their archived store path
+    // is still bound by the image's input manifest and checkout lock hash.
+    // Direct Git pins require the hash of the entire checkout.
+    if let Some(hash) = input.nar_hash.as_deref() {
+        ensure!(
+            hash.starts_with("sha256-")
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-+/=".contains(&b)),
+            "invalid Git input hash"
+        );
+        let hash = hash.replace('+', "%2B").replace('=', "%3D");
+        reference.push_str(&format!("&narHash={hash}"));
+    } else {
+        ensure!(
+            input.kind.as_deref() == Some("github"),
+            "missing Git input hash"
+        );
+    }
     if let Some(timestamp) = input.last_modified {
         reference.push_str(&format!("&lastModified={timestamp}"));
     }
@@ -459,6 +466,18 @@ mod tests {
             format!("{prefix}&lastModified=1798377624&dir=crates")
         );
         assert!(offline_reference(&lock, "nixpkgs", &apps).is_err());
+        for node in ["upstream", "git"] {
+            data["nodes"][node]["locked"]
+                .as_object_mut()
+                .unwrap()
+                .remove("narHash");
+        }
+        let without_hash = serde_json::from_value(data.clone())?;
+        assert_eq!(
+            offline_reference(&without_hash, "nixpkgs", &root.parse()?)?,
+            format!("path:{root}?rev={revision}&lastModified=1788531059")
+        );
+        assert!(offline_reference(&without_hash, "apps", &apps).is_err());
         data["nodes"]["upstream"]["locked"]["lastModified"] = serde_json::json!("1&dir=other");
         assert!(serde_json::from_value::<FlakeLock>(data).is_err());
         Ok(())
