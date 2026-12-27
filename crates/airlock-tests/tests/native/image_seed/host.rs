@@ -351,3 +351,66 @@ fn bootstrap_store_removal_preserves_only_verified_recovery() -> Result<()> {
     }
     Ok(())
 }
+
+/// The final builder metadata supersedes the guest-only manifest even when
+/// every store object is already registered. Another registered path cannot
+/// replace the frozen seed in the offline file.
+#[test]
+fn host_assembly_binds_the_evaluation_seed_to_the_final_input_set() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let seed = host_inputs()?;
+    let root = seed.store.temporary.path();
+    let closure = root.join("builder-closure");
+    let registration = fs::read(closure.join("registration"))?;
+    let evaluation = &seed.specs[0]["system"];
+    let mut offline = json!({
+        "schema": "airlock.sys-agent-offline-inputs.v1",
+        "lock_hash": "a".repeat(64),
+        "inputs": {"nixpkgs": seed.store.system},
+        "evaluation_seed": evaluation,
+    });
+    let metadata = json!({
+        "schema": "airlock.build-seed.v1",
+        "inputs": {"roots": [evaluation, seed.specs[1]["system"]], "offline_inputs": offline},
+        "registration_sha256": format!("{digest:x}", digest = Sha256::digest(registration)),
+        "builder_nar_bytes": 126, "runtime_nar_bytes": 84, "build_only_nar_bytes": 42,
+    });
+    fs::write(
+        closure.join("build-seed.json"),
+        serde_json::to_vec(&metadata)?,
+    )?;
+    let assemble = |name: &str, inputs: &Value| {
+        fs::write(
+            closure.join("flake-inputs.json"),
+            serde_json::to_vec(inputs)?,
+        )?;
+        common::run(
+            host_command(&seed, &root.join("guest"), &root.join(name))
+                .arg("--builder-closure")
+                .arg(&closure),
+            None,
+        )
+    };
+    assemble("valid-seed", &offline)?.checked()?;
+    let generations = root.join("valid-seed/pool/domains/shared-build-store/generations");
+    let files = fs::read_dir(generations)?
+        .map(|entry| entry.map(|entry| entry.path().join("flake-inputs.json")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let installed: Vec<_> = files.iter().filter(|path| path.exists()).collect();
+    let [path] = installed.as_slice() else {
+        anyhow::bail!("expected a single installed offline manifest");
+    };
+    assert_eq!(serde_json::from_slice::<Value>(&fs::read(path)?)?, offline);
+
+    offline["evaluation_seed"] = seed.specs[1]["system"].clone();
+    let denied = assemble("wrong-seed", &offline)?;
+    assert!(!denied.status.success());
+    let message = format!(
+        "{stdout}{stderr}",
+        stdout = String::from_utf8_lossy(&denied.stdout),
+        stderr = String::from_utf8_lossy(&denied.stderr),
+    );
+    assert!(message.contains("evaluation seed differs"), "{message}");
+    Ok(())
+}

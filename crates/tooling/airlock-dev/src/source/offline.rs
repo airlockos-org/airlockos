@@ -166,6 +166,7 @@ pub(crate) fn offline_archive(
         revision: Some(source.revision),
         lock_hash: source.lock_hash,
         inputs,
+        evaluation_seed: None,
     };
     support::record(destination, &manifest)?;
     Ok(OfflineArchive {

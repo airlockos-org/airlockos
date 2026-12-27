@@ -330,11 +330,20 @@ pub(super) fn unified(
     let closure = pkgs.clone().select("closureInfo").call(nix_record! {
         "rootPaths": NixValue::list([system.clone()]),
     });
+    // Seed from the ordinary release, never the image host itself. Only the
+    // read-only builder registration carries these optional cache coordinates.
+    let offline = vm_store.clone().select("builderOfflineInputs");
+    let seed = config.clone().select("system.build.airlockEvaluationSeed");
+    let enabled = offline.clone().equals(NixValue::null()).equals(false);
     let builder_roots = pkgs
         .clone()
         .select("lib.unique")
         .call(NixValue::concat_lists([
             vm_store.clone().select("builderInputRoots"),
+            pkgs.clone()
+                .select("lib.optional")
+                .call(enabled.clone())
+                .call(seed.clone()),
             NixValue::list([system.clone()]),
             airlock_build::crate_graph::artifacts(
                 pkgs,
@@ -360,7 +369,13 @@ pub(super) fn unified(
             vm_store.clone().select("builderRuntimeRoots"),
             NixValue::list([system.clone()]),
         ]),
-        vm_store.clone().select("builderOfflineInputs"),
+        NixValue::if_else(
+            enabled,
+            offline.merge_attrs(nix_record! {
+                "evaluation_seed": seed.to_text(),
+            }),
+            NixValue::null(),
+        ),
     );
     let cache = airlock_build::store::image_cache(
         pkgs,

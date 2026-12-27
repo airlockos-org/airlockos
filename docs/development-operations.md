@@ -92,6 +92,22 @@ remaining machine baseline. The lab's `usr-work` requires whole-machine preparat
 Use that path also for topology, routing, host or policy changes and changes
 that must activate together across VMs. Source approval precedes either build.
 
+Whole-machine preparation can reuse evaluated systems from the installed
+image. The read-only builder holds the ordinary release and guest descriptors
+alongside the pinned inputs. Each disposable worker still captures the reviewed
+checkout. With matching compiler, lock, profile and shared files, changes to
+plain `airlock.applications` lists in `usr-home` and `usr-work` only require
+Nix to rebuild the affected profiles and inventories and assemble a fresh
+release. Other recognized VM settings require evaluation of changed guests
+and dom0. The comparison is against the image, so settings changed since
+installation continue to count as changes in subsequent deployments.
+
+Imports, computed expressions, changed shared inputs or a missing seed select
+full evaluation. Explicit machine builds also evaluate the whole recipe graph
+for publication. The release's `component-builds.json` records any reused
+systems and rebuilt profiles. This evidence grants no deployment authority.
+Approval, activation and rollback still apply to the whole machine generation.
+
 Guest preparation and activation transfer the runtime closure. Only an explicit machine
 build publishes compilation inputs. When the selected guest, system, kernel
 and immutable disk path match, the worker can build the application profile

@@ -24,6 +24,8 @@ pub(super) struct Prepared {
     installed_compiler: bool,
     /// Optional offline override argv validated against the checkout lock hash.
     overrides: Vec<(String, String)>,
+    /// Installed runtime descriptors, available only with matching offline inputs.
+    evaluation_seed: Option<StorePath>,
     /// Reviewed checkout identity carried through build and admission.
     pub(super) identity: SourceIdentity,
     /// Free bytes in the selected writable worker filesystem.
@@ -95,17 +97,17 @@ pub(super) fn preflight(
     );
     preparation.complete();
     let evaluation = progress::Span::start("evaluating_inputs");
+    let pinned = if offline || (expected.is_some() && request.offline_inputs.is_file()) {
+        offline_inputs(request, &original, offline)?
+    } else {
+        Pinned::default()
+    };
     let mut prepared = Prepared {
         applications,
         source,
         installed_compiler,
-        // Reuse the immutable input set for reviewed builds when it matches.
-        // A changed lock still goes through normal Nix input resolution.
-        overrides: if offline || (expected.is_some() && request.offline_inputs.is_file()) {
-            offline_inputs(request, &original, offline)?
-        } else {
-            Vec::new()
-        },
+        overrides: pinned.overrides,
+        evaluation_seed: pinned.seed,
         identity: original,
         available,
         offline_ready: false,
@@ -136,6 +138,7 @@ pub(super) fn build_machine(
     request: &Request,
     profile: &str,
     expected: &SourceIdentity,
+    runtime_only: bool,
 ) -> Result<StorePath> {
     ensure!(
         matches!(profile, "usb-lab" | "qemu-lab"),
@@ -188,6 +191,17 @@ pub(super) fn build_machine(
             );
         command
     };
+    // Publishing requires the original derivation graph. A runtime reference
+    // is useful only to a matching installed compiler preparing a deployment.
+    command
+        .env_remove("AIRLOCK_COMPONENT_SEED")
+        .env_remove("AIRLOCK_COMPONENT_PINNED_INPUTS");
+    if runtime_only
+        && prepared.installed_compiler
+        && let Some(seed) = &prepared.evaluation_seed
+    {
+        command.env("AIRLOCK_COMPONENT_SEED", seed.as_str());
+    }
     if !prepared.overrides.is_empty() {
         command.env(
             "AIRLOCK_COMPONENT_PINNED_INPUTS",
@@ -326,16 +340,20 @@ fn offline_reference(lock: &FlakeLock, name: &str, path: &StoreArtifact) -> Resu
     Ok(reference)
 }
 
-fn offline_inputs(
-    request: &Request,
-    identity: &SourceIdentity,
-    required: bool,
-) -> Result<Vec<(String, String)>> {
+#[derive(Default)]
+struct Pinned {
+    /// Overrides from one matching lock, in deterministic name order.
+    overrides: Vec<(String, String)>,
+    /// Optional immutable image baseline paired with precisely these overrides.
+    seed: Option<StorePath>,
+}
+
+fn offline_inputs(request: &Request, identity: &SourceIdentity, required: bool) -> Result<Pinned> {
     let mut overrides = Vec::new();
 
     let manifest: OfflineInputs = read(&request.offline_inputs)?;
     if !required && manifest.lock_hash != identity.lock_hash {
-        return Ok(Vec::new());
+        return Ok(Pinned::default());
     }
     ensure!(
         manifest.lock_hash == identity.lock_hash,
@@ -354,7 +372,10 @@ fn offline_inputs(
         overrides.push((name, reference));
     }
     ensure!(!overrides.is_empty(), "offline input manifest is empty");
-    Ok(overrides)
+    Ok(Pinned {
+        overrides,
+        seed: manifest.evaluation_seed,
+    })
 }
 
 pub(super) fn report(request: &Request, offline: bool) -> Result<()> {

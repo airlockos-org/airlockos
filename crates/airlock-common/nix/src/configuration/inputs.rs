@@ -2,7 +2,7 @@
 
 use crate::{
     identity::{GitRevision, LockHash},
-    store_path::StoreArtifact,
+    store_path::{StoreArtifact, StorePath},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -16,7 +16,7 @@ crate::wire::string_enum! {
 }
 
 /// Pinned inputs shared by image preparation, admission, and the offline worker.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 pub struct OfflineInputs {
     /// Exact input manifest protocol.
     pub schema: OfflineInputsSchema,
@@ -27,6 +27,9 @@ pub struct OfflineInputs {
     pub lock_hash: LockHash,
     /// Flake input or nested input name and its pinned source location.
     pub inputs: BTreeMap<String, StoreArtifact>,
+    /// Optional runtime outputs of the installed, pinned machine evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluation_seed: Option<StorePath>,
 }
 
 crate::wire::string_enum! {

@@ -97,7 +97,15 @@ pub(super) fn run(request: &Request) -> Result<()> {
         super::admission::expected(request, &path, target, &source, job.retained.as_ref())?;
         (path, None)
     } else {
-        let result = build::build_machine(request, job.profile.as_str(), &source)?;
+        let result = build::build_machine(
+            request,
+            job.profile.as_str(),
+            &source,
+            matches!(
+                job.header.action,
+                Action::MachinePrepare | Action::MachineApply
+            ),
+        )?;
         let publish = (job.header.action == Action::MachineBuild).then(|| result.clone());
         (result, publish)
     };

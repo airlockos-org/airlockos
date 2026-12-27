@@ -349,6 +349,21 @@ mod tests {
             })
         );
         assert!(builder_seed(BuilderSeedInputs::deserialize(&inputs)?, &file, 30, 80).is_err());
+
+        // The image and worker must agree on which immutable output belongs
+        // to this input set after the native seed writer round-trips it.
+        let evaluation = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-evaluation.json";
+        let inputs = json!({
+            "roots": [evaluation],
+            "offline_inputs": {
+                "schema": "airlock.sys-agent-offline-inputs.v1",
+                "lock_hash": "a".repeat(64),
+                "inputs": {"nixpkgs": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-source"},
+                "evaluation_seed": evaluation,
+            },
+        });
+        let seed = builder_seed(BuilderSeedInputs::deserialize(&inputs)?, &file, 80, 30)?;
+        assert_eq!(serde_json::to_value(seed.inputs)?, inputs);
         Ok(())
     }
 }

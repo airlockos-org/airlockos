@@ -225,6 +225,13 @@ pub(super) fn refresh(
         "builder registration checksum differs"
     );
     let registration = merge(&[&registered, host_registration])?;
+    // Image assembly extends the initial guest-only seed with the deployed
+    // host and evaluation outputs. Keep its matching offline manifest. Later
+    // additive registrations inherit those same read-only input coordinates.
+    let offline = seed_metadata
+        .and_then(Path::parent)
+        .unwrap_or(directory)
+        .join("flake-inputs.json");
     let old_seed = directory.join("build-seed.json");
     let seed = seed_metadata.unwrap_or(&old_seed);
     let seed_bytes = if seed.try_exists()? {
@@ -273,7 +280,7 @@ pub(super) fn refresh(
             .parent()
             .context("missing new builder directory")?
             .join("registration"),
-        Some(&directory.join("flake-inputs.json")),
+        Some(&offline),
         &previous.consumers,
         Some(&previous),
     )
@@ -349,6 +356,21 @@ pub(super) fn prepare(
     if let Some(bytes) = &offline_bytes {
         let manifest: OfflineInputs = serde_json::from_slice(bytes)?;
         ensure!(!manifest.inputs.is_empty(), "empty offline inputs");
+        if let Some(output) = &manifest.evaluation_seed {
+            let frozen = seed.as_ref().context("evaluation without builder seed")?;
+            ensure!(
+                frozen
+                    .inputs
+                    .provenance
+                    .offline_inputs
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    == Some(&manifest)
+                    && frozen.inputs.roots.contains(output)
+                    && expected.contains(output.as_str()),
+                "evaluation seed differs from frozen builder inputs"
+            );
+        }
         for source in manifest.inputs.values() {
             ensure!(
                 expected.contains(source.object().as_str()),
