@@ -2,6 +2,7 @@
 //! Peers negotiate missing objects, then exchange checksummed tar fragments and a bound manifest.
 
 mod packing;
+mod reuse;
 mod root;
 
 pub mod configuration;
@@ -370,7 +371,6 @@ impl Source {
         } else {
             (paths, root_descriptor.is_some(), BTreeMap::new())
         };
-        let verify_reused = inventory.identity.build_registration.is_some();
         let mut payload_progress = progress::Span::start("sending_payload");
         let total = missing.len();
         let mut metrics = progress::Metrics::default();
@@ -380,6 +380,10 @@ impl Source {
         let mut objects_completed = 0;
         metrics.objects_completed = Some(objects_completed);
         payload_progress.update(metrics.clone());
+        if inventory.identity.build_registration.is_some() && !reused.is_empty() {
+            reuse::verify(self, &inventory.objects, &reused)?;
+        }
+
         let temporary = tempfile::tempdir()?;
         let mut archive = tar::Builder::new(std::io::BufWriter::new(output));
         if missing_root {
@@ -403,16 +407,6 @@ impl Source {
         while let Some(object) = remaining.first_mut() {
             let path = &object.identity.path;
             if !missing.contains(path) {
-                // Input-addressed rebuilds can differ even at the same store path.
-                if verify_reused {
-                    let mut check = progress::Span::start("checking_reused_build_object");
-                    check.object(path.as_str());
-                    ensure!(
-                        tree_hash(&self.physical(path.as_str())?)? == reused[path].as_str(),
-                        "pool object differs from the frozen build: {path}"
-                    );
-                    check.complete();
-                }
                 object.tree_hash = Some(reused[path].clone());
                 remaining = &mut remaining[1..];
                 continue;
