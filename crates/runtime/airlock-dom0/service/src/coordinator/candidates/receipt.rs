@@ -168,6 +168,30 @@ mod tests {
         (receipt, info)
     }
 
+    #[test]
+    fn image_evidence_cannot_authenticate_an_incoming_receipt() -> Result<()> {
+        let (receipt, mut info) = records();
+        let expected = info["closure_source"].as_str().unwrap().to_owned();
+        let local = json!({"approved_by": "image-build", "source": expected});
+        let approval: crate::model::GenerationApproval = serde_json::from_value(local.clone())?;
+        assert!(approval.prepared_image(&expected));
+        assert!(!approval.prepared_image("/other"));
+        assert!(approval.transferred().is_err());
+        info["approval"] = local.clone();
+        assert!(checked(receipt, info).is_err());
+        for (field, value) in [
+            ("approved_by", json!("dom0")),
+            ("transport", json!("qrexec")),
+            ("unknown", json!(true)),
+        ] {
+            let mut changed = local.clone();
+            changed[field] = value;
+            let approval: crate::model::GenerationApproval = serde_json::from_value(changed)?;
+            assert!(!approval.prepared_image(&expected));
+        }
+        Ok(())
+    }
+
     /// Nominal receipt shape and independently loaded authority must both validate.
     fn checked(receipt: Value, info: Value) -> Result<CheckedAdmission> {
         CheckedAdmission::check(
