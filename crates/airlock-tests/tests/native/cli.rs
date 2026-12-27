@@ -29,7 +29,19 @@ impl Cli {
 
     /// Run the real CLI with a private home, Git configuration and process-local RPC capture.
     fn command(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::new(common::binary("AIRLOCK_CLI_BIN", "airlock"));
+        self.invoke(common::binary("AIRLOCK_CLI_BIN", "airlock"), arguments)
+    }
+
+    /// Run a local system tool with the same isolated fixture and RPC evidence.
+    fn internal(&self, arguments: &[&str]) -> Command {
+        self.invoke(
+            common::binary("AIRLOCK_INTERNAL_BIN", "airlock-internal"),
+            arguments,
+        )
+    }
+
+    fn invoke(&self, binary: PathBuf, arguments: &[&str]) -> Command {
+        let mut command = Command::new(binary);
         command
             .args(arguments)
             .current_dir(self.temporary.path())
@@ -100,44 +112,49 @@ impl Cli {
 #[test]
 fn cli_help_and_invalid_requests_have_no_runtime_side_effects() -> Result<()> {
     let cli = Cli::new()?;
-    for arguments in [vec![], vec!["--help"], vec!["machine", "--help"]] {
+    for (arguments, expected) in [
+        (vec![], "deploy"),
+        (vec!["--help"], "diagnostics"),
+        (vec!["machine", "--help"], "status"),
+        (vec!["deploy", "--help"], "prepare"),
+        (vec!["deploy", "apply", "--help"], "--target"),
+        (vec!["release", "--help"], "prune-plan"),
+        (vec!["trash", "--help"], "list"),
+        (vec!["diagnostics", "--help"], "catalog"),
+    ] {
         let output = common::run(
             cli.command(&arguments).env("PATH", cli.temporary.path()),
             None,
         )?;
         assert!(output.status.success());
-        assert!(String::from_utf8_lossy(&output.stdout).contains("machine"));
+        assert!(String::from_utf8_lossy(&output.stdout).contains(expected));
         assert!(output.stderr.is_empty());
     }
+    for (option, value) in [("--input-target", "sys-gui"), ("--input-system", RELEASE)] {
+        let result = common::run(
+            &mut cli.internal(&["check", "qrexec-routes", "/etc", "python", option, value]),
+            None,
+        )?;
+        assert_eq!(result.status.code(), Some(2));
+    }
     for arguments in [
-        vec![
-            "check-qrexec-routes",
-            "/etc",
-            "python",
-            "--input-target",
-            "sys-gui",
-        ],
-        vec![
-            "check-qrexec-routes",
-            "/etc",
-            "python",
-            "--input-system",
-            RELEASE,
-        ],
-        vec!["machine", "guest-prepare", "--target", "dom0"],
-        vec!["machine", "review-status", "--request-id", "invalid"],
+        vec!["deploy", "prepare", "--target", "dom0"],
+        vec!["deploy", "apply", "--target"],
+        vec!["deploy", "build", "--target", "usr-home"],
+        vec!["deploy", "status", "--request-id", "invalid"],
+        vec!["deploy", "status"],
         vec!["machine", "status", "--before-expiry"],
         vec![
-            "machine",
-            "release-prune-plan",
+            "release",
+            "prune-plan",
             "--release",
             RELEASE,
             "--allow-unexpired-trash",
             "../vm",
         ],
         vec![
-            "machine",
-            "release-prune-plan",
+            "release",
+            "prune-plan",
             "--release",
             "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-machine-release/../other",
         ],
@@ -157,8 +174,12 @@ fn cli_help_and_invalid_requests_have_no_runtime_side_effects() -> Result<()> {
 #[test]
 fn cli_control_uses_fixed_authority_and_typed_targets() -> Result<()> {
     let cli = Cli::new()?;
-    for action in ["status", "trash-list", "release-list"] {
-        common::run(&mut cli.command(&["machine", action]), None)?.checked()?;
+    for (args, action) in [
+        (["machine", "status"], "status"),
+        (["trash", "list"], "trash-list"),
+        (["release", "list"], "release-list"),
+    ] {
+        common::run(&mut cli.command(&args), None)?.checked()?;
         assert_eq!(
             cli.request()?,
             json!({"args": ["dom0", "airlock.Ctrl.MachineControl+status"],
@@ -167,8 +188,8 @@ fn cli_control_uses_fixed_authority_and_typed_targets() -> Result<()> {
     }
     common::run(
         &mut cli.command(&[
-            "machine",
-            "release-prune-plan",
+            "release",
+            "prune-plan",
             "--release",
             RELEASE,
             "--allow-unexpired-trash",
@@ -189,21 +210,29 @@ fn cli_control_uses_fixed_authority_and_typed_targets() -> Result<()> {
     fs::remove_file(cli.path("rpc.json"))?;
 
     // Recovery and destructive maintenance must not even be advertised or parsed in a guest.
-    let help = common::run(&mut cli.command(&["machine", "--help"]), None)?.checked()?;
-    let help = String::from_utf8(help)?;
-    let commands: Vec<_> = help
-        .lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .collect();
-    assert!(commands.contains(&"release-prune-plan"));
-    for args in [
-        vec!["verify"],
-        vec!["resume"],
-        vec!["rollback"],
-        vec!["release-prune", "--release", RELEASE, "--confirm", RELEASE],
-        vec!["release-retain", "--release", RELEASE, "--retain", "false"],
+    for arguments in [
+        vec!["machine", "verify"],
+        vec!["machine", "resume"],
+        vec!["machine", "rollback"],
         vec![
-            "trash-purge",
+            "release",
+            "prune",
+            "--release",
+            RELEASE,
+            "--confirm",
+            RELEASE,
+        ],
+        vec![
+            "release",
+            "retain",
+            "--release",
+            RELEASE,
+            "--retain",
+            "false",
+        ],
+        vec![
+            "trash",
+            "purge",
             "--identity",
             "123-vm",
             "--confirm",
@@ -211,16 +240,19 @@ fn cli_control_uses_fixed_authority_and_typed_targets() -> Result<()> {
             "--before-expiry",
         ],
     ] {
-        assert!(!commands.contains(&args[0]));
-        let mut arguments = vec!["machine"];
-        arguments.extend(args);
+        let help = common::run(&mut cli.command(&[arguments[0], "--help"]), None)?.checked()?;
+        assert!(
+            !String::from_utf8(help)?
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(arguments[1]))
+        );
         let output = common::run(&mut cli.command(&arguments), None)?;
         assert_eq!(output.status.code(), Some(2));
         assert!(!cli.path("rpc.json").exists());
     }
     let identity = "a".repeat(32);
     common::run(
-        cli.command(&["machine", "review-status", "--request-id", &identity])
+        cli.command(&["deploy", "status", "--request-id", &identity])
             .env(
                 "AIRLOCK_TEST_SUBMISSION_REPLY",
                 format!(
@@ -278,10 +310,10 @@ fn cli_source_submission_uploads_committed_provenance_and_preserves_decisions() 
         ("build", vec![], "machine-build"),
         ("prepare", vec![], "machine-prepare"),
         ("apply", vec![], "machine-apply"),
-        ("guest-prepare", vec!["--target", "usr-home"], "prepare"),
-        ("guest-apply", vec!["--target", "usr-home"], "apply"),
+        ("prepare", vec!["--target", "usr-home"], "prepare"),
+        ("apply", vec!["--target", "usr-home"], "apply"),
     ] {
-        let mut arguments = vec!["machine", action, "--repo", source.to_str().unwrap()];
+        let mut arguments = vec!["deploy", action, "--repo", source.to_str().unwrap()];
         arguments.extend(options.iter());
         common::run(&mut cli.command(&arguments), None)?.checked()?;
         let record = cli.request()?;
@@ -307,12 +339,12 @@ fn cli_source_submission_uploads_committed_provenance_and_preserves_decisions() 
             assert_eq!(record["manifest"][field], record["request"][field]);
         }
     }
-    common::run(&mut cli.command(&["machine", "prepare"]), None)?.checked()?;
+    common::run(&mut cli.command(&["deploy", "prepare"]), None)?.checked()?;
     assert_eq!(cli.request()?["request"]["action"], "machine-prepare");
     for exit in [20, 21, 22, 23, 24] {
         assert_eq!(
             common::run(
-                cli.command(&["machine", "apply", "--repo", source.to_str().unwrap()])
+                cli.command(&["deploy", "apply", "--repo", source.to_str().unwrap()])
                     .env("AIRLOCK_TEST_SUBMISSION_EXIT", exit.to_string()),
                 None
             )?
@@ -324,7 +356,7 @@ fn cli_source_submission_uploads_committed_provenance_and_preserves_decisions() 
     fs::remove_file(cli.path("rpc.json"))?;
     fs::write(source.join("flake.lock"), "changed\n")?;
     let result = common::run(
-        &mut cli.command(&["machine", "prepare", "--repo", source.to_str().unwrap()]),
+        &mut cli.command(&["deploy", "prepare", "--repo", source.to_str().unwrap()]),
         None,
     )?;
     assert_eq!(result.status.code(), Some(1));
@@ -345,7 +377,7 @@ fn offline_network_check_reads_the_selected_tree_and_rejects_duplicate_declarati
     std::os::unix::fs::symlink("built.json", cli.path("topology.json"))?;
     let check = || {
         common::run(
-            &mut cli.command(&["check-network-routes", "topology.json", "contract.json"]),
+            &mut cli.internal(&["check", "network-routes", "topology.json", "contract.json"]),
             None,
         )
     };

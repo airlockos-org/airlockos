@@ -22,7 +22,7 @@ use std::{
 /// Expected effects of one previously submitted lab request.
 #[derive(ClapArgs, Serialize)]
 pub(super) struct Args {
-    /// Identifier printed by airlock machine in usr-assistant.
+    /// Identifier printed by airlock deploy in usr-assistant.
     #[arg(long)]
     request_id: JobId,
     /// Expected committed machine source, independent of the running lab image.
@@ -319,7 +319,7 @@ pub(super) fn run(instance: &Instance, record: &InstanceRecord, args: Args) -> R
     let mut follow = Follow::Controller;
     let mut previous = String::new();
     let command = format!(
-        "airlock machine review-status --request-id {id}",
+        "airlock deploy status --request-id {id}",
         id = args.request_id.as_str()
     );
 

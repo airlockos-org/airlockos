@@ -1,8 +1,8 @@
 //! Parse the worker role and paths for a builder-store lifecycle request.
 
 use airlock_builder_store::{Operation, Role, Store};
-use clap::{Parser, Subcommand, ValueEnum};
-use std::{ffi::OsString, path::PathBuf, process::ExitCode};
+use clap::{Args, Subcommand, ValueEnum};
+use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Domain {
@@ -18,8 +18,8 @@ enum Action {
     Stop,
 }
 
-#[derive(Parser)]
-struct Request {
+#[derive(Args)]
+pub(super) struct Request {
     // Lifecycle action; no builds are performed by this command.
     #[command(subcommand)]
     operation: Action,
@@ -46,15 +46,7 @@ struct Request {
     nix_store: String,
 }
 
-pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-    let request = match Request::try_parse_from(args) {
-        Ok(request) => request,
-        Err(error) => {
-            let code = error.exit_code();
-            let _ = error.print();
-            return ExitCode::from(code as u8);
-        }
-    };
+pub(super) fn run(request: Request) -> ExitCode {
     let store = Store {
         state: &request.state,
         runtime: &request.runtime,
@@ -75,7 +67,7 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     match store.execute(operation) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("airlock builder-store: {error:#}");
+            eprintln!("airlock-internal builder-store: {error:#}");
             ExitCode::FAILURE
         }
     }

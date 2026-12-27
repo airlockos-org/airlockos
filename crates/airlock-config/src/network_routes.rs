@@ -52,7 +52,7 @@ pub(crate) fn guest(vm: &VmSnapshot, inputs: &crate::inputs::args::Inputs) -> Op
                 })
                 .call(
                     r#"
-                "$checker/bin/airlock" check-network-services "$guestEtc/etc" "$contract"
+                "$checker/bin/airlock-internal" check network-services "$guestEtc/etc" "$contract"
                 touch "$out"
             "#,
                 );
@@ -103,7 +103,7 @@ pub(crate) fn module(
             "hostEtc": ctx.config.clone().select("system.build.etc"),
             "contract": contract,
         }).call(r#"
-            "$checker/bin/airlock" check-network-routes "$hostEtc/etc/airlock/qubes-topology.json" "$contract"
+            "$checker/bin/airlock-internal" check network-routes "$hostEtc/etc/airlock/qubes-topology.json" "$contract"
             touch "$out"
         "#);
         // Pin the build route in dom0's generation. It must never be inferred

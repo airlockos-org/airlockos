@@ -57,7 +57,7 @@ pub(super) fn settings(context: &ModuleContext, workspace: &Workspace) -> NixVal
             "contract": contract.clone(),
         }).call(r#"
             mkdir -p "$out/etc/qubes/policy.d"
-            "$compiler/bin/airlock" render-settings-policy "$contract" > "$out/etc/qubes/policy.d/07-airlock-settings.policy"
+            "$compiler/bin/airlock-internal" render settings-policy "$contract" > "$out/etc/qubes/policy.d/07-airlock-settings.policy"
         "#);
     nix_record! {
         "environment": nix_record! { "etc": nix_record! { "airlock/settings-reads.json": nix_record! { "source": contract } } },

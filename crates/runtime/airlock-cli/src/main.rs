@@ -1,106 +1,63 @@
-//! Thin command entry point. Backend authority stays behind existing qrexec policy.
-mod artifact;
-
-mod builder_store;
-
-mod checks;
+//! User commands use the existing Qubes services. Only observations go directly to dom0.
 
 mod client;
 
-mod inspect;
+mod deploy;
 
-mod machine;
+mod diagnostics;
 
-use std::{env, ffi::OsString, process::ExitCode};
+mod release;
 
-/// Each parser receives its own command name for contextual help and diagnostics.
-type Handler = fn(Vec<OsString>) -> ExitCode;
+use airlock_nix_core::runtime::{protocol::control::MachineControlAction, report};
+use clap::{CommandFactory, Parser, Subcommand};
+use std::process::ExitCode;
 
-/// Keep the public spelling, help text and handler together.
-const COMMANDS: &[(&str, &str, Handler)] = &[
-    (
-        "render-settings-policy",
-        "Compile the selected machine’s settings read permissions",
-        checks::render_settings,
-    ),
-    (
-        "check-boot-units",
-        "Validate an installed systemd startup transaction offline",
-        checks::boot_units,
-    ),
-    (
-        "check-network-routes",
-        "Validate installed NetVM paths and provider systems",
-        checks::network_routes,
-    ),
-    (
-        "check-network-services",
-        "Validate the services required by a Linux guest’s network role",
-        checks::network_services,
-    ),
-    (
-        "check-input-routes",
-        "Validate the physical input handlers in a guest /etc tree",
-        checks::input_routes,
-    ),
-    (
-        "check-qrexec-routes",
-        "Validate required inter-VM calls against installed handlers and policy",
-        checks::qrexec_routes,
-    ),
-    (
-        "builder-store",
-        "Mount or stop the guest builder store",
-        builder_store::main_from,
-    ),
-    (
-        "artifact",
-        "Transfer a frozen Nix configuration through dom0 admission",
-        artifact::main_from,
-    ),
-    (
-        "inspect",
-        "Read-only local record and lock inspection (see inspect --help)",
-        inspect::main_from,
-    ),
-    (
-        "machine",
-        "Configuration, deployment and maintenance (see machine --help)",
-        machine::main_from,
-    ),
-    (
-        "diagnostics",
-        "Discover and request scoped read-only VM evidence",
-        airlock_diagnostics::cli::main_from,
-    ),
-];
-
-fn main() -> ExitCode {
-    let mut args: Vec<_> = env::args_os().skip(1).collect();
-    let Some(command) = args.first_mut() else {
-        return help();
-    };
-    if command == "--version" || command == "-V" {
-        println!("airlock {version}", version = env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
-    if command == "--help" || command == "-h" {
-        return help();
-    }
-    let Some(&(name, _, run)) = COMMANDS.iter().find(|(name, ..)| command == *name) else {
-        eprintln!("airlock: unknown command {command:?}; use --help");
-        return ExitCode::from(2);
-    };
-    *command = format!("airlock {name}").into();
-    run(args)
+#[derive(Parser)]
+#[command(name = "airlock", version, about)]
+enum Command {
+    /// Build, prepare and apply committed changes or follow a request.
+    #[command(subcommand)]
+    Deploy(deploy::Command),
+    /// Inspect the installed machine.
+    #[command(subcommand)]
+    Machine(Machine),
+    /// Inspect recorded releases and retention.
+    #[command(subcommand)]
+    Release(release::Command),
+    /// Inspect recoverable VM data.
+    #[command(subcommand)]
+    Trash(Trash),
+    /// Request scoped read-only VM evidence. Output may contain sensitive data.
+    Diagnostics(diagnostics::Arguments),
 }
 
-fn help() -> ExitCode {
-    let description = env!("CARGO_PKG_DESCRIPTION");
-    println!("{description}\n\nUsage: airlock <COMMAND>\n\nCommands:");
-    for (name, about, _) in COMMANDS {
-        println!("  {name:<13} {about}");
+#[derive(Subcommand)]
+enum Machine {
+    /// Show deployed source, the current transaction and pending reboot state.
+    Status,
+}
+
+#[derive(Subcommand)]
+enum Trash {
+    /// List retired VM data that remains recoverable.
+    List,
+}
+
+fn main() -> ExitCode {
+    if std::env::args_os().len() == 1 {
+        return match Command::command().print_help() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
     }
-    println!("\nOptions:\n  -h, --help     Show help\n  -V, --version  Show version");
-    ExitCode::SUCCESS
+
+    let observation = match Command::parse() {
+        Command::Deploy(command) => return report(command.run()),
+        Command::Diagnostics(arguments) => return diagnostics::run(arguments),
+        Command::Machine(Machine::Status) => MachineControlAction::Status {},
+        Command::Release(command) => command.observation(),
+        Command::Trash(Trash::List) => MachineControlAction::TrashList {},
+    };
+
+    report(client::observe(observation))
 }

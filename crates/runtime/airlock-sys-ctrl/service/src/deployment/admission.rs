@@ -198,7 +198,7 @@ pub(super) fn send_guests(
     for (name, system, backend) in native_guests(topology) {
         lock.check_path()?;
         let receipt: AdmissionReceipt = decode(&process::output(
-            "airlock",
+            "airlock-internal",
             &[
                 "artifact",
                 "send",

@@ -221,7 +221,7 @@ impl<R> JobSnapshot<R> {
                 Some(ApprovalProgress {
                     job_status: phase,
                     continuing: phase.is_active(),
-                    status_command: format!("airlock machine review-status --request-id {id}"),
+                    status_command: format!("airlock deploy status --request-id {id}"),
                 }),
             )
         } else {

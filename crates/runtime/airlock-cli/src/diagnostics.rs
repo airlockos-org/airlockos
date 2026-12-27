@@ -1,15 +1,11 @@
 //! Assistant-facing discovery and evidence collection; no local privileged execution mode.
 
-use crate::*;
-use clap::{Parser, Subcommand};
-use std::{ffi::OsString, io::Read, process::ExitCode};
+use airlock_diagnostics::*;
+use clap::{Args, Subcommand};
+use std::{io::Read, process::ExitCode};
 
-#[derive(Parser)]
-#[command(
-    name = "airlock diagnostics",
-    about = "Request scoped read-only VM evidence; output may contain sensitive data"
-)]
-struct Arguments {
+#[derive(Args)]
+pub(super) struct Arguments {
     /// Exact Qubes destination; halted VMs are never started by diagnostic policy.
     #[arg(long, global = true)]
     target: Option<TargetId>,
@@ -46,9 +42,8 @@ enum Action {
     },
 }
 
-/// Parse assistant commands and print the complete correlated JSON response.
-pub fn main_from(arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
-    let arguments = Arguments::parse_from(arguments);
+/// Request evidence and print the complete correlated JSON response.
+pub(super) fn run(arguments: Arguments) -> ExitCode {
     let result = (|| -> anyhow::Result<Outcome> {
         if matches!(arguments.action, Action::Targets) {
             let mut bytes = Vec::new();

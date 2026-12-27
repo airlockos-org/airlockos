@@ -102,7 +102,7 @@ impl Coordinator {
             if let Some(expected) = expected {
                 ensure!(
                     self.prepared_locked(&r)?.state.as_str() == expected,
-                    "prepared candidate is stale; run airlock machine prepare again"
+                    "prepared candidate is stale; run airlock deploy prepare again"
                 );
             }
             return self.verify_locked(&mut lock);
@@ -140,7 +140,7 @@ impl Coordinator {
             let binding = approval::record_plan_binding(prepared.deployment.intent())?;
             ensure!(
                 self.preparation_state(binding)?.as_str() == expected,
-                "prepared candidate is stale; run airlock machine prepare again"
+                "prepared candidate is stale; run airlock deploy prepare again"
             );
         }
         self.run_attempt(prepared, &mut lock)

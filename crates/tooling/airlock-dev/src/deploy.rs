@@ -186,6 +186,12 @@ fn route(args: &Args) -> Result<Route<'_>> {
         Operation::GuestPrepare | Operation::GuestApply => {
             Route::Guest(target, args.receipt.as_deref().context("missing receipt")?)
         }
+        Operation::Verify | Operation::Resume | Operation::Rollback if !args.development_shell => {
+            anyhow::bail!(
+                "run sudo airlock-dom0-service {action} locally in dom0",
+                action = action.name()
+            )
+        }
         _ if !args.development_shell => Route::Reviewed(target),
         Operation::Prepare | Operation::Apply => Route::Release(target),
         _ => Route::Coordinator(target),
@@ -193,11 +199,16 @@ fn route(args: &Args) -> Result<Route<'_>> {
 }
 
 fn reviewed(root: &Path, target: &str, action: Operation) -> Result<u8> {
-    if matches!(action, Operation::Prepare | Operation::Apply) {
-        source::push(root, target, None, None)?;
-    }
+    let domain = match action {
+        Operation::Prepare | Operation::Apply => {
+            source::push(root, target, None, None)?;
+            "deploy"
+        }
+        Operation::Status => "machine",
+        _ => anyhow::bail!("unsupported guest CLI operation"),
+    };
     let remote = std::env::var("AIRLOCK_DEPLOY_REMOTE_CLIENT").unwrap_or_else(|_| "airlock".into());
-    let script = support::join(&[&remote, "machine", action.name()]);
+    let script = support::join(&[&remote, domain, action.name()]);
     let status = Command::new("ssh").args(["--", target, &script]).status()?;
     Ok(status
         .code()

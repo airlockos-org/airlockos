@@ -30,6 +30,13 @@ fn job_equality_covers_identity_approval_phase_and_all_details() -> Result<(), s
     assert_eq!(reply["status"], "approved");
     assert_eq!(reply["job_status"], "failed");
     assert_eq!(reply["continuing"], false);
+    assert_eq!(
+        reply["status_command"],
+        format!(
+            "airlock deploy status --request-id {id}",
+            id = saved.request_id()
+        )
+    );
     assert_eq!(reply["extension"], original["extension"]);
 
     assert_eq!(

@@ -2,18 +2,11 @@
 //! Preparation reads a frozen closure; it never builds software or changes local pool state.
 
 use airlock_nix_core::{artifact::Source, identity::CandidateAdmissionId};
-use clap::{Args, Parser, Subcommand};
-use std::{ffi::OsString, path::PathBuf, process::ExitCode};
-
-#[derive(Parser)]
-struct Command {
-    // Preparation or policy-controlled sending of one immutable configuration.
-    #[command(subcommand)]
-    operation: Operation,
-}
+use clap::{Args, Subcommand};
+use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Subcommand)]
-enum Operation {
+pub(super) enum Operation {
     /// Receive generated source as data; never execute its Rust authoring program.
     UnpackSource {
         // Exact archive returned by the configuration validator.
@@ -29,7 +22,9 @@ enum Operation {
         #[arg(long)]
         sha256: String,
     },
+    /// Write the artifact stream for a frozen closure.
     Prepare(Input),
+    /// Send a frozen closure for admission and print the receipt.
     Send {
         // Frozen configuration and review provenance to send.
         #[command(flatten)]
@@ -50,7 +45,7 @@ enum Operation {
 }
 
 #[derive(Args)]
-struct Input {
+pub(super) struct Input {
     // VM whose configured software closure is being transferred.
     #[arg(long)]
     domain: String,
@@ -128,16 +123,9 @@ impl Input {
     }
 }
 
-pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-    let command = match Command::try_parse_from(args) {
-        Ok(value) => value,
-        Err(error) => {
-            let _ = error.print();
-            return ExitCode::from(if error.use_stderr() { 2 } else { 0 });
-        }
-    };
+pub(super) fn run(operation: Operation) -> ExitCode {
     let run = || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        match command.operation {
+        match operation {
             Operation::UnpackSource {
                 archive,
                 destination,
@@ -181,7 +169,7 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("airlock artifact: {error}");
+            eprintln!("airlock-internal artifact: {error}");
             ExitCode::FAILURE
         }
     }

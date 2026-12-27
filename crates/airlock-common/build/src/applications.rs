@@ -344,7 +344,7 @@ impl Application {
                 member: "airlock-cli",
                 name: "airlock-cli",
                 description: "Airlock command line interface",
-                binaries: &[Target::Plain("airlock")],
+                binaries: &[Target::Plain("airlock"), Target::Plain("airlock-internal")],
                 features: &["default"],
             },
             Self::Development => Recipe {

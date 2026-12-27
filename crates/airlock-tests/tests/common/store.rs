@@ -16,7 +16,7 @@ pub struct Store {
     pub temporary: tempfile::TempDir,
     /// Explicitly built dom0 service under test.
     pub service: PathBuf,
-    /// Explicitly built user-facing artifact command.
+    /// Internal CLI used to prepare and send artifacts.
     pub cli: PathBuf,
     /// Private closure-store destination.
     pub pool: PathBuf,
@@ -72,7 +72,7 @@ impl Store {
         Ok(Self {
             temporary,
             service: binary("AIRLOCK_DOM0_BIN", "airlock-dom0-service"),
-            cli: binary("AIRLOCK_CLI_BIN", "airlock"),
+            cli: binary("AIRLOCK_INTERNAL_BIN", "airlock-internal"),
             pool,
             physical,
             closure,

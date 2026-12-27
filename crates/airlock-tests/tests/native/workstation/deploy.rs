@@ -2,11 +2,15 @@
 
 use super::*;
 
-/// Prepare and apply import committed source. Every normal operation then uses the reviewed machine command namespace.
+/// Prepare and apply submit committed source. Machine status reads the installed state.
 #[test]
-fn reviewed_deployment_uses_machine_namespace() -> Result<()> {
+fn reviewed_deployment_routes_by_domain() -> Result<()> {
     let fixture = Repository::new()?;
-    for action in ["prepare", "apply", "status", "verify", "resume", "rollback"] {
+    for (domain, action) in [
+        ("deploy", "prepare"),
+        ("deploy", "apply"),
+        ("machine", "status"),
+    ] {
         run(
             &mut fixture.command(&["deploy", action, "--target", "user@fixture"]),
             None,
@@ -18,7 +22,7 @@ fn reviewed_deployment_uses_machine_namespace() -> Result<()> {
             &json!([
                 "--",
                 "user@fixture",
-                format!("'airlock' 'machine' '{action}'")
+                format!("'airlock' '{domain}' '{action}'")
             ])
         );
     }
@@ -42,6 +46,9 @@ fn reviewed_deployment_uses_machine_namespace() -> Result<()> {
 fn invalid_deployment_requests_fail_before_side_effects() -> Result<()> {
     let fixture = Repository::new()?;
     for (args, expected) in [
+        (vec!["verify"], "sudo airlock-dom0-service verify"),
+        (vec!["resume"], "sudo airlock-dom0-service resume"),
+        (vec!["rollback"], "sudo airlock-dom0-service rollback"),
         (
             vec!["resume", "--update-coordinator"],
             "requires guest-prepare, guest-apply",

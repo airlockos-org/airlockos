@@ -28,7 +28,7 @@ asking for permission; apply a deployment when the user's request authorizes it.
   Nix-only edits reuse the Rust authoring program but still require reviewed builds.
 - Edit `src/machine.rs` for machine declarations; reusable VM and host components are in
   the admitted `airlock-config` Rust crate. `make prepare` emits a separate source tree and prints its `path:` flake
-  reference. Keep generated Nix outside Git. Use the installed `airlock machine`
+  reference. Keep generated Nix outside Git. Use the installed `airlock deploy`
   commands for deployment; `/etc/airlock/usr-assistant/operations.md` explains their workflow.
 - Preserve Xen, qrexec, QubesDB, qubesd, libvirt, and Qubes policy. Prefer the
   upstream integrations. Machine structure uses Rust/Rusix; user-owned VM
@@ -124,17 +124,17 @@ For whole-machine changes, including VM additions, routing, preferences, or
 policy, run these commands from usr-assistant:
 
 ```sh
-airlock machine prepare
+airlock deploy prepare
 # Wait for prepared and review the plan before applying.
-airlock machine review-status --request-id PREPARE_REQUEST_ID
-airlock machine apply
-airlock machine review-status --request-id APPLY_REQUEST_ID
+airlock deploy status --request-id PREPARE_REQUEST_ID
+airlock deploy apply
+airlock deploy status --request-id APPLY_REQUEST_ID
 airlock machine status
 ```
 
 Submission commands wait for the human decision, then exit so you can resume
 reasoning. `approved` acknowledges the decision only; sys-ctrl continues work in
-the background. Use the returned request ID with `review-status` to follow the
+the background. Use the returned request ID with `airlock deploy status` to follow the
 job. A fast worker's outcome can already appear in `job_status`; inspect it.
 On rejection or cancellation, discuss the result rather than automatically
 resubmitting. Report failures and resolve them before new system changes.
@@ -155,11 +155,11 @@ does not revoke access to old objects during this boot.
 For a guest-package/module change with no topology or host-policy change:
 
 ```sh
-airlock machine guest-prepare --target usr-home
-airlock machine review-status --request-id PREPARE_REQUEST_ID
-# Wait for prepared and review the plan before submitting guest-apply.
-airlock machine guest-apply --target usr-home
-airlock machine review-status --request-id APPLY_REQUEST_ID
+airlock deploy prepare --target usr-home
+airlock deploy status --request-id PREPARE_REQUEST_ID
+# Wait for prepared and review the plan before applying to the same VM.
+airlock deploy apply --target usr-home
+airlock deploy status --request-id APPLY_REQUEST_ID
 airlock machine status
 ```
 

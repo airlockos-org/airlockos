@@ -48,7 +48,7 @@ fn check(
         if [ -n "$guestBin" ]; then args+=(--guest-bin "$guestBin"); fi
         "$wrapper/bin/bwrap" --unshare-pid --ro-bind /nix/store /nix/store \
           --dev /dev --proc /proc --dir /etc --tmpfs /tmp --tmpfs /run \
-          "$checker/bin/airlock" check-boot-units "$systemd/bin/systemd-analyze" "$units" "$policy" "${args[@]}"
+          "$checker/bin/airlock-internal" check boot-units "$systemd/bin/systemd-analyze" "$units" "$policy" "${args[@]}"
         touch "$out"
     "#,
         )

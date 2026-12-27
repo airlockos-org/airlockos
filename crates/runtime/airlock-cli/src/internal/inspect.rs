@@ -8,11 +8,10 @@ use airlock_nix_core::{
     review::{RebootRequirement, ReviewRequest, ReviewResponse},
     state::{LockObservation, ResourceKey, StateStore, read_json},
 };
-use clap::{Parser, Subcommand};
+use clap::Subcommand;
 use serde::Serialize;
 use std::{
     collections::BTreeSet,
-    ffi::OsString,
     io::{self, Write},
     path::PathBuf,
     process::ExitCode,
@@ -20,20 +19,8 @@ use std::{
 
 type JobSnapshot = Snapshot<airlock_machine_core::controller_job::Outcome>;
 
-#[derive(Parser)]
-#[command(
-    name = "airlock inspect",
-    version,
-    about = "Inspect Airlock Nix records locally. No build, approval grant, or deployment is performed."
-)]
-struct Args {
-    // Requested subcommand and its validated command-line arguments.
-    #[command(subcommand)]
-    command: Command,
-}
-
 #[derive(Subcommand)]
-enum Command {
+pub(super) enum Command {
     /// Inspect a controller snapshot; preserve approval separately from work status.
     Job {
         // Saved controller job JSON to validate and summarize.
@@ -183,14 +170,14 @@ fn respond(output: impl Serialize, code: ExitCode) -> ExitCode {
             return code;
         }
 
-        eprintln!("airlock inspect: could not write response: {error}");
+        eprintln!("airlock-internal inspect: could not write response: {error}");
         return ExitCode::FAILURE;
     }
     code
 }
 
-pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-    match inspect(Args::parse_from(args).command) {
+pub(super) fn run(command: Command) -> ExitCode {
+    match inspect(command) {
         Ok(inspection) => respond(
             InspectionReport {
                 schema: "airlock.nix-inspection.v1",

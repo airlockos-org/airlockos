@@ -103,7 +103,7 @@ pub(crate) fn pool_smoke() -> Result<PoolAdmissionSmoke> {
 mkdir -p {closure}
 printf '%s\n' {sentinel} > /home/user/.airlock-pool-admission-sentinel
 nix-store -qR {system} > {closure}/store-paths
-airlock artifact send --domain usr-assistant --system {system} --closure-source {closure} --root-source {root} --kernel-name {kernel} --source-revision {revision} --lock-hash {lock_hash} --physical-store-root /nix/store --nix /run/current-system/sw/bin/nix --nix-store /"#,
+airlock-internal artifact send --domain usr-assistant --system {system} --closure-source {closure} --root-source {root} --kernel-name {kernel} --source-revision {revision} --lock-hash {lock_hash} --physical-store-root /nix/store --nix /run/current-system/sw/bin/nix --nix-store /"#,
         system = quote(system.as_str()),
         root = quote(backend.root.source.as_str()),
         kernel = quote(&backend.kernel.name),

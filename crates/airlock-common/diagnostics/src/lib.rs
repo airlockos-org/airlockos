@@ -14,8 +14,5 @@ pub use protocol::*;
 #[cfg(feature = "runtime")]
 pub mod runtime;
 
-#[cfg(feature = "runtime")]
-pub mod cli;
-
 #[cfg(test)]
 mod tests;

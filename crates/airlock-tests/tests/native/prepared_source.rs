@@ -75,7 +75,7 @@ fn prepared_source_receiver_publishes_only_the_validated_tree() -> Result<()> {
         }
         fs::write(&path, payload)?;
         let output = common::run(
-            Command::new(common::binary("AIRLOCK_CLI_BIN", "airlock"))
+            Command::new(common::binary("AIRLOCK_INTERNAL_BIN", "airlock-internal"))
                 .args(["artifact", "unpack-source", "--archive"])
                 .arg(path)
                 .arg("--destination")

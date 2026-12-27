@@ -99,7 +99,7 @@ impl Builder {
 
     /// Invoke only the installed builder view command, with fixture-local state and runtime paths.
     fn command(&self, operation: &str, runtime: &str, state: &str) -> Command {
-        let mut command = Command::new(common::binary("AIRLOCK_CLI_BIN", "airlock"));
+        let mut command = Command::new(common::binary("AIRLOCK_INTERNAL_BIN", "airlock-internal"));
         command
             .args(["builder-store", operation, "--state"])
             .arg(self.root.join(state))
@@ -186,7 +186,10 @@ fn child(case: &str) -> Result<()> {
     let test = std::env::current_exe()?;
     common::bind_executable(&mut command, &test);
     common::bind_executable(&mut command, common::peer());
-    common::bind_executable(&mut command, &common::binary("AIRLOCK_CLI_BIN", "airlock"));
+    common::bind_executable(
+        &mut command,
+        &common::binary("AIRLOCK_INTERNAL_BIN", "airlock-internal"),
+    );
     command
         .arg(test)
         .args([

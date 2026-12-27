@@ -25,7 +25,7 @@ pub(super) fn store(role: WorkerRole) -> NixValue {
             .call("usr-assistant-build-store")
             .call(nix_text!(
                 r#"
-                exec {cli}/bin/airlock builder-store \
+                exec {cli}/bin/airlock-internal builder-store \
                   "$@" --domain {role} --user {user} --nix-store {nix}/bin/nix-store
             "#,
                 cli = Application::Cli.build(pkgs, &workspace),
@@ -264,42 +264,46 @@ pub(super) fn module(role: WorkerRole) -> NixValue {
                     ("airlock-sys-ctrl-service", Application::ControllerService)
                 }
             };
-            let executable = context
-                .lib
-                .clone()
-                .select("getExe")
-                .call(application.build(pkgs, &workspace));
-            let command = package("writeShellApplication").call(nix_record! {
-                "name": name,
-                "runtimeInputs": NixValue::list(runtime),
-                "text": nix_text!(
-                    r#"
-                export AIRLOCK_ARTIFACT_PHYSICAL_STORE={store}
-                export AIRLOCK_ARTIFACT_NIX=airlock-config-nix
-                exec {executable} "$@"
-            "#,
-                    store = quote(store_directory),
-                    executable = executable,
-                ),
-            });
+            let application = application.build(pkgs, &workspace);
+            let runtime = NixValue::list(runtime);
+            let wrap = |name: &'static str| {
+                package("writeShellApplication").call(nix_record! {
+                    "name": name,
+                    "runtimeInputs": runtime.clone(),
+                    "text": nix_text!(
+                        r#"
+                    export AIRLOCK_ARTIFACT_PHYSICAL_STORE={store}
+                    export AIRLOCK_ARTIFACT_NIX=airlock-config-nix
+                    exec {application}/bin/{name} "$@"
+                "#,
+                        store = quote(store_directory.clone()),
+                        application = application.clone(),
+                        name = name,
+                    ),
+                })
+            };
 
-            command.bind(|command| {
+            wrap(name).bind(|command| {
+                let mut packages = vec![
+                    tools.clone().select("source"),
+                    tools.clone().select("build"),
+                    tools.clone().select("store"),
+                    command.clone(),
+                    package("gitMinimal"),
+                    package("gnutar"),
+                ];
                 let extra = match role {
-                    WorkerRole::Development => nix_record! {},
-                    WorkerRole::Controller => controller(pkgs, command.clone(), user),
+                    WorkerRole::Development => {
+                        packages.push(wrap("airlock-internal"));
+                        nix_record! {}
+                    }
+                    WorkerRole::Controller => controller(pkgs, command, user),
                 };
                 let environment = extra
                     .clone()
                     .attr_or("environment", nix_record! {})
                     .merge_attrs(nix_record! {
-                        "systemPackages": NixValue::list([
-                            tools.clone().select("source"),
-                            tools.clone().select("build"),
-                            tools.select("store"),
-                            command,
-                            package("gitMinimal"),
-                            package("gnutar"),
-                        ]),
+                        "systemPackages": NixValue::list(packages),
                     });
 
                 extra.merge_attrs(nix_record! {

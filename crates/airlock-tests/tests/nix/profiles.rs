@@ -187,17 +187,17 @@ fn assistant_workspace_uses_existing_management_interfaces() -> Result<()> {
         );
     }
     includes(&report["intro"], "~/airlockos-machine");
-    for action in [
-        "prepare",
-        "guest-prepare",
-        "apply",
-        "review-status",
-        "status",
-    ] {
-        includes(
-            &report["instructions"],
-            &format!("airlock machine {action}"),
-        );
+    for field in ["instructions", "operations"] {
+        for command in [
+            "deploy prepare",
+            "deploy apply",
+            "deploy status --request-id",
+            "deploy prepare --target",
+            "deploy apply --target",
+            "machine status",
+        ] {
+            includes(&report[field], &format!("airlock {command}"));
+        }
     }
     // The guest control RPC only admits observations. Both installed guides
     // must direct verification and recovery to the operator in dom0.

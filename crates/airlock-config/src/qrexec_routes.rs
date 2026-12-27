@@ -54,7 +54,7 @@ pub(crate) fn guest(workspace: &Workspace, name: NixValue) -> NixValue {
             })
             .call(
                 r#"
-            "$checker/bin/airlock" check-input-routes "$guestEtc/etc"
+            "$checker/bin/airlock-internal" check input-routes "$guestEtc/etc"
             touch "$out"
         "#,
             );
@@ -119,7 +119,7 @@ pub(crate) fn host(context: &ModuleContext, workspace: &Workspace) -> NixValue {
         args=()
         if [ -n "$deployment" ]; then args+=(--deployment); fi
         if [ -n "$inputTarget" ]; then args+=(--input-target "$inputTarget" --input-system "$inputSystem"); fi
-        "$checker/bin/airlock" check-qrexec-routes "$hostEtc/etc" "$python/bin/python3" "${args[@]}"
+        "$checker/bin/airlock-internal" check qrexec-routes "$hostEtc/etc" "$python/bin/python3" "${args[@]}"
         touch "$out"
     "#);
     nix_record! { "system": nix_record! { "checks": context.lib.clone().select("optional")

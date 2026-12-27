@@ -26,7 +26,7 @@ uninitialized baseline means startup must finish before verification can pass.
 After making and committing the intended changes:
 
 ```sh
-airlock machine prepare
+airlock deploy prepare
 ```
 
 Airlock Control requests source approval before evaluation and building.
@@ -34,20 +34,20 @@ An approved reply means work can continue; it does not establish success. Follow
 the returned request ID until the job reports `prepared`.
 
 ```sh
-airlock machine review-status --request-id REQUEST_ID
+airlock deploy status --request-id REQUEST_ID
 ```
 
 Check `result.plan` for affected VMs, restarts and any required dom0 reboot
 before applying the same committed source.
 
 ```sh
-airlock machine apply
+airlock deploy apply
 airlock machine status
 ```
 
 An unchanged approval can cover `prepare` and `apply` for the same source and baseline.
-For changes limited to an existing VM, use `airlock machine guest-prepare --target VM`
-and `airlock machine guest-apply --target VM`. Topology, new VMs, routing,
+For changes limited to an existing VM, use `airlock deploy prepare --target VM`
+and `airlock deploy apply --target VM`. Topology, new VMs, routing,
 preferences, and dom0 policy use the whole-machine route.
 
 ## Personal applications

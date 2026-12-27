@@ -47,7 +47,7 @@ pub(crate) fn module(workspace: &Workspace, recovery: bool) -> NixValue {
               --setenv SYSTEMD_IN_INITRD 1 --setenv SYSTEMD_PROC_CMDLINE "$cmdline" \
               --setenv SYSTEMD_SYSROOT_FSTAB "$fstab" "$shell" -eu -c '
                 "$systemd/lib/systemd/system-generators/systemd-fstab-generator" /run/generated /run/early /run/late
-                exec "$checker/bin/airlock" check-boot-units "$systemd/bin/systemd-analyze" "/run/early:$units:/run/generated:/run/late" "$policy"
+                exec "$checker/bin/airlock-internal" check boot-units "$systemd/bin/systemd-analyze" "/run/early:$units:/run/generated:/run/late" "$policy"
               '
             touch "$out"
         "#);

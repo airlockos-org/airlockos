@@ -85,14 +85,14 @@ After making and committing the intended changes and updating the parent pin:
 make machine-prepare DEPLOY_TARGET=user@TARGET
 ```
 
-Use the installed `airlock machine guest-prepare --target VM` and
-`guest-apply --target VM` path for a software change confined to one supported
+Use the installed `airlock deploy prepare --target VM` and
+`airlock deploy apply --target VM` path for a software change confined to one supported
 guest, such as `usr-home`. It builds that guest's artifacts and retains the
 remaining machine baseline. The lab's `usr-work` requires whole-machine preparation.
 Use that path also for topology, routing, host or policy changes and changes
 that must activate together across VMs. Source approval precedes either build.
 
-`guest-prepare` and `guest-apply` transfer the runtime closure. Only an explicit machine
+Guest preparation and activation transfer the runtime closure. Only an explicit machine
 build publishes compilation inputs. When the selected guest, system, kernel
 and immutable disk path match, the worker can build the application profile
 and inventory without realizing the disk. Sys-ctrl repeats the identity check
@@ -117,7 +117,7 @@ and reclamation.
 
 Source approval occurs before evaluation and building. An approved or accepted
 request is not a completed plan or deployment. Follow its returned request ID
-inside usr-assistant with `airlock machine review-status --request-id REQUEST_ID`
+inside usr-assistant with `airlock deploy status --request-id REQUEST_ID`
 and wait for `prepared`. Review `result.plan` for affected VMs, restarts and
 any required reboot before applying the same commit.
 
