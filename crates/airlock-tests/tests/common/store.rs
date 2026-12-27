@@ -109,12 +109,17 @@ impl Store {
 
     /// Select the real verification boundary independently of the fixture's inert EROFS index.
     pub fn admission_mode(&self, mode: &str) -> Command {
+        self.admission_for("usr-home-runtime-store", mode)
+    }
+
+    /// Select the storage namespace to exercise its actual layout policy.
+    pub fn admission_for(&self, domain: &str, mode: &str) -> Command {
         let mut command = self.command(&["pool", "admit", "--pool-root"]);
         command
             .arg(&self.pool)
             .args([
                 "--domain",
-                "usr-home-runtime-store",
+                domain,
                 "--system",
                 &self.system,
                 "--closure-source",

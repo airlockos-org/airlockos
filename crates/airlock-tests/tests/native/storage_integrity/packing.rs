@@ -275,3 +275,55 @@ fn pool_verification_and_segment_packing_preserve_admission_boundaries() -> Resu
     assert_eq!(status["open_segment_count"], 1);
     Ok(())
 }
+
+/// A builder can append earlier-sorting packages without moving old data.
+/// Read back each independent generation and cross the full rebuild limit.
+#[test]
+#[ignore = "requires explicitly prepared AIRLOCK_EROFS_MKFS and fsck.erofs"]
+fn packaged_erofs_extends_only_the_shared_builder_and_compacts() -> Result<()> {
+    let mkfs = std::env::var_os("AIRLOCK_EROFS_MKFS").context("prepare patched EROFS")?;
+    let store = Store::new()?;
+    let admit = |previous: Option<u64>| -> Result<Value> {
+        let mut command = store.admission_for(airlock_nix_core::builder_store::DOMAIN, "tree");
+        command.env("AIRLOCK_MKFS_EROFS", &mkfs);
+        if let Some(generation) = previous {
+            command.args(["--previous-generation", &generation.to_string()]);
+        }
+        common::json(&mut command, None)
+    };
+    let first = admit(None)?;
+    let original = Path::new(first["canonical_metadata_image"].as_str().unwrap());
+    let bytes = fs::read(original)?;
+    let mut previous = first["generation"].as_u64().context("initial generation")?;
+    let mut names = Vec::new();
+    for index in (0..9).rev() {
+        let name = format!("{index:032}-application");
+        fs::write(store.physical.join(&name), &name)?;
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(store.closure.join("store-paths"))?;
+        writeln!(file, "/nix/store/{name}")?;
+        names.push(name);
+        let next = admit(Some(previous))?;
+        previous = next["generation"].as_u64().context("new generation")?;
+        let image = Path::new(next["canonical_metadata_image"].as_str().unwrap());
+        let manifest = read(image.with_file_name("manifest.json"))?;
+        let depth = manifest["extensions_since_rebuild"].as_u64().unwrap_or(0);
+        assert_eq!(depth, names.len() as u64 % 9);
+        assert_eq!(fs::read(original)?, bytes);
+        let target = extract(&store, &next)?;
+        for item in &names {
+            assert_eq!(&fs::read_to_string(target.join(item))?, item);
+        }
+        assert_eq!(fs::read_dir(&target)?.count(), names.len() + 1);
+        fs::remove_dir_all(target)?;
+        if names.len() == 2 {
+            let reused = admit(None)?;
+            assert_eq!(
+                reused["canonical_metadata_image"],
+                next["canonical_metadata_image"]
+            );
+        }
+    }
+    Ok(())
+}
