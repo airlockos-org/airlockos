@@ -92,6 +92,26 @@ baseline. Use whole-machine planning for topology, routing, host or policy
 changes, and changes that must activate together across VMs. Source approval
 still precedes either build path.
 
+Guest plans and applies transfer the runtime closure. Only an explicit machine
+build publishes compilation inputs. When the selected guest, system, kernel
+and immutable disk path match, the worker can build the application profile
+and inventory without realizing the disk. Sys-ctrl repeats the identity check
+and dom0 verifies the retained disk against its sparse descriptor. Changed
+boot coordinates require full artifacts. A failed integrity check stops admission.
+
+Measure the **next disposable launch** separately. After selection, newly
+transferred dependencies of the personal application profile can seed the
+shared builder. Dom0 checks the selected controller admission, retained tree,
+reference closure and upstream Nix signatures. A cache miss leaves normal
+substitution available. Existing consumers keep their pinned images. Rolling
+back a guest changes its selected software independently of cached binaries.
+
+The builder can extend a private copy of its canonical EROFS index when all
+previous package offsets and contents are unchanged. A successful extension
+must pass filesystem and device-table checks. A tool failure or eight prior
+extensions triggers a full rebuild. Each image stands alone for retention
+and reclamation.
+
 Source approval occurs before evaluation and building. An approved or accepted
 request is not a completed plan or deployment. Follow its returned request ID
 inside usr-assistant with `airlock machine review-status --request-id REQUEST_ID`
