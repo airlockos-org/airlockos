@@ -93,6 +93,14 @@ pub struct LockedInput {
         skip_serializing_if = "Option::is_none"
     )]
     pub revision: Option<String>,
+    /// Locked commit time used by Nix when deriving the NixOS version.
+    #[serde(
+        rename = "lastModified",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_modified: Option<u64>,
     /// Repository URL supplied to the selected fetcher.
     #[serde(
         default,

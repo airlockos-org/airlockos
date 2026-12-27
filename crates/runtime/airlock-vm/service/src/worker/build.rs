@@ -262,9 +262,9 @@ fn prepare_source(
     Ok((source, installed_compiler))
 }
 
-/// A plain path override loses the Git revision consumed by the machine's
-/// integration checks. Keep the hash on the whole checkout, even when the
-/// selected flake is a subdirectory. Never put unchecked lock text in a URL.
+/// A bare path drops the source revision and date, producing a different
+/// NixOS system even for byte-identical inputs. Bind the whole checkout
+/// before selecting any flake subdirectory. Only use checked URL fields.
 fn offline_reference(lock: &FlakeLock, name: &str, path: &StoreArtifact) -> Result<String> {
     ensure!(
         !path.as_str().contains(['?', '#', '%']),
@@ -279,7 +279,7 @@ fn offline_reference(lock: &FlakeLock, name: &str, path: &StoreArtifact) -> Resu
         .get(node)
         .and_then(|node| node.locked.as_ref())
         .context("unlocked offline input")?;
-    if input.kind.as_deref() != Some("git") {
+    if !matches!(input.kind.as_deref(), Some("git" | "github")) {
         return Ok(format!("path:{path}"));
     }
 
@@ -298,6 +298,9 @@ fn offline_reference(lock: &FlakeLock, name: &str, path: &StoreArtifact) -> Resu
     );
     let hash = hash.replace('+', "%2B").replace('=', "%3D");
     let mut reference = format!("path:{root}?rev={revision}&narHash={hash}");
+    if let Some(timestamp) = input.last_modified {
+        reference.push_str(&format!("&lastModified={timestamp}"));
+    }
     if let Some(dir) = input.dir.as_ref().filter(|dir| !dir.is_empty()) {
         ensure!(
             path.as_str() == format!("{root}/{dir}")
@@ -425,4 +428,39 @@ pub(super) fn application_profile(
         "worker checkout changed during build"
     );
     Ok(profile)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_inputs_preserve_locked_host_and_subdirectory_identity() -> Result<()> {
+        let revision = "a".repeat(40);
+        let root = format!("/nix/store/{}-source", "b".repeat(32));
+        let mut data = serde_json::json!({
+            "root":"root", "nodes":{
+                "root":{"inputs":{"nixpkgs":"upstream", "apps":"git"}},
+                "upstream":{"locked":{"type":"github","rev":revision,
+                    "lastModified":1788531059,"narHash":"sha256-a+b="}},
+                "git":{"locked":{"type":"git","rev":revision,"dir":"crates",
+                    "lastModified":1798377624,"narHash":"sha256-a+b="}}
+            }
+        });
+        let lock = serde_json::from_value(data.clone())?;
+        let prefix = format!("path:{root}?rev={revision}&narHash=sha256-a%2Bb%3D");
+        assert_eq!(
+            offline_reference(&lock, "nixpkgs", &root.parse()?)?,
+            format!("{prefix}&lastModified=1788531059")
+        );
+        let apps = format!("{root}/crates").parse()?;
+        assert_eq!(
+            offline_reference(&lock, "apps", &apps)?,
+            format!("{prefix}&lastModified=1798377624&dir=crates")
+        );
+        assert!(offline_reference(&lock, "nixpkgs", &apps).is_err());
+        data["nodes"]["upstream"]["locked"]["lastModified"] = serde_json::json!("1&dir=other");
+        assert!(serde_json::from_value::<FlakeLock>(data).is_err());
+        Ok(())
+    }
 }
