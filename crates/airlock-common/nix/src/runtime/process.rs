@@ -431,6 +431,8 @@ mod rpc_tests {
 "#;
         let (read, mut write) = std::os::unix::net::UnixStream::pair()?;
         write.write_all(frame)?;
+        // Concurrent process tests can inherit a duplicate until exec. Signal EOF on all copies.
+        write.shutdown(std::net::Shutdown::Write)?;
         drop(write);
         let mut capture = Capture::new(read)?;
         while capture.pipe.is_some() {
