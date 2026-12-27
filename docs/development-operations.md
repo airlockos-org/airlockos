@@ -204,17 +204,25 @@ privileged helpers, drivers, network policy and writable `/etc` unchanged.
 A live plan requires unchanged dom0 and guest boot systems, identical machine
 configuration outside the personal store sources, retained admission evidence,
 running VMs and available Xen disks. The plan records `live_applications` and
-lists the affected stores under `stage`. Review the actual plan. An initial
-image transition, mixed configuration changes and exhausted slots can require
-normal offline configuration. A conflict discovered after approval stops the
-operation. Recovery cannot silently broaden an approved live plan.
+lists the affected stores under `stage`. Mixed configuration changes and
+exhausted slots can require normal offline configuration. A conflict discovered
+after approval stops the operation. Recovery cannot silently broaden an
+approved live plan.
 
-For a disposable trial, verify the baseline after startup. Use a normal
-whole-machine deployment first to establish a controller-admitted baseline.
-Guest-only deployments can leave other VMs on image-generated store
-descriptors. The first whole-machine plan can then include additional guest
-changes and a host reboot even when every application object is reused.
-Check the plan's scope independently of the transfer statistics.
+A verified factory image can take a live application update on its first
+whole-machine deployment. The image records the host and topology produced
+by the ordinary deployment build. Dom0 can retain the installed host, seeded
+checkouts and guest disks when the reviewed build matches this reference
+apart from personal store sources. A different host or unrelated topology
+change returns to ordinary planning.
+
+For a disposable trial, verify the initialized image after startup. Plan the
+unchanged checkout and check for empty `changed`, `stop` and `stage` lists
+and no host reboot. Leave that plan unapplied. Add one personal application
+and check that only its VM appears under `stage`, with `live_applications`
+enabled, no starts or stops and no host reboot. Check the plan's scope
+independently of the transfer statistics.
+
 Run full verification before planning and after apply. Check read-only status
 and source identity before applying. Repeating verification between plan and
 apply preserves the prepared plan when both journal copies agree on the
