@@ -1,24 +1,118 @@
-Expose the existing OCI metadata-only tar index reader to local callers.
-Airlock supplies only dom0-derived headers and offsets into the exact VM closure;
-package data is not copied into the indexing input.
+Expose the OCI metadata-only index reader with the full external length.
+The compact input length cannot describe the external data device.
 
+A private incremental update must retain the device table reserved after
+the superblock. Allocating another table at EOF overflows the 16-bit slot
+number on large indexes. Directory updates also need both the slot number
+and the device mask, and must rebase the device after primary image growth.
+
+--- a/include/erofs/internal.h
++++ b/include/erofs/internal.h
+@@ -125,6 +125,4 @@
+-	u16 extra_devices;
+-	union {
+-		u16 devt_slotoff;		/* used for mkfs */
+-		u16 device_id_mask;		/* used for others */
+-	};
+-	erofs_nid_t packed_nid;
++	u16 extra_devices;
++	u16 devt_slotoff;
++	u16 device_id_mask;
++	erofs_nid_t packed_nid;
+--- a/lib/super.c
++++ b/lib/super.c
+@@ -56,3 +56,4 @@
+-		return -ENOMEM;
+-	pos = le16_to_cpu(dsb->devt_slotoff) * EROFS_DEVT_SLOT_SIZE;
+-	for (i = 0; i < ondisk_extradevs; ++i) {
++		return -ENOMEM;
++	sbi->devt_slotoff = le16_to_cpu(dsb->devt_slotoff);
++	pos = sbi->devt_slotoff * EROFS_DEVT_SLOT_SIZE;
++	for (i = 0; i < ondisk_extradevs; ++i) {
+@@ -413,9 +414,14 @@
+-		goto out;
+-	if (!bh) {
+-		if (erofs_sb_has_device_table(sbi))
+-			return 0;
+-		return -EINVAL;
+-	}
+-
+-	pos = erofs_btell(bh, false);
+-	if (pos == EROFS_NULL_ADDR) {
++		goto out;
++	if (bh) {
++		pos = erofs_btell(bh, false);
++	} else {
++		if (!erofs_sb_has_device_table(sbi))
++			return -EINVAL;
++		/* Only rewrite the reserved Airlock single-device table. */
++		if (sbi->extra_devices != 1 || sbi->blkszbits != 9)
++			return 0;
++		pos = sbi->devt_slotoff * EROFS_DEVT_SLOT_SIZE;
++		if (pos != EROFS_SUPER_OFFSET + sbi->sb_size)
++			return -EINVAL;
++	}
++	if (pos == EROFS_NULL_ADDR) {
+@@ -442,5 +448,7 @@
+-
+-	bh->op = &erofs_drop_directly_bhops;
+-	erofs_bdrop(bh, false);
+-	sbi->bh_devt = NULL;
+-out:
++
++	if (bh) {
++		bh->op = &erofs_drop_directly_bhops;
++		erofs_bdrop(bh, false);
++		sbi->bh_devt = NULL;
++	}
++out:
 --- a/mkfs/main.c
 +++ b/mkfs/main.c
-@@ -627,6 +627,11 @@
--	if (!strcmp(cfg, "headerball"))
--		erofstar.headeronly_mode = true;
+@@ -300,2 +300,3 @@
+-static bool incremental_mode;
+-static u8 metabox_algorithmid;
++static bool incremental_mode;
++static u64 index_bytes;
++static u8 metabox_algorithmid;
+@@ -1304,2 +1305,11 @@
+-		case 20:
+-			mkfs_parse_tar_cfg(optarg);
++		case 20:
++			if (optarg && !strncmp(optarg, "ddtaridx:", 9)) {
++				errno = 0;
++				index_bytes = strtoull(optarg + 9, &endptr, 10);
++				if (errno || *endptr || !index_bytes ||
++				    index_bytes % 512 || index_bytes / 512 > UINT32_MAX)
++					return -EINVAL;
++				erofstar.ddtaridx_mode = true;
++				erofstar.index_mode = true;
++			}
++			mkfs_parse_tar_cfg(optarg);
+@@ -1923,3 +1933,10 @@
 -
--	if (erofstar.headeronly_mode || !strcmp(optarg, "i") ||
--	    !strcmp(optarg, "0"))
--		erofstar.index_mode = true;
-+	if (!strcmp(cfg, "headerball"))
-+		erofstar.headeronly_mode = true;
+-	if (tar_index_512b || cfg.c_blobdev_path) {
+-		err = erofs_mkfs_init_devices(&g_sbi, 1);
 +
-+	/* Expose the existing OCI metadata-only index reader for local indexes. */
-+	if (!strcmp(cfg, "ddtaridx")) {
-+		erofstar.ddtaridx_mode = true;
-+		erofstar.index_mode = true;
-+	}
-+	if (erofstar.headeronly_mode || !strcmp(optarg, "i") ||
-+	    !strcmp(optarg, "0"))
-+		erofstar.index_mode = true;
++	if (incremental_mode && index_bytes) {
++		if (!tar_index_512b || g_sbi.blkszbits != 9 ||
++		    g_sbi.extra_devices != 1 || g_sbi.devt_slotoff != 9 ||
++		    index_bytes / 512 <= g_sbi.devs[0].blocks) {
++			err = -EINVAL;
++			goto exit;
++		}
++	} else if (tar_index_512b || cfg.c_blobdev_path) {
++		err = erofs_mkfs_init_devices(&g_sbi, 1);
+@@ -2032,3 +2049,3 @@
+-				g_sbi.devs[0].blocks =
+-					BLK_ROUND_UP(&g_sbi, erofstar.offset);
+-			}
++				g_sbi.devs[0].blocks =
++					BLK_ROUND_UP(&g_sbi, index_bytes ? index_bytes : erofstar.offset);
++			}
+--- a/lib/inode.c
++++ b/lib/inode.c
+@@ -1015,1 +1015,3 @@
+-		if (params->no_datainline && S_ISREG(inode->i_mode)) {
++		/* Keep the mutable root directory tail out of its fixed inode slot. */
++		if ((params->no_datainline && S_ISREG(inode->i_mode)) ||
++		    (inode == im->root && sbi->extra_devices == 1 && sbi->blkszbits == 9)) {

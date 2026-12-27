@@ -157,7 +157,14 @@ pub fn prepare(guest: &GuestName) -> Result<Increment> {
     let added = additions(&before, next.objects())?;
     super::verify_fragments(root, added.iter().copied())?;
     let metadata = tempfile::NamedTempFile::new_in(root.join("tmp"))?.into_temp_path();
-    construction::build_live_index(root, added.iter().copied(), added.len(), &metadata)?;
+    construction::build_live_index(
+        root,
+        added.iter().copied(),
+        added.len(),
+        &metadata,
+        next.map.geometry.logical_size,
+        false,
+    )?;
     Ok(Increment {
         generation: next.manifest.generation.get(),
         metadata,

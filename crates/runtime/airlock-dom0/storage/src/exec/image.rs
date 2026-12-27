@@ -86,13 +86,23 @@ pub(crate) fn builder(image: &Path, source: &Path) -> Result<()> {
     ])
 }
 
-pub(crate) fn metadata(metadata: &Path, source: &Path) -> Result<()> {
-    erofs(&[
-        "--quiet",
-        "--tar=ddtaridx",
-        metadata.to_str().context("invalid metadata path")?,
-        source.to_str().context("invalid index source path")?,
-    ])
+pub(crate) fn metadata(metadata: &Path, source: &Path, logical: u64, append: bool) -> Result<()> {
+    ensure!(
+        logical > 0 && logical.is_multiple_of(512) && logical / 512 <= u32::MAX.into(),
+        "invalid EROFS backing length"
+    );
+    let mode = format!("--tar=ddtaridx:{logical}");
+    let mut args = vec!["--quiet", &mode, "-T", "1"];
+    if append {
+        args.push("--incremental=data");
+    }
+    let image = metadata.to_str().context("invalid metadata path")?;
+    args.extend([image, source.to_str().context("invalid index source path")?]);
+    erofs(&args)?;
+    if append {
+        timed_command("fsck.erofs", &[image], None, BULK)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn index(uuid: &str, metadata: &Path, source: &str) -> Result<()> {

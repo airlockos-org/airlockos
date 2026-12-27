@@ -304,6 +304,7 @@ impl Validated<'_> {
                 target: self.target,
                 trusted,
                 previous: self.previous_index,
+                builder: domain == airlock_nix_core::builder_store::DOMAIN,
                 source: self.source,
                 device: self.device,
                 blob_device: self.blob_device,

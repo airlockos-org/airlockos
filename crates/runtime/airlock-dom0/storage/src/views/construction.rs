@@ -7,6 +7,8 @@ pub(super) fn build_live_index<'a>(
     objects: impl IntoIterator<Item = &'a MapExtent>,
     count: usize,
     temporary_metadata: &Path,
+    logical: u64,
+    append: bool,
 ) -> Result<usize> {
     let mut reused = 0;
     // Reassemble only file metadata. The external data map contains
@@ -45,7 +47,7 @@ pub(super) fn build_live_index<'a>(
         indexing.update(metrics);
         indexing.complete();
     }
-    crate::exec::image::metadata(temporary_metadata, source.path())?;
+    crate::exec::image::metadata(temporary_metadata, source.path(), logical, append)?;
 
     Ok(reused)
 }
@@ -228,9 +230,16 @@ struct Index {
     preparation: IndexPreparation,
     // Package stream without its tar trailer.
     data_bytes: u64,
+    // Independent rewrites are periodically compacted with a full rebuild.
+    extensions: u8,
 }
 
-fn index(request: &ViewRequest<'_>, files: &ViewFiles, placements: &BlobMap) -> Result<Index> {
+fn index(
+    request: &ViewRequest<'_>,
+    files: &ViewFiles,
+    placements: &BlobMap,
+    extension: Option<&extension::Extension>,
+) -> Result<Index> {
     let logical = placements
         .details
         .logical_size
@@ -245,6 +254,7 @@ fn index(request: &ViewRequest<'_>, files: &ViewFiles, placements: &BlobMap) -> 
     let paths = request.paths;
     let started = std::time::Instant::now();
     // A VM's system/generation identify its manifest, but do not alter these EROFS bytes.
+    let mut extensions = 0;
     let (image_key, reused) = if image_build() {
         let key = cache::layout_hash(&placements.logical_layout()?)?;
         let reused = if crate::image_cache::index(&key, &temporary_metadata)?
@@ -265,15 +275,33 @@ fn index(request: &ViewRequest<'_>, files: &ViewFiles, placements: &BlobMap) -> 
         };
         (Some(key), reused)
     } else {
-        (
-            None,
-            build_live_index(
+        let mut reused = 0;
+        if let Some(plan) = extension {
+            plan.check_prefix(&placements.extents)?;
+            match plan.extend(request.root, placements, logical, &temporary_metadata) {
+                Ok(count) => {
+                    reused = count;
+                    extensions = plan.depth;
+                }
+                Err(error) => {
+                    crate::progress::detail(&format!(
+                        "Rebuilding builder index after failed extension: {error:#}"
+                    ));
+                    File::create(&temporary_metadata)?;
+                }
+            }
+        }
+        if extensions == 0 {
+            reused = build_live_index(
                 request.root,
                 &placements.extents,
                 paths.len(),
                 &temporary_metadata,
-            )?,
-        )
+                logical,
+                false,
+            )?;
+        }
+        (None, reused)
     };
 
     let preparation = IndexPreparation {
@@ -287,6 +315,7 @@ fn index(request: &ViewRequest<'_>, files: &ViewFiles, placements: &BlobMap) -> 
 
     Ok(Index {
         file: temporary_metadata,
+        extensions,
         image_key,
         preparation,
         data_bytes,
@@ -299,9 +328,10 @@ pub(super) fn build(
     files: &ViewFiles,
     order: &[String],
 ) -> Result<IndexPreparation> {
-    if let Some(previous) = request.previous.filter(|_| !image_build()) {
-        verified_attachment(request.root, previous)?;
-    }
+    let extension = extension::plan(request, order)?;
+    let order = extension
+        .as_ref()
+        .map_or(order, |plan| plan.order.as_slice());
     let ViewFiles {
         directory,
         metadata,
@@ -310,7 +340,7 @@ pub(super) fn build(
         view_manifest,
     } = files;
     let placements = placements(request, order, identity, metadata)?;
-    let index = index(request, files, &placements)?;
+    let index = index(request, files, &placements, extension.as_ref())?;
     let integrity = measure_view_integrity(&index.file, &placements)?;
     // Host receipt digests depend on the canonical sorted encoding.
     let map = serde_json::to_value(&placements)?;
@@ -343,6 +373,7 @@ pub(super) fn build(
             read_only: true,
             image_contains_materialized_store_copy: false,
             index_depth: 0,
+            extensions_since_rebuild: index.extensions,
         },
         0o644,
     )?;

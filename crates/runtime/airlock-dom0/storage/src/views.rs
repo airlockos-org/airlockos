@@ -693,6 +693,8 @@ pub(super) struct ViewRequest<'a> {
     pub(super) trusted: &'a BTreeSet<String>,
     /// Prior view to authenticate before replacing it; cached file metadata is independent of membership.
     pub(super) previous: Option<&'a ViewBinding>,
+    /// Only shared builder generations may retain a previous package order.
+    pub(super) builder: bool,
     /// Source identity recorded by release admission and loaded by guest configuration.
     pub(super) source: &'a str,
     /// Guest's metadata frontend device.
@@ -751,6 +753,9 @@ pub(super) struct CanonicalView {
     image_contains_materialized_store_copy: bool,
     // Number of predecessor index layers needed to reconstruct the view.
     index_depth: u64,
+    // Consecutive private extensions since a full build. Each result is self-contained.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    extensions_since_rebuild: u8,
 }
 
 pub(super) const BY_CLOSURE: &str = "views/by-closure";
@@ -790,7 +795,12 @@ impl ViewFiles {
     }
 }
 
+fn is_zero(count: &u8) -> bool {
+    *count == 0
+}
+
 mod construction;
+mod extension;
 
 #[cfg(feature = "live-store-lab")]
 pub mod increment;
@@ -826,7 +836,13 @@ struct CheckedView {
 }
 
 impl ViewFiles {
-    fn check(&self, root: &Path, identity: &ClosureHash, order: &[String]) -> Result<CheckedView> {
+    fn check(
+        &self,
+        root: &Path,
+        identity: &ClosureHash,
+        sorted: &[String],
+        builder: bool,
+    ) -> Result<CheckedView> {
         for path in [
             &self.metadata,
             &self.blob_path,
@@ -841,7 +857,9 @@ impl ViewFiles {
                 && view.metadata_image == self.metadata
                 && view.blob_map == self.blob_path
                 && view.object_refs == self.object_refs
-                && view.object_count == order.len()
+                && view.object_count == sorted.len()
+                && view.extensions_since_rebuild <= extension::LIMIT
+                && (builder || view.extensions_since_rebuild == 0)
                 && view.read_only
                 && !view.image_contains_materialized_store_copy
                 && view.filesystem == "erofs"
@@ -849,6 +867,17 @@ impl ViewFiles {
                 && view.external_data_format == "posix-tar-index"
                 && view.index_depth == 0,
             "canonical view manifest does not describe the assembled view"
+        );
+        let map: BlobMap = read(&self.blob_path)?;
+        let order = map
+            .details
+            .objects
+            .as_ref()
+            .and_then(Option::as_deref)
+            .context("missing canonical object inventory")?;
+        ensure!(
+            extension::matches(order, sorted, builder),
+            "view membership differs from requested closure"
         );
         let expected = references(order);
         let mut actual = Vec::new();
@@ -859,7 +888,6 @@ impl ViewFiles {
             actual == expected.as_bytes(),
             "view object references differ from closure"
         );
-        let map: BlobMap = read(&self.blob_path)?;
         let logical = map
             .details
             .logical_size
@@ -868,7 +896,6 @@ impl ViewFiles {
         let bytes = stream_bytes(&map.extents, order, logical)?;
         ensure!(
             map.details.closure_hash.as_ref().and_then(Option::as_ref) == Some(identity)
-                && map.details.objects.as_ref().and_then(Option::as_deref) == Some(order)
                 && map.details.object_count.flatten() == Some(order.len())
                 && map.details.object_data_bytes.flatten() == Some(bytes)
                 && bytes == view.object_data_bytes,
@@ -920,7 +947,8 @@ pub(super) fn materialize(request: ViewRequest<'_>) -> Result<MaterializedView> 
         Some(construction::build(&request, &identity, &files, &order)?)
     };
 
-    let CheckedView { binding, view, map } = files.check(root, &identity, &order)?;
+    let CheckedView { binding, view, map } =
+        files.check(root, &identity, &order, request.builder)?;
     let extent_count = map.extents.len();
     let object_data_bytes = map.details.object_data_bytes.flatten();
     let ViewFiles {
