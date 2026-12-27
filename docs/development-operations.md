@@ -99,9 +99,12 @@ and inventory without realizing the disk. Sys-ctrl repeats the identity check
 and dom0 verifies the retained disk against its sparse descriptor. Changed
 boot coordinates require full artifacts. A failed integrity check stops admission.
 
-Measure the **next disposable launch** separately. After selection, newly
-transferred dependencies of the personal application profile can seed the
-shared builder. Dom0 checks the selected controller admission, retained tree,
+Measure the **next disposable launch** separately. After a whole-machine or
+single-guest deployment selects a personal application profile, its newly
+transferred dependencies can seed the shared builder. Compare the builder
+inventory before and after the next launch and measure that worker's network
+traffic. Zero guest payload alone only confirms reuse in dom0's storage pool.
+Dom0 checks the selected controller admission, retained tree,
 reference closure and upstream Nix signatures. A cache miss leaves normal
 substitution available. Existing consumers keep their pinned images. Rolling
 back a guest changes its selected software independently of cached binaries.
