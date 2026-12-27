@@ -203,7 +203,7 @@ impl Coordinator {
                     .map_err(|_| anyhow::anyhow!("invalid UTF-8 in baseline executable path"))?,
             )?)
         };
-        let manifest = Manifest {
+        let mut manifest = Manifest {
             schema: MANIFEST_SCHEMA.into(),
             profile: state::profile()?,
             host,
@@ -226,6 +226,7 @@ impl Coordinator {
             timestamp: None,
             extra: BTreeMap::new(),
         };
+        self.capture_image_generations(&topology, &mut manifest)?;
         let parent = self.state.join("baseline");
         state::directory(&parent)?;
         self.pin("baseline-host", Path::new(manifest.host.as_str()))?;

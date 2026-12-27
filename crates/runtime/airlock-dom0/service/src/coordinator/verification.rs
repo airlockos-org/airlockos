@@ -196,6 +196,15 @@ impl Coordinator {
                 "{name}: root artifact differs"
             );
 
+            if info
+                .evidence
+                .approval
+                .as_ref()
+                .is_some_and(|a| a.transport.is_none())
+            {
+                self.check_image_generation(r, name, &info)?;
+                return Ok(info);
+            }
             let (_, source) = info
                 .evidence
                 .approval

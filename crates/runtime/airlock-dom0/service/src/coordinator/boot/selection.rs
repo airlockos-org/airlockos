@@ -87,7 +87,10 @@ impl<'a> Session<'a> {
 type Generations = BTreeMap<GuestName, GenerationId>;
 
 impl Coordinator {
-    fn image_generations(&self, topology: &Topology) -> Result<Option<Generations>> {
+    pub(in crate::coordinator) fn image_generations(
+        &self,
+        topology: &Topology,
+    ) -> Result<Option<Generations>> {
         let staged = self
             .store()
             .image_staged()?

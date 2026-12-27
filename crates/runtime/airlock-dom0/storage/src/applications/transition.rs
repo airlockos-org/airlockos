@@ -65,7 +65,22 @@ fn admitted(root: &Path, guest: &GuestName, selection: &Selection) -> Result<Opt
         SelectedGeneration::check(actual, selection).is_some(),
         "changed application admission"
     );
-    if !manifest.retained_transfer("sys-ctrl") {
+    // The coordinator checks both selections against the protected releases.
+    // An initial image can supply a pinned endpoint, never a transfer receipt.
+    let details = &manifest.details;
+    let image = details.approval.as_ref().is_some_and(|a| {
+        manifest
+            .store
+            .source
+            .as_deref()
+            .is_some_and(|source| a.prepared_image(source))
+    }) && details.provenance.is_none()
+        && details
+            .verification
+            .as_ref()
+            .is_some_and(|v| v.status == airlock_nix_core::configuration::CheckOutcome::Passed)
+        && manifest.retention.as_ref().is_some_and(|pin| pin.retain);
+    if !image && !manifest.retained_transfer("sys-ctrl") {
         return Ok(None);
     }
     profile(

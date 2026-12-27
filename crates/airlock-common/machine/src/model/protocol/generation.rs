@@ -198,6 +198,15 @@ pub struct GenerationApproval {
 }
 
 impl GenerationApproval {
+    /// Classify local factory evidence. Callers must independently match the
+    /// exact generation to the trusted boot handoff before using it.
+    pub fn prepared_image(&self, source: &str) -> bool {
+        self.approved_by == "image-build"
+            && self.transport.is_none()
+            && self.diagnostics.is_empty()
+            && self.source == source
+    }
+
     /// Require a recognized qrexec sender and a valid Nix source before using transfer claims.
     pub fn transferred(&self) -> Result<(AdmissionSender, StoreArtifact)> {
         ensure!(

@@ -29,6 +29,16 @@ pub(in crate::coordinator) struct GenerationBinding {
 }
 
 impl GenerationBinding {
+    /// Preserve a verified image generation in the published binding. Its
+    /// checkout seed makes the worker system distinct from a regular build.
+    pub(super) fn image(info: GenerationInfo) -> Self {
+        Self {
+            generation: info.generation,
+            manifest: info.manifest,
+            closure_hash: info.store.closure_hash,
+        }
+    }
+
     /// Keep the selected identity only when the freshly admitted closure agrees.
     pub(super) fn retain_selected(&mut self, selected: GenerationInfo) -> Result<()> {
         anyhow::ensure!(

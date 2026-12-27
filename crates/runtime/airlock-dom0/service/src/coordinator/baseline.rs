@@ -84,6 +84,89 @@ impl ImageBaseline {
 }
 
 impl Coordinator {
+    /// Preserve the verified image handoff as the first rollback target. A
+    /// prepared generation is local image evidence, never a controller receipt.
+    pub(super) fn capture_image_generations(
+        &self,
+        topology: &Topology,
+        manifest: &mut Manifest,
+    ) -> Result<()> {
+        let Some(mapping) = self.image_generations(topology)? else {
+            return Ok(());
+        };
+        for (name, id) in &mapping {
+            let backend = &topology
+                .domains
+                .get(name)
+                .context("undeclared image guest")?
+                .backend;
+            let info = self.generation(name, *id)?;
+            let expected = crate::store::handoff::expected(name, backend, *id)?;
+            let observed = crate::store::handoff::described(&info)?;
+            airlock_deployment_core::boot::SelectedGeneration::check(expected, &observed)
+                .context("image generation differs from boot handoff")?;
+            ensure!(
+                info.selected && image_evidence(&info),
+                "{name}: unverified image selection"
+            );
+            let artifact = info
+                .evidence
+                .root_artifact
+                .context("missing image root artifact")?;
+            artifact.validate()?;
+            manifest.guest_root_artifacts.insert(name.clone(), artifact);
+            manifest.guest_provenance.insert(
+                name.clone(),
+                Provenance {
+                    revision: manifest.revision.clone(),
+                    lock_hash: manifest.lock_hash.clone(),
+                },
+            );
+        }
+        // A complete image handoff already uses the direct pool. Individual
+        // generation approvals still distinguish image and qrexec origins.
+        if mapping.len()
+            == topology
+                .domains
+                .values()
+                .filter(|d| d.backend.hermit().is_none())
+                .count()
+        {
+            manifest.guest_transport = Some(GuestTransport::DirectPoolV1);
+        }
+        manifest.staged_generations = mapping;
+        Ok(())
+    }
+
+    /// Match the guest to the boot-created snapshot, including its original
+    /// provenance. A local approval label alone cannot authorize activation.
+    pub(super) fn check_image_generation(
+        &self,
+        r: &Release,
+        name: &GuestName,
+        info: &GenerationInfo,
+    ) -> Result<()> {
+        let original = Release::load(&self.state.join("baseline"))?;
+        original.trust()?;
+        let initial = &original.manifest;
+        let source = r
+            .manifest
+            .guest_provenance
+            .get(name)
+            .context("missing factory provenance")?;
+        ensure!(
+            image_evidence(info)
+                && initial.staged_generations.get(name) == Some(&info.generation)
+                && initial.guest_root_artifacts.get(name) == info.evidence.root_artifact.as_ref()
+                && initial.revision == source.revision
+                && initial.lock_hash == source.lock_hash
+                && original.topology.domains.get(name).map(|d| &d.backend)
+                    == Some(&r.topology.domains[name].backend),
+            "{name}: local generation is not the original image admission"
+        );
+        Ok(())
+    }
+
     /// Boot already selected a retained host, including any recovery specialisations.
     /// Republishing from today's live roots can produce a different registration for
     /// that same system. Bind the boot observation to the validated pool record instead.
@@ -204,4 +287,15 @@ impl Coordinator {
             observed,
         })
     }
+}
+
+fn image_evidence(info: &GenerationInfo) -> bool {
+    info.verification.status == CheckStatus::Passed
+        && info.retention.as_ref().is_some_and(|pin| pin.retain)
+        && info.evidence.provenance.is_none()
+        && info
+            .evidence
+            .approval
+            .as_ref()
+            .is_some_and(|approval| approval.prepared_image(info.closure_source.as_str()))
 }

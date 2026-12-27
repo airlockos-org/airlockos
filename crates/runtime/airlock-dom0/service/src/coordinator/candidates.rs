@@ -1,6 +1,7 @@
 //! Assemble immutable local release candidates from independently checked pool receipts.
 //! A receipt identifies admitted storage; it does not authorize activation.
 
+mod factory;
 mod receipt;
 
 use crate::store::HostReceiptExt;
@@ -290,6 +291,9 @@ impl Coordinator {
         for (name, generation) in &prepared.manifest.staged_generations {
             self.validate_generation(&prepared, name, *generation, false)?;
         }
+        // Only after authenticating every incoming receipt may an image
+        // installation retain its independently verified local equivalents.
+        let topology = self.factory_topology(&mut prepared, &mut checked_receipts)?;
         self.retain_unchanged_storage(&mut prepared, &mut checked_receipts)?;
         let mut manifest = prepared.manifest;
         r.recheck()?;
@@ -308,7 +312,7 @@ impl Coordinator {
             )?;
         host.observation()?;
         ensure!(
-            host.system == r.manifest.host,
+            host.system == manifest.host,
             "published host differs from candidate"
         );
         let timings = host.timings.take().unwrap_or_default();
@@ -319,8 +323,7 @@ impl Coordinator {
                 .context("non-UTF-8 source release")?
                 .parse()?,
         );
-        let path =
-            self.publish_candidate(&manifest, r.topology_document(), Some(checked_receipts))?;
+        let path = self.publish_candidate(&manifest, &topology, Some(checked_receipts))?;
         Ok(MachineBinding {
             candidate: ReleasePath::from_path(&path)?,
             timings,
