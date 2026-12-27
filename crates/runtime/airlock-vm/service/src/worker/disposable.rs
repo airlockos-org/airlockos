@@ -82,8 +82,8 @@ pub(super) fn run(request: &Request) -> Result<()> {
             &format!("#nixosConfigurations.{config}.config.system.build.airlockGuestArtifacts"),
             false,
         )?;
-        let expected = super::admission::expected(request, &path, target, &source)?;
-        (path, Some(expected.system))
+        super::admission::expected(request, &path, target, &source)?;
+        (path, None)
     } else {
         let result = build::build_machine(request, job.profile.as_str(), &source)?;
         let publish = (job.header.action == Action::MachineBuild).then(|| result.clone());

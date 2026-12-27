@@ -66,7 +66,7 @@ pub struct Candidate {
     pub job: Job,
     /// Whole machine release or guest artifact descriptor.
     pub result: StorePath,
-    /// Original recipe needed for guest and build-only cache publication.
+    /// Only an explicit machine build may export a compilation recipe.
     pub recipe: Option<StorePath>,
 }
 

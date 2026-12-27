@@ -103,9 +103,6 @@ pub struct ControllerReport {
     /// Effects-independent evidence produced by dom0, plus the combined counters.
     #[serde(flatten)]
     pub transport: PlanReport,
-    /// Evidence that the guest build cache was published.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub build_publication: Option<PublicationRecord>,
     /// Original producer evidence for candidate preparation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub candidate_preparation: Option<TransferredMachineAdmission>,

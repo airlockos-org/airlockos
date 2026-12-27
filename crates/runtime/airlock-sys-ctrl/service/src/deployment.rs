@@ -82,7 +82,6 @@ pub(super) fn execute(
         .as_ref()
         .ok_or_else(|| Error::Message("guest request has no target".into()))?;
     let receipt = build::guest(store, grant, lock, profile, target)?;
-    let publication = cache::publish(store, grant, lock, &receipt.system)?;
     let request = GuestDeploymentRequest::reviewed(receipt, grant.id().clone())?;
 
     let copy = name(
@@ -90,15 +89,8 @@ pub(super) fn execute(
         &format!("guest-{target}-{}", grant.header().action.as_str()),
     );
     progress::phase("planning_guest", || {
-        dispatch.submit(
-            grant,
-            lock,
-            Request::Guest(&request),
-            Some(&copy),
-            |report| {
-                report.build_publication = Some(publication);
-                Ok(())
-            },
-        )
+        dispatch.submit(grant, lock, Request::Guest(&request), Some(&copy), |_| {
+            Ok(())
+        })
     })
 }

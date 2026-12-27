@@ -30,15 +30,15 @@ fn require_exact_reachable_closure_and_unique_cache_keys() -> Result<()> {
     let result = &candidate.result;
     let dependency: StorePath = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-system".parse()?;
     paths.insert(dependency.clone(), paths[result].clone());
-    let connected = reachable(&candidate, &paths)?;
-    check_missing(&connected, std::slice::from_ref(result))?;
-    assert!(check_missing(&connected, std::slice::from_ref(&dependency)).is_err());
+    assert!(reachable(&candidate, &paths).is_err());
     paths
         .get_mut(result)
         .unwrap()
         .references
         .insert(dependency.clone());
-    reachable(&candidate, &paths)?;
+    let connected = reachable(&candidate, &paths)?;
+    check_missing(&connected, std::slice::from_ref(result))?;
+    check_missing(&connected, std::slice::from_ref(&dependency))?;
     let alias = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-other".parse::<StorePath>()?;
     paths.insert(alias.clone(), paths[result].clone());
     paths
@@ -49,6 +49,33 @@ fn require_exact_reachable_closure_and_unique_cache_keys() -> Result<()> {
     assert!(reachable(&candidate, &paths).is_err());
     paths.remove(&alias);
     assert!(reachable(&candidate, &paths).is_err());
+    Ok(())
+}
+
+#[test]
+fn only_explicit_builds_accept_recipe_roots() -> Result<()> {
+    let (mut candidate, mut paths) = fixture()?;
+    let recipe: StorePath = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-test.drv".parse()?;
+    for action in [
+        Action::GuestPlan,
+        Action::GuestApply,
+        Action::MachinePlan,
+        Action::MachineApply,
+    ] {
+        candidate.job.header.action = action;
+        reachable(&candidate, &paths)?;
+        candidate.recipe = Some(recipe.clone());
+        paths.insert(recipe.clone(), paths[&candidate.result].clone());
+        assert!(reachable(&candidate, &paths).is_err());
+        candidate.recipe = None;
+        assert!(reachable(&candidate, &paths).is_err());
+        paths.remove(&recipe);
+    }
+    candidate.job.header.action = Action::MachineBuild;
+    assert!(reachable(&candidate, &paths).is_err());
+    candidate.recipe = Some(recipe.clone());
+    paths.insert(recipe, paths[&candidate.result].clone());
+    reachable(&candidate, &paths)?;
     Ok(())
 }
 

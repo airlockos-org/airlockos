@@ -92,10 +92,7 @@ fn reachable<'a>(
         !inventory.is_empty() && inventory.len() <= MAX_PATHS,
         "worker object count exceeds budget"
     );
-    let publication = matches!(
-        candidate.job.header.action,
-        Action::MachineBuild | Action::GuestApply | Action::GuestPlan
-    );
+    let publication = candidate.job.header.action == Action::MachineBuild;
     ensure!(
         publication == candidate.recipe.is_some() && !candidate.result.as_str().ends_with(".drv"),
         "unexpected result type"
@@ -136,6 +133,12 @@ fn reachable<'a>(
                 stack.extend(paths);
             }
         }
+    }
+    if !publication {
+        ensure!(
+            seen.len() == inventory.len(),
+            "unexpected objects outside the deployment closure"
+        );
     }
     Ok(seen)
 }

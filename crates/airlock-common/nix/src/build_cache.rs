@@ -77,6 +77,10 @@ impl Request {
             "unsupported build publication schema"
         );
         ensure!(
+            self.target.is_none(),
+            "guest deployments cannot publish build recipes"
+        );
+        ensure!(
             self.derivation.as_str().ends_with(".drv"),
             "build derivation required"
         );
