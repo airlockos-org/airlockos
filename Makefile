@@ -67,10 +67,10 @@ DEPLOY_BRIDGE_VM ?=
 .PHONY: machine-gui-style-plan machine-gui-style-apply
 machine-gui-style-plan machine-gui-style-apply:
 	$(AIRLOCK_DEV) gui-style $(patsubst machine-gui-style-%,%,$@) --target "$(DEPLOY_TARGET)"
-.PHONY: machine-build machine-plan machine-apply machine-status machine-verify machine-resume machine-rollback machine-guest-plan machine-guest-apply usr-assistant-machine-source
-machine-build machine-plan machine-apply machine-status machine-verify machine-resume machine-rollback:
+.PHONY: machine-build machine-prepare machine-apply machine-status machine-verify machine-resume machine-rollback machine-guest-prepare machine-guest-apply usr-assistant-machine-source
+machine-build machine-prepare machine-apply machine-status machine-verify machine-resume machine-rollback:
 	$(AIRLOCK_DEV) deploy $(patsubst machine-%,%,$@) --profile "$(DEPLOY_PROFILE)" $(if $(DEPLOY_TARGET),--target "$(DEPLOY_TARGET)",) $(if $(filter 1,$(DEPLOY_DEVELOPMENT_SHELL) $(DEPLOY_HOST_REPAIR)),--development-shell,) $(if $(filter 1,$(DEPLOY_HOST_REPAIR)),--host-repair,) $(if $(filter 1,$(UPDATE_COORDINATOR)),--update-coordinator,) $(if $(DEPLOY_BRIDGE_VM),--bridge-vm "$(DEPLOY_BRIDGE_VM)",)
-machine-guest-plan machine-guest-apply:
+machine-guest-prepare machine-guest-apply:
 	@test -n "$(DEPLOY_TARGET)" || { echo 'set DEPLOY_TARGET to the Tailscale usr-assistant host'; exit 2; }
 	@test -n "$(ADMISSION_RECEIPT)" || { echo 'set ADMISSION_RECEIPT to the receipt path inside usr-assistant'; exit 2; }
 	$(AIRLOCK_DEV) deploy $(patsubst machine-%,%,$@) --profile "$(DEPLOY_PROFILE)" --target "$(DEPLOY_TARGET)" --receipt "$(ADMISSION_RECEIPT)" $(if $(filter 1,$(UPDATE_COORDINATOR)),--update-coordinator) $(if $(filter 1,$(DEPLOY_DEVELOPMENT_SHELL)),--development-shell,)

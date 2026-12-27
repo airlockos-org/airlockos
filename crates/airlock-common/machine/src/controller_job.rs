@@ -70,7 +70,7 @@ pub enum Outcome {
     /// Activation handed off to a detached worker.
     Started(StartedDeployment<ControllerReport>),
     /// Checked deployment effects without activation.
-    Planned(PlannedDeployment<ControllerReport>),
+    Prepared(PlannedDeployment<ControllerReport>),
 }
 
 /// A locally built release with its source identity and build-cache publication result.
@@ -91,7 +91,7 @@ impl JobOutcome for Outcome {
     fn completed_status(&self) -> ApprovedStatus {
         match self {
             Self::Built(_) => ApprovedStatus::Built,
-            Self::Planned(_) => ApprovedStatus::Planned,
+            Self::Prepared(_) => ApprovedStatus::Prepared,
             Self::Started(_) => ApprovedStatus::DeploymentStarted,
         }
     }
@@ -294,7 +294,7 @@ mod tests {
         });
         let reply: JobStatusReply = serde_json::from_value(wire.clone())?;
         assert_eq!(serde_json::to_value(&reply)?, wire);
-        wire["status"] = json!("planned");
+        wire["status"] = json!("prepared");
         assert!(serde_json::from_value::<JobStatusReply>(wire).is_err());
         Ok(())
     }

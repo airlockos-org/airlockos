@@ -82,17 +82,17 @@ change. Follow the full baseline and submission rules in the root [AGENTS.md](..
 After making and committing the intended changes and updating the parent pin:
 
 ```sh
-make machine-plan DEPLOY_TARGET=user@TARGET
+make machine-prepare DEPLOY_TARGET=user@TARGET
 ```
 
-Use the installed `airlock machine guest-plan --target VM` and
+Use the installed `airlock machine guest-prepare --target VM` and
 `guest-apply --target VM` path for a software change confined to one supported
 guest, such as `usr-home`. It builds that guest's artifacts and retains the
-remaining machine baseline. The lab's `usr-work` requires whole-machine planning.
+remaining machine baseline. The lab's `usr-work` requires whole-machine preparation.
 Use that path also for topology, routing, host or policy changes and changes
 that must activate together across VMs. Source approval precedes either build.
 
-Guest plans and applies transfer the runtime closure. Only an explicit machine
+`guest-prepare` and `guest-apply` transfer the runtime closure. Only an explicit machine
 build publishes compilation inputs. When the selected guest, system, kernel
 and immutable disk path match, the worker can build the application profile
 and inventory without realizing the disk. Sys-ctrl repeats the identity check
@@ -118,8 +118,8 @@ and reclamation.
 Source approval occurs before evaluation and building. An approved or accepted
 request is not a completed plan or deployment. Follow its returned request ID
 inside usr-assistant with `airlock machine review-status --request-id REQUEST_ID`
-and wait for the plan. Review its affected VMs, restarts, and reboot requirement
-before applying:
+and wait for `prepared`. Review `result.plan` for affected VMs, restarts and
+any required reboot before applying the same commit.
 
 ```sh
 make machine-apply DEPLOY_TARGET=user@TARGET
@@ -179,7 +179,7 @@ Follow the separate apply job with `--apply`. A required reboot still needs
 a normal reboot and verification.
 The observer never submits, approves, resumes or rolls back a deployment.
 
-Compare cold and repeated plans for the same commit, then measure a single guest,
+Compare cold and repeated preparations for the same commit, then measure a single guest,
 multiple guests and a host update separately. Each observation saves controller
 timings and transfer evidence in `review.json` and the latest dom0 status during
 activation in `activation.json`. When a no-op reverifies the existing transaction,
@@ -219,20 +219,20 @@ checkouts and guest disks when the reviewed build matches this reference
 apart from personal store sources. A different host or unrelated topology
 change returns to ordinary planning.
 
-For a disposable trial, verify the initialized image after startup. Plan the
+For a disposable trial, verify the initialized image after startup. Prepare the
 unchanged checkout and check for empty `changed`, `stop` and `stage` lists
 and no host reboot. Leave that plan unapplied. Add one personal application
 and check that only its VM appears under `stage`, with `live_applications`
 enabled, no starts or stops and no host reboot. Check the plan's scope
 independently of the transfer statistics.
 
-Run full verification before planning and after apply. Check read-only status
-and source identity before applying. Repeating verification between plan and
-apply preserves the prepared plan when both journal copies agree on the
+Run full verification before `prepare` and after `apply`. Check read-only status
+and source identity before applying. Repeating verification between `prepare`
+and `apply` preserves the prepared plan when both journal copies agree on the
 completed generation and only the verification time changes. If the baseline
-changes, review it and replan.
+changes, review it and run `prepare` again.
 
-Submit the personal change for review. Follow each plan and apply with the
+Submit the personal change for review. Follow each `prepare` and `apply` with the
 observer above, adding `--live-applications --allow-reconcile` and one
 `--changed` argument per changed guest. Start observation before approval.
 Check the guest boot ID, `/run/current-system`, unchanged long-lived processes,

@@ -8,7 +8,7 @@ fn fixture() -> Result<(Candidate, Inventory)> {
         "job":{
             "profile":"qemu-lab",
             "nonce":"22222222-2222-2222-2222-222222222222",
-            "header":{"schema":"airlock.sys-ctrl-guest-request.v1","action":"machine-plan",
+            "header":{"schema":"airlock.sys-ctrl-guest-request.v1","action":"machine-prepare",
             "revision":"a".repeat(40),"lock_hash":"b".repeat(64),"archive_bytes":42}
         },
         "result":"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-release"
@@ -58,9 +58,9 @@ fn only_explicit_builds_accept_recipe_roots() -> Result<()> {
     let (mut candidate, mut paths) = fixture()?;
     let recipe: StorePath = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-test.drv".parse()?;
     for action in [
-        Action::GuestPlan,
+        Action::GuestPrepare,
         Action::GuestApply,
-        Action::MachinePlan,
+        Action::MachinePrepare,
         Action::MachineApply,
     ] {
         candidate.job.header.action = action;
@@ -123,7 +123,7 @@ fn guest_reuse_requires_the_same_source_target_profile_and_local_graph() -> Resu
     use super::super::{GuestResult, ReleaseProfile};
     let (candidate, inventory) = fixture()?;
     let mut header = candidate.job.header;
-    header.action = Action::GuestPlan;
+    header.action = Action::GuestPrepare;
     header.target = Some("usr-home".parse()?);
     let result = candidate.result;
     let saved = GuestResult {

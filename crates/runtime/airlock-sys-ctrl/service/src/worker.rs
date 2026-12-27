@@ -106,7 +106,7 @@ fn finish_preparation(
     released.map_err(|error| Error::Message(format!("preparation release failed: {error}")))?;
     let result = match completion {
         Completion::Built(value) => Outcome::Built(*value),
-        Completion::Planned(value) => Outcome::Planned(*value),
+        Completion::Prepared(value) => Outcome::Prepared(*value),
         Completion::HandedOff => {
             return require(
                 job.status() == JobStatus::DeploymentStarted && job.result().is_some(),
@@ -158,15 +158,15 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn plan_finishes_only_after_lease_acknowledgement() -> Result<()> {
+    fn preparation_finishes_only_after_lease_acknowledgement() -> Result<()> {
         let root = tempfile::tempdir()?;
         let store = StateStore::initialize(root.path())?;
-        let mut job = crate::fixtures::approved(crate::protocol::Action::MachinePlan)?;
+        let mut job = crate::fixtures::approved(crate::protocol::Action::MachinePrepare)?;
         let planned = || -> Result<Completion> {
             let plan = serde_json::from_value(
                 json!({"plan":airlock_machine_core::model::Plan::default()}),
             )?;
-            Ok(Completion::Planned(Box::new(plan)))
+            Ok(Completion::Prepared(Box::new(plan)))
         };
         let result = finish_preparation(&store, &mut job, planned(), || {
             Err(Error::Message("no acknowledgement".into()))
@@ -182,9 +182,12 @@ mod tests {
         )?;
         let snapshot = record.read()?;
         let saved = snapshot.value().unwrap();
-        assert_eq!(saved.status(), JobStatus::Planned);
+        assert_eq!(saved.status(), JobStatus::Prepared);
+        let wire = serde_json::to_value(saved)?;
+        assert_eq!(wire["status"], "prepared");
+        assert!(wire["result"]["plan"].is_object());
         assert!(saved.handoff().is_none());
-        assert!(matches!(saved.result(), Some(Outcome::Planned(_))));
+        assert!(matches!(saved.result(), Some(Outcome::Prepared(_))));
         Ok(())
     }
 

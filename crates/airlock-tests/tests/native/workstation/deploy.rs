@@ -2,11 +2,11 @@
 
 use super::*;
 
-/// Plan and apply import committed source; every normal operation then uses the reviewed machine command namespace.
+/// Prepare and apply import committed source. Every normal operation then uses the reviewed machine command namespace.
 #[test]
 fn reviewed_deployment_uses_machine_namespace() -> Result<()> {
     let fixture = Repository::new()?;
-    for action in ["plan", "apply", "status", "verify", "resume", "rollback"] {
+    for action in ["prepare", "apply", "status", "verify", "resume", "rollback"] {
         run(
             &mut fixture.command(&["deploy", action, "--target", "user@fixture"]),
             None,
@@ -44,14 +44,14 @@ fn invalid_deployment_requests_fail_before_side_effects() -> Result<()> {
     for (args, expected) in [
         (
             vec!["resume", "--update-coordinator"],
-            "requires guest activation",
+            "requires guest-prepare, guest-apply",
         ),
         (vec!["apply", "--host-repair"], "requires development-shell"),
         (
             vec!["status", "--host-repair", "--development-shell"],
             "requires development-shell",
         ),
-        (vec!["guest-plan"], "--receipt is required"),
+        (vec!["guest-prepare"], "--receipt is required"),
         (
             vec![
                 "guest-apply",

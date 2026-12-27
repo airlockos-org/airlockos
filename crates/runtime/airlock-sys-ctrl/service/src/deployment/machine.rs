@@ -72,7 +72,7 @@ pub(super) fn submit(
     )?;
     request.receipts = Some(receipts);
 
-    let (action, stage) = if grant.header().action.is_plan() {
+    let (action, stage) = if grant.header().action.is_prepare() {
         ("plan", "planning_machine")
     } else {
         ("apply", "submitting_deployment")

@@ -170,7 +170,7 @@ impl Receiver {
         let checked = self.checked(engine, &saved.candidate)?;
         ensure!(
             checked.plan == saved.plan && checked.state == saved.state,
-            "prepared candidate is stale; run machine-plan again"
+            "prepared candidate is stale; run airlock machine prepare again"
         );
         self.bind(header.review_authorization.as_ref(), &saved.candidate)?;
         let planned = PlannedDeployment::new(

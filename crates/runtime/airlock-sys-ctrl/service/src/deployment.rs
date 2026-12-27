@@ -36,7 +36,7 @@ pub(crate) enum Completion {
         /// Published build awaiting successful lease release.
         Box<BuiltRelease>,
     ),
-    Planned(
+    Prepared(
         /// Checked plan awaiting successful lease release.
         Box<PlannedDeployment<ControllerReport>>,
     ),

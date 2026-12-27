@@ -11,8 +11,8 @@ string_enum! {
         AwaitingApproval => "awaiting_approval",
         /// Approved work is evaluating, building or preparing its artifacts.
         Building => "building",
-        /// Planning completed; activation has not been requested by this outcome.
-        Planned => "planned",
+        /// Preparation completed and the plan is ready for review without activation.
+        Prepared => "prepared",
         /// The requested artifacts were built; this does not imply activation.
         Built => "built",
         /// Work was handed to the deployment worker; follow deployment status.
@@ -37,7 +37,7 @@ impl JobStatus {
     pub fn is_active(self) -> bool {
         match self {
             Self::Queued | Self::AwaitingApproval | Self::Building => true,
-            Self::Planned
+            Self::Prepared
             | Self::Built
             | Self::DeploymentStarted
             | Self::Rejected
@@ -64,8 +64,8 @@ string_enum! {
     pub enum ApprovedStatus ("approved job status") {
         /// Approved work is evaluating, building or preparing its artifacts.
         Building => "building",
-        /// Planning completed; activation has not been requested by this outcome.
-        Planned => "planned",
+        /// Preparation completed and the plan is ready for review without activation.
+        Prepared => "prepared",
         /// The requested artifacts were built; this does not imply activation.
         Built => "built",
         /// Work was handed to the deployment worker; follow deployment status.
@@ -108,7 +108,7 @@ impl From<ApprovedStatus> for JobStatus {
     fn from(value: ApprovedStatus) -> Self {
         match value {
             ApprovedStatus::Building => Self::Building,
-            ApprovedStatus::Planned => Self::Planned,
+            ApprovedStatus::Prepared => Self::Prepared,
             ApprovedStatus::Built => Self::Built,
             ApprovedStatus::DeploymentStarted => Self::DeploymentStarted,
             ApprovedStatus::ScopeExceeded => Self::ScopeExceeded,
@@ -156,7 +156,7 @@ impl TryFrom<JobStatus> for StopReason {
             JobStatus::Queued
             | JobStatus::AwaitingApproval
             | JobStatus::Building
-            | JobStatus::Planned
+            | JobStatus::Prepared
             | JobStatus::Built
             | JobStatus::DeploymentStarted => Err(Error::InvalidJob {
                 reason: "job status does not describe a stopped request",

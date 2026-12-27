@@ -142,7 +142,7 @@ fn transaction(
 }
 
 /// One replaceable entry per guest. Store no decisions, lease credentials or
-/// admission receipts. Planning and applying the same source share build work.
+/// admission receipts. Preparing and applying the same source share build work.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GuestResult {

@@ -120,7 +120,7 @@ fn validate_result(request: Option<&submission::Header>, status: ApprovedStatus)
     use submission::Action;
     let valid = match status {
         ApprovedStatus::Built => request.is_none_or(|r| r.action == Action::MachineBuild),
-        ApprovedStatus::Planned => request.is_none_or(|r| r.action.is_plan()),
+        ApprovedStatus::Prepared => request.is_none_or(|r| r.action.is_prepare()),
         ApprovedStatus::DeploymentStarted => request.is_none_or(|r| r.action.is_apply()),
         ApprovedStatus::Building
         | ApprovedStatus::StaleReview

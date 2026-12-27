@@ -83,7 +83,7 @@ impl<R: JobOutcome> TryFrom<JobWire<R>> for JobSnapshot<R> {
 
                 let status = match value.status {
                     JobStatus::Building => ApprovedStatus::Building,
-                    JobStatus::Planned => ApprovedStatus::Planned,
+                    JobStatus::Prepared => ApprovedStatus::Prepared,
                     JobStatus::Built => ApprovedStatus::Built,
                     JobStatus::DeploymentStarted => ApprovedStatus::DeploymentStarted,
                     JobStatus::ScopeExceeded => ApprovedStatus::ScopeExceeded,
@@ -114,7 +114,7 @@ impl<R: JobOutcome> TryFrom<JobWire<R>> for JobSnapshot<R> {
                     })?,
                 },
                 JobStatus::Building
-                | JobStatus::Planned
+                | JobStatus::Prepared
                 | JobStatus::Built
                 | JobStatus::DeploymentStarted => {
                     return Err(Error::InvalidJob {

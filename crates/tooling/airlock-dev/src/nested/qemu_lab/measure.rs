@@ -28,7 +28,7 @@ pub(super) struct Args {
     /// Expected committed machine source, independent of the running lab image.
     #[arg(long)]
     revision: GitRevision,
-    /// Require verified activation. By default require a plan-only request.
+    /// Require verified activation. By default require a prepare request.
     #[arg(long)]
     apply: bool,
     /// Allow declared VM configuration reconciliation, without allowing extra restarts.
@@ -222,7 +222,7 @@ struct Sample {
 
 /// The controller has a terminal handoff state, while dom0 can still be working.
 enum Follow {
-    /// Approval and planning are observed through usr-assistant.
+    /// Approval and preparation are observed through usr-assistant.
     Controller,
     /// Only the corresponding protected decision can complete this request.
     Dom0 {
@@ -253,7 +253,7 @@ impl Follow {
             if args.apply {
                 request.action.is_apply()
             } else {
-                request.action.is_plan()
+                request.action.is_prepare()
             },
             "unexpected request action"
         );
@@ -264,7 +264,9 @@ impl Follow {
         }
 
         match (status, job.result()) {
-            (JobStatus::Planned, Some(Outcome::Planned(result))) if request.action.is_plan() => {
+            (JobStatus::Prepared, Some(Outcome::Prepared(result)))
+                if request.action.is_prepare() =>
+            {
                 job.authorization_id()
                     .context("plan has no protected approval")?;
                 check_plan(result.plan(), args)?;

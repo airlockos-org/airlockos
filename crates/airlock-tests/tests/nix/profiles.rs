@@ -187,7 +187,13 @@ fn assistant_workspace_uses_existing_management_interfaces() -> Result<()> {
         );
     }
     includes(&report["intro"], "~/airlockos-machine");
-    for action in ["plan", "apply", "review-status", "status"] {
+    for action in [
+        "prepare",
+        "guest-prepare",
+        "apply",
+        "review-status",
+        "status",
+    ] {
         includes(
             &report["instructions"],
             &format!("airlock machine {action}"),

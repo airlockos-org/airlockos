@@ -28,13 +28,13 @@ use std::{
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 pub(crate) enum Operation {
     Build,
-    Plan,
+    Prepare,
     Apply,
     Status,
     Verify,
     Resume,
     Rollback,
-    GuestPlan,
+    GuestPrepare,
     GuestApply,
 }
 
@@ -42,19 +42,19 @@ impl Operation {
     fn name(self) -> &'static str {
         match self {
             Self::Build => "build",
-            Self::Plan => "plan",
+            Self::Prepare => "prepare",
             Self::Apply => "apply",
             Self::Status => "status",
             Self::Verify => "verify",
             Self::Resume => "resume",
             Self::Rollback => "rollback",
-            Self::GuestPlan => "guest-plan",
+            Self::GuestPrepare => "guest-prepare",
             Self::GuestApply => "guest-apply",
         }
     }
 
     fn guest(self) -> bool {
-        matches!(self, Self::GuestPlan | Self::GuestApply)
+        matches!(self, Self::GuestPrepare | Self::GuestApply)
     }
 }
 
@@ -148,20 +148,20 @@ fn route(args: &Args) -> Result<Route<'_>> {
     ensure!(
         !args.host_repair
             || (args.development_shell
-                && matches!(action, Operation::Plan | Operation::Apply)
+                && matches!(action, Operation::Prepare | Operation::Apply)
                 && args.profile == Profile::UsbLab),
-        "--host-repair requires development-shell plan/apply for usb-lab"
+        "--host-repair requires development-shell prepare/apply for usb-lab"
     );
     ensure!(
         !action.guest() || args.receipt.is_some(),
-        "--receipt is required for guest activation"
+        "--receipt is required for guest-prepare or guest-apply"
     );
     ensure!(
         !args.update_coordinator
             || action.guest()
             || (args.development_shell
                 && matches!(action, Operation::Resume | Operation::Rollback)),
-        "--update-coordinator requires guest activation or development-shell resume/rollback"
+        "--update-coordinator requires guest-prepare, guest-apply or development-shell resume/rollback"
     );
     ensure!(
         args.profile != Profile::UsbGuiLab || action == Operation::Build || args.development_shell,
@@ -170,7 +170,7 @@ fn route(args: &Args) -> Result<Route<'_>> {
     if let Some(path) = args.receipt.as_deref() {
         ensure!(
             action.guest(),
-            "--receipt is only valid for guest activation"
+            "--receipt is only valid for guest-prepare or guest-apply"
         );
         transfer::validate_receipt_path(path)?;
     }
@@ -183,17 +183,17 @@ fn route(args: &Args) -> Result<Route<'_>> {
     }
     let target = args.target.as_deref().context("--target is required")?;
     Ok(match action {
-        Operation::GuestPlan | Operation::GuestApply => {
+        Operation::GuestPrepare | Operation::GuestApply => {
             Route::Guest(target, args.receipt.as_deref().context("missing receipt")?)
         }
         _ if !args.development_shell => Route::Reviewed(target),
-        Operation::Plan | Operation::Apply => Route::Release(target),
+        Operation::Prepare | Operation::Apply => Route::Release(target),
         _ => Route::Coordinator(target),
     })
 }
 
 fn reviewed(root: &Path, target: &str, action: Operation) -> Result<u8> {
-    if matches!(action, Operation::Plan | Operation::Apply) {
+    if matches!(action, Operation::Prepare | Operation::Apply) {
         source::push(root, target, None, None)?;
     }
     let remote = std::env::var("AIRLOCK_DEPLOY_REMOTE_CLIENT").unwrap_or_else(|_| "airlock".into());
@@ -232,7 +232,7 @@ fn guest_command(
     let path = transfer::install_receipt(session, &receipt)?;
     let preview = session.command(&[&engine, "guest-plan", &path])?;
     println!("{preview}");
-    if action == Operation::GuestPlan
+    if action == Operation::GuestPrepare
         || !confirm("Activate this admitted VM generation (restarts affected VMs)?")?
     {
         return Ok(None);
@@ -275,7 +275,7 @@ fn release_command(
     build.verify(&manifest, args.profile)?;
     let engine = manifest.coordinator.as_str();
     println!("{}", session.command(&[engine, "plan", release])?);
-    if action == Operation::Plan
+    if action == Operation::Prepare
         || !confirm("Apply this whole-machine release (may disconnect desktop and SSH)?")?
     {
         return Ok(None);

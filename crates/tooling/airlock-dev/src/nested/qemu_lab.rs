@@ -59,7 +59,7 @@ enum Action {
     },
     /// Discard a stopped instance's writable disk and firmware; retain its logs and image.
     Reset,
-    /// Follow an existing reviewed plan or apply and check its effects without submitting changes.
+    /// Observe an existing prepare or apply request and check its effects without submitting changes.
     Measure(measure::Args),
     /// Connect to this instance's recorded loopback SSH endpoint.
     Ssh {

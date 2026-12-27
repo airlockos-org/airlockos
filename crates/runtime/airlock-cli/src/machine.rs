@@ -36,12 +36,12 @@ struct Arguments {
 enum MachineCommand {
     /// Submit committed source for approval and build without activation.
     Build(Source),
-    /// Submit committed source for approval and compute a whole-machine plan.
-    Plan(Source),
+    /// Submit committed source for approval and prepare a machine plan without activation.
+    Prepare(Source),
     /// Submit committed source for approval and deployment.
     Apply(Source),
-    /// Review and plan a change to one guest.
-    GuestPlan(Guest),
+    /// Prepare a change to one guest for review without activation.
+    GuestPrepare(Guest),
     /// Review and deploy a change to one guest.
     GuestApply(Guest),
     /// Read the recorded human decision and current worker status.
@@ -148,14 +148,14 @@ fn run(command: MachineCommand) -> Result<u8> {
         MachineCommand::Build(source) => {
             return client::source(Action::MachineBuild, None, source.repo);
         }
-        MachineCommand::Plan(source) => {
-            return client::source(Action::MachinePlan, None, source.repo);
+        MachineCommand::Prepare(source) => {
+            return client::source(Action::MachinePrepare, None, source.repo);
         }
         MachineCommand::Apply(source) => {
             return client::source(Action::MachineApply, None, source.repo);
         }
-        MachineCommand::GuestPlan(guest) => {
-            return client::source(Action::GuestPlan, Some(guest.target), guest.source.repo);
+        MachineCommand::GuestPrepare(guest) => {
+            return client::source(Action::GuestPrepare, Some(guest.target), guest.source.repo);
         }
         MachineCommand::GuestApply(guest) => {
             return client::source(Action::GuestApply, Some(guest.target), guest.source.repo);

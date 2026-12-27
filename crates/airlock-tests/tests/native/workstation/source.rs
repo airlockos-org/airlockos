@@ -430,7 +430,7 @@ fn host_repair_preserves_recorded_image_source() -> Result<()> {
     run(
         &mut fixture.command(&[
             "deploy",
-            "plan",
+            "prepare",
             "--target",
             "fixture",
             "--development-shell",

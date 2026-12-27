@@ -124,7 +124,7 @@ fn cli_help_and_invalid_requests_have_no_runtime_side_effects() -> Result<()> {
             "--input-system",
             RELEASE,
         ],
-        vec!["machine", "guest-plan", "--target", "dom0"],
+        vec!["machine", "guest-prepare", "--target", "dom0"],
         vec!["machine", "review-status", "--request-id", "invalid"],
         vec!["machine", "status", "--before-expiry"],
         vec![
@@ -276,9 +276,9 @@ fn cli_source_submission_uploads_committed_provenance_and_preserves_decisions() 
     let source = cli.source()?;
     for (action, options, wire) in [
         ("build", vec![], "machine-build"),
-        ("plan", vec![], "machine-plan"),
+        ("prepare", vec![], "machine-prepare"),
         ("apply", vec![], "machine-apply"),
-        ("guest-plan", vec!["--target", "usr-home"], "plan"),
+        ("guest-prepare", vec!["--target", "usr-home"], "prepare"),
         ("guest-apply", vec!["--target", "usr-home"], "apply"),
     ] {
         let mut arguments = vec!["machine", action, "--repo", source.to_str().unwrap()];
@@ -307,8 +307,8 @@ fn cli_source_submission_uploads_committed_provenance_and_preserves_decisions() 
             assert_eq!(record["manifest"][field], record["request"][field]);
         }
     }
-    common::run(&mut cli.command(&["machine", "plan"]), None)?.checked()?;
-    assert_eq!(cli.request()?["request"]["action"], "machine-plan");
+    common::run(&mut cli.command(&["machine", "prepare"]), None)?.checked()?;
+    assert_eq!(cli.request()?["request"]["action"], "machine-prepare");
     for exit in [20, 21, 22, 23, 24] {
         assert_eq!(
             common::run(
@@ -324,7 +324,7 @@ fn cli_source_submission_uploads_committed_provenance_and_preserves_decisions() 
     fs::remove_file(cli.path("rpc.json"))?;
     fs::write(source.join("flake.lock"), "changed\n")?;
     let result = common::run(
-        &mut cli.command(&["machine", "plan", "--repo", source.to_str().unwrap()]),
+        &mut cli.command(&["machine", "prepare", "--repo", source.to_str().unwrap()]),
         None,
     )?;
     assert_eq!(result.status.code(), Some(1));

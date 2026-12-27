@@ -1,4 +1,4 @@
-//! The sole plan/apply boundary. Every apply crosses the same durable
+//! The sole prepare/apply boundary. Every apply crosses the same durable
 //! uncertainty marker, whether sent as JSON or streamed with store objects.
 use super::{Completion, transport};
 use crate::{Error, Result, protocol::Action, records, require, review::Grant};
@@ -34,9 +34,9 @@ pub(super) enum Request<'a> {
 impl Request<'_> {
     fn service(&self, action: Action) -> Result<&'static str> {
         match (self, action) {
-            (Self::Guest(_), Action::GuestPlan) => Ok("airlock.Ctrl.GuestPlan"),
+            (Self::Guest(_), Action::GuestPrepare) => Ok("airlock.Ctrl.GuestPlan"),
             (Self::Guest(_), Action::GuestApply) => Ok("airlock.Ctrl.GuestApply"),
-            (Self::Settings(_) | Self::Machine(_), Action::MachinePlan) => {
+            (Self::Settings(_) | Self::Machine(_), Action::MachinePrepare) => {
                 Ok("airlock.Ctrl.MachinePlan")
             }
             (Self::Settings(_) | Self::Machine(_), Action::MachineApply) => {
@@ -84,14 +84,14 @@ impl Dispatch<'_> {
         let action = grant.header().action;
         let service = request.service(action)?;
         grant.check(lock)?;
-        if action.is_plan() {
+        if action.is_prepare() {
             let mut planned: PlannedDeployment<ControllerReport> = request.send(service)?;
             grant.check_plan(planned.plan())?;
             enrich(planned.report_mut())?;
             if let Some(name) = copy {
                 records::save(self.store, name, &planned)?;
             }
-            return Ok(Completion::Planned(Box::new(planned)));
+            return Ok(Completion::Prepared(Box::new(planned)));
         }
 
         self.apply(

@@ -17,14 +17,14 @@ string_enum! {
 string_enum! {
     /// Work requested from sys-ctrl; authorization is checked separately in dom0.
     pub enum Action ("submission action") {
-        /// Prepare a guest-only plan without activation.
-        GuestPlan => "plan",
+        /// Prepare a guest change and return its plan without activation.
+        GuestPrepare => "prepare",
         /// Prepare and submit a guest-only activation.
         GuestApply => "apply",
         /// Build machine release artifacts without activating them.
         MachineBuild => "machine-build",
-        /// Prepare a whole-machine plan without activation.
-        MachinePlan => "machine-plan",
+        /// Prepare a machine change and return its plan without activation.
+        MachinePrepare => "machine-prepare",
         /// Prepare and submit a whole-machine activation.
         MachineApply => "machine-apply",
     }
@@ -35,13 +35,13 @@ impl Action {
     pub fn is_machine(self) -> bool {
         matches!(
             self,
-            Self::MachineBuild | Self::MachinePlan | Self::MachineApply
+            Self::MachineBuild | Self::MachinePrepare | Self::MachineApply
         )
     }
 
     /// Return whether the requested action computes effects without activation.
-    pub fn is_plan(self) -> bool {
-        matches!(self, Self::GuestPlan | Self::MachinePlan)
+    pub fn is_prepare(self) -> bool {
+        matches!(self, Self::GuestPrepare | Self::MachinePrepare)
     }
 
     /// Return whether the requested action prepares and submits activation.

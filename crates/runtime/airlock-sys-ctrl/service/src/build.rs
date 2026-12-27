@@ -115,7 +115,7 @@ pub(crate) fn machine(
     grant.check(lock)?;
 
     let start = Instant::now();
-    // A plan or apply retains the runtime release only. Build-only also
+    // A prepare or apply request retains the runtime release only. Build-only also
     // requires the derivation graph for publishing reusable inputs.
     let build_name = name(
         grant,

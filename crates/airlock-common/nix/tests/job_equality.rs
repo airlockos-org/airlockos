@@ -94,12 +94,12 @@ fn saved_job_metadata_keeps_wire_fields_and_extension_data() -> Result<(), serde
     Ok(())
 }
 
-/// A plan cannot finish with a build receipt, on disk or in a running worker.
+/// Preparation cannot finish with a build receipt, on disk or in a running worker.
 #[cfg(feature = "job-writer")]
 #[test]
 fn reject_cross_action_results_and_terminal_rewrites() -> Result<(), Box<dyn std::error::Error>> {
     let request = json!({
-        "schema": "airlock.sys-ctrl-guest-request.v1", "action": "machine-plan",
+        "schema": "airlock.sys-ctrl-guest-request.v1", "action": "machine-prepare",
         "revision": "a".repeat(40), "lock_hash": "b".repeat(64), "archive_bytes": 42,
     });
     let mut job = JobSnapshot::queued("1".repeat(32).parse()?);
