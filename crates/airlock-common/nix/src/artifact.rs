@@ -295,6 +295,9 @@ impl Source {
                     references: info.references,
                     nar_hash: info.nar_hash,
                     nar_size: info.size.nar_size,
+                    signature: declared
+                        .and_then(|_| protocol::binary_signature(info.signatures.as_deref()))
+                        .map(str::to_owned),
                     extensions: BTreeMap::new(),
                 },
                 tree_hash: None,

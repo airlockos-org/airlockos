@@ -154,9 +154,26 @@ pub struct ObjectIdentity {
     pub nar_hash: String,
     /// Canonical NAR size used to verify the registration.
     pub nar_size: u64,
+    /// Optional binary cache signature claim, bound to both transfer messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
     /// Additional attributes that must be identical in both manifests.
     #[serde(flatten)]
     pub extensions: BTreeMap<String, Value>,
+}
+
+/// Keep only the fixed upstream signing name and a single encoded Ed25519 signature.
+/// This is a line-encoding check. Only Nix can authenticate a claim.
+pub fn binary_signature(signatures: Option<&[String]>) -> Option<&str> {
+    signatures?.iter().map(String::as_str).find(|s| {
+        s.strip_prefix("cache.nixos.org-1:").is_some_and(|value| {
+            value.len() == 88
+                && value.ends_with("==")
+                && value.as_bytes()[..86]
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+        })
+    })
 }
 
 impl Manifest<'_> {

@@ -80,4 +80,7 @@ pub struct NarMetadata {
     pub references: Vec<StorePath>,
     /// NAR digest as encoded by Nix.
     pub nar_hash: String,
+    /// Signature claims, never treated as proof until Nix verifies the signed identity.
+    #[serde(default)]
+    pub signatures: Option<Vec<String>>,
 }

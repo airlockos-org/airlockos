@@ -101,6 +101,9 @@ pub(crate) struct GenerationDetails {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) registration_sha256: Option<airlock_nix_core::identity::FileHash>,
+    /// Newly received application binaries, eligible for verification only after selection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) binaries: Vec<crate::worker::binaries::Binary>,
     /// Separate root image selection, absent for manifests with no root record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) root: Option<GenerationRoot>,

@@ -130,7 +130,7 @@ impl<'a> Checked<'a> {
         root::install(root, &fragment.path, descriptor).map(Some)
     }
 
-    fn origin(&self, root: &Path) -> Result<crate::admission::Origin<'_>> {
+    fn origin(&self, root: &Path, approved_by: &str) -> Result<crate::admission::Origin<'_>> {
         let objects = &self.objects;
         let reused = &self.pins.objects;
         let fragments = self.fragments;
@@ -168,6 +168,14 @@ impl<'a> Checked<'a> {
 
         let header = &self.manifest.identity;
         Ok(crate::admission::Origin::Transfer {
+            binaries: if approved_by == "sys-ctrl"
+                && crate::applications::personal(&crate::runtime_namespace(
+                    header.source.domain.as_str(),
+                )) {
+                crate::worker::binaries::candidates(objects, &existing)
+            } else {
+                Vec::new()
+            },
             groups,
             existing,
             provenance: GenerationProvenance {
@@ -180,7 +188,7 @@ impl<'a> Checked<'a> {
     }
 
     fn publish(&self, root: &Path, domain: &str, approved_by: &str) -> Result<AdmissionReceipt> {
-        let origin = self.origin(root)?;
+        let origin = self.origin(root, approved_by)?;
         let root_image = self.install_root(root)?;
         let namespace = crate::runtime_namespace(domain);
         let objects = &self.objects;

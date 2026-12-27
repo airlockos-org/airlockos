@@ -15,6 +15,8 @@ use airlock_nix_core::{
 use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
 
+pub(crate) mod binaries;
+
 const VOLUME: &str = "disposable-worker";
 
 /// Supply a build hint without changing selection or conferring admission authority.
@@ -49,6 +51,7 @@ pub fn retained_root(guest: &GuestName) -> Result<Option<RetainedRoot>> {
 pub fn attach(record: impl FnOnce(GenerationId) -> Result<()>) -> Result<[PathBuf; 2]> {
     let pool = LockedPool::open(host::POOL.into())?;
     let root = pool.root();
+    binaries::warm(root)?;
     let (_, descriptor) = builder::volume_configs(root, root, "airlock-closure", "sys-ctrl")?
         .context("builder base missing")?;
     let generation = descriptor.identity.generation;

@@ -127,6 +127,7 @@ mod tests {
                 references: Vec::new(),
                 nar_hash: String::new(),
                 nar_size: 0,
+                signature: None,
                 extensions: Default::default(),
             },
             tree_hash: None,

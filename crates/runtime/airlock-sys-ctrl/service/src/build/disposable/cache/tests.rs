@@ -18,6 +18,7 @@ fn fixture() -> Result<(Candidate, Inventory)> {
         nar_size: 3,
         references: BTreeSet::new(),
         deriver: None,
+        signatures: None,
     };
     let inventory = BTreeMap::from([(candidate.result.clone(), object)]);
     Ok((candidate, inventory))
@@ -155,5 +156,28 @@ fn guest_reuse_requires_the_same_source_target_profile_and_local_graph() -> Resu
         saved.imported.fingerprint,
         Imported::fingerprint(&result, &modified)?
     );
+    Ok(())
+}
+
+#[test]
+fn signature_claims_cannot_inject_cache_fields() -> Result<()> {
+    let (candidate, inventory) = fixture()?;
+    let mut object = inventory[&candidate.result].clone();
+    let signature = format!("cache.nixos.org-1:{body}==", body = "A".repeat(86));
+    for (claim, expected) in [
+        (format!("{signature}\nURL: other"), false),
+        (signature, true),
+    ] {
+        let cache = tempfile::tempdir()?;
+        object.signatures = Some(vec![claim]);
+        stage(cache.path(), &candidate.result, &object, &mut &b"nar"[..])?;
+        let info = fs::read_to_string(
+            cache
+                .path()
+                .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.narinfo"),
+        )?;
+        assert_eq!(info.contains("Sig: "), expected);
+        assert!(!info.contains("other"));
+    }
     Ok(())
 }

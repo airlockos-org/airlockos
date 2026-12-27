@@ -67,6 +67,35 @@ pub(crate) fn verify(
     ))
 }
 
+/// Authenticate the exact NAR identities in a private metadata-only cache. This
+/// command cannot fetch content. The controller has measured the received NARs.
+pub(crate) fn verify_signatures<'a>(
+    cache: &Path,
+    paths: impl Iterator<Item = &'a str>,
+) -> Result<()> {
+    let uri = format!(
+        "file://{path}",
+        path = cache.to_str().context("invalid cache directory")?
+    );
+    let mut args = vec![
+        "--extra-experimental-features",
+        "nix-command",
+        "store",
+        "verify",
+        "--offline",
+        "--store",
+        &uri,
+        "--no-contents",
+        "--sigs-needed",
+        "1",
+    ];
+    for path in paths {
+        args.push(path);
+    }
+    timed_command("nix", &args, None, std::time::Duration::from_secs(30))?;
+    Ok(())
+}
+
 fn erofs(args: &[&str]) -> Result<()> {
     timed_command(&tool("mkfs.erofs", "AIRLOCK_MKFS_EROFS"), args, None, BULK)?;
     Ok(())

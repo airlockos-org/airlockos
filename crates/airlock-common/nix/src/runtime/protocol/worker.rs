@@ -110,6 +110,9 @@ pub struct Object {
     pub references: std::collections::BTreeSet<StorePath>,
     /// Recipe retained when exporting build inputs.
     pub deriver: Option<StorePath>,
+    /// Cache signatures accompanying locally measured NARs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signatures: Option<Vec<String>>,
 }
 
 /// Deterministic object order is also the byte order in the response.

@@ -249,6 +249,11 @@ NarHash: sha256:{measured:x}
 NarSize: {size}
 References: {references}"
     )?;
+    if let Some(signature) =
+        airlock_nix_core::artifact::protocol::binary_signature(object.signatures.as_deref())
+    {
+        writeln!(metadata, "Sig: {signature}")?;
+    }
     if let Some(deriver) = &object.deriver {
         writeln!(metadata, "Deriver: {}", basename(deriver))?;
     }

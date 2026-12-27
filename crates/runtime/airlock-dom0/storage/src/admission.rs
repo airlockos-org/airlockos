@@ -86,6 +86,8 @@ pub(super) enum Origin<'a> {
         groups: BTreeMap<&'a Path, Vec<ReceivedFragment<'a>>>,
         /// Previously published objects matched by tree identity.
         existing: BTreeSet<String>,
+        /// Untrusted cache claims bound to newly transferred application objects.
+        binaries: Vec<crate::worker::binaries::Binary>,
         /// Reviewed source revision and transfer schema.
         provenance: GenerationProvenance,
     },
@@ -214,12 +216,16 @@ impl Validated<'_> {
             None
         };
 
-        let provenance = match self.origin {
-            Origin::Transfer { provenance, .. } => {
+        let (provenance, binaries) = match self.origin {
+            Origin::Transfer {
+                provenance,
+                binaries,
+                ..
+            } => {
                 store.observations.image_created = Some(Some(created));
                 store.observations.preparation = Some(Some(preparation.clone()));
                 failpoint("artifact-before-generation-commit")?;
-                Some(provenance)
+                (Some(provenance), binaries)
             }
             Origin::Local { boot, .. } => {
                 if let Some(plan) = boot {
@@ -233,11 +239,12 @@ impl Validated<'_> {
                     )?;
                     failpoint("host-after-registration")?;
                 }
-                None
+                (None, Vec::new())
             }
         };
 
         let details = GenerationDetails {
+            binaries,
             registration_sha256,
             root: Some(GenerationRoot {
                 source: Some(self.root_source.into()),
