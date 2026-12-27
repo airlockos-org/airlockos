@@ -280,6 +280,11 @@ impl Source {
                 );
             }
         }
+        // Both machine and single-guest deployments can seed the builder.
+        // How the boot disk was identified is independent of package signatures.
+        // Dom0 decides which newly admitted claims to verify after selection.
+        let application_claims =
+            incremental && build_paths.is_none() && paths.iter().any(StorePath::is_applications);
         let mut objects = Vec::new();
         for path in paths {
             let info = info
@@ -295,9 +300,11 @@ impl Source {
                     references: info.references,
                     nar_hash: info.nar_hash,
                     nar_size: info.size.nar_size,
-                    signature: declared
-                        .and_then(|_| protocol::binary_signature(info.signatures.as_deref()))
-                        .map(str::to_owned),
+                    signature: if application_claims {
+                        protocol::binary_signature(info.signatures.as_deref()).map(str::to_owned)
+                    } else {
+                        None
+                    },
                     extensions: BTreeMap::new(),
                 },
                 tree_hash: None,
@@ -683,4 +690,84 @@ enum Transfer<'a> {
         /// Nix registration bytes checked against the protected request.
         registration: &'a str,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn application_claims_survive_both_guest_inventory_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let disk = dir.path().join("root.img");
+        let mut bytes = vec![0; 65536];
+        bytes[1080..1082].copy_from_slice(&[0x53, 0xef]);
+        fs::write(&disk, bytes)?;
+        let root = encode_root(&disk, None)?;
+
+        let system = format!("/nix/store/{}-system", "a".repeat(32));
+        let profile = format!(
+            "/nix/store/{}-{}",
+            "b".repeat(32),
+            crate::store_path::APPLICATIONS
+        );
+        let app = format!("/nix/store/{}-app", "c".repeat(32));
+        let signature = format!("cache.nixos.org-1:{}==", "A".repeat(86));
+        let paths = dir.path().join("store-paths");
+        fs::write(&paths, format!("{profile}\n{app}\n"))?;
+        let source = Source {
+            domain: "usr-home".into(),
+            system: system.clone(),
+            closure_source: paths.display().to_string(),
+            root_source: disk.display().to_string(),
+            kernel_name: "kernel".into(),
+            source_revision: "a".repeat(40),
+            lock_hash: "b".repeat(64),
+            physical_store_root: dir.path().into(),
+            nix: String::new(),
+            nix_store: None,
+            path_info: Some(serde_json::from_value(json!({
+                (system): {"narSize":1, "narHash":"system", "references":[]},
+                (profile): {"narSize":2, "narHash":"profile", "references":[app]},
+                (app.clone()): {"narSize":3, "narHash":"app", "references":[],
+                    "signatures":["cache.nixos.org-1:invalid", signature]}
+            }))?),
+        };
+        let guest = source.inventory_paths(true, None, Some(&root))?;
+        let machine = source.inventory_paths(true, None, None)?;
+        assert_eq!(
+            serde_json::to_value(&machine)?,
+            serde_json::to_value(&guest)?
+        );
+        let claims = machine
+            .objects
+            .iter()
+            .filter_map(|o| {
+                o.identity
+                    .signature
+                    .as_deref()
+                    .map(|s| (o.identity.path.as_str(), s))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(claims, [(app.as_str(), signature.as_str())]);
+
+        let build = machine
+            .objects
+            .iter()
+            .map(|o| (o.identity.path.clone(), o.identity.nar_size))
+            .collect();
+        for inventory in [
+            source.inventory_paths(true, Some(&build), None)?,
+            source.inventory_paths(false, None, None)?,
+        ] {
+            assert!(
+                inventory
+                    .objects
+                    .iter()
+                    .all(|o| o.identity.signature.is_none())
+            );
+        }
+        Ok(())
+    }
 }
