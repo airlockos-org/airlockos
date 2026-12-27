@@ -86,11 +86,11 @@ make machine-plan DEPLOY_TARGET=user@TARGET
 ```
 
 Use the installed `airlock machine guest-plan --target VM` and
-`guest-apply --target VM` path for a software change confined to one declared
-Linux VM. It builds that guest's artifacts and retains the remaining machine
-baseline. Use whole-machine planning for topology, routing, host or policy
-changes, and changes that must activate together across VMs. Source approval
-still precedes either build path.
+`guest-apply --target VM` path for a software change confined to one supported
+guest, such as `usr-home`. It builds that guest's artifacts and retains the
+remaining machine baseline. The lab's `usr-work` requires whole-machine planning.
+Use that path also for topology, routing, host or policy changes and changes
+that must activate together across VMs. Source approval precedes either build.
 
 Guest plans and applies transfer the runtime closure. Only an explicit machine
 build publishes compilation inputs. When the selected guest, system, kernel
@@ -211,6 +211,10 @@ operation. Recovery cannot silently broaden an approved live plan.
 
 For a disposable trial, verify the baseline after startup. Use a normal
 whole-machine deployment first to establish a controller-admitted baseline.
+Guest-only deployments can leave other VMs on image-generated store
+descriptors. The first whole-machine plan can then include additional guest
+changes and a host reboot even when every application object is reused.
+Check the plan's scope independently of the transfer statistics.
 Run full verification before planning and after apply. Check read-only status
 and source identity before applying. Repeating verification between plan and
 apply preserves the prepared plan when both journal copies agree on the
