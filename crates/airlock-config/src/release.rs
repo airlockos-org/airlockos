@@ -172,7 +172,9 @@ fn host_graph(context: &ModuleContext, topology: &NixValue) -> NixValue {
         NixValue::function(|domain| {
             let backend = domain.clone().select("backend");
             let store = backend.clone().select("store");
-            let personal = name.clone().equals("usr-home").or(name.clone().equals("usr-work"));
+            let personal = NixValue::builtin("elem").call(name.clone()).call(
+                NixValue::list(airlock_machine_core::model::APPLICATION_GUESTS.map(Into::into)),
+            );
             NixValue::if_else(personal.and(is_closure(&domain)), domain.clone().merge_attrs(nix_record! {
                 "backend": backend.merge_attrs(nix_record! {
                     "store": store.merge_attrs(nix_record! { "source": selection.clone().to_text() }),

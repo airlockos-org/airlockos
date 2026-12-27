@@ -415,7 +415,7 @@ pub(super) fn application_profile(
     source: &SourceIdentity,
 ) -> Result<StorePath> {
     ensure!(
-        matches!(target.as_str(), "usr-home" | "usr-work"),
+        airlock_machine_core::model::APPLICATION_GUESTS.contains(&target.as_str()),
         "expected a personal VM"
     );
     let prefix = match profile {

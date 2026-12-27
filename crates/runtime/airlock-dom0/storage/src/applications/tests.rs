@@ -164,3 +164,18 @@ fn repeated_upgrades_are_bounded_and_preserve_old_readers() -> Result<()> {
     assert!(s.validate(domain).is_err());
     Ok(())
 }
+
+#[test]
+fn eligibility_is_scoped_to_exact_personal_runtime_namespaces() {
+    for guest in airlock_machine_core::model::APPLICATION_GUESTS {
+        assert!(personal(&crate::runtime_namespace(guest)));
+        assert!(!personal(guest));
+    }
+    for domain in [
+        "sys-ctrl-runtime-store",
+        "usr-home-runtime-store-extra",
+        "shared-build-store",
+    ] {
+        assert!(!personal(domain));
+    }
+}

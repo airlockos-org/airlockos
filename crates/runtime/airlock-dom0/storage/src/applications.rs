@@ -68,7 +68,9 @@ fn host_boot() -> Result<BootId> {
 /// Restrict resolution to runtime pairs in personal VMs. Other Qubes pools
 /// and builder or scratch volumes cannot redirect through this record.
 pub fn personal(domain: &str) -> bool {
-    matches!(domain, "usr-home-runtime-store" | "usr-work-runtime-store")
+    airlock_machine_core::model::APPLICATION_GUESTS
+        .iter()
+        .any(|guest| crate::runtime_namespace(guest) == domain)
 }
 
 impl Session {

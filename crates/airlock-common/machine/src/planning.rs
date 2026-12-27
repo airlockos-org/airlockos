@@ -99,7 +99,7 @@ pub fn applications(old: &Topology, new: &Topology, running: &BTreeSet<GuestName
         if prior == next {
             continue;
         }
-        if !matches!(name.as_str(), "usr-home" | "usr-work") || !running.contains(name) {
+        if !APPLICATION_GUESTS.contains(&name.as_str()) || !running.contains(name) {
             return None;
         }
         let GuestBackend::Nixos(linux) = &mut prior.backend.guest else {

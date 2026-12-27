@@ -82,7 +82,9 @@ fn change(name: &GuestName, old: Option<&Module>, new: Option<&Module>) -> Chang
     }
     let empty = Module::empty();
     let (old, new) = (old.unwrap_or(&empty), new.unwrap_or(&empty));
-    if matches!(name.as_str(), "usr-home" | "usr-work") && old.system == new.system {
+    if airlock_machine_core::model::APPLICATION_GUESTS.contains(&name.as_str())
+        && old.system == new.system
+    {
         return Change::Profile;
     }
     Change::System

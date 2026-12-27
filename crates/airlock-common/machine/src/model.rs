@@ -9,6 +9,10 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Guests eligible for independently selected application profiles.
+/// Admission, live activation and disk reuse still require their own evidence.
+pub const APPLICATION_GUESTS: [&str; 2] = ["usr-home", "usr-work"];
+
 /// Read-only Xen pairs retained until the personal VM stops, including on rollback.
 pub const APPLICATION_DISKS: [(&str, &str); 4] = [
     ("xvdg", "xvdh"),

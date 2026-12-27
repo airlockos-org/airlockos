@@ -16,8 +16,6 @@ struct Reference {
     topology: Value,
 }
 
-const PERSONAL: [&str; 2] = ["usr-home", "usr-work"];
-
 fn store(name: &str) -> String {
     format!("/domains/{name}/backend/store/source")
 }
@@ -26,7 +24,7 @@ fn store(name: &str) -> String {
 /// below. Replacing existing strings cannot hide a missing or malformed field.
 fn same_configuration(reference: &Value, candidate: &Value) -> bool {
     let mut projected = candidate.clone();
-    for name in PERSONAL {
+    for name in airlock_machine_core::model::APPLICATION_GUESTS {
         let path = store(name);
         if let (Some(original), Some(actual)) =
             (reference.pointer(&path), projected.pointer_mut(&path))
@@ -83,7 +81,7 @@ impl Coordinator {
         }
 
         let mut topology = image.topology_document().clone();
-        for name in PERSONAL {
+        for name in airlock_machine_core::model::APPLICATION_GUESTS {
             let path = store(name);
             let Some(source) = raw.pointer(&path) else {
                 continue;

@@ -120,7 +120,7 @@ fn complete(outputs: &mut Objects, base: &BTreeSet<&str>) {
 
 fn selected(root: &Path) -> Result<Objects> {
     let mut outputs = Objects::new();
-    for guest in ["usr-home", "usr-work"] {
+    for guest in airlock_machine_core::model::APPLICATION_GUESTS {
         let domain = crate::runtime_namespace(guest);
         let Some(generation) = records::current(root, &domain)? else {
             continue;
