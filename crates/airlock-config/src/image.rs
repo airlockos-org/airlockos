@@ -86,10 +86,14 @@ pub(crate) fn deployment_reference(
         }))
         .call(entries);
     let release = machine
+        .clone()
         .select("airlock.assembleComponentRelease")
         .call(nix_record! {
-            "guests": guests, "profile": profile, "evidence": NixValue::null(),
+            "guests": guests.clone(), "profile": profile, "evidence": NixValue::null(),
         });
+    let seed = machine.select("airlock.evaluationSeed").call(nix_record! {
+        "guests": guests, "release": release.clone(), "profile": profile,
+    });
     let reference = release.bind(|release| {
         nix_record! {
             "host": release.clone().select("manifest.host"),
@@ -98,6 +102,7 @@ pub(crate) fn deployment_reference(
         }
     });
     nix_record! {
+        "system": nix_record! { "build": nix_record! { "airlockEvaluationSeed": seed } },
         "environment": nix_record! {
             "etc": nix_record! {
                 "airlock/deployment-reference.json": nix_record! {

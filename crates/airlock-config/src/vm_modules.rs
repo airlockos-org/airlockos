@@ -75,7 +75,7 @@ pub(crate) fn for_guest(inputs: &Inputs, vm: &VmSnapshot) -> Vec<NixValue> {
 }
 
 /// Import the VM's optional user module through ordinary NixOS module merging.
-/// The path remains a Nix input: Rust never reads or embeds the module contents.
+/// Rust may classify dependencies, but Nix alone evaluates the module contents.
 pub(crate) fn user_configuration(inputs: &Inputs, name: &str) -> NixValue {
     let directory = inputs.user_modules_directory();
     let path = directory

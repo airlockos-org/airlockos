@@ -16,6 +16,8 @@ mod crates;
 
 mod machine;
 
+mod inputs;
+
 mod packaged;
 
 mod source;

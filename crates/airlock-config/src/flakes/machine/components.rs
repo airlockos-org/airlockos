@@ -79,7 +79,7 @@ pub(super) fn guest(build: &Build, assembly: &NixValue) -> NixValue {
                 .call(extra),
         );
         let entry = NixValue::builtin("getAttr").call(name).call(entries);
-        entry.bind(|entry| {
+        entry.bind(|entry| super::incremental::canonical_guest(build, entry)).bind(|entry| {
             let hermit = entry.clone().attr_or("backendType", "nix-closure").equals("hermit");
             let domain = crate::assembly::materialize(entry.clone(), &nix_record! {}, "");
             let body = nix_record! {
@@ -97,7 +97,12 @@ pub(super) fn guest(build: &Build, assembly: &NixValue) -> NixValue {
 /// Keep the full bundle recipe in the release. Host checks consume the
 /// already realized Linux system independently of its application store.
 fn entry(reference: NixValue) -> NixValue {
-    output(&reference).bind(|bundle| {
+    let cached = reference.clone().has_attr("payload");
+    NixValue::if_else(
+        cached.clone(),
+        airlock_build::store::store_path(reference.clone().select("output")),
+        output(&reference),
+    ).bind(|bundle| {
         let context = NixValue::builtin("getContext").call(bundle.clone());
         let retain = |value| NixValue::builtin("appendContext").call(value).call(context.clone());
         // readFile propagates the descriptor's runtime references. Nix's JSON
@@ -105,7 +110,7 @@ fn entry(reference: NixValue) -> NixValue {
         // consumed below rather than dropping their build dependencies.
         let text = NixValue::builtin("unsafeDiscardStringContext")
             .call(NixValue::builtin("readFile").call(bundle));
-        NixValue::builtin("fromJSON").call(text).bind(|payload| {
+        NixValue::if_else(cached, reference.select("payload"), NixValue::builtin("fromJSON").call(text)).bind(|payload| {
             let payload = checked_descriptor(payload);
             let domain = payload.clone().select("domain");
             let backend = domain.clone().select("backend");
@@ -131,7 +136,12 @@ fn entry(reference: NixValue) -> NixValue {
                 "backendType": "hermit",
                 "domain": domain.merge_attrs(nix_record! {
                     "backend": backend.clone().merge_attrs(nix_record! {
-                        "system": backend.clone().select("system").merge_attrs(nix_record! { "source": retain(system) }),
+                        // dom0 directly retains the Hermit image. Give it the
+                        // same realized identity for cached and freshly built guests.
+                        // The executable below still keeps the original recipe.
+                        "system": backend.clone().select("system").merge_attrs(nix_record! {
+                            "source": airlock_build::store::store_path(system),
+                        }),
                         "artifact": backend.clone().select("artifact").merge_attrs(nix_record! {
                             "executable": retain(backend.clone().select("artifact.executable")),
                         }),
@@ -172,6 +182,42 @@ pub(super) fn release(build: &Build, assembly: &NixValue) -> NixValue {
             );
         let qemu = qemu_lab::completed(build, completed, evidence)
             .select("config.system.build.airlockMachineRelease");
-        NixValue::if_else(request.select("profile").equals("qemu-lab"), qemu, usb)
+        let fresh = NixValue::if_else(
+            request.clone().select("profile").equals("qemu-lab"),
+            qemu,
+            usb,
+        );
+        NixValue::if_else(
+            request.clone().has_attr("baseline"),
+            super::incremental::applications(build, request),
+            fresh,
+        )
+    })
+}
+
+/// Keep only evaluated, immutable outputs in the shared builder. Derivation
+/// paths would pull the full compiler graph into every disposable store.
+pub(super) fn seed(build: &Build) -> NixValue {
+    NixValue::function(|request| {
+        let guests = NixValue::builtin("mapAttrs")
+            .call(NixValue::function(|_| {
+                NixValue::function(|guest| output(&guest))
+            }))
+            .call(request.clone().select("guests"));
+        let inputs = NixValue::builtin("fromJSON").call(
+            NixValue::builtin("readFile").call(build.file("generated/evaluation-inputs.json")),
+        );
+        let record = nix_record! {
+            "schema": "airlock.evaluation-seed.v1",
+            "profile": request.clone().select("profile"),
+            "inputs": inputs,
+            "guests": guests,
+            "release": request.select("release").to_text(),
+        };
+        build
+            .pkgs("x86_64-linux".into())
+            .select("writeText")
+            .call("airlock-evaluation-seed.json")
+            .call(NixValue::builtin("toJSON").call(record))
     })
 }

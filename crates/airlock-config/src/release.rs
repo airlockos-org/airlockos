@@ -195,12 +195,6 @@ fn artifacts(context: &ModuleContext, build: &Build, topology: NixValue) -> NixV
             .call(attrs)
             .call(script)
     };
-    let json = |name, value| {
-        pkgs.clone()
-            .select("writeText")
-            .call(name)
-            .call(NixValue::builtin("toJSON").call(value))
-    };
     let roots = context
         .lib
         .clone()
@@ -242,31 +236,6 @@ fn artifacts(context: &ModuleContext, build: &Build, topology: NixValue) -> NixV
         .into(),
     );
 
-    let hermit_links = context
-        .lib
-        .clone()
-        .select("mapAttrsToList")
-        .call(NixValue::function(|name| {
-            NixValue::function(|domain| {
-                NixValue::if_else(
-                    domain.clone().select("backend.type").equals("hermit"),
-                    nix_text!(
-                        "ln -s {image} \"$out/hermit/\"{name}",
-                        image = domain.select("backend.system.source"),
-                        name = context.lib.clone().select("escapeShellArg").call(name)
-                    ),
-                    "",
-                )
-            })
-        }))
-        .call(topology.clone().select("domains"));
-    let hermit_links = context
-        .lib
-        .clone()
-        .select("concatStringsSep")
-        .call("\n")
-        .call(hermit_links);
-
     let hermit_images = context
         .lib
         .clone()
@@ -290,7 +259,121 @@ fn artifacts(context: &ModuleContext, build: &Build, topology: NixValue) -> NixV
                 ),
         );
 
-    manifest(context, build).bind(|manifest| {
+    // Component assembly attaches the *entire* guest bundle recipe to
+    // each system and root string. Even identical graph bytes would then
+    // rebuild dom0 on a profile change. Only this detached routing copy
+    // is data-only. The complete topology and release above retain the
+    // recipes and the exact personal store identities.
+    let graph = NixValue::builtin("toJSON").call(host_graph(context, &topology));
+    let host = pkgs
+        .clone()
+        .select("writeText")
+        .call("airlock-host-graph.json")
+        .call(NixValue::builtin("unsafeDiscardStringContext").call(graph));
+    let deployed = context
+        .config
+        .clone()
+        .select("system.build")
+        .has_attr("usbPreparedGuestStore")
+        .equals(false)
+        .and(
+            context
+                .config
+                .clone()
+                .select("airlock.machineDeployment.initialSource")
+                .equals(NixValue::null()),
+        );
+
+    packages(
+        pkgs,
+        manifest(context, build),
+        topology,
+        root_artifacts,
+        build.metadata.clone().attr_or("components", NixValue::null()),
+    )
+    .bind(|packages| {
+        nix_record! {
+            "system": nix_record! {
+                "build": nix_record! {
+                    "airlockMachineRelease": packages.clone().select("release"),
+                    "airlockMachineTransport": packages.clone().select("transport"),
+                },
+                // Diskless guests have no pool seed to retain their boot executable.
+                "extraDependencies": NixValue::concat_lists([
+                    NixValue::builtin("map")
+                        .call(NixValue::function(|kernel| kernel.select("source")))
+                        .call(NixValue::builtin("attrValues")
+                            .call(context.config.clone().select("airlock.qubes.kernels"))),
+                    hermit_images,
+                ]),
+            },
+            "environment": nix_record! {
+                "etc": nix_record! {
+                    "airlock/qubes-topology.json": nix_record! {
+                        "text": context.lib.clone().select("mkForce").call(NixValue::null()),
+                        "source": context.lib.clone().select("mkDefault").call(NixValue::if_else(deployed.clone(), host, packages.select("detached"))),
+                    },
+                    "airlock/release-required": context.lib.clone().select("mkIf").call(deployed).call(nix_record! {
+                        "text": "v1\n",
+                    }),
+                },
+            },
+        }
+    })
+}
+
+/// Package a validated topology and host selection identically for full and
+/// application-only releases. Both transports keep the same inspection gate.
+pub(crate) fn packages(
+    pkgs: &NixValue,
+    manifest: NixValue,
+    topology: NixValue,
+    root_artifacts: NixValue,
+    evidence: NixValue,
+) -> NixValue {
+    let run = |name, attrs, script: NixValue| {
+        pkgs.clone()
+            .select("runCommand")
+            .call(name)
+            .call(attrs)
+            .call(script)
+    };
+    let json = |name, value| {
+        pkgs.clone()
+            .select("writeText")
+            .call(name)
+            .call(NixValue::builtin("toJSON").call(value))
+    };
+    let hermit_links = pkgs
+        .clone()
+        .select("lib")
+        .select("mapAttrsToList")
+        .call(NixValue::function(|name| {
+            NixValue::function(|domain| {
+                NixValue::if_else(
+                    domain.clone().select("backend.type").equals("hermit"),
+                    nix_text!(
+                        "ln -s {image} \"$out/hermit/\"{name}",
+                        image = domain.select("backend.system.source"),
+                        name = pkgs
+                            .clone()
+                            .select("lib")
+                            .select("escapeShellArg")
+                            .call(name)
+                    ),
+                    "",
+                )
+            })
+        }))
+        .call(topology.clone().select("domains"));
+    let hermit_links = pkgs
+        .clone()
+        .select("lib")
+        .select("concatStringsSep")
+        .call("\n")
+        .call(hermit_links);
+
+    manifest.bind(|manifest| {
         let inspect_release = nix_text!(
             r#"{coordinator} inspect-release "$out""#,
             coordinator = manifest.clone().select("coordinator"),
@@ -302,7 +385,6 @@ fn artifacts(context: &ModuleContext, build: &Build, topology: NixValue) -> NixV
                 "guestTransport": "direct-pool-v1",
             }),
         );
-        let evidence = build.metadata.clone().attr_or("components", NixValue::null());
         let evidence = NixValue::if_else(
             evidence.clone().equals(NixValue::null()),
             "",
@@ -313,68 +395,28 @@ fn artifacts(context: &ModuleContext, build: &Build, topology: NixValue) -> NixV
         );
         let deployment_topology = topology.clone();
         let topology = json("airlock-machine-topology.json", topology);
-        let detach = |name: &'static str, topology: NixValue| run(
-            name,
-            nix_record! {
-                "__structuredAttrs": true,
-                "unsafeDiscardReferences": nix_record! {
-                    "out": true,
+        let detach = |name: &'static str, topology: NixValue| {
+            run(
+                name,
+                nix_record! {
+                    "__structuredAttrs": true,
+                    "unsafeDiscardReferences": nix_record! {
+                        "out": true,
+                    },
                 },
-            },
-            nix_text!(
-                r#"
+                nix_text!(
+                    r#"
         cp {topology} "$out"
     "#,
-                topology = topology,
+                    topology = topology,
+                )
+                .into(),
             )
-            .into(),
-        );
+        };
 
         let detached = detach("airlock-machine-pool-topology.json", topology.clone());
-        // Component assembly attaches the *entire* guest bundle recipe to
-        // each system and root string. Even identical graph bytes would then
-        // rebuild dom0 on a profile change. Only this detached routing copy
-        // is data-only. The complete topology and release above retain the
-        // recipes and the exact personal store identities.
-        let graph = NixValue::builtin("toJSON").call(host_graph(context, &deployment_topology));
-        let host = pkgs.clone().select("writeText").call("airlock-host-graph.json")
-            .call(NixValue::builtin("unsafeDiscardStringContext").call(graph));
-        let deployed = context.config.clone().select("system.build").has_attr("usbPreparedGuestStore").equals(false)
-            .and(context.config.clone().select("airlock.machineDeployment.initialSource").equals(NixValue::null()));
         detached.bind(|detached| {
             root_artifacts.bind(|root_artifacts| {
-                let release = run(
-                    "airlock-machine-release",
-                    nix_record! {
-                        "passthru": nix_record! {
-                            "manifest": manifest,
-                            "topology": deployment_topology,
-                        },
-                    },
-                    nix_text!(
-                        r#"
-            mkdir -p "$out/hermit"
-            {hermit_links}
-            cp {manifest} "$out/release.json"
-            cp {topology} "$out/topology.json"
-            cp {roots} "$out/root-artifacts.json"
-            {evidence}
-            ln -s {transport} "$out/transport"
-            {inspect_release}
-        "#,
-                        inspect_release = inspect_release.clone(),
-                        hermit_links = hermit_links.clone(),
-                        manifest = release_manifest,
-                        topology = topology,
-                        roots = root_artifacts.clone(),
-                        evidence = evidence.clone(),
-                        transport = context
-                            .config
-                            .clone()
-                            .select("system.build.airlockMachineTransport"),
-                    )
-                    .into(),
-                );
                 let transport = run(
                     "airlock-machine-transport",
                     nix_record! {},
@@ -387,42 +429,48 @@ fn artifacts(context: &ModuleContext, build: &Build, topology: NixValue) -> NixV
             cp {roots} "$out/root-artifacts.json"
             {inspect_release}
         "#,
-                        inspect_release = inspect_release,
+                        inspect_release = inspect_release.clone(),
                         hermit_links = hermit_links.clone(),
                         manifest = transport_manifest,
                         topology = detached.clone(),
-                        roots = root_artifacts,
+                        roots = root_artifacts.clone(),
                     )
                     .into(),
                 );
 
-                nix_record! {
-                    "system": nix_record! {
-                        "build": nix_record! {
-                            "airlockMachineRelease": release,
-                            "airlockMachineTransport": transport,
-                        },
-                        // Diskless guests have no pool seed to retain their boot executable.
-                        "extraDependencies": NixValue::concat_lists([
-                            NixValue::builtin("map")
-                                .call(NixValue::function(|kernel| kernel.select("source")))
-                                .call(NixValue::builtin("attrValues")
-                                    .call(context.config.clone().select("airlock.qubes.kernels"))),
-                            hermit_images,
-                        ]),
-                    },
-                    "environment": nix_record! {
-                        "etc": nix_record! {
-                            "airlock/qubes-topology.json": nix_record! {
-                                "text": context.lib.clone().select("mkForce").call(NixValue::null()),
-                                "source": context.lib.clone().select("mkDefault").call(NixValue::if_else(deployed.clone(), host, detached)),
+                transport.bind(|transport| {
+                    let release = run(
+                        "airlock-machine-release",
+                        nix_record! {
+                            "passthru": nix_record! {
+                                "manifest": manifest,
+                                "topology": deployment_topology,
                             },
-                            "airlock/release-required": context.lib.clone().select("mkIf").call(deployed).call(nix_record! {
-                                "text": "v1\n",
-                            }),
                         },
-                    },
-                }
+                        nix_text!(
+                            r#"
+            mkdir -p "$out/hermit"
+            {hermit_links}
+            cp {manifest} "$out/release.json"
+            cp {topology} "$out/topology.json"
+            cp {roots} "$out/root-artifacts.json"
+            {evidence}
+            ln -s {transport} "$out/transport"
+            {inspect_release}
+        "#,
+                            inspect_release = inspect_release.clone(),
+                            hermit_links = hermit_links.clone(),
+                            manifest = release_manifest,
+                            topology = topology,
+                            roots = root_artifacts.clone(),
+                            evidence = evidence.clone(),
+                            transport = transport.clone(),
+                        )
+                        .into(),
+                    );
+
+                    nix_record! { "release":release, "transport":transport, "detached":detached }
+                })
             })
         })
     })

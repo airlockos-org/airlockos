@@ -7,6 +7,25 @@ use rusix::{
     nixos::{ContextualModule, ModuleBody},
 };
 
+/// Construct exactly the same application profile for NixOS and independent
+/// application selection in a reviewed machine release.
+pub(crate) fn profile(pkgs: &NixValue, packages: NixValue) -> NixValue {
+    let marker = pkgs
+        .clone()
+        .select("writeTextDir")
+        .call("airlock-profile/version")
+        .call("v1\n");
+    pkgs.clone().select("buildEnv").call(nix_record! {
+        "name": airlock_nix_core::store_path::APPLICATIONS,
+        "paths": NixValue::concat_lists([
+            NixValue::list([marker]), packages,
+        ]),
+        "pathsToLink": NixValue::list([
+            "/airlock-profile", "/bin", "/share/applications", "/share/icons", "/share/pixmaps",
+        ].map(Into::into)),
+    })
+}
+
 /// Keep user applications out of system.path, /etc, units and the boot command line.
 /// Even removal of the last package produces a selectable immutable profile.
 fn applications() -> NixValue {
@@ -21,17 +40,7 @@ fn applications() -> NixValue {
                 }),
             }},
         };
-        let marker = context.pkgs.clone().select("writeTextDir")
-            .call("airlock-profile/version").call("v1\n");
-        let profile = context.pkgs.clone().select("buildEnv").call(nix_record! {
-            "name": airlock_nix_core::store_path::APPLICATIONS,
-            "paths": NixValue::concat_lists([
-                NixValue::list([marker]), context.config.select("airlock.applications"),
-            ]),
-            "pathsToLink": NixValue::list([
-                "/airlock-profile", "/bin", "/share/applications", "/share/icons", "/share/pixmaps",
-            ].map(Into::into)),
-        });
+        let profile = profile(&context.pkgs, context.config.select("airlock.applications"));
         let consumers = NixValue::list([
             "qubes-qrexec-agent.service".into(), "qubes-gui-agent.service".into(),
         ]);

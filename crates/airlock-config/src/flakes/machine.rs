@@ -6,6 +6,8 @@ mod qemu_lab;
 
 mod components;
 
+mod incremental;
+
 mod packages;
 
 mod checks;
@@ -417,6 +419,7 @@ pub(super) fn outputs() -> NixValue {
                                     }),
                                 },
                                 "airlock": nix_record! {
+                                    "evaluationSeed": components::seed(&build),
                                     "buildGuestComponent": components::guest(&build, &assembly),
                                     "assembleComponentRelease": components::release(&build, &assembly),
                                     "configInputs": build.configuration_inputs(),

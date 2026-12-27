@@ -98,6 +98,40 @@ impl<'a> Nix<'a> {
         self.store.join(path.as_str().trim_start_matches('/'))
     }
 
+    /// Only the installed worker provides reviewed, immutable input overrides.
+    pub(super) fn has_pinned_inputs(&self) -> bool {
+        !self.pinned.is_empty()
+    }
+
+    /// Check all runtime roots in one local transaction. Never substitute an
+    /// absent cache object from an external cache on behalf of a hint.
+    pub(super) fn check_runtime<'b>(
+        &self,
+        seed: &'b StorePath,
+        release: &'b StorePath,
+        guests: impl Iterator<Item = &'b StorePath>,
+    ) -> Result<()> {
+        let paths = [seed, release]
+            .into_iter()
+            .chain(guests)
+            .collect::<Vec<_>>();
+        ensure!(
+            paths
+                .iter()
+                .all(|p| !p.as_str().ends_with(".drv") && self.physical(p).exists()),
+            "missing evaluation output"
+        );
+        let result = process::run(
+            command(self.program)
+                .args(["path-info", "--offline"])
+                .args(paths.iter().map(|p| p.as_str())),
+            None,
+            Some(QUERY_LIMIT),
+        )?;
+        ensure!(result.status.success(), "unregistered evaluation output");
+        Ok(())
+    }
+
     /// Query the existing store before treating a recipe as replayable.
     pub(super) fn registered(&self, path: &StorePath) -> Result<bool> {
         if !path.as_str().ends_with(".drv") || !self.physical(path).is_file() {

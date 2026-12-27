@@ -35,6 +35,7 @@ fn emit(
     {
         return Err("selected application source differs from the machine application pin".into());
     }
+    let inputs = super::inputs::capture(directory)?;
     packaged::source(
         directory,
         &directory.join("generated/machine-compiler-source"),
@@ -52,9 +53,13 @@ fn emit(
     // admitted application tree and every rustc dependency were checked against
     // this snapshot. Never cache the checkout, its revision or user modules.
     if let Some(package) = package {
-        return install_interface(&package.join("interface"), directory);
+        install_interface(&package.join("interface"), directory)?;
+    } else {
+        export(snapshot, application_revision, directory)?;
     }
-    export(snapshot, application_revision, directory)
+    fs::File::create_new(directory.join(super::inputs::FILE))
+        .and_then(|out| serde_json::to_writer(out, &inputs).map_err(std::io::Error::from))?;
+    Ok(())
 }
 
 /// The generated directory already contains the freshly captured compiler

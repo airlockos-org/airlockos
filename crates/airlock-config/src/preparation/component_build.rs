@@ -4,6 +4,8 @@
 
 mod evaluator;
 
+mod incremental;
+
 use super::components::{self, MAX_GUESTS, Root, Scope};
 use airlock_machine_planning::component_build::replay;
 use airlock_nix_core::{
@@ -81,7 +83,10 @@ enum Stage<'a> {
         /// Installed profile whose host and guests form the release.
         profile: &'a str,
         /// Successfully realized descriptor for each configured guest.
-        guests: BTreeMap<&'a GuestName, Recipe>,
+        guests: BTreeMap<GuestName, incremental::Descriptor>,
+        /// Complete immutable host and topology for independent profile changes.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        baseline: Option<Box<incremental::Baseline>>,
         /// Provenance and recipe observations carried in the release.
         evidence: ComponentEvidence,
     },
@@ -95,6 +100,9 @@ struct ComponentEvidence {
     source: SourceIdentity,
     /// Realized stages indexed by their cache identity.
     components: BTreeMap<String, Saved>,
+    /// Installed runtime results used in addition to newly evaluated recipes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reuse: Option<incremental::Observation>,
 }
 
 /// Last completed build for one component stage. Only the writer publishes this evidence.
@@ -401,12 +409,7 @@ fn realize(
 }
 
 /// Bind the immutable machine snapshot to the controller's original clean source identity.
-fn provenance(
-    nix: &Nix<'_>,
-    root: &Root,
-    expected: Option<&SourceIdentity>,
-) -> Result<SourceIdentity> {
-    let source = nix.physical(&root.source);
+fn provenance(source: &Path, expected: Option<&SourceIdentity>) -> Result<SourceIdentity> {
     let identity: airlock_nix_core::configuration::CapturedSource =
         read_json(&source.join("airlock-source.json"), 4096)?;
     let lock_hash = format!(
@@ -494,7 +497,7 @@ pub fn build(request: Request<'_>) -> Result<StorePath> {
     let host = roots
         .get("dom0")
         .context("prepared source has no host component")?;
-    let identity = provenance(&nix, host, request.expected)?;
+    let identity = provenance(&nix.physical(&host.source), request.expected)?;
     let guests = host
         .dependencies
         .iter()
@@ -520,7 +523,16 @@ pub fn build(request: Request<'_>) -> Result<StorePath> {
         &wanted,
     )?;
     let mut evidence = BTreeMap::new();
-    let mut descriptors = BTreeMap::new();
+    let reuse = if request.expected.is_some() && nix.has_pinned_inputs() {
+        incremental::select(&nix, host, &identity)
+    } else {
+        incremental::Reuse::default()
+    };
+    let mut descriptors = reuse.descriptors;
+    let guests: Vec<_> = guests
+        .into_iter()
+        .filter(|guest| reuse.baseline.is_none() && !descriptors.contains_key(guest.name))
+        .collect();
     // Bound the live NixOS module graphs independently of the machine size.
     for group in guests.chunks(3) {
         let mut pending = Vec::with_capacity(group.len());
@@ -533,7 +545,10 @@ pub fn build(request: Request<'_>) -> Result<StorePath> {
         for (guest, stage) in group.iter().zip(pending) {
             operation.check_path()?;
             let result = realize(&nix, &mut cache, host, stage, &mut evaluated)?;
-            descriptors.insert(guest.name, result.recipe.clone());
+            descriptors.insert(
+                guest.name.clone(),
+                incremental::Descriptor::Built(result.recipe.clone()),
+            );
             evidence.insert(result.name.clone(), result);
         }
     }
@@ -542,10 +557,12 @@ pub fn build(request: Request<'_>) -> Result<StorePath> {
     let request = Stage::Release {
         profile: request.profile,
         guests: descriptors,
+        baseline: reuse.baseline,
         evidence: ComponentEvidence {
             schema: "airlock.component-builds.v1",
             source: identity,
             components: evidence,
+            reuse: reuse.evidence,
         },
     };
     let release = stage(&nix, &mut cache, host, request)?;
@@ -595,10 +612,12 @@ mod tests {
         let release = Stage::Release {
             profile: "usb-lab",
             guests: BTreeMap::new(),
+            baseline: None,
             evidence: ComponentEvidence {
                 schema: "airlock.component-builds.v1",
                 source,
                 components: BTreeMap::new(),
+                reuse: None,
             },
         };
         assert_eq!(

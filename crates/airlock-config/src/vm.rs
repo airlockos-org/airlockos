@@ -13,6 +13,8 @@ mod preferences;
 
 mod personal;
 
+pub(crate) use personal::profile as application_profile;
+
 mod minimal;
 
 mod network;
