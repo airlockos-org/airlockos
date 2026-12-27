@@ -140,6 +140,8 @@ enum BuildAction {
         revision: GitRevision,
         /// Expected source lock.
         lock_hash: LockHash,
+        /// Dom0 boot coordinates saved with this particular verified result.
+        retained: String,
     },
     /// Check clean source, disk capacity and locked input availability.
     Preflight {
@@ -235,6 +237,7 @@ fn build(request: &Request, action: &BuildAction) -> Result<()> {
             output,
             revision,
             lock_hash,
+            retained,
         } => {
             return admission::admit(
                 request,
@@ -244,6 +247,7 @@ fn build(request: &Request, action: &BuildAction) -> Result<()> {
                     revision: revision.clone(),
                     lock_hash: lock_hash.clone(),
                 },
+                serde_json::from_str::<Option<_>>(retained)?.as_ref(),
             );
         }
         BuildAction::Preflight { offline } => return build::report(request, *offline),
@@ -277,7 +281,7 @@ fn build(request: &Request, action: &BuildAction) -> Result<()> {
     let prepared = build::preflight(request, offline, None)?;
     let output = progress::phase("building_system", || prepared.realize(&suffix, offline))?;
     if let Some(target) = target {
-        admission::admit(request, &output, target, &prepared.identity)?;
+        admission::admit(request, &output, target, &prepared.identity, None)?;
     } else {
         println!("{output}");
     }

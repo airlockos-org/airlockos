@@ -1,6 +1,6 @@
 //! Grant only a lifetime, never a command, image path or policy supplied by sys-ctrl.
 use super::{Receiver, ReviewTarget, emit, message, transfer};
-use airlock_nix_core::runtime::protocol::worker::{Destination, Lease};
+use airlock_nix_core::runtime::protocol::worker::{Destination, Granted, Lease};
 use anyhow::{Result, ensure};
 
 pub(super) fn serve(receiver: &Receiver, input: &mut transfer::Input) -> Result<()> {
@@ -29,7 +29,17 @@ pub(super) fn serve(receiver: &Receiver, input: &mut transfer::Input) -> Result<
             name: name.into(),
             instance: uuid.clone(),
         };
-        emit(&destination)?;
+        let retained = request
+            .header
+            .target
+            .as_ref()
+            .map(airlock_dom0_storage::worker::retained_root)
+            .transpose()?
+            .flatten();
+        emit(&Granted {
+            destination: destination.clone(),
+            retained,
+        })?;
         transfer::worker_release(input);
         let release: Destination = message(input, 256)?;
         ensure!(release == destination, "wrong worker release");

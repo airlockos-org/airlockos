@@ -236,6 +236,7 @@ impl Source {
         &self,
         incremental: bool,
         build_paths: Option<&BTreeMap<StorePath, u64>>,
+        declared: Option<&RootDescriptor>,
     ) -> Result<Manifest<'_>> {
         let source = self.offer()?;
         let paths = match build_paths {
@@ -312,10 +313,18 @@ impl Source {
                 "artifact closure is not reference complete"
             );
         }
-        let root = self
-            .root_path()?
-            .map(|path| encode_root(&path, None))
-            .transpose()?;
+        let root = if let Some(descriptor) = declared {
+            ensure!(
+                !self.root_source.is_empty() && build_paths.is_none(),
+                "unexpected declared boot disk"
+            );
+            descriptor.validate()?;
+            Some(descriptor.clone())
+        } else {
+            self.root_path()?
+                .map(|path| encode_root(&path, None))
+                .transpose()?
+        };
         Ok(Manifest {
             identity: ManifestIdentity {
                 schema: if incremental {
@@ -442,7 +451,7 @@ impl Source {
 
     /// Write a complete streaming artifact without contacting dom0 or modifying a pool.
     pub fn write(&self, output: &mut dyn Write) -> Result<Manifest<'_>> {
-        self.payload(output, self.inventory_paths(false, None)?, None)
+        self.payload(output, self.inventory_paths(false, None, None)?, None)
     }
 
     /// Negotiate and transfer missing objects over an existing duplex admission channel.
@@ -453,7 +462,14 @@ impl Source {
         output: &mut dyn Write,
         reuse_generation: bool,
     ) -> Result<AdmissionReceipt> {
-        self.transfer_registered(input, output, Transfer::Guest { reuse_generation })
+        self.transfer_registered(
+            input,
+            output,
+            Transfer::Guest {
+                reuse_generation,
+                declared: None,
+            },
+        )
     }
 
     /// Reuse missing-object negotiation while carrying exact Nix registration for a build publication.
@@ -473,7 +489,8 @@ impl Source {
         if matches!(
             transfer,
             Transfer::Guest {
-                reuse_generation: true
+                reuse_generation: true,
+                ..
             }
         ) {
             write_message(output, &Probe::new(self.offer()?))?;
@@ -492,15 +509,16 @@ impl Source {
                 _ => anyhow::bail!("invalid generation reuse response"),
             }
         }
-        let (registration, build_paths) = match transfer {
-            Transfer::Guest { .. } => (None, None),
+        let (registration, build_paths, declared) = match transfer {
+            Transfer::Guest { declared, .. } => (None, None, declared),
             Transfer::Build {
                 request,
                 registration,
-            } => (Some(registration), Some(&request.paths)),
+            } => (Some(registration), Some(&request.paths), None),
         };
-        let mut inventory =
-            progress::phase("inventory", || self.inventory_paths(true, build_paths))?;
+        let mut inventory = progress::phase("inventory", || {
+            self.inventory_paths(true, build_paths, declared)
+        })?;
         inventory.identity.build_registration = registration.map(str::to_owned);
         write_message(output, &inventory)?;
         let request = progress::phase("negotiating_objects", || -> Result<MissingObjects> {
@@ -558,7 +576,32 @@ impl Source {
         } else {
             format!("airlock.Pool.AdmitIncremental+{}", self.domain)
         };
-        self.send_channel(qrexec, &service, Transfer::Guest { reuse_generation })
+        self.send_channel(
+            qrexec,
+            &service,
+            Transfer::Guest {
+                reuse_generation,
+                declared: None,
+            },
+        )
+    }
+
+    /// Offer a known boot descriptor without scanning the image on the sender.
+    /// Dom0 verifies a retained image or requests bytes, which must match the descriptor.
+    pub fn send_guest(&self, qrexec: &str, declared: &RootDescriptor) -> Result<AdmissionReceipt> {
+        component(&self.domain)?;
+        let service = format!(
+            "airlock.Pool.AdmitIncremental+{domain}",
+            domain = self.domain
+        );
+        self.send_channel(
+            qrexec,
+            &service,
+            Transfer::Guest {
+                reuse_generation: false,
+                declared: Some(declared),
+            },
+        )
     }
 
     /// Publish through the controller-only build channel using a protected preparation token.
@@ -625,6 +668,8 @@ impl Source {
 enum Transfer<'a> {
     /// Ordinary admitted guest artifact.
     Guest {
+        /// Independently measured by the receiver before reuse.
+        declared: Option<&'a RootDescriptor>,
         /// Ask dom0 whether the exact admitted generation can be reused.
         reuse_generation: bool,
     },

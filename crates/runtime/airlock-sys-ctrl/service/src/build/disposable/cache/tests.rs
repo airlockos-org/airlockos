@@ -129,6 +129,7 @@ fn guest_reuse_requires_the_same_source_target_profile_and_local_graph() -> Resu
         profile: ReleaseProfile::QemuLab,
         target: "usr-home".parse()?,
         source: header.source(),
+        retained: None,
         imported: Imported {
             fingerprint: Imported::fingerprint(&result, &inventory)?,
             paths: vec![result.clone()],

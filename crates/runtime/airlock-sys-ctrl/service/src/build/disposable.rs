@@ -13,7 +13,9 @@ use airlock_nix_core::{
     artifact::{read_message, write_message},
     runtime::{
         process::OwnedChild,
-        protocol::worker::{Candidate, Destination, Inventory, Job, LEASE_SECONDS, Lease},
+        protocol::worker::{
+            Candidate, Destination, Granted, Inventory, Job, LEASE_SECONDS, Lease, RetainedRoot,
+        },
     },
 };
 use airlock_nix_core::{
@@ -80,7 +82,7 @@ fn transaction(
     grant: &Grant,
     lock: &OperationLock,
     profile: ReleaseProfile,
-) -> Result<cache::Imported> {
+) -> Result<(cache::Imported, Option<RetainedRoot>)> {
     grant.check(lock)?;
     let header = grant.header().clone();
     header.candidate()?;
@@ -94,13 +96,9 @@ fn transaction(
         source.metadata()?.len() == header.archive_bytes,
         "missing reviewed source bytes"
     );
-    let job = Job {
-        nonce: fs::read_to_string("/proc/sys/kernel/random/uuid")?
-            .trim()
-            .parse()?,
-        header: header.clone(),
-        profile,
-    };
+    let nonce = fs::read_to_string("/proc/sys/kernel/random/uuid")?
+        .trim()
+        .parse()?;
     let mut lease = channel("dom0", "airlock.Ctrl.Worker", LEASE_SECONDS + 600)?;
     let mut send = lease.0.stdin.take().context("lease input")?;
     let mut recv = BufReader::new(lease.0.stdout.take().context("lease output")?);
@@ -108,12 +106,26 @@ fn transaction(
         &mut send,
         &Lease {
             approval: grant.id().clone(),
-            header,
+            header: header.clone(),
         },
     )?;
-    let destination: Destination =
-        read_message(&mut recv).context("dom0 did not grant a worker")?;
+    let Granted {
+        destination,
+        retained,
+    } = read_message(&mut recv).context("dom0 did not grant a worker")?;
     Destination::check_name(&destination.name)?;
+    ensure!(
+        retained
+            .as_ref()
+            .is_none_or(|root| Some(&root.domain) == header.target.as_ref()),
+        "retained disk target changed"
+    );
+    let job = Job {
+        nonce,
+        header,
+        profile,
+        retained: retained.clone(),
+    };
     let result = receive(&destination, job, source);
     write_message(&mut send, &destination)?;
     drop(send);
@@ -126,7 +138,7 @@ fn transaction(
     grant.check(lock)?;
     let path = progress::phase("importing_worker_objects", || verified.import())?;
     grant.check(lock)?;
-    Ok(path)
+    Ok((path, retained))
 }
 
 /// One replaceable entry per guest. Store no decisions, lease credentials or
@@ -142,6 +154,8 @@ struct GuestResult {
     target: GuestName,
     // Local registration evidence collected after confirmed worker retirement.
     imported: cache::Imported,
+    // Only the dom0 lease response can populate the retained root for a store-only result.
+    retained: Option<RetainedRoot>,
 }
 
 impl GuestResult {
@@ -159,7 +173,7 @@ pub(super) fn guest(
     lock: &OperationLock,
     profile: ReleaseProfile,
     target: &GuestName,
-) -> crate::Result<StorePath> {
+) -> crate::Result<(StorePath, Option<RetainedRoot>)> {
     grant.check(lock)?;
     let header = grant.header();
     header.candidate()?;
@@ -167,7 +181,7 @@ pub(super) fn guest(
         header.target.as_ref() == Some(target),
         "guest build target changed",
     )?;
-    let key = format!("verified-guest-v1-{target}");
+    let key = format!("verified-guest-v2-{target}");
     if records::record_path(&key)?.try_exists()? {
         let saved: GuestResult = records::read_owned(&key)?;
         if saved.matches(header, profile)
@@ -175,17 +189,19 @@ pub(super) fn guest(
                 .map_err(failure)?
         {
             grant.check(lock)?;
-            return Ok(saved.imported.result);
+            return Ok((saved.imported.result, saved.retained));
         }
     }
+    let (imported, retained) = transaction(grant, lock, profile).map_err(failure)?;
     let saved = GuestResult {
         source: header.source(),
         target: target.clone(),
         profile,
-        imported: transaction(grant, lock, profile).map_err(failure)?,
+        imported,
+        retained,
     };
     records::save(store, &key, &saved)?;
-    Ok(saved.imported.result)
+    Ok((saved.imported.result, saved.retained))
 }
 
 fn failure(error: anyhow::Error) -> crate::Error {
@@ -198,6 +214,6 @@ pub(super) fn build(
     profile: ReleaseProfile,
 ) -> crate::Result<StorePath> {
     transaction(grant, lock, profile)
-        .map(|imported| imported.result)
+        .map(|(imported, _)| imported.result)
         .map_err(failure)
 }

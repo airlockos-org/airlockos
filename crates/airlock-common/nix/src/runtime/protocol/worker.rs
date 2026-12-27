@@ -43,6 +43,32 @@ impl Destination {
     }
 }
 
+/// Boot coordinates from a committed generation. This hint cannot authorize admission.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedRoot {
+    /// VM whose selected generation supplied the disk.
+    pub domain: crate::identity::GuestName,
+    /// Boot system paired with the disk.
+    pub system: StorePath,
+    /// Exact immutable Nix output and relative disk path.
+    pub source: crate::store_path::StoreFile,
+    /// Selected guest kernel.
+    pub kernel: String,
+    /// Sparse identity dom0 will independently remeasure on admission.
+    pub artifact: crate::root_artifact::RootDescriptor,
+}
+
+/// Only dom0 supplies the retained identity. Release echoes just the destination.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Granted {
+    /// Concrete worker authorized for this lease.
+    pub destination: Destination,
+    /// Absent for whole-machine jobs and guests without a selected boot disk.
+    pub retained: Option<RetainedRoot>,
+}
+
 /// Source archive follows this record, exactly header.archive_bytes long.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +79,8 @@ pub struct Job {
     pub header: Header,
     /// Machine family selected by the installed controller.
     pub profile: ReleaseProfile,
+    /// Permit a store-only build for exactly these installed boot coordinates.
+    pub retained: Option<RetainedRoot>,
 }
 
 /// The offer is followed by a bounded inventory. The controller selects

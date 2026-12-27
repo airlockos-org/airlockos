@@ -39,7 +39,7 @@ fn reuse_must_succeed_before_any_build_payload_is_sent() -> Result<()> {
     };
 
     let send = |bytes: &mut Vec<u8>, build: bool| -> Result<Manifest<'_>> {
-        let mut inventory = source.inventory_paths(true, Some(&paths))?;
+        let mut inventory = source.inventory_paths(true, Some(&paths), None)?;
         inventory.identity.build_registration = build.then(|| "fixture".into());
         let request = MissingObjects {
             schema: Schema::Request,

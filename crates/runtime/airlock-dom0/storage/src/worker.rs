@@ -7,11 +7,43 @@ use crate::{
     host, records,
     views::attachment::{self, Owner},
 };
-use airlock_nix_core::{builder_store::DOMAIN, identity::GenerationId};
+use airlock_nix_core::{
+    builder_store::DOMAIN,
+    identity::{GenerationId, GuestName},
+    runtime::protocol::worker::RetainedRoot,
+};
 use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
 
 const VOLUME: &str = "disposable-worker";
+
+/// Supply a build hint without changing selection or conferring admission authority.
+/// The ordinary artifact receiver rechecks the retained disk against the descriptor.
+pub fn retained_root(guest: &GuestName) -> Result<Option<RetainedRoot>> {
+    let pool = LockedPool::open(host::POOL.into())?;
+    let root = pool.root();
+    let namespace = crate::runtime_namespace(guest.as_str());
+    let Some(generation) = records::current(root, &namespace)? else {
+        return Ok(None);
+    };
+    let manifest = records::load_generation(root, &namespace, generation)?;
+    let details = &manifest.details;
+    let (Some(source), Some(kernel), Some(artifact)) = (
+        details.root_source(),
+        details.kernel_name(),
+        details.root.as_ref().and_then(|root| root.artifact()),
+    ) else {
+        return Ok(None);
+    };
+    artifact.validate()?;
+    Ok(Some(RetainedRoot {
+        domain: guest.clone(),
+        system: manifest.system,
+        source: source.parse()?,
+        kernel: kernel.into(),
+        artifact: artifact.clone(),
+    }))
+}
 
 /// Select the currently admitted base independently of any running controller.
 pub fn attach(record: impl FnOnce(GenerationId) -> Result<()>) -> Result<[PathBuf; 2]> {

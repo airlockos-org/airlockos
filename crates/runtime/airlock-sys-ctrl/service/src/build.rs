@@ -201,7 +201,8 @@ pub(crate) fn guest(
     target: &GuestName,
 ) -> Result<AdmissionReceipt> {
     grant.check(lock)?;
-    let output = disposable::guest(store, grant, lock, profile, target)?;
+    let (output, retained) = disposable::guest(store, grant, lock, profile, target)?;
+    let retained = serde_json::to_string(&retained)?;
     grant.check(lock)?;
     let receipt: AdmissionReceipt = crate::decode(&process::output(
         "airlock-usr-assistant-machine-build",
@@ -211,6 +212,7 @@ pub(crate) fn guest(
             output.as_str(),
             grant.header().revision.as_str(),
             grant.header().lock_hash.as_str(),
+            &retained,
         ],
     )?)?;
     receipt.check_transfer(target, &grant.header().source())?;

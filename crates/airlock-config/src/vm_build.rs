@@ -546,18 +546,28 @@ fn guest_artifacts(sources: &Sources, pkgs: &NixValue, request: &NixValue) -> Ni
         let build = context.config.select("system.build");
         let system = build.clone().select("toplevel");
         let BootImages {root, manifest:closure} = boot_images(sources,pkgs,request,build);
-        let manifest = pkgs.clone().select("writeText").call("airlock-guest-artifacts.json")
-            .call(NixValue::builtin("toJSON").call(nix_record! {
-                "domain": request.clone().select("name"),
-                "system": system.to_text(),
-                "root_source": nix_text!("{root}/root.img", root = root.clone()),
-                "root_metadata": nix_text!("{metadata}/root.json", metadata = root.select("metadata")),
-                "closure_source": closure.to_text(),
-                "kernel_name": request.clone().select("kernelName"),
-            }));
+        let manifest = |with_disk: bool| {
+            let source = nix_text!("{root}/root.img", root = root.clone());
+            // Evaluate the exact immutable identity without realizing the raw disk.
+            // The worker and controller must both match it to the dom0 lease.
+            let (source, metadata) = if with_disk {
+                (source.into(), nix_text!("{metadata}/root.json", metadata = root.clone().select("metadata")).into())
+            } else {
+                (NixValue::builtin("unsafeDiscardStringContext").call(source), NixValue::null())
+            };
+            pkgs.clone().select("writeText").call("airlock-guest-artifacts.json")
+                .call(NixValue::builtin("toJSON").call(nix_record! {
+                    "domain": request.clone().select("name"),
+                    "system": system.clone().to_text(),
+                    "root_source": source,
+                    "root_metadata": metadata,
+                    "closure_source": closure.clone().to_text(),
+                    "kernel_name": request.clone().select("kernelName"),
+                }))
+        };
 
         ModuleBody::new(nix_record! {
-            "system": nix_record! { "build": nix_record! { "airlockGuestArtifacts": manifest } },
+            "system": nix_record! { "build": nix_record! { "airlockGuestArtifacts": manifest(true), "airlockGuestStore": manifest(false) } },
         }).key("airlock.vm.guest-artifacts")
     }).into_expression()
 }

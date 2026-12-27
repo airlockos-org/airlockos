@@ -78,11 +78,23 @@ pub(super) fn run(request: &Request) -> Result<()> {
             format!("airlock-domain-{target}")
         };
         let prepared = build::preflight(request, false, Some(&source))?;
-        let path = prepared.realize(
-            &format!("#nixosConfigurations.{config}.config.system.build.airlockGuestArtifacts"),
-            false,
-        )?;
-        super::admission::expected(request, &path, target, &source)?;
+        let build = |attribute: &str| {
+            prepared.realize(
+                &format!("#nixosConfigurations.{config}.config.system.build.{attribute}"),
+                false,
+            )
+        };
+        let path = if let Some(root) = job.retained.as_ref() {
+            let store = build("airlockGuestStore")?;
+            if super::admission::matches_root(request, &store, root)? {
+                store
+            } else {
+                build("airlockGuestArtifacts")?
+            }
+        } else {
+            build("airlockGuestArtifacts")?
+        };
+        super::admission::expected(request, &path, target, &source, job.retained.as_ref())?;
         (path, None)
     } else {
         let result = build::build_machine(request, job.profile.as_str(), &source)?;
