@@ -84,7 +84,9 @@ fn setup(peers: &mut Peers, failure: &str, machine: &std::path::Path) -> Result<
             machine.join("flake.lock"),
             serde_json::to_vec(&json!({"root":"root","nodes":{
                 "root":{"inputs":{"airlock-apps":"applications","nixpkgs":"packages"}},
-                "packages":{"locked":{"type":"github"}}, "applications":{"locked":locked}
+                "packages":{"locked":{"type":"github","rev":"c".repeat(40),
+                    "lastModified":1788531059,"narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}},
+                "applications":{"locked":locked}
             }}))?,
         )?;
         git(machine, &["add", "application-revision", "flake.lock"])?;
@@ -245,7 +247,10 @@ fn assistant_offline_build_binds_input_lock() -> Result<()> {
         "--no-write-lock-file",
         "--override-input",
         "nixpkgs",
-        &format!("path:{input}"),
+        &format!(
+            "path:{input}?rev={revision}&narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D&lastModified=1788531059",
+            revision = "c".repeat(40)
+        ),
         &format!(
             "path:{input}?rev={revision}&narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D&dir=crates",
             revision = "b".repeat(40)
