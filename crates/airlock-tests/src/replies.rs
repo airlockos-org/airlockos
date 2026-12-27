@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -141,6 +141,26 @@ pub(super) fn execute(specification: &Path, name: &str, args: &[String]) -> Resu
             std::thread::sleep(std::time::Duration::from_millis(milliseconds));
         }
 
+        if let Some(reply) = rule.get("inventory_reply") {
+            let mut input = std::io::stdin().lock();
+            let mut offer = Vec::new();
+            input.by_ref().take(65536).read_until(b'\n', &mut offer)?;
+            ensure!(offer.last() == Some(&b'\n'), "missing inventory");
+            fs::write(root.join("inventory.json"), offer)?;
+            println!("{reply}");
+            std::io::stdout().flush()?;
+            // A fully reused offer must carry just its final manifest. The sender
+            // waits for the receipt before closing its end of the duplex channel.
+            let mut archive = tar::Archive::new(input);
+            let mut entries = archive.entries()?;
+            let manifest = entries.next().context("missing admission manifest")??;
+            ensure!(
+                manifest.path()?.as_ref() == Path::new("manifest.json"),
+                "unexpected transferred payload"
+            );
+            let _: Value = serde_json::from_reader(manifest)?;
+            ensure!(entries.next().is_none(), "extra admission payload");
+        }
         if rule["echo_stdin"] == true {
             std::io::copy(&mut std::io::stdin().lock(), &mut std::io::stdout().lock())?;
         } else if let Some(file) = rule["stdout_file"].as_str() {

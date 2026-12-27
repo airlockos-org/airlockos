@@ -125,9 +125,12 @@ fn setup(peers: &mut Peers, failure: &str, machine: &std::path::Path) -> Result<
             "stdout": if failure == "json" {"{invalid"} else {"[{\"outputs\":{\"out\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-guest-artifacts.json\"}}]"}},
         {"contains": "build", "exit": match failure {"build" => 23, "interrupt" => 130, _ => 0},
             "stdout": if failure == "json" {"{invalid"} else {"[{\"outputs\":{\"out\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-test-system\"}}]"}},
-        {"contains": "path-info", "stdout": "[{\"path\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-test-system\"}]", "exit": 24}
+        {"contains": "path-info", "stdout": "[{\"path\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-test-system\",\"narHash\":\"fixture\",\"narSize\":1,\"references\":[]}]"}
     ]))?;
-    peers.rules("airlock", json!([{"write": {"unexpected-send": "sent"}}]))
+    peers.rules(
+        "qrexec-client-vm",
+        json!([{"write": {"unexpected-send": "sent"}}]),
+    )
 }
 
 /// Preflight/build/interruption/JSON/closure failures cannot cross the artifact sender boundary, even with partial valid-looking output.
@@ -418,6 +421,13 @@ fn assistant_admission_binds_boot_artifacts() -> Result<()> {
         "root_artifact":root, "kernel_name":"fixture-kernel", "closure_hash":"b".repeat(64),
         "source_revision":revision, "lock_hash":lock
     });
+    let respond = |peers: &mut Peers, receipt: &serde_json::Value| {
+        peers.rules("qrexec-client-vm", json!([{
+            "inventory_reply":{"schema":"airlock.pool-artifact-request.v2", "missing":[], "missing_root":false,
+                "reused_tree_hashes":{"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-test-system":"c".repeat(64)}},
+            "stdout":format!("{receipt}\n")
+        }]))
+    };
     let execute = |peers: &Peers| -> Result<airlock_vm_service::support::Output> {
         common::run(
             command(peers)?
@@ -428,10 +438,7 @@ fn assistant_admission_binds_boot_artifacts() -> Result<()> {
             None,
         )
     };
-    peers.rules(
-        "airlock",
-        json!([{"stdout":serde_json::to_string(&receipt)?}]),
-    )?;
+    respond(&mut peers, &receipt)?;
     let accepted: airlock_nix_core::admission::AdmissionReceipt =
         serde_json::from_slice(&execute(&peers)?.checked()?)?;
     accepted.evidence()?;
@@ -442,38 +449,32 @@ fn assistant_admission_binds_boot_artifacts() -> Result<()> {
     assert!(!calls.iter().any(|call| call["command"] == "make"));
     let send = calls
         .iter()
-        .find(|call| call["command"] == "airlock")
+        .find(|call| call["command"] == "qrexec-client-vm")
         .unwrap();
-    let args = send["args"].as_array().unwrap();
-    for (flag, expected) in [
-        ("--root-source", receipt["root_source"].as_str().unwrap()),
-        (
-            "--closure-source",
-            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-closure",
-        ),
-        ("--kernel-name", "fixture-kernel"),
-    ] {
-        let index = args.iter().position(|arg| arg == flag).unwrap();
-        assert_eq!(args[index + 1], expected);
-    }
+    assert_eq!(
+        send["args"],
+        json!(["dom0", "airlock.Pool.AdmitIncremental+usr-home"])
+    );
+    let inventory = peers.read("inventory.json")?;
+    assert_eq!(inventory["root_source"], receipt["root_source"]);
+    assert_eq!(inventory["root_artifact"], receipt["root_artifact"]);
+    assert_eq!(
+        inventory["closure_source"],
+        "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-closure"
+    );
+    assert_eq!(inventory["kernel_name"], "fixture-kernel");
 
     let mut substituted = receipt.clone();
     substituted["generation_reused"] = json!(true);
     substituted["source_revision"] = json!("c".repeat(40));
-    peers.rules(
-        "airlock",
-        json!([{"stdout":serde_json::to_string(&substituted)?}]),
-    )?;
+    respond(&mut peers, &substituted)?;
     assert!(!execute(&peers)?.status.success());
     assert_eq!(fs::read_dir(peers.path("state/admissions"))?.count(), 1);
 
     // A compiler cache miss must use the normal source-owned preparation path.
     peers.rules("installed-compiler", json!([{ "stdout": "" }]))?;
     receipt["root_artifact"] = serde_json::Value::Null;
-    peers.rules(
-        "airlock",
-        json!([{"stdout":serde_json::to_string(&receipt)?}]),
-    )?;
+    respond(&mut peers, &receipt)?;
     assert!(!execute(&peers)?.status.success());
     assert!(peers.calls()?.iter().any(|call| call["command"] == "make"));
 
@@ -487,8 +488,38 @@ fn assistant_admission_binds_boot_artifacts() -> Result<()> {
     assert!(
         !peers.calls()?[before..]
             .iter()
-            .any(|call| call["command"] == "airlock")
+            .any(|call| call["command"] == "qrexec-client-vm")
     );
+    // A retired worker's store-only output needs the controller's lease binding.
+    let descriptor = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-guest-artifacts.json";
+    let physical = peers.path("store").join(descriptor.trim_start_matches('/'));
+    let mut store_only: serde_json::Value = serde_json::from_slice(&fs::read(&physical)?)?;
+    store_only["root_metadata"] = serde_json::Value::Null;
+    fs::write(&physical, serde_json::to_vec(&store_only)?)?;
+    fs::remove_file(peers.path("store/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-root/root.img"))?;
+    receipt["root_artifact"] = inventory["root_artifact"].clone();
+    respond(&mut peers, &receipt)?;
+    let retained = json!({"domain":"usr-home","system":receipt["system"],"source":receipt["root_source"],
+        "artifact":receipt["root_artifact"],"kernel":receipt["kernel_name"]});
+    let admit = |hint: &serde_json::Value| {
+        common::run(
+            command(&peers)?.args([
+                "build",
+                "admit-result",
+                "usr-home",
+                descriptor,
+                &revision,
+                &lock,
+                &hint.to_string(),
+            ]),
+            None,
+        )
+    };
+    let before = peers.calls()?.len();
+    assert!(!admit(&serde_json::Value::Null)?.status.success());
+    assert_eq!(peers.calls()?.len(), before);
+    admit(&retained)?.checked()?;
+    assert_eq!(peers.read("inventory.json")?, inventory);
     Ok(())
 }
 
