@@ -1,5 +1,6 @@
 //! Replay the production session reader from each durable publication boundary.
 
+use super::super::{DECLARATION, needs_reconciliation, offline, stopped};
 use super::*;
 
 const HOME: &str = "usr-home-runtime-store";
@@ -56,7 +57,7 @@ fn interrupted_pair_uses_each_actual_boot_and_committed_binding() -> Result<()> 
     replay(HOME, 1)?;
     replay(WORK, 1)?;
     let mut home = Session::for_update(root, HOME.into(), 1, 2)?.unwrap();
-    assert!(home.reserve(generation(2)));
+    assert!(matches!(home.reserve(generation(2)), Some(Slots::New(_))));
     home.save(root)?;
     replay(HOME, 1)?;
     home.pending = Some(Binding {
@@ -85,8 +86,7 @@ fn interrupted_stop_never_restarts_the_previous_pair() -> Result<()> {
         // A new admission of the boot inventory does not require extra disks.
         session.active.selected = generation(3);
         point(root, HOME, 3)?;
-        session.stopping = true;
-        session.save(root)?;
+        session.begin_stop(root)?;
         pin(root, HOME, 1, first)?;
         pin(root, HOME, 1, last)?;
         records::running(root, HOME, 1, first, false)?;
@@ -137,9 +137,9 @@ fn repeated_upgrades_are_bounded_and_preserve_old_readers() -> Result<()> {
     let domain = "usr-home-runtime-store";
     let mut s = Session::initial(domain.into(), generation(1))?;
     std::fs::create_dir_all(root.path().join("domains").join(domain))?;
-    for i in 0..APPLICATION_DISKS.len() {
+    for (i, expected) in APPLICATION_DISKS.into_iter().enumerate() {
         let next = generation(i as u64 + 2);
-        assert!(s.reserve(next));
+        assert!(matches!(s.reserve(next), Some(Slots::New(slots)) if slots == expected));
         s.active = Binding {
             selected: next,
             covering: next,
@@ -148,8 +148,9 @@ fn repeated_upgrades_are_bounded_and_preserve_old_readers() -> Result<()> {
         assert_eq!(Session::read(root.path(), domain)?, Some(s.clone()));
     }
     let full = s.clone();
-    assert!(!s.reserve(generation(99)));
-    assert!(s.reserve(s.boot) && s.reserve(generation(2)));
+    assert!(s.reserve(generation(99)).is_none());
+    assert!(matches!(s.reserve(s.boot), Some(Slots::Reserved)));
+    assert!(matches!(s.reserve(generation(2)), Some(Slots::Reserved)));
     assert_eq!(s, full);
     assert!(s.validate("usr-work-runtime-store").is_err());
     assert!(s.running(root.path()).is_err());
@@ -178,4 +179,29 @@ fn eligibility_is_scoped_to_exact_personal_runtime_namespaces() {
     ] {
         assert!(!personal(domain));
     }
+}
+
+/// Recovery must reject contradictory ownership before consulting the current
+/// pointer, including a pending alias that shadows an already attached disk.
+#[test]
+fn contradictory_session_records_never_resolve() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    point(root, HOME, 1)?;
+    let mut session = Session::initial(HOME.into(), generation(1))?;
+    session.reserve(generation(2)).unwrap();
+    let path = Session::path(root, HOME)?;
+    for (stopping, selected, covering) in
+        [(true, 2, 2), (false, 1, 1), (false, 2, 1), (false, 3, 4)]
+    {
+        session.stopping = stopping;
+        session.pending = Some(Binding {
+            selected: generation(selected),
+            covering: generation(covering),
+        });
+        assert!(session.save(root).is_err());
+        fs::write(&path, &session, 0o600)?;
+        assert!(Session::read(root, HOME).is_err());
+    }
+    Ok(())
 }

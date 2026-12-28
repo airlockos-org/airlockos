@@ -2,7 +2,11 @@
 //! this guest. Only previously admitted bytes can appear under a shared name.
 
 use super::*;
-use crate::{qubes_volume::filtered_device, runtime_namespace, views::source::Source};
+use crate::{
+    qubes_volume::filtered_device,
+    runtime_namespace,
+    views::{self, source::Source},
+};
 use airlock_deployment_core::{
     boot::{SelectedGeneration, Selection},
     storage::staging::applications::{Update, compatible_pair},
@@ -28,18 +32,12 @@ pub struct Disk {
 pub struct Pending<'a> {
     // Keep the staged, executing authority borrowed until readback.
     update: &'a Update<'a>,
-    // Exact reservation checked again when committing the new selection.
-    session: Session,
-    // Existing or newly reserved physical generation backing the target.
-    covering: GenerationId,
+    // Exact proposal admitted under the pool lock, rechecked at publication.
+    proposal: Proposal,
     // Existing and new immutable pairs in slot order.
     disks: Vec<Disk>,
     // Frozen boot and generation inventories, in the same order.
     inventories: Vec<InventoryHash>,
-    // Immutable application profile before this switch.
-    previous: StorePath,
-    // Root in the target admitted generation.
-    next: StorePath,
 }
 
 /// The reserved basename must identify one distinct application root.
@@ -99,7 +97,7 @@ struct Proposal {
     // Either the pre-existing pins or a new reservation based on the running pair.
     session: Session,
     // A new deployment may re-admit an identical application inventory.
-    covering: GenerationId,
+    binding: Binding,
     // Only known profile roots are eligible.
     previous: StorePath,
     // The target cannot be supplied by the guest.
@@ -109,13 +107,9 @@ struct Proposal {
 /// A generation number identifies an admission, not necessarily new objects.
 /// This cheap comparison only proposes a slot. Execution verifies every byte
 /// identity against the authenticated mapper before reusing the disk.
-fn reserve(
-    root: &Path,
-    session: &mut Session,
-    target: GenerationId,
-) -> Result<Option<GenerationId>> {
-    if session.boot == target || session.layers.contains(&target) {
-        return Ok(Some(target));
+fn covering_disk(root: &Path, session: &Session, target: GenerationId) -> Result<GenerationId> {
+    if session.attached(target) {
+        return Ok(target);
     }
     let paths = |id: GenerationId| {
         let manifest = records::load_generation(root, &session.domain, id.get())?;
@@ -129,10 +123,10 @@ fn reserve(
     let expected = paths(target)?;
     for id in std::iter::once(session.boot).chain(session.layers.iter().copied()) {
         if paths(id)? == expected {
-            return Ok(Some(id));
+            return Ok(id);
         }
     }
-    Ok(session.reserve(target).then_some(target))
+    Ok(target)
 }
 
 /// Preflight and execution share conservative fallback decisions.
@@ -153,18 +147,17 @@ fn proposal(root: &Path, a: &Selection, b: &Selection) -> Result<Option<Proposal
     let Some(mut session) = Session::for_update(root, domain, a.generation, b.generation)? else {
         return Ok(None);
     };
-    let count = session.layers.len();
-    let Some(covering) = reserve(root, &mut session, target)? else {
+    let binding = Binding {
+        selected: target,
+        covering: covering_disk(root, &session, target)?,
+    };
+    let Some(slots) = session.reserve(binding.covering) else {
         return Ok(None);
     };
     Ok(Some(Proposal {
-        slots: if count == session.layers.len() {
-            Slots::Reserved
-        } else {
-            Slots::New(APPLICATION_DISKS[count])
-        },
+        slots,
         session,
-        covering,
+        binding,
         previous,
         next,
     }))
@@ -191,12 +184,15 @@ fn inventories(
     root: &Path,
     session: &Session,
     system: &str,
-    target: GenerationId,
-    covering: GenerationId,
+    binding: Binding,
 ) -> Result<Vec<InventoryHash>> {
     let mut common = BTreeMap::new();
     let mut hashes = Vec::new();
     let mut covered = None;
+    let Binding {
+        selected: target,
+        covering,
+    } = binding;
     let alias = (target != covering).then_some(&target);
     for id in std::iter::once(&session.boot)
         .chain(&session.layers)
@@ -260,20 +256,9 @@ pub fn prepare<'a>(update: &'a Update<'a>) -> Result<Pending<'a>> {
     let root = Path::new(POOL);
     let _guard = fs::PoolLock::acquire(&root.join("admission.lock"))?;
     let (a, b) = update.pair();
-    let Proposal {
-        slots: _,
-        session,
-        covering,
-        previous,
-        next,
-    } = proposal(root, a, b)?.context("application selection no longer eligible")?;
-    let inventories = inventories(
-        root,
-        &session,
-        &a.system,
-        b.generation.try_into()?,
-        covering,
-    )?;
+    let proposal = proposal(root, a, b)?.context("application selection no longer eligible")?;
+    let session = &proposal.session;
+    let inventories = inventories(root, session, &a.system, proposal.binding)?;
     crate::domain::application_receipt(
         root,
         a.domain.parse()?,
@@ -295,12 +280,9 @@ pub fn prepare<'a>(update: &'a Update<'a>) -> Result<Pending<'a>> {
         .collect::<Result<_>>()?;
     Ok(Pending {
         update,
-        session,
-        covering,
+        proposal,
         disks,
         inventories,
-        previous,
-        next,
     })
 }
 
@@ -317,43 +299,33 @@ impl Pending<'_> {
 
     /// Only these two profile roots are acceptable during a retry.
     pub fn profiles(&self) -> (&StorePath, &StorePath) {
-        (&self.previous, &self.next)
+        (&self.proposal.previous, &self.proposal.next)
     }
 
     /// Commit only after checking guest selection and continued physical ownership.
-    pub fn commit(mut self, observed: &StorePath) -> Result<crate::model::InstalledStorageReceipt> {
+    pub fn commit(self, observed: &StorePath) -> Result<crate::model::InstalledStorageReceipt> {
+        let proposal = self.proposal;
         ensure!(
-            observed == &self.next,
+            observed == &proposal.next,
             "application selection readback differs"
         );
         let root = Path::new(POOL);
         let _guard = fs::PoolLock::acquire(&root.join("admission.lock"))?;
         let (_, next) = self.update.pair();
-        let domain = &self.session.domain;
+        let domain = &proposal.session.domain;
         ensure!(
-            Session::read(root, domain)?.as_ref() == Some(&self.session)
-                && records::current(root, domain)? == Some(self.session.active.selected.get()),
+            Session::read(root, domain)?.as_ref() == Some(&proposal.session)
+                && records::current(root, domain)? == Some(proposal.session.active.selected.get()),
             "application session changed during activation"
         );
-        self.session.running(root)?;
-        let binding = Binding {
-            selected: GenerationId::try_from(next.generation)?,
-            covering: self.covering,
-        };
+        proposal.session.running(root)?;
         let receipt = crate::domain::application_receipt(
             root,
             next.domain.parse()?,
-            self.session.configured,
-            binding.selected,
+            proposal.session.configured,
+            proposal.binding.selected,
         )?;
-        if binding != self.session.active {
-            self.session.pending = Some(binding);
-            self.session.save(root)?;
-            generations::switch(root, domain, next.generation, false)?;
-            self.session.active = binding;
-            self.session.pending = None;
-            self.session.save(root)?;
-        }
+        proposal.session.publish(root, proposal.binding)?;
         Ok(receipt)
     }
 }
