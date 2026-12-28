@@ -36,6 +36,8 @@ jobs:
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
+          # Bubblewrap binds the host root read-only before mounting each private store.
+          sudo mkdir -p /nix/store
       # Dedicated runners can build the tool in parallel before dependency preparation.
       - &prepare-dependencies
         name: Prepare locked authoring dependencies
