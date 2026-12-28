@@ -201,7 +201,7 @@ impl Fixture {
 
 /// Run durable I/O in a private root namespace; production ownership checks stay enabled.
 #[test]
-#[ignore = "requires bubblewrap and make native-test-fixtures-build; CI prepares both"]
+#[ignore = "requires bubblewrap and make native-integration-build; CI prepares both"]
 fn durable_handoff() -> Result<()> {
     if let Ok(path) = std::env::var("AIRLOCK_DURABLE_TEST_WORKER") {
         return crash_worker(Path::new(&path));
@@ -213,18 +213,14 @@ fn durable_handoff() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let peer = std::env::var_os("AIRLOCK_TEST_PEER_BIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::current_exe()
-                .expect("test executable")
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("airlock-test-peer")
-        });
+        .or_else(|| {
+            std::env::var_os("CARGO_TARGET_DIR")
+                .map(|target| PathBuf::from(target).join("debug/airlock-test-peer"))
+        })
+        .context("set CARGO_TARGET_DIR or AIRLOCK_TEST_PEER_BIN for durable_handoff")?;
     ensure!(
         peer.is_file(),
-        "run make native-test-fixtures-build NATIVE_BUILD_PROFILE=dev before durable_handoff"
+        "run make native-integration-build before durable_handoff"
     );
     let store_view = tempfile::tempdir()?;
     let exemption = store_view.path().join("fixture-review-exemption");

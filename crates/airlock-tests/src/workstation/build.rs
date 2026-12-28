@@ -23,7 +23,7 @@ pub(super) fn cargo(args: &[String]) -> Result<()> {
         );
         let bin = Path::new(option(args, "--root")?).join("bin");
         fs::create_dir_all(&bin)?;
-        airlock_tests::process::peer_link(&bin, "crate2nix")?;
+        symlink(std::env::current_exe()?, bin.join("crate2nix"))?;
     } else if args.first().is_some_and(|arg| arg == "vendor") {
         ensure!(
             args.iter().any(|arg| arg == "--locked"),

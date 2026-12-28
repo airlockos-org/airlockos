@@ -15,20 +15,18 @@ pub fn quote(value: &str) -> String {
     format!("'{value}'", value = value.replace('\'', "'\"'\"'"))
 }
 
-/// Resolve an explicitly selected executable or a sibling of the current Cargo test profile.
+/// Native preparation installs tools here independently of Cargo's internal test layout.
+pub fn native_tools() -> PathBuf {
+    airlock_dev_paths::path("CARGO_TARGET_DIR", "build/cargo")
+        .expect("absolute native build directory")
+        .join("debug")
+}
+
+/// Resolve an explicitly selected executable or a fixture prepared by native-integration-build.
 pub fn binary(variable: &str, name: &str) -> PathBuf {
     let path = std::env::var_os(variable)
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let executable = std::env::current_exe().expect("current test executable");
-            let directory = executable.parent().unwrap();
-            let profile = if directory.file_name().is_some_and(|name| name == "deps") {
-                directory.parent().unwrap()
-            } else {
-                directory
-            };
-            profile.join(name)
-        });
+        .unwrap_or_else(|| native_tools().join(name));
     assert!(
         path.is_file(),
         "explicitly prepare {name} or set {variable}: {path:?}"

@@ -35,10 +35,7 @@ fn child() -> Result<()> {
     )?;
     fs::write(machine.path("etc/usb-dev"), "airlock-usb-dev-v2\n")?;
     let executable = std::env::current_exe()?;
-    let profile = executable
-        .parent()
-        .and_then(Path::parent)
-        .context("Cargo profile containing the image tools")?;
+    let profile = airlock_tests::process::native_tools();
     let original = machine.program(
         &executable,
         &[
@@ -62,8 +59,8 @@ fn child() -> Result<()> {
     command
         .args(&args[..index])
         .arg("--ro-bind")
-        .arg(profile)
-        .arg(profile)
+        .arg(&profile)
+        .arg(&profile)
         .arg("--bind")
         .arg(machine.path("descriptor-output"))
         .arg(Path::new(DESCRIPTORS).parent().unwrap())
