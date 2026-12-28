@@ -1,6 +1,6 @@
 //! Small typed configuration changes exercise the image's offline build inputs.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use rusix::{
     interop::NixPath,
     nix_record,
@@ -46,18 +46,5 @@ impl TrialChange {
         compile_module(&module)
             .map(|artifact| artifact.module.source)
             .map_err(|diagnostic| anyhow::anyhow!(diagnostic.render(Path::new("."))))
-    }
-}
-
-impl TryFrom<&str> for TrialChange {
-    type Error = anyhow::Error;
-
-    /// Accept only named scenarios with known, bounded configuration changes.
-    fn try_from(value: &str) -> Result<Self> {
-        match value {
-            "etc-marker" => Ok(Self::EtcMarker),
-            "service-setting" => Ok(Self::ServiceSetting),
-            _ => bail!("unknown offline acceptance scenario: {value}"),
-        }
     }
 }

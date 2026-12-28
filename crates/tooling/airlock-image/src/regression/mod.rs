@@ -382,12 +382,14 @@ fn trial_changes_preserve_the_prepared_source_and_original_module() -> Result<()
         machine.join("airlock-source.json"),
         serde_json::to_vec(&json!({"revision": revision, "dirty": false}))?,
     )?;
-    for (change, marker) in [
-        ("etc-marker", "offline gate marker"),
-        ("service-setting", "90s"),
-    ] {
-        let target = temporary.path().join(change);
-        acceptance::trial::checkout(&machine, &target, change.try_into()?, &revision)?;
+    for (name, change) in acceptance::SCENARIOS {
+        let marker = match name {
+            "etc-marker" => "offline gate marker",
+            "service-setting" => "90s",
+            _ => panic!("missing expectation for offline scenario {name}"),
+        };
+        let target = temporary.path().join(name);
+        acceptance::trial::checkout(&machine, &target, change, &revision)?;
         let updated = fs::read_to_string(target.join(module))?;
         assert_eq!(updated.matches(marker).count(), 1);
         assert_ne!(updated, artifact.module.source);

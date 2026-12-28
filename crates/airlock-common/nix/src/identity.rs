@@ -425,40 +425,6 @@ pub struct SourceIdentity {
     pub lock_hash: LockHash,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{GuestName, StoreNamespace};
-
-    /// Purpose suffixes extend storage identities without shortening valid VM names.
-    #[test]
-    fn storage_namespaces_validate_guest_and_purpose_separately() {
-        let guest = "v".repeat(31);
-        assert!(guest.parse::<GuestName>().is_ok());
-        for suffix in ["-runtime-store", "-build-store"] {
-            let name = format!("{guest}{suffix}");
-            let namespace: StoreNamespace = name.parse().unwrap();
-            assert_eq!(namespace.as_str(), name);
-            assert_eq!(namespace.to_string(), name);
-            let encoded = serde_json::to_string(&namespace).unwrap();
-            assert_eq!(
-                serde_json::from_str::<StoreNamespace>(&encoded).unwrap(),
-                namespace
-            );
-        }
-        for name in [
-            "usr-home",
-            "usr-home-store",
-            "dom0-runtime-store",
-            "../usr-home-runtime-store",
-            "-runtime-store",
-            &format!("v{guest}-runtime-store"),
-        ] {
-            assert!(name.parse::<StoreNamespace>().is_err(), "{name}");
-            assert!(serde_json::from_value::<StoreNamespace>(serde_json::json!(name)).is_err());
-        }
-    }
-}
-
 /// Positive storage generation identifier; zero cannot name an admitted guest system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -502,5 +468,39 @@ impl TryFrom<u64> for GenerationId {
                 field: "generation",
                 expected: "a positive u64",
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GuestName, StoreNamespace};
+
+    /// Purpose suffixes extend storage identities without shortening valid VM names.
+    #[test]
+    fn storage_namespaces_validate_guest_and_purpose_separately() {
+        let guest = "v".repeat(31);
+        assert!(guest.parse::<GuestName>().is_ok());
+        for suffix in ["-runtime-store", "-build-store"] {
+            let name = format!("{guest}{suffix}");
+            let namespace: StoreNamespace = name.parse().unwrap();
+            assert_eq!(namespace.as_str(), name);
+            assert_eq!(namespace.to_string(), name);
+            let encoded = serde_json::to_string(&namespace).unwrap();
+            assert_eq!(
+                serde_json::from_str::<StoreNamespace>(&encoded).unwrap(),
+                namespace
+            );
+        }
+        for name in [
+            "usr-home",
+            "usr-home-store",
+            "dom0-runtime-store",
+            "../usr-home-runtime-store",
+            "-runtime-store",
+            &format!("v{guest}-runtime-store"),
+        ] {
+            assert!(name.parse::<StoreNamespace>().is_err(), "{name}");
+            assert!(serde_json::from_value::<StoreNamespace>(serde_json::json!(name)).is_err());
+        }
     }
 }

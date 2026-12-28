@@ -400,13 +400,11 @@ fn package_icon_rpc_selects_and_renders_application_assets() -> Result<()> {
             }
             assert_eq!(bytes.len() - index - 1, dimensions[0] * dimensions[1] * 4);
             if matches!(name, "airlock" | "setup" | "control") {
+                let (pixels, _) = bytes[index + 1..].as_chunks::<4>();
                 assert!(
-                    bytes[index + 1..]
-                        .chunks_exact(4)
-                        .any(|pixel| pixel[0] > 180
-                            && pixel[1] < 150
-                            && pixel[2] < 130
-                            && pixel[3] > 200),
+                    pixels
+                        .iter()
+                        .any(|&[r, g, b, a]| r > 180 && g < 150 && b < 130 && a > 200),
                     "{name}: themed lookup must return the red emblem rather than a fallback"
                 );
             }

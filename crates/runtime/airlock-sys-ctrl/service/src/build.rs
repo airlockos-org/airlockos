@@ -40,26 +40,6 @@ fn checked_profile(name: &str) -> Result<ReleaseProfile> {
     Ok(ReleaseProfile::try_from(name.to_owned())?)
 }
 
-#[cfg(test)]
-mod profile_tests {
-    use super::checked_profile;
-
-    /// Installed profile selection cannot turn a release attribute into an arbitrary Nix expression.
-    #[test]
-    fn build_profiles_are_explicit() {
-        assert_eq!(checked_profile("usb-lab").unwrap().as_str(), "usb-lab");
-        assert_eq!(checked_profile("qemu-lab").unwrap().as_str(), "qemu-lab");
-        for invalid in [
-            "",
-            "usb-gui-lab",
-            "../../qemu-lab",
-            "qemu-lab;builtins.abort",
-        ] {
-            assert!(checked_profile(invalid).is_err());
-        }
-    }
-}
-
 // The builder's store is mounted separately from this process's own Nix store.
 // This mapping belongs to sys-ctrl, not the shared store-path identity.
 pub(crate) fn physical(path: &str) -> PathBuf {
@@ -217,4 +197,24 @@ pub(crate) fn guest(
     )?)?;
     receipt.check_transfer(target, &grant.header().source())?;
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::checked_profile;
+
+    /// Installed profile selection cannot turn a release attribute into an arbitrary Nix expression.
+    #[test]
+    fn build_profiles_are_explicit() {
+        assert_eq!(checked_profile("usb-lab").unwrap().as_str(), "usb-lab");
+        assert_eq!(checked_profile("qemu-lab").unwrap().as_str(), "qemu-lab");
+        for invalid in [
+            "",
+            "usb-gui-lab",
+            "../../qemu-lab",
+            "qemu-lab;builtins.abort",
+        ] {
+            assert!(checked_profile(invalid).is_err());
+        }
+    }
 }

@@ -317,8 +317,9 @@ pub(crate) fn run(udevadm: &Path) -> Result<()> {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error.into()),
             }
+            let (complete_events, _) = bytes.as_chunks::<24>();
             Ok(expected.iter().all(|&(kind, code, value)| {
-                bytes.chunks_exact(24).any(|event| {
+                complete_events.iter().any(|event| {
                     u16::from_le_bytes(event[16..18].try_into().unwrap()) == kind
                         && u16::from_le_bytes(event[18..20].try_into().unwrap()) == code
                         && i32::from_le_bytes(event[20..24].try_into().unwrap()) == value
