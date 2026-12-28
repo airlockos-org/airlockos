@@ -36,9 +36,12 @@ jobs:
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-      - name: Prepare locked authoring dependencies
+      # Dedicated runners can build the tool in parallel before dependency preparation.
+      - &prepare-dependencies
+        name: Prepare locked authoring dependencies
         run: |
-          make prepare-dependencies
+          make ensure-generated-dirs dev-tools-build NATIVE_BUILD_PROFILE=dev
+          make prepare-dependencies AIRLOCK_DEV_BIN="$CARGO_TARGET_DIR/debug/airlock-dev"
       - name: Check native code, docs and regression behavior
         run: make rust-check AIRLOCK_CARGO_VENDOR="$AIRLOCK_DATA_ROOT/cache/authoring-vendor"
       - name: Exercise durable deployment interruption and recovery
@@ -70,11 +73,14 @@ jobs:
       - uses: DeterminateSystems/nix-installer-action@c5a866b6ab867e88becbed4467b93592bce69f8a # v21
         with:
           determinate: false
-      - name: Prepare storage build tools and native test executables
+      - name: Install storage build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libudev-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libgtk-4-dev libadwaita-1-dev bubblewrap xvfb dbus nodejs jq util-linux e2fsprogs ripgrep build-essential
-          make prepare-dependencies native-integration-build
+      - *prepare-dependencies
+      - name: Prepare native tests and machine source
+        run: |
+          make native-integration-build
           make --silent prepare > "$AIRLOCK_LOG_DIR/prepared-source"
       - name: Exercise real patched EROFS indexes
         run: |
