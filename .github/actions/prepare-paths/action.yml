@@ -1,0 +1,14 @@
+name: Prepare Airlock paths
+description: Keep disposable builds and logs in the runner's temporary directory
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        root="$RUNNER_TEMP/airlock"
+        mkdir -p "$root/logs"
+        {
+          echo "AIRLOCK_DATA_ROOT=$root"
+          echo "AIRLOCK_LOG_DIR=$root/logs"
+          echo "CARGO_TARGET_DIR=$root/build/cargo"
+        } >> "$GITHUB_ENV"
