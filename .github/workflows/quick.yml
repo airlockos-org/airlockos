@@ -7,6 +7,11 @@ on:
 permissions:
   contents: read
 
+# Both jobs build the full native suite on disposable runners.
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+
 jobs:
   rust:
     runs-on: ubuntu-24.04
